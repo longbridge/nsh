@@ -12,7 +12,12 @@ use std::{collections::HashMap, ops::Range};
 
 use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
-use super::{Expansion, SVG_NS, XLINK_NS, href, matching::Sheets};
+use super::{
+    Expansion, SVG_NS, XLINK_NS,
+    arcs::{Arcs, Curves},
+    href,
+    matching::Sheets,
+};
 
 /// The resource elements whose content usvg lays out away from where it is
 /// written.
@@ -275,6 +280,9 @@ pub(super) struct References<'a, 'input> {
     /// The resources that have an id, in document order.
     pub(super) resources: Vec<Resource<'a, 'input>>,
     has_markers: bool,
+    /// Whether an element lays out text or draws another one. Not looked for any
+    /// more after a second resource, see [`Self::plain_resource`].
+    expands: bool,
     known: Vec<Expansion>,
     /// The cuts made where the elements being expanded are, in that order.
     cuts: Vec<Cut>,
@@ -299,8 +307,13 @@ pub(super) struct References<'a, 'input> {
 }
 
 impl<'a, 'input> References<'a, 'input> {
-    /// Adds the elements to `sheets` too, which reads them at once.
-    pub(super) fn of(doc: &'a Document<'input>, sheets: &mut Sheets<'a, 'input>) -> Self {
+    /// Adds the elements to `sheets` too, and their attributes to `arcs`, which
+    /// reads them at once.
+    pub(super) fn of(
+        doc: &'a Document<'input>,
+        sheets: &mut Sheets<'a, 'input>,
+        mut arcs: Option<&mut Arcs>,
+    ) -> Self {
         let mut this = Self {
             doc,
             ids: Vec::new(),
@@ -308,6 +321,7 @@ impl<'a, 'input> References<'a, 'input> {
             missed: false,
             resources: Vec::new(),
             has_markers: false,
+            expands: false,
             known: Vec::new(),
             cuts: Vec::new(),
             latest: [Named::default(); 32],
@@ -320,14 +334,41 @@ impl<'a, 'input> References<'a, 'input> {
             links: Vec::new(),
         };
         for node in doc.descendants() {
-            if node.is_element() {
-                sheets.add(node);
+            if !node.is_element() {
+                continue;
             }
-            if node.attributes().any(|attribute| attribute.name() == "id") {
+            let tag = node.tag_name().name();
+            // Most elements have curves, and those are nothing else that counts here.
+            let curves = Curves::of(tag);
+            if curves.is_some() {
+                sheets.add_other();
+            } else {
+                sheets.add(node);
+                if !this.expands && this.resources.len() < 2 {
+                    this.expands = matches!(tag, "use" | "text" | "tref" | "feImage");
+                }
+            }
+            let is_id = |attribute: Attribute<'_, '_>| attribute.name() == "id";
+            // Few other elements have as many attributes as a path.
+            let has_id = match (&mut arcs, curves) {
+                (Some(arcs), Some(curves)) => node.attributes().fold(false, |has_id, attribute| {
+                    // Not `||`: it has to be called for each.
+                    arcs.add(curves, &attribute) | has_id
+                }),
+                _ => node.attributes().any(is_id),
+            };
+            if has_id {
                 this.add_ids(node);
             }
         }
         this
+    }
+
+    /// Whether there is a resource that elements may draw. None if there are more,
+    /// if there may be text, or an element that is drawn where it is not.
+    pub(super) fn plain_resource(&self) -> Option<bool> {
+        let is_plain = self.resources.len() < 2 && !self.expands && !self.has_markers;
+        is_plain.then_some(!self.resources.is_empty())
     }
 
     fn add_ids(&mut self, node: Node<'a, 'input>) {
@@ -821,7 +862,7 @@ mod tests {
     fn read<T>(body: &str, f: impl for<'a> FnOnce(&mut References<'a, '_>) -> T) -> T {
         let text = format!("{OPEN}{body}</svg>");
         let doc = xml(&text).unwrap();
-        let mut references = References::of(&doc, &mut Default::default());
+        let mut references = References::of(&doc, &mut Default::default(), None);
         for node in doc.descendants().filter(Node::is_element) {
             references.element(node, node.tag_name().name(), false);
         }

@@ -696,6 +696,8 @@ Guard against overlapping loads as above: the end may be reported again while a 
 
 A list can also open in the middle of its data: a chat opened at an old message (a search result, a reply's quote) shows a page around it, with newer messages still to load. `onLoadMoreAtStart` (`.on_load_more_at_start(..)`) fires when the viewport comes within `loadMoreAtStartThreshold` viewports of the start (1 by default), the side of item 0: the top of a list, the bottom of an inverted one. Prepend the page: the rows on screen keep their place while it arrives before them (an inverted list too, once scrolled away from its bottom), and the list fires again on the next approach, or at once when the page left it still near the start.
 
+A page is told apart by a changed row count, or, with a keyed list that keeps a fixed number of rows (it drops as many at the end as it prepends), by a new first row. The page has to move the old first rows down together and take as many from the end (above rows that stay last, too); a reordering of the rows the list had asks for nothing. Keep enough rows to fill more than `loadMoreAtStartThreshold + 1` viewports: a list that keeps fewer never leaves the start zone, so it does not ask again for a page that leaves the row count.
+
 It fires once the user scrolls there or a scroll command takes the list there (`initialScrollIndex` included), so a list that opens at its newest item asks for nothing, and one opened with `initialScrollIndex` near its start asks for the page before it right away.
 
 ```tsx tabs

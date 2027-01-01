@@ -4,8 +4,11 @@
 
 use super::*;
 use crate::{
+    Prop,
     animation::{MathOp, Operand},
     geometry::{point, px},
+    prelude::*,
+    scroll::KeyMove,
     text::ApproxTextEngine,
     transform::TransformKind,
 };
@@ -385,6 +388,695 @@ fn changing_the_scale_remounts_and_keeps_scroll_offsets() {
     assert_eq!(c.measure(2).unwrap().frame.size, size_pt(100.0, 40.0));
 }
 
+/// A scroll view under a bar of the platform's (an iOS large title) rests
+/// at minus the bar's height. The bar does not grow with the scale, so the
+/// view stays there, through several changes the platform reports nothing
+/// of. The app's own `contentInset` before it does grow.
+#[test]
+fn a_scroll_view_resting_in_the_platforms_inset_stays_there() {
+    for (own, bar) in [(0.0, 168.0), (50.0, 0.0), (50.0, 168.0)] {
+        let mut c = approx();
+        apply(&mut c, scene());
+        c.commit().unwrap();
+        let key = c.key(6).unwrap();
+        let scroll = c.nodes[key as usize].scroll.as_mut().unwrap();
+        scroll.behavior.content_inset.top = Points(own);
+        // In steps shorter than the view: a longer one is a jump to the
+        // start, which the core holds at the inset it knows.
+        for part in [0.25, 0.5, 0.75, 1.0] {
+            let y = px((-own - bar) * part);
+            c.set_scroll_offset(6, point(px(0.0), y), u32::MAX);
+        }
+        c.commit();
+        for scale in [0.875, 1.25, 1.0] {
+            c.set_ui_scale(scale);
+            let batch = c.commit().unwrap();
+            let y = batch.items.iter().find_map(|i| match i {
+                MountItem::Command {
+                    id: 6,
+                    command: Command::ScrollTo { y, .. },
+                } => Some(y.0),
+                _ => None,
+            });
+            let rest = -own * scale - bar;
+            assert!(
+                (y.unwrap() - rest).abs() < 0.01,
+                "{own} {bar} {scale}: {y:?}"
+            );
+        }
+    }
+}
+
+/// Several changes before a commit (a zoom slider) keep the offset once, at
+/// the last scale.
+#[test]
+fn changes_of_one_turn_keep_the_offset_at_the_last_scale() {
+    for (offset, at_rest) in [(-168.0, -168.0), (200.0, 175.0)] {
+        let mut c = approx();
+        apply(&mut c, scene());
+        c.commit().unwrap();
+        for part in [0.25, 0.5, 0.75, 1.0] {
+            c.set_scroll_offset(6, point(px(0.0), px(offset * part)), u32::MAX);
+        }
+        c.commit();
+        for scale in [1.25, 2.0, 0.875] {
+            c.set_ui_scale(scale);
+        }
+        let batch = c.commit().unwrap();
+        let scrolled: Vec<_> = (batch.items.iter())
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id: 6,
+                    command: Command::ScrollTo { y, .. },
+                } => Some(y.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scrolled.len(), 1, "{scrolled:?}");
+        assert!((scrolled[0] - at_rest).abs() < 0.01, "{scrolled:?}");
+    }
+}
+
+/// List 2 ([`estimated_list`]) and the platform's scroll view for it, which
+/// keeps its own points.
+struct ZoomedList {
+    c: Core<FakeEngine>,
+    y: f32,
+    applied: u32,
+    content: f32,
+    next_id: u32,
+    cells: Vec<u32>,
+}
+
+impl ZoomedList {
+    /// The list with `props`, its rows 50 points tall, scrolled to `y`.
+    fn new(props: Vec<Prop>, y: Option<f32>) -> Self {
+        let mut c = core();
+        estimated_list(&mut c);
+        let props = props.into_iter().map(|prop| Op::SetProp { id: 2, prop });
+        apply(&mut c, props.collect());
+        let mut list = Self {
+            c,
+            y: 0.0,
+            applied: 0,
+            content: 0.0,
+            next_id: 100,
+            cells: Vec::new(),
+        };
+        list.settle(&|_| 50.0);
+        if let Some(y) = y {
+            list.y = y;
+            let applied = list.applied;
+            list.c.set_scroll_offset(2, point(px(0.0), px(y)), applied);
+            list.settle(&|_| 50.0);
+        }
+        list
+    }
+
+    /// Commits, scrolls as the platform does and reports where that is, and
+    /// renders the rows the list binds, until nothing changes.
+    fn settle(&mut self, height: &dyn Fn(u32) -> f32) {
+        for _ in 0..50 {
+            let batch = self.c.commit();
+            let scale = self.c.ui_scale();
+            let before = self.applied;
+            for item in batch.iter().flat_map(|b| &b.items) {
+                match item {
+                    MountItem::ScrollContent { id: 2, size } => self.content = size.height.0,
+                    MountItem::ScrollBy { id: 2, dy, .. } => {
+                        self.y += dy.0;
+                        self.applied += 1;
+                    }
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::ScrollTo { y, .. },
+                    } => {
+                        self.y = y.0;
+                        self.applied += 1;
+                    }
+                    _ => {}
+                }
+                let end = (self.content - 400.0 * scale).max(0.0);
+                self.y = self.y.clamp(0.0, end);
+            }
+            if self.applied != before {
+                let at = point(px(0.0), px(self.y / scale));
+                self.c.set_scroll_offset(2, at, self.applied);
+            }
+            let bound = render_sized_binds(
+                &mut self.c,
+                &mut self.next_id,
+                &mut self.cells,
+                height,
+                usize::MAX,
+            );
+            if batch.is_none() && self.applied == before && bound == 0 {
+                return;
+            }
+        }
+        panic!("the list never settled");
+    }
+
+    fn zoom(&mut self, scale: f32) {
+        self.c.set_ui_scale(scale);
+        self.settle(&|_| 50.0);
+    }
+
+    /// Where the platform shows the list, in the app's points.
+    fn shown(&self) -> f32 {
+        self.y / self.c.ui_scale()
+    }
+
+    /// The core's offset is the platform's.
+    fn assert_agrees(&self) {
+        let key = self.c.key(2).unwrap();
+        let offset = self.c.nodes[key as usize].list.as_ref().unwrap().offset;
+        assert!((offset - self.shown()).abs() < 0.01, "{offset} {}", self.y);
+    }
+}
+
+/// A list keeps the row at its start, near it and far down, where the
+/// platform's old offset showed rows the list had not made.
+#[test]
+fn a_list_keeps_the_rows_it_shows() {
+    for y in [200.0, 3010.0, 4600.0] {
+        let mut list = ZoomedList::new(vec![], Some(y));
+        for scale in [2.0, 0.5, 1.25, 1.0] {
+            list.zoom(scale);
+            assert!((list.shown() - y).abs() < 0.01, "{y} {scale}: {}", list.y);
+            list.assert_agrees();
+        }
+    }
+}
+
+/// A report of where the platform was before the change, which the engine
+/// divides by the new scale, does not move the list, also while it is hidden
+/// and its layout waits. A scroll of the app's meanwhile does.
+#[test]
+fn a_report_from_before_the_scale_does_not_move_a_list() {
+    let mut list = ZoomedList::new(vec![], Some(1000.0));
+    list.c.set_ui_scale(2.0);
+    let old = point(px(0.0), px(500.0));
+    list.c.set_scroll_offset(2, old, list.applied);
+    list.settle(&|_| 50.0);
+    assert_eq!(list.y, 2000.0);
+    list.assert_agrees();
+
+    let display = |v: &'static str| style_op(2, &[("display", StyleValue::Str(v))]);
+    for (app, shown) in [(None, 1000.0), (Some(300.0), 300.0)] {
+        let mut list = ZoomedList::new(vec![], Some(1000.0));
+        list.c.apply(display("none")).unwrap();
+        list.settle(&|_| 50.0);
+        list.zoom(0.5);
+        let mut at = 700.0;
+        if let Some(y) = app {
+            let (x, y, animated) = (px(0.0), px(y), false);
+            let command = Command::ScrollTo { x, y, animated };
+            list.c.apply(Op::Command { id: 2, command }).unwrap();
+            list.settle(&|_| 50.0);
+            at = list.shown();
+        }
+        let at = point(px(0.0), px(at));
+        list.c.set_scroll_offset(2, at, list.applied);
+        list.c.apply(display("flex")).unwrap();
+        list.settle(&|_| 50.0);
+        assert_eq!(list.shown(), shown);
+        list.assert_agrees();
+    }
+}
+
+/// At its start a list has nothing to keep: it gets no scroll.
+#[test]
+fn a_list_at_its_start_is_not_scrolled() {
+    let mut list = ZoomedList::new(vec![], None);
+    let before = list.applied;
+    list.zoom(2.0);
+    assert_eq!((list.y, list.applied), (0.0, before));
+}
+
+/// Rows above the viewport that wrap onto more lines in the narrower app
+/// move the offset sent, once.
+#[test]
+fn a_list_anchors_the_rows_a_scale_wraps_again() {
+    let mut list = ZoomedList::new(vec![], Some(1000.0));
+    // Rows 15 to 19, above row 20 at the viewport's start.
+    let above: Vec<_> = (15..20).map(|i| cell_showing(&list.c, 2, i)).collect();
+    list.c.set_ui_scale(1.25);
+    for cell in above {
+        let taller = style_op(cell, &[("height", StyleValue::Number(70.0))]);
+        list.c.apply(taller).unwrap();
+    }
+    list.settle(&|i| if (15..20).contains(&i) { 70.0 } else { 50.0 });
+    assert!((list.shown() - 1100.0).abs() < 0.01, "{}", list.shown());
+    list.assert_agrees();
+}
+
+/// Lists that rest at their end, inverted or following it, stay there.
+#[test]
+fn a_list_at_its_end_stays_there() {
+    let bottom = Prop::ListAlignment(crate::ListAlignment::Bottom);
+    for (prop, y, scales) in [
+        (Prop::Inverted(true), None, [2.0, 0.5]),
+        (
+            Prop::FollowEnd(Some(px(32.0)), false),
+            Some(4600.0),
+            [0.5, 2.0],
+        ),
+        (bottom, None, [1.25, 0.5]),
+    ] {
+        let mut list = ZoomedList::new(vec![prop], y);
+        for scale in scales {
+            list.zoom(scale);
+            assert!((list.shown() - 4600.0).abs() < 0.01, "{}", list.shown());
+            list.assert_agrees();
+        }
+    }
+}
+
+/// A scroll of the app's in the turn that changes the scale comes last, and
+/// one under way to a row ends at that row.
+#[test]
+fn a_list_goes_where_the_app_scrolls_it() {
+    let to = |index, animated| Op::Command {
+        id: 2,
+        command: Command::ScrollToIndex {
+            index,
+            animated,
+            view_position: crate::geometry::Percentage(0.0),
+            view_offset: px(0.0),
+        },
+    };
+    for animated in [false, true] {
+        let mut list = ZoomedList::new(vec![], Some(1000.0));
+        list.c.apply(to(60, animated)).unwrap();
+        list.zoom(1.25);
+        assert!((list.shown() - 3000.0).abs() < 0.01, "{}", list.shown());
+        list.assert_agrees();
+
+        list.c.apply(to(30, animated)).unwrap();
+        // The platform only starts the scroll.
+        list.c.commit();
+        list.applied += 1;
+        list.zoom(2.0);
+        assert!((list.shown() - 1500.0).abs() < 0.01, "{}", list.shown());
+        list.assert_agrees();
+    }
+}
+
+/// Scroll view 2 of 100 rows of wrapping text (nodes 10, 12, ..) and the
+/// platform's scroll view for it, which keeps its own points.
+struct ZoomedPage {
+    c: Core<ApproxTextEngine>,
+    y: f32,
+    applied: u32,
+    content: f32,
+    sent: Vec<String>,
+}
+
+const ROWS: u32 = 100;
+
+impl ZoomedPage {
+    /// The page scrolled to `y`, a step at a time as the user does.
+    fn new(culling: bool, y: f32) -> Self {
+        let mut c = approx();
+        c.set_content_culling(culling);
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Str("100%"))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            insert(2, 3),
+            insert(ROOT_ID, 2),
+        ];
+        for i in 0..ROWS {
+            let (id, text) = (10 + i * 2, 11 + i * 2);
+            ops.extend([
+                Op::Create { id, tag: Tag::Text },
+                Op::CreateText {
+                    id: text,
+                    text: "lorem ipsum ".repeat(1 + (i as usize * 7) % 13),
+                },
+                insert(id, text),
+                insert(3, id),
+            ]);
+        }
+        apply(&mut c, ops);
+        let mut page = Self {
+            c,
+            y: 0.0,
+            applied: 0,
+            content: 0.0,
+            sent: Vec::new(),
+        };
+        page.settle();
+        while page.y < y {
+            page.y = (page.y + 100.0).min(y);
+            page.report();
+            page.settle();
+        }
+        page
+    }
+
+    fn report(&mut self) {
+        let at = point(px(0.0), px(self.y / self.c.ui_scale()));
+        self.c.set_scroll_offset(2, at, self.applied);
+    }
+
+    /// Scrolls as the platform does.
+    fn apply(&mut self, batch: &MountBatch) {
+        for item in &batch.items {
+            match item {
+                MountItem::ScrollContent { id: 2, size } => self.content = size.height.0,
+                MountItem::ScrollBy { id: 2, dy, .. } => {
+                    self.y += dy.0;
+                    self.applied += 1;
+                    self.sent.push(format!("by {}", dy.0));
+                }
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { y, .. },
+                } => {
+                    self.y = y.0;
+                    self.applied += 1;
+                    self.sent.push(format!("to {}", y.0));
+                }
+                _ => {}
+            }
+            self.y = self.y.clamp(0.0, (self.content - 480.0).max(0.0));
+        }
+    }
+
+    fn settle(&mut self) {
+        self.sent.clear();
+        for _ in 0..50 {
+            let Some(batch) = self.c.commit() else {
+                return;
+            };
+            let before = self.applied;
+            self.apply(&batch);
+            if self.applied != before {
+                self.report();
+            }
+        }
+        panic!("the page never settled");
+    }
+
+    /// As the engine does (`set_ui_scale` in nsh-engine).
+    fn zoom(&mut self, scale: f32) {
+        self.c.set_ui_scale(scale);
+        self.c.set_viewport(size_pt(320.0, 480.0) / scale);
+        self.settle();
+    }
+
+    /// How far below the viewport's start `row` is on the platform, in the
+    /// app's points.
+    fn row_at(&self, row: u32) -> f32 {
+        let key = self.c.key(10 + row * 2).unwrap();
+        self.c.nodes[key as usize].frame.origin.y.0 - self.y / self.c.ui_scale()
+    }
+
+    /// The first row shown on the platform, which the viewport's start may
+    /// cut, and where.
+    fn shown(&self) -> (u32, f32) {
+        let after = (1..ROWS).find(|&row| self.row_at(row) > 0.01);
+        let row = after.expect("a row shows") - 1;
+        (row, self.row_at(row))
+    }
+
+    /// The row is where it was, and the core knows where the platform is.
+    fn assert_shows(&self, (row, y): (u32, f32)) {
+        let now = self.row_at(row);
+        assert!(
+            (now - y).abs() < 0.05,
+            "row {row}: {y} {now} {:?}",
+            self.sent
+        );
+        let key = self.c.key(2).unwrap();
+        let offset = self.c.nodes[key as usize].scroll.as_ref().unwrap().offset.1;
+        assert!((offset * self.c.ui_scale() - self.y).abs() < 0.05);
+    }
+}
+
+/// Rows above the viewport that wrap onto more lines in the narrower app
+/// do not move the ones a scroll view shows, and it gets one scroll.
+#[test]
+fn a_scroll_view_keeps_the_rows_a_scale_wraps_again() {
+    for culling in [false, true] {
+        for y in [1000.0, 3000.0] {
+            let mut page = ZoomedPage::new(culling, y);
+            for scale in [1.25, 1.5625, 1.25, 1.0, 0.8] {
+                let before = page.shown();
+                page.zoom(scale);
+                page.assert_shows(before);
+                let whole = page.sent.iter().filter(|s| s.starts_with("to")).count();
+                assert_eq!(whole, 1, "{:?}", page.sent);
+                if !culling {
+                    assert_eq!(page.sent.len(), 1, "{:?}", page.sent);
+                }
+            }
+        }
+    }
+}
+
+/// Several changes before a commit keep the row from before the first, also
+/// when the platform reports between them where the old scale left it.
+#[test]
+fn a_scroll_view_keeps_its_rows_through_changes_of_one_turn() {
+    for culling in [false, true] {
+        let mut page = ZoomedPage::new(culling, 3000.0);
+        let before = page.shown();
+        for scale in [1.1, 1.5625, 1.25] {
+            page.c.set_ui_scale(scale);
+            page.c.set_viewport(size_pt(320.0, 480.0) / scale);
+            page.report();
+        }
+        page.settle();
+        page.assert_shows(before);
+    }
+}
+
+/// The app's own scroll in the turn that changes the scale is not moved by
+/// the rows that wrap again.
+#[test]
+fn a_scroll_view_goes_where_the_app_scrolls_it() {
+    for culling in [false, true] {
+        for before in [false, true] {
+            let mut page = ZoomedPage::new(culling, 3000.0);
+            let (x, y, animated) = (px(0.0), px(700.0), false);
+            let command = Command::ScrollTo { x, y, animated };
+            let scroll = Op::Command { id: 2, command };
+            if !before {
+                page.c.set_ui_scale(1.25);
+            }
+            page.c.apply(scroll).unwrap();
+            page.c.set_ui_scale(1.25);
+            page.c.set_viewport(size_pt(320.0, 480.0) / 1.25);
+            let batch = page.c.commit().unwrap();
+            page.apply(&batch);
+            assert_eq!(page.y, 875.0, "{culling} {before} {:?}", page.sent);
+        }
+    }
+}
+
+/// A reveal in the turn starts from the offset the view keeps, not from a
+/// scroll of the app's the platform had not reported when the scale changed.
+#[test]
+fn a_reveal_starts_from_the_offset_a_scroll_view_keeps() {
+    for row in (5..ROWS).step_by(5) {
+        let mut page = ZoomedPage::new(false, 1000.0);
+        let (x, y, animated) = (px(0.0), px(3000.0), false);
+        let command = Command::ScrollTo { x, y, animated };
+        page.c.apply(Op::Command { id: 2, command }).unwrap();
+        page.c.commit().unwrap();
+        page.c.set_ui_scale(1.25);
+        page.c.set_viewport(size_pt(320.0, 480.0) / 1.25);
+        let id = 10 + row * 2;
+        let nearest = crate::RevealOptions::default().vertical(crate::ScrollAlignment::Nearest);
+        let command = Command::Reveal(nearest);
+        page.c.apply(Op::Command { id, command }).unwrap();
+        let batch = page.c.commit().unwrap();
+        page.apply(&batch);
+        let at = page.row_at(row);
+        assert!(
+            at > -0.05 && at < 480.0 / 1.25,
+            "row {row}: {at} {:?}",
+            page.sent
+        );
+    }
+}
+
+/// Nor by a plain resize in its turn.
+#[test]
+fn a_scroll_of_the_apps_wins_over_a_resize() {
+    for culling in [false, true] {
+        let mut page = ZoomedPage::new(culling, 3000.0);
+        let (x, y, animated) = (px(0.0), px(700.0), false);
+        let command = Command::ScrollTo { x, y, animated };
+        page.c.apply(Op::Command { id: 2, command }).unwrap();
+        page.c.set_viewport(size_pt(250.0, 480.0));
+        let batch = page.c.commit().unwrap();
+        page.apply(&batch);
+        assert_eq!(page.y, 700.0, "{culling} {:?}", page.sent);
+    }
+}
+
+/// A view the user flung to its end, whose layout did not change since, ends
+/// up at its end.
+#[test]
+fn a_scroll_view_pinned_to_its_end_stays_there() {
+    for scale in [0.8, 1.25] {
+        let mut page = ZoomedPage::new(false, 0.0);
+        page.y = page.content - 480.0;
+        page.report();
+        page.settle();
+        page.zoom(scale);
+        assert_eq!(page.y, page.content - 480.0, "{scale} {:?}", page.sent);
+    }
+}
+
+/// The End key pressed in the turn wins over the offset the view keeps, and
+/// over an earlier scroll of the app's when the layout moves the end.
+#[test]
+fn the_end_key_wins_over_a_kept_offset() {
+    for zoom in [true, false] {
+        let mut page = ZoomedPage::new(false, 1000.0);
+        desktop_keys(&mut page.c, false);
+        if zoom {
+            page.c.key_scrolled(2, KeyMove::End);
+            page.c.set_ui_scale(1.25);
+            page.c.set_viewport(size_pt(320.0, 480.0) / 1.25);
+        } else {
+            let (x, y, animated) = (px(0.0), px(700.0), false);
+            let command = Command::ScrollTo { x, y, animated };
+            page.c.apply(Op::Command { id: 2, command }).unwrap();
+            page.c.key_scrolled(2, KeyMove::End);
+            page.c.set_viewport(size_pt(250.0, 480.0));
+        }
+        page.settle();
+        assert_eq!(page.y, page.content - 480.0, "{zoom} {:?}", page.sent);
+    }
+}
+
+/// A view at its start for the first change of a turn, which the user
+/// scrolled before the second, keeps where that took it.
+#[test]
+fn a_scroll_between_changes_of_one_turn_is_kept() {
+    let mut page = ZoomedPage::new(false, 0.0);
+    page.c.set_ui_scale(1.25);
+    page.c.set_viewport(size_pt(320.0, 480.0) / 1.25);
+    page.y = 125.0;
+    page.report();
+    page.c.set_ui_scale(1.5);
+    page.c.set_viewport(size_pt(320.0, 480.0) / 1.5);
+    page.settle();
+    assert_eq!(page.y, 150.0, "{:?}", page.sent);
+}
+
+thread_local! {
+    static NARROW: std::cell::Cell<Option<Signal<bool>>> = const { std::cell::Cell::new(None) };
+}
+
+/// A page whose scroll view goes when it is narrow.
+#[component]
+fn Responsive() -> impl IntoElement {
+    let narrow = signal(false);
+    NARROW.with(|n| n.set(Some(narrow)));
+    dynamic(move || {
+        let page = view();
+        if narrow.get() {
+            return page;
+        }
+        page.child(
+            scroll()
+                .h(px(100.0))
+                .child(view().h(px(300.0)))
+                .child(view().h(px(3000.0))),
+        )
+    })
+}
+
+/// The view can go in the commit after the change itself, as at a
+/// breakpoint of the app's.
+#[test]
+fn a_scroll_view_the_commit_drops_gets_no_scroll() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<Responsive>(|| ()));
+    let batch = c.commit().unwrap();
+    let id = (batch.items.iter())
+        .find_map(|i| match i {
+            MountItem::ScrollContent { id, .. } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    c.set_scroll_offset(id, point(px(0.0), px(500.0)), 0);
+    c.commit();
+    let _entered = c.components.runtime.enter();
+    c.set_ui_scale(1.25);
+    NARROW.with(std::cell::Cell::get).unwrap().set(true);
+    let batch = c.commit().unwrap();
+    assert!(c.key(id).is_err());
+    let scrolls = |i: &MountItem| matches!(i, MountItem::Command { .. });
+    assert!(!batch.items.iter().any(scrolls), "{:?}", batch.items);
+}
+
+/// The row a scroll view showed can go in the turn that changes the scale:
+/// the view keeps its offset.
+#[test]
+fn a_scroll_view_keeps_its_offset_when_its_row_goes() {
+    let mut page = ZoomedPage::new(false, 1000.0);
+    let (row, _) = page.shown();
+    page.c.set_ui_scale(1.25);
+    let gone = Op::Remove {
+        parent: 3,
+        child: 10 + row * 2,
+    };
+    page.c.apply(gone).unwrap();
+    page.settle();
+    assert_eq!(page.y, 1250.0);
+}
+
+/// A scroll command of the app's in the turn that changes the scale comes
+/// after the one that keeps the offset, so it is where the view ends up.
+#[test]
+fn a_scroll_command_wins_over_keeping_the_offset() {
+    let mut c = approx();
+    apply(&mut c, scene());
+    c.commit().unwrap();
+    c.set_scroll_offset(6, point(px(0.0), px(200.0)), u32::MAX);
+    c.commit();
+    c.apply(Op::Command {
+        id: 6,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(80.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.set_ui_scale(1.25);
+    let batch = c.commit().unwrap();
+    let scrolled: Vec<_> = (batch.items.iter())
+        .filter_map(|i| match i {
+            MountItem::Command {
+                id: 6,
+                command: Command::ScrollTo { y, .. },
+            } => Some(*y),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scrolled.last(), Some(&px(100.0)), "{scrolled:?}");
+}
+
 #[test]
 fn animated_lengths_are_bound_through_a_scaled_node() {
     let mut c = core();
@@ -520,6 +1212,269 @@ fn events_come_back_in_the_apps_points() {
     assert_eq!(fields[0].1, PayloadValue::Point(point(px(10.0), px(20.0))));
     assert_eq!(fields[1].1, PayloadValue::Size(size_pt(100.0, 50.0)));
     assert_eq!(fields[2].1, PayloadValue::Number(3.0));
+
+    // The room the window's buttons take in the app's own title bar.
+    let mut payload = EventPayload::Window(Box::new(crate::desktop::WindowEvent::TitleBar(
+        crate::geometry::Edges {
+            top: px(50.0),
+            left: px(75.0),
+            ..Default::default()
+        },
+    )));
+    payload.unscale(1.25);
+    assert!(matches!(
+        &payload,
+        EventPayload::Window(event) if matches!(
+            **event,
+            crate::desktop::WindowEvent::TitleBar(area)
+                if area.top == px(40.0) && area.left == px(60.0)
+        )
+    ));
+}
+
+/// The height a window that fits its content's height asks for, the
+/// content `content` points tall at UI scale `scale` ([`Core::fit_window`]).
+fn fitted_height(content: f32, scale: f32) -> Option<f32> {
+    use StyleValue::{Number, Str};
+
+    use crate::desktop::{
+        DesktopCommand, OpenWindow, SizeToContent, WindowAttributes, WindowRequest,
+    };
+
+    let mut c = approx();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    if scale != 1.0 {
+        c.set_ui_scale(scale);
+    }
+    let mut open = OpenWindow {
+        implicit: true,
+        ..OpenWindow::default()
+    };
+    open.options.id = "main".into();
+    open.options.default_size = Some(size_pt(600.0, 300.0));
+    open.options.attributes = WindowAttributes {
+        size_to_content: Some(SizeToContent::Height),
+        ..Default::default()
+    };
+    add(&mut c, 2, Tag::Modal, ROOT_ID, &[]);
+    add(
+        &mut c,
+        3,
+        Tag::View,
+        2,
+        &[("width", Str("100%")), ("height", Number(content))],
+    );
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 2,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        }],
+    );
+    let batch = c.commit()?;
+    batch.items.iter().find_map(|item| match item {
+        MountItem::Command {
+            id: 2,
+            command: Command::Desktop(command),
+        } => match &**command {
+            DesktopCommand::Request(WindowRequest::SetContentSize { height, .. }) => {
+                height.map(|h| h.0)
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// A window fits whole points of the screen that hold its content, rounded
+/// once after the scale and without the error of `f32`; at 1.0 as before.
+#[test]
+fn a_fitted_window_is_whole_points_of_its_content_rounded_once() {
+    // Rounded before the scale too, it would be 52.
+    assert_eq!(fitted_height(25.1, 2.0), Some(51.0));
+    // `30.000002` in `f32`.
+    assert_eq!(fitted_height(25.0, 1.2), Some(30.0));
+    assert_eq!(fitted_height(25.1, 1.2), Some(31.0));
+    assert_eq!(fitted_height(100.0, 1.5), Some(150.0));
+    assert_eq!(fitted_height(25.1, 1.0), Some(26.0));
+    assert_eq!(fitted_height(25.0, 1.0), Some(25.0));
+}
+
+/// A window backend (a host's own windows, a test's fake) gets a window's
+/// commands without the batch, which is converted as a whole: they are
+/// converted on their way to it.
+#[test]
+fn a_window_backend_gets_the_bar_in_the_screens_points() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::desktop::{
+        DesktopCommand, OpenWindow, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowBackend,
+    };
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<DesktopCommand>>);
+    impl WindowBackend for Recorder {
+        fn command(&self, _: NodeId, command: &DesktopCommand) {
+            self.0.lock().unwrap().push(command.clone());
+        }
+    }
+
+    let backend = Arc::new(Recorder::default());
+    let mut c = approx();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_window_backend(Some(backend.clone()));
+    c.set_ui_scale(1.5);
+    let bar = |height: f32, x: f32, y: f32| TitleBarOptions {
+        style: TitleBarStyle::Hidden,
+        height: Some(px(height)),
+        controls_offset: Some(point(px(x), px(y))),
+        ..Default::default()
+    };
+    let mut open = OpenWindow::default();
+    open.options.id = "panel".into();
+    open.options.default_size = Some(size_pt(400.0, 300.0));
+    open.options.attributes = WindowAttributes {
+        title_bar: Some(bar(40.0, 16.0, 12.0)),
+        ..Default::default()
+    };
+    add(&mut c, 2, Tag::Modal, ROOT_ID, &[]);
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 2,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        }],
+    );
+    let _ = c.commit();
+    let opened = backend
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|command| match command {
+            DesktopCommand::OpenWindow(open) => Some(open.options.attributes.title_bar),
+            _ => None,
+        });
+    assert_eq!(opened, Some(Some(bar(60.0, 24.0, 18.0))));
+
+    backend.0.lock().unwrap().clear();
+    c.set_ui_scale(2.0);
+    let _ = c.commit();
+    assert_eq!(
+        *backend.0.lock().unwrap(),
+        [DesktopCommand::SetAttributes(Box::new(WindowAttributes {
+            title_bar: Some(bar(80.0, 32.0, 24.0)),
+            ..Default::default()
+        }))]
+    );
+}
+
+/// A window's frame is in the screen's points at every scale; the bar the
+/// app draws in it and the content it fits are in the app's, and go out
+/// again when the scale changes.
+#[test]
+fn a_windows_own_bar_and_fitted_content_follow_the_scale() {
+    use StyleValue::{Number, Str};
+
+    use crate::desktop::{
+        DesktopCommand, OpenWindow, SizeToContent, TitleBarOptions, TitleBarStyle,
+        WindowAttributes, WindowRequest,
+    };
+
+    let mut c = approx();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_ui_scale(1.5);
+    let bar = |height: f32, x: f32, y: f32| TitleBarOptions {
+        style: TitleBarStyle::Hidden,
+        height: Some(px(height)),
+        controls_offset: Some(point(px(x), px(y))),
+        ..Default::default()
+    };
+    let min_size = Some(Some(size_pt(480.0, 200.0)));
+    let mut open = OpenWindow {
+        implicit: true,
+        ..OpenWindow::default()
+    };
+    open.options.id = "main".into();
+    open.options.default_size = Some(size_pt(600.0, 300.0));
+    open.options.attributes = WindowAttributes {
+        min_size,
+        size_to_content: Some(SizeToContent::Height),
+        title_bar: Some(bar(40.0, 16.0, 12.0)),
+        ..Default::default()
+    };
+    add(&mut c, 2, Tag::Modal, ROOT_ID, &[]);
+    add(
+        &mut c,
+        3,
+        Tag::View,
+        2,
+        &[("width", Str("100%")), ("height", Number(100.0))],
+    );
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 2,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        }],
+    );
+    let commands = |batch: &MountBatch| -> Vec<DesktopCommand> {
+        batch
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Command {
+                    id: 2,
+                    command: Command::Desktop(command),
+                } => Some((**command).clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let fitted = |height: f32| {
+        DesktopCommand::Request(WindowRequest::SetContentSize {
+            width: None,
+            height: Some(px(height)),
+        })
+    };
+
+    let batch = c.commit().unwrap();
+    let sent = commands(&batch);
+    let opened = sent.iter().find_map(|command| match command {
+        DesktopCommand::OpenWindow(open) => Some(&open.options),
+        _ => None,
+    });
+    let options = opened.expect("the window opens");
+    assert_eq!(options.default_size, Some(size_pt(600.0, 300.0)));
+    assert_eq!(options.attributes.min_size, min_size);
+    assert_eq!(options.attributes.title_bar, Some(bar(60.0, 24.0, 18.0)));
+    assert!(sent.contains(&fitted(150.0)), "{sent:?}");
+    // Laid out as wide as it opens, before the platform reports its size.
+    assert_eq!(frame_of(&batch, 3).map(|f| f.size.width), Some(px(600.0)));
+
+    c.set_ui_scale(2.0);
+    let batch = c.commit().unwrap();
+    let sent = commands(&batch);
+    assert_eq!(
+        sent,
+        [
+            DesktopCommand::SetAttributes(Box::new(WindowAttributes {
+                title_bar: Some(bar(80.0, 32.0, 24.0)),
+                ..Default::default()
+            })),
+            fitted(200.0),
+        ]
+    );
+    assert_eq!(frame_of(&batch, 3).map(|f| f.size.width), Some(px(600.0)));
 }
 
 #[test]

@@ -7,6 +7,10 @@
 //! (423 views took one 87 ms frame on macOS). Lists pace their overscan
 //! cells already ([`Core::take_paced_list_binds`]), one cell at a time;
 //! this paces the views inside them, and the content of scroll views.
+//! A list's sight includes one step of its scroll lookahead
+//! (`ListState::sight_span`, matching scroll views' `SIGHT_STEPS`) on turns
+//! that scrolled, so views entering on the next frame materialize with their
+//! cells while further-ahead views pace nearest-first within `PACE_VIEWS`.
 //!
 //! Once a turn has made [`PACE_AFTER`] views, a view about to be made
 //! under a scroll view or a list cell waits instead, culled as content
@@ -46,7 +50,7 @@
 
 use std::time::Duration;
 
-use super::{Core, Key, Kind, NO_KEY};
+use super::{Core, Key, Kind, NO_KEY, prop_bit};
 use crate::{text::TextEngine, time::Instant};
 
 /// Views a turn makes before views out of sight start to wait.
@@ -95,15 +99,24 @@ pub(super) struct Pace {
     started: Option<Instant>,
     /// The engine says when a turn begins ([`Core::begin_mount_turn`]):
     /// otherwise each commit is one.
-    in_turn: bool,
+    pub(super) in_turn: bool,
     /// Every view about to be made waits (while [`Core::sync_paced`]
     /// makes one: its children are ranked on their own).
     holding: bool,
     /// Waiting views whose parent is made (by key; their ids tell a slot
     /// taken by another node).
     pub(super) waiting: Vec<(Key, crate::NodeId)>,
+    /// Views that waited in a made parent when a view around it was taken
+    /// out of the tree (a page kept to be shown elsewhere): they wait again
+    /// once a view around them that is marked `prop_bit::WAITS_APART` is
+    /// put in the tree ([`Pace::rejoin`]). A list for each commit that found
+    /// some out.
+    pub(super) apart: Vec<Vec<(Key, crate::NodeId)>>,
     /// Content culling left views it would have made for the budget.
     pub(super) culled_waiting: bool,
+    /// Monotonic turn counter; lists only widen `Core::sight` on active
+    /// scroll turns (`turn <= ListState::sight_until`).
+    pub(super) turn: u64,
 }
 
 impl Default for Pace {
@@ -117,12 +130,29 @@ impl Default for Pace {
             in_turn: false,
             holding: false,
             waiting: Vec::new(),
+            apart: Vec::new(),
             culled_waiting: false,
+            turn: 1,
         }
     }
 }
 
 impl Pace {
+    /// The views kept apart wait again: a view around some of them was put
+    /// in the tree, and nothing else would make those, as their own parents
+    /// are not made anew. [`Core::sync_paced`] keeps the ones still out of
+    /// the tree apart again.
+    #[cold]
+    pub(super) fn rejoin(&mut self) {
+        for mut out in self.apart.drain(..) {
+            if self.waiting.is_empty() {
+                self.waiting = out;
+            } else {
+                self.waiting.append(&mut out);
+            }
+        }
+    }
+
     /// Whether the turn may make another waiting view out of sight.
     fn left(&self) -> bool {
         self.paced < self.limit_views
@@ -135,6 +165,7 @@ impl<M: TextEngine> Core<M> {
     /// one budget of views. Without it, every commit is a turn.
     pub fn begin_mount_turn(&mut self) {
         self.pace.in_turn = true;
+        self.pace.turn += 1;
         self.reset_pace();
         self.reset_list_motion();
     }
@@ -255,7 +286,10 @@ impl<M: TextEngine> Core<M> {
     /// that cannot be told (it is empty, or a zoom or a transform of no
     /// known reach is between it and the viewport), so it is made now; the
     /// most when it has no frame (not laid out). A transform whose reach is
-    /// known (`Core::reach_of`) widens its rectangle by as much.
+    /// known (`Core::reach_of`) widens its rectangle by as much. On turns
+    /// that scrolled, a list's sight widens by one step ahead in the scroll
+    /// direction (`ListState::sight_span`, matching scroll views'
+    /// `SIGHT_STEPS`); idle lists use their viewport alone.
     fn sight(&self, key: Key) -> f32 {
         let node = &self.nodes[key as usize];
         let f = node.frame;
@@ -270,7 +304,7 @@ impl<M: TextEngine> Core<M> {
             return 0.0;
         }
         // Widened by how far its transform may move it (`Core::reach_of`).
-        let Some((rx, ry)) = self.reach_of(key) else {
+        let Some((rx, ry)) = self.reach_of_called(key) else {
             return 0.0;
         };
         let mut r = (x - rx, y - ry, x + w + rx, y + h + ry);
@@ -279,7 +313,7 @@ impl<M: TextEngine> Core<M> {
         while k != NO_KEY {
             let n = &self.nodes[k as usize];
             let f = n.frame;
-            let moves = self.reach_of(k);
+            let moves = self.reach_of_called(k);
             if !n.created
                 || !(f.origin.x.0.is_finite() && f.origin.y.0.is_finite())
                 || moves.is_none()
@@ -291,14 +325,23 @@ impl<M: TextEngine> Core<M> {
             let (w, h) = (f.size.width.0, f.size.height.0);
             let (mut ox, mut oy) = (0.0, 0.0);
             if let Some(list) = n.list.as_ref().filter(|l| !l.parent) {
-                // A list's cells are placed in its content.
+                // A list's cells are placed in its content; on a turn that
+                // scrolled, one step ahead counts as in sight (matching
+                // `Kind::Scroll`'s `SIGHT_STEPS`), while idle lists use
+                // their viewport alone so views out of sight obey `PACE_VIEWS`.
                 let inf = f32::INFINITY;
+                let vp = if list.horizontal { w } else { h };
+                let (start, end) = if self.pace.turn <= list.sight_until {
+                    list.sight_span(vp)
+                } else {
+                    (list.offset, list.offset + vp)
+                };
                 let view = if list.horizontal {
                     ox = list.offset;
-                    (list.offset, -inf, list.offset + w, inf)
+                    (start, -inf, end, inf)
                 } else {
                     oy = list.offset;
-                    (-inf, list.offset, inf, list.offset + h)
+                    (-inf, start, inf, end)
                 };
                 far = far.max(gap(r, view));
             } else if n.kind == Kind::Scroll {
@@ -328,36 +371,123 @@ impl<M: TextEngine> Core<M> {
         far
     }
 
+    /// Whether view `key` (still `id`'s) waits to be made in a made parent.
+    fn waits(&self, key: Key, id: crate::NodeId) -> bool {
+        self.nodes.get(key as usize).is_some_and(|node| {
+            node.id == id
+                && !node.created
+                && node.culled
+                && node.layout.is_some()
+                && self
+                    .nodes
+                    .get(node.parent as usize)
+                    .is_some_and(|parent| parent.created)
+        })
+    }
+
+    /// Marks `key`, which is not in the tree, and the views around it, for
+    /// [`Pace::rejoin`] once one is put back: putting any other view in the
+    /// tree costs nothing for them.
+    #[cold]
+    fn mark_apart(&mut self, mut key: Key) {
+        while key != NO_KEY {
+            let node = &mut self.nodes[key as usize];
+            node.prop_bits |= prop_bit::WAITS_APART;
+            key = node.parent;
+        }
+    }
+
+    /// The views kept apart wait again if marked `key` is in the tree now.
+    /// Put in a view that is out itself, it leaves the mark to the views
+    /// around it: they bring them back.
+    #[cold]
+    pub(super) fn rejoin_paced(&mut self, key: Key) {
+        let (mut k, mut top) = (key, key);
+        while k != NO_KEY {
+            let node = &mut self.nodes[k as usize];
+            node.prop_bits |= prop_bit::WAITS_APART;
+            top = k;
+            k = node.parent;
+        }
+        if top == self.root {
+            // Those apart all wait again: what is still out is marked anew.
+            let mut k = key;
+            while k != NO_KEY {
+                let node = &mut self.nodes[k as usize];
+                node.prop_bits &= !prop_bit::WAITS_APART;
+                k = node.parent;
+            }
+            self.pace.rejoin();
+        }
+    }
+
+    /// Keeps `out`, views that wait in a part of the tree that was taken
+    /// out, for [`Pace::rejoin`]. The lists of parts released since go: only
+    /// one whose first view is released is looked through, so of a part kept
+    /// out one view is looked at, however many wait in it.
+    fn wait_apart(&mut self, mut out: Vec<(Key, crate::NodeId)>) {
+        let nodes = &self.nodes;
+        let lives = |&(key, id): &(Key, crate::NodeId)| {
+            nodes.get(key as usize).is_some_and(|node| node.id == id)
+        };
+        self.pace.apart.retain_mut(|list| {
+            if !list.first().is_some_and(lives) {
+                list.retain(lives);
+            }
+            !list.is_empty()
+        });
+        // It may be kept for long, and grew with all that waited.
+        if out.len() < out.capacity() / 2 {
+            out.shrink_to_fit();
+        }
+        self.pace.apart.push(out);
+    }
+
     /// Makes the waiting views that show, down to their leaves, then as
     /// many of the others as the budget allows, nearest first; whether it
     /// made any (their styles, texts and images go out in another round).
+    /// Not inlined: commits in which none wait stay as short.
+    #[inline(never)]
     pub(super) fn sync_paced(&mut self) -> bool {
         let mut made = false;
         let mut ranked: Vec<(f32, Key)> = Vec::new();
         loop {
-            let waiting = std::mem::take(&mut self.pace.waiting);
+            let mut waiting = std::mem::take(&mut self.pace.waiting);
             if waiting.is_empty() {
                 break;
             }
             ranked.clear();
-            for (key, id) in waiting {
-                let Some(node) = self.nodes.get(key as usize) else {
-                    continue;
-                };
+            // The first `out` of `waiting` are those out of the tree.
+            let mut out = 0;
+            // Siblings follow one another, and so do the cells of a list:
+            // what is around them is looked up once.
+            let (mut parent, mut around, mut inside) = (NO_KEY, NO_KEY, false);
+            for at in 0..waiting.len() {
+                let (key, id) = waiting[at];
                 // Made by now, gone, or its parent given up (its parent
                 // holds it back again when it is made). Taken out of its
                 // parent, or its parent released, it has none: it waits
                 // again when it is inserted somewhere.
-                if node.id != id
-                    || node.created
-                    || !node.culled
-                    || node.layout.is_none()
-                    || !self
-                        .nodes
-                        .get(node.parent as usize)
-                        .is_some_and(|parent| parent.created)
-                    || !self.in_tree(key)
-                {
+                if !self.waits(key, id) {
+                    continue;
+                }
+                let of = self.nodes[key as usize].parent;
+                if of != parent {
+                    parent = of;
+                    let of = self.nodes[parent as usize].parent;
+                    if of == NO_KEY || of != around {
+                        around = of;
+                        inside = self.in_tree(parent);
+                        if !inside {
+                            self.mark_apart(parent);
+                        }
+                    } else if !inside {
+                        self.nodes[parent as usize].prop_bits |= prop_bit::WAITS_APART;
+                    }
+                }
+                if !inside {
+                    waiting[out] = (key, id);
+                    out += 1;
                     continue;
                 }
                 let far = if self.culls_content {
@@ -366,6 +496,12 @@ impl<M: TextEngine> Core<M> {
                     0.0
                 };
                 ranked.push((far, key));
+            }
+            if out > 0 {
+                waiting.truncate(out);
+                self.wait_apart(waiting);
+            } else {
+                drop(waiting);
             }
             if ranked.is_empty() {
                 break;
@@ -393,6 +529,13 @@ impl<M: TextEngine> Core<M> {
                         self.pace.waiting.push((key, id));
                         continue;
                     }
+                }
+                // It waited twice (held back again as it was moved): one
+                // insert is all it gets, and one view of the budget.
+                if self.nodes[key as usize].created {
+                    continue;
+                }
+                if far > 0.0 {
                     self.pace.paced += 1;
                 }
                 // One view: its children wait, ranked in the next pass.

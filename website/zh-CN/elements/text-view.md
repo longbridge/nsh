@@ -256,7 +256,7 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 `searchMatches` 把文档纯文本中的若干范围显示为搜索结果，就像查找栏显示匹配项那样：在字形后面绘制背景（`searchMatch` 部件，半透明琥珀色），`currentSearchMatch` 后面的背景更醒目（`currentSearchMatch` 部件）。文字保持原有样式（加粗、链接、行内代码），跨行的匹配会在每一行上绘制，并且不会重新排版：修改范围或当前匹配项只会重绘匹配项。在其上选择、复制和点击链接都与其他地方一样。ref 的 `revealRange(range)` 会滚动周围的滚动视图，让包含纯文本中某个范围（传入当前匹配项的范围）的段落显示在中间。
 
-范围是 `TextView.plainText(document)` 中以 UTF-16 码元计的偏移量，也就是 JS 字符串的索引方式，因此普通 `indexOf` 循环得到的匹配可以直接传入。由两个码元组成的 emoji 等字符不会被拆开：切到它的范围会包含整个字符。代码块、公式、图片和自定义节点中的范围计入偏移量但不会绘制。范围属于传入时的文本：文本变化后，这些范围不再显示，直到传入新的范围。
+范围是 `TextView.plainText(document)` 中以 UTF-16 码元计的偏移量，也就是 JS 字符串的索引方式，因此普通 `indexOf` 循环得到的匹配可以直接传入。由两个码元组成的 emoji 等字符不会被拆开：切到它的范围会包含整个字符。代码块、公式和图片中的范围计入偏移量但不会绘制。自定义节点按内容显示时，其中的范围照常绘制；设置了 `renderCustom` 或 Markdown 插件时，节点可能以别的样子显示，其中的范围只计入偏移量。范围属于传入时的文本：文本变化后，这些范围不再显示，直到传入新的范围。
 
 ```tsx
 const text = TextView.plainText(TextView.parse(reply));
@@ -323,7 +323,7 @@ fn reply(text: Signal<SharedString>, done: Signal<bool>) -> impl IntoElement {
 
 ## 链接
 
-链接是[可点击的片段](./text.md#链接)。点击链接会以 `{ url }` 调用 `onLinkPress`；打开什么由应用决定（应用自己的页面、[`WebView`](./web-view.md)、滚动到某个标题）。标题带有锚点（GitHub 的规则：`## Getting started` 是 `#getting-started`），因此指向 `#getting-started` 的链接会以这个字符串到达，脚注引用则以 `#footnote-<label>` 到达。在 Windows、Android、终端和浏览器里，Tab 依次到达每个链接和脚注引用，Return 按下获得焦点的那一个：`onLinkPress` 收到它，与收到点击一样。事件还带有按下时按住的修饰键（`modifiers`，与点击事件的相同），应用可以把按住 Command（macOS 以外是 Control）的点击交给浏览器，普通点击自己处理；键盘或辅助技术触发的按下不带修饰键。
+链接是[可点击的片段](./text.md#链接)。点击链接会以 `{ url }` 调用 `onLinkPress`；打开什么由应用决定（应用自己的页面、[`WebView`](./web-view.md)、滚动到某个标题）。标题带有锚点（GitHub 的规则：`## Getting started` 是 `#getting-started`），因此指向 `#getting-started` 的链接会以这个字符串到达，脚注引用则以 `#footnote-<label>` 到达。在 macOS、Windows、Android、终端和浏览器里，Tab 依次到达每个链接和脚注引用，Return 按下获得焦点的那一个：`onLinkPress` 收到它，与收到点击一样。事件还带有按下时按住的修饰键（`modifiers`，与点击事件的相同），应用可以把按住 Command（macOS 以外是 Control）的点击交给浏览器，普通点击自己处理；键盘或辅助技术触发的按下不带修饰键。
 
 ```tsx tabs
 <TextView
@@ -408,7 +408,46 @@ text_view()
     })
 ```
 
-默认只有链接的两项，因此在链接之外右键点击仍显示平台自己的菜单（有选区时为 Copy 和 Select All）。`contextMenu={[]}` 把所有右键点击都交给平台。链接之外的文字是否监听右键（应用的项或 `copy` 会让它监听）在视图创建时读取；菜单项本身会跟随变化。菜单是系统菜单（`nsh/desktop` 的 `Menu.popup`），外观与各桌面平台的菜单一致。在 Web 上，指向网页的链接是 `<a href>`，由浏览器显示它自己的链接菜单。在 iOS 和 Android 上，长按仍保留平台自己的文字手势。
+默认只有链接的两项，因此在链接之外右键点击仍显示平台自己的菜单（有选区时为 Copy 和 Select All）。`contextMenu={[]}` 把所有右键点击都交给平台。链接之外的文字是否监听右键（应用的项或 `copy` 会让它监听）在视图创建时读取；菜单项本身会跟随变化。菜单是系统菜单（`nsh/desktop` 的 `Menu.popup`），外观与各桌面平台的菜单一致。在 Web 上，指向网页的链接是 `<a href>`，由浏览器显示它自己的链接菜单。
+
+### 链接的菜单
+
+在 iOS 和 Android 上，长按链接或链接图片会打开系统的 context menu，包含 **Open Link** 和 **Copy Link**，不再选中链接的文字。在 iOS 上被抬起的是链接本身，不会加载网页；菜单标题是链接的 scheme、主机和端口。长按其他位置仍然选择文字。
+
+`linkMenus` 为链接设置应用自己的菜单，在这两个平台和桌面平台（右键点击）上都有效。它接受与 [`ContextMenu` 的 `items`](./menu.md) 相同的项：id、文字、图标、子菜单和分组。id 为 `openLink` 和 `copyLink` 的项会打开和复制链接，每次选择都会通过 `onContextMenuSelect` 报告 `id` 和链接的 `url`。
+
+```tsx tabs
+<TextView
+  markdown={reply}
+  linkMenus={[
+    { id: "openLink", label: "Open Link", icon: "safari" },
+    { id: "copyLink", label: "Copy Link", icon: "doc.on.doc" },
+    { id: "share", label: "Share…", icon: "square.and.arrow.up" },
+  ]}
+  onContextMenuSelect={({ id, url }) => {
+    if (id === "share") shareLink(url);
+  }}
+/>
+```
+
+```rust tabs
+use nsh_base::{MenuButtonItem, TextViewContextMenuSelectEvent, text_view};
+
+text_view()
+    .markdown(reply)
+    .link_menus(Some(vec![
+        MenuButtonItem::new("openLink", "Open Link").icon("safari"),
+        MenuButtonItem::new("copyLink", "Copy Link").icon("doc.on.doc"),
+        MenuButtonItem::new("share", "Share…").icon("square.and.arrow.up"),
+    ]))
+    .on_context_menu_select(|e: &TextViewContextMenuSelectEvent| {
+        if e.id == "share" {
+            share_link(e.url.clone());
+        }
+    })
+```
+
+`linkMenus={[]}` 表示链接没有菜单：长按链接会选中它的文字。不设 `linkMenus` 时，右键点击链接显示 `contextMenu` 中适用于链接的项；iOS 和 Android 不使用 `contextMenu`。
 
 <a id="render-functions"></a>
 
@@ -876,6 +915,7 @@ impl Abbreviations {
 | `currentSearchMatch` | `.current_search_match(..)` | `number \| null` | `null` | `searchMatches` 中哪一项（从 0 开始）是当前匹配项，绘制得更醒目。 |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | 按下链接时的行为：报告它（`onLinkPress`），设为 `"open"` 时还会在应用之外打开指向其他网站或应用的链接（[链接](#链接)）。 |
 | `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]`（`{ id, label?, linkSchemes? }`） | `[{ id: "openLink" }, { id: "copyLink" }]` | 桌面平台上右键点击打开的菜单项：内置的 `openLink`、`copyLink`（在链接上）和 `copy`，以及应用自己的项（[右键菜单](#右键菜单)）。 |
+| `linkMenus` | `.link_menus(..)` | `MenuButtonItem[]` | Open Link 和 Copy Link | 链接的菜单项，与 `ContextMenu` 的 `items` 相同：在 iOS 和 Android 上长按、在桌面平台上右键点击链接时打开（[链接的菜单](#链接的菜单)）。 |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | 代码块显示其水平滚动指示器。 |
 | `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | 在终端里，代码块在代码上方标出它的语言。应用在视图外自己画了写有语言的表头时关掉它；代码仍按语言高亮。 |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | 表格显示其水平滚动指示器。 |

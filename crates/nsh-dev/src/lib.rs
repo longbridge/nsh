@@ -17,6 +17,8 @@ pub mod protocol;
 mod attach;
 #[cfg(feature = "client")]
 mod client;
+#[cfg(feature = "server")]
+mod host_token;
 #[cfg(feature = "client")]
 #[doc(hidden)]
 pub mod logging;

@@ -53,7 +53,7 @@ use nsh_core::{
         DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowControl,
         WindowKind, WindowRequest, menu_icon,
     },
-    geometry::{Edges, Points},
+    geometry::{Edges, Point, Points},
 };
 use windows::{
     Win32::{
@@ -103,6 +103,10 @@ const DEFAULT_CAPTION_HEIGHT: f32 = 32.0;
 
 /// A caption button's width, in points.
 const BUTTON_WIDTH: f32 = 46.0;
+
+/// The least height `titleBar.controlsOffset` leaves the caption buttons, in
+/// points: enough to see and to hit.
+const MIN_BUTTON_HEIGHT: f32 = 24.0;
 
 /// The undocumented messages that draw the menu bar (uxtheme's
 /// "UAH" menus): the whole bar, then each item.
@@ -370,11 +374,19 @@ fn caption_height(hwnd: HWND) -> f32 {
 /// same inset below it), so the hover fill stays inside an app's inset
 /// header; else it fills the bar in the window's corner, as Windows' own.
 fn caption_band(hwnd: HWND) -> (f32, f32, f32) {
-    let height = caption_height(hwnd);
     let offset = crate::window::shell(hwnd).and_then(|s| s.attrs().title_bar.controls_offset);
+    band(caption_height(hwnd), offset)
+}
+
+/// [`caption_band`] in a bar `height` points tall. `y` stops where the
+/// buttons are [`MIN_BUTTON_HEIGHT`] tall (a shorter bar's own height): one
+/// that centers macOS's traffic lights (23 in a bar of 52) would leave a
+/// strip of 6 points.
+fn band(height: f32, offset: Option<Point<Points>>) -> (f32, f32, f32) {
     match offset {
         Some(p) => {
-            let top = p.y.0.clamp(0.0, height / 2.0);
+            let most = ((height - MIN_BUTTON_HEIGHT) / 2.0).max(0.0);
+            let top = p.y.0.clamp(0.0, most);
             (top, height - top, p.x.0.max(0.0))
         }
         None => (0.0, height, 0.0),
@@ -499,6 +511,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     match command {
         DesktopCommand::SetAttributes(diff) => crate::shell::apply(surface, hwnd, diff),
         DesktopCommand::Request(request) => {
+            if surface.hidden_host.get() && !matches!(request, WindowRequest::Close) {
+                return;
+            }
             if crate::app_window::deferred(surface, ROOT_ID, hwnd, request) {
                 return;
             }
@@ -1170,7 +1185,7 @@ pub(crate) fn invisible_frame(hwnd: HWND) -> crate::window_state::Margins {
 
 /// The visible border the system draws along a window's top edge, in
 /// pixels (Windows 11; 0 where there is none).
-fn top_border(hwnd: HWND) -> i32 {
+pub(crate) fn top_border(hwnd: HWND) -> i32 {
     use windows::Win32::Graphics::Dwm::{
         DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute,
     };
@@ -2208,7 +2223,8 @@ pub(crate) fn press_close_button(hwnd: HWND) -> Result<(), String> {
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
             let scale = crate::window::dpi(hwnd) as f32 / 96.0;
-            p.x = client.right - (BUTTON_WIDTH * scale / 2.0) as i32;
+            let right = caption_band(hwnd).2;
+            p.x = client.right - ((right + BUTTON_WIDTH / 2.0) * scale) as i32;
             p.y = (caption_height(hwnd) * scale / 2.0) as i32;
             let _ = ClientToScreen(hwnd, &mut p);
         } else {
@@ -2366,7 +2382,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
             };
             match code {
                 HTMINBUTTON => {
-                    let y = snap(caption / 2.0);
+                    let y = snap(band_top + caption / 2.0);
                     line((left, y), (right + px, y));
                 }
                 HTMAXBUTTON if zoomed(hwnd) => {
@@ -2684,7 +2700,7 @@ fn load_icons(
     bitmaps: &Rc<RefCell<IconBitmaps>>,
 ) -> Vec<crate::image::Load> {
     let (side, scale) = icon_size(hwnd);
-    let dark = crate::system::dark(surface);
+    let dark = crate::shell::dark(surface, hwnd);
     pending
         .into_iter()
         .filter_map(|item| {
@@ -2804,12 +2820,12 @@ fn append(
 }
 
 /// Whether window `hwnd` shows the application menu as its menu bar: the
-/// surface's own top-level window and the app's normal windows (not its
-/// dialogs, panels, popups or overlays), unless the title bar is the app's
-/// or the window is in full screen.
+/// surface's own showable top-level window and the app's normal windows
+/// (not a hidden standalone host, dialogs, panels, popups or overlays),
+/// unless the title bar is the app's or the window is in full screen.
 fn shows_bar(surface: &Surface, hwnd: HWND) -> bool {
     let eligible = if hwnd == surface.hwnd() {
-        top_level(hwnd)
+        !surface.hidden_host.get() && top_level(hwnd)
     } else {
         crate::window::app_window_root(hwnd).is_some()
             && crate::window::shell(hwnd).is_some_and(|s| s.kind.get() == WindowKind::Normal)
@@ -3131,7 +3147,13 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         let loads = load_icons(surface, hwnd, icons, &bitmaps);
         surface.chrome.popup_icons.borrow_mut().clear();
         let p = popup_screen_point(surface, hwnd, at);
-        theme_menus(crate::system::dark(surface));
+        // The window it opens from, which may show a color scheme of its
+        // own; a tray's belongs to no window, but the app.
+        theme_menus(if tray {
+            crate::system::dark(surface)
+        } else {
+            crate::shell::dark(surface, hwnd)
+        });
         // The window must be in front for the menu to close when clicking
         // elsewhere; a background app's stays behind (the test agent closes
         // its menus itself).
@@ -3168,6 +3190,8 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         );
         surface.chrome.tracking_app_popup.set(false);
         surface.chrome.tracking_edit_menu.set(false);
+        // The process's menus are the app's again (the menu bars' menus).
+        theme_menus(crate::system::dark(surface));
         if tracks_tray && let Some(open) = surface.chrome.tray_menu.borrow_mut().take() {
             entries = open.entries;
         }
@@ -3324,6 +3348,18 @@ fn menu_bar_rect(hwnd: HWND) -> Option<RECT> {
     Some(r)
 }
 
+/// The menu loop of window `hwnd`'s bar starts or ends
+/// (`WM_ENTERMENULOOP`, `WM_EXITMENULOOP`): its menus show in the window's
+/// color scheme, which may be its own; then the app's again. The theme of
+/// menus is the process's, and a context menu sets its own ([`show_popup`]).
+pub(crate) fn menu_loop(surface: &Surface, hwnd: HWND, entering: bool) {
+    theme_menus(if entering {
+        crate::shell::dark(surface, hwnd)
+    } else {
+        crate::system::dark(surface)
+    });
+}
+
 /// The menu bar's messages in the dark theme (`WM_UAHDRAWMENU`,
 /// `WM_UAHDRAWMENUITEM`); `None` in the light theme, whose bar is the
 /// system's.
@@ -3333,7 +3369,7 @@ pub(crate) fn draw_menu_bar(
     msg: u32,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
-    if !crate::system::dark(surface) || !has_menu_bar(hwnd) {
+    if !crate::shell::dark(surface, hwnd) || !has_menu_bar(hwnd) {
         return None;
     }
     match msg {
@@ -3397,7 +3433,7 @@ pub(crate) fn draw_menu_bar(
 /// Paints over the light line the system draws under the menu bar (after
 /// `WM_NCPAINT` and `WM_NCACTIVATE`), in the dark theme.
 pub(crate) fn paint_menu_bar_line(surface: &Surface, hwnd: HWND) {
-    if !crate::system::dark(surface) || !has_menu_bar(hwnd) {
+    if !crate::shell::dark(surface, hwnd) || !has_menu_bar(hwnd) {
         return;
     }
     let Some(bar) = menu_bar_rect(hwnd) else {
@@ -3510,6 +3546,20 @@ mod tests {
         let mut ordinary = monitor;
         inset_edges(&mut ordinary, monitor, |_| false);
         assert_eq!(ordinary, monitor);
+    }
+
+    #[test]
+    fn a_controls_offset_leaves_the_caption_buttons_their_height() {
+        let at = |x, y| Some(Point::new(Points(x), Points(y)));
+        assert_eq!(band(48.0, None), (0.0, 48.0, 0.0));
+        // An inset header's.
+        assert_eq!(band(48.0, at(9.0, 9.0)), (9.0, 39.0, 9.0));
+        // The one that centers macOS's traffic lights.
+        assert_eq!(band(52.0, at(18.0, 23.0)), (14.0, 38.0, 18.0));
+        assert_eq!(band(40.0, at(0.0, 100.0)), (8.0, 32.0, 0.0));
+        // A bar shorter than that keeps its own height.
+        assert_eq!(band(20.0, at(4.0, 6.0)), (0.0, 20.0, 4.0));
+        assert_eq!(band(48.0, at(-4.0, -4.0)), (0.0, 48.0, 0.0));
     }
 
     #[test]
@@ -3762,6 +3812,7 @@ mod tests {
                 items: vec![tray_action(2, "Settings", None)],
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: false,
             },
         ];
@@ -3827,11 +3878,13 @@ mod tests {
                         items: vec![tray_action(1, "Save & Close", None)],
                         icon: None,
                         symbol: None,
+                        subtitle: None,
                         inline: false,
                     },
                     tray_action(2, "Cut & Paste", None),
                 ],
                 icon: None,
+                subtitle: None,
                 symbol: None,
                 inline: false,
             },
@@ -3877,6 +3930,7 @@ mod tests {
             items: vec![tray_action(4, "Open & Edit", None)],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         }];
         let mut bar_entries = Vec::new();

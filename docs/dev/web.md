@@ -198,6 +198,21 @@ failed assertion's message, which a panic's abort would otherwise lose:
 CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo test -p nsh-platform-web --target wasm32-wasip1 --lib -- --nocapture
 ```
 
+## nshs
+
+`nsh run | build | package --nshs --target web` type-checks the app with nshs before
+bundling it; the browser's engine still runs it, so there is no other runtime and no other `Player`. An app may then use
+what nshs's language adds to TypeScript (`{ [K in keyof point as …]: … }` as a value, `new Promise<T>()` with
+`fulfill` / `fail`, `reflect`): `nsh_nshs::check` gives back the modules that do as TypeScript with the same lines, and
+the bundler takes those in place of the files (`nsh_bundler::Checker`, `src/checked.rs`). They import a small module,
+`nshs/runtime`. Everything after that (JSX, tree shaking, chunks, hot reload) is the same; an app without any of it
+gives the same output as without `--nshs`.
+
+- The declarations are those the app has on the native nshs VM (`crates/nsh-nshs`), the UI sets' from the CLI's own
+  (`ui_sets()`), so an app is accepted or refused alike on both.
+- The dev server watches the files of types only, too. A type error shows as a build error and goes when it is fixed.
+- The checks nshs makes at run time are not there: a converted `any`, `JSON.parse<T>`, an index out of range.
+
 ## The CLI's web target
 
 `crates/nsh-cli/src/web.rs`. The CLI finds the runtimes as it finds the others (`runtime::web`, `WebKind::Browser` /
@@ -222,7 +237,7 @@ build to the same file) and takes `nsh.js` from the crate.
   (`appId`: the `nsh.json` id, the page's `app.id`; a Rust app's root carries its own), without `limits`: a published
   app runs on its own, with none (`sandbox.md`); an app whose capabilities restrict `network`
   gets a CSP `connect-src` meta with `'self'` and explicit HTTP / WebSocket scheme, host and port sources
-  (`web::connect_src`, joined in one meta with the `frame-src` of the web views' hosts, `web::page_policy`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
+  (`web::connect_src`, joined in one meta with the `img-src` / `media-src` of the same hosts, `web::media_src`, and the `frame-src` of the web views' hosts, `web::page_policy`; GET rules also admit their mapped `ws` / `wss` transport, and a host without a port uses
   `host:*`), as the browser follows redirects before NSH could check them. Relative URLs resolve against the page
   (`document.baseURI`, `nsh_set_base_url`) as it starts: the page's script resolves its `app` URLs (and the head's
   requests are keyed the same way), the `Player` its `assets`, `data` and `assetBase` and the app's relative
@@ -243,7 +258,7 @@ build to the same file) and takes `nsh.js` from the crate.
   (`web::publish_modules`), so the realm needs no import map (an inline script) unless the app imports a native
   module whole; the page's styles are a file and the runtime's are constructed sheets, for a strict `style-src`;
   the runtime's own images (`image_bytes`, `svgInColor`, `Clipboard.readImage`) are `blob:` / `data:` URLs, so the
-  policy `nsh package` prints adds `img-src 'self' blob: data:`;
+  policy `nsh package` prints adds `img-src 'self' blob: data:` (with the granted hosts, and a `media-src`, for an app that restricts `network`);
   transitive entry fonts load before startup and dynamic imports prepare the requested chunk's font dependencies.
   The browser loads static dependencies, module cycles and dynamic chunks itself. No bytecode or hardening
   bytecode ships in a browser package. An app with a Rust crate of
@@ -276,9 +291,9 @@ build to the same file) and takes `nsh.js` from the crate.
   animation runs (its `animating` answer adds the finite motion nsh.js drives itself, `Player.pageMoving`: an animated
   scroll, a glide, momentum or a snap, a zoom or a pull, a field's smooth scroll, a dialog's frames before it comes in,
   a shader transition, a finite CSS or Web Animations animation; never what a person holds or the app's own frame
-  loops), `testPage` what only the DOM knows (`getBoundingClientRect` in CSS pixels, the viewport, an input's value,
-  where a dialog's button is, where a text's characters are: each run knows its first character's offset). The input
-  itself is the browser's trusted input, sent by the CLI.
+  loops), `testPage` what only the DOM knows (`getBoundingClientRect` in CSS pixels, how far a scroll view can still
+  scroll, the viewport, an input's value, where a dialog's button is, where a text's characters are: each run knows
+  its first character's offset). The input itself is the browser's trusted input, sent by the CLI.
 
 ### Runtimes linked for each app
 
@@ -327,6 +342,14 @@ side module when only a lazy chunk imports named or default exports from it. `So
 module when the entry imports either from `nsh`, when any chunk takes `nsh` whole or uses a computed `import(name)`,
 or when the app imports one of its own Rust UI sets; split into a side module when only a lazy chunk imports them by
 name; and left out otherwise.
+
+Named actions (`nsh_core::actions`: the action keymap, its JSON and context parsers and the default tables of macOS and
+Windows) sit behind `nsh_feature_keymap`. `browser/keymap.js` keeps the `onAction` handlers and asks Rust for the rest
+through operations 452 to 456. The gate is linked when the code reads more of `keymap` than `bind` and `label`
+(`web::uses_actions`, from `NativeUse::members`), takes `nsh` whole or uses a computed `import(name)`, so an app with
+only `keymap.bind("mod+k", handler)` does not carry the tables. `keymap.bind("mod+k", "app::Search")` alone does not
+link it either, as nothing in such an app can handle the action; once any chunk uses actions, every chunk that imports
+`keymap` needs the gate, since it may bind what that chunk handles.
 
 Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the same way: linked when the entry uses images,
 pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime
@@ -762,8 +785,9 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   wheel's glide whose frames stopped ends where it was going (`scrollSmoothly`, then `onScrollEnd`). Browsers
   throttle a hidden page's timers (to about once a second, and less after minutes), which these ends can come as
   late as. Touch momentum, zoom and pull animations, which only input starts, go on when frames come back.
-- **Style transitions** are CSS transitions of the properties `TransitionProps` names (outline included); the
-  border overlay gets its own for border colors, widths and radii, since it draws the border. A text drawn in one
+- **Style transitions** are CSS transitions of the properties `TransitionProps` names (outline included), none for a
+  style without one, which ends one that runs; the border overlay gets its own for border colors, widths and radii,
+  since it draws the border. A text drawn in one
   color (`AttributedText::uniform_color`) has it on its element (`setTextColor`) and its runs' classes leave it out,
   so the runs `op_t` makes again inherit it and a change is a CSS transition of the element's `color`
   (`transition-colors`), from the color on screen; a text of several colors keeps them in its runs and changes at
@@ -885,6 +909,13 @@ frame (`placeCorners`). A view that clips with such corners is marked `nsh-curve
 backdrop filter `nsh-backdrop` (`op_s`, from its class's rule), and `.nsh-curve-clip:has(.nsh-backdrop)` takes
 circular corners of the radius (`--nsh-round`): Chromium shows no backdrop filter inside a clip with `corner-shape`
 corners (`pitfalls.md`, "Web, browsers").
+
+Under `prefers-reduced-transparency: reduce`, a view with a backdrop filter over a plain color of at least 40% opacity
+gets that color without its transparency as `--nsh-solid` and the `nsh-solid` class (`placeSolid`, updated from
+`op_s` and the media query's `change` listener; skipped while the setting is off), showing the solid color and no
+filter. A fainter color, a gradient, a mask or a filter without a color keeps its blur: made solid, it would hide the
+page or the text on it. A page-wide backdrop of at least 40%, such as `bg-black/50 backdrop-blur-sm` behind a dialog,
+does turn solid.
 
 A view whose styles keep changing (a style animated from JS: a new text each frame) would grow the sheet by a rule a
 frame. After 16 classes defined for one view (`OWN_RULES_AFTER`) its new styles go to rules of its own (`i<id>`,
@@ -1112,7 +1143,8 @@ browsers' touches into what phones report:
   `-selected`, `-checked`, `-busy`, `-expanded`, `-value*`, `-live`, `-hidden`, the hint as `aria-description`);
   `Command::Announce` writes into a polite live region and clears it 7 s later (`ANNOUNCE_CLEAR`), so the message
   does not stay in the accessibility tree; `Command::AccessibilityFocus` focuses the view.
-- **Going back** (`back`) is decided from what is mounted, as on Android and the desktops: a stack inside the newest
+- **Going back** (`back`) is decided from what is mounted, as on Android and the desktops: an overlay open in the newest
+  dialog hears it first (the dialog's `onBackPress`, which the core listens to meanwhile), else a stack inside the
   dialog pops, else the dialog gets the close attempt (`onCancel`, reason `"cancel"`) and closes natively when
   `closeOnEscape` (the default), reporting `onOpenChange({ open: false, reason: "cancel" })` and `onClose`; without a dialog the root's
   `onBackPress` hears it when the app listens, else the innermost stack's top page gets `onBackPress` when it listens
@@ -1193,7 +1225,8 @@ browsers' touches into what phones report:
   of the app's, or an overlay listening to `onCancel`) the app has one entry more, always the top one (pages and
   dialogs that come meanwhile go under it, with the address shown), so the browser's back reaches it
   as Android's back button does instead of leaving the page (a back none of them takes, with nothing to go back, lets
-  the browser go on, and the entry waits until the app listens again); entries the app takes away itself are gone back over with
+  the browser go on, and the entry waits until the app listens again); a dialog has one more above its own while an
+  overlay in it hears the back button (`backDepth`), so it keeps its own when the overlay takes a back; entries the app takes away itself are gone back over with
   `history.go`, whose `popstate` is ignored, and a back the app refuses gets its entry again; a new `run` goes back
   to the first entry. Those steps (`stepHistory`) wait while the page is leaving for another document, since a
   traversal asked for after that navigation started cancels it (a host page sends the page elsewhere as the app closes
@@ -1211,7 +1244,14 @@ browsers' touches into what phones report:
   is under it. Escape stays with it until it is gone.
   Entries carry the page load's id (`nshSession`): a reload keeps the earlier load's entries,
   which going back passes over (`history.back()` again) as if the app had been left from its first page. A reload, or a
-  return to the site from another document, keeps the browser's forward history. In an
+  return to the site from another document, keeps the browser's forward history: the first pages the app shows take the
+  earlier entries over (`takeEarlierEntries`). When they are fewer than the entry had (a dialog that does not open
+  again), or the app sets its root's address before it pushes its pages, the player goes back to the entry as deep as
+  what is shown, with the address shown, instead of leaving the earlier ones under new ones (`syncHistory`); pages that
+  come before it lands wait for it (`leavingEarlier`). A root alone at the entry's own address (a wide layout) keeps
+  the entry. Pages that come over it later take the earlier entries when they set an address, or when the root's entry
+  among them has the address shown (`earlierRootHere`, by the Navigation API; without it they get new entries). A press
+  or key before the pages show makes them a navigation of the user's, with new entries. In an
   iframe (the website's demos) the app pushes nothing: each entry would be one of the embedding page's history.
   Only shown stacks count, for the entries and for what going back acts on (`stackShown`: in the tree, visible, and
   laid out with a size, since `display: none`, a tab not selected, is laid out by the core at zero size, which
@@ -1520,6 +1560,13 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   platform module's `post` (`nsh-core` `runtime/host.rs`), which checks the name and grant in Rust and throws
   synchronously, then the core sends `Command::HostPost` (command `hostPost`) where the environment has a host;
   `nsh.js` `hostPost` hands it to the host's `post`, or its `call` without one, and drops the result and any failure.
+  `Command::OpenUrl` (command `openUrl`; the URL passed the check and the `openUrl` capability) goes to the host's
+  optional `openUrl(url)` first, the web's side of the embedding app's URL handler (`embedding.md`): `nsh.js`
+  `hostOpenUrl` answers `onOpenUrl` `{ id, opened: true }` when it returns `true` or a promise of it, and calls
+  `window.open` after any other answer, a throw or a rejection (both warned of). It asks the page once the engine call
+  that applied the batch finished (`call`), since the page may run another app in this one's place, which stops the
+  engine. It awaits nothing but a promise: a browser lets a page open a tab only shortly after the user's press. An
+  app replaced meanwhile gets no answer, and its URL is not opened.
   The page sends
   events with `player.hostEvent(event, payload)` (`onHost` `{ type: "event", event, payload }`; one `EventKind` for
   both keeps the kinds within `EventMask`'s 64 bits): the payload is serialized at once (a payload that is
@@ -1527,13 +1574,16 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   events sent before the app runs are queued and delivered in order right after `begin` starts it, so its top-level
   `host.on` listeners get them (no replay to listeners registered later); every `begin` queues again until the new app
   has started, and a start that throws (a trap) drops the queue and the events sent after it. `web/nsh.test.mjs`
-  tests `hostCall`, `hostPost` and this queue on a fake engine (`node --test crates/nsh-platform-web/web/nsh.test.mjs`).
+  tests `hostCall`, `hostPost`, `hostOpenUrl` and this queue on a fake engine
+  (`node --test crates/nsh-platform-web/web/nsh.test.mjs`).
   `Environment::host` is set when the player has a `host` (`nsh_environment`'s `host`, read at start only).
   `nsh package --target web` copies `nsh.json` `web.host` (a JS module relative to `nsh.json`, `package::WebConfig`; `package::web_host_module` requires it inside the app's
   directory once symbolic links are resolved, as `nsh test` does) as `host.<digest>.js`; the page imports it alongside the
   runtime and runs its `createHost(player)` once the player exists, before `run`, and its `host` option forwards to
   what that returns (no callable `call`: the page's "could not be loaded" error). The host module shares the page's
   CSP: an app restricting `network` gets a `connect-src` of `'self'`, the origin of `--asset-url`, its `capabilities.network` and `web.connect`
+  (`img-src` and `media-src` too, unless it declares `webview`: a web view's `srcdoc` inherits them;
+  `media-hosts-browser.test.mjs` checks the packaged app `tests/web/media-hosts` in Chrome)
   (`package::WebConfig::connect`, host patterns checked as `HostPattern`s, which keeps any CSP syntax out:
   `web::page_connect`). `web.connect` is the page's alone: the core checks the app's requests against its
   capabilities before `fetch` sees them, so only the redirect hops CSP guards widen with it. The module is copied as it
@@ -1581,7 +1631,13 @@ again, and Return and Space press it as they press a view (`focusedLinkPress`). 
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
 middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu` or
 the text is inside a `ContextMenu`'s trigger, as for a `Link`.
-`text-browser.test.mjs` checks that the `a` sits where the span would.
+A link's elements stay in the page as its text is drawn again (`textLinks`): in place when the runs with links hold the
+same characters (`updateRuns`), else moved into the new runs (`replaceRuns`). The browser looks once for what a press
+lands on, then sends it `pointerover`, where a `hover:` style draws the text again, and `pointerdown`: with no mouse
+move before the press (a link that scrolled under a resting mouse), an element that left the page in between would lose
+it.
+`text-browser.test.mjs` checks that the `a` sits where the span would, `click-browser.test.mjs` that such a press
+reaches the link.
 
 **The page's head.** `nsh/web` is a native module like the platform modules (`nsh_core::js::NATIVE_MODULES`): the
 QuickJS hosts serve `nsh-js`'s `web_page.rs` (`Head` renders nothing), the browser runtime its

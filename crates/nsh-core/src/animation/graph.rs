@@ -1680,6 +1680,10 @@ impl Graph {
         else {
             return false;
         };
+        // A timing's is not kept with its frames.
+        if let Some(moving) = running.as_ref().and_then(Running::timing_velocity) {
+            *velocity = moving;
+        }
         let mut new = Running::new(animation, driver, *value, *velocity);
         // Replacing one in motion, it goes on from that one's last frame,
         // where `value` and `velocity` were taken: started on the next
@@ -1949,8 +1953,11 @@ impl Graph {
         {
             if !preserve_velocity {
                 *velocity = 0.0;
-            } else if *velocity != 0.0 {
-                preserved = true;
+            } else {
+                if let Some(moving) = running.as_ref().and_then(Running::timing_velocity) {
+                    *velocity = moving;
+                }
+                preserved = *velocity != 0.0;
             }
             if let Some(old) = running.take() {
                 finished.push(Finished {
@@ -5326,6 +5333,44 @@ mod tests {
             "spring should inherit sequence's active velocity (at_switch={at_switch}, got={:?})",
             g.value(2)
         );
+    }
+
+    /// A spring or a decay that takes over from a timing on its way goes on
+    /// as fast as the timing moved.
+    #[test]
+    fn a_timing_hands_its_velocity_on() {
+        let decay = Driver::Decay {
+            velocity: None,
+            deceleration: 0.998,
+            clamp: None,
+            bounce: 0.0,
+            frame_rate: None,
+        };
+        for next in [spring(50.0), decay] {
+            let mut g = Graph::default();
+            let mut f = Vec::new();
+            values(&mut g, &mut f, &[1]);
+            let start = |animation, driver| AnimationOp::Start {
+                node: 1,
+                animation,
+                driver,
+            };
+            // 1000 units a second, halfway there.
+            g.apply(start(1, timing(100.0, 100.0)), &mut f);
+            g.tick(0.0, &mut f);
+            g.tick(0.05, &mut f);
+            assert!((g.value(1).unwrap() - 50.0).abs() < 1e-3);
+            g.apply(start(2, next), &mut f);
+            g.tick(0.052, &mut f);
+            let moved = g.value(1).unwrap() - 50.0;
+            assert!((moved - 2.0).abs() < 0.1, "{next:?}: {moved}");
+            // One that ended left the value at rest.
+            g.apply(start(3, timing(100.0, 100.0)), &mut f);
+            g.tick(0.2, &mut f);
+            g.apply(start(4, spring(100.0)), &mut f);
+            g.tick(0.21, &mut f);
+            assert_eq!(g.value(1), Some(100.0), "{next:?}");
+        }
     }
 
     #[test]

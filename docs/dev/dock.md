@@ -162,7 +162,12 @@ dock keeps its tree and its size, and reopening restores both.
 The area never exceeds its bounds: its root clips and takes no minimum size from its content, a dock shows at its
 `size` clamped to what the area leaves it (at most the area minus the center's 100 points, as `gpui-base` clamps),
 the docks shrink with the rest when even that does not fit, and the splits' minimum sizes yield when the area is
-smaller than their sum. Every handle (split and dock edge) is `adjustable`, labeled by `handleAccessibilityLabel`. The bottom dock spans the center's column, between the left and right docks, as in `gpui-base`.
+smaller than their sum. Every handle (split and dock edge) is `splitter`, labeled by `handleAccessibilityLabel`. By default the bottom
+dock sits beneath the center's column, between the left and right docks, as in `gpui-base`; `bottomDockSpan`
+(`BottomDockSpan`, `gpui-base`'s `DockArea::set_bottom_dock_span`) puts it beneath one side dock as well, or both
+(`dock_area.rs` `regions`: a row of the regions above it in its column). It is a prop, not part of the layout or the
+persisted format, and the compact presentation has no use for it. Another value makes the frames of the regions again;
+the panels move with their keys ("Panels' content"), so they keep their state.
 
 ## Zoom
 
@@ -221,7 +226,7 @@ panel where it was, and the app persists one layout.
   limits are bound to a memo of it, so a change restyles only the panels it moved. Panels without a size have a flex
   basis of 0, so they share the rest evenly whatever their content.
 - A handle is a band (9 points: the boundary's line and 4 points either side, `HANDLE_SIZE` / `HANDLE_PADDING`; 10
-  more each side on touch screens through `hit_slop`) with the resize cursor and the role `adjustable`. It is a
+  more each side on touch screens through `hit_slop`) with the resize cursor and the role `splitter`. It is a
   `group` whose child, the indicator, is the app's (`handleClass` / `handleStyle`, 1 point across and the boundary's
   full length by default, so one class draws a hairline on either axis and the dock's handles share it; and
   `renderHandle` keyed by the handle's index and drawn again on each `ResizeHandleState` change, never per move).
@@ -308,7 +313,7 @@ which keeps what the user shows. Where the room is compact one column shows, the
 A group's tab bar has the `"tablist"` role and its tabs the `"tab"` role with their selected state, as `Tab` /
 `Tabs`. Its content frame (the compact center's too) has the `"tabpanel"` role, and every tab of the bar names it
 with `accessibility_controls`: the frame shows the selected tab's panel and hides the others, so one panel element
-per group stands for them all (`tab_group.rs`). A resizable group's handles (the dock's splits too) are `adjustable` elements labeled by the app, valued with
+per group stands for them all (`tab_group.rs`). A resizable group's handles (the dock's splits too) are `splitter` elements labeled by the app, valued with
 the size of the panel before them in its range, with the `increment` / `decrement` actions (VoiceOver's swipes,
 TalkBack's volume keys) moving them 10 points as a drag would. Keyboards do not move them: the core reports keys
 only to inputs and the surface's bindings, and no event says a view other than an input took the focus

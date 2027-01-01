@@ -201,6 +201,8 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 （macOS 告知时返回该项移到的位置）。用户取消时单选对话框返回 `Ok(None)`、
 多选对话框返回 `Ok(vec![])`，无法显示时返回错误（Linux 上没有文件选择 portal 时，
 以及没有文件对话框的平台上）。请求失败时一律返回错误，不返回 `false`。
+在手机上，`open_path` 也能打开应用自己的文件：iOS 上在应用上方用快速查看显示，文件显示出来后才返回；
+Android 上用用户的查看器打开。
 
 ```rust
 use nsh_core::prelude::*;

@@ -16,18 +16,18 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     Core, NO_KEY,
-    components::{Classes, Expanded, Instance, NewChild, Part, Placement},
+    components::{Classes, Expanded, InItem, Instance, LeftEach, NewChild, Part, Placement},
 };
 use crate::{
     NodeId, Op, Prop, Tag, TextEngine,
     element::{
         Attrs, BoundListConfig, ElNode, JsEvent, ListConfig, Owner, SharedString, StyleRefinement,
         builder::BoundAttrs,
-        flow::{PlaceholderReplacement, Region, RegionElement, ReplacePlaceholders},
+        flow::{PlaceholderReplacement, Region, RegionElement, ReplacePlaceholders, Run},
         reactive::{Node, computed, render_effect},
     },
 };
@@ -52,12 +52,11 @@ pub(super) enum Patch {
         id: NodeId,
         style: StyleRefinement,
     },
-    /// A region's new elements; for a `when` or a `catch_error`, the
-    /// branch they are of.
+    /// A region's new elements, and what they are of.
     Region {
         region: u32,
         elements: Vec<RegionElement>,
-        branch: Option<bool>,
+        run: Run,
     },
     /// Materialized rows of an `each` replacing their placeholders in place.
     Placeholders {
@@ -175,6 +174,21 @@ impl RegionState {
     }
 }
 
+/// Where a view has a JS child that came back to it
+/// ([`Core::put_back_children`]).
+enum BackPlace {
+    /// In node `parent`, before `before`.
+    In {
+        parent: NodeId,
+        child: NodeId,
+        before: Option<NodeId>,
+    },
+    /// Among what is passed on to the component hosted by this node.
+    Nested(NodeId),
+    /// In what fills this slot of the component hosted by this node.
+    Fill(NodeId, &'static str),
+}
+
 /// What a region's nodes (or a host's JS children) go before in their
 /// parent.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -184,6 +198,10 @@ pub(super) enum Anchor {
     Node(NodeId),
     /// The next region's first node, or what it goes before.
     Region(u32),
+    /// The first JS child of the component on this host, or what they go
+    /// before: children come, go and change without the view, and one that
+    /// is first now may not be when this is asked for.
+    Children(NodeId),
 }
 
 /// The bound parts of an element, taken off it before its static parts are
@@ -511,11 +529,11 @@ impl<M: TextEngine> Core<M> {
         });
         let patches = self.components.patches.clone();
         region.bind(
-            Rc::new(move |elements, branch| {
+            Rc::new(move |elements, run| {
                 patches.borrow_mut().push(Patch::Region {
                     region: id,
                     elements,
-                    branch,
+                    run,
                 });
             }),
             replace,
@@ -563,24 +581,52 @@ impl<M: TextEngine> Core<M> {
     /// The node an element of `inst`'s view puts first in its parent now.
     fn node_of(&self, e: &Expanded, inst: Option<&Instance>) -> Option<NodeId> {
         match e.part {
-            Part::Children => inst?.js_children.first().copied(),
+            Part::Children => self.first_child(inst?),
             Part::Filled(name) => self
                 .fill_of(inst?, name)
                 .and_then(|f| self.fill_nodes(f).first().copied()),
             Part::Region(region) => self.first_node(region),
+            // One that left in this commit is in its region until that runs
+            // again, and no longer in the parent.
+            Part::JsChild if inst.is_some_and(|i| !i.js_children.contains(&e.id)) => None,
+            // One back by then too, and one that left the component that
+            // passed it on here, until that one's region runs.
+            Part::JsChild if self.is_out(e.id) => None,
             // A slot's: placed by the nested view where it places it.
             Part::Fill(_) | Part::Tooltip => None,
             _ => (e.id != 0).then_some(e.id),
         }
     }
 
-    /// What follows the elements before `elements` (some of `inst`'s view,
-    /// all in one parent): the first node among them, the first region
-    /// (empty now, it may fill), or `end` past them all (what follows the
-    /// region they are, or the end).
+    /// The first of `inst`'s JS children where its view places them, if any.
+    /// A child a region passes on is here a moment before that region puts
+    /// it in its place, and a moment after it left: those are passed over.
+    fn first_child(&self, inst: &Instance) -> Option<NodeId> {
+        let mut children = inst.js_children.iter().copied();
+        match inst.children_at {
+            Placement::At(parent, _) => {
+                let parent = self.key(parent).ok()?;
+                children.find(|&id| {
+                    self.key(id)
+                        .is_ok_and(|key| self.nodes[key as usize].parent == parent)
+                })
+            }
+            Placement::Nested(nested, _) => {
+                let nested = self.components.instances.get(&nested)?;
+                children.find(|&id| nested.js_children.contains(&id) && !self.is_out(id))
+            }
+            Placement::None | Placement::Each { .. } => None,
+        }
+    }
+
+    /// What follows the elements before `elements` (some of the view of
+    /// `inst`, `host`'s, all in one parent): the first node among them, the
+    /// first region or the JS children (none now, some may come), or `end`
+    /// past them all (what follows the region they are, or the end).
     pub(super) fn anchor_after(
         &self,
         elements: &[Expanded],
+        host: NodeId,
         inst: &Instance,
         end: Anchor,
     ) -> Anchor {
@@ -588,18 +634,27 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .find_map(|e| match e.part {
                 Part::Region(region) => Some(Anchor::Region(region)),
+                Part::Children => Some(Anchor::Children(host)),
+                // (Out of the tree or not: its place is here.)
+                Part::JsChild if inst.js_children.contains(&e.id) => Some(Anchor::Node(e.id)),
                 _ => self.node_of(e, Some(inst)).map(Anchor::Node),
             })
             .unwrap_or(end)
     }
 
-    /// Anchors each region among `out` (`inst`'s view's children, or a
+    /// Anchors each region among `out` (`host`'s view's children, or a
     /// region's) to what follows it: past `out`'s end, `end` (a region in
     /// a region resolves to what follows the outer one, as its nodes do).
-    pub(super) fn set_region_anchors(&mut self, out: &[Expanded], inst: &Instance, end: Anchor) {
+    pub(super) fn set_region_anchors(
+        &mut self,
+        out: &[Expanded],
+        host: NodeId,
+        inst: &Instance,
+        end: Anchor,
+    ) {
         for (i, e) in out.iter().enumerate() {
             if let Part::Region(region) = e.part {
-                let anchor = self.anchor_after(&out[i + 1..], inst, end);
+                let anchor = self.anchor_after(&out[i + 1..], host, inst, end);
                 self.set_region_anchor(region, anchor);
             }
         }
@@ -607,16 +662,35 @@ impl<M: TextEngine> Core<M> {
 
     /// The node a region's nodes go before (`None`: the end).
     pub(super) fn anchor_node(&self, anchor: Anchor) -> Option<NodeId> {
+        self.anchor_node_with(anchor, None)
+    }
+
+    /// [`Self::anchor_node`], with the instance of the view the anchor is
+    /// in when it is out of the instances (while that view is reconciled).
+    fn anchor_node_with(&self, anchor: Anchor, out: Option<&Instance>) -> Option<NodeId> {
         let mut anchor = anchor;
         loop {
             match anchor {
                 Anchor::End => return None,
-                Anchor::Node(id) => return Some(id),
+                // (The region of a row, before the row of one that is out:
+                // at the end, until the region of the rows places both.)
+                Anchor::Node(id) => return (!self.is_out(id)).then_some(id),
                 Anchor::Region(region) => {
                     if let Some(first) = self.first_node(region) {
                         return Some(first);
                     }
                     anchor = self.components.regions.get(&region)?.anchor;
+                }
+                Anchor::Children(host) => {
+                    let inst =
+                        out.or_else(|| self.components.instances.get(&host).map(|i| &**i))?;
+                    if let Some(first) = self.first_child(inst) {
+                        return Some(first);
+                    }
+                    anchor = match inst.children_at {
+                        Placement::At(_, after) | Placement::Nested(_, after) => after,
+                        Placement::None | Placement::Each { .. } => return None,
+                    };
                 }
             }
         }
@@ -682,8 +756,8 @@ impl<M: TextEngine> Core<M> {
             Patch::Region {
                 region,
                 elements,
-                branch,
-            } => self.reconcile_region(region, elements, branch),
+                run,
+            } => self.reconcile_region(region, elements, run),
             Patch::Placeholders {
                 region,
                 replacements,
@@ -767,8 +841,8 @@ impl<M: TextEngine> Core<M> {
                 let Some(node) = inst.bound.get_mut(&id) else {
                     return;
                 };
-                let attrs = *attrs;
-                let old = std::mem::replace(&mut node.attrs, attrs.clone());
+                // Put back once applied, so that nothing is copied.
+                let old = std::mem::take(&mut node.attrs);
                 // The app's classes changed: the styles go again.
                 let restyle = (attrs.class != old.class).then(|| {
                     (
@@ -777,26 +851,35 @@ impl<M: TextEngine> Core<M> {
                         attrs.class.clone(),
                     )
                 });
-                let (attrs, old) = match &cx {
+                let (over, old) = match &cx {
                     Some(cx) => {
                         let mut old = old;
                         old.set_insets(inst.root_insets_applied);
                         let old = super::components::with_host(old, &inst.root_host_applied);
-                        let attrs = cx.over(attrs);
-                        inst.root_insets_applied = attrs.insets();
+                        let over = cx.over((*attrs).clone());
+                        inst.root_insets_applied = over.insets();
                         inst.root_host_applied = cx.host.clone();
-                        (attrs, old)
+                        (Some(over), old)
                     }
-                    None => (attrs, old),
+                    None => (None, old),
                 };
+                let new = over.as_ref().unwrap_or(&attrs);
                 if self.components.slot_hosts.get(&id) == Some(&host)
                     || self.components.fill_holders.contains(&id)
                 {
                     // An app's slot, or a node around a fill: what is not a
                     // style goes to its target (`super::slots`).
-                    self.apply_slot_attrs(id, host, &attrs, &old, None);
-                } else if !self.apply_target_attrs(id, &attrs, &old, app.as_ref()) {
-                    self.apply_attrs_over(id, &attrs, &old, app.as_ref());
+                    self.apply_slot_attrs(id, host, new, &old, None);
+                } else if !self.apply_target_attrs(id, new, &old, app.as_ref()) {
+                    self.apply_attrs_over(id, new, &old, app.as_ref());
+                }
+                if let Some(node) = self
+                    .components
+                    .instances
+                    .get_mut(&host)
+                    .and_then(|i| i.bound.get_mut(&id))
+                {
+                    node.attrs = *attrs;
                 }
                 if let Some((style, classes, class)) = restyle {
                     let outer = cx.and_then(|cx| cx.user);
@@ -846,16 +929,13 @@ impl<M: TextEngine> Core<M> {
     /// Region `region`'s new elements, matched with the old ones as an
     /// element's children are (kept rows stay as they are; each element is
     /// applied under its owner), then put in place among the parent's other
-    /// children, before the region's anchor. `branch`: the branch of a
-    /// `when` or a `catch_error` they are of; another than the one shown is
+    /// children, before the region's anchor. `run`: what they are of. Of
+    /// another branch of a `when` or a `catch_error` than the one shown is
     /// a flip, across which a view showing with a shared element key is not
-    /// taken over ([`Self::match_child`]).
-    fn reconcile_region(
-        &mut self,
-        region: u32,
-        elements: Vec<RegionElement>,
-        branch: Option<bool>,
-    ) {
+    /// taken over ([`Self::match_child`]). Of another item, none is while
+    /// the views shown hold something of theirs ([`Self::item_held`]); else
+    /// they take the item's look at once ([`Self::show_new_items`]).
+    fn reconcile_region(&mut self, region: u32, elements: Vec<RegionElement>, run: Run) {
         let Some(state) = self.components.regions.remove(&region) else {
             return;
         };
@@ -882,6 +962,21 @@ impl<M: TextEngine> Core<M> {
             })
             .count();
         let mut children = state.children;
+        let (branch, in_item) = match run {
+            Run::Same => (None, InItem::No),
+            Run::Branch(branch) => (Some(branch), InItem::No),
+            Run::Item(run) if run.shows_another() => {
+                if self.item_held(parent) {
+                    let left = std::mem::take(&mut children);
+                    self.match_children(parent, left, Vec::new(), host, &mut inst);
+                } else {
+                    self.components.new_items.push(parent);
+                }
+                (None, InItem::New)
+            }
+            Run::Item(_) => (None, InItem::Same),
+        };
+        let in_item = std::mem::replace(&mut self.components.in_item, in_item);
         let (mut out, placeholder) = if stay == children.len() && stay == elements.len() {
             (children, None)
         } else {
@@ -921,6 +1016,7 @@ impl<M: TextEngine> Core<M> {
             self.components.flipping = flipping;
             matched
         };
+        self.components.in_item = in_item;
         #[cfg(test)]
         {
             self.components.cleanup_work.regions += 1;
@@ -945,12 +1041,12 @@ impl<M: TextEngine> Core<M> {
         };
         // What it holds resolves past its end to what follows it: its
         // regions, the JS children, what fills a slot.
-        self.set_region_anchors(&out, &inst, state.anchor);
+        self.set_region_anchors(&out, host, &inst, state.anchor);
         if let Some(at) = placeholder {
-            let at_place = place(self.anchor_after(&out[at + 1..], &inst, state.anchor));
+            let at_place = place(self.anchor_after(&out[at + 1..], host, &inst, state.anchor));
             self.place_children(&mut out, at, &mut inst, at_place);
         }
-        self.place_filled(&mut out, &mut inst, state.anchor, place);
+        self.place_filled(&mut out, host, &mut inst, state.anchor, place);
         // In place: from the last, each before the next, from the anchor.
         let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
         for e in &out {
@@ -1198,7 +1294,8 @@ impl<M: TextEngine> Core<M> {
             // General path: 0 elements, >1 elements, nested regions, nested
             // component parents, slot fills, or special nodes.
             let old_id = state.children[slot].id;
-            let tail_anchor = self.anchor_after(&state.children[slot + 1..], &inst, state.anchor);
+            let tail_anchor =
+                self.anchor_after(&state.children[slot + 1..], host, &inst, state.anchor);
             let place = |after| {
                 if nested {
                     Placement::Nested(parent, after)
@@ -1206,12 +1303,12 @@ impl<M: TextEngine> Core<M> {
                     Placement::At(parent, after)
                 }
             };
-            self.set_region_anchors(&out, &inst, tail_anchor);
+            self.set_region_anchors(&out, host, &inst, tail_anchor);
             if let Some(at) = placeholder_at {
-                let at_place = place(self.anchor_after(&out[at + 1..], &inst, tail_anchor));
+                let at_place = place(self.anchor_after(&out[at + 1..], host, &inst, tail_anchor));
                 self.place_children(&mut out, at, &mut inst, at_place);
             }
-            self.place_filled(&mut out, &mut inst, tail_anchor, place);
+            self.place_filled(&mut out, host, &mut inst, tail_anchor, place);
             let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
             for e in &out {
                 match e.part {
@@ -1237,7 +1334,7 @@ impl<M: TextEngine> Core<M> {
                 state.children.splice(slot..slot, out);
                 removed
             };
-            let new_anchor = self.anchor_after(&state.children[slot..], &inst, state.anchor);
+            let new_anchor = self.anchor_after(&state.children[slot..], host, &inst, state.anchor);
             self.update_preceding_anchors(&state.children, slot, old_id, new_anchor, &mut inst);
 
             if fill.is_some() {
@@ -1249,7 +1346,7 @@ impl<M: TextEngine> Core<M> {
                     .instances
                     .get(&parent)
                     .and_then(|p| p.js_children.contains(&old_id).then_some(old_id))
-                    .or_else(|| self.anchor_node(tail_anchor));
+                    .or_else(|| self.anchor_node_with(tail_anchor, Some(&inst)));
                 self.place_in_nested(parent, &nodes, before);
                 self.forget_nested(parent, old_id);
                 self.release_expanded(old_exp);
@@ -1259,7 +1356,7 @@ impl<M: TextEngine> Core<M> {
                     .ok()
                     .zip(self.key(old_id).ok())
                     .and_then(|(pk, ok)| (self.nodes[ok as usize].parent == pk).then_some(old_id))
-                    .or_else(|| self.anchor_node(tail_anchor));
+                    .or_else(|| self.anchor_node_with(tail_anchor, Some(&inst)));
                 for &child in &nodes {
                     let _ = self.apply_op(Op::Insert {
                         parent,
@@ -1350,6 +1447,212 @@ impl<M: TextEngine> Core<M> {
         self.place_fill(nested, name);
     }
 
+    /// Puts the JS children that left a host placing them one by one
+    /// (`children_each`) and came back in the same commit where they were:
+    /// taken out as they left, their elements were kept, so to the views
+    /// they only moved. Before anything renders, as a region may put its
+    /// nodes before one of them.
+    pub(super) fn put_back_children(&mut self) {
+        if self.components.child_away {
+            let mut left = self.components.left_each.values();
+            self.components.child_away = left.any(LeftEach::is_away);
+        }
+        let mut back = std::mem::take(&mut self.components.back_each);
+        while let Some(&(host, _)) = back.first() {
+            let (of_host, others) = back.into_iter().partition(|&(h, _)| h == host);
+            back = others;
+            // (One may have left again since: a nested component it was
+            // passed on to still has it until that region runs.)
+            let Some(inst) = self.components.instances.get(&host) else {
+                continue;
+            };
+            let children: FxHashSet<NodeId> = Vec::into_iter(of_host)
+                .map(|(_, child)| child)
+                .filter(|child| inst.js_children.contains(child))
+                .collect();
+            self.put_back_in(host, &children);
+        }
+    }
+
+    /// Puts those of `children` that are `host`'s and out of the tree where
+    /// its view has them.
+    fn put_back_in(&mut self, host: NodeId, children: &FxHashSet<NodeId>) {
+        let Some(inst) = self.components.instances.get(&host) else {
+            return;
+        };
+        match inst.children_at {
+            Placement::None => {}
+            Placement::Nested(nested, _) => self.put_back_in(nested, children),
+            Placement::At(parent, anchor) => {
+                let kids = inst.js_children.to_vec();
+                let mut before = self.anchor_node(anchor);
+                for child in kids.into_iter().rev() {
+                    if !children.contains(&child) {
+                        // Another one that left in this commit, for a view
+                        // of the app's or for none: not in the parent.
+                        if self.has_left(child) {
+                            continue;
+                        }
+                    } else if self.is_detached(child) {
+                        let _ = self.apply_op(Op::Insert {
+                            parent,
+                            child,
+                            before,
+                        });
+                    }
+                    before = Some(child);
+                }
+            }
+            Placement::Each { .. } => {
+                let mut places = Vec::new();
+                let root = inst.root.as_slice();
+                self.back_places(host, inst, host, root, children, &mut places);
+                for place in places {
+                    match place {
+                        BackPlace::In {
+                            parent,
+                            child,
+                            before,
+                        } => {
+                            let _ = self.apply_op(Op::Insert {
+                                parent,
+                                child,
+                                before,
+                            });
+                        }
+                        BackPlace::Nested(nested) => self.put_back_in(nested, children),
+                        BackPlace::Fill(nested, name) => self.refill(nested, name),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collects into `places` where `elements`, content of `parent` in the
+    /// view of `inst` (`host`'s), and what they hold have those of `children`
+    /// that are out of the tree: each before what follows it there, the
+    /// last first.
+    fn back_places(
+        &self,
+        host: NodeId,
+        inst: &Instance,
+        parent: NodeId,
+        elements: &[Expanded],
+        children: &FxHashSet<NodeId>,
+        places: &mut Vec<BackPlace>,
+    ) {
+        let mut flat = Vec::with_capacity(elements.len());
+        self.flatten_regions(elements, &mut flat);
+        let is_back = |e: &Expanded| {
+            e.part == Part::JsChild
+                && children.contains(&e.id)
+                && inst.js_children.contains(&e.id)
+                && self.is_detached(e.id)
+        };
+        // Its own view places what it is given.
+        let nested = parent != host && self.is_host(parent);
+        if nested && flat.iter().any(|e| is_back(e)) {
+            places.push(BackPlace::Nested(parent));
+        }
+        let mut before = None;
+        for e in flat.into_iter().rev() {
+            if let Part::Fill(name) = e.part {
+                let mut fill = Vec::with_capacity(e.children.len());
+                self.flatten_regions(&e.children, &mut fill);
+                if fill.iter().any(|e| is_back(e)) {
+                    places.push(BackPlace::Fill(parent, name));
+                }
+                for e in fill {
+                    self.back_places(host, inst, e.id, &e.children, children, places);
+                }
+                continue;
+            }
+            if !nested {
+                if is_back(e) {
+                    places.push(BackPlace::In {
+                        parent,
+                        child: e.id,
+                        before,
+                    });
+                    // (In by the time the one before it goes there.)
+                    before = Some(e.id);
+                } else {
+                    before = self.node_of(e, Some(inst)).or(before);
+                }
+            }
+            if !e.children.is_empty() {
+                self.back_places(host, inst, e.id, &e.children, children, places);
+            }
+        }
+    }
+
+    /// `elements` with each region's own in its place.
+    fn flatten_regions<'a>(&'a self, elements: &'a [Expanded], out: &mut Vec<&'a Expanded>) {
+        for e in elements {
+            match e.part {
+                Part::Region(region) => {
+                    if let Some(state) = self.components.regions.get(&region) {
+                        self.flatten_regions(&state.children, out);
+                    }
+                }
+                _ => out.push(e),
+            }
+        }
+    }
+
+    /// Whether JS child `id` left in this commit a host placing its children
+    /// one by one, and is not back.
+    fn has_left(&self, id: NodeId) -> bool {
+        self.is_detached(id)
+            || self
+                .components
+                .left_each
+                .get(&id)
+                .is_some_and(|left| left.is_away())
+    }
+
+    /// Whether JS child `id` is back in the host it left in this commit and
+    /// out of the tree until the region of the rows there runs.
+    pub(super) fn waits_for_region(&self, id: NodeId) -> bool {
+        let left = &self.components.left_each;
+        !left.is_empty()
+            && self.is_detached(id)
+            && left.get(&id).is_some_and(LeftEach::waits_for_region)
+    }
+
+    /// Whether JS child `id`, still an element of a view, left a host in
+    /// this commit and is not where that view has it: out of the tree, or
+    /// in a view of the app's. Nothing goes before it.
+    fn is_out(&self, id: NodeId) -> bool {
+        let left = &self.components.left_each;
+        if left.is_empty() {
+            false
+        } else if self.is_detached(id) {
+            left.contains_key(&id)
+        } else {
+            self.is_gone(id)
+        }
+    }
+
+    /// Whether JS child `id` left a host in this commit and is in no other: a
+    /// nested component it was passed on to has it among its children until
+    /// the region that passed it on runs, and does not show it.
+    pub(super) fn is_gone(&self, id: NodeId) -> bool {
+        self.components.child_away
+            && self
+                .components
+                .left_each
+                .get(&id)
+                .is_some_and(LeftEach::is_away)
+            && !self.components.js_child_hosts.contains_key(&id)
+    }
+
+    /// Whether node `id` is in no parent.
+    fn is_detached(&self, id: NodeId) -> bool {
+        self.key(id)
+            .is_ok_and(|key| self.nodes[key as usize].parent == NO_KEY)
+    }
+
     /// Forgets what each affected host's view knew of the nodes and regions
     /// released since: their handlers, event handlers, responders, bindings
     /// and region memberships.
@@ -1370,7 +1673,7 @@ impl<M: TextEngine> Core<M> {
         id == host
             || self.components.owners.contains_key(&id)
             || self.components.slot_hosts.get(&id) == Some(&host)
-            || self.adopted_host(id) == Some(host)
+            || self.is_adopted_by(id, host)
     }
 
     fn forget_released(

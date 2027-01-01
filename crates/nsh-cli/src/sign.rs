@@ -221,6 +221,20 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         let bytes = fs::read(&asset.source).with_context(|| format!("read {}", asset.path))?;
         assets.push((asset.path.clone(), bytes));
     }
+    // For apps on nshs: compiled, and in place of the script, which they
+    // do not run, its TypeScript.
+    let mut version = nsh_js::BYTECODE_VERSION;
+    if crate::nshs::packages_apps() {
+        let step = crate::ui::Step::start("compiling with nshs");
+        let info = crate::build::app_info(&entry, config);
+        (built.bytecode, built.code) = crate::nshs::publish(&entry, info)?;
+        version = crate::nshs::code_version();
+        built.source_map = None;
+        step.done(format!(
+            "compiled with nshs, {}",
+            crate::ui::bytes(built.bytecode.len())
+        ));
+    }
     let separate_map = match options.source_map {
         SourceMapOut::Package => None,
         SourceMapOut::File => built.source_map.take(),
@@ -235,8 +249,7 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         version: config.version.clone().unwrap_or_else(|| "1.0.0".to_owned()),
         build: build_number.into(),
     };
-    let mut contents =
-        Contents::new(app, built.code).bytecode(built.bytecode, nsh_js::BYTECODE_VERSION);
+    let mut contents = Contents::new(app, built.code).bytecode(built.bytecode, version);
     if let Some(capabilities) = &built.capabilities {
         contents = contents.capabilities(capabilities.to_json());
     }
@@ -258,7 +271,7 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
     write_package(&contents, &key, &cert, options.out, separate_map)
 }
 
-/// Signs `contents` into a package at `out` (default: [`default_out`]),
+/// Signs `contents` into a package at `out` (default: [`write_signed`]'s),
 /// with the source map `separate_map` next to it.
 fn write_package(
     contents: &Contents,
@@ -269,10 +282,10 @@ fn write_package(
 ) -> anyhow::Result<()> {
     let bytes = build(contents, key, cert)?;
     let (id, build_number) = (&contents.app.id, contents.app.build);
-    let out = out.unwrap_or_else(|| default_out(id, build_number));
-    write(&out, &bytes)?;
+    let out = write_signed(out, id, build_number, &bytes)?;
     if let Some(map) = &separate_map {
-        write_source_map(&map_path(&out), map)?;
+        let map_path = map_path(&out);
+        write_source_map(map_path.parent().unwrap_or(Path::new("")), &map_path, map)?;
     }
     println!(
         "{}: {}{} {} (build {}), {} assets, {} KB, signed by {}, for runtime {} or newer",
@@ -321,9 +334,22 @@ pub(crate) fn is_package(entry: &Path) -> bool {
     entry.extension().is_some_and(|e| e == "nshpkg")
 }
 
-/// Where `nsh publish` writes a package unless told otherwise.
-fn default_out(id: &str, build: impl std::fmt::Display) -> PathBuf {
-    PathBuf::from(".nsh/out").join(format!("{id}-{build}.nshpkg"))
+/// Writes the package `bytes` to `out`, the file the user named, or to
+/// `<id>-<build>.nshpkg` in the default output directory; where it is.
+fn write_signed(
+    out: Option<PathBuf>,
+    id: &str,
+    build: impl std::fmt::Display,
+    bytes: &[u8],
+) -> anyhow::Result<PathBuf> {
+    if let Some(out) = out {
+        write(&out, bytes)?;
+        return Ok(out);
+    }
+    let dir = crate::output_dir::of(None, Path::new(""))?;
+    let out = dir.join(format!("{id}-{build}.nshpkg"));
+    crate::output_dir::write(&dir, &out, bytes)?;
+    Ok(out)
 }
 
 /// `nsh publish <package>`: `package` signed again with another release key,
@@ -343,8 +369,7 @@ pub(crate) fn resign(
         .with_context(|| format!("{}", package.display()))?;
     let header = verify_signature(&signed)?;
     let app = header.app();
-    let out = out.unwrap_or_else(|| default_out(&app.id, app.build));
-    write(&out, &signed)?;
+    let out = write_signed(out, &app.id, app.build, &signed)?;
     println!(
         "{}: {} {} (build {}), signed again by {}, for runtime {} or newer",
         out.display(),
@@ -357,9 +382,10 @@ pub(crate) fn resign(
     Ok(())
 }
 
-/// Writes a bundle's source map to `path`, for [`symbolicate`].
-pub(crate) fn write_source_map(path: &Path, map: &str) -> anyhow::Result<()> {
-    write(path, map.as_bytes())?;
+/// Writes a bundle's source map to `path` in the output directory `out`, for
+/// [`symbolicate`].
+pub(crate) fn write_source_map(out: &Path, path: &Path, map: &str) -> anyhow::Result<()> {
+    crate::output_dir::write(out, path, map)?;
     crate::ui::done(format!(
         "wrote the source map to {} ({})",
         crate::ui::path(path),
@@ -403,8 +429,20 @@ pub(crate) fn symbolicate(map: &Path, input: Option<&Path>) -> anyhow::Result<()
     Ok(())
 }
 
+/// Checks each file of a package against its hash. Devices leave that to the
+/// signature when the package is not compressed, so a hash its signer got wrong
+/// has to be found before it ships.
+pub(crate) fn check_files(package: &[u8]) -> anyhow::Result<()> {
+    // Signing again checks them; what a key made for it signs is dropped.
+    let key = SecretKey::generate()?;
+    let cert = certify(&key, &key.public(), &["*".into()], 0, u64::MAX);
+    nsh_package::resign(package, &key, &cert)?;
+    Ok(())
+}
+
 /// `nsh verify`: checks a package as an app trusting `roots` (and knowing
-/// `revocations`) would; without roots, only its signature.
+/// `revocations`) would, and each file's hash; without roots, only its
+/// signature.
 pub(crate) fn verify(
     package: &Path,
     roots: &[PathBuf],
@@ -435,7 +473,15 @@ pub(crate) fn verify(
         )?;
         store.update_revocations(list)?;
     }
-    let verified = store.verify(&bytes, nsh_js::BYTECODE_VERSION)?;
+    let mut verified = store.verify(&bytes, nsh_js::BYTECODE_VERSION)?;
+    let mut code = "for this runtime";
+    for version in crate::nshs::code_versions() {
+        if verified.bytecode().is_none() {
+            verified = store.verify(&bytes, version)?;
+            code = "for apps on nshs";
+        }
+    }
+    check_files(&bytes)?;
     println!(
         "valid: {}{} {} (build {}), release key {}, sha256 {}, {} assets, bytecode {}",
         verified.app.id,
@@ -450,7 +496,7 @@ pub(crate) fn verify(
         verified.sha256,
         verified.assets.len(),
         if verified.bytecode().is_some() {
-            "for this runtime"
+            code
         } else {
             "for another runtime (the source runs)"
         }

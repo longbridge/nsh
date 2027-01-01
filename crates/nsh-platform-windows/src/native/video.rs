@@ -18,15 +18,17 @@
 //! Events follow the other platforms: `onLoadStart` when a source opens,
 //! `onLoad` with its duration and size once its metadata is known,
 //! `onProgress` every `progressUpdateInterval` while playing, `onBuffer`,
-//! `onEnd` (not for a looping video: the engine starts over without
-//! ending), `onError`. `controls` draws a control bar of nsh's own (play /
-//! pause, a scrubber, the time, mute / unmute) that drives the engine
-//! directly, as the platforms' controls do.
+//! `onEnd` (including at the end of each loop when `repeat` is set: Media
+//! Foundation's `SetLoop` suppresses `MF_MEDIA_ENGINE_EVENT_ENDED` and reports
+//! each loop with an unsolicited `MF_MEDIA_ENGINE_EVENT_SEEKING`), `onError`.
+//! `controls` draws a control bar of nsh's own (play / pause, a scrubber, the
+//! time, mute / unmute) that drives the engine directly, as the platforms'
+//! controls do.
 
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use nsh_core::{Color, EventKind, EventPayload, NodeId, PayloadValue, ResizeMode, VideoProps};
@@ -109,6 +111,9 @@ const SCRUBBER_HIT_PAD: f32 = 8.0;
 /// first frame) before the frame client stops (seconds).
 const FRAME_WAIT: f64 = 3.0;
 
+/// Completion callback handed to a poster bitmap loader.
+type PosterDone = Box<dyn FnOnce(std::result::Result<crate::image::CanvasBitmap, String>)>;
+
 /// A video: its media engine and the picture its view shows.
 pub(crate) struct VideoItem {
     me: Weak<Self>,
@@ -116,9 +121,15 @@ pub(crate) struct VideoItem {
     key: u64,
     id: NodeId,
     engine: RefCell<Option<IMFMediaEngine>>,
+    /// Tracks [`VideoItem`]'s own `SetCurrentTime` calls for the current
+    /// engine so [`Notify`] can distinguish them from native `SetLoop` seeks.
+    seeks: RefCell<Arc<Mutex<SeekTracker>>>,
     /// Bumped with every source opened (and when closed): notifications
     /// for another serial are stale.
     serial: Cell<u64>,
+    /// Bumped on every poster request or clear, source change, close, and
+    /// first video frame: poster loads for another serial are stale.
+    poster_serial: Cell<u64>,
     status: Status,
     /// The props applied (`None` before the first).
     props: RefCell<Option<VideoProps>>,
@@ -146,6 +157,8 @@ pub(crate) struct VideoItem {
 #[derive(Default)]
 struct Status {
     loaded: Cell<bool>,
+    /// The first video frame is ready or has been transferred.
+    first_frame: Cell<bool>,
     failed: Cell<bool>,
     buffering: Cell<bool>,
     /// Playing was asked for (applied again once the metadata is known).
@@ -168,6 +181,73 @@ struct Frame {
     filled: bool,
 }
 
+/// Tracks `SetCurrentTime` seeks initiated by [`VideoItem`] so [`Notify`] can
+/// tell them apart from Media Foundation's native `SetLoop(true)` seeks.
+///
+/// Before `LOADEDMETADATA` (`GetReadyState() == 0`), `IMFMediaEngine` keeps a
+/// single initial seek position (default `0.0`) and emits one `SEEKING` /
+/// `SEEKED` pair after `LOADEDMETADATA` only when that latest target is `> 0.0`.
+/// Once metadata is loaded (`GetReadyState() > 0`), it runs one active seek at
+/// a time and coalesces any overlapping `SetCurrentTime` calls made before
+/// `SEEKED` into at most one queued follow-up seek.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct SeekTracker {
+    metadata_loaded: bool,
+    pre_metadata_own: bool,
+    /// `Some(true)` while our own seek is between `SEEKING` and `SEEKED`;
+    /// `Some(false)` while a native loop seek is between `SEEKING` and `SEEKED`.
+    active: Option<bool>,
+    /// True between `begin_own_seek` (when no seek was active) and its
+    /// `MF_MEDIA_ENGINE_EVENT_SEEKING` notification.
+    starting_own: bool,
+    /// True when one or more `SetCurrentTime` calls arrived while another seek
+    /// was already active; promoted once `SEEKED` finishes that active seek.
+    queued_own: bool,
+}
+
+impl SeekTracker {
+    fn begin_own_seek(&mut self, target: f64, ready_state: u16) -> Self {
+        let prev = *self;
+        if ready_state > 0 {
+            self.metadata_loaded = true;
+        }
+        if !self.metadata_loaded {
+            self.pre_metadata_own = target > 0.0;
+        } else if self.active.is_some() {
+            self.queued_own = true;
+        } else {
+            self.starting_own = true;
+        }
+        prev
+    }
+
+    fn observe_event(&mut self, event: MF_MEDIA_ENGINE_EVENT) -> bool {
+        match event {
+            MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => {
+                self.metadata_loaded = true;
+                if std::mem::take(&mut self.pre_metadata_own) {
+                    self.starting_own = true;
+                }
+                false
+            }
+            MF_MEDIA_ENGINE_EVENT_SEEKING => {
+                let own =
+                    std::mem::take(&mut self.starting_own) || std::mem::take(&mut self.queued_own);
+                self.active = Some(own);
+                own
+            }
+            MF_MEDIA_ENGINE_EVENT_SEEKED => {
+                self.active = None;
+                if std::mem::take(&mut self.queued_own) {
+                    self.starting_own = true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
 impl VideoItem {
     pub(crate) fn new(surface: &Rc<Surface>, id: NodeId) -> Rc<Self> {
         Rc::new_cyclic(|me| VideoItem {
@@ -176,7 +256,9 @@ impl VideoItem {
             key: surface.key(),
             id,
             engine: RefCell::new(None),
+            seeks: RefCell::default(),
             serial: Cell::new(0),
+            poster_serial: Cell::new(0),
             status: Status::default(),
             props: RefCell::new(None),
             frame: RefCell::new(None),
@@ -195,6 +277,16 @@ impl VideoItem {
         surface: &Rc<Surface>,
         p: &VideoProps,
         base: Option<&AssetBase>,
+    ) {
+        self.set_with_poster_loader(surface, p, base, crate::image::load_bitmap);
+    }
+
+    fn set_with_poster_loader(
+        self: &Rc<Self>,
+        surface: &Rc<Surface>,
+        p: &VideoProps,
+        base: Option<&AssetBase>,
+        load_poster: impl FnOnce(&Rc<Surface>, &str, f32, PosterDone),
     ) {
         let old = self.props.borrow_mut().take();
         let reopened = old.as_ref().is_none_or(|o| o.source != p.source);
@@ -215,7 +307,7 @@ impl VideoItem {
             self.status.muted.set(p.muted);
         }
         if reopened || old.as_ref().is_none_or(|o| o.poster != p.poster) {
-            self.show_poster(surface, p.poster.as_deref(), p.resize_mode);
+            self.show_poster_with(surface, p.poster.as_deref(), load_poster);
         }
         let rate = rate_update(reopened, old.as_ref().map(|o| o.rate), p.rate);
         if rate.warn {
@@ -238,51 +330,101 @@ impl VideoItem {
                     let _ = engine.Pause();
                 } else if toggled && !self.status.failed.get() {
                     if self.status.ended.replace(false) || engine.IsEnded().as_bool() {
-                        let _ = engine.SetCurrentTime(0.0);
+                        self.set_current_time(&engine, 0.0);
                     }
                     let _ = engine.Play();
                 }
             }
-            let playing = self.status.playing.get();
-            let waiting = playing && !self.status.loaded.get() && !self.status.failed.get();
+            let active =
+                self.status.playing.get() && !self.status.ended.get() && !self.status.failed.get();
+            let waiting = active && !self.status.loaded.get();
             self.set_buffering(waiting);
-            if playing {
+            if active {
                 self.pump(surface);
             }
         }
         self.changed(surface);
     }
 
-    /// Shows `source` (an image) under the video until its first frame.
-    fn show_poster(
+    /// Advances the poster generation counter, invalidating any in-flight
+    /// poster loads.
+    fn bump_poster_serial(&self) {
+        self.poster_serial
+            .set(self.poster_serial.get().wrapping_add(1));
+    }
+
+    /// Invalidates in-flight poster loads and removes any shown poster,
+    /// marking the view changed when an active poster was cleared.
+    fn clear_poster(&self, surface: Option<&Surface>) {
+        self.bump_poster_serial();
+        if self.poster.borrow_mut().take().is_some()
+            && let Some(surface) = surface
+        {
+            self.changed(surface);
+        }
+    }
+
+    /// Whether the video has produced a first frame that supersedes any poster.
+    fn poster_replaced(&self) -> bool {
+        self.status.first_frame.get() || self.frame.borrow().as_ref().is_some_and(|f| f.filled)
+    }
+
+    /// Applies the completed result of poster request `(serial, poster_serial)`
+    /// if it still matches the current source and poster request and no video
+    /// frame has replaced the poster.
+    fn apply_poster_load(
+        &self,
+        serial: u64,
+        poster_serial: u64,
+        result: std::result::Result<crate::image::CanvasBitmap, String>,
+        name: &str,
+    ) {
+        if self.serial.get() != serial
+            || self.poster_serial.get() != poster_serial
+            || self.poster_replaced()
+        {
+            return;
+        }
+        match result {
+            Ok(bitmap) => {
+                *self.poster.borrow_mut() = Some(bitmap);
+                if let Some(surface) = self.surface() {
+                    self.changed(&surface);
+                }
+            }
+            Err(message) => log::warn!("video poster {name}: {message}"),
+        }
+    }
+
+    /// Shows `source` (an image) under the video until its first frame,
+    /// loading the bitmap with `load_poster`.
+    fn show_poster_with(
         self: &Rc<Self>,
         surface: &Rc<Surface>,
         source: Option<&str>,
-        _mode: ResizeMode,
+        load_poster: impl FnOnce(&Rc<Surface>, &str, f32, PosterDone),
     ) {
-        self.poster.borrow_mut().take();
+        self.clear_poster(Some(surface));
         // The first frame is there: it replaces the poster.
-        if self.status.loaded.get() {
+        if self.poster_replaced() {
             return;
         }
         let Some(source) = source else { return };
         let scale = surface.scale();
         let serial = self.serial.get();
+        let poster_serial = self.poster_serial.get();
         let weak = Rc::downgrade(self);
         let name = source.to_owned();
-        crate::image::load_bitmap(surface, source, scale, move |result| match result {
-            Ok(bitmap) => {
-                if let Some(item) = weak.upgrade()
-                    && item.serial.get() == serial
-                {
-                    *item.poster.borrow_mut() = Some(bitmap);
-                    if let Some(surface) = item.surface() {
-                        item.changed(&surface);
-                    }
+        load_poster(
+            surface,
+            source,
+            scale,
+            Box::new(move |result| {
+                if let Some(item) = weak.upgrade() {
+                    item.apply_poster_load(serial, poster_serial, result, &name);
                 }
-            }
-            Err(message) => log::warn!("video poster {name}: {message}"),
-        });
+            }),
+        );
     }
 
     /// Opens `source` (or nothing).
@@ -293,9 +435,11 @@ impl VideoItem {
         base: Option<&AssetBase>,
     ) {
         self.close();
-        // Drop the previous source's frame so it does not cover the next
-        // source's poster; `close()` alone keeps it for removal animations.
+        // Drop the previous source's frame and poster so they do not cover
+        // or outlive the next source; `close()` alone keeps them for removal
+        // animations.
         self.frame.borrow_mut().take();
+        self.clear_poster(Some(surface));
         let Some(source) = source else { return };
         let location = match locate(source, base) {
             Some(location) => location,
@@ -308,7 +452,8 @@ impl VideoItem {
         };
         let url = location.url();
         let serial = self.serial.get();
-        let engine = match make_engine(self.key, surface.ui_thread(), self.id, serial) {
+        let seeks = self.seeks.borrow().clone();
+        let engine = match make_engine(self.key, surface.ui_thread(), self.id, serial, seeks) {
             Ok(engine) => engine,
             Err(err) => {
                 self.status.failed.set(true);
@@ -341,7 +486,9 @@ impl VideoItem {
     /// Stops the engine and forgets the source (the last frame stays, for
     /// a removal animation).
     pub(crate) fn close(&self) {
-        self.serial.set(self.serial.get() + 1);
+        self.serial.set(self.serial.get().wrapping_add(1));
+        self.bump_poster_serial();
+        *self.seeks.borrow_mut() = Arc::default();
         // Take the engine out first: `Shutdown` pumps the thread's messages,
         // and a paint dispatched there reads `self.engine` for the controls,
         // so no borrow may be held across these calls (#3758).
@@ -355,6 +502,7 @@ impl VideoItem {
         }
         for flag in [
             &self.status.loaded,
+            &self.status.first_frame,
             &self.status.failed,
             &self.status.buffering,
             &self.status.ended,
@@ -367,8 +515,26 @@ impl VideoItem {
         self.progress_at.set(f64::NEG_INFINITY);
     }
 
+    /// Seeks `engine` to `seconds`, recording the call in [`SeekTracker`] and
+    /// rolling back if `SetCurrentTime` fails so failed seeks never suppress a
+    /// later loop `onEnd`.
+    fn set_current_time(&self, engine: &IMFMediaEngine, seconds: f64) {
+        let target = seconds.max(0.0);
+        // SAFETY: query on a live engine.
+        let ready = unsafe { engine.GetReadyState() };
+        let seeks = self.seeks.borrow().clone();
+        let prev = seeks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_own_seek(target, ready);
+        // SAFETY: call on a live engine with no borrows or locks held.
+        if unsafe { engine.SetCurrentTime(target) }.is_err() {
+            *seeks.lock().unwrap_or_else(PoisonError::into_inner) = prev;
+        }
+    }
+
     pub(crate) fn seek(self: &Rc<Self>, seconds: f64) {
-        if !seconds.is_finite() {
+        if !seconds.is_finite() || self.status.failed.get() {
             return;
         }
         let engine = self.engine.borrow().clone();
@@ -377,8 +543,7 @@ impl VideoItem {
             let was_ended =
                 self.status.ended.replace(false) || unsafe { engine.IsEnded().as_bool() };
             self.seek_frame_transferred.set(false);
-            // SAFETY: a call on a live engine.
-            let _ = unsafe { engine.SetCurrentTime(seconds.max(0.0)) };
+            self.set_current_time(&engine, seconds);
             if !self.status.failed.get() {
                 if was_ended && self.status.playing.get() {
                     // SAFETY: a call on a live engine.
@@ -398,7 +563,7 @@ impl VideoItem {
         }
     }
 
-    /// A notification of the engine, on the main thread.
+    #[cfg(test)]
     fn notified(
         self: &Rc<Self>,
         surface: &Rc<Surface>,
@@ -406,6 +571,29 @@ impl VideoItem {
         event: u32,
         param1: usize,
         param2: u32,
+    ) {
+        let own_seek = if serial == self.serial.get() {
+            let seeks = self.seeks.borrow().clone();
+            seeks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .observe_event(MF_MEDIA_ENGINE_EVENT(event as i32))
+        } else {
+            false
+        };
+        self.notified_with(surface, serial, event, param1, param2, own_seek);
+    }
+
+    /// A notification of the engine, on the main thread. `own_seek` was
+    /// classified when [`Notify`] received `MF_MEDIA_ENGINE_EVENT_SEEKING`.
+    fn notified_with(
+        self: &Rc<Self>,
+        surface: &Rc<Surface>,
+        serial: u64,
+        event: u32,
+        param1: usize,
+        param2: u32,
+        own_seek: bool,
     ) {
         if serial != self.serial.get() {
             return;
@@ -456,12 +644,17 @@ impl VideoItem {
                 }
             }
             MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => {
-                self.poster.borrow_mut().take();
+                self.status.first_frame.set(true);
+                self.clear_poster(Some(surface));
                 self.request_frame(surface);
             }
             MF_MEDIA_ENGINE_EVENT_SEEKING => {
                 self.seek_frame_transferred.set(false);
                 self.request_frame(surface);
+                let repeat = self.props.borrow().as_ref().is_some_and(|p| p.repeat);
+                if !own_seek && repeat && !self.status.failed.get() && !self.status.ended.get() {
+                    self.emitter.emit(EventKind::End, || EventPayload::None);
+                }
             }
             MF_MEDIA_ENGINE_EVENT_SEEKED => {
                 // SAFETY: a call on a live engine.
@@ -477,12 +670,17 @@ impl VideoItem {
             }
             MF_MEDIA_ENGINE_EVENT_PAUSE => self.changed(surface),
             MF_MEDIA_ENGINE_EVENT_ENDED => {
+                if self.status.failed.get() || self.status.ended.get() {
+                    return;
+                }
                 let repeat = self.props.borrow().as_ref().is_some_and(|p| p.repeat);
                 if !repeat {
                     self.status.ended.set(true);
                     self.emitter.emit(EventKind::End, || EventPayload::None);
                 }
-                self.changed(surface);
+                if serial == self.serial.get() {
+                    self.changed(surface);
+                }
             }
             MF_MEDIA_ENGINE_EVENT_ERROR => {
                 if self.status.failed.replace(true) {
@@ -554,7 +752,7 @@ impl VideoItem {
             }
             self.changed(surface);
         }
-        let playing = !paused && !ended;
+        let playing = !paused && !ended && !self.status.ended.get();
         if playing && self.status.loaded.get() {
             let interval = self
                 .props
@@ -616,18 +814,26 @@ impl VideoItem {
             rgbRed: 0,
             rgbAlpha: 255,
         };
+        let was_filled = frame.filled;
         // SAFETY: the texture is a render target of the engine's device,
         // as large as `rect`.
-        match unsafe { engine.TransferVideoFrame(&frame.texture, None, &rect, Some(&black)) } {
-            Ok(()) => {
-                frame.filled = true;
-                true
-            }
-            Err(err) => {
-                log::debug!("video: frame not transferred: {err}");
-                false
-            }
+        let transferred =
+            match unsafe { engine.TransferVideoFrame(&frame.texture, None, &rect, Some(&black)) } {
+                Ok(()) => {
+                    frame.filled = true;
+                    true
+                }
+                Err(err) => {
+                    log::debug!("video: frame not transferred: {err}");
+                    false
+                }
+            };
+        drop(slot);
+        if transferred && (!was_filled || !self.status.first_frame.get()) {
+            self.status.first_frame.set(true);
+            self.clear_poster(None);
         }
+        transferred
     }
 
     fn controls(&self) -> bool {
@@ -656,6 +862,9 @@ impl VideoItem {
     }
 
     fn playing(&self) -> bool {
+        if self.status.ended.get() {
+            return false;
+        }
         let Some(engine) = self.engine.borrow().clone() else {
             return false;
         };
@@ -702,8 +911,7 @@ impl VideoItem {
             self.status.ended.set(false);
             self.seek_frame_transferred.set(false);
             let fraction = ((x - start) / (end - start)).clamp(0.0, 1.0) as f64;
-            // SAFETY: a call on a live engine.
-            let _ = unsafe { engine.SetCurrentTime(fraction * duration) };
+            self.set_current_time(&engine, fraction * duration);
             self.request_frame(surface);
         }
     }
@@ -831,30 +1039,10 @@ impl Hosted for VideoItem {
     fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
         let (w, h) = size;
         cx.push_clip_rect(0.0, 0.0, w, h);
-        if let Some(poster) = &*self.poster.borrow()
-            && let Some(bitmap) = poster.frame.bitmap(cx.dc)
-        {
-            let natural = (
-                poster.frame.size().0 as f32 / poster.scale,
-                poster.frame.size().1 as f32 / poster.scale,
-            );
-            let (x, y, fw, fh) = fit(self.resize_mode(), natural, size);
-            // SAFETY: a Direct2D call between BeginDraw and EndDraw, with a
-            // bitmap of the context's device.
-            unsafe {
-                cx.dc.DrawBitmap(
-                    &bitmap,
-                    Some(&rect_f(x, y, fw, fh)),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    None,
-                    None,
-                );
-            }
-        }
-        if let Some(frame) = &*self.frame.borrow()
-            && frame.filled
-            && frame.generation == gfx::generation()
+        let frame = self.frame.borrow();
+        if let Some(frame) = frame
+            .as_ref()
+            .filter(|f| f.filled && f.generation == gfx::generation())
         {
             let natural = (frame.size.0 as f32, frame.size.1 as f32);
             let (x, y, fw, fh) = fit(self.resize_mode(), natural, size);
@@ -870,7 +1058,24 @@ impl Hosted for VideoItem {
                     None,
                 );
             }
+        } else if let Some(poster) = &*self.poster.borrow()
+            && let Some(bitmap) = poster.frame.bitmap(cx.dc)
+        {
+            let (x, y, fw, fh) = poster_rect(poster, self.resize_mode(), size);
+            // SAFETY: a Direct2D call between BeginDraw and EndDraw, with a
+            // bitmap of the context's device.
+            unsafe {
+                cx.dc.DrawBitmap(
+                    &bitmap,
+                    Some(&rect_f(x, y, fw, fh)),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
         }
+        drop(frame);
         if self.controls() {
             self.draw_bar(cx, size);
         }
@@ -913,7 +1118,7 @@ impl Hosted for VideoItem {
                                     if self.status.ended.replace(false)
                                         || engine.IsEnded().as_bool()
                                     {
-                                        let _ = engine.SetCurrentTime(0.0);
+                                        self.set_current_time(&engine, 0.0);
                                     }
                                     let _ = engine.Play();
                                 }
@@ -1229,6 +1434,24 @@ fn fit(mode: ResizeMode, natural: (f32, f32), size: (f32, f32)) -> (f32, f32, f3
     ((w - fw) / 2.0, (h - fh) / 2.0, fw, fh)
 }
 
+/// Where `poster` goes in a box of `size` points `(x, y, width, height)`.
+fn poster_rect(
+    poster: &crate::image::CanvasBitmap,
+    mode: ResizeMode,
+    size: (f32, f32),
+) -> (f32, f32, f32, f32) {
+    let scale = if poster.scale.is_finite() && poster.scale > 0.0 {
+        poster.scale
+    } else {
+        1.0
+    };
+    let natural = (
+        poster.frame.size().0 as f32 / scale,
+        poster.frame.size().1 as f32 / scale,
+    );
+    fit(mode, natural, size)
+}
+
 /// A time for the control bar: `m:ss`, `h:mm:ss` from an hour on.
 fn clock(seconds: f64) -> String {
     let total = if seconds.is_finite() && seconds > 0.0 {
@@ -1411,7 +1634,13 @@ fn protect(gfx: &gfx::Gfx) {
 
 /// A media engine reporting to a [`Notify`] for video `id` of surface
 /// `key` (which lives on `ui`), source `serial`.
-fn make_engine(key: u64, ui: UiThread, id: NodeId, serial: u64) -> Result<IMFMediaEngine> {
+fn make_engine(
+    key: u64,
+    ui: UiThread,
+    id: NodeId,
+    serial: u64,
+    seeks: Arc<Mutex<SeekTracker>>,
+) -> Result<IMFMediaEngine> {
     if !mf_started() {
         return Err(windows::core::Error::from_hresult(
             windows::Win32::Foundation::E_FAIL,
@@ -1423,6 +1652,7 @@ fn make_engine(key: u64, ui: UiThread, id: NodeId, serial: u64) -> Result<IMFMed
         ui,
         id,
         serial,
+        seeks,
     }
     .into();
     // SAFETY: COM calls with valid attributes; the factory needs Media
@@ -1528,10 +1758,16 @@ struct Notify {
     ui: UiThread,
     id: NodeId,
     serial: u64,
+    seeks: Arc<Mutex<SeekTracker>>,
 }
 
 impl IMFMediaEngineNotify_Impl for Notify_Impl {
     fn EventNotify(&self, event: u32, param1: usize, param2: u32) -> Result<()> {
+        let own_seek = self
+            .seeks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe_event(MF_MEDIA_ENGINE_EVENT(event as i32));
         let (key, id, serial) = (self.key, self.id, self.serial);
         self.ui.invoke(move || {
             let Some(surface) = Surface::by_key(key) else {
@@ -1545,7 +1781,7 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
                 Err(_) => None,
             };
             if let Some(item) = item {
-                item.notified(&surface, serial, event, param1, param2);
+                item.notified_with(&surface, serial, event, param1, param2, own_seek);
             }
         });
         Ok(())
@@ -2337,12 +2573,12 @@ mod tests {
 
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
     };
 
     use windows::{
         Win32::{
-            Foundation::{E_NOTIMPL, S_FALSE},
+            Foundation::{E_FAIL, E_NOTIMPL, S_FALSE},
             Media::MediaFoundation::{
                 IMFMediaEngine_Impl, IMFMediaEngineSrcElements, IMFMediaError, IMFMediaTimeRange,
                 MF_MEDIA_ENGINE_CANPLAY, MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED,
@@ -2353,16 +2589,35 @@ mod tests {
         core::{BOOL, Ref},
     };
 
+    type SeekHook = Box<dyn FnOnce(f64)>;
+
+    thread_local! {
+        /// Optional one-shot UI-thread hook run inside `FakeEngine::SetCurrentTime`
+        /// to simulate COM STA message pumping / re-entrant prop updates.
+        static FAKE_ON_SET_CURRENT_TIME: RefCell<Option<SeekHook>> =
+            const { RefCell::new(None) };
+    }
+
     struct FakeEngineState {
         paused: AtomicBool,
         ended: AtomicBool,
         seeking: AtomicBool,
+        loop_enabled: AtomicBool,
+        fail_next_seek: AtomicBool,
+        ready_state: AtomicU16,
         duration_bits: AtomicU64,
         current_time_bits: AtomicU64,
+        default_playback_rate_bits: AtomicU64,
+        playback_rate_bits: AtomicU64,
         fresh_frames: AtomicU32,
         tick_calls: AtomicU32,
         transfer_calls: AtomicU32,
         set_current_time_calls: AtomicU32,
+        set_loop_calls: AtomicU32,
+        set_loop_true_calls: AtomicU32,
+        play_calls: AtomicU32,
+        pause_calls: AtomicU32,
+        shutdown_calls: AtomicU32,
     }
 
     impl FakeEngineState {
@@ -2371,17 +2626,39 @@ mod tests {
                 paused: AtomicBool::new(true),
                 ended: AtomicBool::new(false),
                 seeking: AtomicBool::new(false),
+                loop_enabled: AtomicBool::new(false),
+                fail_next_seek: AtomicBool::new(false),
+                ready_state: AtomicU16::new(4),
                 duration_bits: AtomicU64::new(duration.to_bits()),
                 current_time_bits: AtomicU64::new(0.0f64.to_bits()),
+                default_playback_rate_bits: AtomicU64::new(1.0f64.to_bits()),
+                playback_rate_bits: AtomicU64::new(1.0f64.to_bits()),
                 fresh_frames: AtomicU32::new(0),
                 tick_calls: AtomicU32::new(0),
                 transfer_calls: AtomicU32::new(0),
                 set_current_time_calls: AtomicU32::new(0),
+                set_loop_calls: AtomicU32::new(0),
+                set_loop_true_calls: AtomicU32::new(0),
+                play_calls: AtomicU32::new(0),
+                pause_calls: AtomicU32::new(0),
+                shutdown_calls: AtomicU32::new(0),
             })
+        }
+
+        fn duration(&self) -> f64 {
+            f64::from_bits(self.duration_bits.load(Ordering::Relaxed))
         }
 
         fn current_time(&self) -> f64 {
             f64::from_bits(self.current_time_bits.load(Ordering::Relaxed))
+        }
+
+        fn default_playback_rate(&self) -> f64 {
+            f64::from_bits(self.default_playback_rate_bits.load(Ordering::Relaxed))
+        }
+
+        fn playback_rate(&self) -> f64 {
+            f64::from_bits(self.playback_rate_bits.load(Ordering::Relaxed))
         }
     }
 
@@ -2436,7 +2713,7 @@ mod tests {
         }
 
         fn GetReadyState(&self) -> u16 {
-            4
+            self.state.ready_state.load(Ordering::Relaxed)
         }
 
         fn IsSeeking(&self) -> BOOL {
@@ -2448,12 +2725,22 @@ mod tests {
         }
 
         fn SetCurrentTime(&self, seektime: f64) -> Result<()> {
+            if self.state.fail_next_seek.swap(false, Ordering::Relaxed) {
+                return Err(windows::core::Error::from_hresult(E_FAIL));
+            }
             self.state
                 .current_time_bits
                 .store(seektime.to_bits(), Ordering::Relaxed);
+            let duration = self.state.duration();
+            if duration <= 0.0 || seektime < duration {
+                self.state.ended.store(false, Ordering::Relaxed);
+            }
             self.state
                 .set_current_time_calls
                 .fetch_add(1, Ordering::Relaxed);
+            if let Some(hook) = FAKE_ON_SET_CURRENT_TIME.with(|slot| slot.borrow_mut().take()) {
+                hook(seektime);
+            }
             Ok(())
         }
 
@@ -2462,7 +2749,7 @@ mod tests {
         }
 
         fn GetDuration(&self) -> f64 {
-            f64::from_bits(self.state.duration_bits.load(Ordering::Relaxed))
+            self.state.duration()
         }
 
         fn IsPaused(&self) -> BOOL {
@@ -2470,18 +2757,24 @@ mod tests {
         }
 
         fn GetDefaultPlaybackRate(&self) -> f64 {
-            1.0
+            self.state.default_playback_rate()
         }
 
-        fn SetDefaultPlaybackRate(&self, _rate: f64) -> Result<()> {
+        fn SetDefaultPlaybackRate(&self, rate: f64) -> Result<()> {
+            self.state
+                .default_playback_rate_bits
+                .store(rate.to_bits(), Ordering::Relaxed);
             Ok(())
         }
 
         fn GetPlaybackRate(&self) -> f64 {
-            1.0
+            self.state.playback_rate()
         }
 
-        fn SetPlaybackRate(&self, _rate: f64) -> Result<()> {
+        fn SetPlaybackRate(&self, rate: f64) -> Result<()> {
+            self.state
+                .playback_rate_bits
+                .store(rate.to_bits(), Ordering::Relaxed);
             Ok(())
         }
 
@@ -2506,20 +2799,42 @@ mod tests {
         }
 
         fn GetLoop(&self) -> BOOL {
-            false.into()
+            self.state.loop_enabled.load(Ordering::Relaxed).into()
         }
 
-        fn SetLoop(&self, _loop: BOOL) -> Result<()> {
+        fn SetLoop(&self, looping: BOOL) -> Result<()> {
+            let enabled = looping.as_bool();
+            self.state.loop_enabled.store(enabled, Ordering::Relaxed);
+            if enabled {
+                // Real `IMFMediaEngine::IsEnded` reports false whenever `SetLoop(true)` is active.
+                self.state.ended.store(false, Ordering::Relaxed);
+            }
+            self.state.set_loop_calls.fetch_add(1, Ordering::Relaxed);
+            if enabled {
+                self.state
+                    .set_loop_true_calls
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             Ok(())
         }
 
         fn Play(&self) -> Result<()> {
             self.state.paused.store(false, Ordering::Relaxed);
+            self.state.ended.store(false, Ordering::Relaxed);
+            let default_rate = self
+                .state
+                .default_playback_rate_bits
+                .load(Ordering::Relaxed);
+            self.state
+                .playback_rate_bits
+                .store(default_rate, Ordering::Relaxed);
+            self.state.play_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
         fn Pause(&self) -> Result<()> {
             self.state.paused.store(true, Ordering::Relaxed);
+            self.state.pause_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
@@ -2574,6 +2889,7 @@ mod tests {
         }
 
         fn Shutdown(&self) -> Result<()> {
+            self.state.shutdown_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
@@ -2804,6 +3120,1341 @@ mod tests {
         state.fresh_frames.store(0, Ordering::Relaxed);
         surface.tick();
         assert!(!item.pumping.get());
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    fn mount_end_event_video() -> (Rc<crate::app::AppView>, NodeId, Rc<VideoItem>) {
+        let (app, id, item) = mount_test_video(400.0, 200.0);
+        let surface = app.surface();
+        let mut mask = nsh_core::EventMask::default();
+        mask.set(EventKind::End, true);
+        surface.apply(&nsh_core::MountBatch {
+            items: vec![nsh_core::MountItem::Events { id, events: mask }],
+        });
+        surface.record_events();
+        (app, id, item)
+    }
+
+    fn take_end_events(surface: &Surface, id: NodeId) -> usize {
+        surface
+            .take_events()
+            .into_iter()
+            .filter(|(node, kind, payload)| {
+                *node == id && *kind == EventKind::End && *payload == EventPayload::None
+            })
+            .count()
+    }
+
+    #[test]
+    fn repeat_emits_end_and_restarts_each_loop() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: true,
+            rate: 1.0,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+
+        props.paused = false;
+        props.rate = 1.5;
+        item.set(surface, &props, None);
+        assert_eq!(state.set_loop_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.set_loop_true_calls.load(Ordering::Relaxed), 1);
+        assert!(state.loop_enabled.load(Ordering::Relaxed));
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.default_playback_rate(), 1.5);
+        assert_eq!(state.playback_rate(), 1.5);
+
+        for round in 1..=3 {
+            // Native `SetLoop(true)` seeks back to 0.0 on Media Foundation's
+            // own thread and emits `SEEKING` followed by `SEEKED` without
+            // `ENDED` or UI-initiated `SetCurrentTime` / `Play`.
+            state
+                .current_time_bits
+                .store(0.0f64.to_bits(), Ordering::Relaxed);
+            item.notified(
+                surface,
+                item.serial.get(),
+                MF_MEDIA_ENGINE_EVENT_SEEKING.0 as u32,
+                0,
+                0,
+            );
+            assert_eq!(
+                take_end_events(surface, id),
+                1,
+                "loop {round}: onEnd must fire exactly once on native loop SEEKING"
+            );
+            item.notified(
+                surface,
+                item.serial.get(),
+                MF_MEDIA_ENGINE_EVENT_SEEKED.0 as u32,
+                0,
+                0,
+            );
+            assert_eq!(take_end_events(surface, id), 0);
+            assert!(!item.status.ended.get(), "loop {round}: ended stays false");
+            assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+            assert!(!state.paused.load(Ordering::Relaxed));
+            assert!(!state.ended.load(Ordering::Relaxed));
+            assert_eq!(state.default_playback_rate(), 1.5);
+            assert_eq!(state.playback_rate(), 1.5);
+            assert!(state.loop_enabled.load(Ordering::Relaxed));
+            assert!(item.pumping.get(), "loop {round}: frame pump stays active");
+            assert!(item.want_frame.get().is_some());
+
+            // Frame pumping continues smoothly into the new loop.
+            state.fresh_frames.store(1, Ordering::Relaxed);
+            surface.tick();
+            assert_eq!(state.transfer_calls.load(Ordering::Relaxed), round);
+            assert!(item.pumping.get());
+        }
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn non_repeating_end_emits_once_and_marks_ended_without_restarting() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: false,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.set_loop_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.set_loop_true_calls.load(Ordering::Relaxed), 0);
+        assert!(!state.loop_enabled.load(Ordering::Relaxed));
+
+        state
+            .current_time_bits
+            .store(10.0f64.to_bits(), Ordering::Relaxed);
+        state.ended.store(true, Ordering::Relaxed);
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+            0,
+            0,
+        );
+
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(item.status.ended.get());
+        assert_eq!(state.current_time(), 10.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        // Duplicate ENDED notifications while already ended emit nothing and
+        // never restart playback.
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+            0,
+            0,
+        );
+        assert_eq!(take_end_events(surface, id), 0);
+        assert!(item.status.ended.get());
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn scrubbing_to_end_keeps_repeat_video_looping_and_failed_videos_ignore_seeks() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let props = VideoProps {
+            controls: true,
+            paused: false,
+            repeat: true,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+        item.set(surface, &props, None);
+        state.paused.store(false, Ordering::Relaxed);
+
+        let (_, end) = bar_layout(400.0, 0.0, 10.0).scrubber.expect("scrubber");
+        let pointer = |kind, x| ItemPointer {
+            kind,
+            x,
+            y: 200.0 - BAR / 2.0,
+            clicks: 1,
+            modifiers: crate::input::Modifiers::default(),
+            button: 0,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+        let notify = |ev: MF_MEDIA_ENGINE_EVENT| {
+            item.notified(surface, item.serial.get(), ev.0 as u32, 0, 0);
+        };
+
+        // Dragging the scrubber to the right end (1.0 * duration) and holding
+        // it: our scrub seek is ignored by `onEnd`, then Media Foundation's
+        // native `SetLoop(true)` wrap fires `onEnd` once while `scrubbing` is
+        // still held, and releasing keeps the video playing and looping.
+        assert!(item.pointer(&pointer(PointerKind::Down, end)));
+        assert!(item.scrubbing.get());
+        assert!((state.current_time() - 10.0).abs() < 1e-3);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 0);
+
+        // Native loop wrap occurs while the user is still holding the scrubber
+        // at the end.
+        state
+            .current_time_bits
+            .store(0.0f64.to_bits(), Ordering::Relaxed);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(!item.status.ended.get());
+        assert!(item.playing());
+
+        assert!(item.pointer(&pointer(PointerKind::Up, end)));
+        assert!(!item.scrubbing.get());
+        assert!(!item.status.ended.get());
+        assert!(item.playing());
+
+        // Subsequent native loops continue reporting `onEnd`.
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 1);
+
+        // Failed videos ignore `seek()`, `SEEKING`, and `ENDED`.
+        item.status.failed.set(true);
+        let calls_before = state.set_current_time_calls.load(Ordering::Relaxed);
+        item.seek(2.0);
+        assert_eq!(
+            state.set_current_time_calls.load(Ordering::Relaxed),
+            calls_before
+        );
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_ENDED);
+        assert_eq!(take_end_events(surface, id), 0);
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn dynamic_repeat_toggles_mid_playback_and_when_already_ended() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            controls: true,
+            paused: true,
+            repeat: false,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+        let notify = |ev: MF_MEDIA_ENGINE_EVENT| {
+            item.notified(surface, item.serial.get(), ev.0 as u32, 0, 0);
+        };
+        let notify_native_loop = || {
+            state
+                .current_time_bits
+                .store(0.0f64.to_bits(), Ordering::Relaxed);
+            notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+            notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        };
+        let notify_non_repeat_end = || {
+            state
+                .current_time_bits
+                .store(10.0f64.to_bits(), Ordering::Relaxed);
+            state.ended.store(true, Ordering::Relaxed);
+            notify(MF_MEDIA_ENGINE_EVENT_ENDED);
+        };
+
+        // Start playing with repeat=false, then enable repeat mid-playback.
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+        assert!(!state.loop_enabled.load(Ordering::Relaxed));
+
+        props.repeat = true;
+        item.set(surface, &props, None);
+        assert!(state.loop_enabled.load(Ordering::Relaxed));
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        notify_native_loop();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(!item.status.ended.get());
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        // Disable repeat mid-playback: next end stops without looping.
+        props.repeat = false;
+        item.set(surface, &props, None);
+        assert!(!state.loop_enabled.load(Ordering::Relaxed));
+
+        notify_non_repeat_end();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(item.status.ended.get());
+        assert!(!item.playing());
+
+        // Toggling repeat false -> true on an ALREADY ended video must NOT
+        // spuriously restart playback (#2427), and `playing()` stays false even
+        // though `SetLoop(true)` clears `IMFMediaEngine::IsEnded()`.
+        item.want_frame.set(None);
+        surface.tick();
+        assert!(!item.pumping.get());
+
+        props.repeat = true;
+        item.set(surface, &props, None);
+        assert!(state.loop_enabled.load(Ordering::Relaxed));
+        assert!(!state.ended.load(Ordering::Relaxed));
+        assert!(item.status.ended.get());
+        assert!(!item.playing());
+        assert!(!item.pumping.get());
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(take_end_events(surface, id), 0);
+
+        // Seeking resumes the ended video without emitting a false `onEnd` for
+        // the user seek, and the next native loop reports `onEnd`.
+        item.seek(2.5);
+        assert!(!item.status.ended.get());
+        assert!(item.playing());
+        assert_eq!(state.current_time(), 2.5);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 2);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 0);
+
+        notify_native_loop();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(!item.status.ended.get());
+
+        // Ended with repeat=false -> repeat=true stays ended until paused
+        // changes true -> false (rewinding via tracked `set_current_time`).
+        props.repeat = false;
+        item.set(surface, &props, None);
+        notify_non_repeat_end();
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(item.status.ended.get());
+
+        props.repeat = true;
+        item.set(surface, &props, None);
+        assert!(item.status.ended.get());
+        assert!(!item.playing());
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 2);
+
+        props.paused = true;
+        item.set(surface, &props, None);
+        assert!(item.status.ended.get());
+        assert_eq!(state.pause_calls.load(Ordering::Relaxed), 1);
+
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert!(!item.status.ended.get());
+        assert_eq!(state.current_time(), 0.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 3);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 0);
+
+        notify_native_loop();
+        assert_eq!(take_end_events(surface, id), 1);
+
+        // Control-bar Play button on an ended video also tracks its rewind to
+        // 0.0 without emitting a false `onEnd`.
+        props.repeat = false;
+        item.set(surface, &props, None);
+        notify_non_repeat_end();
+        assert_eq!(take_end_events(surface, id), 1);
+        props.repeat = true;
+        item.set(surface, &props, None);
+        assert!(!item.playing());
+        let play_click = ItemPointer {
+            kind: PointerKind::Down,
+            x: BUTTON / 2.0,
+            y: 200.0 - BAR / 2.0,
+            clicks: 1,
+            modifiers: crate::input::Modifiers::default(),
+            button: 0,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+        assert!(item.pointer(&play_click));
+        assert!(!item.status.ended.get());
+        assert_eq!(state.current_time(), 0.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 4);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 0);
+        notify_native_loop();
+        assert_eq!(take_end_events(surface, id), 1);
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn seek_interactions_across_loop_paused_and_ended_states() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: true,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+        let notify = |ev: MF_MEDIA_ENGINE_EVENT| {
+            item.notified(surface, item.serial.get(), ev.0 as u32, 0, 0);
+        };
+
+        // Mid-loop seek while playing updates time without extra Play or false
+        // `onEnd`, then reaching the end still emits `onEnd` on native loop.
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        item.seek(4.0);
+        assert_eq!(state.current_time(), 4.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 0);
+
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 1);
+
+        // Seek while paused with repeat=true keeps frame pumping (#7867),
+        // emits no `onEnd`, and never starts playback.
+        props.paused = true;
+        item.set(surface, &props, None);
+        item.want_frame.set(None);
+        surface.tick();
+        assert!(!item.pumping.get());
+
+        item.seek(6.0);
+        assert_eq!(state.current_time(), 6.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+        assert!(item.want_frame.get().is_some());
+        assert!(item.pumping.get());
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 0);
+
+        // Seek after a non-repeating end restarts playback from the seek target.
+        props.repeat = false;
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 2);
+
+        state
+            .current_time_bits
+            .store(10.0f64.to_bits(), Ordering::Relaxed);
+        state.ended.store(true, Ordering::Relaxed);
+        notify(MF_MEDIA_ENGINE_EVENT_ENDED);
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(item.status.ended.get());
+
+        item.seek(3.0);
+        assert!(!item.status.ended.get());
+        assert_eq!(state.current_time(), 3.0);
+        assert_eq!(state.set_current_time_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 3);
+        assert!(item.pumping.get());
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 0);
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn source_switch_drops_stale_end_and_resets_loop_state() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: true,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        if let Some(p) = item.props.borrow_mut().as_mut() {
+            p.source = Some("test://clip-a.mp4".into());
+        }
+        let state_a = install_fake_engine(&item, 10.0);
+
+        props.source = Some("test://clip-a.mp4".into());
+        props.paused = false;
+        item.set(surface, &props, None);
+        let serial_a = item.serial.get();
+        assert_eq!(state_a.play_calls.load(Ordering::Relaxed), 1);
+
+        // Start an uncompleted seek on source A before switching sources: its
+        // pending tracker state must not leak into source B and swallow B's
+        // first loop `onEnd`.
+        item.seek(3.0);
+        item.status.ended.set(true);
+        props.source = None;
+        item.set(surface, &props, None);
+        let serial_b = item.serial.get();
+        assert!(serial_b > serial_a);
+        assert_eq!(state_a.pause_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state_a.shutdown_calls.load(Ordering::Relaxed), 1);
+        assert!(!item.status.ended.get());
+
+        if let Some(p) = item.props.borrow_mut().as_mut() {
+            p.source = Some("test://clip-b.mp4".into());
+        }
+        let state_b = install_fake_engine(&item, 8.0);
+        state_b.paused.store(false, Ordering::Relaxed);
+
+        // Late SEEKING / ENDED from the old source are ignored completely.
+        item.notified(
+            surface,
+            serial_a,
+            MF_MEDIA_ENGINE_EVENT_SEEKING.0 as u32,
+            0,
+            0,
+        );
+        item.notified(
+            surface,
+            serial_a,
+            MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32,
+            0,
+            0,
+        );
+        assert_eq!(take_end_events(surface, id), 0);
+        assert_eq!(state_b.set_current_time_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(state_b.play_calls.load(Ordering::Relaxed), 0);
+        assert!(!item.status.ended.get());
+
+        // First native loop SEEKING on source B emits `onEnd` once.
+        item.notified(
+            surface,
+            serial_b,
+            MF_MEDIA_ENGINE_EVENT_SEEKING.0 as u32,
+            0,
+            0,
+        );
+        item.notified(
+            surface,
+            serial_b,
+            MF_MEDIA_ENGINE_EVENT_SEEKED.0 as u32,
+            0,
+            0,
+        );
+        assert_eq!(take_end_events(surface, id), 1);
+        assert!(!item.status.ended.get());
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    fn mount_hosted_video(
+        width: f32,
+        height: f32,
+    ) -> (Rc<crate::app::AppView>, NodeId, Rc<VideoItem>) {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.resized((width as u32, height as u32), 1.0);
+        let id = 2;
+        surface.apply(&nsh_core::MountBatch {
+            items: vec![
+                nsh_core::MountItem::Create {
+                    id,
+                    kind: nsh_core::ViewKind::Video,
+                },
+                nsh_core::MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                nsh_core::MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(0.0, 0.0, width, height),
+                },
+            ],
+        });
+        let item = match surface.native.hosts.borrow().get(&id) {
+            Some(super::super::Host::Video(item)) => item.clone(),
+            _ => panic!("no hosted video {id}"),
+        };
+        (app, id, item)
+    }
+
+    fn solid_poster(
+        width: u32,
+        height: u32,
+        bgra: [u8; 4],
+        scale: f32,
+    ) -> crate::image::CanvasBitmap {
+        let pixels = bgra.repeat((width * height) as usize);
+        crate::image::CanvasBitmap {
+            frame: crate::image::Frame::from_bgra(width, height, pixels),
+            scale,
+            vector: false,
+        }
+    }
+
+    fn set_and_capture_poster(
+        item: &Rc<VideoItem>,
+        surface: &Rc<Surface>,
+        props: &VideoProps,
+    ) -> Option<(String, PosterDone)> {
+        let mut captured = None;
+        item.set_with_poster_loader(surface, props, None, |_surface, uri, _scale, done| {
+            captured = Some((uri.to_owned(), done));
+        });
+        captured
+    }
+
+    fn first_poster_pixel(item: &VideoItem) -> Option<[u8; 4]> {
+        item.poster.borrow().as_ref().map(|p| {
+            [
+                p.frame.data()[0],
+                p.frame.data()[1],
+                p.frame.data()[2],
+                p.frame.data()[3],
+            ]
+        })
+    }
+
+    fn bgr_at(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 3] {
+        let offset = (y * width + x) * 4;
+        [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
+    }
+
+    #[test]
+    fn poster_race_ignores_late_load_after_newer_poster_on_same_source() {
+        let (app, id, item) = mount_hosted_video(200.0, 200.0);
+        let surface = app.surface();
+        let view = surface.view(id).expect("mounted video view");
+
+        let mut props = VideoProps {
+            source: Some("asset:/clip.mp4".into()),
+            poster: Some("poster-a.png".into()),
+            paused: true,
+            ..Default::default()
+        };
+        let (uri_a, done_a) =
+            set_and_capture_poster(&item, surface, &props).expect("poster A load");
+        assert_eq!(uri_a, "poster-a.png");
+        let serial_a = item.serial.get();
+        let poster_serial_a = item.poster_serial.get();
+
+        // Switch poster on the same video source: source serial stays equal,
+        // while poster_serial advances to invalidate slow load A.
+        props.poster = Some("poster-b.png".into());
+        let (uri_b, done_b) =
+            set_and_capture_poster(&item, surface, &props).expect("poster B load");
+        assert_eq!(uri_b, "poster-b.png");
+        assert_eq!(item.serial.get(), serial_a);
+        assert!(item.poster_serial.get() > poster_serial_a);
+
+        // Fast load B finishes first and updates the view.
+        let _ = surface.take_damage();
+        let changes_before_b = view.changes();
+        done_b(Ok(solid_poster(64, 32, [255, 0, 0, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((64, 32))
+        );
+        assert_eq!(first_poster_pixel(&item), Some([255, 0, 0, 255]));
+        assert!(surface.has_damage());
+        assert!(view.changes() > changes_before_b);
+
+        // Slow load A finishes late: B stays active and no redraw is queued.
+        let _ = surface.take_damage();
+        let changes_before_a = view.changes();
+        done_a(Ok(solid_poster(32, 64, [0, 0, 255, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((64, 32))
+        );
+        assert_eq!(first_poster_pixel(&item), Some([255, 0, 0, 255]));
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before_a);
+
+        // ABA sequence (A1 -> B2 -> A2): only the latest A2 generation is
+        // applied; earlier A1 and B2 completions are ignored.
+        props.poster = Some("poster-a.png".into());
+        let (_, done_a1) = set_and_capture_poster(&item, surface, &props).expect("poster A1 load");
+        props.poster = Some("poster-b.png".into());
+        let (_, done_b2) = set_and_capture_poster(&item, surface, &props).expect("poster B2 load");
+        props.poster = Some("poster-a.png".into());
+        let (_, done_a2) = set_and_capture_poster(&item, surface, &props).expect("poster A2 load");
+        done_b2(Ok(solid_poster(16, 16, [255, 0, 0, 255], 1.0)));
+        done_a1(Ok(solid_poster(24, 24, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        done_a2(Ok(solid_poster(48, 48, [0, 255, 0, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((48, 48))
+        );
+        assert_eq!(first_poster_pixel(&item), Some([0, 255, 0, 255]));
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn own_seeks_coalescing_failed_seeks_and_early_seeks_never_drift_loop_end() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let props = VideoProps {
+            paused: false,
+            repeat: true,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+        item.set(surface, &props, None);
+        let notify = |ev: MF_MEDIA_ENGINE_EVENT| {
+            item.notified(surface, item.serial.get(), ev.0 as u32, 0, 0);
+        };
+
+        // 1. Three consecutive seeks in a row, each completing SEEKING/SEEKED.
+        for t in [1.0, 4.0, 8.0] {
+            item.seek(t);
+            notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+            notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        }
+        assert_eq!(take_end_events(surface, id), 0);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 1);
+
+        // 2. Coalesced burst of synchronous seeks before SEEKING begins -> 1 pair,
+        //    plus a coalesced burst while SEEKING is active -> 1 follow-up pair.
+        for step in 1..=10 {
+            item.seek(step as f64 * 0.5);
+        }
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        for step in 1..=10 {
+            item.seek(5.0 + step as f64 * 0.4);
+        }
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 0);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 1);
+
+        // 3. A failed `SetCurrentTime` call rolls back the tracker so the very
+        //    next native loop `SEEKING` still emits `onEnd`.
+        state.fail_next_seek.store(true, Ordering::Relaxed);
+        item.seek(3.5);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 1);
+
+        // 4. Two user seeks arriving while a native loop seek is already between
+        //    `SEEKING` and `SEEKED` coalesce into one follow-up own seek without
+        //    swallowing the next loop's `onEnd`.
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        assert_eq!(take_end_events(surface, id), 1);
+        item.seek(2.0);
+        item.seek(6.0);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 0);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 1);
+
+        // 5. Pre-metadata early seeks (`GetReadyState() == 0`):
+        //    - `seek(0.0)` emits no `SEEKING` after `LOADEDMETADATA`;
+        //    - `seek(1.5)` then `seek(2.5)` emits one `SEEKING` after `LOADEDMETADATA`;
+        //    - `seek(1.5)` then `seek(0.0)` cancels the pending initial seek.
+        item.close();
+        let state = install_fake_engine(&item, 10.0);
+        state.ready_state.store(0, Ordering::Relaxed);
+        item.set(surface, &props, None);
+        item.seek(0.0);
+        notify(MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA);
+        state.ready_state.store(4, Ordering::Relaxed);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 1);
+
+        item.close();
+        let state = install_fake_engine(&item, 10.0);
+        state.ready_state.store(0, Ordering::Relaxed);
+        item.set(surface, &props, None);
+        item.seek(1.5);
+        item.seek(2.5);
+        notify(MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA);
+        state.ready_state.store(4, Ordering::Relaxed);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 0);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 1);
+
+        item.close();
+        let state = install_fake_engine(&item, 10.0);
+        state.ready_state.store(0, Ordering::Relaxed);
+        item.set(surface, &props, None);
+        item.seek(1.5);
+        item.seek(0.0);
+        notify(MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA);
+        state.ready_state.store(4, Ordering::Relaxed);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKING);
+        notify(MF_MEDIA_ENGINE_EVENT_SEEKED);
+        assert_eq!(take_end_events(surface, id), 1);
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn reentrant_mutations_during_own_seek_and_after_loop_end_stay_consistent() {
+        let (app, id, item) = mount_end_event_video();
+        let surface = app.surface();
+        let mut props = VideoProps {
+            paused: true,
+            repeat: true,
+            ..Default::default()
+        };
+        item.set(surface, &props, None);
+        let state = install_fake_engine(&item, 10.0);
+        props.paused = false;
+        item.set(surface, &props, None);
+        assert_eq!(state.play_calls.load(Ordering::Relaxed), 1);
+
+        // 1. Native loop `onEnd` followed by pausing, disabling `repeat`, or
+        //    seeking updates the engine cleanly without borrow conflicts.
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_SEEKING.0 as u32,
+            0,
+            0,
+        );
+        assert_eq!(take_end_events(surface, id), 1);
+        props.paused = true;
+        item.set(surface, &props, None);
+        assert!(state.paused.load(Ordering::Relaxed));
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_SEEKED.0 as u32,
+            0,
+            0,
+        );
+
+        props.paused = false;
+        item.set(surface, &props, None);
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_SEEKING.0 as u32,
+            0,
+            0,
+        );
+        assert_eq!(take_end_events(surface, id), 1);
+        props.repeat = false;
+        item.set(surface, &props, None);
+        assert!(!state.loop_enabled.load(Ordering::Relaxed));
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_SEEKED.0 as u32,
+            0,
+            0,
+        );
+
+        // 2. Re-entrant prop or source updates during `SetCurrentTime` (e.g.
+        //    COM STA message pumping) hold no `RefCell` or `Mutex` across the
+        //    COM call and never deadlock or panic.
+        props.repeat = true;
+        item.set(surface, &props, None);
+        {
+            let item_hook = item.clone();
+            let surface_hook = surface.clone();
+            let paused_props = VideoProps {
+                paused: true,
+                repeat: true,
+                ..Default::default()
+            };
+            FAKE_ON_SET_CURRENT_TIME.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_| {
+                    item_hook.set(&surface_hook, &paused_props, None);
+                }));
+            });
+            item.seek(4.0);
+            assert!(state.paused.load(Ordering::Relaxed));
+            item.notified(
+                surface,
+                item.serial.get(),
+                MF_MEDIA_ENGINE_EVENT_SEEKING.0 as u32,
+                0,
+                0,
+            );
+            item.notified(
+                surface,
+                item.serial.get(),
+                MF_MEDIA_ENGINE_EVENT_SEEKED.0 as u32,
+                0,
+                0,
+            );
+            assert_eq!(take_end_events(surface, id), 0);
+        }
+
+        if let Some(p) = item.props.borrow_mut().as_mut() {
+            p.source = Some("test://old.mp4".into());
+        }
+        let serial_before = item.serial.get();
+        {
+            let item_hook = item.clone();
+            let surface_hook = surface.clone();
+            let closed_props = VideoProps {
+                source: None,
+                paused: false,
+                repeat: true,
+                ..Default::default()
+            };
+            FAKE_ON_SET_CURRENT_TIME.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |_| {
+                    item_hook.set(&surface_hook, &closed_props, None);
+                }));
+            });
+            item.seek(5.0);
+            assert!(item.serial.get() > serial_before);
+            assert_eq!(state.shutdown_calls.load(Ordering::Relaxed), 1);
+        }
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn poster_clear_ignores_late_load_and_invalidates_active_poster() {
+        let (app, id, item) = mount_hosted_video(200.0, 200.0);
+        let surface = app.surface();
+        let view = surface.view(id).expect("mounted video view");
+        view.state_mut().style.background_color = Color::rgba(0, 0, 0, 255);
+        let mut harness = crate::render::TestFrameHarness::new((200, 200), 1.0).unwrap();
+
+        // 1. Slow load A followed by clearing poster to None on the same source.
+        let mut props = VideoProps {
+            source: Some("asset:/clip.mp4".into()),
+            poster: Some("poster-a.png".into()),
+            paused: true,
+            ..Default::default()
+        };
+        let (_, done_a) = set_and_capture_poster(&item, surface, &props).expect("poster A load");
+        let serial_a = item.serial.get();
+
+        props.poster = None;
+        assert!(set_and_capture_poster(&item, surface, &props).is_none());
+        assert_eq!(item.serial.get(), serial_a);
+        assert!(item.poster.borrow().is_none());
+
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_a(Ok(solid_poster(80, 80, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before);
+
+        // 2. Clearing an already-shown poster marks the view changed/damaged
+        //    and repaints the cleared background cleanly.
+        props.poster = Some("poster-active.png".into());
+        let (_, done_active) =
+            set_and_capture_poster(&item, surface, &props).expect("active poster load");
+        done_active(Ok(solid_poster(80, 80, [0, 0, 255, 255], 1.0)));
+        harness.draw_whole(surface).unwrap();
+        let shown = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&shown, 200, 100, 100), [0, 0, 255]);
+
+        // Clearing directly via show_poster_with invalidates the view without
+        // relying on VideoItem::set's trailing self.changed(surface).
+        let changes_before = view.changes();
+        item.show_poster_with(surface, None, |_, _, _, _| {
+            panic!("clearing poster must not start a load");
+        });
+        assert!(item.poster.borrow().is_none());
+        assert!(surface.has_damage());
+        assert!(view.changes() > changes_before);
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let cleared = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&cleared, 200, 100, 100), [0, 0, 0]);
+
+        // Clearing through VideoItem::set(poster: None) likewise repaints away
+        // the active poster.
+        props.poster = Some("poster-active-2.png".into());
+        let (_, done_active_2) =
+            set_and_capture_poster(&item, surface, &props).expect("second active poster load");
+        done_active_2(Ok(solid_poster(80, 80, [0, 0, 255, 255], 1.0)));
+        let _ = harness.draw_partial(surface).unwrap();
+        let shown_2 = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&shown_2, 200, 100, 100), [0, 0, 255]);
+
+        let changes_before = view.changes();
+        props.poster = None;
+        assert!(set_and_capture_poster(&item, surface, &props).is_none());
+        assert!(item.poster.borrow().is_none());
+        assert!(surface.has_damage());
+        assert!(view.changes() > changes_before);
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let cleared_2 = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&cleared_2, 200, 100, 100), [0, 0, 0]);
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn poster_race_ignores_late_load_after_source_switch_and_close() {
+        let (app, id, item) = mount_hosted_video(200.0, 200.0);
+        let surface = app.surface();
+        let view = surface.view(id).expect("mounted video view");
+
+        let mut props = VideoProps {
+            source: Some("asset:/v1.mp4".into()),
+            poster: Some("poster.png".into()),
+            paused: true,
+            ..Default::default()
+        };
+        let (_, done_v1) = set_and_capture_poster(&item, surface, &props).expect("v1 poster load");
+
+        // Switch video source (even with the same poster URI).
+        props.source = Some("asset:/v2.mp4".into());
+        let (_, done_v2) = set_and_capture_poster(&item, surface, &props).expect("v2 poster load");
+
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_v1(Ok(solid_poster(100, 50, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before);
+
+        done_v2(Ok(solid_poster(50, 100, [255, 0, 0, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((50, 100))
+        );
+
+        // close() keeps an already-shown poster for removal animations, while
+        // open() drops the previous source's poster.
+        item.close();
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((50, 100))
+        );
+        item.open(surface, Some("asset:/v3.mp4"), None);
+        assert!(item.poster.borrow().is_none());
+
+        // An in-flight poster load invalidated by close() is ignored.
+        let mut captured = None;
+        item.show_poster_with(surface, Some("poster-v3.png"), |_, _, _, done| {
+            captured = Some(done);
+        });
+        let done_v3 = captured.expect("v3 poster load");
+        item.close();
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_v3(Ok(solid_poster(64, 64, [0, 255, 0, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before);
+
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn poster_cleared_and_late_load_ignored_after_first_frame() {
+        let (app, id, item) = mount_hosted_video(200.0, 200.0);
+        let surface = app.surface();
+        let view = surface.view(id).expect("mounted video view");
+
+        // 1. FIRSTFRAMEREADY clears an active poster and invalidates the view.
+        let props = VideoProps {
+            poster: Some("poster-a.png".into()),
+            paused: true,
+            ..Default::default()
+        };
+        let (_, done_a) = set_and_capture_poster(&item, surface, &props).expect("poster A load");
+        let _ = install_fake_engine(&item, 10.0);
+        done_a(Ok(solid_poster(80, 40, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_some());
+
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 as u32,
+            0,
+            0,
+        );
+        assert!(item.poster.borrow().is_none());
+        assert!(item.status.first_frame.get());
+        assert!(surface.has_damage());
+        assert!(view.changes() > changes_before);
+
+        // 2. A slow in-flight poster load completing after FIRSTFRAMEREADY is
+        //    ignored, and requesting another poster afterwards starts no load.
+        item.open(surface, None, None);
+        let _ = install_fake_engine(&item, 10.0);
+        let mut captured = None;
+        item.show_poster_with(surface, Some("slow-before-first.png"), |_, _, _, done| {
+            captured = Some(done);
+        });
+        let done_slow = captured.expect("slow poster load");
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 as u32,
+            0,
+            0,
+        );
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_slow(Ok(solid_poster(80, 40, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before);
+        item.show_poster_with(surface, Some("after-first.png"), |_, _, _, _| {
+            panic!("must not start poster load after first frame");
+        });
+
+        // 3. A transferred video frame clears any active poster and rejects a
+        //    late in-flight poster load even without FIRSTFRAMEREADY.
+        item.open(surface, None, None);
+        let state = install_fake_engine(&item, 10.0);
+        let mut captured = None;
+        item.show_poster_with(
+            surface,
+            Some("slow-before-transfer.png"),
+            |_, _, _, done| {
+                captured = Some(done);
+            },
+        );
+        let done_before_transfer = captured.expect("pre-transfer poster load");
+        *item.poster.borrow_mut() = Some(solid_poster(40, 40, [0, 255, 0, 255], 1.0));
+        state.fresh_frames.store(1, Ordering::Relaxed);
+        let _ = item.tick(surface, 0.0);
+        assert_eq!(state.transfer_calls.load(Ordering::Relaxed), 1);
+        assert!(item.frame.borrow().as_ref().is_some_and(|f| f.filled));
+        assert!(item.poster.borrow().is_none());
+
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_before_transfer(Ok(solid_poster(80, 40, [0, 0, 255, 255], 1.0)));
+        assert!(item.poster.borrow().is_none());
+        assert!(!surface.has_damage());
+        assert_eq!(view.changes(), changes_before);
+
+        // 4. LOADEDMETADATA alone (no first frame yet, e.g. audio-only media or
+        //    slow network decode) keeps accepting in-flight posters and poster
+        //    updates until FIRSTFRAMEREADY arrives.
+        item.open(surface, None, None);
+        let _ = install_fake_engine(&item, 10.0);
+        let mut captured = None;
+        item.show_poster_with(surface, Some("slow-before-loaded.png"), |_, _, _, done| {
+            captured = Some(done);
+        });
+        let done_before_loaded = captured.expect("pre-loaded poster load");
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32,
+            0,
+            0,
+        );
+        assert!(item.status.loaded.get());
+        assert!(!item.status.first_frame.get());
+        let _ = surface.take_damage();
+        let changes_before = view.changes();
+        done_before_loaded(Ok(solid_poster(80, 40, [0, 0, 255, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((80, 40))
+        );
+        assert!(surface.has_damage());
+        assert!(view.changes() > changes_before);
+
+        // Changing poster between LOADEDMETADATA and FIRSTFRAMEREADY works and
+        // still ignores stale loads.
+        let mut captured_mid_a = None;
+        item.show_poster_with(surface, Some("mid-a.png"), |_, _, _, done| {
+            captured_mid_a = Some(done);
+        });
+        let done_mid_a = captured_mid_a.expect("mid-a poster load");
+        let mut captured_mid_b = None;
+        item.show_poster_with(surface, Some("mid-b.png"), |_, _, _, done| {
+            captured_mid_b = Some(done);
+        });
+        let done_mid_b = captured_mid_b.expect("mid-b poster load");
+        done_mid_b(Ok(solid_poster(40, 80, [255, 0, 0, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((40, 80))
+        );
+        done_mid_a(Ok(solid_poster(80, 40, [0, 255, 0, 255], 1.0)));
+        assert_eq!(
+            item.poster.borrow().as_ref().map(|p| p.frame.size()),
+            Some((40, 80))
+        );
+
+        // Once FIRSTFRAMEREADY arrives afterwards, the poster is cleared.
+        item.notified(
+            surface,
+            item.serial.get(),
+            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 as u32,
+            0,
+            0,
+        );
+        assert!(item.poster.borrow().is_none());
+
+        item.close();
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn switching_posters_updates_aspect_ratio_resize_mode_and_draw_output() {
+        let (app, id, item) = mount_hosted_video(200.0, 200.0);
+        let surface = app.surface();
+        let view = surface.view(id).expect("mounted video view");
+        view.state_mut().style.background_color = Color::rgba(0, 0, 0, 255);
+        let mut harness = crate::render::TestFrameHarness::new((200, 200), 1.0).unwrap();
+        harness.draw_whole(surface).unwrap();
+
+        // 1. Landscape poster (2:1) under Contain occupies y in [50, 150).
+        let mut props = VideoProps {
+            source: Some("asset:/clip.mp4".into()),
+            poster: Some("landscape.png".into()),
+            resize_mode: ResizeMode::Contain,
+            paused: true,
+            ..Default::default()
+        };
+        let (_, done_landscape) =
+            set_and_capture_poster(&item, surface, &props).expect("landscape poster load");
+        done_landscape(Ok(solid_poster(160, 80, [0, 0, 255, 255], 1.0)));
+        {
+            let poster = item.poster.borrow();
+            let poster = poster.as_ref().expect("landscape poster stored");
+            assert_eq!(poster.frame.size(), (160, 80));
+            assert_eq!(
+                poster_rect(poster, item.resize_mode(), (200.0, 200.0)),
+                (0.0, 50.0, 200.0, 100.0)
+            );
+        }
+        assert!(surface.has_damage());
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let landscape = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&landscape, 200, 10, 100), [0, 0, 255]);
+        assert_eq!(bgr_at(&landscape, 200, 100, 10), [0, 0, 0]);
+        assert_eq!(bgr_at(&landscape, 200, 100, 190), [0, 0, 0]);
+
+        // 2. Switch to portrait poster (1:2) under Contain: occupies x in [50, 150)
+        //    and clears the old landscape overhang.
+        props.poster = Some("portrait.png".into());
+        let (_, done_portrait) =
+            set_and_capture_poster(&item, surface, &props).expect("portrait poster load");
+        done_portrait(Ok(solid_poster(80, 160, [255, 0, 0, 255], 1.0)));
+        {
+            let poster = item.poster.borrow();
+            let poster = poster.as_ref().expect("portrait poster stored");
+            assert_eq!(poster.frame.size(), (80, 160));
+            assert_eq!(
+                poster_rect(poster, item.resize_mode(), (200.0, 200.0)),
+                (50.0, 0.0, 100.0, 200.0)
+            );
+        }
+        assert!(surface.has_damage());
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let portrait = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&portrait, 200, 100, 10), [255, 0, 0]);
+        assert_eq!(bgr_at(&portrait, 200, 100, 190), [255, 0, 0]);
+        assert_eq!(bgr_at(&portrait, 200, 10, 100), [0, 0, 0]);
+        assert_eq!(bgr_at(&portrait, 200, 190, 100), [0, 0, 0]);
+
+        // 3. Changing resize_mode to Cover reuses the active poster without
+        //    reloading and fills the full 200x200 box.
+        props.resize_mode = ResizeMode::Cover;
+        assert!(set_and_capture_poster(&item, surface, &props).is_none());
+        {
+            let poster = item.poster.borrow();
+            let poster = poster.as_ref().expect("portrait poster still stored");
+            assert_eq!(
+                poster_rect(poster, item.resize_mode(), (200.0, 200.0)),
+                (0.0, -100.0, 200.0, 400.0)
+            );
+        }
+        assert!(surface.has_damage());
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let covered = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&covered, 200, 10, 100), [255, 0, 0]);
+        assert_eq!(bgr_at(&covered, 200, 190, 100), [255, 0, 0]);
+        assert_eq!(bgr_at(&covered, 200, 100, 10), [255, 0, 0]);
+
+        // 4. Scaled poster (e.g. 2x rasterized SVG) preserves logical point
+        //    dimensions under Center.
+        props.poster = Some("scaled-vector.svg".into());
+        props.resize_mode = ResizeMode::Center;
+        let (_, done_scaled) =
+            set_and_capture_poster(&item, surface, &props).expect("scaled poster load");
+        done_scaled(Ok(solid_poster(160, 80, [0, 255, 0, 255], 2.0)));
+        {
+            let poster = item.poster.borrow();
+            let poster = poster.as_ref().expect("scaled poster stored");
+            assert_eq!(poster.frame.size(), (160, 80));
+            assert_eq!(
+                poster_rect(poster, item.resize_mode(), (200.0, 200.0)),
+                (60.0, 80.0, 80.0, 40.0)
+            );
+        }
+        let (drawn_px, _) = harness.draw_partial(surface).unwrap();
+        assert!(drawn_px > 0);
+        let centered = harness.read_all().unwrap();
+        assert_eq!(bgr_at(&centered, 200, 100, 100), [0, 255, 0]);
+        assert_eq!(bgr_at(&centered, 200, 50, 100), [0, 0, 0]);
+        assert_eq!(bgr_at(&centered, 200, 100, 70), [0, 0, 0]);
 
         item.close();
         // SAFETY: test app host window.

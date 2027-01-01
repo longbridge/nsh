@@ -483,7 +483,7 @@ pub(crate) fn appimage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Re
         );
     };
     let image = out.join(format!("{stem}-{}.AppImage", arch()));
-    let _ = fs::remove_file(&image);
+    crate::output_dir::remove_file(out, &image)?;
     let output = Command::new(&tool)
         .env("ARCH", arch())
         // Runs without FUSE, as in containers and CI.
@@ -728,17 +728,23 @@ pub(crate) fn flatpak(
     icon: bool,
 ) -> anyhow::Result<Option<PathBuf>> {
     let dir = out.join("flatpak");
-    // flatpak-builder empties the one and writes the other.
-    for used in ["flatpak/build", "flatpak/repo"] {
-        crate::output_dir::ensure_no_symlinks(out, Path::new(used))?;
+    let stem = crate::package::output_stem(app.name);
+    let bundle = out.join(format!("{stem}.flatpak"));
+    // flatpak-builder empties the one and writes the other, flatpak the
+    // bundle.
+    for used in [&dir.join("build"), &dir.join("repo"), &bundle] {
+        crate::output_dir::check(out, used)?;
     }
-    fs::create_dir_all(&dir)?;
+    if dir.join("repo").exists() {
+        crate::output_dir::ensure_links_stay_inside(&dir.join("repo"))?;
+    }
     let archive_path = format!(
         "../{}",
         archive.file_name().unwrap_or_default().to_string_lossy()
     );
     let manifest = dir.join(format!("{}.yml", app.id));
-    fs::write(
+    crate::output_dir::write(
+        out,
         &manifest,
         flatpak_manifest(
             app,
@@ -748,7 +754,6 @@ pub(crate) fn flatpak(
             icon,
         )?,
     )?;
-    let stem = crate::package::output_stem(app.name);
     let (Some(builder), Some(flatpak)) = (which("flatpak-builder"), which("flatpak")) else {
         ui::warn(format!(
             "flatpak-builder is not installed: wrote {} only; install flatpak-builder to build {stem}.flatpak",
@@ -767,7 +772,6 @@ pub(crate) fn flatpak(
     if !status.success() {
         bail!("flatpak-builder failed");
     }
-    let bundle = out.join(format!("{stem}.flatpak"));
     let status = Command::new(flatpak)
         .arg("build-bundle")
         .arg(&repo)
@@ -862,13 +866,16 @@ pub(crate) fn publish(args: &Args) -> anyhow::Result<()> {
     // The archive may have been built on another machine (CI): its executable,
     // not this host, says which processor Flathub builds it for.
     let arch = archive_arch(archive, &app.executable)?;
-    let out = args.out.clone().unwrap_or_else(|| {
-        crate::package::config_dir(&args.entry)
-            .join(".nsh/out/flathub")
-            .join(&app.id)
-    });
-    fs::create_dir_all(&out)?;
-    let manifest = out.join(format!("{}.yml", app.id));
+    let file = format!("{}.yml", app.id);
+    let (out, manifest) = match &args.out {
+        Some(out) => (out.clone(), out.join(file)),
+        None => {
+            let out = crate::output_dir::of(None, &crate::package::config_dir(&args.entry))?;
+            let manifest = out.join("flathub").join(&app.id).join(file);
+            (out, manifest)
+        }
+    };
+    crate::output_dir::check(&out, &manifest)?;
     let existing = fs::read_to_string(&manifest).ok();
     let text = match existing
         .as_deref()
@@ -906,7 +913,7 @@ pub(crate) fn publish(args: &Args) -> anyhow::Result<()> {
             )?
         }
     };
-    fs::write(&manifest, text)?;
+    crate::output_dir::write(&out, &manifest, text)?;
     ui::done(format!(
         "{} → {} {}",
         ui::path(&manifest),

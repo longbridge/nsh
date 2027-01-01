@@ -1,6 +1,7 @@
 //! The app's crates and nsh's: where they come from, their dependencies and how they are retargeted.
 
 use super::*;
+use crate::native_features::AppFeatures;
 
 /// A crate of the app (`nsh.json` `"rust"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,6 +376,19 @@ impl Nsh {
         self.source().map(|dir| nsh_crate(dir, name))
     }
 
+    /// Whether the generated crates run apps on nshs too (`--nshs`): nsh's
+    /// crates are this nightly's own commit, or a checkout with it (no
+    /// published ones have it, and Cargo refuses a workspace that asks for a
+    /// feature a crate lacks).
+    pub(super) fn has_nshs(&self) -> bool {
+        if matches!(self, Nsh::Nightly(_)) {
+            return true;
+        }
+        self.crate_dir("nsh-macos-host")
+            .and_then(|dir| std::fs::read_to_string(dir.join("Cargo.toml")).ok())
+            .is_some_and(|manifest| manifest.lines().any(|l| l.starts_with("nshs = ")))
+    }
+
     /// The dependency on nsh's crate `name` for a generated manifest, with
     /// `extra` keys (`, default-features = false`): `{ version = "=0.1.1" }`
     /// or `{ path = "…" }`.
@@ -441,17 +455,37 @@ pub(crate) fn rust_template_platform(platform: &str) -> String {
 /// Cargo resolves a workspace's
 /// dependencies for every target, so a feature named on a crate that lacks
 /// it fails every build of the generated workspace, a web one included.
-pub(crate) fn rust_app_platform(platform: &str) -> String {
+///
+/// Without the features the app's `nsh.json` leaves out of its package
+/// (`app`).
+pub(super) fn rust_app_platform(platform: &str, app: &AppFeatures) -> String {
     let own = match platform {
         "nsh-platform-linux" => ", \"net\", \"sound\", \"webp\"]",
         "nsh-platform-windows" => ", \"net\", \"webp\"]",
-        _ => return RUST_APP_PLATFORM.to_owned(),
+        _ => "]",
     };
-    RUST_APP_PLATFORM.replacen(']', own, 1)
+    let mut keys = RUST_APP_PLATFORM.replacen(']', own, 1);
+    for feature in &app.leave_out {
+        keys = keys.replacen(&format!("{feature:?}, "), "", 1);
+    }
+    keys
 }
+
 /// `nsh-base`'s features the hosts and runners name: they show TextView's
 /// code blocks highlighted, whatever `nsh-base`'s defaults are.
 pub(super) const HIGHLIGHT: &str = ", features = [\"highlight\"]";
+
+/// The keys of a Rust app's runner's dependency on `nsh-base` when the app's
+/// crates do not name it: its defaults and highlighting, or its other
+/// defaults when `nsh.json` leaves that out (`app`).
+pub(super) fn rust_base_defaults(app: &AppFeatures) -> &'static str {
+    match app.leaves_out("highlight") {
+        true => {
+            ", default-features = false, features = [\"editor\", \"plot\", \"rich-editor\", \"term\"]"
+        }
+        false => HIGHLIGHT,
+    }
+}
 
 /// Whether the crate in `dir` depends on `name` (`[dependencies]`, on any
 /// target; not dev or build dependencies), by its key or the table it
@@ -576,12 +610,10 @@ pub(super) fn checkout_rev(dir: &Path) -> Option<String> {
     if !dir.join(".git").exists() {
         return None;
     }
-    let output = Command::new("git")
+    let output = crate::git::command()
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "HEAD"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()
         .ok()?;
     if !output.status.success() {
@@ -795,6 +827,7 @@ pub(crate) fn of(
     let CargoModules {
         modules: found,
         app_root,
+        earlier,
     } = cargo_nshm_cached(dir, &crates)?;
     if !modules.is_empty() || !found.is_empty() {
         let mut named: Vec<(String, AppCrate)> = crates
@@ -893,6 +926,12 @@ pub(crate) fn of(
         }
     }
     app.write_workspace()?;
+    // The workspace takes the app's crates and the nshm `nsh.json` lists to
+    // this nsh ([`write_retargeted`]). Whether that left another one is in
+    // what Cargo resolves for it, and asked only when there was one.
+    if earlier && let Some(message) = links_twice(&app.workspace) {
+        bail!("{message}");
+    }
     Ok(Some(app))
 }
 
@@ -1128,6 +1167,8 @@ pub(super) fn closing_bracket(attr: &str) -> Option<usize> {
 pub(super) struct CargoModules {
     pub(super) modules: Vec<(String, AppCrate)>,
     pub(super) app_root: Option<PathBuf>,
+    /// A package of the graph is written for an earlier nsh.
+    pub(super) earlier: bool,
 }
 
 /// Cached wrapper around [`cargo_nshm`]: stores the resolved Cargo-only nshm
@@ -1144,6 +1185,7 @@ pub(super) fn cargo_nshm_cached(
         return Ok(CargoModules {
             modules: Vec::new(),
             app_root: None,
+            earlier: false,
         });
     }
     let fingerprint = cargo_nshm_fingerprint(crates);
@@ -1205,6 +1247,8 @@ struct CachedCargoNshm {
     fingerprint: String,
     app_root: Option<PathBuf>,
     modules: Vec<(String, String, PathBuf, Option<String>)>,
+    #[serde(default)]
+    earlier: bool,
 }
 
 fn read_cargo_nshm_cache(path: &Path, fingerprint: &str) -> Option<CargoModules> {
@@ -1225,6 +1269,7 @@ fn read_cargo_nshm_cache(path: &Path, fingerprint: &str) -> Option<CargoModules>
     Some(CargoModules {
         modules,
         app_root: cached.app_root,
+        earlier: cached.earlier,
     })
 }
 
@@ -1244,6 +1289,7 @@ fn write_cargo_nshm_cache(path: &Path, fingerprint: &str, result: &CargoModules)
         fingerprint: fingerprint.to_owned(),
         app_root: result.app_root.clone(),
         modules,
+        earlier: result.earlier,
     };
     if let Ok(text) = serde_json::to_string(&cached) {
         let _ = write(path, &text);
@@ -1259,6 +1305,7 @@ fn write_cargo_nshm_cache(path: &Path, fingerprint: &str, result: &CargoModules)
 /// linked from where Cargo takes it for the app's crates ([`Link::Cargo`]).
 pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
     let mut app_root = None;
+    let mut earlier = false;
     let mut found: Vec<(String, String, AppCrate)> = Vec::new();
     for (i, c) in crates.iter().enumerate() {
         let manifest = c.dir.join("Cargo.toml");
@@ -1277,7 +1324,12 @@ pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
         let metadata: serde_json::Value =
             serde_json::from_slice(&output.stdout).context("cargo metadata's output")?;
         if let Some(message) = stale_nsh_core(&metadata, env!("CARGO_PKG_VERSION")) {
-            bail!("{message}");
+            // One for an earlier nsh is taken to this one where the build can
+            // ([`links_twice`] tells where not); none is to a later one.
+            if asks_for_later_nsh(&metadata, env!("CARGO_PKG_VERSION")) {
+                bail!("{message}");
+            }
+            earlier = true;
         }
         // A missing root or any disagreement rules out sharing the lock.
         let root = metadata["workspace_root"].as_str().map(Path::new);
@@ -1297,7 +1349,11 @@ pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
         .into_iter()
         .map(|(_, label, krate)| (label, krate))
         .collect();
-    Ok(CargoModules { modules, app_root })
+    Ok(CargoModules {
+        modules,
+        app_root,
+        earlier,
+    })
 }
 
 /// The Cargo workspace whose lock a new generated workspace starts from
@@ -1369,6 +1425,40 @@ pub(super) fn linked_twice(workspace: &Path, triple: Option<&str>) -> Option<Str
     ))
 }
 
+/// [`linked_twice`] before the build, for a workspace just written: Cargo
+/// brings its lock up to date first, as the one there may be from before a
+/// dependency was added or corrected. `None` too when Cargo cannot resolve
+/// it, which the build reports.
+pub(super) fn links_twice(workspace: &Path) -> Option<String> {
+    let output = cargo_command()
+        .args(["metadata", "--format-version", "1", "--manifest-path"])
+        .arg(workspace.join("Cargo.toml"))
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    linked_twice(workspace, None)
+}
+
+/// Whether a package in `metadata` requires an `nsh-core` later than the
+/// NSH `version`.
+pub(super) fn asks_for_later_nsh(metadata: &serde_json::Value, version: &str) -> bool {
+    let Ok(mut version) = semver::Version::parse(version) else {
+        return false;
+    };
+    version.pre = semver::Prerelease::EMPTY;
+    metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|package| package["dependencies"].as_array())
+        .flatten()
+        .filter(|dep| dep["name"] == "nsh-core" && dep["kind"].is_null())
+        .filter_map(|dep| semver::VersionReq::parse(dep["req"].as_str()?).ok())
+        .any(|req| crate::nshm::needs_later(&req, &version))
+}
+
 /// The target this machine's Rust compiles for (`rustc -vV`'s `host`).
 pub(super) fn host_triple() -> Option<String> {
     let output = Command::new("rustc").arg("-vV").output().ok()?;
@@ -1432,20 +1522,6 @@ pub(super) fn workspace_stale_nsh_core(workspace: &Path, triple: Option<&str>) -
 pub(super) fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Option<String> {
     let mut version = semver::Version::parse(version).ok()?;
     version.pre = semver::Prerelease::EMPTY;
-    // A requirement that rejects this nsh but accepts a later release of it
-    // (a patch or a minor up, same major) is one upgrading this nsh fixes
-    // (`nsh upgrade`); the rest need the dependencies raised.
-    let newer = |parsed: &semver::VersionReq| {
-        let mut candidate = version.clone();
-        candidate.patch += 1;
-        candidate.pre = semver::Prerelease::EMPTY;
-        candidate.build = semver::BuildMetadata::EMPTY;
-        parsed.matches(&candidate) || {
-            candidate.minor += 1;
-            candidate.patch = 0;
-            parsed.matches(&candidate)
-        }
-    };
     let mut updateable = false;
     let mut stale: Vec<String> = metadata["packages"]
         .as_array()?
@@ -1457,7 +1533,9 @@ pub(super) fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Opt
             })?;
             let parsed = semver::VersionReq::parse(req).ok()?;
             (!parsed.matches(&version)).then(|| {
-                updateable = updateable || newer(&parsed);
+                // One that needs a later nsh is fixed by upgrading this one
+                // (`nsh upgrade`); the rest need the dependencies raised.
+                updateable = updateable || crate::nshm::needs_later(&parsed, &version);
                 format!(
                     "  {} {} requires nsh-core {req}",
                     package["name"].as_str().unwrap_or("?"),
@@ -1482,7 +1560,8 @@ pub(super) fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Opt
         message.push_str("\nor upgrade this nsh to that release (`nsh upgrade`)");
     } else {
         message.push_str(&format!(
-            "\nrun `nsh update` to raise your own crates to nsh {}.{}; other crates need a release of their own for it",
+            "\nrun `nsh update` to raise your own crates to nsh {}.{}; an nshm \
+             only their Cargo.toml names builds with it once nsh.json lists it too (`nsh add`)",
             version.major, version.minor
         ));
     }
@@ -1672,20 +1751,63 @@ pub(super) fn watched(crates: &[AppCrate], source: Option<&Path>) -> Vec<PathBuf
 
 /// The directories of the path dependencies (`path = "../shared"`) of the
 /// crate in `dir`, those it builds with (`[dependencies]`,
-/// `[build-dependencies]`, per target too).
+/// `[build-dependencies]`, per target too), its workspace's among them
+/// (`shared.workspace = true`).
 pub(super) fn path_dependencies(dir: &Path) -> Vec<PathBuf> {
     let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml")) else {
         return Vec::new();
     };
-    toml_tables(&manifest)
-        .filter(|(table, _)| {
-            table
-                .split('.')
-                .any(|part| part == "dependencies" || part == "build-dependencies")
-        })
-        .filter_map(|(_, line)| toml_string(line, "path"))
-        .map(|path| dir.join(path))
-        .collect()
+    let mut found = Vec::new();
+    let mut inherited = HashSet::new();
+    for (table, line) in toml_tables(&manifest) {
+        if !table
+            .split('.')
+            .any(|part| part == "dependencies" || part == "build-dependencies")
+        {
+            continue;
+        }
+        if let Some(path) = toml_string(line, "path") {
+            found.push(dir.join(path));
+        } else if line
+            .split_once("workspace")
+            .is_some_and(|(_, value)| value.trim_start().starts_with('='))
+        {
+            inherited.insert(dependency_key(table, line));
+        }
+    }
+    if inherited.is_empty() {
+        return found;
+    }
+    let workspace = dir.ancestors().find_map(|root| {
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).ok()?;
+        manifest
+            .lines()
+            .any(|line| line.trim_start().starts_with("[workspace"))
+            .then_some((root, manifest))
+    });
+    if let Some((root, manifest)) = workspace {
+        for (table, line) in toml_tables(&manifest) {
+            if table.starts_with("workspace.dependencies")
+                && inherited.contains(dependency_key(table, line))
+                && let Some(path) = toml_string(line, "path")
+            {
+                found.push(root.join(path));
+            }
+        }
+    }
+    found
+}
+
+/// The name of the dependency `line` of the table `table` is about: its key
+/// (`shared = …`, `shared.workspace = …`), or the table's own name
+/// (`[dependencies.shared]`).
+pub(super) fn dependency_key<'a>(table: &'a str, line: &'a str) -> &'a str {
+    let key = if table.ends_with("dependencies") {
+        line.split(['=', '.']).next().unwrap_or_default()
+    } else {
+        table.rsplit('.').next().unwrap_or_default()
+    };
+    key.trim().trim_matches('"')
 }
 
 /// The lines of the TOML document `text` outside table headers, with the
@@ -1951,6 +2073,7 @@ pub(crate) const NSH_CRATES: &[&str] = &[
     "nsh-package",
     "nsh-js",
     "nsh-engine",
+    "nsh-nshs",
     "nsh-gpu",
     "nsh-testing",
     "nsh-bundler",
@@ -1966,6 +2089,7 @@ pub(crate) const NSH_CRATES: &[&str] = &[
     "nsh-gpui-host",
     "nsh-platform-tui",
     "nsh-i18n",
+    "nsh-intl",
     "nsh-updater",
     "nsh-tui-host",
     "nsh-ios-host",

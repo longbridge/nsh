@@ -2186,10 +2186,7 @@ fn bytes_in_memory_decode_at_another_size_without_a_download_slot() {
     let (images, decodes) = images(&Budget::new(64 << 20), loader);
     let load = |side: f32| {
         let (tx, rx) = mpsc::channel();
-        let request = Request {
-            location: Location::File(path.clone()),
-            ..request(&Context::default(), "file:///unused.png", side)
-        };
+        let request = request(&Context::default(), path.to_str().unwrap(), side);
         images
             .load(request, Box::new(move |r| tx.send(r).unwrap()))
             .detach();
@@ -2206,4 +2203,66 @@ fn bytes_in_memory_decode_at_another_size_without_a_download_slot() {
     // The file went: the load still ends, with an error.
     std::fs::remove_file(&path).unwrap();
     assert!(next(&load(200.0)).is_err());
+}
+
+/// Images asked for ahead are decoded on the decode threads, one decode a
+/// key, and the wait for them has an end: a slow one goes on without it.
+#[test]
+fn prepared_images_are_in_memory_and_a_slow_one_holds_nobody_up() {
+    let loader = own_loader();
+    let budget = Budget::new(64 << 20);
+    let decodes = Arc::new(Mutex::new(Vec::new()));
+    let (go, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let log = decodes.clone();
+    let images = Images::new(&budget, move |bytes: &ImageData, target: &Target| {
+        let name = std::thread::current().name().map(str::to_owned);
+        log.lock().unwrap().push(name.unwrap_or_default());
+        if bytes.ends_with(b"slow") {
+            let _ = held.lock().unwrap().recv();
+        }
+        Ok((target.longest, target.natural.ok_or("no size")?, 4))
+    })
+    .on(loader);
+    let icon = |name: &str, tail: &[u8]| {
+        let mut bytes = png(24, 24);
+        bytes.extend(tail);
+        Request {
+            location: Location::Memory(name.into(), ImageData::new(bytes)),
+            context: Context::default(),
+            declared: None,
+            want: Want {
+                size: size(Points(12.0), Points(12.0)),
+                scale: 2.0,
+                mode: ResizeMode::Contain,
+            },
+            frames: Frames::All,
+            priority: Priority::Visible,
+            progress: None,
+        }
+    };
+    let (a, b, slow) = (icon("a", b""), icon("b", b""), icon("slow", b"slow"));
+    let long = Duration::from_secs(5);
+    images.prepare(vec![a.clone(), b.clone(), a.clone()], long);
+    assert_eq!(images.cached(&a).unwrap().0.value, 24);
+    assert!(images.cached(&b).is_some());
+    let threads = decodes.lock().unwrap().clone();
+    assert_eq!(threads.len(), 2, "one decode a key");
+    let decoding = |name: &String| name.starts_with("nsh-image-decode");
+    assert!(threads.iter().all(decoding), "{threads:?}");
+    // What is in memory is not waited for, nor asked for again.
+    images.prepare(vec![a.clone(), b], long);
+    assert_eq!(decodes.lock().unwrap().len(), 2);
+
+    let started = Instant::now();
+    images.prepare(vec![slow.clone()], Duration::from_millis(20));
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    assert!(images.cached(&slow).is_none());
+    // It goes on, and who asks meanwhile gets that decode.
+    let (tx, rx) = mpsc::channel();
+    let _ticket = images.load(slow, Box::new(move |r| tx.send(r.is_ok()).unwrap()));
+    go.send(()).unwrap();
+    assert!(rx.recv_timeout(long).unwrap());
+    assert_eq!(decodes.lock().unwrap().len(), 3);
 }

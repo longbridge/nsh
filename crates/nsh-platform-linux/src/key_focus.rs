@@ -25,7 +25,8 @@
 //! Views stay unfocusable until Tab or `focus()` picks them: GTK also
 //! hands the focus around by itself (to the first focusable widget as a
 //! window maps, into a parent's children when a focused widget goes), and
-//! a click or a new window must not land on a button.
+//! a new window must not land on a button. A press focuses the stop it is
+//! on itself (`input.rs`'s `down`).
 
 use std::{
     cell::{Cell, RefCell},
@@ -600,18 +601,17 @@ pub(crate) fn changed(view: &NshView) {
 /// focus there and the keys would act on what the user cannot see.
 /// [`changed`] sees only the view whose own style or props changed.
 pub(crate) fn release_hidden_focus(surface: &Surface) {
-    for root in std::iter::once(surface.root.clone())
-        .chain(crate::window::roots(surface).into_iter().map(|(_, r)| r))
-    {
+    let windows = crate::window::roots(surface);
+    for root in std::iter::once(&surface.root).chain(windows.iter().map(|(_, r)| r)) {
         let Some(window) = root.root() else { continue };
-        let Some(focus) = window.focus().filter(|focus| focus.is_ancestor(&root)) else {
+        let Some(focus) = window.focus().filter(|focus| focus.is_ancestor(root)) else {
             continue;
         };
         // A GTK menu open over a view (an edit menu) has the focus itself,
         // and shows whatever the view does.
         if focus
             .ancestor(gtk::Popover::static_type())
-            .is_some_and(|popover| popover.is_ancestor(&root))
+            .is_some_and(|popover| popover.is_ancestor(root))
         {
             continue;
         }
@@ -621,7 +621,7 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
             Err(focus) => focus.ancestor(NshView::static_type()).and_downcast(),
         };
         if let Some(view) = view
-            && view != root
+            && view != *root
             && !keeps_focus(&view)
         {
             // A selection the focus is in goes with it: kept, it would show
@@ -651,6 +651,31 @@ fn keeps_focus(view: &NshView) -> bool {
             !skips_subtree(&view)
         }
     })
+}
+
+/// Whether a press may give `view` the focus: it has an area and neither it
+/// nor a view around it is disabled or hidden, or the focus would be taken
+/// back as the batch ends ([`keeps_focus`]).
+pub(crate) fn may_focus(view: &NshView) -> bool {
+    has_area(view)
+        && std::iter::successors(Some(view.clone()), NshView::parent_view)
+            .all(|view| !skips_subtree(&view))
+}
+
+/// A press starts on the text to select `hit`, in no stop: the stop that has
+/// the focus gives it up, as to a selectable `GtkLabel`, and the selection
+/// takes it once there is one. A field keeps it.
+pub(crate) fn leave_for_text(hit: &NshView) {
+    let Some(focus) = hit
+        .root()
+        .and_then(|root| root.focus())
+        .and_downcast::<NshView>()
+    else {
+        return;
+    };
+    if focus.state().states & state::FOCUSED != 0 {
+        blur(&focus);
+    }
 }
 
 /// `focus()` on a view that is not an input: the focus moves to it as Tab
@@ -1120,6 +1145,11 @@ pub(crate) fn press(
             .filter(|root| crate::keyboard::listens(surface, root))
             .map(|root| (root, true)),
     };
+    // Before any path runs the app's bindings.
+    let offered = event.and_then(|event| crate::keymap::input_method_takes(surface, event));
+    if offered == Some(true) {
+        return true;
+    }
     let Some((view, at_root)) = target else {
         // A native field (or no focus) has no view to notify: the app's
         // bindings first, then the menu's shortcuts, then Tab's traversal.
@@ -1131,7 +1161,11 @@ pub(crate) fn press(
             // preedit off) sends the field no preedit, so nothing knows it
             // is composing, and its Backspace would edit the text (#7330).
             // The field then never sees the key, so the input method is
-            // asked once per press.
+            // asked once per press: not again for a key it left just now,
+            // and not for a letter's shortcut, which is the app's.
+            if offered.is_some() || crate::input::modifiers(modifiers).holds_shortcut() {
+                return false;
+            }
             return focus
                 .as_ref()
                 .is_some_and(|focus| crate::text_input::input_method_takes(focus, event));
@@ -3065,6 +3099,73 @@ mod tests {
         });
     }
 
+    /// A press gives the focus to the stop it is on, as GTK's buttons and
+    /// scales take it, and one on no stop leaves it where it is, as a press
+    /// on a window's blank space, a label or an insensitive widget does.
+    #[test]
+    #[cfg(feature = "dev")]
+    fn a_press_focuses_the_stop_it_is_on_and_leaves_the_focus_otherwise() {
+        use crate::input::{Simulated, simulate};
+        run(|| {
+            let surface = surface();
+            // Stops (2, 4), a plain view (3), a disabled control (5), and a
+            // control (7) in a disabled region (6); blank space beside them.
+            views(&surface);
+            let mut press = EventMask::default();
+            press.set(EventKind::Press, true);
+            let mut items = Vec::new();
+            for (id, parent, y) in [(5, ROOT_ID, 120.0), (6, ROOT_ID, 160.0), (7, 6, 0.0)] {
+                items.extend([
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, y, 100.0, 30.0),
+                    },
+                ]);
+                if id != 6 {
+                    items.push(MountItem::Events { id, events: press });
+                }
+            }
+            apply(&surface, &items);
+            for id in [5, 6] {
+                props(&surface, id, |props| {
+                    props.accessibility.state.disabled = true;
+                });
+            }
+            let window = show(&surface);
+            let (first, last) = (view(&surface, 2), view(&surface, 4));
+            // The press picks by what GTK has allocated.
+            assert!(wait_until(|| first.is_mapped() && last.width() > 0));
+            let click = |x: f32, y: f32| {
+                simulate(&surface, Simulated::Down(x, y));
+                simulate(&surface, Simulated::Up(x, y));
+            };
+            click(10.0, 10.0);
+            assert!(first.is_focus(), "a button takes the focus");
+            click(10.0, 90.0);
+            assert!(last.is_focus(), "and so does the next one");
+            for (x, y, on) in [
+                (10.0, 50.0, "a plain view"),
+                (10.0, 130.0, "a disabled control"),
+                (10.0, 170.0, "a control in a disabled region"),
+                (150.0, 90.0, "blank space"),
+            ] {
+                click(x, y);
+                assert!(last.is_focus(), "a press on {on} moved the focus");
+                assert_ne!(last.state().states & state::FOCUSED, 0, "{on}");
+            }
+            window.destroy();
+        });
+    }
+
     /// A removed field takes the focus with it, as a removed DOM element
     /// does: GTK would hand it to another field, where the app's
     /// `notEditing` shortcuts stop firing.
@@ -3161,6 +3262,7 @@ mod tests {
                     }),
                 });
                 apply(&surface, &items);
+                surface.mounter.borrow_mut().end_batch(&surface);
                 let window = show(&surface);
                 let first = view(&surface, 2);
                 let second = view(&surface, 3);
@@ -3478,7 +3580,9 @@ mod tests {
         }
         apply(surface, &items);
         view(surface, 8).set_native(&gtk::Entry::new(), frame(0.0, 0.0, 100.0, 30.0));
-        props(surface, 5, |props| props.tab_after = Some(3));
+        props(surface, 5, |props| {
+            props.tab_after = Some(nsh_core::TabAfter::View(3))
+        });
     }
 
     /// The node Tab, or Shift+Tab, moves the focus to.
@@ -3571,7 +3675,9 @@ mod tests {
                     apply(&surface, &[MountItem::Directions(directions)]);
                 }
                 if overlay {
-                    props(&surface, 7, |props| props.tab_after = Some(2));
+                    props(&surface, 7, |props| {
+                        props.tab_after = Some(nsh_core::TabAfter::View(2));
+                    });
                 }
                 let window = show(&surface);
                 let first = view(&surface, 4);
@@ -3943,10 +4049,16 @@ mod tests {
                 let first = view(&surface, 2);
                 assert!(wait_until(|| first.is_mapped()));
                 set_menu(&surface, MenuRole::Close);
-                // One of the app's windows (`window::open`): the keys come
-                // from it, not from the window the menu was installed on.
-                let app_window = gtk::Window::new();
-                watch(&surface, &app_window);
+                // One of the app's windows: the keys come from it, and the
+                // role acts on it, not on the window the menu was installed on.
+                let root = NshView::new(40, ViewKind::View);
+                crate::window::command(
+                    &surface,
+                    40,
+                    Some(&root),
+                    &DesktopCommand::OpenWindow(Box::default()),
+                );
+                let app_window = root.root().and_downcast::<gtk::Window>().expect("a window");
                 app_window.present();
                 assert!(wait_until(|| app_window.is_mapped()));
                 crate::xtest::Xtest::with(|x| {
@@ -3955,9 +4067,12 @@ mod tests {
                     assert!(x.stroke(&[crate::xtest::CONTROL_L], crate::xtest::char_keysym('n')));
                 })
                 .expect("real XTest is required");
-                let ran = wait_until(|| !host.is_visible());
-                app_window.destroy();
+                let ran = wait_until(|| !app_window.is_visible());
+                assert!(crate::window::removed(&surface, &root));
+                let host_shows = host.is_visible();
+                host.destroy();
                 assert!(ran, "a menu shortcut works in the app's own windows");
+                assert!(host_shows);
             });
         }
 

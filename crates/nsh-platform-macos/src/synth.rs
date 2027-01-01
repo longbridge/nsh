@@ -10,7 +10,7 @@ use objc2_app_kit::{
     NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSView, NSWindow,
 };
 use objc2_core_foundation::CGFloat;
-use objc2_foundation::{NSPoint, NSRect, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSString, ns_string};
 
 use crate::surface::Surface;
 
@@ -118,6 +118,12 @@ thread_local! {
     /// is held: its drags and its release go there ([`target_window`]).
     static PRESSED: std::cell::RefCell<Option<Retained<NSWindow>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Clears the synthetic held-press target window when a held drag ends without
+/// posting an explicit release event (for example after its window closed).
+pub(crate) fn clear_pressed() {
+    PRESSED.set(None);
 }
 
 /// The window a mouse event of `kind` at `at` (a point of `window`'s, from
@@ -397,6 +403,10 @@ pub(crate) fn key_event(
         } else {
             event
         };
+        let _named = (kind == NSEventType::KeyDown)
+            .then(|| app.mainMenu())
+            .flatten()
+            .map(|menu| ShiftNamed::new(&menu, flags, chars));
         // Key equivalents (menus) and key monitors (`nsh/keymap` and the
         // raw keys of focused views, `nsh/keyboard`) are the
         // application's, which hands the key to its key window.
@@ -419,6 +429,82 @@ pub(crate) fn key_event(
             app.sendEvent(&event);
         } else {
             window.sendEvent(&event);
+        }
+    }
+}
+
+/// Menu items named for one synthesized key-down, until this is dropped.
+///
+/// [`crate::chrome`] names a key as it types without Shift, with Shift in the
+/// modifiers. AppKit matches a keyboard's key to that by the modifiers, but an
+/// event `keyEventWithType:…` makes by the character alone: Command+F would
+/// choose the item of Shift+Command+F, and Shift+Command+F none. So where an
+/// item with Shift has the pressed key, the items of that key pressed with
+/// the same Shift take the character the event has, and the others none.
+struct ShiftNamed(Vec<(Retained<NSMenuItem>, Retained<NSString>)>);
+
+impl ShiftNamed {
+    fn new(menu: &NSMenu, flags: NSEventModifierFlags, chars: &str) -> Self {
+        let mut items = Vec::new();
+        let held = flags & key_equivalent_modifiers();
+        let shift = held.contains(NSEventModifierFlags::Shift);
+        let with = held | NSEventModifierFlags::Shift;
+        items_of_key(menu, with, chars, shift, &mut items);
+        if items.is_empty() {
+            return Self(Vec::new());
+        }
+        let without = held - NSEventModifierFlags::Shift;
+        items_of_key(menu, without, chars, shift, &mut items);
+        let typed = NSString::from_str(chars);
+        let named = items
+            .into_iter()
+            .map(|item| {
+                let own = item.keyEquivalent();
+                let mask = item.keyEquivalentModifierMask();
+                let same = mask.contains(NSEventModifierFlags::Shift) == shift;
+                item.setKeyEquivalent(if same { &typed } else { ns_string!("") });
+                (item, own)
+            })
+            .collect();
+        Self(named)
+    }
+}
+
+impl Drop for ShiftNamed {
+    fn drop(&mut self) {
+        for (item, own) in &self.0 {
+            item.setKeyEquivalent(own);
+        }
+    }
+}
+
+/// Adds to `items` those of `menu` and its submenus with exactly `modifiers`
+/// whose key types `chars`, with Shift held if `shift` (text typed as `?`
+/// holds none, and is no key of `/`). Not an upper-case key equivalent, which
+/// AppKit already chooses only with Shift.
+fn items_of_key(
+    menu: &NSMenu,
+    modifiers: NSEventModifierFlags,
+    chars: &str,
+    shift: bool,
+    items: &mut Vec<Retained<NSMenuItem>>,
+) {
+    let with_shift = |c| match c {
+        '\t' => '\u{19}',
+        c => nsh_core::keymap::shifted(c),
+    };
+    for item in menu.itemArray() {
+        if let Some(submenu) = item.submenu() {
+            items_of_key(&submenu, modifiers, chars, shift, items);
+            continue;
+        }
+        let key = item.keyEquivalent().to_string();
+        if !key.is_empty()
+            && item.keyEquivalentModifierMask() & key_equivalent_modifiers() == modifiers
+            && (key == chars || shift && key.chars().map(with_shift).eq(chars.chars()))
+            && !key.chars().any(char::is_uppercase)
+        {
+            items.push(item);
         }
     }
 }
@@ -454,6 +540,26 @@ fn menu_backspace(window: &NSWindow, flags: NSEventModifierFlags) -> Option<Reta
     let number = window.windowNumber();
     CGEvent::set_integer_value_field(Some(&event), WINDOW_NUMBER, number as i64);
     NSEvent::eventWithCGEvent(&event).filter(|event| event.windowNumber() == number)
+}
+
+/// Resolve a test shortcut only after bindings and raw key capture. The
+/// system password editor bypasses the usual NSH input actions.
+pub(crate) fn secure_shortcut(surface: &Surface, event: &NSEvent) -> bool {
+    let flags = event.modifierFlags();
+    if (crate::input::modifiers(flags).holds_shortcut()
+        || flags.contains(NSEventModifierFlags::Function))
+        && let Some(window) = event.window(surface.mtm)
+        && crate::window::root_in(surface, &window).is_some()
+        && let Some(responder) = crate::popup::focus_window(&window).firstResponder()
+        && let Some(action) = NSApplication::sharedApplication(surface.mtm)
+            .mainMenu()
+            .and_then(|menu| menu_item(&menu, event))
+            .filter(|item| item.target().is_none())
+            .and_then(|item| item.action())
+    {
+        return crate::text_input::secure_clipboard(&responder, action);
+    }
+    false
 }
 
 /// Whether a key equivalent took the key-down `event`: a Command key's, of

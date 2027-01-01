@@ -1,6 +1,10 @@
 use std::{io::Write, path::PathBuf, time::Instant};
 
-use super::{nesting::Sheets, *};
+use super::{
+    nesting::Sheets,
+    root::{MAX_NODES, MIN_CONTENT},
+    *,
+};
 
 const ICON: &[u8] = include_bytes!("testdata/icon.svg");
 const LOGO: &[u8] = include_bytes!("testdata/logo.svg");
@@ -179,6 +183,114 @@ fn svg_raster_size_percentages() {
         pt(22.0, 13.0)
     );
     assert_eq!(size(&drawing("")).unwrap(), pt(22.0, 13.0));
+}
+
+#[test]
+fn svg_size_from_the_root_alone_is_that_of_the_whole_document() {
+    let is_alone = |text: &str| {
+        let doc = xml(text).unwrap();
+        root_alone(&doc, text, Nesting::of(&doc, true).unwrap()).is_some()
+    };
+    let ns = r#"xmlns="http://www.w3.org/2000/svg""#;
+    let filler = format!(
+        r##"<path d="M1 2h6v4z"/><!--{}-->"##,
+        "x".repeat(MIN_CONTENT)
+    );
+    let style = "<style>svg{font-size:30px;width:77px;height:9px}</style>";
+    // The prolog, the root's attributes, what is in it before the drawing, and
+    // whether its size comes from the root alone.
+    let cases = [
+        ("", r#"viewBox="0 0 24 24""#, "", true),
+        ("", r#"viewBox="-5,-5, 10 ,20.5""#, "", true),
+        ("", r#"viewBox="0 0 24 24" width="50%""#, "", true),
+        ("", r#"width="1in" height="2.5cm""#, "", true),
+        ("", r#"width="8" viewBox="0 0 32 64""#, "", true),
+        (
+            "",
+            r#"height="8pt" viewBox="0 0 32 64" data-x="a>b""#,
+            "",
+            true,
+        ),
+        ("", r#"viewBox="0 0 24 24" display="none""#, "", true),
+        ("<!-- > --><?a >?>", r#"viewBox="0 0 24 24""#, "text", true),
+        // A stylesheet sets the font size of `em`, but no side.
+        ("", r#"width="9" height="9""#, style, true),
+        ("", r#"width="2em" height="9""#, style, false),
+        ("", r#"width="2ex" viewBox="0 0 32 64""#, style, false),
+        // As large as the drawing.
+        ("", "", "", false),
+        ("", r#"width="50%" height="9""#, "", false),
+        ("", r#"viewBox="0 0 0 24""#, "", false),
+        (
+            "",
+            r#"viewBox="9007199791611905 0 536870912 24""#,
+            "",
+            false,
+        ),
+        ("", r#"viewBox="0 0 24""#, "", false),
+        ("", r#"viewBox="0 0 24 24x" width="9""#, "", false),
+        // Refused, as a whole.
+        ("", r#"width="0" height="9""#, "", true),
+        ("", r#"width="-3" height="9""#, "", true),
+        // What an entity stands for is not in the tag, nor in the root.
+        (
+            r#"<!DOCTYPE svg [<!ENTITY e "24">]>"#,
+            r#"width="&e;" height="9""#,
+            "",
+            false,
+        ),
+        (
+            r#"<!DOCTYPE svg [<!ENTITY e "24">]>"#,
+            r#"width="9" height="9""#,
+            "&e;",
+            false,
+        ),
+        // usvg reads these as if they had no prefix.
+        ("", r#"xlink:width="7" viewBox="0 0 24 24""#, "", false),
+    ];
+    for (prolog, attributes, content, alone) in cases {
+        let text = format!(
+            r#"{prolog}<svg {ns} xmlns:xlink="{XLINK_NS}" {attributes}>{content}{filler}</svg>"#
+        );
+        assert_eq!(is_alone(&text), alone, "{text}");
+        let whole = parse(checked(&text).unwrap().0, &text).map(|tree| points(tree.size()));
+        assert_eq!(size(text.as_bytes()), whole, "{text}");
+    }
+    // Sooner converted than another document is parsed.
+    let icon = format!(r#"<svg {ns} viewBox="0 0 24 24"><path d="M1 2h6v4z"/></svg>"#);
+    assert!(!is_alone(&icon));
+    // usvg refuses these: they nest too deep, or are too many with the copies.
+    let deep = format!("<defs>{}{}</defs>", "<g>".repeat(1100), "</g>".repeat(1100));
+    let cycle =
+        r##"<symbol id="a"><use href="#b"/></symbol><symbol id="b"><use href="#a"/></symbol>"##;
+    let copies: String = (1..21)
+        .map(|n| {
+            format!(
+                r##"<g id="g{n}">{}</g>"##,
+                format!(r##"<use href="#g{}"/>"##, n - 1).repeat(2)
+            )
+        })
+        .collect();
+    let copies = format!(r#"<defs><g id="g0"/>{copies}</defs>"#);
+    let many = format!("<defs>{}</defs>", "<g/>".repeat(1_000_001));
+    for content in [&deep, cycle, &copies, &many] {
+        let text = format!(r#"<svg {ns} viewBox="0 0 24 24">{content}{filler}</svg>"#);
+        assert!(
+            matches!(size(text.as_bytes()), Err(Error::Invalid(_))),
+            "{:.200}",
+            text
+        );
+    }
+    // The document, its root, the path and the comment are the others.
+    let few = "<g/>".repeat(MAX_NODES - 4);
+    for (more, alone) in [("", true), ("<g/>", false)] {
+        let text = format!(r#"<svg {ns} viewBox="0 0 24 24">{few}{more}{filler}</svg>"#);
+        assert_eq!(is_alone(&text), alone);
+    }
+    // What is too much to draw has no size either.
+    let text = "x".repeat(MAX_TEXT_CHARS + 1);
+    let doc = format!(r#"<svg {ns} viewBox="0 0 24 24"><text>{text}</text></svg>"#);
+    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -1198,7 +1310,7 @@ fn on_gcd_worker(doc: String) -> Result<Size<Points>, Error> {
 }
 
 fn nesting(doc: &str) -> Nesting {
-    Nesting::of(&xml(doc).unwrap()).unwrap()
+    Nesting::of(&xml(doc).unwrap(), true).unwrap()
 }
 
 /// Whether `doc` is drawn on a stack of its own.
@@ -1504,7 +1616,7 @@ fn svg_safety_references_in_a_document_are_limited() {
     for (doc, at) in docs.iter().zip(0..) {
         // Not with `xml`, which refuses the styles of one before this.
         let xml = roxmltree::Document::parse(doc).unwrap();
-        assert_eq!(Nesting::of(&xml), None, "{at}");
+        assert_eq!(Nesting::of(&xml, true), None, "{at}");
         assert_eq!(
             size(doc.as_bytes()).err(),
             Some(Error::TooManyNodes),
@@ -1929,9 +2041,34 @@ fn svg_safety_nesting_is_found_in_linear_time() {
     for (doc, at) in docs.iter().zip(0..) {
         let doc = xml(doc).unwrap();
         let start = Instant::now();
-        let _ = Nesting::of(&doc);
+        let _ = Nesting::of(&doc, true);
         let took = start.elapsed();
         assert!(took.as_secs() < 5, "{at}: {took:?}");
+    }
+}
+
+#[test]
+fn svg_safety_long_tags_are_looked_at_in_linear_time() {
+    let spaces = " ".repeat(5_121);
+    // Tags that nothing ends, and what may end one of them only at the end.
+    for tag in [
+        format!("<{spaces}"),
+        format!("<a {spaces}="),
+        format!("<a b='{spaces}"),
+        format!("<a b=\"'\"{spaces}"),
+        format!("<a b=''{spaces}"),
+    ] {
+        for end in ["", "\"", "'", ">", "\"'>"] {
+            let doc = format!("{OPEN}{}{end}", tag.repeat((8 << 20) / tag.len()));
+            // A search to the end for each takes over 6 seconds. This takes far less, but
+            // for a busy machine.
+            let is_quick = (0..3).any(|_| {
+                let start = Instant::now();
+                assert!(size(doc.as_bytes()).is_err());
+                start.elapsed().as_secs() < 4
+            });
+            assert!(is_quick, "{:?} {end}", &tag[..8]);
+        }
     }
 }
 
@@ -2437,5 +2574,70 @@ mod as_drawing {
             })
             .sum();
         assert!(stored > 1 << 20, "{stored}");
+    }
+}
+
+/// The text of what [`is_tiny`] tells to have few references is not walked
+/// through, which would find nothing.
+#[test]
+fn svg_text_of_tiny_documents_is_not_walked() {
+    let mut seen = [0; 2];
+    for (deep, inner, wide) in [
+        (1, 1, 1),
+        (4, 4, 0),
+        (20, 20, 9),
+        (100, 1, 0),
+        (170, 170, 0),
+        (174, 174, 0),
+        (340, 1, 0),
+        (400, 1, 0),
+    ] {
+        for refers in [false, true] {
+            let url = if refers {
+                " mask='url(#m)' fill='url(#m)'"
+            } else {
+                ""
+            };
+            let text = format!(
+                "<svg xmlns='{SVG_NS}'><mask id='m' fill='url(#m)'>{}{}</mask>{}{}{}</svg>",
+                "<g>".repeat(inner),
+                "</g>".repeat(inner),
+                format!("<g{url}>").repeat(deep),
+                "<path mask='url(#m)'/>".repeat(wide),
+                "</g>".repeat(deep),
+            );
+            let doc = xml_checked(&text).unwrap();
+            let mut sheets = matching::Sheets::default();
+            let references = References::of(&doc, &mut sheets, None);
+            assert_eq!(references.plain_resource(), Some(true));
+            let tiny = is_tiny(&doc);
+            seen[usize::from(tiny)] += 1;
+            if tiny {
+                let walked = walk_text(&doc, &sheets, references);
+                assert!(matches!(walked, Ok(false)), "{deep} {inner} {wide}");
+            }
+        }
+    }
+    assert!(seen.iter().all(|seen| *seen > 2), "{seen:?}");
+}
+
+/// Text is told from other bytes wherever the first one is that is not ASCII.
+#[test]
+fn svg_utf8_is_told_wherever_it_is() {
+    for before in (0..20).chain(240..270).chain(500..520) {
+        for middle in [
+            &b""[..],
+            "\u{e9}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+            b"\xff",
+            b"\xc3",
+            b"\x80",
+        ] {
+            for after in [0, 1, 255, 256, 300] {
+                let bytes = [&vec![b' '; before][..], middle, &vec![b'a'; after]].concat();
+                let expected = std::str::from_utf8(&bytes).is_ok();
+                assert_eq!(is_utf8(&bytes), expected, "{before} {middle:?} {after}");
+            }
+        }
     }
 }

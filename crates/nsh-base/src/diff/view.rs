@@ -9,6 +9,8 @@
 //! wrapped lines and the annotations under them. Only the rows in view
 //! (and a few around them) are made.
 
+use std::hash::{Hash, Hasher};
+
 use nsh_core::{
     element::{EventKind, EventPayload},
     prelude::*,
@@ -18,6 +20,7 @@ use super::{
     DiffAnnotation, DiffExpand, DiffIndicators, DiffLayout, DiffSeparator, DiffSide, DiffViewPart,
     DiffViewProps,
     controller::{Dv, Look, RowCell, Span, Tint},
+    files::FileId,
     geometry,
     layout::Row,
     review::HoverPart,
@@ -30,6 +33,9 @@ pub(crate) const ADDED: AdaptiveColor = AdaptiveColor::rgb(0x16a34a, 0x4ade80);
 pub(crate) const DELETED: AdaptiveColor = AdaptiveColor::rgb(0xdc2626, 0xf87171);
 /// The width of a bar indicator.
 const BAR: f32 = 3.0;
+/// On medium lines replacing wraps while scrolling can cost more
+/// than mounting the line once.
+const FULL_WRAPS: usize = 1024;
 /// The room around a gutter's numbers and before a line's text.
 pub(crate) const PAD: f32 = 8.0;
 
@@ -163,11 +169,12 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         )
 }
 
-fn line_height(dv: &Dv) -> impl Fn() -> Points + Clone + 'static {
-    let dv = dv.clone();
+/// The height of a line. Each row takes a clone: it holds only what it reads.
+pub(super) fn line_height(dv: &Dv) -> impl Fn() -> Points + Clone + 'static {
+    let (rev, st) = (dv.rev, dv.st.clone());
     move || {
-        dv.rev.get();
-        dv.st.borrow().font.line_height
+        rev.get();
+        st.borrow().font.line_height
     }
 }
 
@@ -193,32 +200,33 @@ fn side(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> View {
 
 /// A cell's row, kept up to date.
 fn cell_memo(dv: &Dv, row: usize, column: Column) -> Memo<Option<RowCell>> {
-    let dv = dv.clone();
+    let (rev, hl_rev, props, st) = (dv.rev, dv.hl_rev, dv.props, dv.st.clone());
     computed(move || {
-        dv.rev.get();
-        dv.hl_rev.get();
-        let inline = dv.props.inline.get();
-        dv.st.borrow_mut().cell(row, column.side(), inline)
+        rev.get();
+        hl_rev.get();
+        let inline = props.inline.get();
+        st.borrow_mut().cell(row, column.side(), inline)
     })
 }
 
-/// The width of a number column.
+/// The width of a number column, found once for all the rows: it looks at
+/// every hunk of the patch.
 fn number_width(dv: &Dv) -> impl Fn() -> Points + Clone + 'static {
     let dv = dv.clone();
-    move || {
+    let width = computed(move || {
         dv.rev.get();
         dv.st.borrow().number_width()
-    }
+    });
+    move || width.get()
 }
 
 /// The width of the `+` / `−` column (`indicators="classic"`).
 fn sign_width(dv: &Dv) -> impl Fn() -> Points + Clone + 'static {
-    let dv = dv.clone();
-    let props = dv.props;
+    let (rev, st, props) = (dv.rev, dv.st.clone(), dv.props);
     move || {
-        dv.rev.get();
+        rev.get();
         if props.indicators.get() == DiffIndicators::Classic {
-            dv.st.borrow().column * 2.0
+            st.borrow().column * 2.0
         } else {
             px(0.0)
         }
@@ -280,6 +288,9 @@ fn gutter(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
         props,
         DiffViewPart::Gutter,
     )
+    // The mouse alone presses it on the desktops: no stop of Tab, and no
+    // button to assistive technologies, which read its numbers.
+    .when(desktop, |v| v.focusable(false).accessible(false))
     .on(EventKind::PressDown, move |p: &EventPayload| {
         if let (true, EventPayload::Press(e)) = (desktop, p) {
             let (side, either) = pick(e.position.x);
@@ -326,13 +337,14 @@ fn gutter(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
 /// The box of row `row`'s lines (its `part`), kept up to date, which
 /// reports the pointer over it.
 fn row_place(dv: &Dv, row: usize, column: Column, part: HoverPart) -> View {
-    let (top, height, hover_in, hover_out) = (dv.clone(), dv.clone(), dv.clone(), dv.clone());
+    let (top, height) = (dv.placing(), dv.placing());
+    let (hover_in, hover_out) = (dv.clone(), dv.clone());
     view()
         .absolute()
         .left_0()
         .right_0()
-        .top(move || Length::from(top.row_top(row)))
-        .h(move || Length::from(height.row_height(row)))
+        .top(move || Length::from(top.top(row)))
+        .h(move || Length::from(height.height(row)))
         .on_mouse_enter(move |_: &MouseEvent| hover_in.hover_in(row, part, column.side()))
         .on_mouse_leave(move |_: &MouseEvent| hover_out.hover_out(row, part))
 }
@@ -561,15 +573,36 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
     };
     let lh = line_height(&dv);
     let (scrolled, laid_out) = (dv.clone(), dv.clone());
+    let side = column.side();
     let mut el = scroll().horizontal().flex_1();
-    if let Some(side) = column.side() {
-        let index = match side {
-            DiffSide::Old => 0,
-            DiffSide::New => 1,
-        };
+    if let Some(side) = side {
         el = el
-            .element_ref(&dv.hscroll[index])
-            .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(side, e.offset.x));
+            .element_ref(&dv.hscroll[side as usize])
+            .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(Some(side), e.offset.x));
+        dv.hscroll_told.borrow_mut()[side as usize].clear();
+    } else {
+        el = el.on_scroll_end(move |at: &Point<Points>| scrolled.side_scrolled(None, at.x));
+    }
+    // Another layout goes on where the text is scrolled. The unified text
+    // and the old side are one scroll view, which keeps its place
+    // ([`when`]); the new side is made anew. If the wider unified text was
+    // held at its earlier end without emitting `on_scroll_end`, the reused
+    // old side needs `scroll_to` once split is mounted.
+    let x = dv.hscroll_x.get();
+    if x != px(0.0) {
+        if side == Some(DiffSide::Old) {
+            let dv = dv.clone();
+            nsh_core::element::after_render(move || {
+                if dv.viewport.try_get().is_some() && dv.st.borrow().split {
+                    let x = dv.hscroll_x.get();
+                    if x != px(0.0) {
+                        dv.scroll_hscroll(DiffSide::Old, x);
+                    }
+                }
+            });
+        } else {
+            el = el.content_offset(point(x, px(0.0)));
+        }
     }
     // One side's box tells the width lines wrap at (the split sides are
     // as wide).
@@ -626,14 +659,6 @@ fn line_row(
             }
             let columns = columns.get();
             let wrapped = columns.is_some();
-            let lines = match columns {
-                Some(columns) => {
-                    let joined: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
-                    let starts = geometry::wrap_starts(&joined, columns);
-                    geometry::wrap_spans(cell.spans, &starts)
-                }
-                None => vec![cell.spans],
-            };
             let mut el = parts(
                 view()
                     .absolute()
@@ -662,28 +687,40 @@ fn line_row(
                     line_look,
                 ));
             }
+            let lines = match columns {
+                Some(columns) => {
+                    let joined: String = cell.spans.iter().map(|s| s.text.as_str()).collect();
+                    let starts = geometry::wrap_starts(&joined, columns);
+                    // Only a long line needs a window. The browser selects
+                    // from the DOM itself, without the selection document.
+                    if starts.len() > FULL_WRAPS
+                        && nsh_core::element::os() != nsh_core::platform::Os::Web
+                    {
+                        dv.rev.get();
+                        let document = dv.st.borrow_mut().document(column.side());
+                        if let Some(ids) = document.part_ids(row as u32) {
+                            let count = starts.len();
+                            let wraps =
+                                geometry::Wraps::new(&joined, starts, cell.spans, ids.start);
+                            let visible = visible_wraps(dv.clone(), row, count);
+                            let lh = lh.clone();
+                            return Some(el.child(each(
+                                visible,
+                                |index: &usize| *index,
+                                move |index, _| {
+                                    let index = index.get_untracked();
+                                    let (id, spans) = wraps.part(index);
+                                    code_text(props, tint, id, index, lh.clone(), spans)
+                                },
+                            )));
+                        }
+                    }
+                    geometry::wrap_spans(cell.spans, &starts)
+                }
+                None => vec![cell.spans],
+            };
             for (index, spans) in lines.into_iter().enumerate() {
-                let spans = spans
-                    .into_iter()
-                    .map(|span| span_view(props, span, tint))
-                    .collect::<Vec<_>>();
-                let lh = lh.clone();
-                // The code's lines select across rows in the side's area
-                // ([`content`]); a filler (no line on this side) stays out,
-                // so a copy has no blank line for it.
-                // The platform's own highlight: the line selection's tint is
-                // the theme's selection color, and the two stay apart.
-                let line = text("")
-                    .when(tint != Tint::Filler, |t| {
-                        t.select_text().__document_line(row as u32)
-                    })
-                    // A wrapped line's later parts continue its first:
-                    // a copy gives the line whole.
-                    .when(index > 0, |t| t.continues_text(true))
-                    .absolute()
-                    .top(move || Length::from(lh() * index as f32))
-                    .left(px(PAD))
-                    .children(spans);
+                let line = code_text(props, tint, row as u32, index, lh.clone(), spans);
                 // In a terminal every line, changed or not, ends in `…`
                 // where the side cuts it, as a terminal's diff shows a
                 // line too long for its pane (its side is as wide as its
@@ -703,6 +740,53 @@ fn line_row(
             Some(el)
         }))
         .child(tint_el)
+}
+
+/// Follow a small scroll a wrap at a time instead of mounting a screen
+/// of text at once. The other side and the annotations can be taller,
+/// so intersect the window with this side's text.
+fn visible_wraps(dv: Dv, row: usize, count: usize) -> Memo<Vec<usize>> {
+    let window = crate::window::RowWindow::following(10);
+    computed(move || {
+        let y = dv.content_scroll_y.get() - dv.content_inset().top - dv.row_top(row);
+        let lh = dv.st.borrow().font.line_height.max(px(1.0));
+        let height = dv.viewport.get().height.max(lh);
+        let first = (y.0 / lh.0).floor() as usize;
+        let end = ((y + height).0 / lh.0).ceil() as usize;
+        window
+            .rows(first.min(count)..end.min(count), count)
+            .collect()
+    })
+}
+
+fn code_text(
+    props: DiffViewProps,
+    tint: Tint,
+    id: u32,
+    index: usize,
+    lh: impl Fn() -> Points + 'static,
+    spans: Vec<Span>,
+) -> Text {
+    let spans = spans
+        .into_iter()
+        .map(|span| span_view(props, span, tint))
+        .collect::<Vec<_>>();
+    // The code's lines select across rows in the side's area
+    // ([`content`]); a filler (no line on this side) stays out,
+    // so a copy has no blank line for it.
+    // The platform's own highlight: the line selection's tint is
+    // the theme's selection color, and the two stay apart.
+    text("")
+        .when(tint != Tint::Filler, |t| {
+            t.select_text().__document_line(id)
+        })
+        // A wrapped line's later parts continue its first:
+        // a copy gives the line whole.
+        .when(index > 0, |t| t.continues_text(true))
+        .absolute()
+        .top(move || Length::from(lh() * index as f32))
+        .left(px(PAD))
+        .children(spans)
 }
 
 fn span_view(props: DiffViewProps, span: Span, tint: Tint) -> AnyElement {
@@ -756,6 +840,38 @@ fn look<E: Element>(mut el: E, look: Look) -> E {
     el
 }
 
+/// What a separator shows, which is also its key (see `files::FileRow`).
+#[derive(Clone, PartialEq, Eq)]
+enum SeparatorRow {
+    Default {
+        /// Its file, in a patch.
+        file: Option<FileId>,
+        /// Its index among its file's (or the two texts') separators.
+        index: usize,
+        lines: usize,
+        header: Option<SharedString>,
+    },
+    /// The app's: its renderer gets the whole separator.
+    Custom(DiffSeparator),
+}
+
+impl Hash for SeparatorRow {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Default { file, index, .. } => (file, index).hash(state),
+            Self::Custom(separator) => separator.gap.hash(state),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct SeparatorItem {
+    row: usize,
+    /// Which one it is now (`expand`'s): it moves with the files above.
+    gap: usize,
+    content: SeparatorRow,
+}
+
 /// The separators in view, across the view.
 fn separators(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
     let lh = line_height(&dv);
@@ -763,67 +879,88 @@ fn separators(dv: Dv, rows: Memo<Vec<usize>>) -> impl IntoElement {
         let dv = dv.clone();
         computed(move || {
             dv.rev.get();
+            let custom = dv.props.render_separator.with_untracked(Option::is_some);
             let st = dv.st.borrow();
-            rows.get()
-                .into_iter()
-                .filter_map(|row| match st.rows.get(row)? {
-                    Row::Separator {
-                        gap,
-                        lines,
-                        first,
-                        last,
-                        header,
-                    } => Some((
-                        row,
-                        DiffSeparator {
-                            gap: *gap as u32,
-                            lines: *lines as u32,
-                            first: *first,
-                            last: *last,
-                            header: header.clone().map(SharedString::from),
-                        },
-                    )),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
+            rows.with(|rows| {
+                rows.iter()
+                    .filter_map(|&row| {
+                        let Row::Separator {
+                            gap,
+                            lines,
+                            first,
+                            last,
+                            header,
+                        } = st.rows.get(row)?
+                        else {
+                            return None;
+                        };
+                        let header = header.clone();
+                        let content = if custom {
+                            SeparatorRow::Custom(DiffSeparator {
+                                gap: *gap as u32,
+                                lines: *lines as u32,
+                                first: *first,
+                                last: *last,
+                                header,
+                            })
+                        } else {
+                            let (file, index) = match st.files.header_of(*gap) {
+                                Some((file, index)) => (Some(file), index),
+                                None => (None, *gap),
+                            };
+                            SeparatorRow::Default {
+                                file,
+                                index,
+                                lines: *lines,
+                                header,
+                            }
+                        };
+                        Some(SeparatorItem {
+                            row,
+                            gap: *gap,
+                            content,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
         })
     };
     each(
         list,
-        |(row, sep): &(usize, DiffSeparator)| (*row, sep.clone()),
-        move |item, _| {
-            let (row, sep) = item.get_untracked();
-            separator(dv.clone(), row, sep, lh.clone())
-        },
+        |item: &SeparatorItem| item.content.clone(),
+        move |item, _| separator(dv.clone(), item, lh.clone()),
     )
 }
 
 fn separator(
     dv: Dv,
-    row: usize,
-    sep: DiffSeparator,
+    item: ReadSignal<SeparatorItem>,
     lh: impl Fn() -> Points + Clone + 'static,
 ) -> impl IntoElement {
     let props = dv.props;
-    let top = dv.clone();
+    let top = dv.placing();
     let place = move |el: View| {
         el.absolute()
             .left_0()
             .right_0()
-            .top(move || Length::from(top.row_top(row)))
+            .top(move || Length::from(top.top(item.with(|item| item.row))))
             .h(move || Length::from(lh()))
     };
-    if let Some(render) = props.render_separator.get_untracked() {
-        return place(view())
-            .child(render.render(format!("gap:{}", sep.gap), sep).flex_1())
-            .into_element();
-    }
-    let label = match &sep.header {
-        Some(header) => header.to_string(),
-        None => format!("⋯ {}", sep.lines),
+    let (lines, header) = match item.get_untracked().content {
+        SeparatorRow::Default { lines, header, .. } => (lines, header),
+        SeparatorRow::Custom(sep) => {
+            return place(view())
+                .children(
+                    props
+                        .render_separator
+                        .get_untracked()
+                        .map(|render| render.render(format!("gap:{}", sep.gap), sep).flex_1()),
+                )
+                .into_element();
+        }
     };
-    let gap = sep.gap as usize;
-    let expandable = sep.header.is_none();
+    let expandable = header.is_none();
+    let label = header.unwrap_or_else(|| format!("⋯ {lines}").into());
     part(
         place(view())
             .flex_row()
@@ -835,10 +972,17 @@ fn separator(
         props,
         DiffViewPart::Separator,
     )
-    .on_press(move || {
-        if expandable {
-            dv.expand(gap, DiffExpand::All, 0);
-        }
+    // A patch's hunk header has no lines to show: no button.
+    .when(expandable, |v| {
+        v.role(AccessibilityRole::Button)
+            .label(match lines {
+                1 => "Show 1 hidden line".to_owned(),
+                lines => format!("Show {lines} hidden lines"),
+            })
+            .on_press(move || {
+                let gap = item.with_untracked(|item| item.gap);
+                dv.expand(gap, DiffExpand::All, 0);
+            })
     })
     .into_element()
 }

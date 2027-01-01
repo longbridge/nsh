@@ -220,6 +220,8 @@ esac
         .args(["test", "--coverage", "Run.test.ts"])
         .env("CARGO", cargo)
         .env("CARGO_TARGET_DIR", root.join("target"))
+        // A build trims the compiler cache in it.
+        .env("NSH_HOME", root.join("home"))
         .env("FIXTURE", root)
         .output()
         .unwrap()

@@ -30,7 +30,7 @@ import java.util.List;
 final class HeroFlight {
     /** The page popped, and the one it uncovers. */
     final StackBox.ScreenBox page, lower;
-    /** The pop is the stack's own: when the flight ends, the core hears the heroes are back, then the dismissal. */
+    /** The pop is the stack's own: when the flight ends, the core hears the heroes are back. */
     boolean returning;
     private final StackBox stack;
     private final Mounter mounter;
@@ -119,6 +119,7 @@ final class HeroFlight {
         }
         // Drawn now, in this frame: no other frame needs asking for.
         for (Hero h : heroes) h.place(t, lerp(fromAlpha, 1, t));
+        if (Build.VERSION.SDK_INT >= 31) Backdrop.moved();
     }
 
     /**
@@ -147,6 +148,40 @@ final class HeroFlight {
                 if (h.hero == v) h.redrawHero();
             }
         }
+    }
+
+    /**
+     * As {@link TouchTracker#into}, for {@code view} as it is drawn: what a hero holds shows where its flight is, not
+     * where it lies.
+     */
+    static boolean into(View root, View view, Matrix into) {
+        return toRoot(root, view, into) && into.invert(into);
+    }
+
+    private static boolean toRoot(View root, View view, Matrix to) {
+        for (ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
+            HeroFlight flight = p instanceof StackBox ? ((StackBox) p).flight() : null;
+            // The stack may lie in a hero of another flight.
+            if (flight != null && toRoot(root, flight.stack, to) && flight.toStack(view, to)) return true;
+        }
+        to.reset();
+        return TouchTracker.toRoot(root, view, to);
+    }
+
+    /** Takes {@code to} from the stack to {@code view}, as the flight draws it; false unless a hero holds it. */
+    private boolean toStack(View view, Matrix to) {
+        for (View v = view; v != stack; v = (View) v.getParent()) {
+            // By index: asked before every frame for a page under glass, and for each view up to the hero.
+            for (int i = 0; i < heroes.size(); i++) {
+                Hero h = heroes.get(i);
+                RenderNode content = v == h.hero ? h.heroContent : v == h.source ? h.sourceContent : null;
+                if (content == null) continue;
+                to.preTranslate(h.frame.getTranslationX(), h.frame.getTranslationY() + content.getTranslationY());
+                to.preScale(content.getScaleX(), content.getScaleY());
+                return TouchTracker.toRoot(v, view, to);
+            }
+        }
+        return false;
     }
 
     /** Draws the heroes over the pages, the first link lowest. */

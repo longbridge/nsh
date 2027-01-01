@@ -36,10 +36,10 @@ use gpui::{
 };
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
-    protocol::{BundleFormat, HostPlatform},
+    protocol::{BundleFormat, HostPlatform, shown_url},
 };
 use nsh_engine::{
-    App, AppError, AppErrorKind, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy,
+    App, AppError, AppErrorKind, BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, HotUpdate, Limits, Policy,
 };
 
 use crate::{app::AppView, image::AssetBase, input::KeyEvent};
@@ -224,7 +224,7 @@ enum Status<'a> {
 impl Status<'_> {
     fn text(self) -> String {
         match self {
-            Status::Connecting(url) => format!("Connecting to {url}…"),
+            Status::Connecting(url) => format!("Connecting to {}…", shown_url(url)),
             Status::Reconnecting => "Dev server disconnected — reconnecting…".to_owned(),
             Status::Building => "Building…".to_owned(),
             Status::Reloaded => "Reloaded".to_owned(),
@@ -328,6 +328,7 @@ pub(crate) fn start(this: &AppView, url: String, held: bool, cx: &mut Context<Ap
     let mut host = HostInfo::new(HostPlatform::Gpui);
     host.device = device_name(host_name().as_deref());
     host.bytecode_version = BYTECODE_VERSION.to_owned();
+    host.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
     host.ui_sets = crate::app::ui_sets()
         .iter()
         .flat_map(nsh_core::element::Registry::sets)
@@ -341,10 +342,10 @@ pub(crate) fn start(this: &AppView, url: String, held: bool, cx: &mut Context<Ap
     // the session's messages, ahead of the bundle. Keeping it changes
     // nothing of how the app runs, so both attach it alike.
     let models = tx.clone();
-    let key = surface.key();
+    let view = cx.weak_entity();
     let keep_model = move |model| {
         let _ = models.unbounded_send(Msg::TestModel(model));
-        Box::new(crate::agent::GpuiNative::new(key)) as Box<dyn nsh_testing::agent::Native>
+        Box::new(crate::agent::GpuiNative::new(view.clone())) as Box<dyn nsh_testing::agent::Native>
     };
     let tester = nsh_testing::agent::Tester::with_attach(keep_model.clone(), keep_model);
     let tests = tester.clone();
@@ -592,9 +593,13 @@ fn on_event(view: &AppView, dev: &mut DevSession, event: DevEvent) -> Option<App
                 // SAFETY: compiled for this runtime's bytecode version (the
                 // handshake) by the dev server the developer connected to,
                 // a trusted source (docs/dev/sandbox.md).
-                BundleFormat::Bytecode => {
-                    unsafe { Bundle::bytecode(bytes) }.with_policy(Policy::development())
-                }
+                BundleFormat::Bytecode => match unsafe { Bundle::compiled(bytes) } {
+                    Ok(bundle) => bundle.with_policy(Policy::development()),
+                    Err(err) => {
+                        dev.show_error("Invalid bundle", &err.to_string(), true);
+                        return None;
+                    }
+                },
                 BundleFormat::Source => match String::from_utf8(bytes) {
                     Ok(code) => Bundle::source(code).with_policy(Policy::development()),
                     Err(_) => {
@@ -986,7 +991,7 @@ mod tests {
     #[test]
     fn status_texts() {
         assert_eq!(
-            Status::Connecting("ws://h:1/ws").text(),
+            Status::Connecting("ws://h:1/ws?token=ab").text(),
             "Connecting to ws://h:1/ws…"
         );
         assert_eq!(Status::Building.text(), "Building…");

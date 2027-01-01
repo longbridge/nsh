@@ -31,9 +31,9 @@ use std::{
 use nsh_core::Color;
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
-    protocol::{BundleFormat, HostPlatform},
+    protocol::{BundleFormat, HostPlatform, shown_url},
 };
-use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
+use nsh_engine::{App, BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, HotUpdate, Limits, Policy};
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
@@ -135,7 +135,7 @@ enum Status<'a> {
 impl Status<'_> {
     fn text(self) -> String {
         match self {
-            Status::Connecting(url) => format!("Connecting to {url}…"),
+            Status::Connecting(url) => format!("Connecting to {}…", shown_url(url)),
             Status::Reconnecting => "Dev server disconnected — reconnecting…".to_owned(),
             Status::Building => "Building…".to_owned(),
         }
@@ -188,6 +188,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
     let mut host = HostInfo::new(HostPlatform::Windows);
     host.device = device_name(std::env::var("COMPUTERNAME").ok().as_deref());
     host.bytecode_version = BYTECODE_VERSION.to_owned();
+    host.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
     host.ui_sets = crate::app::ui_sets()
         .iter()
         .flat_map(nsh_core::element::Registry::sets)
@@ -417,9 +418,10 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 // SAFETY: compiled for this runtime's bytecode version (the
                 // handshake) by the dev server the developer connected to,
                 // a trusted source (docs/dev/sandbox.md).
-                BundleFormat::Bytecode => {
-                    unsafe { Bundle::bytecode(bytes) }.with_policy(Policy::development())
-                }
+                BundleFormat::Bytecode => match unsafe { Bundle::compiled(bytes) } {
+                    Ok(bundle) => bundle.with_policy(Policy::development()),
+                    Err(err) => return show_error(ui, "Invalid bundle", &err.to_string(), true),
+                },
                 BundleFormat::Source => match String::from_utf8(bytes) {
                     Ok(code) => Bundle::source(code).with_policy(Policy::development()),
                     Err(_) => {
@@ -440,8 +442,14 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             // taken the first time a session loads.
             bundle = bundle
                 .with_main_window(window.as_deref())
-                .with_application(application.as_deref())
-                .with_extensions(dev_extensions(extensions));
+                .with_application(application.as_deref());
+            // (Extension packages run on QuickJS only.)
+            #[cfg(any(feature = "js", feature = "nshs"))]
+            {
+                bundle = bundle.with_extensions(dev_extensions(extensions));
+            }
+            #[cfg(not(any(feature = "js", feature = "nshs")))]
+            drop(extensions);
             bundle = match bundle
                 .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
@@ -1612,6 +1620,7 @@ fn truncate_at(text: &str, keep: usize) -> String {
 
 /// The extensions the dev server sends with the app (`nsh run --extension`),
 /// as the engine runs them: from source, on no trial.
+#[cfg(any(feature = "js", feature = "nshs"))]
 fn dev_extensions(
     extensions: Vec<nsh_dev::protocol::DevExtension>,
 ) -> Vec<nsh_engine::LaunchedExtension> {
@@ -1674,7 +1683,7 @@ mod tests {
     #[test]
     fn status_texts() {
         assert_eq!(
-            Status::Connecting("ws://127.0.0.1:8790/ws").text(),
+            Status::Connecting("ws://127.0.0.1:8790/ws?token=ab").text(),
             "Connecting to ws://127.0.0.1:8790/ws…"
         );
         assert_eq!(

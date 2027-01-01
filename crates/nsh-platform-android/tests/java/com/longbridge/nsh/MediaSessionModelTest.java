@@ -23,8 +23,8 @@ public final class MediaSessionModelTest {
 
         // Registering handlers alone activates media buttons without posting a blank notification card.
         Object[] none = new Object[0];
-        check("setting actions changes state", m.apply(ints(3, 1, 1, 1), none));
-        check("repeating identical actions is a no-op", !m.apply(ints(3, 1, 1, 1), none));
+        check("setting actions changes state", m.apply(ints(3, 1, 1, 1, 0, 0), none));
+        check("repeating identical actions is a no-op", !m.apply(ints(3, 1, 1, 1, 0, 0), none));
         check("handlers activate session without notification", m.active() && !m.showsNotification());
         check("accepts registered actions only",
                 m.accepts("play") && m.accepts("pause") && m.accepts("stop") && !m.accepts("seekto"));
@@ -50,20 +50,39 @@ public final class MediaSessionModelTest {
                 Arrays.equals(m.notificationActions(), new String[] {"pause", "stop"}));
 
         // When pause is not registered while playing, play or stop still shows cleanly.
-        m.apply(ints(3, 1, 0, 0), none);
+        m.apply(ints(3, 1, 0, 0, 0, 0), none);
         check("playing with only play handler keeps play",
                 Arrays.equals(m.notificationActions(), new String[] {"play"}));
-        m.apply(ints(3, 0, 0, 1), none);
+        m.apply(ints(3, 0, 0, 1, 0, 0), none);
         check("stop-only handler shows stop",
                 Arrays.equals(m.notificationActions(), new String[] {"stop"}) && !m.accepts("play"));
+
+        check("adding both track actions changes state", m.apply(ints(3, 1, 1, 1, 1, 1), none));
+        check("both track commands accepted", m.accepts("nexttrack") && m.accepts("previoustrack"));
+        check("compact view keeps previous, pause, next ahead of stop",
+                Arrays.equals(m.notificationActions(), new String[] {"previoustrack", "pause", "nexttrack", "stop"}));
+        m.apply(ints(2, MediaSessionModel.STATE_PAUSED), none);
+        check("paused compact view switches to play",
+                Arrays.equals(m.notificationActions(), new String[] {"previoustrack", "play", "nexttrack", "stop"}));
+        check("only previous removed", m.apply(ints(3, 1, 1, 1, 1, 0), none));
+        check("removed command is refused", !m.accepts("previoustrack") && m.accepts("nexttrack"));
+        check("first track has no previous button",
+                Arrays.equals(m.notificationActions(), new String[] {"play", "nexttrack", "stop"}));
+        m.apply(ints(2, MediaSessionModel.STATE_PLAYING), none);
 
         // Clearing metadata, state and handlers returns to fully inactive.
         check("clearing metadata updates", m.apply(ints(0), none));
         check("still active while playing", m.active() && m.showsNotification());
         check("resetting playback state to none updates", m.apply(ints(2, MediaSessionModel.STATE_NONE), none));
         check("notification hides when metadata and state are cleared", m.active() && !m.showsNotification());
-        check("clearing handlers deactivates session", m.apply(ints(3, 0, 0, 0), none));
+        check("clearing handlers deactivates session", m.apply(ints(3, 0, 0, 0, 0, 0), none));
         check("completely idle after clearing everything", !m.active() && !m.showsNotification());
+
+        m.apply(ints(3, 0, 0, 0, 0, 1), none);
+        check("previous alone activates the session", m.active() && !m.showsNotification());
+        check("previous alone", Arrays.equals(m.notificationActions(), new String[] {"previoustrack"}));
+        m.clear();
+        check("teardown removes track actions", !m.active() && !m.accepts("previoustrack"));
 
         System.out.println("MediaSessionModelTest: PASS");
     }

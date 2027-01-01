@@ -190,8 +190,8 @@ pub(crate) fn root() -> PathBuf {
 
 /// Builds `libnsh.so` for `abis` (unless `dex_only`, for an app that
 /// builds its own library) and `classes.dex` into
-/// `target/android/<profile>[-dev]`, returning that directory. With
-/// `runtime`, `libnsh.so` is that crate's library, and the directory is in
+/// `target/android/<profile>[-dev][-nshs]` (`nshs`: with nshs in place of
+/// QuickJS; the development runtime has both, see [`dev_features`]), returning that directory. With `runtime`, `libnsh.so` is that crate's library, and the directory is in
 /// its target directory: `nsh/android/<profile>[-dev]`.
 ///
 /// Release libraries go into `lib/<abi>` without their symbol tables and
@@ -207,23 +207,32 @@ pub(crate) fn root() -> PathBuf {
 pub(crate) fn build(
     release: bool,
     dev: bool,
+    nshs: bool,
     abis: &[String],
     dex_only: bool,
     link_kits: bool,
     runtime: Option<&RuntimeCrate>,
 ) -> anyhow::Result<PathBuf> {
     ensure!(
-        !link_kits || (release && !dev && runtime.is_none()),
+        !link_kits || (release && !dev && !nshs && runtime.is_none()),
         "only nsh's own release library has a link kit"
     );
     let sdk = Sdk::find()?;
     let android_jar = sdk.android_jar()?;
     let profile = if release { "release" } else { "debug" };
-    let variant = if dev {
+    let mut variant = if dev {
         format!("{profile}-dev")
     } else {
         profile.to_owned()
     };
+    let nshs = nshs && !dev;
+    ensure!(
+        !nshs || dex_only || !abis.iter().any(|abi| abi == "armeabi-v7a"),
+        "nshs has no 32-bit ARM support: leave armeabi-v7a out with --abi"
+    );
+    if nshs {
+        variant.push_str("-nshs");
+    }
     let out = match runtime {
         Some(runtime) => runtime.target_dir.join("nsh/android").join(variant),
         // The checkout's `target/`, wherever Cargo builds: a checkout's `nsh`
@@ -241,7 +250,7 @@ pub(crate) fn build(
             let kit = link_kits.then(|| kits.join(abi));
             let so = match &kit {
                 Some(kit) => cargo_lib_with_kit(&sdk, triple, abi, kit)?,
-                None => cargo_lib(&sdk, triple, abi, release, dev, runtime)?,
+                None => cargo_lib(&sdk, triple, abi, release, dev, nshs, runtime)?,
             };
             check_elf(&sdk, &so)?;
             check_exports(&sdk, &so, runtime.is_some())?;
@@ -277,7 +286,7 @@ pub(crate) fn build(
     collect_dirs(&java_dir, &mut inputs)?;
     if !up_to_date(&out.join("classes.dex"), &inputs) || !out.join("classes.jar").exists() {
         let step = term::Step::start("compiling the Java runtime");
-        java(&sdk, &android_jar, &out, &sources)?;
+        java(&sdk, &android_jar, &out, &sources, release)?;
         step.done("compiled the Java runtime");
     }
     term::note(out.strip_prefix(root()).unwrap_or(&out).display());
@@ -490,13 +499,29 @@ fn ndk_cargo(sdk: &Sdk, triple: &str, subcommand: &str) -> Command {
     cmd
 }
 
+/// The features of the development library for `abi`: it runs apps on nshs
+/// too (`nsh run --nshs`), which is made for 64-bit processors only.
+fn dev_features(abi: &str) -> &'static str {
+    match abi {
+        "armeabi-v7a" => "dev",
+        _ => "nshs,dev",
+    }
+}
+
+/// The features of `nsh-extra` that the Android checks compile.
+const EXTRA_FEATURES: &str =
+    "nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/share,nsh-extra/speech";
+
 /// Clippy on the Android crate (it is empty on other targets): with every
-/// feature, and as a Rust app's library (no JS); its tests too, which build
-/// for Android only. Then `nsh-extra`'s modules, whose Android parts build
-/// for Android only too.
+/// feature, as a Rust app's library (no JS) and as an nshs app's (no
+/// QuickJS); its tests too, which build for Android only. Then `nsh-extra`'s
+/// modules, whose Android parts build for Android only too. Last,
+/// [`check_armv7`].
 pub(crate) fn clippy() -> anyhow::Result<()> {
     let sdk = Sdk::find()?;
-    for features in ["--all-features", "--no-default-features"] {
+    let all: &[&str] = &["--all-features"];
+    let nshs = &["--no-default-features", "--features", "nshs,parts"];
+    for features in [all, &["--no-default-features"], nshs] {
         let status = ndk_cargo(&sdk, "aarch64-linux-android", "clippy")
             .args([
                 "-p",
@@ -504,14 +529,12 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
                 "--target",
                 "aarch64-linux-android",
                 "--all-targets",
-                features,
-                "--",
-                "-D",
-                "warnings",
             ])
+            .args(features)
+            .args(["--", "-D", "warnings"])
             .status()?;
         if !status.success() {
-            bail!("clippy found problems ({features})");
+            bail!("clippy found problems ({})", features.join(" "));
         }
     }
     let status = ndk_cargo(&sdk, "aarch64-linux-android", "clippy")
@@ -519,7 +542,7 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
             "-p",
             "nsh-extra",
             "--features",
-            "nsh-extra/camera,nsh-extra/location,nsh-extra/share,nsh-extra/speech",
+            EXTRA_FEATURES,
             "--target",
             "aarch64-linux-android",
             "--all-targets",
@@ -531,6 +554,28 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
     if !status.success() {
         bail!("clippy found problems (nsh-extra)");
     }
+    check_armv7(&sdk)
+}
+
+/// Type checks the libraries for ARMv7, which `nsh package` builds by default
+/// as well: the C types differ there (`st_mode` is wider than `S_IFMT`), so
+/// code that compiles for arm64 may not. One pass with what the release and
+/// the dev runtime have, and no lints: arm64's clippy reports those.
+fn check_armv7(sdk: &Sdk) -> anyhow::Result<()> {
+    let abi = "armeabi-v7a";
+    let triple = triple(abi)?;
+    let dev: String = dev_features(abi)
+        .split(',')
+        .map(|feature| format!("nsh-platform-android/{feature},"))
+        .collect();
+    let status = ndk_cargo(sdk, triple, "check")
+        .args(["-p", "nsh-platform-android", "-p", "nsh-extra", "--lib"])
+        .args(["--target", triple, "--features"])
+        .arg(format!(
+            "{dev}nsh-platform-android/link-gates,{EXTRA_FEATURES}"
+        ))
+        .status()?;
+    ensure!(status.success(), "the ARMv7 check failed ({triple})");
     Ok(())
 }
 
@@ -540,6 +585,7 @@ fn cargo_lib(
     abi: &str,
     release: bool,
     dev: bool,
+    nshs: bool,
     runtime: Option<&RuntimeCrate>,
 ) -> anyhow::Result<PathBuf> {
     let profile = if release { "release" } else { "debug" };
@@ -553,7 +599,8 @@ fn cargo_lib(
             cmd.arg("--release");
         }
         if dev {
-            cmd.arg("--features").arg(runtime.features(&["dev"]));
+            cmd.arg("--features")
+                .arg(runtime.features(&["js", "zlib", "crypto", "dev"]));
         }
         cmd.arg("--");
         for arg in LINK_ARGS {
@@ -571,9 +618,11 @@ fn cargo_lib(
     if release {
         cmd.arg("--release");
     }
-    if dev {
-        cmd.args(["--features", "dev"]);
-    }
+    match (nshs, dev) {
+        (_, true) => cmd.args(["--features", dev_features(abi)]),
+        (true, false) => cmd.args(["--no-default-features", "--features", "nshs,parts"]),
+        (false, false) => &mut cmd,
+    };
     term::cargo(&mut cmd, &format!("libnsh.so for {abi}"))?;
     Ok(crate::cargo::target_dir()?
         .join(triple)
@@ -633,8 +682,16 @@ fn up_to_date(file: &Path, sources: &[PathBuf]) -> bool {
         .all(|s| modified(s).is_some_and(|m| m <= built))
 }
 
-/// Compiles the Java runtime (`sources`) to `out/classes.dex`.
-fn java(sdk: &Sdk, android_jar: &Path, out: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
+/// Compiles the Java runtime (`sources`) to `out/classes.dex`; for `release`
+/// in d8's release mode, whose code is smaller (the line numbers of stack
+/// traces stay).
+fn java(
+    sdk: &Sdk,
+    android_jar: &Path,
+    out: &Path,
+    sources: &[PathBuf],
+    release: bool,
+) -> anyhow::Result<()> {
     let classes = out.join("classes");
     if classes.exists() {
         fs::remove_dir_all(&classes)?;
@@ -678,6 +735,9 @@ fn java(sdk: &Sdk, android_jar: &Path, out: &Path, sources: &[PathBuf]) -> anyho
         .arg("--output")
         .arg(out)
         .arg(&jar);
+    if release {
+        d8.arg("--release");
+    }
     // `d8.bat` runs the `java` it finds on the PATH: the JDK's bin first.
     if let Some(home) = env::var_os("JAVA_HOME").map(PathBuf::from) {
         let mut paths = vec![home.join("bin")];
@@ -781,7 +841,7 @@ pub(crate) fn embed(options: EmbedOptions) -> anyhow::Result<PathBuf> {
         &[(false, "nsh.aar"), (true, "nsh-dev.aar")]
     };
     for &(dev, name) in variants {
-        let built = build(true, dev, &abis, false, false, runtime.as_ref())?;
+        let built = build(true, dev, false, &abis, false, false, runtime.as_ref())?;
         let aar = out.join(name);
         make_aar(&built, &abis, dev, &aar)?;
         term::done(format!(
@@ -844,11 +904,17 @@ pub(crate) fn make_aar(built: &Path, abis: &[String], dev: bool, aar: &Path) -> 
     <!-- The default network's callback (`network()`). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Text actions (Translate and the like) the selection menu offers,
-        as TextView's: Android 11+ hides other apps' activities otherwise. -->
+        as TextView's, and the apps a file of no known type opens in
+        (`SystemUi.openPath`): Android 11+ hides other apps' activities
+        otherwise. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="application/octet-stream" />
         </intent>
     </queries>{}
 </manifest>
@@ -1022,13 +1088,16 @@ mod tests {
         fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
     }
 
-    /// A runtime crate's library is linked as the official one.
+    /// A runtime crate's library is linked as the official one. The gates of
+    /// the link kit are not among its arguments: only nsh's own release library
+    /// has a kit (`build`), and without `link-gates` nothing refers to a gate.
     #[test]
     fn runtime_crates_link_as_the_platform_crate() {
         let build_rs =
             fs::read_to_string(super::root().join("crates/nsh-platform-android/build.rs")).unwrap();
         let official: Vec<&str> = build_rs
             .lines()
+            .filter(|line| !line.contains("--defsym="))
             .filter_map(|line| {
                 line.trim()
                     .strip_prefix("println!(\"cargo:rustc-link-arg-cdylib=")

@@ -20,11 +20,13 @@
 //! The Linux runner's gates are `--defsym=nsh_part_<name>=nsh_have_<name>`
 //! (`crates/nsh-linux-app/build.rs`), and its kit `nsh-linux-app.link/`
 //! is made the same way (`crates/nsh-linux-app/script/link-kit.js`): it
-//! holds glibc's start files and `libc_nonshared.a`, and names the system
-//! libraries by their runtime file (`-l:libgtk-4.so.1`), which the link
-//! finds in this machine's library directories, so no `-dev` package is
-//! needed. Its linker, `linker/bin/ld.lld` with the LLVM library it loads, is
-//! the component `linux-linker`; without it, a system `ld.lld` will do.
+//! holds glibc's start files, `libc_nonshared.a` and stubs of its shared
+//! libraries, so that the app needs the glibc of the release and not this
+//! machine's, and names the other system libraries by their runtime file
+//! (`-l:libgtk-4.so.1`), which the link finds in this machine's library
+//! directories, so no `-dev` package is needed. Its linker,
+//! `linker/bin/ld.lld` with the LLVM library it loads, is the component
+//! `linux-linker`; without it, a system `ld.lld` will do.
 //!
 //! Android's release library has a kit per ABI, `runtime/android/release/link/<abi>/`
 //! (the component `android-link-kit`), made by
@@ -184,7 +186,22 @@ fn template_has_gates(template: &str, required: &[String]) -> bool {
     required.iter().all(|g| present.contains(g))
 }
 
-/// Links `kit`'s runner to `out` with the parts whose gates are in `gates`
+/// The file `name` in the output directory `out`, to [`link`] a runner to:
+/// neither it nor the linker's arguments beside it may be a symbolic link.
+pub(crate) fn output(out: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    let linked = out.join(name);
+    for file in [&linked, &arguments(&linked)] {
+        crate::output_dir::check(out, file)?;
+    }
+    Ok(linked)
+}
+
+/// Where [`link`] writes the linker's arguments for `out`.
+fn arguments(out: &Path) -> PathBuf {
+    out.with_extension("rsp")
+}
+
+/// Links `kit`'s runner to `out` ([`output`]) with the parts whose gates are in `gates`
 /// ([`crate::web::linked_gates`]) and none of the others.
 pub(crate) fn link(
     os: Os,
@@ -267,8 +284,9 @@ fn read_template(kit: &Path) -> anyhow::Result<String> {
 
 /// Runs `kit`'s linker with `args`, which write `out`.
 fn run(os: Os, kit: &Path, args: &[String], out: &Path) -> anyhow::Result<()> {
-    let rsp = out.with_extension("rsp");
-    fs::write(
+    let rsp = arguments(out);
+    crate::output_dir::write(
+        out.parent().context("runner directory")?,
         &rsp,
         args.iter().map(|a| quote(a)).collect::<Vec<_>>().join("\n"),
     )?;
@@ -499,6 +517,20 @@ mod tests {
     const TEMPLATE: &str = "\"-m\"\n\"i386pep\"\n\"${KIT}/lib/libnsh_base.a\"\n\
         \"-Xlink=-alternatename:nsh_part_editor=nsh_have_editor\"\n\
         \"-Xlink=-alternatename:nsh_part_plot=nsh_have_plot\"\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runner_is_linked_to_no_link() {
+        let dir = crate::temp::dir("runner-output").unwrap();
+        let name = "nsh-macos-app.linked";
+        assert_eq!(output(&dir, name).unwrap(), dir.join(name));
+        for link in [name, "nsh-macos-app.rsp"] {
+            std::os::unix::fs::symlink("elsewhere", dir.join(link)).unwrap();
+            assert!(output(&dir, name).is_err(), "{link}");
+            fs::remove_file(dir.join(link)).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_gates_of_parts_not_imported_resolve_to_none() {

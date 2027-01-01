@@ -14,7 +14,7 @@ impl<M: TextEngine> Core<M> {
         launch: bool,
     ) {
         use crate::desktop::{
-            DesktopCommand, WindowLevel, WindowPlacement, WindowRequest,
+            DesktopCommand, WindowPlacement, WindowRequest,
             window::{WindowRecord, placement_key},
         };
         match command {
@@ -68,6 +68,9 @@ impl<M: TextEngine> Core<M> {
                 if record.smooth_wheel() != smooth {
                     self.smooth_windows = true;
                     self.smooth_stale = true;
+                }
+                if let Some(scheme) = attributes.color_scheme {
+                    self.set_window_scheme(id, scheme);
                 }
             }
             DesktopCommand::SetQuitMode(mode) => {
@@ -133,15 +136,17 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 // The implicit first window and NSH's own windows can open
-                // without a grant, but an inherited ScreenSaver level needs one.
+                // without a grant, but not with every attribute, their own or
+                // inherited from the launch defaults.
                 if open.implicit || options.builtin {
-                    if let Some(level @ WindowLevel::ScreenSaver) = options.attributes.level
-                        && !self.access.allows_window_level(level)
-                    {
-                        options.attributes.level = None;
-                        self.deny(
-                            "nsh/desktop: `screenSaver` requires a grant in capabilities.windows.levels".into(),
-                        );
+                    let denied = self
+                        .access
+                        .deny_exempt_window_attributes(&mut options.attributes);
+                    if !denied.is_empty() {
+                        self.deny(format!(
+                            "nsh/desktop: the window attributes {} are not granted by capabilities.windows: the window opens without them",
+                            denied.join(", ")
+                        ));
                     }
                 } else if let Err(message) =
                     self.access
@@ -205,6 +210,8 @@ impl<M: TextEngine> Core<M> {
                 self.window_ids
                     .insert(options.id.clone(), (id, options.restore_bounds));
                 self.key_ancestry_dirty = true;
+                // Its content is styled in its scheme from its first frame.
+                self.set_window_scheme(id, options.attributes.color_scheme.flatten());
                 self.commands.push((
                     id,
                     Command::Desktop(Box::new(DesktopCommand::OpenWindow(open))),
@@ -257,6 +264,10 @@ impl<M: TextEngine> Core<M> {
             // Its overlays' room goes with it: a node that takes its id
             // later is no window the platform told of.
             self.overlay_bounds.retain(|(root, _)| *root != id);
+            // So does its color scheme.
+            self.window_schemes.remove(&id);
+            self.components.runtime.forget_window_scheme(id);
+            self.window_scheme_gone();
         }
         // The last window went: the quit mode decides whether that ends the
         // app. The app's own close path has run by now (its root is gone),
@@ -317,8 +328,9 @@ impl<M: TextEngine> Core<M> {
 
     /// A window that fits its content (`sizeToContent`), the main one or
     /// one of the app's own: its root was laid out at its content's size on
-    /// those sides; the window is sized to it when it changes. The platforms do nothing for
-    /// it but carry out the request.
+    /// those sides; the window is sized to it when it changes, in the
+    /// screen's points (the content's times the UI scale). The platforms do
+    /// nothing for it but carry out the request.
     pub(super) fn fit_window(&mut self, key: Key, layout: LayoutId) {
         let id = self.nodes[key as usize].id;
         let Some(record) = self.windows.get_mut(&id) else {
@@ -330,10 +342,17 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let laid_out = self.layout.unrounded_layout(layout).size;
-        let size = crate::geometry::size(
-            Points(laid_out.width.ceil()),
-            Points(laid_out.height.ceil()),
-        );
+        // Whole points of the screen that hold the content, rounded once:
+        // 25.1 at 2.0 is 51, and 25 at 1.2, `30.000002` in `f32`, is 30.
+        let scale = self.ui_scale;
+        let whole = |length: f32| {
+            if scale == 1.0 {
+                return Points(length.ceil());
+            }
+            let drawn = length * scale;
+            Points((drawn - drawn * 4.0 * f32::EPSILON).ceil())
+        };
+        let size = crate::geometry::size(whole(laid_out.width), whole(laid_out.height));
         if record.fitted == Some(size) {
             return;
         }
@@ -347,6 +366,48 @@ impl<M: TextEngine> Core<M> {
                 },
             ))),
         ));
+    }
+
+    /// Whether window `id`, one of the app's own, is open: what the core
+    /// keeps of it goes with its root (the engine's reports of it too).
+    #[doc(hidden)]
+    pub fn window_open(&self, id: NodeId) -> bool {
+        self.windows.contains_key(&id)
+    }
+
+    /// Sends each window again what it was given in the app's points, whose
+    /// size changed with the UI scale ([`Core::set_ui_scale`]): the height
+    /// and the controls' place in the app's own title bar, and, with the
+    /// layout that follows, the size of the content it fits. Nothing else
+    /// would send them: they are the same to the app.
+    pub(super) fn resend_window_lengths(&mut self) {
+        use crate::desktop::{DesktopCommand, WindowAttributes};
+        let mut ids: Vec<NodeId> = self.windows.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(record) = self.windows.get_mut(&id) else {
+                continue;
+            };
+            if record.fits() != (false, false) {
+                record.fitted = None;
+            }
+            let Some(bar) = record
+                .sent
+                .title_bar
+                .filter(|bar| bar.height.is_some() || bar.controls_offset.is_some())
+            else {
+                continue;
+            };
+            self.commands.push((
+                id,
+                Command::Desktop(Box::new(DesktopCommand::SetAttributes(Box::new(
+                    WindowAttributes {
+                        title_bar: Some(bar),
+                        ..WindowAttributes::default()
+                    },
+                )))),
+            ));
+        }
     }
 
     /// The size of modal `key`'s root view: what the platform reported
@@ -369,7 +430,9 @@ impl<M: TextEngine> Core<M> {
             return Some(size);
         }
         if self.window_ids.values().any(|(id, _)| *id == node.id) {
-            return self.windows.get(&node.id).and_then(|r| r.fitted.or(r.size));
+            // Windows are sized in the screen's points, laid out in the app's.
+            let size = self.windows.get(&node.id).and_then(|r| r.fitted.or(r.size));
+            return size.map(|size| size / self.ui_scale);
         }
         let window = self.window_of(key);
         if window != crate::ROOT_ID
@@ -438,6 +501,149 @@ impl<M: TextEngine> Core<M> {
         for key in views {
             if self.follow_smooth_wheel(key) && self.nodes[key as usize].created {
                 self.mark(key, dirty::SCROLL_BEHAVIOR);
+            }
+        }
+    }
+
+    /// The color scheme of its own of the window `key` shows in, if it has
+    /// one: the nearest window around `key` (its root node included; the
+    /// app root is the main window's) decides, so a window without one
+    /// follows the app inside a window that has one. Out of the tree, it is
+    /// the scheme of the window it was taken out of, kept until it goes
+    /// into the tree again ([`Core::taken_out_schemes`]).
+    #[inline]
+    pub(super) fn own_scheme_of(&self, key: Key) -> Option<crate::platform::ColorScheme> {
+        // Every class resolution asks: with no window having one, it costs
+        // a check.
+        if self.window_schemes.is_empty() {
+            return None;
+        }
+        self.nearest_window_scheme(key)
+    }
+
+    /// While an event of node `id` is dispatched: the color scheme its
+    /// listeners read is its window's ([`crate::element::dark`]; they run
+    /// with no owner). Nothing while no window has one of its own: every
+    /// window's is the app's then.
+    #[inline(always)]
+    pub(super) fn event_window(&self, id: NodeId) -> Option<crate::element::EventWindow> {
+        if self.window_schemes.is_empty() {
+            return None;
+        }
+        self.event_window_in(id)
+    }
+
+    /// [`Core::event_window`] once a window has a color scheme of its own.
+    #[inline(never)]
+    fn event_window_in(&self, id: NodeId) -> Option<crate::element::EventWindow> {
+        let mut k = self.key(id).ok()?;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.id == crate::ROOT_ID || self.windows.contains_key(&node.id) {
+                return Some(crate::element::with_event_window(node.id));
+            }
+            k = node.parent;
+        }
+        None
+    }
+
+    /// While the handler of an app-wide shortcut or menu item runs: the
+    /// window whose color scheme it reads, the focused one (else the main
+    /// window). Nothing while no window has one of its own: every window's
+    /// is the app's then.
+    pub(super) fn app_window(&self) -> Option<crate::element::AppWindow> {
+        if self.window_schemes.is_empty() {
+            return None;
+        }
+        Some(crate::element::for_app(
+            self.components.focused_window.unwrap_or(crate::ROOT_ID),
+        ))
+    }
+
+    /// [`Core::own_scheme_of`] once a window has one: the walk up to the
+    /// nearest window.
+    #[inline(never)]
+    fn nearest_window_scheme(&self, key: Key) -> Option<crate::platform::ColorScheme> {
+        let mut k = key;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.id == crate::ROOT_ID || self.windows.contains_key(&node.id) {
+                return self.window_schemes.get(&node.id).copied();
+            }
+            if node.parent == NO_KEY {
+                return self.taken_out_schemes.get(&k).copied();
+            }
+            k = node.parent;
+        }
+        None
+    }
+
+    /// Window `id` (its root node) has a color scheme of its own now, or
+    /// follows the app's (`None`; [`crate::desktop::WindowAttributes::color_scheme`]):
+    /// its views that read the appearance are styled again where what they
+    /// show changes, and its components hear it ([`crate::element::dark`]).
+    /// Only a desktop's windows have one: the app's choice is never changed.
+    pub(super) fn set_window_scheme(
+        &mut self,
+        id: NodeId,
+        scheme: Option<crate::platform::ColorScheme>,
+    ) {
+        let env = self.components.environment;
+        if !env.os.is_desktop() || env.idiom == crate::platform::Idiom::Terminal {
+            return;
+        }
+        let before = self.window_schemes.get(&id).copied();
+        if before == scheme {
+            return;
+        }
+        let app = self.class_env.dark;
+        let dark = |s: Option<crate::platform::ColorScheme>| {
+            s.map_or(app, |s| s == crate::platform::ColorScheme::Dark)
+        };
+        match scheme {
+            Some(scheme) => self.window_schemes.insert(id, scheme),
+            None => self.window_schemes.remove(&id),
+        };
+        self.components.runtime.set_window_scheme(id, scheme);
+        if dark(before) != dark(scheme)
+            && let Ok(key) = self.key(id)
+        {
+            self.restyle_dark_in(key);
+        }
+        self.window_scheme_gone();
+    }
+
+    /// `key` leaves its parent: out of the tree, it keeps the color scheme
+    /// of its own of the window it was in, if that has one, until it goes
+    /// into the tree again ([`Core::own_scheme_of`]). Only while a window
+    /// has one.
+    pub(super) fn taking_out(&mut self, key: Key) {
+        match self.nearest_window_scheme(key) {
+            Some(scheme) => {
+                self.taken_out_schemes.insert(key, scheme);
+            }
+            None => {
+                self.taken_out_schemes.remove(&key);
+            }
+        }
+    }
+
+    /// A window's color scheme of its own went: when it was the last,
+    /// the views out of the tree that kept one take the app's
+    /// ([`Core::taking_out`]).
+    fn window_scheme_gone(&mut self) {
+        if !self.window_schemes.is_empty() || self.taken_out_schemes.is_empty() {
+            return;
+        }
+        let app = self.class_env.dark;
+        for (key, scheme) in std::mem::take(&mut self.taken_out_schemes) {
+            if (scheme == crate::platform::ColorScheme::Dark) != app
+                && self
+                    .nodes
+                    .get(key as usize)
+                    .is_some_and(|n| n.parent == NO_KEY)
+            {
+                self.restyle_dark_in(key);
             }
         }
     }

@@ -86,7 +86,7 @@ view 用 flexbox 布局子元素，默认值为：`flexDirection: "column"`、`f
 
 ## 属性
 
-`View` 有一个自己的属性 `selectable`（Rust 中为 `.selectable(true)`）：视图中的文字作为一个选区一起选择（[文字选择](./text-selection.md)）。其余是[通用属性](./index.md#通用属性)：样式（`style`、`class`、`classList`；Rust 中为 `Styled` 方法）、`disabled`，按压属性（`onPress`、`onLongPress`、`onPressDown`、`onPressUp`、`delayLongPress`、`hitSlop`），状态样式（`activeStyle`、`hoverStyle`、`focusStyle`、`disabledStyle`、`checkedStyle`），`onMouseEnter` / `onMouseMove` / `onMouseLeave`、`onWheel`、`onPinch`、`onMouseUp`、`onAuxClick`、`onContextMenu`，`onFileDragEnter` / `onFileDragLeave` / `onFileDrop`，应用内拖放属性（`dragValue`、`dragPreview`、`canDrop` 及其事件，见[拖放](./drag-and-drop.md)），`focusable`、`captureKeys`、`onKeyDown` / `onKeyUp`、`onLayout`、`ref`、`nativeID`、`testID`，Web 上页面的标记（`web={{ element }}`），手势属性（`pan`、`pinch`、`rotation` 及其事件），触摸与响应者属性，无障碍属性，以及 `ios` / `android` / `desktop`。
+`View` 有一个自己的属性 `selectable`（Rust 中为 `.selectable(true)`）：视图中的文字作为一个选区一起选择（[文字选择](./text-selection.md)）。其余是[通用属性](./index.md#通用属性)：样式（`style`、`class`、`classList`；Rust 中为 `Styled` 方法）、`disabled`，按压属性（`onPress`、`onLongPress`、`onPressDown`、`onPressUp`、`delayLongPress`、`hitSlop`），状态样式（`activeStyle`、`hoverStyle`、`focusStyle`、`disabledStyle`、`checkedStyle`），`onMouseEnter` / `onMouseMove` / `onMouseLeave`、`onWheel`、`onPinch`、`onMouseDown` / `onMouseUp`、`onAuxClick`、`onContextMenu`，`onFileDragEnter` / `onFileDragLeave` / `onFileDrop`，应用内拖放属性（`dragValue`、`dragPreview`、`canDrop` 及其事件，见[拖放](./drag-and-drop.md)），`focusable`、`captureKeys`、`onKeyDown` / `onKeyUp`、`onLayout`、`ref`、`nativeID`、`testID`，Web 上页面的标记（`web={{ element }}`），手势属性（`pan`、`pinch`、`rotation` 及其事件），触摸与响应者属性，无障碍属性，以及 `ios` / `android` / `desktop`。
 
 ## 可选择的视图
 
@@ -159,7 +159,8 @@ view()
 | `onMouseMove` | `.on_mouse_move` | `MouseEvent` | 鼠标在视图（或其内部的视图）上移动，无论是否按着按键；或鼠标停在那里、没有按键按下时按下或松开了修饰键：`position`、`pagePosition`（`Point`）、`modifiers` 和 `pressedButton`（`"left"`、`"right"`、`"middle"`、`"back"`、`"forward"` 或 `null`）；每帧最多一次。 |
 | `onWheel` | `.on_wheel` | `WheelEvent` | 鼠标滚轮或触控板在视图（或其内部的视图）上滚动：`position`、`pagePosition`、`delta`、`deltaMode`（`"lines"` 或 `"points"`）和 `modifiers`；比指针下方滚动视图更近的监听者接管滚轮（见[滚轮](./index.md#滚轮)）。 |
 | `onPinch` | `.on_pinch` | `PinchEvent` | 触控板在视图（或其内部的视图）上捏合：`position`、`pagePosition`、`delta`（相对上一次事件的缩放变化）、`phase`（`"start"`、`"move"`、`"end"`）和 `modifiers`；macOS、Linux、GPUI 后端和 Safari 支持，从捏合开始到结束（[触控板捏合](./index.md#滚轮)）。 |
-| `onMouseUp` | `.on_mouse_up` | `MouseEvent` | 鼠标按键在视图（或其内部的视图）上松开：`button`、`position`、`pagePosition` 和 `modifiers`；桌面平台、终端和 Web 支持，iOS 和 Android 不报告。视图外松开不会报告（没有指针捕获）。 |
+| `onMouseDown` | `.on_mouse_down` | `MouseEvent` | 鼠标按键在视图（或其内部的视图）上按下；之后该按键无论在哪里松开，这个视图都会收到 `onMouseUp`。桌面平台、终端和 Web 支持，iOS 和 Android 不报告。 |
+| `onMouseUp` | `.on_mouse_up` | `MouseEvent` | 鼠标按键在视图（或其内部的视图）上松开：`button`、`position`、`pagePosition` 和 `modifiers`；桌面平台、终端和 Web 支持，iOS 和 Android 不报告。在视图外松开时，只有 `onMouseDown` 收到过按下的视图才会收到。 |
 | `onAuxClick` | `.on_aux_click` | `AuxClickEvent` | 非主鼠标按键在 10 点阈值内按下并松开、且未被既有动作消费：`button`（为 `"other"` 时附带 `nativeButton`）、`position`、`pagePosition` 和 `modifiers`；在 `onMouseUp` 之后从最近存活共享祖先触发（见[辅助按键点击](./index.md#auxiliary-clicks)）。桌面平台、终端和 Web 支持，iOS 和 Android 不报告。 |
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | 在视图上请求了上下文菜单：辅助按钮、浏览器中的键盘，或 macOS 和 Windows 上的读屏软件（见[上下文菜单](./index.md#上下文菜单)）。 |
 | `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }`（`FileDragEvent`） | 本地文件或网页链接进入当前拖放目标，附带文件列表、类型和链接。 |
@@ -168,7 +169,7 @@ view()
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition?, modifiers }`（`FileDropEvent`） | 拖放目标收到本地文件、目录或网页链接（桌面、iOS、Android 与 Web）。 |
 | `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`；`onDragOver`：`{ value, x, y, width, height }`（`DragEvent`） | 放置目标接受的拖动进入其上方 / 在其上移动并给出指针位置 / 离开它。 |
 | `onDrop` | `.on_drop` | `{ value, x, y, width, height }`（`DragEvent`） | 应用内的拖动在该视图上松开；监听它即使视图成为放置目标。 |
-| `onLayout` | `.on_layout` | `{ bounds }`（`Bounds<Points>`） | 相对父视图的 frame 发生变化。 |
+| `onLayout` | `.on_layout` | `{ bounds }`（`Bounds<Points>`） | 相对父视图的 frame 发生变化。显示缩放为小数时，只有位置变化，尺寸也可能相差一个设备像素。如果监听函数让视图反复回到相同的位置和尺寸，约 4,000 轮布局后会停止调用它，并输出警告。 |
 | `onPanStart` / `onPanEnd` | `.on_pan_start` / `.on_pan_end` | `PanEvent` | 通过 `pan` 绑定的拖动开始 / 结束；系统取消时 `cancelled` 为 true。 |
 | `onPinchStart` / `onPinchEnd` | `.on_pinch_start` / `.on_pinch_end` | `{ scale, velocity }` | 通过 `pinch` 绑定的捏合开始 / 结束。 |
 | `onRotationStart` / `onRotationEnd` | `.on_rotation_start` / `.on_rotation_end` | `{ rotation, velocity }` | 通过 `rotation` 绑定的旋转开始 / 结束。 |
@@ -188,13 +189,17 @@ view()
 
 在 AppKit 上，以图片数据形式携带图片的拖动也会被接收。聊天应用等 App 就这样拖出图片：有时只有图片数据，有时图片旁还带着一个文件 URL，指向它们自己容器里、你的应用读不到的文件。这类拖动常常只提供通用（generic）拖放操作而不提供 Copy，NSH 同样接收。它的放下方式与承诺文件相同：`onFileDragEnter` 给出 `uris: []` 和图片的 `mimeTypes`；`onFileDrop` 给出 `uris: []`，内容在 `files` 里，顺序与拖动项一致，并带 `pagePosition`。图片保持原有类型，只有 TIFF 和 BMP 转成 PNG；文件名取旁边那个文件的名字，没有时为 `image-<n>`。同一次拖动里可读的文件也读进 `files`，目录不包含在内。拖动项全是可读的文件（或旁边没有图片的文件）时，仍按上文给出 `uris`；承诺提供文件的拖动给出那些文件，而不是图片。
 
-在 Win32 上，以图片数据形式携带图片的拖动（`PNG`、`image/png`、`JPEG`、`image/jpeg`、`image/gif`、`image/webp`、`CF_DIBV5` 或 `CF_DIB`）也会被接收，无论图片单独出现，还是旁边带着一个不可读的本地文件路径。`onFileDragEnter` 在不读取字节的情况下给出 `uris: []` 和图片的 MIME 类型；`onFileDrop` 给出 `uris: []`，内容在 `files` 里，并带 `pagePosition`。编码图片保留原有类型，BMP 和 TIFF 转成 PNG；`CF_DIBV5` 和 `CF_DIB` 也会转成 PNG。图片文件名取旁边不可读文件的名字，没有时为 `image-1.<ext>`。拖动携带可读的本地文件时，仍按上文给出 `uris`。
+在 Win32 上，Native Shell 接收承诺提供的虚拟文件（`FileGroupDescriptorW` 或 `FileGroupDescriptor` 搭配 `FileContents`），例如邮件客户端的附件或压缩包里拖出的文件。这类文件在松手后才读取，因此 `onFileDragEnter` 给出空的 `uris` 和 `mimeTypes`（浏览器拖出网页链接时附带的纯 `.url` 快捷方式承诺会被忽略，链接仍按 `links` 送达）。`onFileDrop` 在松手时于 UI 线程同步读取承诺文件内容（按需生成数据的慢来源会在读取期间阻塞窗口），给出 `uris: []`、放在 `files` 中的文件（每项包含 `file`、`name`、`type`、`size` 和 `status`），以及 `mimeTypes`、`pagePosition` 和 `modifiers`。目录项会被跳过，单次拖放总大小上限为 512 MiB，超出剩余配额的文件直接报告 `status: "tooLarge"`，不读取其字节。
+
+在 Win32 上，Native Shell 也接收以图片数据形式携带的图片（`PNG`、`image/png`、`JPEG`、`image/jpeg`、`image/gif`、`image/webp`、`CF_DIBV5` 或 `CF_DIB`），无论图片单独出现，还是旁边带着一个不可读的本地文件路径。`onFileDragEnter` 在不读取字节的情况下给出 `uris: []` 和图片的 MIME 类型；`onFileDrop` 给出 `uris: []`，内容在 `files` 里，并带 `pagePosition`。编码图片保留原有类型，BMP 和 TIFF 转成 PNG；`CF_DIBV5` 和 `CF_DIB` 也会转成 PNG。图片文件名取旁边不可读文件的名字，没有时为 `image-1.<ext>`。可读的本地文件优先于承诺文件和图片数据，承诺文件优先于图片数据。
 
 在 iOS（和 iPadOS）上，带有 `onFileDrop` 的视图接收拖入的文件，例如从照片、文件 App、Safari 或应用自己的网页视图拖来的图片和文档。与桌面一致，由最近的监听视图接收。拖动项不带文件 URL，只带按类型提供、松手时才读取的数据，所以 `onFileDragEnter` 在 iOS 上给出 `uris: []`，`onFileDrop` 给出复制到应用临时目录里的文件的 `file:` URL（也带 `pagePosition`），顺序与拖动项一致。NSH 不删除这些副本，由系统适时清理临时目录：应用要保留的文件请自行移走或上传。只带文字或链接的项不是文件，不会提供给视图。视图里的文本输入框保留它能接收的内容：UIKit 的文本拖放接收文字和链接，所以带着自身链接的图片（来自网页）拖到输入框上会作为链接插入。
 
 在 Android 上，带有 `onFileDrop` 的视图接收其他应用在分屏或自由窗口中拖入的文件，例如从相册拖来的照片、从文件管理器拖来的文档。按与触摸相同的命中规则，由最近的监听视图接收。与 iOS 一样，Android 只在松手时才开放拖动数据：`onFileDragEnter` 给出 `uris: []`，`onFileDrop` 给出复制到应用缓存目录里的文件的 `file:` URL（文件名取提供方应用给的名字，名字没有扩展名时按类型补上），顺序与拖动项一致，并带 `pagePosition`；之后视图收到 `onFileDragLeave`。NSH 不删除这些副本，由系统适时清理缓存目录：应用要保留的文件请自行移走或上传。只带文字或链接的拖动不是文件拖动，仍交给文本输入框；视图里的文本输入框上方拖动的文件交给该视图。
 
-监听 `onFileDrop` 的视图也会在 `onFileDragEnter` 和 `onFileDrop` 的 `links` 字段中收到从浏览器拖入的网页链接（Rust 中为 `FileDragEvent::links` 和 `FileDropEvent::links`）。`uris` 仍然只包含本地 `file:` URL。只有带主机名的绝对 `http:` 和 `https:` URL 才算网页链接。Native Shell 会忽略其他协议（`javascript:`、`data:`、`ftp:`）、相对 URL 和纯文本。同一拖动项同时提供文件（本地文件、承诺文件或图片数据）和 URL 时，只按文件送达。同一次拖动中的多个项各自落入对应字段，并保持拖动顺序。macOS（AppKit）、Linux（GTK）、Windows（Win32）和 Web 支持接收链接，iOS、Android 和 GPUI 后端上 `links` 目前为空。在 Win32 上，从浏览器拖入的本地 `file:` 链接会和 `CF_HDROP` 一样落在 `uris` 中，以图片数据拖入的图片落在 `files` 中。在 Linux 上，从浏览器拖出的图片会作为链接出现在 `links` 中；在 Windows 上，只以承诺文件内容提供的图片会作为链接出现在 `links` 中。在 Web 和 Windows 上，带有文件的拖动只送达文件。浏览器在松手前隐藏拖动数据，因此 Web 上的 `onFileDragEnter` 给出空的 `links`。
+监听 `onFileDrop` 的视图也会在 `onFileDragEnter` 和 `onFileDrop` 的 `links` 字段中收到从浏览器拖入的网页链接（Rust 中为 `FileDragEvent::links` 和 `FileDropEvent::links`）。`uris` 仍然只包含本地 `file:` URL。只有带主机名的绝对 `http:` 和 `https:` URL 才算网页链接。Native Shell 会忽略其他协议（`javascript:`、`data:`、`ftp:`）、相对 URL 和纯文本。同一拖动项同时提供文件（本地文件、承诺文件或图片数据）和 URL 时，只按文件送达。同一次拖动中的多个项各自落入对应字段，并保持拖动顺序。macOS（AppKit）、Linux（GTK）、Windows（Win32）和 Web 支持接收链接，iOS、Android 和 GPUI 后端上 `links` 目前为空。在 Win32 上，从浏览器拖入的本地 `file:` 链接会和 `CF_HDROP` 一样落在 `uris` 中，承诺提供的虚拟文件和以图片数据拖入的图片落在 `files` 中。在 Linux 上，从浏览器拖出的图片会作为链接出现在 `links` 中。在 Web 和 Windows 上，带有文件的拖动只送达文件。浏览器在松手前隐藏拖动数据，因此 Web 上的 `onFileDragEnter` 给出空的 `links`。
+
+在 Windows 上，提醒对话框或操作表打开后，所在窗口暂停接收拖放。若此时拖动正停留在该窗口的目标上，目标会收到 `onFileDragLeave`。其他窗口仍可接收拖放。
 
 `onFileDragOver` 告诉应用拖动在目标中的位置（`position`）和按住的修饰键（`modifiers`）：拖动进入、移动，或者停留时按下、松开某个键，都会触发。`onFileDrop` 的 `modifiers` 是松手那一刻按住的键，因此实际操作与提示一致：
 

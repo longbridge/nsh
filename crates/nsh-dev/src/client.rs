@@ -142,6 +142,9 @@ pub struct HostInfo {
     pub platform: HostPlatform,
     /// The bytecode format its engine loads (`BYTECODE_VERSION`).
     pub bytecode_version: String,
+    /// The formats of the compiled apps it runs, one per engine it has
+    /// (`COMPILED_VERSIONS`).
+    pub compiled_versions: Vec<String>,
     /// The specifiers of the UI sets it serves (an app's
     /// own): the server sends no bundle that imports others.
     pub ui_sets: Vec<String>,
@@ -167,6 +170,7 @@ impl HostInfo {
             device: String::new(),
             platform,
             bytecode_version: String::new(),
+            compiled_versions: Vec::new(),
             ui_sets: Vec::new(),
             tests: false,
             attach: false,
@@ -185,7 +189,8 @@ pub struct DevClient {
     reloads: mpsc::Sender<()>,
 }
 
-/// How long a read may block before pending log lines are flushed.
+/// How long a read may block before pending log lines are flushed, and how
+/// long the answer to a step is waited for before the next read.
 const POLL: Duration = Duration::from_millis(15);
 /// Log lines queued while the socket is busy or down; older ones are dropped.
 const LOG_QUEUE: usize = 1024;
@@ -203,6 +208,7 @@ impl DevClient {
         let mut hello = ClientMessage::Hello {
             protocol: PROTOCOL_VERSION,
             bytecode_version: host.bytecode_version,
+            compiled_versions: host.compiled_versions,
             device: host.device,
             platform: Some(host.platform),
             ui_sets: Some(host.ui_sets),
@@ -526,6 +532,8 @@ fn session(
     // as it comes.
     let mut asks = reload_prompt;
     let mut held = Held::default();
+    // What the step the host just took brought already.
+    let mut answer = None;
     // Requests from before this connection apply to nothing it holds.
     while reloads.try_recv().is_ok() {}
     loop {
@@ -544,7 +552,7 @@ fn session(
                 Err(TryRecvError::Disconnected) => return Err(SessionEnd::Shutdown),
             }
         }
-        while let Ok(msg) = replies.try_recv() {
+        for msg in answer.take().into_iter().chain(replies.try_iter()) {
             send(&mut socket, &msg)?;
         }
         let msg = match socket.read() {
@@ -583,7 +591,12 @@ fn session(
                 Ok(ServerMessage::Step { id, step }) => {
                     // An attached session's step sees the latest build.
                     apply_held(&mut held, running, on_event);
-                    on_event(DevEvent::Step { id, step })
+                    on_event(DevEvent::Step { id, step });
+                    // Most steps are over in a moment (a look at the screen,
+                    // a frame of the clock: a `waitFor` takes two of them a
+                    // frame): the answer goes out then, not once the next
+                    // read gives up.
+                    answer = replies.recv_timeout(POLL).ok();
                 }
                 Ok(ServerMessage::TestSetup {
                     storage,

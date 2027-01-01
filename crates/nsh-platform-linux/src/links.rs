@@ -37,7 +37,8 @@
 //!
 //! An entry changes as a whole (a temporary file renamed into place). A
 //! scheme becomes the app's by default (`xdg-mime default`) only when no
-//! application handles it yet. The app runs once ([`crate::run_app`]): the
+//! application handles it yet, and what another one opens stays its own
+//! ([`keep_default`]). The app runs once ([`crate::run_app`]): the
 //! desktop starts the executable with the URL, which GApplication hands to
 //! the running instance's `open`.
 
@@ -172,6 +173,8 @@ pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types:
         }
         Plan::Remove { set_defaults } => {
             match std::fs::remove_file(&path) {
+                // No cache lists it.
+                Ok(()) if !dir.join("mimeinfo.cache").exists() => {}
                 Ok(()) => update_mime_cache(&dir),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -197,6 +200,16 @@ pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types:
                 .map(String::as_str)
                 .filter(|kind| !handled(kind))
                 .collect();
+            // The user's directory comes before the system's: where no default
+            // is set, the app would open what another one opens now, just
+            // because it started. So that one is set as the default first, for
+            // the types a system entry brings into this copy, too.
+            let kinds = value(&text, "MimeType").unwrap_or_default();
+            for kind in kinds.split(';').map(str::trim_ascii) {
+                if !kind.is_empty() {
+                    keep_default(kind, &file);
+                }
+            }
             if let Err(e) = write_atomically(&dir, &path, &text) {
                 log::warn!("nsh: cannot register the app's URL schemes: {e}");
                 return;
@@ -259,16 +272,14 @@ fn plan_in(
     ))
 }
 
-/// Refreshes `dir/mimeinfo.cache` when `dir` already has one (`xdg-mime`
-/// reads that cache on desktops without GIO).
+/// Writes `dir/mimeinfo.cache` anew. The desktop finds the entries by it:
+/// without one, GIO offers the app neither in Settings nor in Open With.
 fn update_mime_cache(dir: &Path) {
-    if dir.join("mimeinfo.cache").exists() {
-        let updated = std::process::Command::new("update-desktop-database")
-            .arg(dir)
-            .status();
-        if !updated.is_ok_and(|s| s.success()) {
-            log::warn!("nsh: cannot update {}'s MIME cache", dir.display());
-        }
+    let updated = std::process::Command::new("update-desktop-database")
+        .arg(dir)
+        .status();
+    if !updated.is_ok_and(|s| s.success()) {
+        log::warn!("nsh: cannot update {}'s MIME cache", dir.display());
     }
 }
 
@@ -288,7 +299,7 @@ fn set_default(file: &str, kind: &str) {
         .args(["default", file, kind])
         .status();
     if !made.is_ok_and(|s| s.success()) {
-        log::warn!("nsh: cannot make the app open {kind} (xdg-mime)");
+        log::warn!("nsh: cannot make {file} open {kind} (xdg-mime)");
     }
 }
 
@@ -384,14 +395,57 @@ fn has_xdg_icon(data_dir: &Path, app_id: &str) -> bool {
 /// falls back to any application listing it, else `xdg-mime`'s, which
 /// asks the desktop's own (KDE's, say).
 fn handled(kind: &str) -> bool {
-    if gio::AppInfo::default_for_type(kind, false).is_some() {
-        return true;
+    gio::AppInfo::default_for_type(kind, false).is_some() || default_app(kind).is_some()
+}
+
+/// Sets the application that opens `kind` now as its default, when it is not
+/// the one of the entry `file` and one lists that type itself: what opens the
+/// type it derives from (a zip archive, for the app's own documents) makes way
+/// for the app. What the user chose stays as it is, unless every application in
+/// that list is gone: the app would take the type.
+fn keep_default(kind: &str, file: &str) {
+    let other = |app: &gio::AppInfo| app.id().is_some_and(|id| id != file);
+    if !gio::AppInfo::recommended_for_type(kind).iter().any(other) {
+        return;
     }
-    std::process::Command::new("xdg-mime")
+    if let Some(app) = default_app(kind) {
+        if app != file && !chosen(kind, &[&app, file]) {
+            set_default(&app, kind);
+        }
+        return;
+    }
+    // Without xdg-utils, GIO is there to ask and to set it.
+    if let Some(app) = gio::AppInfo::default_for_type(kind, false)
+        && let Some(id) = app.id()
+        && id != file
+        && !chosen(kind, &[&id, file])
+        && let Err(e) = app.set_as_default_for_type(kind)
+    {
+        log::warn!("nsh: cannot keep {kind} with its application: {e}");
+    }
+}
+
+/// Whether the user's `mimeapps.list` names one of `apps` as a default for
+/// `kind`. Setting one replaces that list, with the applications that open
+/// `kind` once the first is gone.
+fn chosen(kind: &str, apps: &[&str]) -> bool {
+    let path = glib::user_config_dir().join("mimeapps.list");
+    let list = glib::KeyFile::new();
+    list.load_from_file(path, glib::KeyFileFlags::NONE).is_ok()
+        && list
+            .string_list("Default Applications", kind)
+            .is_ok_and(|ids| ids.iter().any(|id| apps.contains(&id.as_str())))
+}
+
+/// The entry of the desktop's default application for `kind` (`xdg-mime`).
+fn default_app(kind: &str) -> Option<String> {
+    let out = std::process::Command::new("xdg-mime")
         .args(["query", "default", kind])
         .stderr(std::process::Stdio::null())
         .output()
-        .is_ok_and(|out| out.status.success() && !out.stdout.trim_ascii().is_empty())
+        .ok()?;
+    let app = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && !app.is_empty()).then_some(app)
 }
 
 /// The file `program`, the first argument of an `Exec`, starts: a path, or
@@ -1158,6 +1212,125 @@ mod tests {
         // first word as written, so a quoted one names no program (#6609).
         let e = entry("a", "A", Path::new("/home/me/app/app"), &[], &types, None);
         assert!(e.contains("\nExec=/home/me/app/app %U\n"), "{e}");
+    }
+
+    /// GIO reads the directories of a process once, so the test runs itself
+    /// again in its own, with tools that write down how they are called.
+    #[test]
+    fn another_app_keeps_the_types_it_opens() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD: &str = "NSH_LINKS_TEST";
+        // What the user chose: another application with a spare one, and this
+        // app, before it was removed.
+        const CHOSEN: &str = "\ntext/x-chosen=other.desktop;spare.desktop;\n\
+             text/x-reinstalled=com.example.app.desktop;\n";
+        if std::env::var_os(CHILD).is_some() {
+            let schemes = ["mine", "shared"].map(String::from);
+            let mime_types = [
+                "text/x-mine",
+                "text/x-shared",
+                "text/x-chosen",
+                "text/x-reinstalled",
+            ]
+            .map(String::from);
+            register("com.example.app", "App", &schemes, &mime_types);
+            return;
+        }
+        // Registers the app beside another one, with `tools` on the `PATH`
+        // and, when `packaged`, a system entry that lacks most of its types.
+        // Gives what the tools wrote down, and the defaults GIO set.
+        let run = |tools: &[(&str, &str)], packaged: bool| {
+            let dir = std::env::temp_dir().join(format!(
+                "nsh-links-other-{}-{}",
+                std::process::id(),
+                tools.len()
+            ));
+            let (bin, apps) = (dir.join("bin"), dir.join("system/applications"));
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&apps).unwrap();
+            std::fs::create_dir_all(dir.join("config")).unwrap();
+            std::fs::write(
+                dir.join("config/mimeapps.list"),
+                format!("[Default Applications]{CHOSEN}"),
+            )
+            .unwrap();
+            std::fs::write(
+                apps.join("other.desktop"),
+                "[Desktop Entry]\nType=Application\nName=Other\nExec=/bin/sh %U\n",
+            )
+            .unwrap();
+            std::fs::write(
+                apps.join("mimeinfo.cache"),
+                "[MIME Cache]\nx-scheme-handler/shared=other.desktop;\ntext/x-shared=other.desktop;\n\
+                 text/x-chosen=other.desktop;\ntext/x-reinstalled=other.desktop;\n\
+                 text/x-packaged=other.desktop;com.example.app.desktop;\n",
+            )
+            .unwrap();
+            if packaged {
+                let exe = nsh_core::restart::program_path().unwrap();
+                std::fs::write(
+                    apps.join("com.example.app.desktop"),
+                    format!(
+                        "[Desktop Entry]\nType=Application\nName=App\nExec={} %U\n\
+                         MimeType=text/x-packaged;\n",
+                        exec_arg(&exe.to_string_lossy())
+                    ),
+                )
+                .unwrap();
+            }
+            for (tool, script) in tools {
+                let path = bin.join(tool);
+                std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "links::tests::another_app_keeps_the_types_it_opens",
+                ])
+                .env(CHILD, "1")
+                .env("LOG", dir.join("log"))
+                .env("PATH", &bin)
+                .env("XDG_CONFIG_HOME", dir.join("config"))
+                .env("XDG_DATA_HOME", dir.join("data"))
+                .env("XDG_DATA_DIRS", dir.join("system"))
+                .env_remove("XDG_CURRENT_DESKTOP")
+                .status();
+            let written = ["log", "config/mimeapps.list"]
+                .map(|file| std::fs::read_to_string(dir.join(file)).unwrap_or_default());
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(status.unwrap().success());
+            written
+        };
+        let cache = ("update-desktop-database", "echo cache >> $LOG");
+        let xdg_mime = (
+            "xdg-mime",
+            "case $1$3 in query*mine) ;; query*) echo other.desktop;; default*) echo $* >> $LOG;; esac",
+        );
+        let [log, _] = run(&[cache, xdg_mime], false);
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            [
+                "default other.desktop x-scheme-handler/shared",
+                "default other.desktop text/x-shared",
+                "cache",
+                "default com.example.app.desktop x-scheme-handler/mine",
+            ]
+        );
+        // xdg-utils is not installed.
+        let [log, defaults] = run(&[cache], true);
+        assert_eq!(log, "cache\n");
+        for kind in [
+            "x-scheme-handler/shared",
+            "text/x-shared",
+            "text/x-packaged",
+        ] {
+            assert!(
+                defaults.contains(&format!("\n{kind}=other.desktop")),
+                "{defaults}"
+            );
+        }
+        assert!(defaults.contains(CHOSEN), "{defaults}");
     }
 
     #[test]

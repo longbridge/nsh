@@ -9,7 +9,8 @@
     "currencyBefore": false,
     "currencySpace": " ",
     "compactShort": [[3, " k"], [6, " M"], [9, " Md"], [12, " Bn"]],
-    "compactLong": [[3, " mille"], [6, " millions"], [9, " milliards"], [12, " billions"]]
+    "compactLong": [[3, " mille"], [6, " millions"], [9, " milliards"], [12, " billions"]],
+    "compactLongOne": [[6, " million"], [9, " milliard"], [12, " billion"]]
   },
   "currencies": {"AFN": ["AFN", "؋"], "ARS": ["$AR", "$"], "AUD": ["$AU", "$"], "BRL": "R$", "CAD": ["$CA", "$"], "CHF": ["CHF", "fr."], "CLP": ["$CL", "$"], "CNY": ["CNY", "¥"], "COP": ["$CO", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": ["£GB", "£"], "HKD": ["HKD", "$"], "IDR": ["IDR", "Rp"], "ILS": "₪", "INR": "₹", "JPY": ["JPY", "¥"], "KRW": "₩", "MXN": ["$MX", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["$NZ", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["$SG", "$"], "THB": ["THB", "฿"], "TRY": ["TRY", "₺"], "TWD": ["TWD", "NT$"], "UAH": ["UAH", "₴"], "USD": ["$US", "$"], "VND": "₫", "ZAR": ["ZAR", "R"]},
   "currencyRegions": {
@@ -27,12 +28,15 @@
     "periodSpace": " ",
     "hourSuffix": "",
     "numeric": [["day", "/"], ["month", "/"], ["year", ""]],
+    "padDay": true,
+    "padMonth": true,
     "shortYear2digit": false,
     "text": [["day", " "], ["month", " "], ["year", ""]],
     "textLong": null,
     "weekdayFirst": true,
     "weekdaySep": " ",
     "dateTimeSep": " ",
+    "dateTimeAt": " à ",
     "names": {
       "months": [
         "janvier",
@@ -227,6 +231,7 @@
     }
   },
   "regions": {
+    "BE": {"dates": {"noPadYear2digit": true}},
     "CH": {"numbers": {"decimal": ",", "group": "'", "percent": "%", "currencyDecimal": "."}},
     "CA": {"numbers": {"group": " "}, "dates": {"numeric": [["year", "-"], ["month", "-"], ["day", ""]]}}
   }

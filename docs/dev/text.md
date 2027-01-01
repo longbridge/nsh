@@ -143,14 +143,22 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- A fixed `lineHeight` is the distance from one line to the next on macOS and iOS, as in a browser. CoreText would add
+  the font's line gap below every line (8 points for 16-point Hiragino Sans), so the paragraph style limits the space
+  there (`MaximumLineSpacing`), and `core_text::LineExtent` leaves the gap out of the lines' boxes. The line heights the
+  style asks for are a hair smaller than `lineHeight` (`core_text::LINE_HEIGHT_SLACK`): a line that is exactly as tall
+  by itself otherwise keeps its font's metrics, and CoreText drops it from the end of a box as tall as the lines. That
+  hair is the space between the lines, or it would add up to room at the end of the box, where CoreText would break one
+  more line for nothing. Lines that an inline element can make taller keep `lineHeight` as it is, and their box is as
+  tall as they come out.
 - Under a fixed `lineHeight` CoreText places a baseline a whole number of points below its line's top. Laying a text out
   on macOS and iOS then moves all its lines together to the device pixel a browser has them on
   (`core_text::strut_baseline`, CSS's half-leading as Blink rounds it: the ascent and descent to device pixels, the half
-  above them down to one, the font's line gap left out, which CoreText adds below the line), so 12/16 text of the system
-  font stands at 12.5 on a 2x screen, not at 13. The lines' boxes stay, and with them the carets and selections. An
-  attachment that would stick out of its line, or that grows it, keeps the whole text where CoreText placed it. The
-  engine reads the screen's scale from the `DeviceScale` it shares with its surface, which sets it before it tells the
-  core of a new pixel ratio; the core then prepares every text again (`Core::pixel_ratio_changed`).
+  above them down to one, the font's line gap left out), so 12/16 text of the system font stands at 12.5 on a 2x screen,
+  not at 13. The lines' boxes stay, and with them the carets and selections. An attachment that would stick out of its
+  line, or that grows it, keeps the whole text where CoreText placed it. The engine reads the screen's scale from the
+  `DeviceScale` it shares with its surface, which sets it before it tells the core of a new pixel ratio; the core then
+  prepares every text again (`Core::pixel_ratio_changed`).
 - A text its line limit cuts shows all of itself in a hint while the pointer rests on it (`core/cut_text.rs`), as
   AppKit's expansion tooltips do, with no API: whether a text is cut is the framework's to know, not the app's to work
   out. A text that can be cut hears `MouseEnter` / `MouseLeave` (one bit of its mounted events, no `Touch`); the pointer
@@ -204,8 +212,9 @@
   `SelectionColors.handle`): `selectionColor` made opaque, a transparent one kept (it hides the selection: OTP and time
   fields). UIKit draws an input's or a single text's handles, caret and highlight in one tint, so that tint is the
   opaque color and the highlight there is UIKit's own of it; a selectable view's handles, drawn by the area, take the
-  start text's color, as Android's. A touch elsewhere in the surface (`Mounter.touchDown`), new text or
-  detaching ends it; one selection at a time per surface. Copy gives attachments as their copy texts and leaves the
+  start text's color, as Android's. A tap elsewhere in the surface ends it (`Mounter.touchDown`), unless it is on a link
+  or a control outside the selection (`Mounter.keepsSelection`); so do new text, detaching, and a field or an `Editor` taking the
+  focus; one selection at a time per surface. Copy gives attachments as their copy texts and leaves the
   others' placeholders out on both. Text that is
   not selectable has no interaction, listener or extra drawing. `selectable` is `Option<bool>` (unset, or `false` from
   `userSelect: "none"` / `select-none`; a view's `userSelect` reaches the texts in it that set none) because the
@@ -247,9 +256,11 @@
   on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears, unless it is on a
   link or a control that selects no text itself (`nsh_core::input::keeps_selection`), whose action may be about the
   selected text, as native buttons leave it; an `Editor`, pressed or focused by the app, ends it; a dialog over the
-  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`); keys extend the
+  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`). When text
+  grows before a trailing inline view with no `copyText`, a drag through that view still selects only the original
+  words. Keys extend the
   selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
-  line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS so far), touch screens with a
+  line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS and Windows so far), touch screens with a
   long press (a word) and then the platform's handles and edit menu (Copy, Select All). Texts with `userSelect: "none"`
   stay out; an area inside another is part of the outer one (only the outermost area keeps a model); texts outside
   areas select alone, as above. Views without the flag change nothing (no extra mount items). iOS
@@ -258,7 +269,9 @@
   is the first responder its Copy and Select All (and the hardware keyboard's ⌘C / ⌘A) go to. On the area: a long
   press (fingers, the Pencil) selects a word and its drag goes on by words; two handles (a stem and a round knob in
   the tint, subviews of the area kept in front, with enlarged touch targets; scroll views wait for their drag to
-  fail) move the ends and hide where a clipping scroll view cuts their caret off; a tap off the highlight clears, on
+  fail) move the ends and hide where a clipping scroll view cuts their caret off; a finger that drags an end, by a
+  handle or on from the long press, to the edge of a scroll view around it scrolls that while it rests there
+  (`autoscroll_step`, the desktops' step; Android's `SelectableView.autoscroll` alike); a tap off the highlight clears, on
   it toggles the edit menu (`UIEditMenuInteraction` from iOS 16, `UIMenuController` before: Copy, Select All).
   Touch selection plays a medium impact when the long press selects (the weight of a long press opening a menu) and a
   selection tick as a drag moves an end, as text views do. Pointers (Mac Catalyst's mouse, iPad trackpads) select as
@@ -333,6 +346,9 @@
   the link's index in `links`, `Core::collect_text`). It is metadata, as `test_ids`: a new one is mounted without
   typesetting again (`metadata_eq`), on a fitted text's drawn spans too (`set_metadata`). Platforms that make a
   link a hyperlink take it: the web draws the link's characters as an `a` (`docs/dev/web.md` "Links of text").
+  iOS finds the link a finger holds by it, for the menu of a `TextView`'s links (`linkMenus`): one interaction on the
+  root view opens the menu of a link that listens to `EventKind::Menu`, and `ContextMenu`'s native component, made while
+  the link is held, has the items.
 - **Span backgrounds**: `backgroundColor` / `borderRadius` on a nested `<Text>` (its view style, which spans otherwise
   ignore) become `ResolvedTextStyle::background` (`TextBackground`: color, radius and the span's node, so neighboring
   spans that look the same stay apart), inherited by the spans inside it; the block's own background stays its view's.
@@ -422,8 +438,12 @@
   (a cyclic percentage) fits them once per commit (`attachments_fitted`) and keeps the width it then takes as theirs,
   so later layouts at that width do not fit them again and widen it again. Then it becomes an object replacement
   character (U+FFFC, `AttributedText::attachments`) that the engine sizes to it (CTRunDelegate; Android a `ReplacementSpan`), so
-  it wraps with the text. Its style key `verticalAlign` (`VerticalAlign`, CSS `vertical-align` of a replaced inline
-  box, `align-*` classes; kept in the node's `Rare`, a change rebuilds the block) places it in its line:
+  it wraps with the text. The placeholder is the view's margin box: `layout_attachment` keeps the margins
+  (`LayoutTree::inline_margin`: percentages of the text's width, `auto` none, on whole device pixels) as the
+  `margin` of the attachment's layout, and what the view may take of the text's width, the placeholder's size, its
+  baseline and where `place_attachments` puts the view all read them there. Its style key `verticalAlign`
+  (`VerticalAlign`, CSS `vertical-align` of a replaced inline box, `align-*` classes; kept in the node's
+  `Rare`, a change rebuilds the block) places it in its line:
   `AttachmentAlignments` keeps alignment separately from the legacy `TextAttachment` and
   `AttributedText` structs; `TextEngine::prepare_aligned` accepts it, with a default that calls `prepare` for existing
   engines. On the baseline, a view that holds text stands on the line by the baseline of the first line of

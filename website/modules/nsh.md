@@ -414,6 +414,32 @@ const { version, build, development } = appInfo();
 export const About = () => <Text>{`${version} (${build})${development ? " · dev" : ""}`}</Text>;
 ```
 
+## runtimeInfo
+
+```ts
+function runtimeInfo(): RuntimeInfo;
+
+interface RuntimeInfo {
+  version: string;
+  engine: "quickjs" | "nshs" | "browser" | null;
+  engineVersion: string | null;
+}
+```
+
+The runtime that runs the app: `version` is NSH's, `engine` the JS engine that runs the app's code and `engineVersion`
+that engine's own version, `null` in browsers. It reports what runs the app now, whichever command built or started it,
+so it is worth a line in bug reports and logs. A later release may add engines: give a `switch` a `default`.
+`engine` is `"nshs"` for an app run with [`--nshs`](../docs/nshs.md). Rust: `runtime_info()`, whose `engine` is `None`
+in an app written in Rust only.
+
+```tsx
+import { runtimeInfo } from "nsh";
+
+const { version, engine, engineVersion } = runtimeInfo();
+
+console.log(`NSH ${version}, ${engine} ${engineVersion ?? ""}`);
+```
+
 ## View, Text, Scroll, Overlay
 
 ```ts
@@ -460,7 +486,8 @@ renders (`cx.insets()` in Rust), the values of the `safe-area-inset-*` variables
 `reservedRegions()` lists the parts of the surface the device reserves inside the safe area
 (`reserved_regions()` in Rust), as a reactive `readonly ReservedRegion[]`. Each region has a `kind`,
 `"division"` where the display divides (a fold) or `"occlusion"` where something covers it (a camera), and
-`bounds` in the surface's points, including the margin interactive content keeps from it. The list is empty
+`bounds` in the surface's points: on iOS with the margin interactive content keeps from it, on Android the fold as
+the host gives it, without a margin. The list is empty
 where the platform reports none. See
 [Reserved regions](../docs/device-and-environment.md#reserved-regions).
 
@@ -1512,7 +1539,7 @@ button()
 
 - The URL is absolute (it has a scheme). URLs that would run code or reach the app's own data, `javascript:`, `data:`, `blob:`, `file:`, `about:` and `asset:`, reject the promise with a `TypeError`, as do relative addresses and file paths (`C:/…` on Windows) and, on Windows, the system's own schemes for folders, searches and help (`shell:`, `search-ms:`). `openUrl` never throws: every failure rejects.
 - An app that declares capabilities needs `openUrl`: `"openUrl": true` for every scheme, or `"openUrl": { "schemes": ["https", "mailto"] }` for those listed; other URLs reject with an `Error` whose `code` is `"ERR_ACCESS_DENIED"`, `permission` `"openUrl"` and `resource` the URL (see [Sandbox and capabilities](../docs/sandbox-and-capabilities.md)). In Rust, `open_url` answers `false` for them and logs why.
-- The embedding app sees the URL first and can route it through its own router instead (Swift `NshAppView.onOpenURL`, Java `NshView.setOpenUrlHandler`, Rust `AppView::host().handle_open_url`; see [iOS](../docs/ios.md#links-the-app-opens) and [Android](../docs/android.md#links-the-app-opens)). `opened` is then `true`.
+- The embedding app sees the URL first and can route it through its own router instead (Swift `NshAppView.onOpenURL`, Java `NshView.setOpenUrlHandler`, Rust `AppView::host().handle_open_url`, on the web the `openUrl` of `createPlayer`'s `host`; see [iOS](../docs/ios.md#links-the-app-opens), [Android](../docs/android.md#links-the-app-opens) and [Web](../docs/web.md#links-the-app-opens)). `opened` is then `true`.
 - Each platform opens it with its own opener: `UIApplication.open` on iOS (the host app's application when embedded), an `ACTION_VIEW` intent on Android, `NSWorkspace` on macOS, `ShellExecuteW` on Windows, `GtkUriLauncher` on Linux, GPUI's `open_url`, a new tab on the web. `nsh test` records the URLs instead of opening them.
 - A [`TextView`](../elements/text-view.md) opens its links this way with `links="open"`.
 
@@ -2044,8 +2071,10 @@ readFiles(): Promise<string[]>;
 
 Resolves with the `file:` URLs of the files and folders copied in a file manager (Finder, Explorer, Files), in their
 order, or `[]`: the same URLs a [file drop](../elements/view.md#desktop-file-drops) gives. Rust: `clipboard_files()`.
-Parse a URL to get its path. On Android they are the files an app put on the clipboard as `content:` URIs (the image
-`writeImage` put there among them), copied into the app's cache.
+Parse a URL to get its path. On iOS and Android, which put a file's contents on the clipboard rather than its path (on
+Android as `content:` URIs, the image `writeImage` put there among them), the URLs are of copies in the app's temporary
+or cache directory. On iOS a picture, such as a photo copied in Photos, is an image rather than a file: read it with
+[`Clipboard.readImage`](#clipboardreadimage).
 
 ```tsx tabs
 const files = await Clipboard.readFiles();
@@ -2341,6 +2370,25 @@ Rust code calls `request_notification_permission`, `show_notification`, `close_n
 shows while the app is in front as it does behind it. Showing another with the same `id` replaces it, and
 `Notifications.close(id)` removes it.
 
+`subtitle` is a line between the title and the text, such as a message's subject: the title says who, the subtitle what
+about, and the text how it begins.
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", subtitle: "Dinner tonight", body: "Are you coming?" });
+```
+
+```rust
+show_notification(Notification::new("chat:42", "Ada", "Are you coming?").subtitle("Dinner tonight")).await;
+```
+
+| Platform | Where the subtitle shows |
+| --- | --- |
+| macOS, iOS | The system's own line for it, under the title |
+| Android | The first line of the text. In bold up to Android 14; later versions show the text in one style |
+| Windows | A line of its own, in the style of the text |
+| Linux | The first line of the text, in bold where the notification daemon reads markup (its `body-markup` capability) |
+| Web | The first line of the text |
+
 `silent: true` shows it without a sound or vibration, as the web's `Notification` does; by default it plays the
 system's sound. Apple platforms show it with no sound, Android in a group that does not alert (no sound, vibration or
 pop-up banner), Windows with a silent toast, Linux with the daemon's `suppress-sound` hint, and the web passes `silent`
@@ -2351,8 +2399,8 @@ await Notifications.show({ id: "sync", title: "Synced", body: "12 new photos", s
 ```
 
 `sound` plays a sound the app ships instead of the system's default, so the user tells the app's notifications apart
-(a new customer message, say); `silent: true` wins over it. Name a bundled asset, by its path or an imported sound.
-`nsh package` copies the app's sounds where the system plays them from: Apple platforms play `.caf`, `.aiff` and `.wav`
+(a new customer message, say); `silent: true` wins over it. Name a bundled asset, by its path or an imported sound;
+a path that leaves the app's assets rejects with a `RangeError`. `nsh package` copies the app's sounds where the system plays them from: Apple platforms play `.caf`, `.aiff` and `.wav`
 files of at most 30 s from `Library/Sounds`, found by file name, so give each sound its own file name; Android plays
 `.ogg`, `.mp3` and `.wav` raw resources, one notification channel per sound, whose sound the user can change in the
 system's settings; Linux passes the file to the daemon (`sound-file`). Windows (an unpackaged app), the web, and a
@@ -2543,9 +2591,21 @@ video player so system transport controls show the matching play or pause button
 
 ### MediaSession.setActionHandler
 
-`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"` or
-`"stop"`. Registering another handler for the same action replaces the previous one. Clearing every handler alongside
-`metadata = null` and `playbackState = "none"` releases the platform media session.
+`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"`,
+`"stop"`, `"nexttrack"` or `"previoustrack"`. Registering another handler for the same action replaces the previous
+one. Clearing every handler alongside `metadata = null` and `playbackState = "none"` releases the platform media session.
+
+The app decides what “previous” does and when each track control is available. Update both handlers when
+the queue or current track changes. For example, pass `null` for next at the end of the queue.
+
+```tsx
+MediaSession.setActionHandler("nexttrack", hasNext ? playNext : null);
+MediaSession.setActionHandler("previoustrack", hasPrevious ? playPrevious : null);
+```
+
+Rust uses `MediaSessionAction::NextTrack` and `MediaSessionAction::PreviousTrack` with the same handler functions.
+On Android, the compact notification shows previous, play or pause, and next when all three are available.
+Stop remains available in the expanded notification if registered.
 
 ## UrlScheme
 
@@ -2600,7 +2660,8 @@ lets through links of the app's own schemes, at most 16 KB long, and never navig
 the app's.
 
 A scheme is a letter followed by letters, digits, `+`, `-` or `.`, compared in lower case. The schemes of the web,
-files and the system's apps (`http`, `https`, `file`, `mailto`, `tel`, `sms`, ...) are refused when the app is built.
+files and the system's apps (`http`, `https`, `file`, `tel`, `sms`, ...) are refused when the app is built. A mail app
+can claim `mailto` ([Email links](#email-links)).
 
 | Platform | How the app claims its schemes |
 | --- | --- |
@@ -2609,6 +2670,29 @@ files and the system's apps (`http`, `https`, `file`, `mailto`, `tel`, `sms`, ..
 | Android | An `ACTION_VIEW` intent filter in the manifest `nsh package` writes; the activity runs as `singleTask`, so a link reaches the running app |
 | Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.protocol`). A second launch hands its URL to the running app |
 | Linux | The app: its desktop entry (`<app id>.desktop`) with `x-scheme-handler/<scheme>`, checked when it starts. A system entry in `XDG_DATA_DIRS` (such as `/usr/share/applications`) that already starts this executable with its schemes is left unshadowed (and any stale NSH-generated copy in `~/.local/share/applications` is removed); otherwise NSH writes or updates `~/.local/share/applications/<app id>.desktop`. An entry an installer or the user put there for this executable is kept, with the schemes it lacks added; one for another copy of the app is left alone. The app becomes a scheme's default handler only where no application handles it yet. `nsh run` registers the development host the same way. A second launch hands its URL to the running app |
+
+### Email links
+
+A mail app claims `mailto`, the scheme of the email addresses on web pages and in other apps:
+
+```json
+{ "schemes": ["myapp", "mailto"] }
+```
+
+Links such as `mailto:ada@example.com?subject=Hello` reach the same `open` listener. Any page can write such a link, with
+its own recipients, subject and text. Show the message for the user to review first, and let the user attach files and
+send it.
+
+The user chooses which app opens these links. Your app joins the apps to choose from, and the current one stays the
+default:
+
+| Platform | Where the user chooses the app |
+| --- | --- |
+| macOS | Mail's settings: General › Default email reader |
+| Windows | Settings › Apps › Default apps, which lists the app from its first start. On Windows 11 the app can open its own page there: `openUrl("ms-settings:defaultapps?registeredAppUser=com.example.mail")`, with the app's id. That is its name in `HKEY_CURRENT_USER\\Software\\RegisteredApplications`. An [MSIX](../docs/packaging.md#msix) package uses `registeredAUMID=` and its Application User Model ID |
+| Linux | The desktop's settings, such as Settings › Apps › Default Apps in GNOME. Where no application opens the links yet, the app becomes the default |
+| iOS | Settings › Apps › Default Apps › Email. Apple has to approve the app first: ask Apple for the `com.apple.developer.mail-client` entitlement and add it to [`ios.entitlements`](../docs/packaging.md#infoplist-keys-and-entitlements) |
+| Android | The system's app chooser, for links opened with `ACTION_VIEW`, as browsers do. It does not list the app for `ACTION_SENDTO`, which other apps use to write an email |
 
 ### Web links
 
@@ -2801,7 +2885,11 @@ and `play()` fail with `"unavailable"`. Rust code calls `load_sound` and `audio_
 imports `Sound` and `AudioPlayer` from `nsh`.
 
 On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
-`"paused"`, and `play()` goes on.
+`"paused"`, and `play()` goes on. It holds the audio focus while it plays: when another app takes it for a while (a
+call, a navigation prompt) the player pauses, and plays on once the focus comes back, unless the headphones were
+unplugged meanwhile. Where Android refuses it the focus, as during a call, `play()` leaves it `"paused"`, and its
+promise waits until the player plays. In the background, where Android 15 refuses the focus to every app without a
+foreground service, `play()` still plays, so a playlist goes on to its next track.
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
@@ -3443,7 +3531,7 @@ keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // show an action's 
 - **Built-in contexts.** The default tables cover every built-in component: `Editor` (and `Editor && completing`), `TextField`, `RichEditor`, `Slider`, `NumberInput`, `TimeField`, `Tabs`, `Select`, `Combobox`, `Listbox`, `Tree`, `DataTable`, `Calendar`, `EmojiPicker`, `Menu`, `MenuBar`, `CommandPalette`, and `Dialog`, `Popover`, `Sheet`, `Tooltip` (Escape is `overlay::Dismiss`, so it can be unbound per context). Each platform keeps its own conventions: macOS uses Command and arrow combinations (`cmd+left` for line start, `ctrl+cmd+e` for rename) and no function keys; Windows and Linux use `home`, `ctrl+home`, `f2` and `f12`.
 - **Overrides.** Tables load in order. The same keystroke in the same context, loaded later, rebinds it; `null` unbinds it.
 - **Contexts.** A section's `context` is a predicate tested against the key contexts of the focused element and its ancestors, innermost first: a name (`Editor`), `!`, `&&`, `||`, `key == value`, `key != value` and parentheses. The innermost context with a binding of the keystroke decides, even when it unbinds it; bindings without a context belong to the root and come last.
-- **Reading keys.** `keymap.keystrokesFor(name)` returns the keystrokes that run the action at the root, in the order they were bound (the defaults, the tables loaded and `bind` calls), written as `ActionEvent.keystroke` writes them (`"cmd+shift+k"`), or an empty array; pass one to `keymap.label` to show it in a menu or hint.
+- **Reading keys.** `keymap.keystrokesFor(name)` returns the keystrokes that run the action at the root, in the order they were bound (the defaults, the tables loaded and `bind` calls), written as `ActionEvent.keystroke` writes them (`"shift+cmd+k"`), or an empty array; pass one to `keymap.label` to show it in a menu or hint.
 - **Arguments.** An action is its name or `[name, args]`; the handler gets `{ action, args, keystroke }`.
 
 > [!NOTE]
@@ -3554,6 +3642,8 @@ The key is a letter, digit or punctuation key, written as the character it types
 
 Shortcuts work with any keyboard layout: on a Cyrillic or Greek layout, `mod+k` is the key that types K on a US layout, as menu shortcuts are.
 
+On iPhone and iPad, Command-period is Escape, for keyboards without that key. It fires the bindings on `escape`, and none on `mod+.`.
+
 `bind` throws a `TypeError` that says what is wrong with an invalid keystroke (`keymap.bind: invalid keystroke "cmd+kk": unknown key "kk"`), and refuses the keystrokes the system keeps for itself, so an app can never break them:
 
 | Platform | Reserved |
@@ -3590,7 +3680,7 @@ on_key_with("mod+enter", KeyOptions { when: When::Always, ..KeyOptions::default(
 on_key_with("mod+e", KeyOptions { when: When::NotEditing, ..KeyOptions::default() }, move |_| archive());
 ```
 
-On iOS and Android, a key an input method is composing with (choosing a candidate, committing) stays the input method's. On the GPUI backend, a native component with the keyboard focus counts as a text input, since it may be a text editor. It sees each key first: a key it handles itself never reaches the bindings, and the bindings that fire while text is edited get the keys it lets through.
+On iOS, Android and Linux, a key an input method is composing with (choosing a candidate, committing) stays the input method's. On the GPUI backend, a native component with the keyboard focus counts as a text input, since it may be a text editor. It sees each key first: a key it handles itself never reaches the bindings, and the bindings that fire while text is edited get the keys it lets through.
 
 ### Which binding runs
 

@@ -456,6 +456,7 @@ fn windows(cx: &mut TestAppContext) {
     a_popovers_field_follows_its_trigger_in_the_tab_order(cx);
     tab_wraps_around_inside_an_open_dialog(cx);
     the_app_s_shortcuts_reach_it_while_a_native_component_has_the_keyboard(cx);
+    a_view_that_heard_a_button_go_down_hears_it_released_anywhere(cx);
     js_and_rust_view_shortcuts_fire_together_in_either_order(cx);
     each_view_s_functions_read_the_context_its_options_gave_its_engine(cx);
     quit_and_close_requests_go_to_the_handler_instead_of_acting(cx);
@@ -469,6 +470,12 @@ fn windows(cx: &mut TestAppContext) {
     props_and_commands_reach_a_native_component_whose_view_is_not_drawn(cx);
     a_command_without_a_search_field_takes_the_keyboard_on_focus(cx);
     aux_clicks_follow_mouse_up_bubble_from_common_ancestor_and_cancel(cx);
+    #[cfg(feature = "dev")]
+    {
+        attached::steps_reach_a_view_embedded_beside_the_host_s_own(cx);
+        attached::steps_leave_the_host_s_window_and_focus_alone(cx);
+        attached::steps_follow_the_view_to_another_window_and_end_with_it(cx);
+    }
 }
 
 /// These cases exercise window state or attributes through `currentWindow()`.
@@ -2357,6 +2364,45 @@ fn wait_until_blurred(view: &Entity<AppView>, cx: &mut VisualTestContext) {
     }
 }
 
+fn a_view_that_heard_a_button_go_down_hears_it_released_anywhere(cx: &mut TestAppContext) {
+    use gpui::MouseButton::{Left, Middle, Right};
+    let source = r#"
+import { mount, signal, View } from "nsh";
+import { Input } from "nsh/base";
+const log = signal("log");
+const push = (entry: string) => log.update((l) => `${l} ${entry}`);
+mount(() => <View style={{ flex: 1 }}>
+  <View
+    focusable={false}
+    onMouseDown={(e) => push(`a:down:${e.button}`)}
+    onMouseUp={(e) => push(`a:up:${e.button}:${Math.round(e.position.x)}`)}
+    style={{ height: 40 }}
+  />
+  <View focusable={false} onMouseUp={(e) => push(`b:up:${e.button}`)} style={{ height: 40 }} />
+  <Input autoFocus value={log()} style={{ height: 30 }} />
+</View>);
+"#;
+    let code = nsh_bundler::compile_module("App.tsx", source, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "log");
+    let at = |x: f32, y: f32| gpui::point(gpui::px(x), gpui::px(y));
+    let none = gpui::Modifiers::default();
+    cx.simulate_mouse_down(at(20.0, 20.0), Middle, none);
+    cx.simulate_mouse_up(at(20.0, 20.0), Middle, none);
+    wait_for(&view, cx, "log a:down:middle a:up:middle:20");
+    cx.simulate_mouse_down(at(20.0, 20.0), Left, none);
+    cx.simulate_mouse_down(at(20.0, 20.0), Right, none);
+    cx.simulate_mouse_up(at(21.0, 60.0), Right, none);
+    cx.simulate_mouse_up(at(-30.0, 20.0), Left, none);
+    wait_for(
+        &view,
+        cx,
+        "log a:down:middle a:up:middle:20 a:down:left a:down:right a:up:right:21 b:up:right a:up:left:-30",
+    );
+}
+
 /// A pressable strip over a focused field that shows what each press
 /// carried: the field reads the modifier keys and click count of the last
 /// press.
@@ -3108,4 +3154,280 @@ fn a_background_app_s_hidden_main_window_is_not_focused(cx: &mut TestAppContext)
     request(WindowRequest::Show, cx);
     wait_for(&view, cx, "focused=true");
     cx.update(|_, cx| crate::window::set_in_background(false, cx));
+}
+
+/// The steps of `nsh test --attach` ([`crate::agent`]) on a view embedded in
+/// a host's own window.
+#[cfg(feature = "dev")]
+mod attached {
+    use std::sync::Arc;
+
+    use gpui::{AppContext as _, FocusHandle, InteractiveElement as _, ParentElement as _, px};
+    use nsh_dev::protocol::{StepOutcome, TestStep, ViewLayout};
+    use nsh_testing::agent::{Agent, Model};
+
+    use super::*;
+    use crate::agent::picture_area;
+
+    /// Where the host puts the view in its window.
+    const LEFT: f32 = 90.0;
+    const TOP: f32 = 60.0;
+
+    /// Rows a press off by the view's place in the window would miss, over
+    /// a scroll view.
+    const ROWS: &str = r#"
+import { mount, Scroll, signal, Text, View } from "nsh";
+
+function App() {
+  const pressed = signal("none");
+  const row = (name: string) => (
+    <View testID={name} focusable={false} onPress={() => pressed.set(name)} style={{ height: 30 }}>
+      <Text>{name}</Text>
+    </View>
+  );
+  return (
+    <View style={{ flex: 1 }}>
+      <Text style={{ height: 20 }}>{`pressed ${pressed()}`}</Text>
+      {row("one")}
+      {row("two")}
+      {row("three")}
+      <Scroll testID="list" style={{ height: 60 }}>
+        {["a", "b", "c", "d", "e", "f"].map(row)}
+      </Scroll>
+      <Text style={{ position: "absolute", top: 300 }}>below</Text>
+    </View>
+  );
+}
+mount(App);
+"#;
+
+    /// A host with a header over the view and a sidebar left of it, in the
+    /// window's focus itself, as an editor of its own would be.
+    struct Shell {
+        view: Option<Entity<AppView>>,
+        focus: FocusHandle,
+    }
+
+    impl gpui::Render for Shell {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .flex()
+                .flex_col()
+                .child(div().h(px(TOP)).child("header"))
+                .child(
+                    div()
+                        .flex()
+                        .child(div().w(px(LEFT)).child("sidebar"))
+                        .child(div().w(px(300.0)).h(px(200.0)).children(self.view.clone())),
+                )
+        }
+    }
+
+    /// Opens a [`Shell`] whose view runs [`ROWS`], and the agent on it.
+    fn shell(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Shell>,
+        Entity<AppView>,
+        Arc<Agent>,
+        &mut VisualTestContext,
+    ) {
+        let code = nsh_bundler::compile_module("App.tsx", ROWS, &[]).unwrap();
+        let (host, cx) = cx.add_window_view(|window, cx| Shell {
+            view: Some(cx.new(|cx| AppView::new(inline_options(), window, cx))),
+            focus: cx.focus_handle(),
+        });
+        let view = host.read_with(cx, |host, _| host.view.clone().unwrap());
+        let model = Arc::new(Model::default());
+        let native = view.update(cx, |view, cx| {
+            view.surface().set_test_model(Some(model.clone()));
+            view.load(App::Js(Bundle::source(code)));
+            crate::agent::GpuiNative::new(cx.weak_entity())
+        });
+        let agent = Arc::new(Agent::new(model, Box::new(native)));
+        value(&agent, cx, TestStep::Ready { timeout_ms: 10_000 });
+        (host, view, agent, cx)
+    }
+
+    /// Takes `step` on a thread of its own, as the agent's worker does, the
+    /// main thread running meanwhile.
+    fn take(agent: &Arc<Agent>, cx: &mut VisualTestContext, step: TestStep) -> StepOutcome {
+        let agent = agent.clone();
+        let taking = std::thread::spawn(move || agent.take(step));
+        while !taking.is_finished() {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        cx.run_until_parked();
+        taking.join().unwrap()
+    }
+
+    #[track_caller]
+    fn value(agent: &Arc<Agent>, cx: &mut VisualTestContext, step: TestStep) -> serde_json::Value {
+        match take(agent, cx, step.clone()) {
+            StepOutcome::Done { value } => value,
+            StepOutcome::Failed { message } => panic!("{step:?}: {message}"),
+        }
+    }
+
+    #[track_caller]
+    fn failure(agent: &Arc<Agent>, cx: &mut VisualTestContext, step: TestStep) -> String {
+        match take(agent, cx, step.clone()) {
+            StepOutcome::Done { value } => panic!("{step:?} was taken: {value}"),
+            StepOutcome::Failed { message } => message,
+        }
+    }
+
+    fn press(name: &str) -> TestStep {
+        TestStep::Press {
+            selector: format!("text:{name}"),
+        }
+    }
+
+    /// The first text of the app: the row pressed last.
+    fn pressed(agent: &Arc<Agent>, cx: &mut VisualTestContext) -> String {
+        let texts = value(agent, cx, TestStep::Texts { selector: None });
+        texts[0].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// Runs the window until the app says `name` was pressed last. A step
+    /// waits for the app itself; a click made without one does not.
+    #[track_caller]
+    fn wait_for_pressed(agent: &Arc<Agent>, cx: &mut VisualTestContext, name: &str) {
+        let expected = format!("pressed {name}");
+        let start = Instant::now();
+        loop {
+            let now = pressed(agent, cx);
+            if now == expected {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the app says {now:?}, not {expected:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn place(agent: &Arc<Agent>, cx: &mut VisualTestContext, id: &str) -> (f32, f32, f32, f32) {
+        let selector = format!("id:{id}");
+        let layout = value(agent, cx, TestStep::Layout { selector });
+        let at: ViewLayout = serde_json::from_value(layout).unwrap();
+        (at.x, at.y, at.width, at.height)
+    }
+
+    pub(super) fn steps_reach_a_view_embedded_beside_the_host_s_own(cx: &mut TestAppContext) {
+        let (_host, view, agent, cx) = shell(cx);
+        let origin = view.read_with(cx, |view, _| view.surface().origin.get());
+        assert_eq!(origin, (LEFT, TOP));
+
+        let viewport = TestStep::Scene {
+            query: nsh_dev::protocol::SceneQuery::Viewport,
+        };
+        assert_eq!(
+            value(&agent, cx, viewport),
+            serde_json::json!([300.0, 200.0])
+        );
+        let texts = value(&agent, cx, TestStep::Texts { selector: None });
+        let texts: Vec<String> = serde_json::from_value(texts).unwrap();
+        assert_eq!(
+            texts[..6],
+            ["pressed none", "one", "two", "three", "a", "b"],
+            "{texts:?}"
+        );
+        // Past the view's bottom edge, though not past the window's.
+        assert!(!texts.contains(&"below".to_owned()), "{texts:?}");
+        // In the view, outside a scroll view and (where the platform says
+        // where it is) inside one.
+        assert_eq!(place(&agent, cx, "two"), (0.0, 50.0, 300.0, 30.0));
+        assert_eq!(place(&agent, cx, "b"), (0.0, 140.0, 300.0, 30.0));
+
+        value(&agent, cx, press("two"));
+        assert_eq!(pressed(&agent, cx), "pressed two");
+        // The user's own press there reaches the same row.
+        value(&agent, cx, press("one"));
+        cx.simulate_click(
+            gpui::point(px(LEFT + 150.0), px(TOP + 65.0)),
+            gpui::Modifiers::default(),
+        );
+        wait_for_pressed(&agent, cx, "two");
+        // Scrolled into sight first, in the view's area and not the window's.
+        value(&agent, cx, press("d"));
+        assert_eq!(pressed(&agent, cx), "pressed d");
+        view.update(cx, |view, _| view.stop());
+    }
+
+    pub(super) fn steps_leave_the_host_s_window_and_focus_alone(cx: &mut TestAppContext) {
+        let (host, view, agent, cx) = shell(cx);
+        let focus = host.read_with(cx, |host, _| host.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        // As the user's press on a row that takes no focus (#1926).
+        value(&agent, cx, press("two"));
+        assert!(cx.update(|window, _| focus.is_focused(window)));
+
+        let size = cx.update(|window, _| window.viewport_size());
+        let resized = failure(
+            &agent,
+            cx,
+            TestStep::SetViewport {
+                width: 320.0,
+                height: 240.0,
+            },
+        );
+        assert!(resized.contains("embedded"), "{resized}");
+        assert_eq!(cx.update(|window, _| window.viewport_size()), size);
+
+        let windows = cx.windows().len();
+        let close = TestStep::PressWindowClose { id: "main".into() };
+        let closed = failure(&agent, cx, close);
+        assert!(closed.contains("no window"), "{closed}");
+        take(&agent, cx, TestStep::Quit);
+        assert_eq!(cx.windows().len(), windows, "the host's window closed");
+        assert_eq!(pressed(&agent, cx), "pressed two");
+        view.update(cx, |view, _| view.stop());
+    }
+
+    pub(super) fn steps_follow_the_view_to_another_window_and_end_with_it(cx: &mut TestAppContext) {
+        let (host, view, agent, cx) = shell(cx);
+        let first = cx.update(|window, _| window.window_handle());
+        let weak = view.downgrade();
+        let area = cx.cx.update(|cx| picture_area(&weak, first, cx));
+        let expected = gpui::Bounds::new(
+            gpui::point(px(LEFT), px(TOP)),
+            gpui::size(px(300.0), px(200.0)),
+        );
+        assert_eq!(area, Ok(Some(expected)));
+        // Out of the host's tree: nothing of the app is in the window.
+        host.update(cx, |host, cx| {
+            host.view = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let hidden = cx.cx.update(|cx| picture_area(&weak, first, cx));
+        assert!(hidden.unwrap_err().contains("not on screen"));
+
+        let moved = view.clone();
+        let (other, cx) = cx.add_window_view(|_, cx| Shell {
+            view: Some(moved),
+            focus: cx.focus_handle(),
+        });
+        cx.run_until_parked();
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        value(&agent, cx, press("three"));
+        assert_eq!(pressed(&agent, cx), "pressed three");
+
+        drop(view);
+        other.update(cx, |host, cx| {
+            host.view = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let gone = failure(&agent, cx, TestStep::Screenshot);
+        assert!(gone.contains("the window is gone"), "{gone}");
+    }
 }

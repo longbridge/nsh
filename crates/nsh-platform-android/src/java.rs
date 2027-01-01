@@ -50,6 +50,13 @@ pub(crate) struct Java {
     pub(crate) picker: GlobalRef,
     pub(crate) picker_probe: JStaticMethodID,
     pub(crate) picker_encode: JStaticMethodID,
+    /// `com.longbridge.nsh.PickedVideo`: a video picked for Rust code
+    /// ([`crate::picked_video`]; any thread but the UI thread).
+    pub(crate) picked_video: GlobalRef,
+    pub(crate) picked_video_intent: JStaticMethodID,
+    pub(crate) picked_video_open: JStaticMethodID,
+    pub(crate) picked_video_close: JStaticMethodID,
+    pub(crate) picked_video_measure: JStaticMethodID,
     /// `com.longbridge.nsh.NativeProxy`: Java interfaces implemented in
     /// Rust ([`crate::proxy`]; any thread).
     pub(crate) proxy: GlobalRef,
@@ -138,6 +145,8 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
     let activities_class: &JClass<'_> = activities.as_obj().into();
     let picker = class(&mut env, "com/longbridge/nsh/Picker")?;
     let picker_class: &JClass<'_> = picker.as_obj().into();
+    let picked_video = class(&mut env, "com/longbridge/nsh/PickedVideo")?;
+    let picked_video_class: &JClass<'_> = picked_video.as_obj().into();
     let proxy = class(&mut env, "com/longbridge/nsh/NativeProxy")?;
     let proxy_class: &JClass<'_> = proxy.as_obj().into();
     let receiver = class(&mut env, "com/longbridge/nsh/NativeReceiver")?;
@@ -231,6 +240,26 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
             "encode",
             "([BIIIZF)[Ljava/lang/Object;",
         )?,
+        picked_video_intent: env.get_static_method_id(
+            picked_video_class,
+            "intent",
+            "()Landroid/content/Intent;",
+        )?,
+        picked_video_open: env.get_static_method_id(
+            picked_video_class,
+            "open",
+            "(Landroid/content/Intent;)[Ljava/lang/Object;",
+        )?,
+        picked_video_close: env.get_static_method_id(
+            picked_video_class,
+            "close",
+            "(Landroid/content/res/AssetFileDescriptor;)Ljava/lang/String;",
+        )?,
+        picked_video_measure: env.get_static_method_id(
+            picked_video_class,
+            "measure",
+            "(I)[Ljava/lang/Object;",
+        )?,
         proxy_create: env.get_static_method_id(
             proxy_class,
             "create",
@@ -309,6 +338,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         permissions,
         activities,
         picker,
+        picked_video,
         proxy,
         receiver,
         #[cfg(feature = "updater")]

@@ -11,7 +11,7 @@ use nsh_core::{
     MountItem, NodeId, PanActivation, ROOT_ID, Size, TouchEvent, TouchPhase, TouchPoint,
     geometry::px, input::Candidate,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig};
+use nsh_engine::{Engine, EngineConfig};
 
 use crate::ChannelSink;
 
@@ -76,7 +76,7 @@ fn start_app(name: &str, app: &str) -> (Engine, Receiver<MountBatch>) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("App.tsx"), app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry: dir.join("App.tsx"),
         minify: false,
         split: false,
@@ -88,7 +88,7 @@ fn start_app(name: &str, app: &str) -> (Engine, Receiver<MountBatch>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }),
+        app: nsh_engine::App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
         trace: false,
         content_culling: false,
@@ -234,7 +234,10 @@ fn a_js_view_waits_for_its_pan_and_negotiations_get_the_gesture() {
     let batches = until_log(&rx, "grant 25|move 25");
     assert_eq!(
         commands(&batches),
-        [(scrub, Command::SetJsResponder { block: true })]
+        [
+            (scrub, Command::EndPresses),
+            (scrub, Command::SetJsResponder { block: true })
+        ]
     );
     send(TouchPhase::End, scrub, 25.0, 51.0, 48.0, None);
     let batches = until_log(&rx, "|release");

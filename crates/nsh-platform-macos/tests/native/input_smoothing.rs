@@ -15,17 +15,16 @@ use std::{
 };
 
 use nsh_base::input;
-use nsh_core::{FontSmoothing, prelude::*};
+use nsh_core::{FontSmoothing, LineHeight, prelude::*};
 use nsh_platform_macos::{
     self as platform,
-    objc2::{
-        MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject,
-    },
+    objc2::{ClassType, MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSGraphicsContext, NSTextField,
-        NSTextView, NSView, NSWindow, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSGraphicsContext,
+        NSTextElementProvider, NSTextField, NSTextInputClient, NSTextLayoutFragment, NSTextView,
+        NSView, NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSPoint, NSRange, NSRect, NSRunLoop, NSSize},
+    objc2_foundation::{NSDate, NSPoint, NSRange, NSRect, NSRunLoop, NSSize, NSString},
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColorSpace,
@@ -74,6 +73,7 @@ fn Page() -> impl IntoElement {
         .child(
             field("area")
                 .multiline(true)
+                .auto_correct(false)
                 .h(px(40.0))
                 .default_value(TEXT),
         )
@@ -82,6 +82,24 @@ fn Page() -> impl IntoElement {
                 .multiline(true)
                 .h(px(40.0))
                 .placeholder(TEXT),
+        )
+        .child(
+            field("tight")
+                .multiline(true)
+                .auto_correct(false)
+                .font_family("Georgia")
+                .line_height(LineHeight::Points(px(8.0)))
+                .text_center()
+                .h(px(40.0)),
+        )
+        .child(
+            field("spaced")
+                .multiline(true)
+                .auto_correct(false)
+                .font_family("Menlo")
+                .line_height(LineHeight::Points(px(48.0)))
+                .text_right()
+                .h(px(52.0)),
         )
 }
 
@@ -123,6 +141,15 @@ fn ink(view: &NSView) -> u64 {
         bounds.size.width.ceil() as usize,
         bounds.size.height.ceil() as usize,
     );
+    let pixels = bitmap(w, h, |context| {
+        let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(context, false);
+        view.displayRectIgnoringOpacity_inContext(bounds, &graphics);
+    });
+    let (rgba, _) = pixels.as_chunks::<4>();
+    rgba.iter().map(|pixel| u64::from(pixel[3])).sum()
+}
+
+fn bitmap(w: usize, h: usize, draw: impl FnOnce(&CGContext)) -> Vec<u8> {
     // SAFETY: a constant of CoreGraphics; CoreGraphics allocates the pixels
     // (null data) and frees them with the context.
     let context = unsafe {
@@ -140,8 +167,7 @@ fn ink(view: &NSView) -> u64 {
     .unwrap();
     CGContext::set_allows_font_smoothing(Some(&context), true);
     CGContext::set_should_smooth_fonts(Some(&context), true);
-    let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, false);
-    view.displayRectIgnoringOpacity_inContext(bounds, &graphics);
+    draw(&context);
     let stride = CGBitmapContextGetBytesPerRow(Some(&context));
     // SAFETY: the context's `stride * h` bytes, which it keeps.
     let pixels = unsafe {
@@ -150,9 +176,118 @@ fn ink(view: &NSView) -> u64 {
             stride * h,
         )
     };
-    (0..h)
-        .flat_map(|y| (0..w).map(move |x| u64::from(pixels[y * stride + x * 4 + 3])))
-        .sum()
+    pixels.to_vec()
+}
+
+fn text_view(root: &NSView, id: &str) -> Retained<NSTextView> {
+    let area = input_view(root, id).unwrap();
+    find(&area, &|v| v.downcast_ref::<NSTextView>().is_some())
+        .unwrap()
+        .downcast::<NSTextView>()
+        .unwrap()
+}
+
+fn paragraph(view: &NSTextView) -> Retained<NSTextLayoutFragment> {
+    let manager = view.textLayoutManager().unwrap();
+    let range = manager.textContentManager().unwrap().documentRange();
+    manager.ensureLayoutForRange(&range);
+    let fragment = manager
+        .textLayoutFragmentForLocation(&range.location())
+        .unwrap();
+    assert_eq!(fragment.class().name().to_str(), Ok("NshInputTextFragment"));
+    fragment
+}
+
+fn draw_system(fragment: &NSTextLayoutFragment, point: NSPoint, context: &CGContext) {
+    // SAFETY: NSTextLayoutFragment's own drawing on its subclass, with the same point and context.
+    unsafe {
+        msg_send![super(fragment, NSTextLayoutFragment::class()), drawAtPoint: point, inContext: context]
+    }
+}
+
+fn check_clipped_paragraph(view: &NSTextView, case: &str) {
+    let fragment = paragraph(view);
+    let frame = fragment.layoutFragmentFrame();
+    let width = frame.size.width.ceil() + 8.0;
+    let height = frame.size.height.ceil() + 8.0;
+    let band = 53.0;
+    assert!(height > band * 2.0, "{case} height {height}");
+    for top in [0.0, height / 2.0 + 0.5, height - band] {
+        let draw = |scale: f64, system: bool| {
+            bitmap(
+                (width * scale) as usize,
+                (band * scale) as usize,
+                |context| {
+                    CGContext::translate_ctm(Some(context), 0.0, band * scale);
+                    CGContext::scale_ctm(Some(context), scale, -scale);
+                    let point = NSPoint::new(4.0, 4.0 - top);
+                    if system {
+                        CGContext::set_should_smooth_fonts(
+                            Some(context),
+                            !ANTIALIASED.load(Ordering::SeqCst),
+                        );
+                        draw_system(&fragment, point, context);
+                    } else {
+                        fragment.drawAtPoint_inContext(point, context);
+                    }
+                },
+            )
+        };
+        for scale in [1.0, 2.0] {
+            let expected = draw(scale, true);
+            assert!(
+                expected.iter().any(|&byte| byte != 0),
+                "{case} blank at {top}"
+            );
+            assert!(
+                draw(scale, false) == expected,
+                "{case} differs at {top} ({scale}x)"
+            );
+        }
+    }
+}
+
+fn bench_drawing(view: &NSTextView) {
+    assert!(!view.isContinuousSpellCheckingEnabled());
+    assert!(!view.isAutomaticSpellingCorrectionEnabled());
+    let unit = "工作区检查、项目说明和工具输出文字。";
+    for repeats in [1, 900] {
+        let text = NSString::from_str(&unit.repeat(repeats));
+        view.setString(&text);
+        view.setSelectedRange(NSRange::new(text.length(), 0));
+        let fragment = paragraph(view);
+        let frame = fragment.layoutFragmentFrame();
+        let bottom = (frame.size.height - 222.0).max(0.0);
+        let point = NSPoint::new(frame.origin.x, -bottom);
+        let draws = [draw_system, NSTextLayoutFragment::drawAtPoint_inContext];
+        let (warmup, count) = if repeats == 1 { (200, 1001) } else { (4, 31) };
+        let mut samples = [Vec::with_capacity(count), Vec::with_capacity(count)];
+        bitmap(480, 444, |context| {
+            CGContext::translate_ctm(Some(context), 0.0, 444.0);
+            CGContext::scale_ctm(Some(context), 2.0, -2.0);
+            let clip = CGContext::clip_bounding_box(Some(context));
+            for i in 0..warmup + count {
+                for j in [i % 2, 1 - i % 2] {
+                    CGContext::clear_rect(Some(context), clip);
+                    let start = Instant::now();
+                    draws[j](&fragment, point, context);
+                    CGContext::flush(Some(context));
+                    if i >= warmup {
+                        samples[j].push(start.elapsed());
+                    }
+                }
+            }
+        });
+        for (name, mut times) in ["TextKit", "NSH"].into_iter().zip(samples) {
+            times.sort_unstable();
+            println!(
+                "input drawing: {} chars, {name}, {count} draws, median {:?}, p95 {:?}",
+                text.length(),
+                times[count / 2],
+                times[count * 95 / 100]
+            );
+        }
+    }
 }
 
 fn inks(root: &NSView) -> Vec<u64> {
@@ -178,7 +313,7 @@ pub(super) fn run() {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(320.0, 320.0)),
+            NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(320.0, 400.0)),
             NSWindowStyleMask::Titled,
             NSBackingStoreType::Buffered,
             false,
@@ -189,7 +324,7 @@ pub(super) fn run() {
     let surface = platform::AppView::new(
         mtm,
         platform::AppOptions {
-            size: (320, 320),
+            size: (320, 400),
             ..Default::default()
         },
     );
@@ -207,12 +342,9 @@ pub(super) fn run() {
     }
 
     // The multiline input's text view stays on TextKit 2.
-    let area = input_view(&root, "area").unwrap();
-    let text_view = find(&area, &|v| v.downcast_ref::<NSTextView>().is_some()).unwrap();
-    // SAFETY: NSTextView's TextKit 2 manager (nil under TextKit 1).
-    let manager: Option<Retained<AnyObject>> = unsafe { msg_send![&*text_view, textLayoutManager] };
+    let area = text_view(&root, "area");
     assert!(
-        manager.is_some(),
+        area.textLayoutManager().is_some(),
         "the multiline input fell back to TextKit 1"
     );
 
@@ -262,6 +394,42 @@ pub(super) fn run() {
         settle();
     }
     assert_eq!(inks(&root), auto, "the inputs did not go back to auto");
+
+    if std::env::var_os("NSH_INPUT_DRAW_BENCH").is_some() {
+        bench_drawing(&area);
+    }
+
+    let mixed = NSString::from_str(&"שלום العربية Ág fi 中文 👩🏽‍💻 e\u{301} ".repeat(80));
+    for id in ["area", "tight", "spaced", "area-hint"] {
+        let view = text_view(&root, id);
+        view.setString(&mixed);
+        view.setSelectedRange(NSRange::new(0, 0));
+        assert_eq!(view.isContinuousSpellCheckingEnabled(), id == "area-hint");
+        assert_eq!(
+            view.isAutomaticSpellingCorrectionEnabled(),
+            id == "area-hint"
+        );
+        check_clipped_paragraph(&view, id);
+    }
+    let tight = text_view(&root, "tight");
+    let marks = format!("A{} 👩🏽‍💻 中文 ", "\u{301}".repeat(10)).repeat(240);
+    tight.setString(&NSString::from_str(&marks));
+    tight.setSelectedRange(NSRange::new(0, 0));
+    check_clipped_paragraph(&tight, "stacked accents");
+    smoothing(true);
+    check_clipped_paragraph(&area, "antialiased");
+    smoothing(false);
+    assert!(window.makeFirstResponder(Some(&area)));
+    area.setSelectedRange(NSRange::new(0, 4));
+    assert_eq!(area.selectedRange(), NSRange::new(0, 4));
+    check_clipped_paragraph(&area, "selection");
+    area.setSelectedRange(NSRange::new(0, 0));
+    super::ime::mark(&window, &NSString::from_str("nihao"));
+    assert!(area.hasMarkedText());
+    check_clipped_paragraph(&area, "composing");
+    area.unmarkText();
+    assert!(!area.hasMarkedText());
+    check_clipped_paragraph(&area, "after composition");
 
     surface.stop();
     window.close();

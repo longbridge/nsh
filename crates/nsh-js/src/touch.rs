@@ -445,8 +445,12 @@ fn call_with(
     let Some(f) = dom::touch_handler(cx, id, prop) else {
         return Ok(UNDEFINED);
     };
-    // SAFETY: an owned function, called then freed.
-    let r = unsafe { qjs::JS_Call(cx, f, UNDEFINED, args.len() as c_int, args.as_mut_ptr()) };
+    // Run as the handler of an event of the view, as its other events are
+    // (`Host::dispatch_event`).
+    let r = crate::keymap::in_event_of(cx, id, || {
+        // SAFETY: an owned function, called then freed.
+        unsafe { qjs::JS_Call(cx, f, UNDEFINED, args.len() as c_int, args.as_mut_ptr()) }
+    });
     free(cx, f);
     // SAFETY: an inline tag check.
     if unsafe { qjs::JS_IsException(r) } {
@@ -509,6 +513,7 @@ fn grant(
     cx: *mut JsContext,
     id: NodeId,
     e: JsValue,
+    phase: TouchPhase,
     granted: &mut Option<Grant>,
 ) -> Result<(), JsValue> {
     let t = touches(cx);
@@ -518,6 +523,11 @@ fn grant(
     let block = asks(cx, id, index("onResponderGrant"), &mut [e])?;
     // A nested dispatch may already have released or replaced this grant.
     if current_grant(t) == *granted {
+        // One as a finger goes down leaves the presses inside be, as they
+        // would have won the negotiation in React Native.
+        if phase == TouchPhase::Move {
+            command(cx, id, Command::EndPresses)?;
+        }
         command(cx, id, Command::SetJsResponder { block })?;
     }
     Ok(())
@@ -529,6 +539,22 @@ fn release(cx: *mut JsContext) -> Result<(), JsValue> {
         command(cx, 1, Command::ClearJsResponder)?;
     }
     Ok(())
+}
+
+/// Whether an active responder or touch path currently lies inside `subtree`.
+/// O(1) fast path when no touch is active.
+pub(crate) fn has_active_under(cx: *mut JsContext, subtree: NodeId) -> bool {
+    let t = touches(cx);
+    if let Some(id) = t.responder.get()
+        && dom::is_ancestor_of(cx, subtree, id)
+    {
+        return true;
+    }
+    let paths = t.paths.borrow();
+    !paths.is_empty()
+        && paths
+            .values()
+            .any(|path| path.iter().any(|&id| dom::is_ancestor_of(cx, subtree, id)))
 }
 
 /// A responder whose view was removed, and the last point its
@@ -672,17 +698,22 @@ fn gesture_state(cx: *mut JsContext) -> JsValue {
     o
 }
 
-/// Asks `path` whether a view wants to become the responder (`kind`:
-/// `onStartShouldSetResponder` or `onMoveShouldSetResponder`), from the
+/// Asks `path` whether a view wants to become the responder (as `phase`
+/// is: `onStartShouldSetResponder` or `onMoveShouldSetResponder`), from the
 /// views around both the target and the current responder, the responder
 /// itself and views waiting for their pan excluded.
 fn negotiate(
     cx: *mut JsContext,
-    kind: &str,
+    phase: TouchPhase,
     path: &[NodeId],
     e: JsValue,
     granted: &mut Option<Grant>,
 ) -> Result<(), JsValue> {
+    let kind = if phase == TouchPhase::Start {
+        "onStartShouldSetResponder"
+    } else {
+        "onMoveShouldSetResponder"
+    };
     let responder = touches(cx).responder.get();
     let mut from = 0;
     if let Some(r) = responder {
@@ -741,7 +772,7 @@ fn negotiate(
     free(cx, gs);
     result?;
     match wanting {
-        Some(wanting) if Some(wanting) != responder => take_over(cx, wanting, e, granted),
+        Some(wanting) if Some(wanting) != responder => take_over(cx, wanting, e, phase, granted),
         _ => Ok(()),
     }
 }
@@ -752,6 +783,7 @@ fn take_over(
     cx: *mut JsContext,
     wanting: NodeId,
     e: JsValue,
+    phase: TouchPhase,
     granted: &mut Option<Grant>,
 ) -> Result<(), JsValue> {
     if let Some(r) = touches(cx).responder.get() {
@@ -771,7 +803,7 @@ fn take_over(
         release(cx)?;
         run(cx, r, index("onResponderTerminate"), e)?;
     }
-    grant(cx, wanting, e, granted)
+    grant(cx, wanting, e, phase, granted)
 }
 
 /// Delivers a touch event to the JS handlers along its path.
@@ -860,11 +892,10 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
             && dom::listens_to_touches(cx, id)
             && touches(cx).responder.get() != Some(id)
         {
-            take_over(cx, id, e, &mut ours)?;
+            take_over(cx, id, e, phase, &mut ours)?;
         }
         match phase {
-            TouchPhase::Start => negotiate(cx, "onStartShouldSetResponder", &path, e, &mut ours)?,
-            TouchPhase::Move => negotiate(cx, "onMoveShouldSetResponder", &path, e, &mut ours)?,
+            TouchPhase::Start | TouchPhase::Move => negotiate(cx, phase, &path, e, &mut ours)?,
             _ => {}
         }
         if let Some(r) = touches(cx).responder.get() {
@@ -1482,6 +1513,45 @@ mod tests {
                 command: nsh_core::Command::ClearJsResponder
             }
         )));
+    }
+
+    #[test]
+    fn a_responder_granted_on_a_move_ends_the_presses_inside_it() {
+        let ends = |claims: &str| {
+            let host = Host::new().unwrap();
+            host.eval_source(&format!(
+                r#"
+                import {{ element, spread }} from "nsh:rt";
+                globalThis.keep = element("view");
+                spread(globalThis.keep, {{ {claims}: () => true }});
+                "#
+            ))
+            .unwrap();
+            host.take_ops();
+            let mut on = Vec::new();
+            for (at, phase) in [TouchPhase::Start, TouchPhase::Move, TouchPhase::Move]
+                .into_iter()
+                .enumerate()
+            {
+                let x = 10.0 + 20.0 * at as f32;
+                host.dispatch_event(
+                    2,
+                    EventKind::Touch,
+                    &touch(phase, x, 10.0, 16.0 * at as f64),
+                );
+                on.extend(host.take_ops().ops.into_iter().filter_map(|o| match o {
+                    Op::Command {
+                        command: nsh_core::Command::EndPresses,
+                        ..
+                    } => Some(at),
+                    _ => None,
+                }));
+            }
+            on
+        };
+        assert_eq!(ends("onMoveShouldSetResponder"), [1]);
+        // As the finger goes down: the presses inside go on.
+        assert!(ends("onStartShouldSetResponder").is_empty());
     }
 
     #[test]

@@ -31,6 +31,7 @@ use nsh_core::{
     canvas::FillRule,
     geometry::{Points, px},
 };
+use nsh_platform_apple::gradient_layer::set_colors;
 use objc2::{
     DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -66,7 +67,7 @@ const GRADIENT_Z: CGFloat = -1024.0 + 0.25;
 /// Inset shadows sit above backgrounds, below borders.
 const INSET_Z: CGFloat = -1024.0 + 0.5;
 /// Outlines and the brightness veil are above everything.
-const OUTLINE_Z: CGFloat = 2048.0;
+pub(crate) const OUTLINE_Z: CGFloat = 2048.0;
 const VEIL_Z: CGFloat = 2049.0;
 
 /// `mixBlendMode` as a Core Animation compositing filter name: `None` for
@@ -1511,10 +1512,11 @@ impl Visual {
                 }
             }
         }
-        // Native glass clips its content and swells beyond its resting frame on a press.
+        // Native glass clips its content and draws past its frame: the
+        // hairline and the soft shadow around it, and on a press its swell.
         // The host still crops an oversized glass during layout animation and masks asymmetric corners below.
-        let clip_bounds = shared_radius.is_some()
-            && (!b.interactive || heading.is_some() || b.glass_size != local.size);
+        let sized = heading.is_none() && b.glass_size == local.size;
+        let clip_bounds = shared_radius.is_some() && !(b.glass.is_some() && sized);
         let shape = (local, radii, clip_bounds);
         if b.shape == Some(shape) {
             return;
@@ -1708,7 +1710,7 @@ impl InsetCaster {
             let slice = CALayer::new();
             // SAFETY: a CGImage is valid layer contents.
             unsafe { slice.setContents(Some(picture.as_ref())) };
-            slice.setContentsScale(SLICE_SCALE);
+            slice.setContentsScale(PICTURE_SCALE);
             let side = 2.0 * edge + SLICE_MIDDLE;
             slice.setContentsCenter(CGRect::new(
                 CGPoint::new(edge / side, edge / side),
@@ -1728,10 +1730,10 @@ impl InsetCaster {
     }
 }
 
-/// The scale of an inset shadow's picture: a Retina display's, which a
-/// display of a lower scale draws as well, so it outlives a move between
-/// displays.
-const SLICE_SCALE: CGFloat = 2.0;
+/// The scale of an inset shadow's and a gradient line's picture: a Retina
+/// display's, which a display of a lower scale draws as well, so it outlives a
+/// move between displays.
+const PICTURE_SCALE: CGFloat = 2.0;
 /// The stretched middle of the picture, in points.
 const SLICE_MIDDLE: CGFloat = 2.0;
 /// The widest edge a picture is made for, in points: about 650 KB.
@@ -1768,7 +1770,7 @@ impl InsetShape {
         };
         let s = &self.shadow;
         let side = 2.0 * self.edge() + SLICE_MIDDLE;
-        let pixels = (side * SLICE_SCALE) as usize;
+        let pixels = (side * PICTURE_SCALE) as usize;
         let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(side, side));
         let color = cg_color(Color(s.color.0 | 0xff));
         let hole = offset(
@@ -1798,14 +1800,14 @@ impl InsetShape {
             )?;
             // Points, y down, as the layer's.
             CGContext::translate_ctm(Some(&cx), 0.0, pixels as CGFloat);
-            CGContext::scale_ctm(Some(&cx), SLICE_SCALE, -SLICE_SCALE);
+            CGContext::scale_ctm(Some(&cx), PICTURE_SCALE, -PICTURE_SCALE);
             CGContext::translate_ctm(Some(&cx), -away, 0.0);
             // Core Graphics takes both in pixels, whatever the transform; its
             // blur is twice the deviation, as CSS's.
             CGContext::set_shadow_with_color(
                 Some(&cx),
-                CGSize::new(away * SLICE_SCALE, 0.0),
-                s.blur.0 as CGFloat * SLICE_SCALE,
+                CGSize::new(away * PICTURE_SCALE, 0.0),
+                s.blur.0 as CGFloat * PICTURE_SCALE,
                 color.as_deref(),
             );
             CGContext::set_fill_color_with_color(Some(&cx), color.as_deref());
@@ -1909,42 +1911,7 @@ fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
     // line, but a repeating radial gradient's rings past the ending shape
     // to the farthest corner (Core Animation repeats nothing).
     let reach = shape_gradient_geometry(g, gradient, w, h);
-    let stops = gradient.unrolled_stops(
-        nsh_core::Size::new(nsh_core::Points(w as f32), nsh_core::Points(h as f32)),
-        nsh_core::geometry::Percentage(reach as f32),
-    );
-    // A transparent stop takes its neighbor's hue (as CSS's premultiplied
-    // mixing does), so fades to transparent do not darken.
-    let colors: Vec<Retained<objc2::runtime::AnyObject>> = (0..stops.len())
-        .map(|i| {
-            let c = stops[i].0;
-            let c = if c.is_transparent() {
-                let neighbor = stops[i + 1..]
-                    .iter()
-                    .chain(stops[..i].iter().rev())
-                    .map(|(n, _)| *n)
-                    .find(|n| !n.is_transparent());
-                neighbor.map_or(c, |n| Color(n.0 & 0xffff_ff00))
-            } else {
-                c
-            };
-            // Transparent stops too: `cg_color` gives none for them.
-            let (r, g, b, a) = c.to_f64();
-            let color = objc2_core_graphics::CGColor::new_srgb(r, g, b, a);
-            // SAFETY: a CGColor, which `colors` takes; CF objects are
-            // Objective-C objects.
-            unsafe {
-                Retained::from_raw(CFRetained::into_raw(color).as_ptr().cast()).expect("color")
-            }
-        })
-        .collect();
-    let locations: Vec<Retained<NSNumber>> = stops
-        .iter()
-        .map(|(_, p)| NSNumber::new_f64(p.0 as f64))
-        .collect();
-    // SAFETY: an array of CGColors, as `colors` documents.
-    unsafe { g.setColors(Some(&NSArray::from_retained_slice(&colors))) };
-    g.setLocations(Some(&NSArray::from_retained_slice(&locations)));
+    set_colors(g, gradient, size, reach, PICTURE_SCALE);
 }
 
 /// Sets `g`'s type and its start and end points for `gradient` over a
@@ -2096,7 +2063,7 @@ mod tests {
             let side = CGImage::width(Some(&image));
             assert_eq!(
                 side,
-                ((2.0 * shape.edge() + SLICE_MIDDLE) * SLICE_SCALE) as usize
+                ((2.0 * shape.edge() + SLICE_MIDDLE) * PICTURE_SCALE) as usize
             );
             let row = CGImage::bytes_per_row(Some(&image));
             let data = CGDataProvider::data(CGImage::data_provider(Some(&image)).as_deref())

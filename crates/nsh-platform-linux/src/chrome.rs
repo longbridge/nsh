@@ -49,7 +49,7 @@ use nsh_core::{
     EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     desktop::{
         CloseReason, DesktopCommand, Key, MenuItem, MenuLabels, MenuRole, Shortcut,
-        TitleBarControls, TitleBarOptions, TitleBarStyle,
+        TitleBarControls, TitleBarOptions, TitleBarStyle, WindowControl,
     },
     geometry::{Edges, Points},
 };
@@ -461,6 +461,7 @@ fn hide_header(surface: &Surface, window: &gtk::Window) {
             empty.set_visible(false);
             // Realizes the window again, which applies the chrome again.
             *c.empty.borrow_mut() = Some(empty.clone());
+            crate::window::leaving(surface, nsh_core::ROOT_ID);
             set_titlebar(window, Some(&empty));
         }
     }
@@ -525,6 +526,7 @@ fn show_header(surface: &Surface, window: &gtk::Window) {
     if let Some(empty) = empty
         && window.titlebar().as_ref() == Some(&empty)
     {
+        crate::window::leaving(surface, nsh_core::ROOT_ID);
         set_titlebar(window, None);
     }
 }
@@ -1183,33 +1185,34 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
     crate::key_focus::popup_menu(surface, &menu);
 }
 
-/// An item was chosen: the platform carries out its role, the app hears
-/// about the rest.
+/// An item was chosen: the platform carries out its role on the window keys
+/// go to, the app hears about the rest.
 pub(crate) fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
+    let window = || crate::window::key_window(surface);
     match role {
         Some(MenuRole::Quit) if crate::app::request_quit(surface) => {}
         // A view embedded in another app closes its window, as before.
         Some(MenuRole::Quit) => close(surface),
         // As the user closing it from a menu (`closeOnPress` applies).
         Some(MenuRole::Close) => {
-            if let Some(window) = window(surface) {
+            if let Some(window) = window() {
                 glib::idle_add_local_once(move || {
                     crate::window::press_close(&window, CloseReason::Menu)
                 });
             }
         }
         Some(MenuRole::Minimize | MenuRole::Hide) => {
-            if let Some(window) = window(surface) {
-                window.minimize();
+            if let Some(window) = window() {
+                crate::window::control(surface, &window, WindowControl::Minimize);
             }
         }
         Some(MenuRole::Zoom) => {
-            if let Some(window) = window(surface) {
-                toggle_maximize(&window);
+            if let Some(window) = window() {
+                crate::window::control(surface, &window, WindowControl::Maximize);
             }
         }
         Some(MenuRole::ToggleFullScreen) => {
-            if let Some(window) = window(surface) {
+            if let Some(window) = window() {
                 window.set_fullscreened(!window.is_fullscreen());
             }
         }
@@ -1234,7 +1237,8 @@ pub(crate) fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
                 if crate::keymap::menu_command(&surface, role) {
                     return;
                 }
-                if let Some(focus) = window(&surface).and_then(|w| GtkWindowExt::focus(&w)) {
+                let window = crate::window::key_window(&surface);
+                if let Some(focus) = window.and_then(|w| GtkWindowExt::focus(&w)) {
                     let _ = focus.activate_action(name, None);
                 }
             });
@@ -1307,6 +1311,7 @@ mod tests {
                     items: vec![item(4, "shift+f5")],
                     icon: None,
                     symbol: None,
+                    subtitle: None,
                     inline: false,
                 },
             ]

@@ -1050,7 +1050,7 @@ impl Default for Borders {
 }
 
 /// Visual (non-layout) properties of a native view.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ViewStyle {
     /// Background fill.
     pub background_color: Color,
@@ -1066,6 +1066,10 @@ pub struct ViewStyle {
     pub opacity: f32,
     /// Clip children to the (rounded) bounds.
     pub overflow_hidden: bool,
+    /// `overflow: "visible"` was set explicitly rather than left unset: native
+    /// components read it on Android, and the core clears it on every other kind.
+    #[doc(hidden)]
+    pub overflow_visible: bool,
     /// Static transform, around the view's center.
     pub transform: Transform,
     /// `tintColor`: recolors an image's opaque pixels.
@@ -1082,10 +1086,6 @@ pub struct ViewStyle {
     /// `objectPosition`: where an image sits in its box (image views; the
     /// platforms take it from [`crate::mount::ImageOptions::position`]).
     pub object_position: ObjectPosition,
-    /// `imageRendering`: how an image is scaled (image views; the
-    /// platforms take it from [`crate::mount::ImageOptions::rendering`]).
-    #[doc(hidden)]
-    pub image_rendering: ImageRendering,
     /// `backfaceVisibility: "hidden"`: invisible when turned away.
     pub backface_hidden: bool,
     /// Layered / inset shadows, gradients and filters.
@@ -1128,6 +1128,78 @@ pub struct ViewStyle {
     /// Not a style: the core sets it at mount time, always `false` off a
     /// terminal.
     pub label_arrow_only: bool,
+}
+
+/// The explicit-visible marker is bookkeeping, not what the style shows:
+/// styles that look the same print the same (as `Pending`).
+impl std::fmt::Debug for ViewStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Enumerating the fields makes additions revisit this output.
+        let Self {
+            background_color,
+            border_radius,
+            corner_radius,
+            continuous_corners,
+            borders,
+            opacity,
+            overflow_hidden,
+            // Android native-component bookkeeping; not part of the style output.
+            overflow_visible: _,
+            transform,
+            tint_color,
+            accent_color,
+            elevation,
+            transform_origin,
+            object_position,
+            backface_hidden,
+            effects,
+            blend_mode,
+            backdrop_material,
+            glass_effect,
+            glass_tint_color,
+            glass_interactive,
+            macos_backdrop,
+            windows_backdrop,
+            outline,
+            hidden,
+            cursor,
+            transition,
+            animation,
+            shows_label,
+            label_arrow_only,
+        } = self;
+        f.debug_struct("ViewStyle")
+            .field("background_color", background_color)
+            .field("border_radius", border_radius)
+            .field("corner_radius", corner_radius)
+            .field("continuous_corners", continuous_corners)
+            .field("borders", borders)
+            .field("opacity", opacity)
+            .field("overflow_hidden", overflow_hidden)
+            .field("transform", transform)
+            .field("tint_color", tint_color)
+            .field("accent_color", accent_color)
+            .field("elevation", elevation)
+            .field("transform_origin", transform_origin)
+            .field("object_position", object_position)
+            .field("backface_hidden", backface_hidden)
+            .field("effects", effects)
+            .field("blend_mode", blend_mode)
+            .field("backdrop_material", backdrop_material)
+            .field("glass_effect", glass_effect)
+            .field("glass_tint_color", glass_tint_color)
+            .field("glass_interactive", glass_interactive)
+            .field("macos_backdrop", macos_backdrop)
+            .field("windows_backdrop", windows_backdrop)
+            .field("outline", outline)
+            .field("hidden", hidden)
+            .field("cursor", cursor)
+            .field("transition", transition)
+            .field("animation", animation)
+            .field("shows_label", shows_label)
+            .field("label_arrow_only", label_arrow_only)
+            .finish()
+    }
 }
 
 /// `transformOrigin`: the point transforms rotate and scale around.
@@ -1294,6 +1366,18 @@ impl ImageRendering {
     pub fn is_pixelated(self) -> bool {
         self == ImageRendering::Pixelated
     }
+}
+
+/// How an image is drawn in its box, kept on its node: the platforms take
+/// it from [`crate::mount::MountItem::Image`], not from a [`ViewStyle`],
+/// which every view with a style of its own has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ImageFit {
+    /// `objectFit`: how an image or a video fits its box (`None`: the
+    /// element's default).
+    pub(crate) object_fit: Option<crate::ResizeMode>,
+    /// `imageRendering`: how an image is scaled.
+    pub(crate) rendering: ImageRendering,
 }
 
 /// `objectPosition`: where an image sits in its box once
@@ -1776,13 +1860,13 @@ impl ViewStyle {
         borders: Borders::NONE,
         opacity: 1.0,
         overflow_hidden: false,
+        overflow_visible: false,
         transform: Transform::IDENTITY,
         tint_color: None,
         accent_color: None,
         elevation: Points::ZERO,
         transform_origin: TransformOrigin::CENTER,
         object_position: ObjectPosition::CENTER,
-        image_rendering: ImageRendering::Auto,
         backface_hidden: false,
         effects: None,
         blend_mode: BlendMode::Normal,
@@ -2081,9 +2165,8 @@ pub(crate) struct Pending {
     /// The `env()` terms of the padding and margin, added by the core to
     /// the lengths their declarations set.
     pub(crate) env: EnvEdges,
-    /// `objectFit`: how an image or a video fits its box (`None`: the
-    /// element's default).
-    pub(crate) object_fit: Option<crate::ResizeMode>,
+    /// `objectFit` and `imageRendering`.
+    pub(crate) image_fit: ImageFit,
     /// `numberOfLines`: the most lines of a text (`Some(0)`, `none`: no clamp
     /// over a class's).
     pub(crate) number_of_lines: Option<u32>,
@@ -2992,6 +3075,18 @@ impl std::hash::Hash for PropertyValue {
         fn raw(length: taffy::CompactLength) -> (usize, u32) {
             (length.tag(), length.value().to_bits())
         }
+        /// A grid line or span: its kind, number and name.
+        fn placement<H: std::hash::Hasher>(p: &taffy::GridPlacement<String>, state: &mut H) {
+            use taffy::GridPlacement as P;
+            discriminant(p).hash(state);
+            match p {
+                P::Auto => {}
+                P::Line(line) => line.as_i16().hash(state),
+                P::Span(tracks) => tracks.hash(state),
+                P::NamedLine(name, n) => (name, n).hash(state),
+                P::NamedSpan(name, n) => (name, n).hash(state),
+            }
+        }
         discriminant(self).hash(state);
         match self {
             V::Default | V::CurrentColor => {}
@@ -3082,8 +3177,11 @@ impl std::hash::Hash for PropertyValue {
             V::GridTemplate(t) => t.0.0.len().hash(state),
             V::GridTracks(l) => l.len().hash(state),
             V::GridAutoFlow(f) => discriminant(f).hash(state),
-            V::GridLine(l) => (discriminant(&l.start), discriminant(&l.end)).hash(state),
-            V::GridPlacement(p) => discriminant(p).hash(state),
+            V::GridLine(l) => {
+                placement(&l.start, state);
+                placement(&l.end, state);
+            }
+            V::GridPlacement(p) => placement(p, state),
         }
     }
 }
@@ -4705,7 +4803,7 @@ impl Style {
     /// `objectFit` (the `object-*` classes set it too): how an image or a
     /// video fits its box; `None` leaves the element's default.
     pub fn object_fit(&self) -> Option<crate::ResizeMode> {
-        self.pending.object_fit
+        self.pending.image_fit.object_fit
     }
 
     /// Sets transform property `property` to `steps` in its place in the
@@ -4936,7 +5034,14 @@ impl Style {
                 .retain(|(k, _)| *k != key && !longhands.contains(k));
         }
         match value {
-            V::Default => return self.apply_value(key, &key.default_value()),
+            V::Default => {
+                if key == K::Overflow {
+                    self.view.overflow_hidden = false;
+                    self.view.overflow_visible = false;
+                    return Ok(());
+                }
+                return self.apply_value(key, &key.default_value());
+            }
             V::Deferred(text, probe) => {
                 self.apply_value(key, probe)?;
                 self.pending.current_values.push((key, text.clone()));
@@ -5190,11 +5295,11 @@ impl Style {
             (K::TintColor, V::Color(c)) => self.view.tint_color = *c,
             (K::AccentColor, V::Color(c)) => self.view.accent_color = *c,
             (K::GlassTintColor, V::Color(c)) => self.view.glass_tint_color = *c,
-            (K::ObjectFit, V::ObjectFit(v)) => self.pending.object_fit = *v,
+            (K::ObjectFit, V::ObjectFit(v)) => self.pending.image_fit.object_fit = *v,
             (K::ObjectPosition, V::ObjectPosition(v)) => self.view.object_position = *v,
             (K::BackfaceVisibility, V::Bool(v)) => self.view.backface_hidden = *v,
             (K::ImageRendering, V::Bool(v)) => {
-                self.view.image_rendering = if *v {
+                self.pending.image_fit.rendering = if *v {
                     ImageRendering::Pixelated
                 } else {
                     ImageRendering::Auto
@@ -5214,7 +5319,10 @@ impl Style {
             }
             (K::TransformOrigin, V::TransformOrigin(v)) => self.view.transform_origin = *v,
             (K::Opacity, V::Number(n)) => self.view.opacity = n.0.clamp(0.0, 1.0),
-            (K::Overflow, V::Bool(v)) => self.view.overflow_hidden = *v,
+            (K::Overflow, V::Bool(v)) => {
+                self.view.overflow_hidden = *v;
+                self.view.overflow_visible = !*v;
+            }
 
             // Text
             (K::Color, V::Color(c)) => self.text.color = *c,
@@ -6014,6 +6122,29 @@ mod tests {
         );
         assert_eq!(a, b);
         assert_eq!(hash(&a), hash(&b));
+        // The lines and spans of a grid item differ in their number or name.
+        let lines = [
+            "auto",
+            "2",
+            "3",
+            "-2",
+            "span 2",
+            "span 3",
+            "2 / 4",
+            "2 / 5",
+            "2 / span 2",
+            "a",
+            "b",
+            "a 2",
+            "span a",
+            "span a 2",
+            "span b",
+        ];
+        let hashes = lines
+            .map(|v| hash(&StyleKey::GridRow.parse_value(StyleValue::Str(v)).unwrap()))
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(hashes.len(), lines.len());
     }
 
     #[test]
@@ -6545,6 +6676,119 @@ mod tests {
             patch.apply(&mut replayed);
             check(&replayed);
         }
+    }
+
+    #[test]
+    fn overflow_tracks_explicit_visible_hidden_and_unset() {
+        use StyleValue::{Null, Str};
+        assert_eq!(
+            StyleKey::Overflow.parse_value(Str("visible")).unwrap(),
+            PropertyValue::Bool(false)
+        );
+        let mut style = Style::default();
+        assert!(!style.view.overflow_hidden && !style.view.overflow_visible);
+        style.set("overflow", Str("visible")).unwrap();
+        assert!(!style.view.overflow_hidden && style.view.overflow_visible);
+        style.set("overflow", Str("hidden")).unwrap();
+        assert!(style.view.overflow_hidden && !style.view.overflow_visible);
+        style.set("overflow", Str("visible")).unwrap();
+        style.set("overflow", Null).unwrap();
+        assert!(!style.view.overflow_hidden && !style.view.overflow_visible);
+
+        let mut patch = StylePatch::default();
+        let mut s = Style::default();
+        patch.set(&mut s, "overflow", Str("visible")).unwrap();
+        assert!(s.view.overflow_visible);
+        let mut replay = Style::default();
+        replay.view.overflow_hidden = true;
+        patch.apply(&mut replay);
+        assert!(!replay.view.overflow_hidden && replay.view.overflow_visible);
+
+        let mut s = Style::default();
+        s.apply_value(StyleKey::Overflow, &PropertyValue::Bool(true))
+            .unwrap();
+        assert!(s.view.overflow_hidden && !s.view.overflow_visible);
+        s.apply_value(StyleKey::Overflow, &PropertyValue::Bool(false))
+            .unwrap();
+        assert!(!s.view.overflow_hidden && s.view.overflow_visible);
+        s.apply_value(StyleKey::Overflow, &PropertyValue::Default)
+            .unwrap();
+        assert!(!s.view.overflow_hidden && !s.view.overflow_visible);
+    }
+
+    /// Each distinct style has one: a field that no longer fits its padding
+    /// makes all of them larger.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_view_style_takes_no_more_than_424_bytes() {
+        assert!(std::mem::size_of::<super::ViewStyle>() <= 424);
+    }
+
+    #[test]
+    fn view_style_debug_prints_fields_without_overflow_visible_marker() {
+        use super::{Color, Points, ViewStyle};
+        let mut style = ViewStyle {
+            background_color: Color::BLACK,
+            border_radius: Points(4.0),
+            opacity: 0.5,
+            overflow_hidden: true,
+            hidden: true,
+            ..ViewStyle::DEFAULT
+        };
+        let debug = format!("{style:?}");
+        assert!(debug.starts_with(
+            "ViewStyle { background_color: Color(255), border_radius: 4pt, corner_radius: "
+        ));
+        assert!(debug.contains("opacity: 0.5, overflow_hidden: true, transform: []"));
+        assert!(debug.ends_with(
+            " hidden: true, cursor: Auto, transition: None, animation: None, shows_label: false, label_arrow_only: false }"
+        ));
+        let fields = [
+            "background_color",
+            "border_radius",
+            "corner_radius",
+            "continuous_corners",
+            "borders",
+            "opacity",
+            "overflow_hidden",
+            "transform",
+            "tint_color",
+            "accent_color",
+            "elevation",
+            "transform_origin",
+            "object_position",
+            "backface_hidden",
+            "effects",
+            "blend_mode",
+            "backdrop_material",
+            "glass_effect",
+            "glass_tint_color",
+            "glass_interactive",
+            "macos_backdrop",
+            "windows_backdrop",
+            "outline",
+            "hidden",
+            "cursor",
+            "transition",
+            "animation",
+            "shows_label",
+            "label_arrow_only",
+        ];
+        let first = format!("ViewStyle {{ {}: ", fields[0]);
+        assert!(debug.starts_with(&first), "{debug}");
+        let mut at = first.len();
+        for (i, field) in fields.iter().enumerate().skip(1) {
+            let key = format!(", {field}: ");
+            let next = debug[at..]
+                .find(&key)
+                .unwrap_or_else(|| panic!("missing {field} after {}", fields[i - 1]));
+            at += next + key.len();
+        }
+        assert!(debug.ends_with(" }"), "{debug}");
+        assert!(!debug.contains("overflow_visible"));
+
+        style.overflow_visible = true;
+        assert_eq!(format!("{style:?}"), debug);
     }
 
     #[test]
@@ -7559,16 +7803,16 @@ mod tests {
     #[test]
     fn image_rendering_parses() {
         let mut s = Style::default();
-        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        assert_eq!(s.pending.image_fit.rendering, ImageRendering::Auto);
         s.set("imageRendering", StyleValue::Str("pixelated"))
             .unwrap();
-        assert!(s.view.image_rendering.is_pixelated());
+        assert!(s.pending.image_fit.rendering.is_pixelated());
         s.set("imageRendering", StyleValue::Str("auto")).unwrap();
-        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        assert_eq!(s.pending.image_fit.rendering, ImageRendering::Auto);
         s.set("imageRendering", StyleValue::Str("pixelated"))
             .unwrap();
         s.set("imageRendering", StyleValue::Null).unwrap();
-        assert_eq!(s.view.image_rendering, ImageRendering::Auto);
+        assert_eq!(s.pending.image_fit.rendering, ImageRendering::Auto);
         // CSS values NSH does not draw are rejected, not reinterpreted.
         for bad in ["crisp-edges", "smooth", "high-quality", "optimizeSpeed"] {
             assert_eq!(

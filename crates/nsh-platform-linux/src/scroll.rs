@@ -24,16 +24,16 @@ use std::{iter::successors, rc::Rc};
 
 use gtk4::{self as gtk, gdk, glib, graphene, gsk, prelude::*};
 use nsh_core::{
-    Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size, StickyCell,
-    ViewKind,
+    Bounds, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
+    StickyCell, ViewKind,
     geometry::{Percentage, Radians, point},
     input::scroll_target,
     scroll::{
-        self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState,
+        self as shared, EdgeFade, INDICATOR_THICK, KeyMove, MovedBars, ScrollHost, ScrollState,
         wheel_glide::Notches,
     },
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     surface::{Next, Surface},
@@ -175,7 +175,36 @@ impl ScrollHost for Host<'_> {
     }
 
     fn dark(&self) -> bool {
-        crate::system::dark(self.surface)
+        crate::window::view_dark(self.surface, self.view)
+    }
+}
+
+/// The window whose root view is `root` shows in another color scheme: the
+/// indicators shown in it take it now, as they do when they show.
+pub(crate) fn scheme_changed(surface: &Surface, root: &NshView) {
+    let dark = crate::window::view_dark(surface, root);
+    let mut stack: Vec<gtk::Widget> = vec![root.clone().upcast()];
+    while let Some(widget) = stack.pop() {
+        if let Some(view) = widget.downcast_ref::<NshView>() {
+            let shown = {
+                let mut state = view.state_mut();
+                match state.scroll.as_mut() {
+                    Some(s) if s.indicator && s.live.alpha > 0.0 && s.live.dark != dark => {
+                        s.live.dark = dark;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if shown {
+                view.queue_draw();
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            stack.push(c);
+        }
     }
 }
 
@@ -217,25 +246,30 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
     }
 }
 
-/// Translates the sticky cells to the offset.
+/// Translates the sticky cells to the offset, a built-in bar to the edge of
+/// what is in sight.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let bar_shift = {
-        let state = view.state();
-        let Some(s) = &state.scroll else { return };
-        if s.sticky.is_empty() {
-            return;
-        }
-        if s.sticky.iter().any(|c| c.pinned) {
-            let frame_size = state.frame.size;
-            let horizontal = s.horizontal;
-            drop(state);
-            shared::visible_bar_shift(frame_size, view.visible_bounds(), horizontal)
-        } else {
-            Point::default()
-        }
-    };
+    if !has_sticky(view) {
+        return;
+    }
+    let shift = bar_shift(&view.state(), |_| view.resting_visible_bounds());
+    pin_cells(surface, view, shift.map(|(shift, _)| shift));
+}
+
+/// [`pin_sticky`] with the built-in bar `bar_shift` from its edge, or as far
+/// as it is.
+fn pin_cells(surface: &Surface, view: &NshView, bar_shift: Option<Point<Points>>) {
+    if let Some(shift) = bar_shift
+        && let Some(s) = view.state_mut().scroll.as_mut()
+    {
+        s.bar_shift = shift;
+    }
     let state = view.state();
     let Some(s) = &state.scroll else { return };
+    if s.sticky.is_empty() {
+        return;
+    }
+    let bar_shift = s.bar_shift;
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
@@ -260,8 +294,8 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
     }
 }
 
-/// Nested built-in bars follow a parent that scrolled or resized: only
-/// branches holding a scroll view (`scroll_count`) are walked.
+/// Nested built-in bars follow a parent that scrolled: only branches holding
+/// a scroll view (`scroll_count`) are walked.
 fn pin_descendant_bars(surface: &Surface, view: &NshView) {
     if view.scroll_count() <= u32::from(view.state().scroll.is_some()) {
         return;
@@ -289,6 +323,261 @@ fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
         if nested > itself {
             visit_nested_scrolls(&view, f);
         }
+    }
+}
+
+/// How far the built-in bar of the scroll view with `state` goes from its edge
+/// to stay on the part of the view that will be in sight
+/// ([`StickyCell::pinned`]), and how far it is, or `None` without such a bar.
+/// `sight` tells that part of the view, given its size.
+#[inline]
+fn bar_shift(
+    state: &ViewState,
+    sight: impl FnOnce(Size<Points>) -> Bounds<Points>,
+) -> Option<(Point<Points>, Point<Points>)> {
+    let s = state.scroll.as_ref()?;
+    if !s.sticky.iter().any(|c| c.pinned) {
+        return None;
+    }
+    let (size, horizontal, placed) = (state.resting_frame().size, s.horizontal, s.bar_shift);
+    // Out of sight along the scroll view, it is where it will come into sight:
+    // moves along it leave the bar alone ([`crate::mount::Mounter`]).
+    let mut sight = sight(size);
+    if horizontal {
+        (sight.origin.x, sight.size.width) = (Points(0.0), size.width);
+    } else {
+        (sight.origin.y, sight.size.height) = (Points(0.0), size.height);
+    }
+    let shift = shared::visible_bar_shift(size, sight, horizontal);
+    Some((shift, placed))
+}
+
+/// Finds bars that are off, many at a time: the rows of a list share the views
+/// around them, whose clips are put together once.
+struct BarsInSight<'a> {
+    views: &'a FxHashMap<NodeId, NshView>,
+    /// The views around the bar looked at last, the root first, each with the
+    /// part of its plane that will be in sight: left, top, right, bottom.
+    /// `None` under a rotation or the like, where only the whole way up counts.
+    around: Vec<(NodeId, &'a NshView, Sight)>,
+}
+
+type Sight = Option<[f32; 4]>;
+
+impl<'a> BarsInSight<'a> {
+    fn new(views: &'a FxHashMap<NodeId, NshView>) -> Self {
+        Self {
+            views,
+            around: Vec::with_capacity(8),
+        }
+    }
+
+    /// How far the bar of `view` goes from its edge, if it is not there.
+    fn off(&mut self, view: &NshView) -> Option<Point<Points>> {
+        let state = view.state();
+        let sight = self.sight(view, &state);
+        bar_off(view, &state, sight)
+    }
+
+    /// What the views around `view` leave in sight, in its coordinates.
+    fn sight(&mut self, view: &NshView, state: &ViewState) -> Sight {
+        let Some(parent) = view.parent_id() else {
+            return Some([f32::MIN, f32::MIN, f32::MAX, f32::MAX]);
+        };
+        let (parent, sight) = self.inside(parent)?;
+        seen_through(sight?, state, &parent.state())
+    }
+
+    /// View `id` and the part of its plane in sight. `None` for one gone from
+    /// the tree and still shown on its way out: it is not in `views`.
+    fn inside(&mut self, id: NodeId) -> Option<(&'a NshView, Sight)> {
+        if let Some(at) = self.around.iter().rposition(|(v, ..)| *v == id) {
+            self.around.truncate(at + 1);
+            let (_, view, sight) = self.around[at];
+            return Some((view, sight));
+        }
+        let view = self.views.get(&id)?;
+        let state = view.state();
+        let sight = self.sight(view, &state).map(|s| clipped(s, &state));
+        self.around.push((id, view, sight));
+        Some((view, sight))
+    }
+
+    /// Gives `place` the bars that are off when `moved` are the rows of one
+    /// list, each a scroll view or around a single one, as most often. `None`
+    /// when they are anything else, maybe after some.
+    ///
+    /// What a row leaves in sight is not kept in `around`: written there one
+    /// edge at a time and read back at once, it made the CPU wait longer than
+    /// all the rest takes.
+    fn off_in_rows(
+        &mut self,
+        moved: &[NodeId],
+        place: impl Fn(&NshView, Point<Points>),
+    ) -> Option<()> {
+        let views = self.views;
+        let list_id = views.get(moved.first()?)?.parent_id()?;
+        let (list, in_list) = self.inside(list_id)?;
+        let list = list.state();
+        for &id in moved {
+            let row = views.get(&id)?;
+            if row.parent_id() != Some(list_id) {
+                return None;
+            }
+            let scroll_id = row.sole_scroll()?;
+            let state = row.state();
+            let sight = in_list.and_then(|s| seen_through(s, &state, &list));
+            let (scroll, shift) = if scroll_id == id {
+                (row, bar_off(row, &state, sight))
+            } else {
+                let scroll = views.get(&scroll_id)?;
+                let shift = if scroll.parent_id() == Some(id) {
+                    let inner = scroll.state();
+                    let sight = sight.map(|s| clipped(s, &state));
+                    let sight = sight.and_then(|s| seen_through(s, &inner, &state));
+                    bar_off(scroll, &inner, sight)
+                } else {
+                    self.off(scroll)
+                };
+                (scroll, shift)
+            };
+            drop(state);
+            if let Some(shift) = shift {
+                place(scroll, shift);
+            }
+        }
+        Some(())
+    }
+}
+
+/// `sight`, a part of `parent`'s plane, in the coordinates of the view in it
+/// with `state`. `None` under a rotation or the like.
+#[inline(always)]
+fn seen_through(sight: [f32; 4], state: &ViewState, parent: &ViewState) -> Sight {
+    let [left, top, right, bottom] = sight;
+    if let Some((x, y)) = state.plain_place_in(parent, true) {
+        return Some([left - x, top - y, right - x, bottom - y]);
+    }
+    let ([x, y], [sx, sy]) = state.resting_scale_in(parent)?;
+    if sx <= 0.0 || sy <= 0.0 {
+        return None;
+    }
+    Some([
+        (left - x) / sx,
+        (top - y) / sy,
+        (right - x) / sx,
+        (bottom - y) / sy,
+    ])
+}
+
+/// What of `sight` the view with `state` leaves to the views in it.
+#[inline(always)]
+fn clipped(sight: [f32; 4], state: &ViewState) -> [f32; 4] {
+    if !state.clips_at(true) {
+        return sight;
+    }
+    let [left, top, right, bottom] = sight;
+    let size = state.size_at(true);
+    [
+        left.max(0.0),
+        top.max(0.0),
+        right.min(size.width.0),
+        bottom.min(size.height.0),
+    ]
+}
+
+/// How far the bar of `view`, with `state` and `sight` left of it by the views
+/// around it, goes from its edge, if it is not there.
+#[inline(always)]
+fn bar_off(view: &NshView, state: &ViewState, sight: Sight) -> Option<Point<Points>> {
+    let (shift, placed) = bar_shift(state, |size| {
+        let Some([left, top, right, bottom]) = sight else {
+            return view.resting_visible_bounds();
+        };
+        let (left, top) = (left.max(0.0), top.max(0.0));
+        let width = (right.min(size.width.0) - left).max(0.0);
+        let height = (bottom.min(size.height.0) - top).max(0.0);
+        Bounds::new(
+            point(Points(left), Points(top)),
+            Size::new(Points(width), Points(height)),
+        )
+    })?;
+    let far = |a: Points, b: Points| (a.0 - b.0).abs() > 0.01;
+    (far(shift.x, placed.x) || far(shift.y, placed.y)).then_some(shift)
+}
+
+/// The batch moved views that hold scroll views ([`MovedBars`]): the bars
+/// under them go to the edge of what is in sight of their views now.
+pub(crate) fn pin_moved_bars(surface: &Surface) {
+    let moved = surface.moved_bars.borrow_mut().take();
+    pin_bars_under(surface, &moved);
+    surface.moved_bars.borrow_mut().placed(moved);
+}
+
+/// A bound value moves a view around a scroll view: the bars are placed once
+/// it has stopped, not in each frame.
+pub(crate) fn settle_bars(surface: &Rc<Surface>) {
+    if surface.moved_bars.borrow_mut().starts_waiting() {
+        wait_for_bars(surface);
+    }
+}
+
+fn wait_for_bars(surface: &Rc<Surface>) {
+    let weak = Rc::downgrade(surface);
+    let after = std::time::Duration::from_millis(MovedBars::SETTLE_MS);
+    glib::timeout_add_local_once(after, move || {
+        let Some(surface) = weak.upgrade() else {
+            return;
+        };
+        let still = surface.moved_bars.borrow_mut().settled();
+        surface.bars_round.set(surface.bars_round.get() + 1);
+        pin_bars_under(&surface, &still);
+        settle_bars(&surface);
+    });
+}
+
+/// Pins the bars that are off in the scroll views at and under `moved`.
+fn pin_bars_under(surface: &Surface, moved: &[NodeId]) {
+    if moved.is_empty() {
+        return;
+    }
+    let Ok(mounter) = surface.mounter.try_borrow() else {
+        return;
+    };
+    let views = &mounter.views;
+    let mut sight = BarsInSight::new(views);
+    // At once: where a bar is says nothing about what is in sight.
+    let place = |view: &NshView, shift| pin_cells(surface, view, Some(shift));
+    let view = |id: &NodeId| views.get(id);
+    let bars = surface.moved_bars.borrow();
+    // Fewer bars than rows: most rows hold a scroll view without one.
+    let mut few = bars.few(moved.len() / 4);
+    if few.is_none() {
+        if sight.off_in_rows(moved, place).is_some() {
+            return;
+        }
+        few = bars.few(moved.len());
+    }
+    let mut look = |view: &NshView| {
+        if let Some(shift) = sight.off(view) {
+            place(view, shift);
+        }
+    };
+    if let Some(bars) = few {
+        bars.iter().filter_map(view).for_each(look);
+        return;
+    }
+    let mut around: Vec<&NshView> = moved.iter().filter_map(view).collect();
+    MovedBars::outermost(moved, &mut around, |v| v.id(), |v| view(&v.parent_id()?));
+    for around in around {
+        if let Some(only) = around.sole_scroll().and_then(|id| view(&id)) {
+            look(only);
+            continue;
+        }
+        if around.state().scroll.is_some() {
+            look(around);
+        }
+        visit_nested_scrolls(around, &mut look);
     }
 }
 
@@ -390,11 +679,6 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
 /// The scroll view's frame changed size (nothing for other views).
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     shared::resized(&Host::new(surface, view));
-    // Nested bars sit on the visible part of a taller view: a clipping
-    // ancestor that changed size moves that part.
-    if view.state().clips() {
-        pin_descendant_bars(surface, view);
-    }
 }
 
 /// `ScrollBy`.
@@ -405,6 +689,16 @@ pub(crate) fn scroll_by(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
 /// `StickyCells`. Returns whether `view` now has any sticky cells (caller
 /// defers [`front_sticky`] to the end of the batch).
 pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCell>) -> bool {
+    {
+        // The batch's end places a bar: what is around it may move yet.
+        let mut bars = surface.moved_bars.borrow_mut();
+        bars.cells(view.id(), &cells);
+        if cells.iter().any(|c| c.pinned) {
+            bars.moved(view.id());
+            // Without a bar before, none was kept.
+            surface.bars_round.set(surface.bars_round.get() + 1);
+        }
+    }
     let has_sticky = !cells.is_empty();
     let old = {
         let mut state = view.state_mut();
@@ -427,7 +721,7 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
             });
         }
     }
-    pin_sticky(surface, view);
+    pin_cells(surface, view, None);
     has_sticky
 }
 
@@ -854,8 +1148,31 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
     let Some(target) = nearest_view(focus) else {
         return;
     };
-    // Content moved by the scroll views inside, which bounds measured
-    // now do not show yet.
+    reveal_in(surface, &target, |view| target.compute_bounds(view));
+}
+
+/// Scrolls the scroll views around `target` (animated) so that `rect`, in
+/// the coordinates of `area`, shows: the caret of a selection a key extends.
+pub(crate) fn reveal_rect(
+    surface: &Rc<Surface>,
+    target: &NshView,
+    area: &NshView,
+    rect: &graphene::Rect,
+) {
+    reveal_in(surface, target, |view| {
+        Some(area.compute_transform(view)?.transform_bounds(rect))
+    });
+}
+
+/// Scrolls the scroll views around `target` so that what `bounds` places in
+/// each (in its coordinates) shows.
+fn reveal_in(
+    surface: &Rc<Surface>,
+    target: &NshView,
+    bounds: impl Fn(&NshView) -> Option<graphene::Rect>,
+) {
+    // How far the content of the scroll views inside has yet to go, which
+    // bounds measured now do not show.
     let (mut moved_x, mut moved_y) = (0.0, 0.0);
     let mut current = target.parent_view();
     while let Some(view) = current {
@@ -863,7 +1180,7 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
         if view.kind() != ViewKind::Scroll || !view.is_mapped() {
             continue;
         }
-        let Some(bounds) = target.compute_bounds(&view) else {
+        let Some(bounds) = bounds(&view) else {
             continue;
         };
         let Some(horizontal) = view.state().scroll.as_ref().map(|s| s.horizontal) else {
@@ -884,7 +1201,7 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
 }
 
 /// A key reached the window: whether it scrolled a view.
-fn key_pressed(
+pub(crate) fn key_pressed(
     surface: &Rc<Surface>,
     root: &NshView,
     key: gdk::Key,
@@ -1511,5 +1828,341 @@ mod tests {
             ran.is_some(),
             "GTK display required (run under xvfb-run -a)"
         );
+    }
+
+    /// A bar goes to the edge of what will be in sight of its scroll view: a
+    /// page on its way in does not leave it where the page was then, and a
+    /// view around it that only moves takes it along.
+    #[test]
+    fn a_built_in_bar_goes_where_its_view_comes_to_rest() {
+        use nsh_core::{
+            MountItem, ROOT_ID, StickyCell, Transform, TransformKind, Transition, TransitionProps,
+            ViewStyle,
+        };
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let batch = |items: &[MountItem]| {
+                for item in items {
+                    surface.mounter.borrow_mut().apply(&surface, item);
+                }
+                surface.mounter.borrow_mut().end_batch(&surface);
+                pin_moved_bars(&surface);
+            };
+            let mount = |id, kind, parent| {
+                [
+                    MountItem::Create { id, kind },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                ]
+            };
+            let frame = |id, x: f32, height: f32| MountItem::Frame {
+                id,
+                frame: nsh_core::geometry::bounds(
+                    nsh_core::geometry::point(Points(x), Points(0.0)),
+                    nsh_core::geometry::size(Points(390.0), Points(height)),
+                ),
+            };
+            let at = |x: f32, duration: f32| {
+                let mut transform = Transform::IDENTITY;
+                let _ = transform.push(TransformKind::TranslateX, x);
+                let mut moving = Transition::default();
+                moving.properties = TransitionProps(TransitionProps::TRANSFORM);
+                moving.duration = duration;
+                MountItem::ViewStyle {
+                    id: 4,
+                    style: Box::new(ViewStyle {
+                        transform,
+                        transition: Some(moving),
+                        ..ViewStyle::default()
+                    }),
+                }
+            };
+            // Page 4 in view 2, which clips it.
+            let mut items = Vec::new();
+            items.extend(mount(2, ViewKind::View, ROOT_ID));
+            items.extend(mount(4, ViewKind::View, 2));
+            items.push(MountItem::ViewStyle {
+                id: 2,
+                style: Box::new(ViewStyle {
+                    overflow_hidden: true,
+                    ..ViewStyle::default()
+                }),
+            });
+            items.extend([frame(2, 0.0, 300.0), frame(4, 0.0, 300.0), at(272.0, 0.0)]);
+            batch(&items);
+            // It slides in, and mounts its list 6 with the bar 10 meanwhile.
+            batch(&[at(0.0, 200.0)]);
+            let mut bar = StickyCell::default();
+            bar.cell = 10;
+            bar.pinned = true;
+            let mut items = Vec::new();
+            items.extend(mount(6, ViewKind::Scroll, 4));
+            items.extend(mount(8, ViewKind::View, 6));
+            items.extend(mount(10, ViewKind::View, 6));
+            items.extend([
+                frame(6, 0.0, 300.0),
+                frame(8, 0.0, 1000.0),
+                frame(10, 0.0, 300.0),
+                MountItem::StickyCells {
+                    id: 6,
+                    cells: vec![bar],
+                },
+            ]);
+            batch(&items);
+            let shift = || crate::gtk_test::view(&surface, 10).state().shift;
+            assert_eq!(shift(), (0.0, 0.0), "placed on the way");
+            batch(&[at(0.0, 0.0)]);
+            assert_eq!(shift(), (0.0, 0.0));
+            // The page moves, no size changing.
+            batch(&[frame(4, 200.0, 300.0)]);
+            assert_eq!(shift(), (-200.0, 0.0), "moved by its frame");
+            batch(&[frame(4, 0.0, 300.0)]);
+            assert_eq!(shift(), (0.0, 0.0), "moved back");
+            // At rest a transform counts.
+            batch(&[at(100.0, 0.0)]);
+            assert_eq!(shift(), (-100.0, 0.0), "moved by its transform");
+            batch(&[at(0.0, 0.0)]);
+            // A way out that is taken back before a frame showed any of it.
+            batch(&[at(200.0, 200.0)]);
+            assert_eq!(shift(), (-200.0, 0.0), "where it is going");
+            batch(&[at(0.0, 200.0)]);
+            assert_eq!(shift(), (0.0, 0.0), "taken back");
+            // The view that clips it gets narrower.
+            batch(&[MountItem::Frame {
+                id: 2,
+                frame: nsh_core::geometry::bounds(
+                    nsh_core::geometry::point(Points(0.0), Points(0.0)),
+                    nsh_core::geometry::size(Points(300.0), Points(300.0)),
+                ),
+            }]);
+            assert_eq!(shift(), (-90.0, 0.0), "clipped more");
+            // Scaled, the shared way up finds what the whole way up does.
+            let mut transform = Transform::IDENTITY;
+            for (kind, value) in [
+                (TransformKind::TranslateX, 120.0),
+                (TransformKind::Scale, 1.5),
+                (TransformKind::TranslateXFraction, 0.1),
+                (TransformKind::ScaleX, 0.9),
+            ] {
+                let _ = transform.push(kind, value);
+            }
+            batch(&[MountItem::ViewStyle {
+                id: 4,
+                style: Box::new(ViewStyle {
+                    transform,
+                    ..ViewStyle::default()
+                }),
+            }]);
+            let list = crate::gtk_test::view(&surface, 6);
+            assert!(
+                BarsInSight::new(&surface.mounter.borrow().views)
+                    .sight(&list, &list.state())
+                    .is_some()
+            );
+            let sight = list.resting_visible_bounds();
+            let edge = (sight.origin.x + sight.size.width).0 - 390.0;
+            assert!((-389.0..-91.0).contains(&edge), "{edge}");
+            assert!((shift().0 - edge).abs() < 0.01, "{} {edge}", shift().0);
+            // Out of sight below, an upright bar is where it comes into sight.
+            let list_at = |y: f32| MountItem::Frame {
+                id: 6,
+                frame: crate::gtk_test::frame(0.0, y, 390.0, 300.0),
+            };
+            batch(&[at(0.0, 0.0), list_at(400.0)]);
+            assert_eq!(shift(), (-90.0, 0.0), "below");
+            batch(&[list_at(100.0)]);
+            assert_eq!(shift(), (-90.0, 0.0), "in sight");
+            // The bar of a horizontal list follows a move down.
+            batch(&[MountItem::ScrollConfig {
+                id: 6,
+                horizontal: true,
+                scrollbar_visible: true,
+                replaced: false,
+                scroll_value: None,
+                pull_value: None,
+                keyboard_dismiss: nsh_core::KeyboardDismissMode::default(),
+                mirrored: false,
+            }]);
+            assert_eq!(shift(), (0.0, -100.0), "along the bottom");
+            batch(&[list_at(50.0)]);
+            assert_eq!(shift(), (0.0, -50.0), "moved up");
+        });
+    }
+
+    /// The rows of a list that move together, each holding one scroll view:
+    /// their bars go where the whole way up from each says.
+    #[test]
+    fn bars_of_rows_moved_together_go_to_the_edge_in_sight() {
+        use nsh_core::{MountItem, ROOT_ID, StickyCell, Transform, TransformKind, ViewStyle};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let batch = |items: Vec<MountItem>| {
+                for item in &items {
+                    surface.mounter.borrow_mut().apply(&surface, item);
+                }
+                surface.mounter.borrow_mut().end_batch(&surface);
+                pin_moved_bars(&surface);
+            };
+            let view = |id| crate::gtk_test::view(&surface, id);
+            let frame = |id, x, y, w, h| MountItem::Frame {
+                id,
+                frame: crate::gtk_test::frame(x, y, w, h),
+            };
+            let config = |id, horizontal| MountItem::ScrollConfig {
+                id,
+                horizontal,
+                scrollbar_visible: true,
+                replaced: false,
+                scroll_value: None,
+                pull_value: None,
+                keyboard_dismiss: nsh_core::KeyboardDismissMode::default(),
+                mirrored: false,
+            };
+            let style = |id, clips, scale: f32| {
+                let mut transform = Transform::IDENTITY;
+                let _ = transform.push(TransformKind::Scale, scale);
+                MountItem::ViewStyle {
+                    id,
+                    style: Box::new(ViewStyle {
+                        overflow_hidden: clips,
+                        transform,
+                        ..ViewStyle::default()
+                    }),
+                }
+            };
+            // List 2 clips at 390 x 100. Row 10 n holds scroll view 10 n + 1,
+            // with one more view between in row 20, and bar 10 n + 2.
+            let rows: [NodeId; 4] = [10, 20, 30, 40];
+            let mut items = Vec::new();
+            let mount = |items: &mut Vec<MountItem>, id, kind, parent| {
+                items.push(MountItem::Create { id, kind });
+                items.push(MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                });
+            };
+            mount(&mut items, 2, ViewKind::View, ROOT_ID);
+            items.push(frame(2, 0.0, 0.0, 390.0, 100.0));
+            items.push(style(2, true, 1.0));
+            for row in rows {
+                mount(&mut items, row, ViewKind::View, 2);
+                items.push(frame(row, 0.0, 0.0, 390.0, 40.0));
+                let inside = if row == 20 { row + 3 } else { row };
+                if inside != row {
+                    mount(&mut items, inside, ViewKind::View, row);
+                    items.push(frame(inside, 5.0, 5.0, 390.0, 40.0));
+                }
+                mount(&mut items, row + 1, ViewKind::Scroll, inside);
+                items.push(frame(row + 1, 0.0, 0.0, 390.0, 40.0));
+                mount(&mut items, row + 2, ViewKind::View, row + 1);
+                items.push(frame(row + 2, 0.0, 0.0, 390.0, 40.0));
+                let mut bar = StickyCell::default();
+                (bar.cell, bar.pinned) = (row + 2, true);
+                items.push(MountItem::StickyCells {
+                    id: row + 1,
+                    cells: vec![bar],
+                });
+                items.push(config(row + 1, row != 40));
+            }
+            batch(items);
+            let check = |what: &str| {
+                rows.map(|row| {
+                    let scroll = view(row + 1);
+                    let size = scroll.state().frame.size;
+                    let across = scroll.state().scroll.as_ref().unwrap().horizontal;
+                    let mut sight = scroll.resting_visible_bounds();
+                    if across {
+                        (sight.origin.x, sight.size.width) = (Points(0.0), size.width);
+                    } else {
+                        (sight.origin.y, sight.size.height) = (Points(0.0), size.height);
+                    }
+                    let want = shared::visible_bar_shift(size, sight, across);
+                    let at = view(row + 2).state().shift;
+                    assert!(
+                        (at.0 - want.x.0).abs() <= 0.01 && (at.1 - want.y.0).abs() <= 0.01,
+                        "{what}: row {row} at {at:?}, not {want:?}"
+                    );
+                    at
+                })
+            };
+            let moved = |x: f32, y: f32| {
+                let row = |(i, row)| frame(row, x, y + 30.0 * i as f32, 390.0, 40.0);
+                (0..).zip(rows).map(row).collect::<Vec<_>>()
+            };
+            let by_rows = |moved: &[NodeId]| {
+                let mounter = surface.mounter.borrow();
+                BarsInSight::new(&mounter.views)
+                    .off_in_rows(moved, |_, _| {})
+                    .is_some()
+            };
+            assert!(by_rows(&rows) && by_rows(&[11]), "rows of one list");
+            assert!(!by_rows(&[10, 23]) && !by_rows(&[2]), "not such rows");
+            batch(moved(0.0, 0.0));
+            assert_eq!(check("down")[2], (0.0, 0.0));
+            batch(moved(0.0, 8.0));
+            assert_eq!(
+                check("cut at the bottom").map(|at| at.1),
+                [0.0, 0.0, -8.0, 0.0]
+            );
+            batch(moved(50.0, 0.0));
+            assert_eq!(check("to the right")[3], (-50.0, 0.0));
+            batch(rows.map(|row| style(row, false, 2.0)).to_vec());
+            check("scaled");
+            batch(moved(20.0, 20.0));
+            check("scaled and moved");
+            // Not rows of one list any more: the list moves with them.
+            let mut items = moved(10.0, 25.0);
+            items.push(frame(2, 0.0, 0.0, 300.0, 90.0));
+            batch(items);
+            check("with the list");
+            // Two of them alone, one of them twice.
+            batch(vec![
+                frame(10, 0.0, 70.0, 390.0, 40.0),
+                frame(20, 0.0, 60.0, 390.0, 40.0),
+                frame(10, 0.0, 65.0, 390.0, 40.0),
+            ]);
+            check("two of them");
+            // Row 10 clips and moves its scroll view, which moves alone.
+            batch(vec![
+                style(10, true, 1.0),
+                frame(11, 30.0, 10.0, 390.0, 40.0),
+            ]);
+            check("in a row that clips");
+            // The list itself moves: all under it are looked for.
+            batch(vec![frame(2, 10.0, 5.0, 350.0, 80.0)]);
+            check("the list alone");
+            // Turned, where only the whole way up counts.
+            let mut transform = Transform::IDENTITY;
+            let _ = transform.push(TransformKind::Rotate, 90.0);
+            let turned = ViewStyle {
+                overflow_hidden: true,
+                transform,
+                ..ViewStyle::default()
+            };
+            let mut items = moved(0.0, 3.0);
+            items.insert(
+                0,
+                MountItem::ViewStyle {
+                    id: 2,
+                    style: Box::new(turned),
+                },
+            );
+            batch(items);
+            check("turned");
+            batch(moved(4.0, 1.0));
+            check("moved while turned");
+            // A move that rounding alone would call one leaves the bar alone.
+            let shift = || view(11).state().scroll.as_ref().unwrap().bar_shift;
+            view(11).state_mut().scroll.as_mut().unwrap().bar_shift.y.0 += 0.005;
+            let nudged = shift();
+            pin_bars_under(&surface, &[10]);
+            assert_eq!(shift(), nudged);
+        });
     }
 }

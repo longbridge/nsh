@@ -34,9 +34,69 @@ pub fn add_rounded(path: &CGMutablePath, rect: CGRect, radii: CornerRadii, rever
     add_outline(path, rect, corners, radii.continuous, reverse);
 }
 
+/// The area between the outer edge of `rect` (corners `radii`) and the inner
+/// edge of borders `[top, right, bottom, left]` wide. Inner corners are
+/// elliptical where the adjacent sides differ.
+///
+/// The inner edge runs the other way round: the two lie on each other along a
+/// side without width, and Core Animation draws a line between edges that run
+/// alike as soon as they are off the pixel grid.
+pub fn ring(rect: CGRect, radii: CornerRadii, widths: [CGFloat; 4]) -> CFRetained<CGMutablePath> {
+    let path = rounded(rect, radii);
+    let [top, right, bottom, left] = widths;
+    let inner = CGRect::new(
+        CGPoint::new(rect.origin.x + left, rect.origin.y + top),
+        CGSize::new(
+            rect.size.width - left - right,
+            rect.size.height - top - bottom,
+        ),
+    );
+    if inner.size.width <= 0.0 || inner.size.height <= 0.0 {
+        return path;
+    }
+    let [tl, tr, br, bl] = radii.to_array().map(|r| r.0 as CGFloat);
+    // (horizontal, vertical) radii of each inner corner.
+    let corner = |r: CGFloat, h: CGFloat, v: CGFloat| ((r - h).max(0.0), (r - v).max(0.0));
+    let corners = [
+        corner(tl, left, top),
+        corner(tr, right, top),
+        corner(br, right, bottom),
+        corner(bl, left, bottom),
+    ];
+    add_outline(&path, inner, corners, radii.continuous, true);
+    path
+}
+
+/// The area of [`ring`] for square corners, as one bar along each side with a
+/// width: less to build and to draw. Core Animation cannot move bars to a ring
+/// or to more of them (`animated_path`), so they are for a border whose path
+/// it does not animate.
+pub fn bars(rect: CGRect, widths: [CGFloat; 4]) -> CFRetained<CGMutablePath> {
+    let path = CGMutablePath::new();
+    let bar = |x, y, width, height| {
+        if width > 0.0 && height > 0.0 {
+            let bar = CGRect::new(CGPoint::new(x, y), CGSize::new(width, height));
+            // SAFETY: a valid mutable path and a null transform.
+            unsafe { CGMutablePath::add_rect(Some(&path), std::ptr::null(), bar) };
+        }
+    };
+    let (CGPoint { x, y }, CGSize { width, height }) = (rect.origin, rect.size);
+    let [top, right, bottom, left] = widths;
+    let between = height - top - bottom;
+    if between <= 0.0 || width - left - right <= 0.0 {
+        bar(x, y, width, height);
+    } else {
+        bar(x, y, width, top);
+        bar(x, y + height - bottom, width, bottom);
+        bar(x, y + top, left, between);
+        bar(x + width - right, y + top, right, between);
+    }
+    path
+}
+
 /// Adds `nsh_core::shape::rounded_rect` to `path`: `rect` with elliptical
 /// `corners` (horizontal and vertical radii, clockwise from the top left).
-pub fn add_outline(
+fn add_outline(
     path: &CGMutablePath,
     rect: CGRect,
     corners: [(CGFloat, CGFloat); 4],
@@ -155,24 +215,71 @@ fn add(path: &CGMutablePath, segment: Segment) {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::c_void, ptr::NonNull};
-
     use nsh_core::geometry::px;
-    use objc2_core_graphics::{CGPath, CGPathElement, CGPathElementType};
+    use objc2_core_graphics::{CGPath, CGPathElementType};
 
     use super::*;
+    use crate::animated_path::elements;
+
+    /// The area `path` runs around clockwise, less what it runs around the
+    /// other way, with curves as straight lines.
+    fn area(path: &CGPath) -> f64 {
+        let (mut start, mut at, mut sum) = (CGPoint::ZERO, CGPoint::ZERO, 0.0);
+        for element in elements(path) {
+            let to = match element.kind {
+                CGPathElementType::CloseSubpath => start,
+                _ => element.points[2],
+            };
+            if element.kind == CGPathElementType::MoveToPoint {
+                start = to;
+            } else {
+                sum += (at.x * to.y - to.x * at.y) / 2.0;
+            }
+            at = to;
+        }
+        sum
+    }
+
+    /// The edges undo each other where they lie on each other: along a side
+    /// without width, and around the corners next to it.
+    #[test]
+    fn the_inner_edge_of_a_ring_runs_against_the_outer_one() {
+        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 40.0));
+        for (widths, radius, expected) in [
+            ([0.0, 0.0, 4.0, 0.0], 0.0, 400.0),
+            ([0.0, 1.0, 0.0, 1.0], 0.0, 80.0),
+            ([1.0, 2.0, 3.0, 4.0], 0.0, 616.0),
+            ([0.0, 0.0, 4.0, 0.0], 10.0, 360.0),
+        ] {
+            let ring = ring(rect, CornerRadii::all(px(radius)), widths);
+            assert_eq!(area(&ring), expected, "{widths:?}, corners {radius}");
+        }
+    }
+
+    #[test]
+    fn the_bars_of_a_square_border_cover_what_its_ring_does() {
+        let rect = CGRect::new(CGPoint::new(3.0, 5.0), CGSize::new(100.0, 40.0));
+        for widths in [
+            [0.0, 0.0, 4.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [1.0, 2.0, 3.0, 4.0],
+            // It fills the box.
+            [30.0, 0.0, 30.0, 0.0],
+        ] {
+            let (bars, ring) = (
+                bars(rect, widths),
+                ring(rect, CornerRadii::default(), widths),
+            );
+            assert_eq!(area(&bars), area(&ring), "{widths:?}");
+        }
+        // Core Animation gets the bar alone, not the box around it.
+        let line = CGPath::path_bounding_box(Some(&bars(rect, [0.0, 0.0, 4.0, 0.0])));
+        let expected = CGRect::new(CGPoint::new(3.0, 41.0), CGSize::new(100.0, 4.0));
+        assert_eq!(line, expected);
+    }
 
     fn kinds(path: &CGPath) -> Vec<CGPathElementType> {
-        unsafe extern "C-unwind" fn visit(info: *mut c_void, element: NonNull<CGPathElement>) {
-            // SAFETY: `info` is the vector below, and the element is valid.
-            unsafe {
-                (*info.cast::<Vec<CGPathElementType>>()).push(element.as_ref().r#type);
-            }
-        }
-        let mut kinds = Vec::new();
-        // SAFETY: `visit` uses the vector only during the call.
-        unsafe { CGPath::apply(Some(path), (&raw mut kinds).cast(), Some(visit)) };
-        kinds
+        elements(path).iter().map(|e| e.kind).collect()
     }
 
     #[test]

@@ -16,6 +16,9 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    development hosts, and the embedded `nsh.aar` SDK; libraries and `nsh.json` are prevented from declaring it).
 2. `nsh update-manifest` writes `latest.json` and `latest.json.sig` for one version's archives and APKs; with `--previous`,
    a zstd patch per desktop platform from the previous version (`Asset::deltas`, `nsh_updater::delta`).
+   An APK's `versionName`, read from its compiled manifest without the Android SDK (`nsh-cli`'s `apk_version.rs`), must
+   be the version offered: another semver version is an error, an unreadable one, a label that is not semver or
+   other build metadata only (`1.3.0+free`) a warning.
 3. `checkForUpdate` reads the asset, gets the manifest, checks the signature, the id and that the version is newer.
    On Android `nsh_updater::platform()` remains `"android"`, while `Config::check` tries `android-<arch>`
    (`android-aarch64`, `android-arm`, `android-x86_64`) before falling back to `"android"`.
@@ -42,8 +45,9 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    (`updater/abort.rs`) rejects at once with `AbortError` and lets the blocking transfer stop at its next chunk, retry
    wait or stall timeout, deleting its `.part` files; the next download waits for that transfer to end first.
 5. `installAndRestart`:
-   - On desktop, unpacks next to the app (at most 8 GiB, and 1,000,000 parts in the paths of its entries and 64 in one, `install::LIMITS`; permissions kept, but no
-     set-user-ID, set-group-ID or sticky bit; symbolic links are made last, so an archive with an entry behind one is refused), checks the new app, swaps it in (or, on Windows when Restart
+   - On desktop, checks the download against the manifest's size and SHA-256 again (a patched `.tar` against the
+     patch's `result`), then unpacks that same open file next to the app (at most 8 GiB, and 1,000,000 parts in the paths of its entries and 64 in one, `install::LIMITS`; permissions kept, but no
+     set-user-ID, set-group-ID or sticky bit; symbolic links are made last, so an archive with an entry behind one is refused), checks the new app (on macOS a `.app` is replaced only by a `.app` with a valid signature), swaps it in (or, on Windows when Restart
      Manager confirms that only this process holds an open-file lock blocking the swap, finishes the rolled-back stage at `run_at_exit`
      once the app's windows and media engines have closed; locks held by another process or of unknown ownership reject
      immediately with the holding process names when known), then restarts the app as
@@ -224,7 +228,9 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
 - **Restarting** is `Application.restart()`'s path, the one way an NSH app starts again: the app quits as the user's
   quit does (storage written, windows closed), and the new version starts only after this process has exited, so the
   two never run side by side. Everything that can refuse the new app (its id, its executable, its signature) is
-  checked before the swap; after it the app is the new one, whether or not it starts.
+  checked before the swap; after it the app is the new one, whether or not it starts. The updater's own restart
+  (`restart_for_updater`, `Action::UpdaterRestart`) needs no `application` capability, as the module needs none: the core
+  lets that one command past the check, and the app's `Application.restart()` still needs the capability.
 - **Restarting in place** is `restartToPackage` on iOS and Android, where no app can start itself again. The view runs
   its launcher once more in the same process, and what the desktops get from one process ending before the next starts
   comes from the order:

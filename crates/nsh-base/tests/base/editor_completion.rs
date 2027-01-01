@@ -1278,7 +1278,8 @@ fn linked_placeholders_are_selected_and_edited_together() {
     });
     typed_at_end(&mut app, ".");
     app.press_key("enter").unwrap();
-    see(&mut app, "Selected 0:3-0:7 0:12-0:16");
+    // The first linked placeholder is primary, so the event lists it last.
+    see(&mut app, "Selected 0:12-0:16 0:3-0:7");
     typed(&mut app, "x");
     see(&mut app, &value("x .x and x"));
 }
@@ -1408,7 +1409,7 @@ fn linked_snippet_choices_replace_and_undo_in_one_step() {
     typed_at_end(&mut app, ".");
     app.press_key("enter").unwrap();
     see(&mut app, &value("x .let a = 1;  b = 2; ok"));
-    see(&mut app, "Selected 0:3-0:6 0:14");
+    see(&mut app, "Selected 0:14 0:3-0:6");
     see(&mut app, "const");
     app.press_key("down").unwrap();
     app.press_key("enter").unwrap();
@@ -1417,7 +1418,7 @@ fn linked_snippet_choices_replace_and_undo_in_one_step() {
     gone(&mut app, "const");
     app.press_key("ctrl+z").unwrap();
     see(&mut app, &value("x .let a = 1;  b = 2; ok"));
-    see(&mut app, "Selected 0:3-0:6 0:14");
+    see(&mut app, "Selected 0:14 0:3-0:6");
     app.press_key("tab").unwrap();
     see(&mut app, "Selected 0:22-0:24");
 }
@@ -1539,7 +1540,7 @@ fn unmatched_snippet_choice_highlights_nothing_and_tab_preserves_text() {
     typed_at_end(&mut app, ".");
     app.press_key("enter").unwrap();
     see(&mut app, &value("x .a b end"));
-    see(&mut app, "Selected 0:3-0:4 0:5-0:6");
+    see(&mut app, "Selected 0:5-0:6 0:3-0:4");
     see(&mut app, "c");
     app.press_key("tab").unwrap();
     see(&mut app, &value("x .a b end"));
@@ -1917,6 +1918,43 @@ fn typing_while_an_incomplete_completion_is_in_flight_re_requests_on_answer() {
     app.press("id:answer-empty-incomplete").unwrap();
     see(&mut app, "Request 3 [pri] character at 4 from 1");
     see(&mut app, "Requests 3");
+}
+
+#[test]
+fn explicit_completion_range_only_grows_by_the_typing_at_its_own_caret() {
+    let mut item = EditorCompletionItem::new("print");
+    item.range = Some(first_line(0, 1));
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("x, x;")
+    });
+    typed(&mut app, "");
+    app.press_key("ctrl+home").unwrap();
+    app.press_key("mod+shift+l").unwrap();
+    typed(&mut app, "p");
+    see(&mut app, "Request 1 [p] typing at 1 from 0");
+    typed(&mut app, "r");
+    see(&mut app, &value("pr, pr;"));
+    see(&mut app, "Requests 1");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("print, print;"));
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &value("pr, pr;"));
+}
+
+#[test]
+fn explicit_completion_range_without_extra_edits_still_clamps_utf16_columns() {
+    let mut item = EditorCompletionItem::new("print");
+    item.range = Some(first_line(99, 2));
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("😀")
+    });
+    typed_at_end(&mut app, "p");
+    see(&mut app, "print");
+    typed(&mut app, "r");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("😀print"));
 }
 
 #[test]

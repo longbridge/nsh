@@ -19,10 +19,11 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use super::{Core, Kind};
+use super::{Core, Key, Kind, NO_KEY, resize_anchor::ResizeAnchor};
 use crate::{
     animation::{self, AnimationOp, AnimationProp, MathOp, Operand},
     canvas::{CanvasOp, Drawing, Num},
+    desktop::{DesktopCommand, TitleBarOptions, WindowEvent},
     effects::{BoxShadow, Effects, Filter, Gradient, GradientKind, GradientSize},
     geometry::{AbsoluteLength, Bounds, DefiniteLength, Edges, Points},
     mount::{InputConfig, MountItem, ScreenConfig, ScrollBehavior},
@@ -41,6 +42,9 @@ pub(super) struct UiScaleState {
     node: Option<animation::NodeId>,
     /// An app's node -> the node bound in its place.
     proxies: FxHashMap<animation::NodeId, animation::NodeId>,
+    /// What the scroll views keep through the changes since the last layout
+    /// ([`Core::keep_scrolled`]). `None` without a change.
+    pub(super) kept: Option<Vec<ResizeAnchor>>,
 }
 
 impl<M: TextEngine> Core<M> {
@@ -71,7 +75,7 @@ impl<M: TextEngine> Core<M> {
         if scale == self.ui_scale {
             return;
         }
-        self.ui_scale = scale;
+        let before = std::mem::replace(&mut self.ui_scale, scale);
         self.text_engine.set_scale(scale);
         self.mount
             .push(MountItem::Animation(AnimationOp::SetInputScale { scale }));
@@ -81,8 +85,10 @@ impl<M: TextEngine> Core<M> {
                 value: scale,
             }));
         }
+        // First: a remount forgets where the views are.
+        self.keep_scrolled(before / scale);
         self.remount();
-        self.keep_scrolled();
+        self.resend_window_lengths();
     }
 
     /// The UI scale ([`Core::set_ui_scale`]).
@@ -90,28 +96,85 @@ impl<M: TextEngine> Core<M> {
         self.ui_scale
     }
 
-    /// Scroll views keep their offsets in the app's points across a change
-    /// of the scale: the content at their start stays there. Lists that
-    /// follow a target of a scroll command find it again themselves.
-    fn keep_scrolled(&mut self) {
-        let scrolled: Vec<(NodeId, (f32, f32))> = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.created && n.kind == Kind::Scroll)
-            .filter(|(_, n)| !n.list.as_ref().is_some_and(|l| l.pinned()))
-            .filter_map(|(_, n)| Some((n.id, n.scroll.as_ref()?.offset)))
-            .filter(|&(_, (x, y))| x != 0.0 || y != 0.0)
-            .collect();
-        for (id, (x, y)) in scrolled {
-            self.commands.push((
-                id,
-                Command::ScrollTo {
-                    x: Points(x),
-                    y: Points(y),
-                    animated: false,
-                },
-            ));
+    /// Scroll views keep the content at their start there across a change of
+    /// the scale. The platform's stay where they were in its own points, so
+    /// they get their offset in the app's with the next layout, which moves
+    /// it by what wrapped again above that content
+    /// ([`Core::keep_resize_anchors`]). A list does so with its own layout
+    /// (`ListState::rescale`). The app's own scroll commands of the turn
+    /// come after, and win.
+    ///
+    /// An offset further before the content's start than the app's own
+    /// `contentInset` is one into the platform's inset (on iOS a view under
+    /// a large title rests at minus the bar's height), which the scale does
+    /// not change: that part keeps its place on the screen, `rescale` (the
+    /// scale before over the new one) times as many of the app's points.
+    fn keep_scrolled(&mut self, rescale: f32) {
+        let at = |offset: f32, lead: Points| match offset + lead.0 {
+            beyond if beyond < 0.0 => beyond * rescale - lead.0,
+            _ => offset,
+        };
+        let mut lists = Vec::new();
+        let first = self.ui_scaled.kept.is_none();
+        let mut kept = self.ui_scaled.kept.take().unwrap_or_default();
+        for k in &mut kept {
+            if let Some(scroll) = self.kept_scroll(k) {
+                let inset = scroll.behavior.content_inset;
+                k.offset = (at(k.offset.0, inset.left), at(k.offset.1, inset.top));
+            }
         }
+        // Both go in the order of the nodes.
+        let mut next = 0;
+        for (key, n) in self.nodes.iter() {
+            let Some(scroll) = n.scroll.as_deref().filter(|_| n.created) else {
+                continue;
+            };
+            if n.list.is_some() {
+                lists.push(key as Key);
+                continue;
+            }
+            let (x, y) = scroll.offset;
+            if x == 0.0 && y == 0.0 {
+                continue;
+            }
+            let key = key as Key;
+            if !first {
+                next += kept[next..].iter().take_while(|k| k.view < key).count();
+                if kept.get(next).is_some_and(|k| k.view == key) {
+                    continue;
+                }
+            }
+            let inset = scroll.behavior.content_inset;
+            let offset = (at(x, inset.left), at(y, inset.top));
+            // An earlier change of this turn forgot where the views are, and
+            // where a view zoomed by a pinch is in its content is not where
+            // that shows.
+            let anchor = match first && n.kind == Kind::Scroll && scroll.zoom == 1.0 {
+                true => self.resize_anchor(key, n, scroll),
+                false => None,
+            };
+            let anchor = match anchor {
+                Some((anchor, at)) => (anchor, self.nodes[anchor as usize].id, at),
+                None => (NO_KEY, 0, 0.0),
+            };
+            let noted = ResizeAnchor::rescaled(key, n, scroll, offset, anchor);
+            match first {
+                true => kept.push(noted),
+                false => kept.insert(next, noted),
+            }
+        }
+        for key in lists {
+            let n = &mut self.nodes[key as usize];
+            if let (Some(scroll), Some(list)) = (&mut n.scroll, &mut n.list) {
+                // Kept here too: the platform reports nothing where it does
+                // not move.
+                let inset = scroll.behavior.content_inset;
+                let (x, y) = scroll.offset;
+                scroll.offset = (at(x, inset.left), at(y, inset.top));
+                list.rescale(|offset, lead| at(offset, Points(lead)));
+            }
+        }
+        self.ui_scaled.kept = Some(kept);
     }
 
     /// Converts the batch about to leave the core to the platform's points
@@ -240,6 +303,17 @@ fn line(width: Points, s: f32, ratio: f32) -> Points {
 }
 
 /// `frame` times `s`, its edges on device pixels.
+/// The frame the platform gets for `frame` (the app's points) at the UI scale
+/// `s`, on a screen of `ratio` device pixels per point
+/// ([`Core::scale_mount`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn platform_frame(of: Bounds<Points>, s: f32, ratio: f32) -> Bounds<Points> {
+    if s == 1.0 {
+        return of;
+    }
+    frame(of, s, if ratio > 0.0 { ratio } else { s })
+}
+
 fn frame(frame: Bounds<Points>, s: f32, ratio: f32) -> Bounds<Points> {
     let left = aligned(frame.origin.x, s, ratio);
     let top = aligned(frame.origin.y, s, ratio);
@@ -459,14 +533,28 @@ fn command(command: &mut Command, s: f32) {
         Command::ScrollToIndex { view_offset, .. } => *view_offset *= s,
         Command::ZoomTo { center, .. } => *center = center.map(|c| c * s),
         Command::OpenEditMenu { bounds, .. } => *bounds *= s,
-        Command::Desktop(desktop) => {
-            // Window commands stay in the screen's points; a popup menu's
-            // anchor is in the surface's root coordinates.
-            if let crate::desktop::DesktopCommand::PopupMenu { at, .. } = desktop.as_mut() {
-                *at = at.map(|p| p * s);
-            }
-        }
+        Command::Desktop(desktop) => desktop_command(desktop, s),
         // The rest carry no lengths of the surface.
+        _ => {}
+    }
+}
+
+/// Converts what a window command measures of the surface: a popup menu's
+/// anchor, the bar the app draws in place of the title bar. The window's
+/// own frame (its bounds, its smallest and largest size, the size it fits
+/// to its content, [`Core::fit_window`]) is in the screen's points, as the
+/// displays are.
+pub(super) fn desktop_command(command: &mut DesktopCommand, s: f32) {
+    let bar = |bar: &mut Option<TitleBarOptions>| {
+        if let Some(bar) = bar {
+            bar.height = bar.height.map(|h| h * s);
+            bar.controls_offset = bar.controls_offset.map(|p| p * s);
+        }
+    };
+    match command {
+        DesktopCommand::PopupMenu { at, .. } => *at = at.map(|p| p * s),
+        DesktopCommand::OpenWindow(open) => bar(&mut open.options.attributes.title_bar),
+        DesktopCommand::SetAttributes(attributes) => bar(&mut attributes.title_bar),
         _ => {}
     }
 }
@@ -630,6 +718,13 @@ impl crate::ops::EventPayload {
                 point(&mut drag.position);
                 drag.size = drag.size / scale;
             }
+            // The room the window's buttons take in the app's own bar; the
+            // window's state is in the screen's points.
+            P::Window(event) => {
+                if let WindowEvent::TitleBar(area) = event.as_mut() {
+                    *area = area.map(|e| *e / scale);
+                }
+            }
             // Made by the core, in the app's points already.
             P::Layout(_) | P::TextLayout(_) => {}
             P::None
@@ -642,7 +737,6 @@ impl crate::ops::EventPayload {
             | P::Paste(_)
             | P::Picked { .. }
             | P::Audio { .. }
-            | P::Window(_)
             | P::FileRequest { .. }
             | P::CanvasImage { .. }
             | P::Native { .. }

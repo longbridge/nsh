@@ -18,8 +18,10 @@ on:
       - "crates/nsh-engine/**"
       - "crates/nsh-gpu/**"
       - "crates/nsh-i18n/**"
+      - "crates/nsh-intl/**"
       - "crates/nsh-js/**"
       - "crates/nsh-macros/**"
+      - "crates/nsh-nshs/**"
       - "crates/nsh-base/**"
       - "crates/nsh-package/**"
       - "crates/nsh-updater/**"
@@ -43,6 +45,7 @@ on:
       - "tests/compat/rust/generic-maps/**"
       - "tests/compat/rust/tagged-enum/**"
       - "tests/web/by-name/**"
+      - "tests/web/media-hosts/**"
       - "tests/web/random/**"
       - "tests/web/set-shader/**"
       - "tests/web/tree/**"
@@ -146,6 +149,11 @@ jobs:
       - name: Check macOS without optional features
         if: runner.os == 'macOS'
         run: cargo clippy -p nsh-macos-app --locked --no-default-features --features js -- -D warnings
+      # `cargo xtask dist` builds the release runners with `link-gates`, where
+      # shaders and GPU views go through nsh-engine's `shader_gates`: a method
+      # missing there compiles everywhere else and fails the release.
+      - name: Check the release runner
+        run: cargo check -p ${{ runner.os == 'macOS' && 'nsh-macos-app' || runner.os == 'Windows' && 'nsh-windows-app' || 'nsh-linux-app' }} --features link-gates --locked
       # nsh-platform-apple's C with the iOS SDK: iOS's clippy runs on Linux and
       # compiles no C.
       - name: Check the Apple backends' C for iOS
@@ -272,6 +280,11 @@ jobs:
           ./target/debug/nsh package tests/web/web-view-hosts --target web -o target/web-view-hosts-web
           CHROME=google-chrome NSH_WEB_VIEW_HOSTS_SITE="target/web-view-hosts-web/Web View Hosts" \
             node --test crates/nsh-platform-web/web/web-view-hosts-browser.test.mjs
+      - name: Publish an app whose images and videos come from the hosts nsh.json lists
+        run: |
+          ./target/debug/nsh package tests/web/media-hosts --target web -o target/media-hosts-web
+          CHROME=google-chrome NSH_MEDIA_HOSTS_SITE="target/media-hosts-web/Media Hosts" \
+            node --test crates/nsh-platform-web/web/media-hosts-browser.test.mjs
       - name: Test the Rust app and check that it builds no JS engine, bundler or WebKitGTK
         run: |
           # `nsh` describes the app's crates with the generated `describe`
@@ -281,7 +294,8 @@ jobs:
           # (the hack), which adds QuickJS to `describe` on purpose, and runs
           # the TypeScript tests (`examples/gallery-rs/*.test.tsx`) in the
           # test runner (QuickJS, source maps) on entries `nsh` builds: no
-          # bundler or parser. Neither builds what only the hosts need: the
+          # bundler. Its parser, Oxc, is there for nshs alone (`nsh test
+          # --nshs`). Neither builds what only the hosts need: the
           # app's crate uses `nsh-platform-linux`, whose web views (WebKitGTK,
           # not installed here) the Linux host turns on.
           # `nsh check` writes its workspace to `.nsh/rust-describe`, `nsh
@@ -301,8 +315,16 @@ jobs:
           }
           ./target/debug/nsh check examples/gallery-rs
           check describe '(rquickjs|quickjs-jit|nsh-js|nsh-bundler|rolldown|oxc)([ _-]|$)' "a JS engine or the bundler"
+          # Nor does Cargo resolve them for the workspace `nsh package` builds
+          # the app's runners in (the same one). The lock ends with the
+          # patches it left unused, which name them.
+          if sed '/^\[\[patch.unused\]\]/,$d' examples/gallery-rs/.nsh/rust-describe/Cargo.lock |
+            grep -E '^name = "(rquickjs|quickjs-jit|nsh-js|nsh-bundler)'; then
+            echo "The Rust app's package workspace unexpectedly resolves a JS engine or the bundler"
+            exit 1
+          fi
           ./target/debug/nsh test examples/gallery-rs
-          check test '(nsh-bundler|rolldown|oxc_parser)([ _-]|$)' "the bundler"
+          check test '(nsh-bundler|rolldown)([ _-]|$)' "the bundler"
           for program in describe test; do
             check "$program" '(webkit6|soup3|javascriptcore6)([ _-]|$)' "WebKitGTK"
           done
@@ -324,9 +346,10 @@ jobs:
       # The smoke set (`examples/gallery/tests/smoke.test.tsx`: typing, the
       # focus a press gives, the keymap's shortcuts; and
       # `crates/nsh-testing/tests/testing/clock-navigation`: a wait's clock
-      # step runs the engine on the page) in Chrome on pull requests that
-      # touch the web backend, the components or the test runner; the full
-      # set below runs on main.
+      # step runs the engine on the page; and `hover-at-end` beside it: a
+      # press keeps the mouse on a row at a list's end) in Chrome on pull
+      # requests that touch the web backend, the components or the test
+      # runner; the full set below runs on main.
       - name: Check whether the web smoke set applies
         if: github.event_name == 'pull_request'
         id: web-smoke
@@ -342,6 +365,7 @@ jobs:
         run: |
           ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target web
           ./target/debug/nsh test crates/nsh-testing/tests/testing/clock-navigation --target web
+          ./target/debug/nsh test crates/nsh-testing/tests/testing/hover-at-end --target web
       - name: Install the wasm-bindgen CLI
         run: |
           # rust-exports registers a GPU view renderer, so its web runtime

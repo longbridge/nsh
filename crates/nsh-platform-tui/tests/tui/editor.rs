@@ -12,7 +12,12 @@ use nsh_base::{
     rich_editor::view::{RichEditorChange, rich_editor},
     terminal,
 };
-use nsh_core::{keymap::When, prelude::*};
+use nsh_core::{
+    desktop::MenuRole,
+    element::desktop::{MenuItem, set_application_menu},
+    keymap::When,
+    prelude::*,
+};
 use nsh_platform_tui::{App, AppView, CursorStyle, Handled, Input, Modifiers, Root};
 use ratatui_core::{
     backend::{Backend, TestBackend},
@@ -100,6 +105,17 @@ fn shift(name: &str) -> Input {
         key: name.into(),
         modifiers: Modifiers {
             shift: true,
+            ..Default::default()
+        },
+        release: false,
+    }
+}
+
+fn ctrl(name: &str) -> Input {
+    Input::Key {
+        key: name.into(),
+        modifiers: Modifiers {
+            ctrl: true,
             ..Default::default()
         },
         release: false,
@@ -392,6 +408,59 @@ fn tab_enters_a_rich_editor_and_typing_changes_its_document() {
     assert_eq!(view.handle(key("Q")), Handled::Yes);
     draw_until(&mut view, &mut terminal, &rx, "changes 1");
     draw_until(&mut view, &mut terminal, &rx, "Q");
+}
+
+/// [`RichTyped`] in an app with a menu.
+#[component]
+fn RichWithMenu() -> impl IntoElement {
+    let chosen = signal("none");
+    set_application_menu(vec![MenuItem::submenu(
+        "File",
+        [
+            MenuItem::new("Save")
+                .shortcut("mod+s")
+                .on_select(move || chosen.set("Save")),
+            MenuItem::role(MenuRole::Quit).shortcut("mod+g"),
+        ],
+    )]);
+    view()
+        .flex_1()
+        .child(text(move || format!("chose {}", chosen.get())))
+        .child(RichTyped::element(()))
+}
+
+/// The editor binds every key with Control. In a macOS terminal without
+/// Command, as [`surface`]'s, Control stands in for it.
+#[test]
+fn control_is_a_rich_editors_shortcut_or_else_the_application_menus() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(48, 12)).unwrap();
+    view.load(App::Rust(Root::new::<RichWithMenu>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "chose none");
+    tab_until(&mut view, &mut terminal, &rx, "focus yes");
+    assert_eq!(view.handle(key("Q")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "changes 1");
+    // Bold, for the selected text.
+    assert_eq!(view.handle(shift("Home")), Handled::Yes);
+    assert_eq!(view.handle(ctrl("b")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "changes 2");
+    // The menu has no Close for Ctrl+W, as macOS's own menu bar would.
+    assert_eq!(view.handle(ctrl("w")), Handled::Yes);
+    assert_eq!(view.handle(ctrl("s")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "chose Save");
+    draw_until(&mut view, &mut terminal, &rx, "changes 2");
+    assert!(!view.exit_requested());
+    // The Quit role ends the app.
+    assert_eq!(view.handle(ctrl("g")), Handled::Yes);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !view.exit_requested() {
+        assert!(Instant::now() < deadline, "the app goes on");
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+        let _ = rx.recv_timeout(Duration::from_millis(50));
+    }
 }
 
 #[component]
@@ -698,7 +767,9 @@ fn TerminalBetween() -> impl IntoElement {
         .child(stop("Before", focused))
         .child(
             terminal()
-                .on_data(move |data: &SharedString| sent.update(|s| s.push_str(data)))
+                .on_data(move |data: &SharedString| {
+                    sent.update(|s| s.push_str(&data.replace('\r', "|").replace('\u{7f}', "<")));
+                })
                 .h(px(64.0)),
         )
         .child(stop("After", focused))
@@ -718,4 +789,81 @@ fn one_tab_goes_from_the_control_before_a_terminal_into_its_input() {
     assert_eq!(view.handle(key("l")), Handled::Yes);
     assert_eq!(view.handle(key("s")), Handled::Yes);
     draw_until(&mut view, &mut terminal, &rx, "sent ls");
+}
+
+/// The line is out of the input before the next key: that is the
+/// program's as typed, whatever the line was.
+#[test]
+fn the_first_key_after_a_line_reaches_the_terminals_program() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(48, 12)).unwrap();
+    view.load(App::Rust(Root::new::<TerminalBetween>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "focus none");
+    assert_eq!(tab_until(&mut view, &mut terminal, &rx, "focus Before"), 1);
+    assert_eq!(view.handle(key("Tab")), Handled::Yes);
+    // `l` starts the line before it, `s` ends it and `p` is not in it.
+    let mut sent = String::new();
+    for typed in ["l", "s", "Enter", "l", "s", "Enter", "s", "Enter", "p"] {
+        assert_eq!(view.handle(key(typed)), Handled::Yes);
+        sent.push_str(if typed == "Enter" { "|" } else { typed });
+        draw_until(&mut view, &mut terminal, &rx, &format!("sent {sent}"));
+        // The emptying lands with the next frames.
+        for _ in 0..3 {
+            let _ = rx.recv_timeout(Duration::from_millis(20));
+            view.draw_terminal(&mut terminal).unwrap();
+        }
+    }
+    let row: String = (0..48)
+        .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert!(row.trim_end().ends_with("sent ls|ls|s|p"), "{row:?}");
+}
+
+/// A read-only editor reporting its focus and its caret's column.
+#[component]
+fn ReadonlyCaret() -> impl IntoElement {
+    let focused = signal("no");
+    let column = signal(0);
+    view()
+        .flex_1()
+        .child(text(move || {
+            format!("focus {} column {}", focused.get(), column.get())
+        }))
+        .child(
+            editor()
+                .default_value(SharedString::from(TEXT))
+                .read_only(true)
+                .on_focus(move |_: &()| focused.set("yes"))
+                .on_selection_change(move |s: &Vec<nsh_base::editor::EditorSelection>| {
+                    column.set(s[0].head.column);
+                })
+                .flex_1(),
+        )
+}
+
+#[test]
+fn ctrl_f_and_ctrl_b_move_the_caret_of_a_read_only_editor() {
+    let ctrl = |name: &str| Input::Key {
+        key: name.into(),
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        release: false,
+    };
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(48, 12)).unwrap();
+    view.load(App::Rust(Root::new::<ReadonlyCaret>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "let total = 42;");
+    tab_until(&mut view, &mut terminal, &rx, "focus yes column 0");
+    // The editor binds them on macOS; elsewhere they reach it as the arrows
+    // they stand for, which its sink must not take for itself.
+    assert_eq!(view.handle(ctrl("f")), Handled::Yes);
+    assert_eq!(view.handle(ctrl("f")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "column 2");
+    assert_eq!(view.handle(ctrl("b")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "column 1");
+    assert_eq!(view.handle(key("Q")), Handled::Ignored);
 }

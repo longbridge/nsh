@@ -53,12 +53,18 @@ pub(super) struct Nesting {
     /// Whether elements may refer to each other in a cycle. usvg cuts those,
     /// some of them only once they are [`MAX_NESTED`] deep.
     pub(super) cyclic: bool,
+    /// Whether a `<use>` copies an element, of which usvg may make any number.
+    pub(super) uses: bool,
 }
 
 impl Nesting {
-    /// None for a document with more references than [`MAX_LINKS`].
-    pub(super) fn of(doc: &Document<'_>) -> Option<Self> {
-        let sheets = Sheets::of(doc);
+    /// None for a document with more references than [`MAX_LINKS`]. `has_sheets` is
+    /// false for one that is known to have no stylesheet.
+    pub(super) fn of(doc: &Document<'_>, has_sheets: bool) -> Option<Self> {
+        let sheets = match has_sheets {
+            true => Sheets::of(doc),
+            false => Sheets::default(),
+        };
         let nesting = Self::within(doc, &sheets, None)?;
         let length: usize = sheets.texts.iter().map(|text| text.len()).sum();
         // Reading the rules takes the stack of a selector.
@@ -102,6 +108,31 @@ impl Nesting {
         let mut nesting = graph.nesting();
         nesting.levels += sheets.levels;
         Some(nesting)
+    }
+}
+
+/// How deep the elements of a document are in each other.
+pub(super) struct Copies {
+    /// See [`Nesting`].
+    pub(super) levels: u64,
+    pub(super) cyclic: bool,
+    /// Those with the copies of `<use>`, but not what a resource holds.
+    pub(super) depth: u64,
+}
+
+impl Copies {
+    /// None for a document with more references than [`MAX_LINKS`].
+    pub(super) fn of(doc: &Document<'_>) -> Option<Self> {
+        let sheets = Sheets::of(doc);
+        let mut graph = Graph::default();
+        graph.add_references(doc, &sheets, None)?;
+        graph.add_elements(doc)?;
+        let Nesting { levels, cyclic, .. } = graph.nesting();
+        Some(Self {
+            levels,
+            cyclic,
+            depth: graph.copies()[0],
+        })
     }
 }
 
@@ -283,6 +314,8 @@ struct Graph<'a> {
     anywhere: HashSet<usize>,
     /// Whether a shape's paint may be drawn in its marker (`context-fill`).
     context: bool,
+    /// See [`Nesting::uses`].
+    uses: bool,
     /// How many vertices and references there are, up to [`MAX_LINKS`].
     links: usize,
 }
@@ -477,6 +510,7 @@ impl<'a> Graph<'a> {
         if inherit {
             self.anywhere.extend(containers);
         }
+        self.uses = !self.copied.is_empty();
         Some(())
     }
 
@@ -484,8 +518,7 @@ impl<'a> Graph<'a> {
     fn add_elements(&mut self, doc: &Document<'_>) -> Option<()> {
         if let [root] = &mut *self.vertices {
             // Nothing is referred to.
-            let deepest = limits::levels(doc).map(|(_, level)| level).max();
-            root.levels = u64::from(deepest.unwrap_or(0)) + 1;
+            root.levels = u64::from(limits::deepest(doc)) + 1;
             return Some(());
         }
         // By XML node: its level, and the vertex of the element it is in.
@@ -601,6 +634,14 @@ impl<'a> Graph<'a> {
     }
 
     fn nesting(&self) -> Nesting {
+        if let [root] = &*self.vertices {
+            // Nothing is referred to.
+            return Nesting {
+                levels: root.levels,
+                cyclic: false,
+                uses: self.uses,
+            };
+        }
         let into = |longest: &[u64], elements: &mut dyn Iterator<Item = usize>| {
             elements.map(|to| REFERENCE + longest[to]).sum::<u64>()
         };
@@ -644,7 +685,11 @@ impl<'a> Graph<'a> {
                     + again.saturating_mul(count + 1),
             );
         }
-        Nesting { levels, cyclic }
+        Nesting {
+            levels,
+            cyclic,
+            uses: self.uses,
+        }
     }
 
     /// The levels of the longest way from each vertex that enters no resource.

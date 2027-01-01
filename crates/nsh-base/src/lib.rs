@@ -67,6 +67,8 @@ mod select;
 mod sheet;
 mod shortcut_input;
 #[cfg(any(feature = "editor", feature = "rich-editor"))]
+mod sink_place;
+#[cfg(any(feature = "editor", feature = "rich-editor"))]
 mod sink_text;
 mod slider;
 mod sort;
@@ -82,6 +84,26 @@ pub mod terminal;
 pub mod text_view;
 #[cfg(not(target_arch = "wasm32"))]
 mod updater_prompt;
+
+/// What a native link kit's gates put in reach (`link-gates`): each is called
+/// once, before any view is made, by a runner whose `nsh_feature_<name>` the
+/// linker resolved to it. A runner linked without one is as if built without
+/// the feature.
+#[cfg(all(feature = "link-gates", not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub mod gates {
+    /// Highlighted code in `TextView`, `Editor`, `DiffView` and `RichEditor`.
+    #[cfg(feature = "highlight")]
+    pub fn enable_highlight() {
+        crate::syntax::install();
+    }
+
+    /// `TextView`'s formulas.
+    #[cfg(feature = "math")]
+    pub fn enable_math() {
+        crate::text_view::install_math();
+    }
+}
 
 /// `EmojiPicker`'s emoji (`emoji_picker/emoji.tsv`): the native runtimes
 /// embed them; `nsh` publishes them next to a web runtime, which fetches

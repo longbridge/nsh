@@ -52,7 +52,8 @@
   source's size in pixels on both platforms, whatever size the view decodes at. On iOS and macOS only the formats that
   animate (GIF, APNG, WebP, HEIF and AVIF sequences, JPEG XL) play their images as frames; a still file of several
   images shows one, the icon size that fits for ICO, ICNS and CUR and the primary image otherwise (a TIFF's first
-  page), and `onLoad` reports that image's size (`nsh_platform_apple::image_source`). Downloads are shared per URI (also between
+  page), and `onLoad` reports that image's size (`nsh_platform_apple::image_source`). Windows picks an icon's image the
+  same way and reports the largest one's size (`icon_frame` in its `image.rs`). Downloads are shared per URI (also between
   views decoding at different sizes) and report `onProgress` at most every 100ms; `Image.getSize` / `Image.prefetch` (Rust,
   `nsh_core::runtime`) ask with `Command::ImageInfo`, are answered by the root's `ImageInfo` event (which the core
   resolves, never JS) and keep the downloaded bytes in a data cache (32 MB) until a view
@@ -77,13 +78,20 @@
   up to a size bucket (`image::bucket`), so views of similar sizes share an entry. The natural size comes from the
   bytes' header (`Natural::of`, `imagesize`; an SVG's `svg::size`) before the decode, and is retained while at least
   one decoded entry for the source remains. Eviction of its last bucket releases the metadata too; active images
-  keep it through their leases. A cached request is answered from memory, here and now. Entries are keyed by (source key, bucket,
+  keep it through their leases. A cached request is answered from memory, here and now. On Linux
+  a batch's icons (`Core::mounted_icons`: vector drawings of up to 4 KB in memory, shown at up to 128 pixels) are decoded
+  before it reaches the main thread (`MountSink::decode_icons`, on the engine's thread, which waits for the decode threads
+  up to 8 ms), so an icon shows in the frame of the text beside it; one that takes longer shows when it is done. Entries are keyed by (source key, bucket,
   `Frames`), one decode per key at a time. Every entry, the SVG drawings of `element::svg` included, counts in one
   `Budget` per process (`image::budget()`, `default_budget()`: on desktops a sixteenth of the memory, at most
   256 MiB; on phones an eighth, at most 128 MiB) with what it costs: its pixels, its GPU copies (`MemoryCache::add_cost`) and each variant (a smaller
   decode, a baked effect) as an entry of its own. A view holds a `Lease` on what it shows: leased entries are never
   evicted; the others go oldest first, across all the budget's caches, whenever it is over its limit (so images that
   scrolled away go before anything on screen), and an entry larger than the whole budget goes with its last lease.
+  On macOS the entries only closed windows showed (`Lease::shown_in`) also rest, 5 seconds after one closes
+  (`Budget::rest`): their surfaces become volatile, which takes them out of the app's footprint, and showing one again
+  keeps it without a decode unless the system took it back under memory pressure (`MemoryCache::rest_with`). A picture
+  kept as a `CGImage` stays as it is. They still count in the budget.
   L5: a backend's GPU copy lives as long as its entry (`MemoryCache::with_on_evict` for one that must release it
   itself; GDK drops a texture's GSK upload with the texture). Linux (`nsh-platform-linux` `image.rs`): a view starts
   its loads once it has a frame (a new one's comes after its source, so they start at `HIGH_IDLE`, before the next
@@ -243,13 +251,18 @@
   shows it (`tests/native/rgba_pages_bench.rs`). Only when no surface can be made does an opaque buffer become an
   sRGB `NoneSkipLast` CGImage over a data provider holding the original `ImageData`, and one with transparency a
   premultiplied bitmap.
+  A buffer is never in memory when it is set, so a view given a new one shows the one before it until the new one is
+  ready, then swaps with no fade; every other change of source clears the view first. When buffers come faster than
+  they load, the first load under way still ends and shows, so a live picture keeps moving. macOS, iOS,
+  Windows and Linux do this; Android keeps the shown buffer too. macOS writes the next buffer of the same size into
+  the surface that just left the screen (`Spares` in `image.rs`), which waits up to a second, volatile.
   A filter reads a `CGImage`, so pictures with a blur or a color matrix skip the surface: they decode to those two
   images in a cache of their own (`filter_sources`, the same budget), and only the filtered copy is made.
   iOS makes those two images always (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
   pixels into its bitmap, premultiplied, with no decode (`Native.pixels`), and keeps that bitmap cached like any
   image's until the buffer's last source goes, so a view shown again finds it. The browser's `<img>` shows files
-  only: it gets a PNG made when the source is handed over and not kept. The other backends copy into their own
-  format. `ImageData::bytes()` still encodes a PNG for a caller that asks for one. Old frames leave the caches as
+  only: it gets a PNG made when the source is handed over and not kept. The terminal reads the buffer itself in the
+  frame that gets it, with no load and no cache. The other backends copy into their own format. `ImageData::bytes()` still encodes a PNG for a caller that asks for one. Old frames leave the caches as
   any unshown source does.
 - **Picked images** (`nsh`'s `Picker`, `nsh_core::picker`): `Picker.pickImages` sends the root `Command::PickImages` with a
   `PickRequest` checked in Rust (`limit`: 1 for a single pick, at most `MAX_PICKED` = 100; `max_dimension`, `quality`
@@ -342,7 +355,8 @@
   (`svg::rasterize_oversampled`), since they cache one bitmap per location. The premultiplied RGBA raster then takes
   the bitmap path (blur, color matrix, tint through alpha, cache). `onLoad` and `Image.getSize` report the intrinsic
   size in whole points (`svg::size`: `width` / `height`, one of them plus the `viewBox`'s ratio, or the `viewBox`;
-  `svg::reported_size` rounds it), measured off the main thread; layout and fitting use it unrounded, and a file
+  `svg::reported_size` rounds it; usvg converts the root's tag alone for it, but the whole document where what is
+  drawn or a stylesheet has a say in the size, or where usvg may refuse the document: `svg/root.rs`), measured off the main thread; layout and fitting use it unrounded, and a file
   name's `@2x` does not apply. The bundler sizes `.svg` imports with the same `svg::size` and warns (`nsh::build`)
   about animation (SMIL elements, CSS `animation` and `@keyframes`), an `<image>` that references a file, URL or
   nested SVG, and `<foreignObject>`, which the native rasterizer leaves out. A canvas draws an SVG as the raster its
@@ -368,8 +382,10 @@
   icons are, cannot take the parsers far and skips this. For every document, `svg/matching.rs` then bounds what usvg
   takes to match the rules of the stylesheets with the elements and to apply them, about two seconds and 256 MiB: it
   matches them with an element that counts, but only if a quick bound does not already tell that there is little to
-  do. It recurses along a selector as simplecss does, so it runs after `svg/nesting.rs`, on the same stack. What usvg
-  takes to convert shared resources is not bounded.
+  do. It recurses along a selector as simplecss does, so it runs after `svg/nesting.rs`, on the same stack. usvg
+  makes more curves of an arc the larger its radius is, so `svg/arcs.rs` refuses one of more than 1e14 points, of a
+  path, `<circle>`, `<ellipse>` or `<rect rx>`; few documents have a number that makes it look closer. What usvg takes
+  to convert shared resources is not bounded.
   A document is at most `svg::MAX_BYTES` (16 MiB; a `.svgz` inflates that far and no further), its `<text>` is at
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,

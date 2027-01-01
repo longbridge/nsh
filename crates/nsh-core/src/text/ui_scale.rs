@@ -310,6 +310,13 @@ impl<M: TextEngine> TextEngine for UiScaled<M> {
         self.inner.supports_input_font_features()
     }
 
+    fn round_input_line_height(&self, line_height: Points) -> Points {
+        match self.scaled() {
+            Some(s) => self.inner.round_input_line_height(line_height * s) / s,
+            None => self.inner.round_input_line_height(line_height),
+        }
+    }
+
     fn breaks_lines_greedily(&self) -> bool {
         self.inner.breaks_lines_greedily()
     }

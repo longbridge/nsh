@@ -181,7 +181,9 @@ fn devicectl(
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).trim().to_owned());
-        bail!("devicectl {} failed: {reason}", args.join(" "));
+        // Not the launched app's own arguments: its server's URL has a token.
+        let own = args.split(|a| *a == "--").next().unwrap_or_default();
+        bail!("devicectl {} failed: {reason}", own.join(" "));
     }
     Ok(json)
 }
@@ -275,10 +277,12 @@ fn child_env(config: &crate::package::AppConfig) -> Vec<(String, std::ffi::OsStr
 /// The URL of the dev server `server`, listening on every interface, as
 /// `device` reaches it: at this Mac's LAN address; without one, over the
 /// USB cable, at this Mac's end of the device's CoreDevice tunnel, which
-/// the server then listens on too (#6639).
+/// the server then listens on too (#6639). With the `token` the server asks
+/// other machines for.
 pub(crate) fn dev_server_url(
     device: &Device,
     server: &nsh_dev::DevServer,
+    token: Option<&str>,
 ) -> anyhow::Result<String> {
     let port = server.local_addr().port();
     let lan = crate::dev::lan_ips();
@@ -302,11 +306,7 @@ pub(crate) fn dev_server_url(
             device.name
         ));
     }
-    Ok(format!(
-        "ws://{}{}",
-        std::net::SocketAddr::from((ip, port)),
-        nsh_dev::protocol::WS_PATH
-    ))
+    Ok(crate::dev::ws_url((ip, port).into(), token))
 }
 
 /// Where the device reaches the dev server: the first LAN address, else

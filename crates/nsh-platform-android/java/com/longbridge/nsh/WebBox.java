@@ -8,7 +8,9 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -26,6 +28,7 @@ import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
 import android.webkit.RenderProcessGoneDetail;
+import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -66,8 +69,9 @@ import org.json.JSONTokener;
 @SuppressLint({"ViewConstructor", "SetJavaScriptEnabled"})
 final class WebBox extends WidgetBox {
     private Page web;
-    /** Captures sharing this page's texture; ordinary WebViews need no extra layer. */
+    /** Captures sharing this page's layer; ordinary WebViews need no extra layer. */
     private int captureLayers;
+    private WebLayer layer;
     /** Source kind (0 none, 1 uri, 2 html) and fields; null before the first load. */
     private Object[] source;
     private String injected, injectedBefore, userAgent;
@@ -107,6 +111,13 @@ final class WebBox extends WidgetBox {
     private volatile String granted;
     /** The URL refused last, until its load ends: an older WebView asks about one as it starts and as it is sent. */
     private String refused;
+    /** The URL whose load failed, until that load ends: WebView finishes a page that failed too, its error page. */
+    private String failed;
+    /**
+     * The URL refused last for its certificate, and why. A page's or one of its resources': only a page's load ends
+     * with it ({@link Client#onPageFinished}).
+     */
+    private String untrusted, untrustedWhy;
     /** Between a page the view may not show and the empty one that takes its place: the app hears nothing of it. */
     private boolean leaving;
     /** Rust's {@code defer_downloads}: the app takes downloads without a listener of its own. */
@@ -120,6 +131,8 @@ final class WebBox extends WidgetBox {
     private Bridge openBridge;
     /** Deleted while its page still shows leaving ({@link #freeze}): the still shown in place of the web view. */
     private Frozen frozen;
+    /** The view's opaque background ({@link #setPageBackground}); 0: WebView's own white. */
+    private int pageBackground;
     /** The page's full screen: what covers the window, and how the page hears it end. Null outside it. */
     private android.widget.FrameLayout fullScreen;
     private WebChromeClient.CustomViewCallback fullScreenExit;
@@ -162,8 +175,27 @@ final class WebBox extends WidgetBox {
             public boolean allows(String url) {
                 return mounter.allowsWebview(url, allowOrigin, allowNavigation);
             }
+
+            @Override
+            public boolean evaluate(String script, ValueCallback<String> answer) {
+                if (disposed || processGone) return false;
+                WebBox.this.web.evaluateJavascript(script, answer);
+                return true;
+            }
         });
         attach(web);
+    }
+
+    /**
+     * Always clips the web view to its bounds, where a box clips only children known to draw inside theirs
+     * ({@link Box#drawsInside}): until its page first paints, a WebView fills all it may draw on with its color
+     * ({@code Canvas.drawColor}), the whole window.
+     * Do not clip its canvas instead: HWUI leaves out a view its parent clips where nothing of it shows, but draws one
+     * whose own clip is empty, and in a layer that crashes the RenderThread ({@link StackBox#slideLayer}).
+     */
+    @Override
+    public void setClipChildren(boolean clip) {
+        super.setClipChildren(true);
     }
 
     /** The core's request {@code request} for download {@code download}: 0 start into {@code staging}, 1 cancel. */
@@ -175,7 +207,7 @@ final class WebBox extends WidgetBox {
 
     private void attach(Page web) {
         web.box = this;
-        if (captureLayers > 0) web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        if (pageBackground != 0) web.setBackgroundColor(pageBackground);
         web.getSettings().setDomStorageEnabled(true);
         // Match WKWebView and desktop engines: media the page starts from a native message (WebRTC audio)
         // must play without a tap inside the page.
@@ -183,6 +215,7 @@ final class WebBox extends WidgetBox {
         web.setWebViewClient(new Client());
         web.setWebChromeClient(new Chrome());
         web.setDownloadListener(downloads);
+        downloads.attach();
         web.setOnTouchListener((v, e) -> {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
@@ -241,17 +274,6 @@ final class WebBox extends WidgetBox {
             settings.setMediaPlaybackRequiresUserGesture(gesture);
         }
 
-        /**
-         * Until its page first paints, a WebView fills all it may draw on with its color ({@code Canvas.drawColor}).
-         * Boxes do not clip their children ({@link Box#drawsInside}), so that was the whole window.
-         */
-        @Override
-        protected void onDraw(android.graphics.Canvas canvas) {
-            int left = getScrollX(), top = getScrollY();
-            canvas.clipRect(left, top, left + getWidth(), top + getHeight());
-            super.onDraw(canvas);
-        }
-
         @Override
         protected boolean overScrollBy(int deltaX, int deltaY, int scrollX, int scrollY, int scrollRangeX,
                 int scrollRangeY, int maxOverScrollX, int maxOverScrollY, boolean isTouchEvent) {
@@ -265,6 +287,37 @@ final class WebBox extends WidgetBox {
             }
             return super.overScrollBy(deltaX, deltaY, scrollX, scrollY, scrollRangeX, scrollRangeY, maxOverScrollX,
                     maxOverScrollY, isTouchEvent);
+        }
+
+        /** Through the layer it shares with the backdrops over it, while there are any. */
+        @Override
+        public void draw(Canvas canvas) {
+            WebLayer layer = box == null ? null : box.layer;
+            if (layer == null || !canvas.isHardwareAccelerated()) super.draw(canvas);
+            else layer.draw(canvas, this);
+        }
+
+        /** The page itself, on the canvas of its layer. */
+        void drawPage(Canvas canvas) {
+            super.draw(canvas);
+        }
+    }
+
+    /** {@code ref.focus()}: hands the page the hardware keyboard, whose keys go to what the page itself focused. */
+    void focusPage() {
+        if (!disposed && !processGone && !web.hasFocus()) web.requestFocus();
+    }
+
+    /**
+     * The view's background is {@code color}: an opaque one shows until the page paints (and behind pages without
+     * one of their own), as on iOS, Windows and Linux.
+     */
+    void setPageBackground(int color) {
+        int opaque = android.graphics.Color.alpha(color) == 0xFF ? color : 0;
+        if (opaque == pageBackground) return;
+        pageBackground = opaque;
+        if (!disposed && !processGone) {
+            web.setBackgroundColor(opaque != 0 ? opaque : android.graphics.Color.WHITE);
         }
     }
 
@@ -319,13 +372,27 @@ final class WebBox extends WidgetBox {
         if (!scrollable) view.evaluateJavascript(NO_SCROLL, null);
     }
 
-    /** Lets captures sample the page without replaying its functor at another viewport size. */
+    /** Lets captures sample the page without replaying its functor at another viewport size ({@link WebLayer}). */
     void retainCaptureLayer() {
-        if (captureLayers++ == 0) web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        if (captureLayers++ > 0) return;
+        layer = new WebLayer();
+        web.invalidate();
     }
 
     void releaseCaptureLayer() {
-        if (--captureLayers == 0) web.setLayerType(View.LAYER_TYPE_NONE, null);
+        if (--captureLayers > 0) return;
+        layer = null;
+        web.invalidate();
+    }
+
+    /** The layer captures sample the page from, null while none does (tests). */
+    WebLayer captureLayer() {
+        return layer;
+    }
+
+    /** What shows of the page may have moved: the layer captures sample it from follows. */
+    void placeCaptureLayer() {
+        if (layer.follow(web)) web.invalidate();
     }
 
     /**
@@ -379,6 +446,7 @@ final class WebBox extends WidgetBox {
      * could read this one, which is of no use to it: no other page has that bridge.
      */
     void listen() {
+        if (source != null) downloads.listen(web, true);
         if (disposed || processGone || openBridge == null || openBridge.token != null
                 || !mounter.wants(id, Native.MESSAGE) || !guard()) return;
         web.removeJavascriptInterface("nsh");
@@ -451,7 +519,7 @@ final class WebBox extends WidgetBox {
 
     private void refused(String url) {
         if (url.equals(refused)) return;
-        android.util.Log.w("nsh", "web view navigation to " + url + " is not granted");
+        android.util.Log.w("nsh", "web view navigation to " + shown(url) + " is not granted");
         mounter.eventMap(id, Native.ERROR, new String[] {"message", "code", "url"},
                 new Object[] {"navigation to " + url + " is not granted", "ERR_ACCESS_DENIED", url});
     }
@@ -464,6 +532,12 @@ final class WebBox extends WidgetBox {
         if (!scheme.equals("http") && !scheme.equals("https")) return null;
         int port = uri.getPort() == (scheme.equals("https") ? 443 : 80) ? -1 : uri.getPort();
         return scheme + "://" + uri.getHost().toLowerCase(java.util.Locale.ROOT) + (port < 0 ? "" : ":" + port);
+    }
+
+    /** {@code url} as the log names it, by its site or only its scheme: the rest may be a link's one-time token. */
+    private static String shown(String url) {
+        String site = siteOf(url);
+        return site != null ? site : Uri.parse(url).getScheme() + ":";
     }
 
     /** Whether the web view may show a document of {@code url}: one the page may go to, or of a site the app opened. */
@@ -526,7 +600,7 @@ final class WebBox extends WidgetBox {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } catch (java.util.concurrent.ExecutionException e) {
-                android.util.Log.w("nsh", "web view navigation to " + url, e);
+                android.util.Log.w("nsh", "web view navigation to " + shown(url), e);
             }
             // An answer without content: the page shown stays.
             return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content",
@@ -546,6 +620,7 @@ final class WebBox extends WidgetBox {
             }
             posting = false;
             refused = null;
+            untrusted = null;
             if (leaving) {
                 leaving = false;
                 // Nor may the page be come back to.
@@ -573,7 +648,19 @@ final class WebBox extends WidgetBox {
         public void onPageFinished(WebView view, String url) {
             if (disposed || processGone) return;
             refused = null;
+            boolean loaded = !url.equals(failed);
+            failed = null;
             if (leaving) return;
+            if (url.equals(untrusted)) {
+                // Of a page refused for its certificate WebView reports no error, and finishes the empty one it shows.
+                untrusted = null;
+                error(untrustedWhy, url);
+                loaded = false;
+            }
+            if (!loaded) {
+                navigation(Native.NAVIGATION_STATE_CHANGE, url, false);
+                return;
+            }
             if (injected != null) view.evaluateJavascript(injected, null);
             state(Native.LOAD, url, false);
         }
@@ -582,8 +669,16 @@ final class WebBox extends WidgetBox {
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
             if (disposed || processGone) return;
             if (!request.isForMainFrame()) return;
-            mounter.eventMap(id, Native.ERROR, new String[] {"message", "url"},
-                    new Object[] {String.valueOf(error.getDescription()), request.getUrl().toString()});
+            failed = request.getUrl().toString();
+            error(String.valueOf(error.getDescription()), failed);
+        }
+
+        /** A certificate the system does not trust, a page's or a resource's: refused, as by default. */
+        @Override
+        public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+            untrusted = error.getUrl();
+            untrustedWhy = certificateError(error.getPrimaryError());
+            handler.cancel();
         }
 
         @Override
@@ -593,6 +688,7 @@ final class WebBox extends WidgetBox {
             if (disposed || processGone || view != web) return true;
             processGone = true;
             endFullScreen();
+            downloads.pageGone();
             cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web content process terminated");
             // A WebView with a lost renderer cannot be reused: drop it and
             // make a new one when the app asks for a page again.
@@ -767,12 +863,36 @@ final class WebBox extends WidgetBox {
         return uris.isEmpty() ? null : uris.toArray(new Uri[0]);
     }
 
+    /** Reports {@code kind}, a page's load that started or finished, and the navigation state it changes. */
     private void state(int kind, String url, boolean loading) {
-        String[] keys = {"url", "title", "loading", "canGoBack", "canGoForward"};
-        Object[] values = {url, Objects.toString(web.getTitle(), ""), loading, web.canGoBack(), web.canGoForward()};
-        if (mounter.wants(id, kind)) mounter.eventMap(id, kind, keys, values);
-        if (mounter.wants(id, Native.NAVIGATION_STATE_CHANGE)) {
-            mounter.eventMap(id, Native.NAVIGATION_STATE_CHANGE, keys, values);
+        navigation(kind, url, loading);
+        navigation(Native.NAVIGATION_STATE_CHANGE, url, loading);
+    }
+
+    private void navigation(int kind, String url, boolean loading) {
+        if (!mounter.wants(id, kind)) return;
+        mounter.eventMap(id, kind, new String[] {"url", "title", "loading", "canGoBack", "canGoForward"},
+                new Object[] {url, Objects.toString(web.getTitle(), ""), loading, web.canGoBack(), web.canGoForward()});
+    }
+
+    /** The page at {@code url} failed to load ({@code onError}). */
+    private void error(String message, String url) {
+        mounter.eventMap(id, Native.ERROR, new String[] {"message", "url"}, new Object[] {message, url});
+    }
+
+    /** Chromium's name for {@code primary} ({@link SslError#getPrimaryError}), as its other load errors come. */
+    private static String certificateError(int primary) {
+        switch (primary) {
+            case SslError.SSL_NOTYETVALID:
+            case SslError.SSL_EXPIRED:
+            case SslError.SSL_DATE_INVALID:
+                return "net::ERR_CERT_DATE_INVALID";
+            case SslError.SSL_IDMISMATCH:
+                return "net::ERR_CERT_COMMON_NAME_INVALID";
+            case SslError.SSL_UNTRUSTED:
+                return "net::ERR_CERT_AUTHORITY_INVALID";
+            default:
+                return "net::ERR_CERT_INVALID";
         }
     }
 
@@ -798,6 +918,7 @@ final class WebBox extends WidgetBox {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         fullScreen = cover;
         fullScreenExit = callback;
+        mounter.beforeWebFullScreen();
         barsBefore = SystemUi.hideBars(root);
         view.requestFocus();
         mounter.webFullScreen(this, true);
@@ -844,6 +965,7 @@ final class WebBox extends WidgetBox {
         }
         if (this.source == null && zoomable) zoom(web.getSettings());
         if (this.source == null) addBridge();
+        downloads.listen(web, this.source != null && !revived);
         // Before the source loads: a new origin applies to the next navigation.
         if (!Objects.equals(allowOrigin, this.allowOrigin) || !Objects.equals(allowNavigation, this.allowNavigation)) {
             granted = null;
@@ -976,6 +1098,7 @@ final class WebBox extends WidgetBox {
         startScript = null;
         addBridge();
         setStartScript();
+        downloads.listen(fresh, false);
         fresh.setVerticalScrollBarEnabled(scrollable);
         fresh.setHorizontalScrollBarEnabled(scrollable);
         return true;

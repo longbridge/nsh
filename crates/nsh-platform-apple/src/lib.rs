@@ -38,6 +38,10 @@ pub mod core_text;
 // what NSH keeps compatible.
 #[doc(hidden)]
 pub mod generations;
+// The colors of the macOS and iOS backends' gradient layers, no API of apps':
+// hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod gradient_layer;
 pub mod handoff;
 // Keeping every window of an AppKit app off the screen while it draws, for
 // the macOS and GPUI development hosts' `--headless`, no API of apps': hidden
@@ -45,6 +49,9 @@ pub mod handoff;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod headless;
+// Shared by the macOS and iOS network stacks, as `http_store` is.
+#[doc(hidden)]
+pub mod head_deadline;
 // The cookies, credentials and HTTP cache of the sessions behind `fetch`, for
 // the macOS and iOS network stacks, no API of apps': hidden from the docs, so
 // it stays out of what NSH keeps compatible.
@@ -115,6 +122,10 @@ pub mod text_access;
 #[doc(hidden)]
 pub mod unified_log;
 mod unnamed_files;
+// The dialogs of web pages iOS and macOS share, no API of apps': hidden
+// from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod web_dialog;
 // The `WKDownload` transport iOS and macOS share, no API of apps': hidden
 // from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]

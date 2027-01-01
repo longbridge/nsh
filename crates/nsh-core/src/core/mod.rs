@@ -17,6 +17,8 @@ mod fonts;
 mod frames;
 mod helpers;
 mod hot_focus;
+#[cfg(not(target_arch = "wasm32"))]
+mod icons;
 mod input;
 mod layout;
 mod layout_cache;
@@ -34,7 +36,6 @@ mod overlay;
 mod pace;
 mod parent_viewport;
 mod phases;
-mod placement;
 mod props;
 mod relations;
 mod renders;
@@ -93,7 +94,7 @@ pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
-    layout_tree::LayoutTree,
+    layout_tree::{InlineMargin, LayoutTree},
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
     phases::{Phase, PhaseClock},
 };
@@ -246,6 +247,33 @@ mod prop_bit {
     /// The platform was told which way it is laid out
     /// ([`crate::MountItem::Directions`]).
     pub(super) const TOLD_DIRECTION: u8 = 4;
+    /// The core asks whether it is pressed, whatever its classes do
+    /// ([`super::Core::item_held`]).
+    pub(super) const TRACKS_PRESS: u8 = 8;
+    /// The platform has its `transition` with no time
+    /// ([`super::Core::show_new_items`]).
+    pub(super) const STILL: u8 = 16;
+    /// A native component, a GPU view, a web view or a video that was sent
+    /// a command, or the first two that reported an event: it may show
+    /// more than its props ([`super::Core::item_held`]).
+    pub(super) const BEYOND_PROPS: u8 = 32;
+    /// Views in it wait to be made while it is out of the tree
+    /// ([`super::Core::wait_apart`]): they wait again once it is put back.
+    pub(super) const WAITS_APART: u8 = 64;
+    /// Its made view holds views a scroll view around it culled, or did
+    /// ([`super::Core::holds_culled`]): moved, they go with it to what is
+    /// around its new place ([`super::Core::culled_moved`]).
+    pub(super) const HOLDS_CULLED: u8 = 128;
+    /// A text whose attachments are cut by a maximum width that is a share of
+    /// the box around it ([`super::Cut::Own`]): that box, laid out anew, can
+    /// leave them more room though the text comes out as it was. The bit of
+    /// [`OWN_SMOOTH_WHEEL`], which no text has: whoever reads it of any node
+    /// asks for its kind too.
+    pub(super) const CUT_BY_SHARE: u8 = OWN_SMOOTH_WHEEL;
+    /// A text whose attachments were fitted to its width in this commit
+    /// ([`super::Core::was_fitted`]). The bit of [`BEYOND_PROPS`], which no
+    /// text has: a ninth would make every node larger.
+    pub(super) const FITTED: u8 = BEYOND_PROPS;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -308,7 +336,7 @@ struct RootState {
     insets: EdgeInsets,
     /// Height of the header the platform measured above the content
     /// (screens; until then, estimated from the bar's height and the safe
-    /// area).
+    /// area), in the platform's points ([`Core::set_screen_header`]).
     header: Option<f32>,
     /// The size and header height the root was last laid out with.
     laid_out: Option<(Size<Points>, f32)>,
@@ -343,8 +371,10 @@ struct RootState {
     native_id: Option<Box<str>>,
     /// `statusBar` (screens and modals).
     status_bar: Option<crate::StatusBarSetting>,
-    /// Its entry in the surface's status bars, while the node is in the
-    /// tree ([`Core::sync_status_bars`]).
+    /// `systemBarsHidden` (screens and modals).
+    system_bars_hidden: Option<bool>,
+    /// The entry of both in the surface's status bars, while the node is in
+    /// the tree ([`Core::sync_status_bars`]).
     status_bar_entry: Option<crate::element::status_bar::StatusBarEntry>,
     /// Placement and root view (overlays).
     overlay: Option<Box<overlay::OverlayState>>,
@@ -579,8 +609,13 @@ struct ScrollState {
     event_throttle_ms: f32,
     /// The zoom scale the platform reported.
     zoom: f32,
-    /// The content offset the platform reported.
+    /// The content offset the platform reported, or where the core already
+    /// moved it ([`Self::ahead`]).
     offset: (f32, f32),
+    /// How much of the scrolls the core asked of it (`asked`, then
+    /// `pending`) `offset` already has, down: what is replayed over a report
+    /// starts that much before `offset` ([`Core::scroll_ahead`]).
+    ahead: f32,
     /// How far the platform's last report moved it, when the user (not the
     /// core's own scrolls) did: what it makes reaches ahead by it
     /// ([`ScrollState::lead`]).
@@ -636,6 +671,7 @@ impl Default for ScrollState {
             event_throttle_ms: 0.0,
             zoom: 1.0,
             offset: (0.0, 0.0),
+            ahead: 0.0,
             step: (0.0, 0.0),
             issued: 0,
             target: None,
@@ -665,6 +701,19 @@ fn scroll_axis_range(
     let min = -lead.0;
     let most = content.map_or(f32::INFINITY, |c| (c * zoom + trail - viewport).0);
     (min, most.max(min))
+}
+
+/// Where `ScrollTo` puts a scroll view asked to go to `(x, y)`: content that
+/// zooms goes to both, any other along its axis, keeping its cross-axis
+/// offset.
+fn scroll_to_offset(scroll: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
+    if scroll.behavior.zooms() {
+        (x, y)
+    } else if scroll.horizontal {
+        (x, scroll.offset.1)
+    } else {
+        (scroll.offset.0, y)
+    }
 }
 
 /// Where `ScrollToEnd` scrolls `node`, keeping its cross-axis offset: the
@@ -932,8 +981,8 @@ impl Positional {
     /// It only wraps its content: a view that passes its position on, or a
     /// render's placeholder.
     const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
-    /// A placement watch has recorded a container here or below
-    /// (`Components::placement_marks`).
+    /// A placement watch has recorded it as the container of its elements,
+    /// or it leads to one that is out of the tree.
     const PLACEMENT: Self = Self(128);
 
     fn has(self, flag: Self) -> bool {
@@ -989,10 +1038,11 @@ struct Node {
     /// States it shows as a part of a control (`Prop::ProjectedStates`):
     /// its classes read them with its own, nothing else does.
     projected: u16,
-    /// `HOVERED` while a component's hit layer passes a pointer on to it
-    /// (`ElementRef::hover_at`): its classes and the `group-hover:`
-    /// classes inside it read it with its own states.
-    passed_hover: bool,
+    /// `HOVERED` and `PRESSED` while a component's hit layer passes a
+    /// pointer on to it (`ElementRef::hover_at`, `press_down_at`): its
+    /// classes and the `group-*:` classes inside it read them with its own
+    /// states. A byte holds both: every node has one.
+    passed: u8,
     /// How many nodes inside it (not itself) read a group's states: their
     /// classes have `group-*:` variants or they show a group's press
     /// (`classes.rs` `count_group_readers`). A group whose subtree has none
@@ -1203,9 +1253,9 @@ struct Rare {
     sticky: Option<Box<taffy::Rect<taffy::LengthPercentageAuto>>>,
     /// The element its frame follows (`View::follow`, `follow.rs`).
     follow: Option<Box<follow::Following>>,
-    /// `objectFit` (and the `object-*` classes): how its image or video
-    /// fits its box.
-    object_fit: Option<ResizeMode>,
+    /// `objectFit` (and the `object-*` classes) and `imageRendering`: how
+    /// its image or video is drawn in its box.
+    image_fit: crate::style::ImageFit,
     /// Keyboard ancestry for a portaled view: its logical parent, when the
     /// native parent it is inserted into differs (`sync_key_parents`).
     key_parent: Option<NodeId>,
@@ -1298,7 +1348,7 @@ impl Default for Rare {
             beside: NO_KEY,
             sticky: None,
             follow: None,
-            object_fit: None,
+            image_fit: crate::style::ImageFit::default(),
             key_parent: None,
             copy_text: None,
             clears_keyboard: false,
@@ -1451,8 +1501,11 @@ impl Node {
         {
             events.set(EventKind::PressOutside, false);
         }
-        // A text that can be cut only hears the pointer.
-        if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
+        // A text that can be cut only hears the pointer, a root view may
+        // only hear the back button.
+        if self.overlay_watched & !(overlay::watch::CUT | overlay::watch::BACK) != 0
+            || self.drag_source
+        {
             events.set(EventKind::Touch, true);
         }
         if self.input.as_ref().is_some_and(|i| i.reports_selection) {
@@ -1464,6 +1517,9 @@ impl Node {
         }
         if self.overlay_watched & overlay::watch::HOST != 0 {
             events.set(EventKind::PressOutside, true);
+        }
+        if self.overlay_watched & overlay::watch::BACK != 0 {
+            events.set(EventKind::BackPress, true);
         }
         if self.states & crate::tailwind::state::DISABLED != 0 {
             for e in DISABLED_OFF {
@@ -1665,7 +1721,7 @@ impl Node {
                 0
             },
             projected: 0,
-            passed_hover: false,
+            passed: 0,
             group_inside: 0,
             group_seen: 0,
             parts: None,
@@ -1722,6 +1778,22 @@ impl Node {
     }
 }
 
+/// What cuts the attachments of a text block that are wider than it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// Nothing, or what is around it: it is not looked at again.
+    Around,
+    /// Its own width or maximum: as wide as they came out in that, it does not
+    /// get wider by itself once there is more.
+    Own,
+    /// As `Own`, and there is more now: they are laid out again in that
+    /// ([`Core::widen_attachments`]).
+    Widens,
+    /// They were, and the text is not laid out with them yet: they stay as they
+    /// are if it has room for the widest of them ([`Core::fit_attachments`]).
+    Widened,
+}
+
 /// Taffy context of a text block.
 struct TextContext<P> {
     text: Arc<AttributedText>,
@@ -1748,11 +1820,15 @@ struct TextContext<P> {
     /// Last measurement: `(max_width, size)`.
     cache: Option<(Option<f32>, Size<Points>)>,
     /// Last first baseline asked for: `(width, baseline)`
-    /// ([`TextEngine::first_baseline`]). Cleared with [`Self::cache`].
-    baseline: Option<(f32, Option<Points>)>,
+    /// ([`TextEngine::first_baseline`]), [`NO_BASELINE`] until then. Cleared
+    /// with [`Self::cache`].
+    baseline: (f32, Points),
     /// The widths known to break its lines as the last measurement did
     /// ([`TextEngine::breaks_lines_greedily`]).
     same_lines: Option<SameLines>,
+    /// The width it takes with no width to break its lines at, once measured
+    /// so (up to a pixel more when another text measured it); zero until then.
+    whole: f32,
     /// Measuring ahead found a line taking another word: a long text finds
     /// one nearly every time, and would be typeset twice per width.
     no_ahead: bool,
@@ -1772,7 +1848,7 @@ struct TextContext<P> {
     /// or baseline in layout came from a deferred estimate or omission
     /// (`cull.rs`); `0` when not estimated. Measured for real once its view is
     /// made, and only anchors scroll views when estimated in an earlier commit.
-    estimated_at: u64,
+    estimated_at: u32,
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
     laid_out: Option<LaidText>,
@@ -1781,10 +1857,30 @@ struct TextContext<P> {
     /// it again ([`Core::emit_frames_in`]). [`LaidText::content`] is where
     /// its lines went, which can differ (`align-middle`, `text-nowrap`).
     content_box: Bounds<Points>,
-    /// The width of the content box its attachments are laid out in (that
-    /// of its last final layout, [`Core::fit_attachments`]); `None` until
-    /// it has one, when they take their max-content width.
-    attachment_width: Option<f32>,
+    /// The width its attachments are laid out in: that of its content box when
+    /// they were fitted to it ([`Core::fit_attachments`]). `NAN` until they
+    /// were, or it is to take another from them, when they take their
+    /// max-content width.
+    attachment_width: f32,
+    /// The width of its content box with them in it, `NAN` where they are to
+    /// be fitted to it again. Less than [`Self::attachment_width`] where it is
+    /// sized by views that wrap: they are as wide as their longest lines.
+    attached_width: f32,
+    /// Its attachments are as wide in [`Self::attachment_width`] as they would
+    /// be with more room: one that is not later may be cut by a width that came
+    /// from them ([`Core::update_attachments`]).
+    attachments_fit: bool,
+    /// The width from which on its attachments are as they are laid out now
+    /// ([`LaidOut::needs`]): they need not be fitted to one that is no less.
+    /// Where something of its own cuts them ([`Self::cut`]) the width its style
+    /// left its content box at most in its last layout, and for
+    /// [`Cut::Widened`] that of the widest of them.
+    attachments_need: f32,
+    /// What its only attachment was cut from ([`LaidOut::cut_from`]), `NAN` if
+    /// that is not known.
+    attachment_cut_from: f32,
+    /// What cuts its attachments, where they do not fit in it.
+    cut: Cut,
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
@@ -1831,6 +1927,10 @@ struct SameLines {
 /// How far past a growing width a text is measured, so that the next widths
 /// of a window's resize need no typesetting ([`measure_text`]).
 const SAME_LINES_AHEAD: f32 = 8.0;
+
+/// None was asked for, and what an engine that has none gives: four bytes less
+/// in each text than two `Option`s.
+const NO_BASELINE: (f32, Points) = (f32::NAN, Points(f32::NAN));
 
 /// What the views above a node pass on to it, as CSS inherits: the text
 /// color and style, the wrapping and selection classes, the alignment and
@@ -1911,6 +2011,10 @@ fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
 /// The final text can have fitted font sizes, so retain it with its layout.
 struct LaidText {
     content: Bounds<Points>,
+    /// The width its lines were typeset in ([`typeset_width`]), up to a pixel
+    /// less or more than that of `content`; infinite when no width would show
+    /// more of it.
+    width: Points,
     layout: TextLayout,
     text: Arc<AttributedText>,
     /// `(layout_hash, box_size)` when the layout is shareable: put back in
@@ -1934,6 +2038,7 @@ impl<P> TextContext<P> {
             text,
             prepared: None,
             same_lines: None,
+            whole: 0.0,
             no_ahead: false,
             near_screen: 0,
             held: false,
@@ -1944,10 +2049,15 @@ impl<P> TextContext<P> {
             min_content_walk: None,
             field: None,
             cache: None,
-            baseline: None,
+            baseline: NO_BASELINE,
             laid_out: None,
             content_box: Bounds::default(),
-            attachment_width: None,
+            attachment_width: f32::NAN,
+            attached_width: f32::NAN,
+            attachments_fit: false,
+            attachments_need: f32::INFINITY,
+            attachment_cut_from: f32::NAN,
+            cut: Cut::Around,
             metadata_changed: false,
             pretty: None,
         }
@@ -1969,6 +2079,7 @@ impl<P> TextContext<P> {
             cache: self.cache,
             baseline: self.baseline,
             same_lines: self.same_lines,
+            whole: self.whole,
             no_ahead: self.no_ahead,
             near_screen: self.near_screen,
             held: false,
@@ -1978,6 +2089,15 @@ impl<P> TextContext<P> {
             laid_out: None,
             content_box: Bounds::default(),
             attachment_width: self.attachment_width,
+            attached_width: self.attached_width,
+            attachments_fit: self.attachments_fit,
+            attachments_need: if self.cut == Cut::Around {
+                self.attachments_need
+            } else {
+                f32::INFINITY
+            },
+            attachment_cut_from: f32::NAN,
+            cut: Cut::Around,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
         }
@@ -1988,8 +2108,20 @@ impl<P> TextContext<P> {
     #[inline]
     pub(super) fn mark_estimated(&mut self, commit_seq: u64) {
         if self.estimated_at == 0 {
-            self.estimated_at = commit_seq.max(1);
+            self.estimated_at = (commit_seq as u32).max(1);
         }
+    }
+
+    /// Whether its last layout was typeset in less than its whole width and
+    /// a content box `width` wide, not rounded to device pixels, has room for
+    /// it: cut or wrapped by a fraction of a pixel, it can have the frame of
+    /// the whole text already.
+    #[inline]
+    fn whole_again(&self, width: impl FnOnce() -> f32) -> bool {
+        // What insets leave of a width in `f32`.
+        const SLACK: f32 = 1.0e-3;
+        matches!(&self.laid_out, Some(l) if l.width.0 + SLACK < self.whole)
+            && width() + SLACK >= self.whole
     }
 
     /// Remount metadata in the same box, keeping any fitted font sizes.
@@ -2053,7 +2185,8 @@ impl<P> LeafContext<P> {
 pub struct ListBind {
     /// The list.
     pub list: NodeId,
-    /// `(slot, item index)` pairs.
+    /// `(slot, item index)` pairs; none for a list the core binds itself
+    /// ([`Core::take_list_binds`]).
     pub binds: Vec<(u32, u32)>,
 }
 
@@ -2212,13 +2345,16 @@ impl ApplyError {
 /// which only grows at its end until the round is over.
 #[derive(Default)]
 struct Retags {
-    /// The views whose `Create` is among the items looked at.
-    made: rustc_hash::FxHashSet<NodeId>,
+    /// The views whose `Create` is among the items looked at, and where.
+    made: rustc_hash::FxHashMap<NodeId, u32>,
     /// The items looked at.
     seen: usize,
-    /// The views that took another kind, with the number of items then:
-    /// their `Create` and `Insert` before that go.
-    retagged: rustc_hash::FxHashMap<NodeId, usize>,
+    /// The views that took another kind and left their place, or wait to be
+    /// made again, with the number of items then: their `Create` and
+    /// `Insert` before that go.
+    unmade: rustc_hash::FxHashMap<NodeId, usize>,
+    /// Where the `Create`s that go are.
+    gone: Vec<u32>,
     /// Last `(parent, pos)` looked up during in-place retags: sequential
     /// sibling retags find their index in O(1) without allocating a map.
     last_pos: Option<(Key, usize)>,
@@ -2287,6 +2423,11 @@ pub struct Core<M: TextEngine> {
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).
     resize_settling: bool,
+    /// Windows and modals whose reported size changed, until the commit that
+    /// lays them out ends.
+    resized_roots: Vec<Key>,
+    /// What their scroll views showed before that (`resize_anchor`).
+    resized_anchors: Vec<resize_anchor::ResizeAnchor>,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
     /// The time of the commit under way by phase ([`Core::set_phase_timing`]).
@@ -2347,6 +2488,10 @@ pub struct Core<M: TextEngine> {
     cull_settled_epoch: u64,
     cull_settled_reclaim_epoch: u64,
     cull_settled_holders: Vec<Key>,
+    /// By parent, a child that was culled or held culled views when they were
+    /// last gone through ([`Core::hold_none`]). A hint, checked when it is
+    /// read: neither has to be there any more.
+    cull_witness: rustc_hash::FxHashMap<Key, Key>,
     /// [`Core::sync_culled`] is making views: those it makes it notes in
     /// its columns itself.
     cull_walking: bool,
@@ -2393,7 +2538,8 @@ pub struct Core<M: TextEngine> {
     attachments_resized: bool,
     /// The text blocks whose attachments were fitted to their width in
     /// this commit: once each, as a text sized by its content takes
-    /// another width from attachments sized by its width.
+    /// another width from attachments sized by its width. Each has
+    /// [`prop_bit::FITTED`].
     attachments_fitted: Vec<Key>,
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).
@@ -2411,6 +2557,21 @@ pub struct Core<M: TextEngine> {
     sticky_nodes: Vec<Key>,
     /// The scroll views their ranges were last sent to.
     sticky_scrollers: Vec<Key>,
+    /// How many scroll views hold views or rows in place
+    /// ([`parent_viewport::holds_any`]): while none does and no view is styled
+    /// sticky, overlays do not look for what holds their anchors.
+    pinning_scrolls: usize,
+    /// Moves on when the views around an overlay's anchor, or which of them
+    /// may stick, may be others than before
+    /// ([`Core::anchor_path_changed`]), or one of them got or lost its sticky
+    /// range ([`Core::holds_others`]). A
+    /// view put in the tree does not move it, as what is around an anchor
+    /// already there stays the same, nor does a range that only moves: it is
+    /// read as an overlay is placed.
+    anchor_paths_epoch: u64,
+    /// The anchors looked up in this epoch and the views around them
+    /// ([`Core::anchor_path`]).
+    anchor_paths: std::cell::RefCell<measure::AnchorPaths>,
     /// What makes the views' bars when the app draws them with the
     /// built-in one ([`Core::set_builtin_scrollbars`]).
     builtin_scrollbars: Option<(crate::element::ScrollbarSource, crate::element::AnyValue)>,
@@ -2479,9 +2640,9 @@ pub struct Core<M: TextEngine> {
     /// `url_scheme` that serves a URL of the app's own scheme, so they are
     /// checked when their props go out ([`Self::settle_web_urls`]).
     web_unchecked: rustc_hash::FxHashSet<(Key, NodeId)>,
-    /// Shader transitions this commit starts ([`MountItem::ShaderTransition`]),
-    /// put first in its batch.
-    transition_starts: Vec<MountItem>,
+    /// Shader transitions whose `value` was set since the last commit, which
+    /// starts them ([`Core::start_transitions`]).
+    transition_values: Vec<NodeId>,
     /// The shader views whose layers read pictures (`sample_content`, ...).
     pictured: rustc_hash::FxHashSet<NodeId>,
     /// The parents views left this commit, while any shader reads
@@ -2611,6 +2772,12 @@ pub struct Core<M: TextEngine> {
     resized: Vec<Key>,
     /// Nodes that lost a child while `scoped_layout` waits.
     restructured: Vec<Key>,
+    /// Nodes this commit inserted from outside the tree with a view made
+    /// before: a scoped layout animation may be asked for after them.
+    put_back: Vec<NodeId>,
+    /// Those nodes while a commit places its frames, empty between commits
+    /// (`layout_scope.rs`).
+    put_back_keys: layout_scope::Keys,
     /// The nodes whose padding or margin uses `env()` (`Node::env`).
     env_styled: rustc_hash::FxHashSet<NodeId>,
     /// The nodes whose corners follow their parent's (`Node::parent_corners`).
@@ -2630,6 +2797,9 @@ pub struct Core<M: TextEngine> {
     /// The pages with a `supportedOrientations` (their
     /// [`crate::ModalConfig::PORTRAIT`] bits), in the order they got it.
     orientation_pages: Vec<(Key, u8)>,
+    /// The app's own setting ([`crate::mobile::set_supported_orientations`]),
+    /// under every page's (0: none).
+    app_orientations: u8,
     /// What [`Command::Orientations`] last said (0: the app's own).
     orientations_shown: u8,
     /// Nodes whose classes say `pointer-events-none`: without any, moving
@@ -2727,6 +2897,9 @@ pub struct Core<M: TextEngine> {
     /// The views a pointer passed on into an element is over
     /// (`ElementRef::hover_at`), by element, innermost first.
     passed_hovers: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
+    /// The views a pointer passed on into an element went down over
+    /// (`ElementRef::press_down_at`), by element: those that read `active:`.
+    passed_presses: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
     /// Nodes whose `position: fixed` changed: made overlays (or views again)
     /// as the commit starts ([`Core::sync_fixed`]).
     fixed_changed: Vec<(Key, NodeId)>,
@@ -2805,6 +2978,15 @@ pub struct Core<M: TextEngine> {
     class_env: ClassEnvironment,
     /// The appearance the app asked for.
     appearance: crate::platform::Appearance,
+    /// The color scheme of each desktop window that has its own
+    /// (`WindowAttributes::color_scheme`), by its root node: empty while
+    /// none has one, and then styling a view reads nothing more
+    /// ([`Core::class_env_for`]).
+    window_schemes: rustc_hash::FxHashMap<NodeId, crate::platform::ColorScheme>,
+    /// Views taken out of a window with a color scheme of its own, out of
+    /// the tree now, by key: that scheme, which they keep until they go into
+    /// the tree again ([`Core::taking_out`]). Empty while no window has one.
+    taken_out_schemes: rustc_hash::FxHashMap<Key, crate::platform::ColorScheme>,
     /// The platform reports dark appearance.
     system_dark: bool,
     /// [`Core::set_max_nodes`].
@@ -2840,6 +3022,10 @@ pub struct Core<M: TextEngine> {
     /// [`crate::desktop::QuitMode::Explicit`] in a bare core,
     /// [`crate::desktop::QuitMode::Platform`] in an engine host.
     default_quit_mode: crate::desktop::QuitMode,
+    /// The updater asked for the next restart command
+    /// (`Action::UpdaterRestart`), which then leaves without the
+    /// `application` capability; the app's own restarts need it.
+    updater_restart: bool,
     /// nsh.json's `"window"` launch defaults ([`Core::set_main_window`]):
     /// the first app window inherits them, since the host has no visible
     /// window of its own.
@@ -2910,6 +3096,22 @@ impl<M: TextEngine + 'static> Core<M> {
             .set_measure(Rc::new(move |font, text| {
                 crate::canvas::line_metrics(&*engine, font, text)
             }));
+        let locale_engine = core.text_engine.clone();
+        core.components
+            .runtime
+            .set_measure_in_locale(Rc::new(move |font, text, locale| {
+                crate::canvas::measure_line_in_locale(&*locale_engine, font, text, locale)
+            }));
+        core.components
+            .runtime
+            .set_shaping_locale(core.components.shaping_locale);
+        let engine = core.text_engine.clone();
+        core.components
+            .runtime
+            .set_measure_styled(Rc::new(move |style, text| {
+                crate::canvas::styled_advance(&*engine, style, text, None)
+            }));
+        core.share_classes();
         core
     }
 }

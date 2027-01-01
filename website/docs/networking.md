@@ -282,6 +282,8 @@ In TSX, `AbortSignal.timeout(ms)` makes a signal that aborts after a delay, and 
 const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
 ```
 
+Without one, a request fails when connecting or waiting for the response to begin takes longer than about a minute. Once the response has begun it may take as long as it needs, quiet stretches included (an event stream between two events), also when the server is gone without closing the connection. If your app should give up on it, pass a signal, or cancel the task in Rust. On the web, the browser's own limits apply. On Apple platforms the system holds back the start of a `text/plain` response, or of one without a `Content-Type`, until it has about 512 bytes to check the type, and the request fails if that takes longer than the minute; a server that streams one should send `X-Content-Type-Options: nosniff`.
+
 A component that loads data should cancel when it goes away: a Rust task does on its own, and TSX aborts in [`cleanup`](./reactivity.md):
 
 ```tsx tabs

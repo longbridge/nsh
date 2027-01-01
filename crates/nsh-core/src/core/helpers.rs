@@ -39,10 +39,11 @@ pub(super) fn serves(
     access.allows_webviews() && crate::web_resource::served_scheme(url, schemes).is_some()
 }
 
-/// The message for a refused URL.
+/// The message for a refused URL, which is logged too.
 pub(super) fn not_granted(what: &str, uri: &str, capability: &str) -> String {
     let advice = crate::access::grant_advice(uri, capability);
-    format!("{what} {uri} is not granted: {advice}")
+    let shown = crate::access::shown_url(uri);
+    format!("{what} {shown} is not granted: {advice}")
 }
 
 /// The message for a web view source that is a script and not a page
@@ -451,7 +452,7 @@ pub(super) struct StyleRecord<L, V, X> {
     /// A sticky box's insets, taken out of its layout.
     pub(super) sticky: Option<taffy::Rect<taffy::LengthPercentageAuto>>,
     pub(super) perspective: Option<Points>,
-    pub(super) object_fit: Option<ResizeMode>,
+    pub(super) image_fit: crate::style::ImageFit,
     pub(super) wants_fixed: bool,
     pub(super) env: crate::style::EnvEdges,
     pub(super) z_index: i32,
@@ -598,6 +599,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
                 | C::SendInput { .. }
                 | C::SetJsResponder { .. }
                 | C::ClearJsResponder
+                | C::EndPresses
                 | C::Announce { .. }
                 | C::ImageInfo { .. }
                 | C::AccessibilityFocus
@@ -640,6 +642,51 @@ pub(super) struct TextAttachments<'a> {
     /// How those not met yet stand in their line, in the order they are met
     /// ([`Core::attachments_of`]).
     pub(super) in_line: std::slice::Iter<'a, InLine>,
+}
+
+/// What laying out an attachment ([`Core::layout_attachment`]) found.
+pub(super) struct LaidOut {
+    /// There are percentages of the text's width, of its own or of the view
+    /// it shows: it can then keep its size in another width and still move
+    /// its content, as with a padding that is one.
+    pub(super) shares: bool,
+    /// It takes a share of the text's width, or has one of its own: how wide it
+    /// is says nothing of the room it needs ([`Self::needs`]).
+    pub(super) takes_share: bool,
+    /// The margins its style sets are others than its last layout had.
+    pub(super) margins_changed: bool,
+    /// The width its content gives its box where there is room for it, without
+    /// its margins; 0 where its content gives it none.
+    pub(super) natural_width: f32,
+    /// [`Self::natural_width`] where it is cut and that says all there is to
+    /// know of it, as it has no margins and no maximum; else `NAN`.
+    pub(super) cut_from: f32,
+    /// The width of its text from which on it is as it was laid out now, its
+    /// margins included: that of its content. Infinite where it is cut, or
+    /// takes a share of that width.
+    pub(super) needs: f32,
+    /// It did not fit in its text's width, which it makes wider: it was laid
+    /// out in what the text's own maximum leaves it (`None` without one).
+    pub(super) grown: Option<Option<f32>>,
+}
+
+/// The box of an attachment, fitted to its content
+/// ([`Core::fit_attachment_box`]).
+pub(super) struct FittedBox {
+    /// The content width of its text.
+    pub(super) width: Option<f32>,
+    /// The maximum its style sets, or `width` where it is `held` in that.
+    pub(super) max_w: Option<f32>,
+    /// What it shows has a maximum of 100% or less.
+    pub(super) held: bool,
+    /// [`LaidOut::natural_width`]. Before that what it had, `NAN` if that is not
+    /// known ([`LaidOut::cut_from`]): where it is still cut it is not laid out
+    /// at the width of its content to learn that.
+    pub(super) natural_width: f32,
+    /// Its content is no wider than the text's width it was to fit in.
+    pub(super) whole: bool,
+    /// [`LaidOut::grown`].
+    pub(super) grown: Option<Option<f32>>,
 }
 
 /// How an attachment stands in its line ([`Core::attachments_in_line`]).

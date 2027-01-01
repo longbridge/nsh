@@ -76,7 +76,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
   system notifications and the badge; denied, each function rejects or throws. Also `nsh-extra`'s `Push`, checked in
   each call of its JS face but `available` (`push/mod.rs` `granted`): its token, its hub of deliveries, the
   presentation settings and the delivered notifications are the process's, so a VM without the grant must not reach
-  them, and the system's permission is the whole app's, with none asked for registering or background deliveries), `mediaSession` (`nsh`'s `MediaSession`: publishing Now Playing metadata and playback state and receiving `play` / `pause` / `stop` transport actions; denied, setting `metadata` or `playbackState` or calling `setActionHandler` throws `ERR_ACCESS_DENIED`, while reads still return `null` / `"none"`, and the core also checks `Access::allows_media_session` and `Environment::media_session` before emitting `Command::MediaSession`), `host`
+  them, and the system's permission is the whole app's, with none asked for registering or background deliveries), `mediaSession` (`nsh`'s `MediaSession`: publishing Now Playing metadata and playback state and receiving `play` / `pause` / `stop` / `nexttrack` / `previoustrack` transport actions; denied, setting `metadata` or `playbackState` or calling `setActionHandler` throws `ERR_ACCESS_DENIED`, while reads still return `null` / `"none"`, and the core also checks `Access::allows_media_session` and `Environment::media_session` before emitting `Command::MediaSession`), `host`
   (`nsh`'s `host`: the embedding app's functions `host.call` may call, names or prefixes ending in `*`, `true` for all;
   names and grants are 1 to 128 of `[A-Za-z0-9_.:-]` without `..` (`access::valid_host_name`), and the core refuses
   the call of any other name before it reads the grants, since hosts may put names in paths or URLs;
@@ -118,6 +118,12 @@ trusted: every limit and check is enforced in Rust, never in JS.
   Android offers the URL the WebView's `DownloadListener` reports (after the WebView's redirects), and the request NSH
   makes for it (`WebDownloads.java`) follows a redirect only to a URL `Native.allowsWebview` grants; another fails
   `ERR_ACCESS_DENIED` before it is requested.
+- Videos and sounds are loaded by the platforms' players, which follow redirects themselves. For an app that restricts
+  its hosts, Android keeps the player on the source's host and follows redirects that leave it itself, each checked by
+  `Access::media_redirect` (`MediaSources.java`; `crates/nsh-platform-android/tests/media-redirects/run.py` checks the
+  packaged app on a device). A playlist's segments are not checked, neither the hosts it names nor their redirects.
+  AVPlayer, Media Foundation and GStreamer (GTK's and GPUI's) are given the checked URL and their redirects are not
+  checked.
 - What a refusal does: every call JS makes fails with `JsError::access_denied` (`ERR_ACCESS_DENIED`, `permission` the
   capability's key, `resource` what was asked for, `""` when the capability has none), which its promise rejects with.
   The modules check in the call, on the `System` the call gets, so the error is typed and nothing is queued:
@@ -128,8 +134,10 @@ trusted: every limit and check is enforced in Rust, never in JS.
   carries `code`, `permission` `"network"` and `resource` the request's or the redirect's URL (`access::Refused`,
   `Host::fetch_refused`). A refused source (image, placeholder, video, web view `src` or `html`) shows nothing (a refused `baseUrl` is dropped and
   the HTML loads without it) and
-  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation. A `javascript:` address
-  is refused as a web view's source and by `load()` for every app, with or without capabilities
+  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation, whose event also has
+  the whole `url`. The log names the page or the download a web view refuses by its scheme and host only
+  (`access::shown_url`): a link may carry a one-time token, and packaged desktop apps keep the log in a file. A
+  `javascript:` address is refused as a web view's source and by `load()` for every app, with or without capabilities
   (`access::is_script_address`): it is a script, no page. What has no caller
   to answer (the status bar, a canvas image) only logs. Rust components' calls keep their Rust types: the core's
   checks answer them as the system would with nothing there (an empty clipboard, no picked files, `open_url` `false`)
@@ -154,14 +162,22 @@ trusted: every limit and check is enforced in Rust, never in JS.
   canonical form (the nearest existing ancestor canonicalized once per VM, `Roots` in `sys.locals`), so the call
   does no disk work on the engine thread; a path reaching a root through an outside symlink is refused. The
   operation then runs off the engine thread in the granted root, opened (on Unix component by component with
-  `O_NOFOLLOW` from `/`, ancestors for search only) as a cap-std `Dir`, so no symlink leads it outside; a write
-  creates a root that does not exist yet, a read finds nothing in it. Operations on links (`lstat`, `readlink`,
+  `O_NOFOLLOW` from `/`) as a cap-std `Dir`, so no symlink leads it outside. The root and the folders on the way to
+  the entry are opened for search only, as a phone lets an app reach its files through `/` but not list it: below the
+  root by cap-std where there is an `O_PATH`, else by `confined::enter` (Apple's platforms). A write creates a root
+  that does not exist yet, a read finds nothing in it. Operations on links (`lstat`, `readlink`,
   `exists`, `unlink`, `rename`, `rmdir`) act on the last component itself. Files are opened non-blocking and must be regular files. One VM has at most 1024 operations and
   64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). `${dataDir}`, `${pluginDir}`,
   `${homeDir}` and `${cacheDir}` are resolved from trusted host configuration; `${cacheDir}` is the
   directory `nsh_core::cache_dir()` reports, and is unconfigured (so grants nothing) where the app keeps no disk cache:
   the web, or disk caching off. On Windows the root `/` stands for every local drive (`access::fs_roots`, expanded
-  where roots are walked, not in the signed manifest). Relative roots are anchored at the host plugin
+  where roots are walked, not in the signed manifest), and for the user's WSL distributions: `access::wsl_path` lists
+  them from the registry, for a path that names one only. A path `"/"` grants this way is opened as `\\wsl$\<name>\`, whichever name
+  the path has: `wsl.localhost` is a valid host name, which Windows asks the DNS server for, to log in over SMB to
+  the address in the answer, when no distribution answers. Calls that resolve a path as written on the engine thread (`openPath`,
+  `revealPath`, `moveToTrash`, `System::readable_file`) refuse these paths (`fs::grant_with`). Whatever write roots grant,
+  `updates` in the app's data directory, where NSH keeps installed updates, is read-only to the app, also through a
+  distribution's mount of the drive (`/mnt/c`). Relative roots are anchored at the host plugin
   directory; an unconfigured anchor grants nothing. Read and write grants are separate. Environment visibility
   uses the default metadata-name list in `default-env` (language, time zone, terminal and desktop kind only: no
   identity, paths or proxies, which can carry credentials), plus explicit `process.env` names (matched exactly, ignoring case only on Windows)
@@ -220,12 +236,13 @@ twice before anything leaves the app: the URL (`check_url`: absolute, at most 16
 characters, never `javascript:`, `vbscript:`, `data:`, `blob:`, `file:`, `about:` or `asset:`, which run code or
 reach the app's own data rather than another app, and no scheme of one letter, which is a Windows path (`C:/…`)
 that `ShellExecuteW` would run as the program or script it names; on Windows also none of the system's own schemes for
-folders, searches and help, `REFUSED_ON_WINDOWS`, and its backend opens only a scheme whose class has the `URL Protocol`
-value, since `ShellExecuteW` reads any other as a name of the shell's; a web address needs a host) and the `openUrl` capability
+folders, searches and help, `REFUSED_ON_WINDOWS`, and its backends (Win32, GPUI) open only a scheme whose class has the
+`URL Protocol` value, since `ShellExecuteW` reads any other as a name of the shell's; a web address needs a host) and the `openUrl` capability
 (`Capabilities::open_url`: `true`, every scheme, or `{ "schemes": [...] }`; `Access::allows_open_url`), in the
 module's call (its promise rejects: a `TypeError` for the URL, `ERR_ACCESS_DENIED` for the capability) and again in
 the core for Rust callers (`false`, logged once). The embedding app's URL
-handler sees only URLs that passed both (`embedding.md` "The host channel").
+handler (on the web the `openUrl` of the page's host) sees only URLs that passed
+both (`embedding.md` "The host channel").
 
 The system's file dialogs and file manager for local paths (`nsh_core::file_dialog`: `FileDialog`,
 `open_path`, `reveal_path`, `move_to_trash`) are no gate for Rust callers: they are native code that reaches the

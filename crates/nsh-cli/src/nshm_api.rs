@@ -1461,7 +1461,7 @@ mod tests {
         let work = root.join("gauge");
         fs::create_dir_all(&work).unwrap();
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = crate::git::command()
                 .arg("-C")
                 .arg(&work)
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])

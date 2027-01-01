@@ -76,7 +76,8 @@ inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPr
 sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
 also steps the scroll view or list near whose edge the pointer is. Both skip what the views around it clip under the
 pointer (`Core::shows_at`): each clip counts where it is drawn, translations and sticky pinning included, and not at all
-where the core cannot tell (a scale, a rotation, an animated value, a mirrored list's rows). While a drag goes on, the
+where the core cannot tell (a scale, a rotation, an animated value, a mirrored list's rows). Both go by the box a view
+shows as under the zooms of the scroll views around it (`Core::shown`). While a drag goes on, the
 core binds Escape in its window with every combination of modifiers, over the app's, the views' and the overlays'
 bindings.
 
@@ -97,7 +98,8 @@ download id. Backends hold native objects and streams; the common coordinator
 decides app-facing `DownloadPending` and `Download` events, destinations, publication and terminal outcomes.
 
 `source` records where the bytes come from: `Transfer` is a held browser response, `Request` a request NSH owns,
-`None` metadata after the engine released the response, and `Page` the reserved page-data source. Optional
+`None` metadata after the engine released the response, and `Page` bytes only the page has, which NSH reads from
+it. Optional
 `method`, `mime_type` and expected `bytes` are observations, not guesses. In particular, a URL-to-method cache
 cannot correlate concurrent requests or redirected POSTs to Android's `DownloadListener`.
 NSH does not silently re-request a released response.
@@ -142,9 +144,19 @@ one GET of that URL itself on a thread of its own, with the page's cookies (`Coo
 `Accept-Encoding: identity`, so the file is the bytes as served. It follows redirects only to what the web view may
 show. The listener does not say how the page asked, so the offer has no `method` and a form's POST download is
 fetched with a GET. The offer declares no `bytes`: the listener's length is the WebView's response's, maybe
-compressed, and the core holds a file to a declared size. A `data:` URL is decoded there, and a `blob:` URL, whose
-bytes only the page holds, is offered as `None`. Neither names a file, and the link's `download` attribute does not
-reach the listener: the name is the response's `Content-Disposition` one, else `download` with the type's extension.
+compressed, and the core holds a file to a declared size. A `data:` URL is decoded there. It names no file, and the
+link's `download` attribute does not reach the listener: the name is the response's `Content-Disposition` one, else
+`download` with the type's extension.
+
+Only the page holds the bytes of a `blob:` URL. Once the app listens to downloads, a script that runs before the
+page's own (`WebPageFiles.SCRIPT`, through `WebStartScript`) keeps the `Blob` behind each URL the page makes, and the
+clicked link's `download`. As the page revokes a URL its `Blob` goes, 10 seconds later if a link with it was clicked.
+The offer is `Page`, with that name and the blob's size, and the transfer thread reads the blob in parts of 512 KiB
+through `evaluateJavascript`, so the page gets no bridge to the app. It reads the object, not the URL: a page's `Content-Security-Policy` can refuse to fetch
+`blob:`, and pages revoke the URL right after the click. A download the page leaves before its end fails. A blob made
+in a frame or a worker, or before the app listened, and every blob of a WebView without start scripts (before Android
+9, or an old WebView package) is offered as `None`.
+
 `StartDownload` is answered once the staging file exists; a running download's `CancelDownload` once its writer
 stopped. A transfer still reports its stop after its web view went (the cancel's answer, else `DownloadEnd` failed
 with `ERR_NSH_DOWNLOAD_TEARDOWN`), so the staging is cleaned. Commands reach `WebBox.downloadRequest` as Mounter's
@@ -276,6 +288,15 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   GPUI's `PinchEvent` (`touchpad_pinch`; its Linux deltas change the absolute scale), the web Safari's `gesturestart` /
   `gesturechange` / `gestureend` (`nsh.js` `pinchEvent`). Windows and the other browsers report a touchpad pinch as
   Ctrl + wheel, which `onWheel` hears, so they raise no `onPinch`.
+- **`onMouseDown`** (any element): a mouse button went down over it or a view inside it (the DOM's `mousedown`), with
+  `onMouseUp`'s payload: `button` names the pressed one and `pressedButton` is the same (`MouseEvent::pressed`; Rust
+  `.on_mouse_down`). It comes before the `onPressDown`, `onContextMenu` or back navigation of the same press, inside out,
+  on the platforms that report `onMouseUp`. The views that heard it hear that button's `onMouseUp` wherever it is
+  released, outside them and the window too, and when the system takes the mouse (`WM_CAPTURECHANGED`, `GrabBroken`,
+  `pointercancel`, a menu tracking the mouse), where it was last: `nsh_core::input::MouseDownTracker`, `nsh.js`'s
+  `buttonDown` / `mouseUp`. A view removed meanwhile hears nothing. Until a view listens, a press costs one flag
+  test and no hit test; then the primary button's is told by `down`, of the view it found for the press. A press that
+  moves or resizes the window is the window's and is not reported.
 - **`onMouseUp`** (any element): a mouse button was released over it or a view inside it (the DOM's `mouseup`):
   `button` names it (`"left"`, `"right"`, `"middle"`, `"back"`, `"forward"`), with `position`, `pagePosition` and
   `modifiers` (`EventPayload::Mouse`, `MouseEvent`; Rust `.on_mouse_up`). The primary button's release also
@@ -283,9 +304,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   the view under the pointer, as a move does, and every listener hears it; iOS and Android never report it (an iPad
   or Android mouse included). On macOS a Control-click's release is the secondary button's (`"right"`), as its press
   is; a right click's release
-  is what completes it, so an app that waits for it can open its menu without a timer or a press guess. Only a release
-  over the view (or a view inside it) is reported: the event has no pointer capture, so a release after the pointer
-  leaves the view or the window is not heard. The headless
+  is what completes it, so an app that waits for it can open its menu without a timer or a press guess. A release
+  elsewhere is heard only by a view whose `onMouseDown` heard that button's press. The headless
   driver's `rightClick` and the desktop test agents (Linux's included) release the secondary button too.
 - **`onAuxClick`** (host views; the DOM's `auxclick`): a non-primary mouse button was pressed and released within the
   10-point Euclidean `PRESS_SLOP` without an existing action taking either transition (`EventKind::AuxClick`,
@@ -338,7 +358,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   part projected focused (a tree's or a list's cursor) shows it too while the control's focus shows.
   On iOS a tap on a stop makes it the first responder, so a hardware keyboard's keys reach it, except while the
   software keyboard is up for an input: the input keeps it, as it does when a UIKit control is tapped, so the
-  keyboard stays and the layout does not move under the finger (`Mounter::press_changed`).
+  keyboard stays and the layout does not move under the finger (`Mounter::focus_node`). A stop that listens with
+  `onTextInput` takes the focus then too, as the keyboard stays up for it. In a scroll view
+  `keyboardShouldPersistTaps` comes first: a tap that hides the keyboard focuses nothing.
   Focus and presses are separate: `ViewProps::focus_stop` decides, from
   `focusable` (`Prop::Focusable`, `ViewProps::focusable`; Rust `.focusable(..)`) and whether the view takes presses,
   and every platform that moves the focus between views asks it (macOS `input::is_key_stop`, the web's
@@ -409,7 +431,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   trigger (before it, on Shift+Tab), however the menu opened: the key stops at the menu, whose popup is a window of
   its own on the desktops, and the core focuses the trigger's neighbour in its own tree order
   (`ElementRef::focus_past`: the window's or the dialog's stops, wrapping around at the ends). The core
-  sets `ViewProps::tab_after` on each shown overlay (the view it follows), and the platforms that order Tab
+  sets `ViewProps::tab_after` on each shown overlay (the view it follows, or the list whose rows all come before it:
+  the cells of a list are recycled, so none of them is named), and the platforms that order Tab
   themselves walk with `nsh_core::input::tab_order`: the headless driver, Windows and GPUI; the TUI orders Tab by
   `MountItem::TreeOrder`, which has overlays there already. The web gets it as `tabAfter` and places the overlay
   in the same walk over the DOM, where an overlay's view is the last of its root view; the browser moves the focus
@@ -423,10 +446,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
   headless driver walks links (`Screen::tab_stops`), the TUI, the web (`linkStops`, the browser's ring on the link's
   elements), Android (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link, drawn in
-  the highlight color as Android's own texts draw theirs) and Windows (`keyboard::focus_link`: `Keyboard` holds the
-  owning text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed
-  line rects, and UI Automation exposes the link's keyboard-focusable and focused state); macOS, Linux and GPUI follow
-  in a later change, drawing their focus cue over the link's rects.
+  the highlight color as Android's own texts draw theirs), Windows (`keyboard::focus_link`: `Keyboard` holds the owning
+  text view and link node, `DrawnText::focused_link` paints a rounded accent focus ring over the link's trimmed line
+  rects, and UI Automation exposes the link's keyboard-focusable and focused state) and macOS (`links.rs`, `macos.md`
+  "Keyboard focus for views") too; Linux and GPUI follow in a later change, drawing their focus cue over the link's
+  rects. Of a link's states `set_states` takes the focus alone: its `hover:` and `active:` are the core's own, from the
+  link's events (`span_state`), whatever a platform reports.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
@@ -589,28 +614,32 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   triggers; an `expanded` element without it is a disclosure that shows its content in place; the web sets
   `aria-haspopup`, the terminal marks a disclosure `▸` / `▾` and a popup trigger not; elsewhere it is not exposed yet),
   `invalid` (`aria-invalid`: the content does not pass the app's checks, a rejected field; `aria-invalid:` classes
-  style it; a slot's element keeps the app's beside the component's states);
+  style it; a slot's element keeps the app's beside the component's states),
+  `required` (`aria-required`: user input or selection is required before submission; a slot's element keeps the app's
+  beside the component's states);
   `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
   their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text
   then its label (without a level its text is its value, as static text's), `current` is not exposed
   (AppKit has no attribute for it), `invalid` is WebKit's `AXInvalid` attribute, which the view
-  answers itself (`view.rs`); iOS a pressed toggle carries the selected trait (UIKit's toggle
-  trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value (an input's `invalid` in the hint, its value
+  answers itself (`view.rs`), and `required` sets `accessibilityRequired` (`text_input.rs` answers it on editors too); iOS a pressed toggle carries the selected trait (UIKit's toggle
+  trait is iOS 17's), mixed, `current`, `invalid` and `required` are spoken in the value (an input's `invalid` and `required` in the hint, its value
   being its text: with VoiceOver's hints turned off it is not spoken), `group` / `region` / `navigation` / `tree` /
   `toolbar` are semantic-group containers named by their label (never one element hiding their content), and so are
   `alert` / `status` / `table` / `grid` unless they hold no element, when a labelled one is an element itself
   (`native_view.rs` `is_element`), no level; Android a toggle
   is a checkable `ToggleButton`, `current` and mixed go in the state description, `invalid` there too and in
-  `setContentInvalid`, roles without a widget class in the
+  `setContentInvalid`, `required` calls `setFieldRequired` on API 36+ and goes in the state description on earlier
+  API levels, roles without a widget class in the
   role description, no level, an input's on its `EditText` with its name in the hint text; Windows a toggle has the Toggle pattern (and "toggle button"), landmarks
   (`UIA_LandmarkTypePropertyId`), `Tree` / `TreeItem` control types, a heading's `HeadingLevel1`…`9`, a tree item's
-  `UIA_LevelPropertyId`, `current` and `invalid` in `AriaProperties`, `invalid` also as `IsDataValidForForm` false;
-  Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry); GPUI AccessKit's roles,
-  `toggled`, `level`, `aria_current`, `invalid`; the web the ARIA attributes (`aria-invalid` on an input's field
-  too; `selected` on a button as `aria-pressed`, ARIA having no `aria-selected` there: `false` once it has been
-  selected, an explicit `pressed` wins, and one with `current`, `has_popup` or `expanded` gets none).
+  `UIA_LevelPropertyId`, `current`, `invalid` and `required` in `AriaProperties`, `invalid` also as `IsDataValidForForm` false, `required` as `IsRequiredForForm` true;
+  Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry), `Required`; GPUI AccessKit's roles,
+  `toggled`, `level`, `aria_current`, `invalid`, `required`; the web the ARIA attributes (`aria-invalid` on an input's field
+  too; `aria-required` only on ARIA roles that support it and on an input's field; `selected` on a button as `aria-pressed`, ARIA having no `aria-selected` there: `false` once it has been
+  selected, an explicit `pressed` wins, and one with `current`, `has_popup` or `expanded` gets none; on a radio `checked`
+  alone, `aria-selected` not being allowed there either).
   `accessibilityActiveDescendant` and `accessibilityControls` (`aria-activedescendant`, `aria-controls`) name
   another element by its ref: the item active inside a focused control, the element it controls. The core looks the
   refs up each round into the native ids of `Accessibility::active_descendant` / `controls` (`core/relations.rs`),
@@ -658,8 +687,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   of the range, allowing for rounding) and rejects larger jumps. The app chooses the actual step size.
 - **Frames**: `requestAnimationFrame` / `cancelAnimationFrame` follow the display (CADisplayLink / Choreographer).
 - **Back button** (`nsh/mobile`): `BackHandler.on("press", listener)` (returns the function that removes it; a
-  listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after modals, the top
-  overlay listening to `onCancel` and stacks; the app exits when nothing handles it. Rust components listen with `cx.on_back_press(..)`, before JS's listeners; the root wants
+  listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after the top overlay
+  listening to `onCancel` and modals, before stacks; the app exits when nothing handles it. Rust components listen with `cx.on_back_press(..)`, before JS's listeners; the root wants
   the button while either side listens (`docs/dev/components.md`). `BackHandler.on("progress", listener)` /
   `on_back_progress(..)` follow the predictive back gesture (the root's `BackProgress`, Android 14+): while one
   listens, a gesture no modal takes goes to the app and the stacks do not preview their pop; the core decides at the
@@ -735,8 +764,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`nsh/base`: a promise of `{ action }`, the chosen action's `id` (required: the app's name for it, never its label), `null` when closed without an action;
   `presentation: "actionSheet"` is a list dialog on Android; every label is the app's: NSH adds no strings of its
   own, and an iPad / Mac action sheet gets an untitled cancel action). Answers come back as the
-  root's `Dialog` event, which the core resolves. Embedding apps forward their controller's status bar to `nsh_status_bar_style()` / `_hidden()` / `_animation()`,
-  and its `supportedInterfaceOrientations` to `NshAppView.supportedInterfaceOrientations` (a page's `supportedOrientations`; `nil`: the controller's own).
+  root's `Dialog` event, which the core resolves. Embedding apps forward their controller's status bar to `nsh_status_bar_style()` / `_hidden()` / `_animation()` (the default once the app stops),
+  and its `supportedInterfaceOrientations` to `NshAppView.supportedInterfaceOrientations` (a page's `supportedOrientations`, else the app's `setSupportedOrientations`, until the app stops; `nil`: the controller's own).
 - **Right to left**: the user's language sets the root's direction (again at once when it changes);
   `direction` (`inherit` / `ltr` / `rtl`) overrides it per view. The core resolves each node's direction (inherited, also for
   subtrees built detached), sets taffy's `direction` (rows run from the right), keeps the left and right properties
@@ -970,8 +999,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   while no dialog is shown above its root view, whose own close takes the key first (`Core::under_dialog`): the
   core binds Escape in the root's table, one binding in each window showing such an overlay, scoped to that window
   like a view's `on_key` (`KeyBinding::window`), its id derived from the window (`overlay::escape_binding`), so
-  Escape goes to the top overlay of the window it is pressed in; the back button, which only the main window sends, goes to the main window's, before
-  the views' and JS's listeners). Whether to close is the app's or `nsh/base`'s.
+  Escape goes to the top overlay of the window it is pressed in; so does the back button (on the desktops the mouse's
+  and the keys that go back), to that of the root view in front there, the newest dialog's or without one the window's,
+  before the dialog and the views' and JS's listeners: that root view listens to `BackPress` meanwhile
+  (`watch::BACK`), and the platform asks it first). Whether to close is the app's or `nsh/base`'s.
 - **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
   the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
   `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The
@@ -1026,7 +1057,9 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   anchor decides nothing again). Before any input the focus counts as the keyboard's (an `autoFocus`), as it
   does for `focus-visible:`. A hint binds no key, as the desktops' tooltips take none: Escape does with
   one shown what it does without it. A hint a press hid shows for the focus again only once the keyboard brings the
-  focus back. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
+  focus back. A popup that opens against a hint's anchor, or with it as its trigger, hides the hint and ends its wait
+  (`Core::hide_hints_beside`), as a shortcut, hover or the app opens one with no press; the pointer's does not show
+  while it is open. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
   `on_hint_hide`, with a `HintReason`: `Pointer`, `Focus`, `View`), and `OverlayConfig::open`
   (`hint_open`) decides instead when its owner does (`nsh/base`'s `Tooltip`, whose own state is controlled or not).
   Touch screens never watch the pointer: a hint shows there for the keyboard's focus (a hardware keyboard) or when
@@ -1104,6 +1137,21 @@ next `reload()`, `load()` or new source shows a page again. Android's `WebBox` h
 `onRenderProcessGone` and makes a new WebView for it; the WebKit backends reload the
 same web view.
 
+iOS starts a web content process with each `WKWebView`, and the GPU and networking
+processes when no other web view keeps them running: most of the time until a page shows.
+They end with the last web view. So when a surface's last one goes, `web.rs` in
+`nsh-platform-ios` makes the next half a second later (`SpareWeb`, one per surface), with
+nothing loaded and with the props a configuration fixes (`incognito`, `zoomable`) as the
+last one had them. Making it takes the main thread longer than a frame, so it waits until
+no view scrolls. The next web view of that kind takes it; one with URL schemes of its own
+is always made anew. An `incognito` spare has a data store of its own, like any other web
+view. An app that never closes a page has no spare, and none waits beside a page that
+shows, so a page opened in place of another is as slow and as large as without it. The
+spare keeps WebKit's processes running, so it ends when no web view takes it within 10
+seconds, when the app goes to the background and at a memory warning. macOS starts these
+processes with the first load instead, so its spare
+([First native views](macos.md#first-native-views)) saves only the making.
+
 `injectedJavaScriptBeforeContentLoaded` runs as each document starts: WebKit's user scripts and WebView2's
 document-created scripts do this themselves. Android's framework has no such script, but the WebView package offers
 one to androidx.webkit (`addDocumentStartJavaScript`); `WebStartScript` calls the same interfaces without the
@@ -1115,6 +1163,12 @@ that URL is a page of its own). Every other document then gets it from `evaluate
 runs after the document's first scripts; run there for the `html` document, it landed in the blank document before it
 and never ran.
 
+In a page with `javaScriptEnabled={false}` WebKit treats only the page's own scripts as off. Chromium turns off everything
+the page would call: WebView2 still runs a script the host hands it, but no listener, timer or observer that script sets
+up. So what the document scripts leave to a listener (`injectedJavaScript` and the style of `scrollable={false}` wait for
+the document) runs again from the host on `DOMContentLoaded` (`WebItem::scripts_left`). Android's WebView runs no script
+of the host's either.
+
 A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
 sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key
 events. Android's `WebBox.sendInput` hands the WebView itself a finger's down and up (at `getScale()`, the pixels of a
@@ -1124,11 +1178,33 @@ for an event without one. What no US key types is committed through the focused 
 
 `scrollable={false}` stops only the user scrolling the page's viewport: the page still
 gets every touch (its own drag handlers, sliders and sortable lists work) and its scripts
-still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. Android and Windows
-put `html { overflow: hidden !important; }` in each document (Android from `WebBox.java`
-as the document starts and when the prop changes, never by keeping moves from the
-WebView), Linux a user style sheet hiding the top document's overflow; macOS keeps wheel
-and trackpad scrolls from the page.
+still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. macOS keeps wheel and
+trackpad scrolls from the page. Android puts `html { overflow: hidden !important; }` in each
+document (from `WebBox.java` as the document starts and when the prop changes, never by keeping
+moves from the WebView). Windows and Linux run `nsh_core::webview::scroll_script` in it, which
+adds that rule and one for the body. The viewport takes the `overflow` of `html`, or the body's
+when `html` has none and neither has containment. With `html` hidden, a body whose `overflow` was
+the viewport's would keep it for itself: a box that the user can scroll, or that cuts the page off
+and hides its size from the page's scripts. So it gets `visible`. In every other page the body's
+makes it a box in a browser too, and stays, with `hidden` for what the user could scroll. The
+script looks at the page's own styles when its body appears, before that is drawn, again once the
+document is parsed, and when its style sheets have loaded. In a page without scripts on Windows
+the host runs it again on `DOMContentLoaded` and once the page has loaded. WebKitGTK shows a page
+from the history as the user left it, without running its document scripts again. So once
+`scrollable` has changed, the Linux host runs the script in each page it commits that has not
+heard of the change.
+
+The script holds the page in two ways, since the page can undo either. The rules are in a constructed
+style sheet, which works while the page loads and which no content security policy refuses, as it can
+a `<style>` element. They are in a cascade layer, so they go before the `!important` ones in the
+page's own sheets. Once the document is parsed, the `style` attributes of `html` and `body` get the
+same values: these go before a layer of the page's own as well, and stay when the page sets
+`document.adoptedStyleSheets` anew. There they are `overflow-inline` and `overflow-block`: what a
+page reads and writes as `overflow` stays its own, so a dialog that puts back what it found does no
+harm, and the script only takes the two away when the user may scroll again. One of the two that the
+page sets there itself is left as it is. Engines older than Chromium 135 and Safari 26 do not know
+the two, and only the style sheet holds a page there. An `overflow` that a script of the page sets
+with `!important` once the page has loaded lets the user scroll.
 
 Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll

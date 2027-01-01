@@ -500,6 +500,14 @@ test("a field's maxlength lets in what fits by characters, an emoji counting onc
   field.selectionStart = field.selectionEnd = 3000;
   player.beforeInput(field, { inputType: "insertCompositionText", data: "中" });
   assert.equal(field.maxLength, 3000);
+  // Large u32 limits or surrogate pairs near i32::MAX stay within signed
+  // 32-bit WebIDL `long` so browsers do not throw IndexSizeError.
+  player.op_in(["in", 1, { multiline: false, maxLength: 0xffffffff }, null]);
+  assert.equal(field.maxLength, 0x7fffffff);
+  player.op_in(["in", 1, { multiline: false, maxLength: 0x7fffffff }, null]);
+  field.value = "😀";
+  player.fieldLimit(field);
+  assert.equal(field.maxLength, 0x7fffffff);
   // No maxLength, no limit.
   player.op_in(["in", 1, { multiline: false }, null]);
   assert.equal(field.maxLength, undefined);
@@ -1162,7 +1170,7 @@ test("a selected button is aria-pressed, and says it is not once it has been", (
 });
 
 test("a role that can be selected keeps aria-selected", () => {
-  for (const role of ["tab", "option", "row", "cell", "columnheader", "treeitem", "radio", "link", "none"]) {
+  for (const role of ["tab", "option", "row", "cell", "columnheader", "treeitem", "link", "none"]) {
     const aria = pressedAndSelected();
     assert.deepEqual(aria({ role, selected: true }), [null, "true"], role);
     assert.deepEqual(aria({ role }), [null, null], role);
@@ -1172,6 +1180,26 @@ test("a role that can be selected keeps aria-selected", () => {
   assert.deepEqual(aria({ role: "button", selected: true }), ["true", null]);
   assert.deepEqual(aria({ role: "tab", selected: true }), [null, "true"]);
   assert.deepEqual(aria({ role: "button" }), [null, null]);
+});
+
+test("a selected radio is aria-checked alone", () => {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const el = {
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+  };
+  const aria = (props) => {
+    el._props = props;
+    player.updateAria(el);
+    return [attrs.get("aria-checked") ?? null, attrs.get("aria-selected") ?? null];
+  };
+  assert.deepEqual(aria({ role: "radio", checked: "true", selected: true }), ["true", null]);
+  assert.deepEqual(aria({ role: "radio", checked: "false" }), ["false", null]);
+  // An option can be both.
+  assert.deepEqual(aria({ role: "option", checked: "true", selected: true }), ["true", "true"]);
+  assert.deepEqual(aria({ role: "radio", checked: "true", selected: true }), ["true", null]);
 });
 
 test("a pagination's page is the current one, no toggle button", () => {
@@ -1225,6 +1253,63 @@ test("an invalid view is aria-invalid, and so is the field of an input", () => {
   el._props.invalid = true;
   player.updateAria(el);
   assert.equal(field.attrs.get("aria-invalid"), "true");
+});
+
+test("aria-required is set only on ARIA roles that support it and on an input's field", () => {
+  const { player } = fakePlayer();
+  const element = () => {
+    const attrs = new Map();
+    return {
+      attrs,
+      classList: { toggle() {} },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+  };
+
+  // Supported roles receive aria-required="true" and clear it when false.
+  for (const role of ["textbox", "search", "combobox", "spinbutton", "checkbox", "switch", "listbox", "radiogroup", "tree", "columnheader"]) {
+    const el = { ...element(), _props: { role, required: true } };
+    player.updateAria(el);
+    assert.equal(el.attrs.get("aria-required"), "true", `role=${role}`);
+    el._props.required = false;
+    player.updateAria(el);
+    assert.equal(el.attrs.has("aria-required"), false, `cleared role=${role}`);
+  }
+
+  // Unsupported roles (buttons, links, headings, landmarks, generic views) never receive aria-required.
+  for (const [label, extra] of [
+    ["button", { _props: { role: "button", required: true } }],
+    ["implicit pressable button", { _button: true, _props: { required: true } }],
+    ["link", { _props: { role: "link", required: true } }],
+    ["header", { _props: { role: "header", required: true } }],
+    ["region", { _props: { role: "region", required: true } }],
+    ["generic view", { _props: { required: true } }],
+  ]) {
+    const el = { ...element(), ...extra };
+    player.updateAria(el);
+    assert.equal(el.attrs.has("aria-required"), false, label);
+  }
+
+  // An input places aria-required on its field (clearing any wrapper attribute when props arrived first).
+  const el = { ...element(), _props: { role: "textbox", required: true } };
+  const field = { ...element(), tagName: "INPUT" };
+  player.updateAria(el);
+  assert.equal(el.attrs.get("aria-required"), "true");
+  el._field = field;
+  player.view = () => el;
+  player.op_in(["in", 1, { multiline: false }, null]);
+  assert.equal(field.attrs.get("aria-required"), "true");
+  assert.equal(el.attrs.has("aria-required"), false);
+  el._props.required = false;
+  player.updateAria(el);
+  assert.equal(field.attrs.has("aria-required"), false);
+  // Default input with no explicit role also receives aria-required on its field.
+  el._props = { required: true };
+  player.updateAria(el);
+  assert.equal(field.attrs.get("aria-required"), "true");
+  assert.equal(el.attrs.has("aria-required"), false);
 });
 
 for (const multiline of [false, true]) {
@@ -1821,6 +1906,35 @@ test("a test step is answered under the engine's guard, keeping its schedule", (
   }
 });
 
+test("schedule clamps delays beyond signed 32-bit max to avoid 0 ms spin loops", () => {
+  const { player } = fakePlayer();
+  const scheduled = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms) => {
+    const id = scheduled.length + 1;
+    scheduled.push({ id, fn, ms });
+    return id;
+  };
+  globalThis.clearTimeout = () => {};
+  try {
+    player.schedule(3_000_000_000);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].ms, 0x7fffffff);
+    player.schedule(Infinity);
+    assert.equal(scheduled.length, 2);
+    assert.equal(scheduled[1].ms, 0x7fffffff);
+    player.schedule(150);
+    assert.equal(scheduled.length, 3);
+    assert.equal(scheduled[2].ms, 150);
+    player.schedule(-1);
+    assert.equal(scheduled.length, 3);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
 test("the overlay keeps the first panic, whichever entry the next one comes from", () => {
   const { player } = fakePlayer();
   const shown = [];
@@ -1899,6 +2013,154 @@ test("a host reply for an app that was replaced is dropped", async () => {
   player.app = 2;
   await pending;
   assert.deepEqual(sent, []);
+});
+
+/** The tabs the browser was asked for (`window.open`) and what the console warned of, until the test ends. */
+function browserTabs(t, { blocked = false } = {}) {
+  const tabs = [];
+  const warned = [];
+  const { window, console: { warn } } = globalThis;
+  globalThis.window = { open: (...args) => { tabs.push(args); return blocked ? null : {}; } };
+  console.warn = (...args) => warned.push(args);
+  t.after(() => {
+    console.warn = warn;
+    if (window === undefined) delete globalThis.window;
+    else globalThis.window = window;
+  });
+  return { tabs, warned };
+}
+
+/** An app on a page with `host`; `open` is its `openUrl`: the command, in a batch an engine call applies. */
+function openingApp(host) {
+  const { player, sent } = fakePlayer(host === undefined ? {} : { host });
+  Object.assign(player, { app: 1, views: new Map() });
+  const open = (url) => player.call(() => player.op_cmd(["cmd", 1, "openUrl", 7, url]));
+  return { player, sent, open };
+}
+
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test("a URL the page's host takes counts as opened, and the browser opens nothing", (t) => {
+  const { tabs } = browserTabs(t);
+  const host = {
+    routed: [],
+    openUrl(url) {
+      this.routed.push(url);
+      return true;
+    },
+  };
+  const { sent, open } = openingApp(host);
+  open("lb://quote/AAPL");
+  assert.deepEqual(host.routed, ["lb://quote/AAPL"]);
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  assert.deepEqual(tabs, []);
+});
+
+test("a URL the page's host takes by a promise counts as opened once it resolves", async (t) => {
+  const { tabs } = browserTabs(t);
+  let answer;
+  const { sent, open } = openingApp({ openUrl: () => new Promise((resolve) => (answer = resolve)) });
+  open("lb://quote/AAPL");
+  await settled();
+  assert.deepEqual([sent, tabs], [[], []]);
+  answer(true);
+  await settled();
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  assert.deepEqual(tabs, []);
+});
+
+test("a URL the page's host declines opens in the browser in the same task", (t) => {
+  const { tabs } = browserTabs(t);
+  // Only `true` takes a URL.
+  for (const answer of [false, undefined, null, 1, "yes", {}]) {
+    const { sent, open } = openingApp({ openUrl: () => answer });
+    open("https://example.com/a");
+    // Without an `await`: a browser refuses a tab long after the press.
+    assert.deepEqual(tabs.splice(0), [["https://example.com/a", "_blank"]]);
+    assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  }
+});
+
+test("a URL the page's host declines by a promise opens in the browser once it resolves", async (t) => {
+  const { tabs } = browserTabs(t, { blocked: true });
+  let answer;
+  const { sent, open } = openingApp({ openUrl: () => new Promise((resolve) => (answer = resolve)) });
+  open("https://example.com/a");
+  await settled();
+  assert.deepEqual([sent, tabs], [[], []]);
+  answer(false);
+  await settled();
+  assert.deepEqual(tabs, [["https://example.com/a", "_blank"]]);
+  // The browser's answer: it blocked the tab.
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: false }]]);
+});
+
+test("a page's host that fails to open a URL is reported, and the browser opens it", async (t) => {
+  const { tabs, warned } = browserTabs(t);
+  const error = new Error("boom");
+  const throwing = openingApp({ openUrl() { throw error; } });
+  throwing.open("https://example.com/a");
+  assert.deepEqual(warned.splice(0), [["[nsh] host.openUrl:", error]]);
+  assert.deepEqual(tabs.splice(0), [["https://example.com/a", "_blank"]]);
+  assert.deepEqual(throwing.sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  const rejecting = openingApp({ openUrl: () => Promise.reject(error) });
+  rejecting.open("https://example.com/b");
+  await settled();
+  assert.deepEqual(warned, [["[nsh] host.openUrl:", error]]);
+  assert.deepEqual(tabs, [["https://example.com/b", "_blank"]]);
+  assert.deepEqual(rejecting.sent, [["onOpenUrl", { id: 7, opened: true }]]);
+});
+
+test("a URL of an app replaced while the page's host decides is neither answered nor opened", async (t) => {
+  const { tabs } = browserTabs(t);
+  for (const decide of [() => true, () => false, () => { throw new Error("late"); }]) {
+    // The page runs another app in its place, then answers: at once, or by a promise.
+    const replacing = openingApp({ openUrl() { replacing.player.app = 2; return decide(); } });
+    replacing.open("https://example.com/a");
+    const waiting = openingApp({ openUrl: () => settled().then(decide) });
+    waiting.open("https://example.com/b");
+    waiting.player.app = 2;
+    await settled();
+    assert.deepEqual([replacing.sent, waiting.sent, tabs], [[], [], []]);
+  }
+});
+
+test("the page's host is asked about a URL once the engine call that opened it finished", (t) => {
+  const { tabs } = browserTabs(t);
+  let running = false;
+  const asked = [];
+  const { player } = openingApp({ openUrl: () => { asked.push(running); } });
+  // The page may run another app then, which stops the engine.
+  player.call(() => {
+    running = true;
+    player.op_cmd(["cmd", 1, "openUrl", 7, "https://example.com/a"]);
+    running = false;
+  });
+  assert.deepEqual(asked, [false]);
+  assert.deepEqual(tabs, [["https://example.com/a", "_blank"]]);
+});
+
+test("a page that runs another app over a URL is not asked about the replaced app's next one", (t) => {
+  const { tabs } = browserTabs(t);
+  const asked = [];
+  const { player, sent } = openingApp({ openUrl(url) { asked.push(url); player.app = 2; return true; } });
+  // One batch opens both.
+  player.call(() => {
+    player.op_cmd(["cmd", 1, "openUrl", 7, "lb://quote/AAPL"]);
+    player.op_cmd(["cmd", 1, "openUrl", 8, "lb://quote/TSLA"]);
+  });
+  assert.deepEqual([asked, sent, tabs], [["lb://quote/AAPL"], [], []]);
+});
+
+test("a page whose host takes no URLs leaves them to the browser", (t) => {
+  const { tabs, warned } = browserTabs(t);
+  for (const host of [undefined, { call() {} }]) {
+    const { sent, open } = openingApp(host);
+    open("mailto:help@example.com");
+    assert.deepEqual(tabs.splice(0), [["mailto:help@example.com", "_blank"]]);
+    assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  }
+  assert.deepEqual(warned, []);
 });
 
 test("a clipboard read for a replaced app is dropped, but the current app's answers", async () => {
@@ -2226,6 +2488,44 @@ test("a responder that takes the touches while a scroll bar is held leaves the b
   assert.equal(player.grabBar({ pointerId: 7, target: scroll, clientX: 0, clientY: 10, preventDefault() {} }), true);
   player.blockPans({ _id: 4 });
   assert.equal(player.pointers.get(7).mode, "bar");
+});
+
+test("a drag of a scroll bar over selectable text selects nothing", () => {
+  const { player } = fakePlayer();
+  const text = { closest: () => null };
+  const scroll = { _id: 3, style: {}, scrollLeft: 0, scrollTop: 40 };
+  player.pointers = new Map();
+  player.editable = () => true;
+  player.textBlankForEvent = player._formulaAt = () => null;
+  player.viewOf = () => scroll;
+  player.ancestors = () => [scroll];
+  let onBar = true;
+  player.barHit = () => onBar;
+  player.drive = player.scrollEvent = player.showBar = () => {};
+  let mended = 0;
+  player.mendTextSelection = () => (mended++, false);
+  globalThis.document = { elementFromPoint: () => text };
+  globalThis.getSelection = () => ({ rangeCount: 0 });
+  // The pointer's events as `textDragPointer` gets them, before the player's own listener does.
+  const at = (type, y) => ({ type, pointerId: 7, pointerType: "mouse", button: 0, buttons: 1, target: text, clientX: 0, clientY: y, preventDefault() {} });
+  const drag = () => {
+    mended = 0;
+    player.textDragPointer(at("pointerdown", 10));
+    const grabbed = player.grabBar(at("pointerdown", 10));
+    player.textDragPointer(at("pointermove", 40));
+    player.textDragPointer(at("pointerup", 40));
+    return grabbed;
+  };
+  try {
+    assert.equal(drag(), true);
+    assert.equal(mended, 0, "on the bar");
+    onBar = false;
+    assert.equal(drag(), false);
+    assert.ok(mended > 0, "on the text");
+  } finally {
+    delete globalThis.document;
+    delete globalThis.getSelection;
+  }
 });
 
 test("a pointer move maps its coalesced samples with the one root box and zoom it reads", () => {
@@ -8964,6 +9264,107 @@ test("a reload whose app shows only its root keeps the entry as its first", (t) 
   assert.equal(tab.at, 2);
 });
 
+test("a reload whose app shows its root first keeps the number of entries", (t) => {
+  const { tab, load, show, land, urls } = reloadingTab(t);
+  load();
+  show(0, "/");
+  show(1, "/a");
+  show(2, "/b");
+  for (let reload = 0; reload < 2; reload++) {
+    // The app writes its root's address, then pushes the pages one by one.
+    load();
+    show(0, "/");
+    assert.deepEqual(tab.steps, [-2]);
+    // Pages that come before the step back lands wait for it.
+    show(1, "/a");
+    assert.deepEqual(urls(), ["/", "/a", "/b"]);
+    land();
+    show(1, "/a");
+    show(2, "/b");
+    assert.deepEqual(urls(), ["/", "/a", "/b"]);
+    assert.deepEqual(tab.entries.map((e) => e.state.nsh), [0, 1, 2]);
+    assert.equal(tab.at, 2);
+  }
+});
+
+test("a reload that shows fewer pages goes back to the entry as deep as they are", (t) => {
+  const { tab, app, load, show, traverse, land, urls } = reloadingTab(t);
+  // Two dialogs over the root, all at one address; one opens again.
+  load();
+  show(1);
+  show(2);
+  load();
+  show(1);
+  assert.deepEqual(tab.steps, [-1]);
+  land();
+  assert.equal(tab.at, 1);
+  assert.equal(history.state.nsh, 1);
+  assert.equal(tab.entries.length, 3);
+  // The first back closes the dialog.
+  traverse(0);
+  assert.equal(app.depth, 0);
+  // A page shown without the one that was under it keeps its address.
+  show(1, "/a");
+  show(2, "/a/b");
+  const player = load();
+  show(1);
+  land();
+  player.syncHistory();
+  assert.equal(tab.at, 1);
+  assert.deepEqual(urls(), ["/", "/a/b", "/a/b"]);
+});
+
+test("pages that come after the root of a reload take its entries when they belong over that root", (t) => {
+  const { tab, load, show, urls } = reloadingTab(t);
+  globalThis.navigation = {
+    addEventListener() {},
+    get currentEntry() { return { index: tab.at }; },
+    entries: () => tab.entries.map((e, index) => ({ index, url: e.url, sameDocument: true })),
+  };
+  load();
+  show(1, "/a");
+  // Pages with their address, after a root that set none.
+  load();
+  show(0);
+  show(1, "/a");
+  assert.deepEqual(urls(), ["/", "/a"]);
+  // A wide layout shows `/a` beside its root, and a dialog opens over them:
+  // closed, it leaves the address of `/a`, not the one under it.
+  load();
+  show(0, "/a");
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a"]);
+  // A dialog over a root of the address shown takes its entry again.
+  load();
+  show(0);
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a"]);
+  // Without the Navigation API the address under it is not known.
+  globalThis.navigation = undefined;
+  load();
+  show(0);
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a", "/a"]);
+});
+
+test("an address pushed, or a page a press opens, over the root of a reload goes after the entry", (t) => {
+  const { tab, load, show, urls } = reloadingTab(t);
+  load();
+  show(1, "/a");
+  const player = load();
+  show(0);
+  player.pageUrlPush = true;
+  show(0, "/tab");
+  assert.deepEqual(tab.steps, []);
+  assert.deepEqual(urls(), ["/", "/a", "/tab"]);
+  // A screen reader's press is a click alone.
+  load();
+  show(0);
+  window.dispatchEvent(new Event("click"));
+  show(1, "/c");
+  assert.deepEqual(urls(), ["/", "/a", "/tab", "/c"]);
+});
+
 test("a forward the app shows goes on from the entry the browser is at", () => {
   const calls = [];
   const saved = { history: globalThis.history, location: globalThis.location };
@@ -9695,6 +10096,32 @@ test("a push drops the browser's forward entries, and the address shown makes no
   // The address the entry has already: no entry.
   player.setPageUrl("?tab=mine", true);
   assert.deepEqual(calls.splice(0), [["replace", 0, 1, "https://a.test/inbox?tab=mine"]]);
+});
+
+test("the browser's back goes to a menu open in a sheet before the sheet, each with its entry", (t) => {
+  const { player, calls, user } = sheetPlayer(t);
+  Object.assign(player, {
+    mouseTracked: new Set(),
+    wheelTracked: new Set(),
+    updateFocusable() {},
+    updateTouchAction() {},
+  });
+  // The core listens on the sheet while a menu in it shows, and closes the
+  // menu for a back press.
+  const menu = (open) => player.op_e([, 2, open ? ["onBackPress"] : []]);
+  const heard = [];
+  player.event = (id, name) => {
+    if (name !== "onUrlScheme") heard.push([id, name]);
+    if (name === "onBackPress") menu(false);
+  };
+  menu(true);
+  assert.deepEqual(calls.splice(0), [["push", 2, 2]], "the menu's entry, over the sheet's");
+  user(-1);
+  assert.deepEqual(heard.splice(0), [[2, "onBackPress"]]);
+  assert.deepEqual(calls.splice(0), [], "the sheet has its entry still");
+  assert.equal(player.historyDepth, 1);
+  user(-1);
+  assert.deepEqual(heard.splice(0), [[2, "onRequestClose"]]);
 });
 
 /** `historyPlayer` whose back depth is the real one (`backDepth`): no
@@ -12531,38 +12958,106 @@ test("a click with a modifier key on a link is the browser's: the link takes no 
   });
 });
 
-/** A document whose elements keep what `replaceRuns` and `fillRun` give
- * them: tag, attributes, classes, children (strings for text). */
+/** A document whose nodes keep what `updateRuns`, `replaceRuns` and `fillRun`
+ * give them, as a browser's do: a node put somewhere leaves where it was, and
+ * an element leaving its place loses the focus first (`focusout`, which the
+ * elements it is in hear). */
 function runDocument(baseURI) {
-  const element = (tag) => {
-    const el = {
-      localName: tag,
-      style: {},
-      childNodes: [],
-      attributes: new Map(),
-      classes: new Set(),
-      setAttribute(name, value) { el.attributes.set(name, String(value)); },
-      getAttribute: (name) => el.attributes.get(name) ?? null,
-      removeAttribute(name) {
-        el.attributes.delete(name);
-        delete el.tabIndex;
-      },
-      append(...nodes) { el.childNodes.push(...nodes); },
-      focus() { globalThis.document.activeElement = el; },
-    };
-    el.classList = {
-      add: (name) => el.classes.add(name),
-      contains: (name) => el.classes.has(name),
-      toggle: (name, on) => (on ? el.classes.add(name) : el.classes.delete(name)),
-    };
-    Object.defineProperty(el, "className", { set(value) { el.classes = new Set(value.split(" ")); } });
-    Object.defineProperty(el, "textContent", {
-      get: () => el.childNodes.map((n) => (typeof n === "string" ? n : n.textContent)).join(""),
-      set(value) { el.childNodes = [String(value)]; },
-    });
-    return el;
+  const page = {
+    baseURI,
+    activeElement: null,
+    createElement: (tag) => new Element(tag),
+    createTextNode: (data) => new Text(data),
+    createDocumentFragment: () => new Element("#fragment"),
   };
-  return { baseURI, createElement: element, createDocumentFragment: () => element("#fragment") };
+  const bubble = (type, target) => {
+    for (let el = target; el; el = el.parentNode) el.listeners[type]?.({ type, target });
+  };
+  class Node {
+    parentNode = null;
+    childNodes = [];
+    get nextSibling() {
+      const nodes = this.parentNode?.childNodes ?? [];
+      return nodes[nodes.indexOf(this) + 1] ?? null;
+    }
+    contains(node) {
+      while (node && node !== this) node = node.parentNode;
+      return node === this;
+    }
+    remove() {
+      if (this.contains(page.activeElement)) page.activeElement.blur();
+      this.parentNode?.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1);
+      this.parentNode = null;
+    }
+    after(node) { this.parentNode.insertBefore(node, this.nextSibling); }
+  }
+  class Text extends Node {
+    nodeType = 3;
+    constructor(data) {
+      super();
+      this.data = data;
+    }
+    get textContent() { return this.data; }
+  }
+  class Element extends Node {
+    nodeType = 1;
+    style = {};
+    attributes = new Map();
+    classes = new Set();
+    listeners = {};
+    classList = {
+      add: (name) => this.classes.add(name),
+      contains: (name) => this.classes.has(name),
+      toggle: (name, on) => (on ? this.classes.add(name) : this.classes.delete(name)),
+    };
+    constructor(tag) {
+      super();
+      this.localName = tag;
+    }
+    get children() { return this.childNodes.filter((node) => node.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get className() { return [...this.classes].join(" "); }
+    set className(names) { this.classes = new Set(names.split(" ")); }
+    get textContent() { return this.childNodes.map((node) => node.textContent).join(""); }
+    set textContent(text) {
+      for (const node of [...this.childNodes]) node.remove();
+      this.append(text);
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+      if (name === "tabindex") delete this.tabIndex;
+    }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+    append(...nodes) { for (const node of nodes) this.insertBefore(node, null); }
+    insertBefore(node, before) {
+      if (node.localName === "#fragment") {
+        for (const child of [...node.childNodes]) this.insertBefore(child, before);
+        return;
+      }
+      const child = typeof node === "string" ? new Text(node) : node;
+      child.remove();
+      this.childNodes.splice(before ? this.childNodes.indexOf(before) : this.childNodes.length, 0, child);
+      child.parentNode = this;
+    }
+    /** Of `":scope > .a, :scope > .b"`. */
+    querySelectorAll(selector) {
+      const names = selector.split(", ").map((part) => part.replace(":scope > .", ""));
+      return this.children.filter((child) => names.some((name) => child.classes.has(name)));
+    }
+    matches(selector) { return selector === ":focus-visible"; }
+    focus() {
+      page.activeElement?.blur();
+      page.activeElement = this;
+      bubble("focusin", this);
+    }
+    blur() {
+      page.activeElement = null;
+      bubble("focusout", this);
+    }
+  }
+  return page;
 }
 
 test("a link of text that goes somewhere a browser opens is an a, any other a span", () => {
@@ -12590,7 +13085,7 @@ test("a link of text that goes somewhere a browser opens is an a, any other a sp
     ]);
     const [run] = inserted.childNodes;
     assert.equal(run.textContent, text, "the run's characters, in their order");
-    const links = run.childNodes.filter((n) => typeof n !== "string");
+    const links = run.children;
     const drawn = links.map((l) => [l.localName, l.textContent, l.getAttribute("href"), l.classes.has("nsh-link"), l._link.node]);
     assert.deepEqual(drawn, [
       ["a", "the guide", "https://example.com/guide", true, 10],
@@ -12631,7 +13126,7 @@ function runText(props = {}) {
 }
 
 /** The elements of the links in the runs of text `el`, in text order. */
-const linkParts = (el) => el.inserted.childNodes.flatMap((run) => run.childNodes.filter((n) => typeof n !== "string"));
+const linkParts = (el) => el.inserted.childNodes.flatMap((run) => run.children);
 
 test("links of text are stops of Tab after their text, a link over two lines once", () => {
   const savedDocument = globalThis.document;
@@ -12711,8 +13206,8 @@ test("the keyboard focus on a link of text is its focus, and stays as the text i
     assert.deepEqual(states, [[10, 4], [10, 0], [11, 4]]);
     const focusEvents = () => sent.filter(([name]) => name === "onFocus" || name === "onBlur").map(([name]) => name);
     assert.deepEqual(focusEvents(), ["onFocus", "onBlur", "onFocus"]);
-    // Drawn again (a `focus:` style): the notes' new element has the focus
-    // and the ring, with no blur or focus between.
+    // Drawn again (a `focus:` style): the notes have the focus and the
+    // ring, with no blur or focus between.
     draw(both);
     [guide, notes] = linkParts(el);
     assert.equal(document.activeElement, notes);
@@ -12724,6 +13219,250 @@ test("the keyboard focus on a link of text is its focus, and stays as the text i
     assert.deepEqual(focusEvents(), ["onFocus", "onBlur", "onFocus", "onBlur"]);
   } finally {
     globalThis.document = savedDocument;
+  }
+});
+
+/** Runs `use` with a text on a page: `draw` draws it as the core sends it
+ * (`op_t`), `nodes` are the nodes in it and `links` the elements of its links,
+ * in text order, and `heard` what the core hears. */
+function drawnText(use) {
+  const savedDocument = globalThis.document;
+  globalThis.document = runDocument("https://site.test/app/");
+  try {
+    const { player } = fakePlayer();
+    const text = Object.assign(document.createElement("div"), { _id: 5, _animation: {} });
+    const heard = [];
+    Object.assign(player, {
+      view: () => text,
+      styleClass: (name) => name ?? null,
+      call() {},
+      event: (id, name) => heard.push(`${id} ${name}`),
+      mouseEvent: () => null,
+    });
+    const draw = (runs, links, backgrounds = null) =>
+      player.op_t(["t", 5, 0, 0, 300, 60, runs, ["plain", "link", "hovered"], true, null, null, backgrounds, links]);
+    const nodes = (el = text) => el.childNodes.flatMap((node) => [node, ...nodes(node)]);
+    use({ text, draw, nodes, links: () => nodes().filter((node) => node._link), heard });
+  } finally {
+    globalThis.document = savedDocument;
+  }
+}
+
+test("a text whose links take another style or place keeps all its nodes", () => {
+  drawnText(({ text, draw, nodes }) => {
+    const links = [
+      [10, ["onPress", "onMouseEnter", "onMouseLeave"], 1, "https://example.com/guide"],
+      [11, ["onPress"], 1],
+    ];
+    const runs = (style, x) => [
+      [x, 0, "see ", 0, 0],
+      [x + 30, 0, "the guide", style, 4, [[0, 9, 0]], " "],
+      [x, 20, "or these notes", 0, 14, [[9, 14, 1]]],
+    ];
+    const shown = () => text.children.map((run) => [run.className, run.style.left, run.textContent]);
+    draw(runs(1, 0), links);
+    assert.deepEqual(shown(), [
+      ["nsh-run plain", "0px", "see "],
+      ["nsh-run link", "30px", "the guide"],
+      ["nsh-run plain", "0px", "or these notes"],
+    ]);
+    const had = nodes();
+    draw(runs(2, 5), links);
+    assert.deepEqual(shown(), [
+      ["nsh-run plain", "5px", "see "],
+      ["nsh-run hovered", "35px", "the guide"],
+      ["nsh-run plain", "5px", "or these notes"],
+    ]);
+    const kept = nodes();
+    assert.ok(kept.length === had.length && kept.every((node, i) => node === had[i]), "the same nodes");
+    // Words that come after its links get a run of their own.
+    draw([...runs(2, 5), [5, 40, "and more", 0, 28]], links);
+    assert.equal(text.children.at(-1).textContent, "and more");
+    assert.ok(had.every((node) => text.contains(node)), "the nodes before the new words");
+  });
+});
+
+test("a link's element stays in the page as the runs of its text are made again", () => {
+  drawnText(({ text, draw, links }) => {
+    const record = [[10, ["onPress", "onMouseEnter", "onMouseLeave"], 1, "https://example.com/guide"]];
+    // A link with no style of its own is in the run of the words around it;
+    // its `hover:` style splits the run.
+    const plain = [[0, 0, "see the guide now", 0, 0, [[4, 13, 0]]]];
+    const hovered = [[0, 0, "see ", 0, 0], [30, 0, "the guide", 2, 4, [[0, 9, 0]]], [90, 0, " now", 0, 13]];
+    draw(plain, record);
+    const [link] = links();
+    const words = link.firstChild;
+    const drawnAs = (runs, backgrounds) => {
+      draw(runs, record, backgrounds);
+      assert.equal(text.textContent, "see the guide now");
+      const now = links();
+      assert.ok(now.length === 1 && now[0] === link, "the same element, once");
+      assert.ok(link.firstChild === words, "the same text node");
+    };
+    drawnAs(hovered);
+    drawnAs(hovered, [[30, 0, 60, 20, 4, "yellow"]]);
+    drawnAs(plain);
+    // Over two lines it has a second element, which goes as one line holds it.
+    draw([[0, 0, "see the", 0, 0, [[4, 7, 0]], " "], [0, 20, "guide now", 0, 8, [[0, 5, 0]]]], record);
+    assert.deepEqual(links().map((part) => [part === link, part.textContent]), [[true, "the"], [false, "guide"]]);
+    draw(plain, record);
+    assert.deepEqual(links().map((part) => [part === link, part.textContent]), [[true, "the guide"]]);
+    // Cut off by a line limit, it has none.
+    draw(hovered, record);
+    draw([hovered[0]], record);
+    assert.deepEqual([text.textContent, text._links[0].parts.length], ["see ", 0]);
+  });
+});
+
+test("another link, or one drawn as another element, has a new element; the link beside it keeps its own", () => {
+  drawnText(({ draw, links }) => {
+    const runs = [[0, 0, "guide and notes", 0, 0, [[0, 5, 0], [10, 15, 1]]]];
+    const drawn = (guide) => {
+      draw(runs, [guide, [11, ["onPress"], 1]]);
+      return links();
+    };
+    let [guide, notes] = drawn([10, ["onPress"], 1]);
+    for (const [tag, record] of [
+      ["a", [10, ["onPress"], 1, "https://example.com/guide"]],
+      ["span", [10, ["onPress"], 1]],
+      ["span", [12, ["onPress"], 1]],
+    ]) {
+      const [next, beside] = drawn(record);
+      assert.deepEqual([next.localName, next._link.node], [tag, record[0]]);
+      assert.ok(next !== guide, "a new element");
+      assert.ok(beside === notes, "the notes' own");
+      guide = next;
+    }
+  });
+});
+
+test("a link keeps its element as links come and go before it", () => {
+  drawnText(({ draw, links }) => {
+    const words = { 9: "first", 10: "guide", 11: "notes" };
+    // Each link in a run of its own, named by its place among the links.
+    const drawn = (...nodes) => {
+      draw(nodes.map((node, i) => [i * 50, 0, words[node], 1, i * 5, [[0, 5, i]]]), nodes.map((node) => [node, ["onPress"], 1]));
+      assert.deepEqual(links().map((part) => [part._link.node, part.textContent]), nodes.map((node) => [node, words[node]]));
+      return links();
+    };
+    const [guide, notes] = drawn(10, 11);
+    const more = drawn(9, 10, 11);
+    assert.ok(more[1] === guide && more[2] === notes, "after a new link");
+    const [last] = drawn(11);
+    assert.ok(last === notes, "after links that went");
+  });
+});
+
+test("a text of many links finds the ones it has without a search for each", () => {
+  drawnText(({ text, draw, links }) => {
+    const count = 200;
+    const drawn = (first) => {
+      const nodes = Array.from({ length: count }, (_, i) => first + i);
+      draw([[0, 0, "word ".repeat(count), 0, 0, nodes.map((_, i) => [i * 5, i * 5 + 4, i])]],
+        nodes.map((node) => [node, ["onPress"], 1]));
+      assert.deepEqual(links().map((part) => part._link.node), nodes);
+      return links();
+    };
+    const had = drawn(1000);
+    // How often the links it has are asked for their nodes.
+    let reads = 0;
+    for (const link of text._links) {
+      const { node } = link;
+      Object.defineProperty(link, "node", { get: () => (reads++, node) });
+    }
+    // One more before them, and the last one gone.
+    const now = drawn(999);
+    assert.ok(now.slice(1).every((part, i) => part === had[i]), "their elements");
+    assert.ok(reads < 10 * count, `${reads} reads for ${count} links`);
+  });
+});
+
+test("a text keeps the runs it was drawn with only while it has links", () => {
+  drawnText(({ text, draw }) => {
+    const plain = [[0, 0, "the guide", 0, 0]], linked = [[0, 0, "the guide", 0, 0, [[4, 9, 0]]]];
+    draw(plain, null);
+    assert.ok(!("_linkRuns" in text), "nothing more on the element of a text that has none");
+    draw(linked, [[10, ["onPress"], 1]]);
+    assert.equal(text._linkRuns, linked);
+    draw(plain, null);
+    assert.equal(text._linkRuns, null, "let go of with the links");
+  });
+});
+
+test("a run whose links hold other characters is drawn as a new text is", () => {
+  const link = (node) => [node, ["onPress"], 1, `https://example.com/${node}`];
+  const run = (text, parts, join = 0) => [0, 0, text, 0, 0, parts, null, null, false, null, join];
+  const base = [run("one two six", [[0, 3, 0], [4, 7, 1]])];
+  /** What a text shows once it was drawn as each of `runs`. */
+  const shown = (...drawings) => {
+    let page;
+    drawnText(({ text, draw }) => {
+      for (const runs of drawings) draw(runs, [link(10), link(11)]);
+      const read = (node) => node.nodeType === 3 ? node.data
+        : [node.localName, node._link?.node ?? null, node.getAttribute("href"), ...node.childNodes.map(read)];
+      page = text.childNodes.map(read);
+    });
+    return page;
+  };
+  for (const [what, runs] of Object.entries({
+    "the words beside its links": [run("one two ten", [[0, 3, 0], [4, 7, 1]])],
+    "where a link starts": [run("one two six", [[1, 3, 0], [4, 7, 1]])],
+    "where a link ends": [run("one two six", [[0, 3, 0], [4, 6, 1]])],
+    "which link it is": [run("one two six", [[0, 3, 1], [4, 7, 0]])],
+    "fewer links": [run("one two six", [[0, 3, 0]])],
+    "more links": [run("one two six", [[0, 3, 0], [4, 7, 1], [8, 11, 1]])],
+    "none": [run("one two six", null)],
+    "a line more, with a link": [...base, run("ten more", [[0, 3, 1]])],
+    "joined to the run before it": [run("one two six", [[0, 3, 0], [4, 7, 1]], 1)],
+  })) {
+    assert.notDeepEqual(shown(runs), shown(base), what);
+    assert.deepEqual(shown(base, runs), shown(runs), what);
+    assert.deepEqual(shown(runs, base), shown(base), `${what}, and back`);
+  }
+});
+
+test("a link's kept element has what the link says now", () => {
+  const whole = [[0, 0, "the guide, notes", 0, 0, [[0, 9, 0], [11, 16, 1]]]];
+  const split = [[0, 0, "the guide", 1, 0, [[0, 9, 0]]], [60, 0, ", notes", 0, 9, [[2, 7, 1]]]];
+  // In place, and with its runs made again.
+  for (const runs of [whole, split]) {
+    drawnText(({ text, draw, links, heard }) => {
+      const said = () => links().map((part) =>
+        [part.getAttribute("href"), part.getAttribute("role"), part.tabIndex, part.classes.has("nsh-link")]);
+      draw(whole, [[10, ["onPress"], 0, "https://example.com/old"], [11, ["onPress"], 0]]);
+      const [guide, notes] = links();
+      assert.deepEqual(said(), [["https://example.com/old", null, -1, true], [null, "link", undefined, true]]);
+      assert.deepEqual(Object.keys(text.listeners), []);
+      draw(runs, [[10, ["onPress"], 1, "https://example.com/new"], [11, ["onMouseEnter"], 0]]);
+      const now = links();
+      assert.ok(now[0] === guide && now[1] === notes, "the same elements");
+      assert.deepEqual(said(), [["https://example.com/new", null, 0, true], [null, null, undefined, false]]);
+      // The text listens to what no link of it asked for before.
+      guide.focus();
+      text.listeners.pointerover({ type: "pointerover", pointerType: "mouse", target: notes });
+      assert.deepEqual(heard, ["10 onFocus", "11 onMouseEnter"]);
+    });
+  }
+});
+
+test("a link's element keeps the keyboard focus as its text is drawn again, until it is no stop", () => {
+  const whole = [[0, 0, "see the guide", 0, 0, [[4, 13, 0]]]];
+  const split = [[0, 0, "see ", 0, 0], [30, 0, "the guide", 2, 4, [[0, 9, 0]]]];
+  const guide = (stop) => [[10, ["onPress"], stop, "https://example.com/guide"]];
+  // In place, and with its runs made again.
+  for (const runs of [whole, split]) {
+    drawnText(({ draw, links, heard }) => {
+      draw(whole, guide(1));
+      const [link] = links();
+      link.focus();
+      draw(runs, guide(1));
+      assert.ok(document.activeElement === link, "the same element has the focus");
+      assert.ok(link.classes.has("nsh-link-focus"), "with its ring");
+      assert.deepEqual(heard, ["10 onFocus"], "and never lost it");
+      draw(runs, guide(0));
+      assert.ok(document.activeElement === null && !link.classes.has("nsh-link-focus"));
+      assert.deepEqual(heard, ["10 onFocus", "10 onBlur"]);
+    });
   }
 });
 
@@ -14013,6 +14752,68 @@ test("a value is aria-value* on a range widget only", () => {
   assert.equal(slider.attrs.get("aria-valuemin"), "0");
   assert.equal(slider.attrs.get("aria-valuemax"), "100");
   assert.equal(slider.attrs.get("aria-valuetext"), "40 percent");
+  // A splitter maps to ARIA separator, keeps range attributes and orientation,
+  // and defaults aria-valuenow to 0 only while focusable without a value.
+  const splitter = element({
+    role: "splitter",
+    label: "Resize sidebar",
+    orientation: "vertical",
+    value: [100, 200, 150, null],
+  });
+  player.updateAria(splitter);
+  assert.equal(splitter.attrs.get("role"), "separator");
+  assert.equal(splitter.attrs.get("aria-label"), "Resize sidebar");
+  assert.equal(splitter.attrs.get("aria-orientation"), "vertical");
+  assert.equal(splitter.attrs.get("aria-valuemin"), "100");
+  assert.equal(splitter.attrs.get("aria-valuemax"), "200");
+  assert.equal(splitter.attrs.get("aria-valuenow"), "150");
+});
+
+test("focusable splitter without a value defaults aria-valuenow to 0 and clears it when unfocusable", () => {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const listeners = new Map();
+  const el = {
+    _id: 2,
+    _kind: "view",
+    _props: { role: "splitter", label: "Resize", orientation: "vertical", focusable: true },
+    _frame: [0, 0, 8, 200],
+    attrs,
+    parentNode: null,
+    get tabIndex() {
+      return attrs.has("tabindex") ? Number(attrs.get("tabindex")) : -1;
+    },
+    set tabIndex(v) {
+      attrs.set("tabindex", String(v));
+    },
+    getAttribute: (name) => attrs.get(name) ?? null,
+    hasAttribute: (name) => attrs.has(name),
+    setAttribute: (name, value) => attrs.set(name, String(value)),
+    removeAttribute: (name) => attrs.delete(name),
+    addEventListener: (name, fn) => listeners.set(name, fn),
+    blur() {},
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = { activeElement: null };
+  try {
+    player.updateFocusable(el);
+    assert.equal(attrs.get("role"), "separator");
+    assert.equal(attrs.get("tabindex"), "0");
+    assert.equal(attrs.get("aria-orientation"), "vertical");
+    assert.equal(attrs.get("aria-valuenow"), "0");
+    // Explicit numeric value overrides the fallback.
+    el._props.value = [50, 300, 120, null];
+    player.updateFocusable(el);
+    assert.equal(attrs.get("aria-valuenow"), "120");
+    // Non-focusable separator without a value omits aria-valuenow.
+    el._props.value = null;
+    el._props.focusable = false;
+    player.updateFocusable(el);
+    assert.equal(attrs.has("tabindex"), false);
+    assert.equal(attrs.has("aria-valuenow"), false);
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });
 
 /** A player and a fake DOM for a value that describes its view: views with
@@ -14262,6 +15063,75 @@ test("a range widget keeps aria-value* and no description; an input's field hold
     settle();
     assert.equal(late._field.attrs.has("aria-describedby"), false);
     assert.equal(valueNodes().filter(shown).length, 0);
+  } finally {
+    restore();
+  }
+});
+
+test("a spinbutton input places its role and range on its field and keeps them across refreshes", () => {
+  const { player, valueNodes, view, settle, restore } = describingPlayer();
+  try {
+    const field = view(4, {});
+    field.tagName = "INPUT";
+    const spin = view(2, { role: "spinbutton", label: "Quantity", value: [1, 99, 12, "12 items"] });
+    spin._field = field;
+    player.updateAria(spin);
+    settle();
+    assert.equal(spin.attrs.has("role"), false);
+    for (const name of ["aria-valuemin", "aria-valuemax", "aria-valuenow", "aria-valuetext", "aria-label"]) {
+      assert.equal(spin.attrs.has(name), false, `wrapper should not hold ${name}`);
+    }
+    assert.equal(field.attrs.get("role"), "spinbutton");
+    assert.equal(field.attrs.get("aria-label"), "Quantity");
+    assert.equal(field.attrs.get("aria-valuemin"), "1");
+    assert.equal(field.attrs.get("aria-valuemax"), "99");
+    assert.equal(field.attrs.get("aria-valuenow"), "12");
+    assert.equal(field.attrs.get("aria-valuetext"), "12 items");
+    assert.equal(valueNodes().length, 0);
+
+    // Reapplying fieldAria (e.g. on style/config refresh) preserves spinbutton role and range.
+    player.fieldAria(spin, field);
+    assert.equal(field.attrs.get("role"), "spinbutton");
+    assert.equal(field.attrs.get("aria-valuemin"), "1");
+    assert.equal(field.attrs.get("aria-valuemax"), "99");
+    assert.equal(field.attrs.get("aria-valuenow"), "12");
+    assert.equal(field.attrs.get("aria-valuetext"), "12 items");
+
+    // Props arriving before the field move cleanly onto the field once attached.
+    const late = view(6, { role: "spinbutton", label: "Port", value: [1, 65535, 8080, null] });
+    player.updateAria(late);
+    assert.equal(late.attrs.get("role"), "spinbutton");
+    assert.equal(late.attrs.get("aria-valuenow"), "8080");
+    const lateField = view(8, {});
+    lateField.tagName = "INPUT";
+    late._field = lateField;
+    player.fieldAria(late, lateField);
+    assert.equal(late.attrs.has("role"), false);
+    assert.equal(late.attrs.has("aria-valuemin"), false);
+    assert.equal(late.attrs.has("aria-valuemax"), false);
+    assert.equal(late.attrs.has("aria-valuenow"), false);
+    assert.equal(lateField.attrs.get("role"), "spinbutton");
+    assert.equal(lateField.attrs.get("aria-label"), "Port");
+    assert.equal(lateField.attrs.get("aria-valuemin"), "1");
+    assert.equal(lateField.attrs.get("aria-valuemax"), "65535");
+    assert.equal(lateField.attrs.get("aria-valuenow"), "8080");
+    assert.equal(lateField.attrs.has("aria-valuetext"), false);
+
+    // Changing away from spinbutton clears the range attributes from the field.
+    spin._props = { role: "textbox", label: "Quantity", value: [1, 99, 12, "12 items"] };
+    player.updateAria(spin);
+    assert.equal(field.attrs.get("role"), "textbox");
+    for (const name of ["aria-valuemin", "aria-valuemax", "aria-valuenow", "aria-valuetext"]) {
+      assert.equal(field.attrs.has(name), false, `textbox field should not hold ${name}`);
+    }
+
+    // A non-input spinbutton view without a field keeps role and range on itself.
+    const plain = view(10, { role: "spinbutton", label: "Step", value: [0, 10, 5, null] });
+    player.updateAria(plain);
+    assert.equal(plain.attrs.get("role"), "spinbutton");
+    assert.equal(plain.attrs.get("aria-valuemin"), "0");
+    assert.equal(plain.attrs.get("aria-valuemax"), "10");
+    assert.equal(plain.attrs.get("aria-valuenow"), "5");
   } finally {
     restore();
   }
@@ -14790,6 +15660,17 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
       [1, "onMediaSession", { action: "pause" }],
     ]);
 
+    player.op_cmd(["cmd", 1, "mediaSessionActions", true, true, true, true, false]);
+    assert.equal(handlers.has("previoustrack"), false);
+    handlers.get("nexttrack")();
+    player.op_cmd(["cmd", 1, "mediaSessionActions", true, true, true, false, true]);
+    assert.equal(handlers.has("nexttrack"), false);
+    handlers.get("previoustrack")();
+    assert.deepEqual(events.slice(2), [
+      [1, "onMediaSession", { action: "nexttrack" }],
+      [1, "onMediaSession", { action: "previoustrack" }],
+    ]);
+
     // Reset clears metadata, playbackState, and installed action handlers, and fences stale callbacks.
     const stalePlay = handlers.get("play");
     session.throwOnStop = false;
@@ -14799,7 +15680,7 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
     assert.equal(handlers.size, 0);
 
     stalePlay();
-    assert.equal(events.length, 2, "stale callback from a replaced app must not fire");
+    assert.equal(events.length, 4, "stale callback from a replaced app must not fire");
 
     // Embedded / disabled player never touches the host page's navigator.mediaSession.
     session.metadata = { title: "Host Audio" };
@@ -15072,7 +15953,6 @@ test("cursive edge joiners wrap DOM runs and links while keeping aria-label and 
     for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
   });
   globalThis.document = runDocument("https://site.test/app/");
-  globalThis.document.createTextNode = (s) => ({ nodeType: 3, data: String(s) });
 
   const { player } = fakePlayer();
   player.siteBase = "https://site.test/app/";
@@ -15165,8 +16045,8 @@ test("cursive edge joiners wrap DOM runs and links while keeping aria-label and 
     "قطار",
     [[0, 2, 0], [2, 4, 1]],
     [
-      { node: 20, events: new Set(["onPress"]), address: "https://site.test/a" },
-      { node: 21, events: new Set(["onPress"]), address: null },
+      { node: 20, events: new Set(["onPress"]), presses: true, address: "https://site.test/a" },
+      { node: 21, events: new Set(["onPress"]), presses: true, address: null },
     ],
     3,
   );
@@ -15182,13 +16062,13 @@ test("cursive edge joiners wrap DOM runs and links while keeping aria-label and 
     runMidLink,
     "قطار",
     [[1, 3, 0]],
-    [{ node: 22, events: new Set(["onPress"]), address: "https://site.test/b" }],
+    [{ node: 22, events: new Set(["onPress"]), presses: true, address: "https://site.test/b" }],
     3,
   );
   assert.equal(runMidLink.textContent, "\u200dقطار\u200d");
-  assert.equal(runMidLink.childNodes[0], "\u200dق");
+  assert.equal(runMidLink.childNodes[0].textContent, "\u200dق");
   assert.equal(runMidLink.childNodes[1].textContent, "طا");
-  assert.equal(runMidLink.childNodes[2], "ر\u200d");
+  assert.equal(runMidLink.childNodes[2].textContent, "ر\u200d");
 
   // 4. `selectedText` and `selectionStart` strip synthetic leading/trailing U+200D,
   // preserve user-authored emoji ZWJs (`👨‍👩‍👧‍👦`), and keep `_copyTexts` aligned.
@@ -15515,4 +16395,505 @@ test("dragAnchor caches the initial caret, honors Shift-click, and invalidates o
 test("base and focus view rules initialize outline to 0 solid transparent", () => {
   assert.match(source, /\.nsh-v \{ [^}]*outline: 0 solid transparent; \}/);
   assert.match(source, /\.nsh-v:focus \{ outline: 0 solid transparent; \}/);
+});
+
+test("reduced transparency promotes >=40% solid backdrop fills on style updates and media-query changes", () => {
+  assert.match(
+    source,
+    /@media \(prefers-reduced-transparency: reduce\) \{\s*\.nsh-solid \{ -webkit-backdrop-filter: none !important; backdrop-filter: none !important;\s*background-color: var\(--nsh-solid\) !important; \}\s*\}/,
+  );
+  const { player } = fakePlayer();
+  player.reducedTransparency = false;
+  const makeView = () => {
+    const names = new Set();
+    const props = new Map();
+    return {
+      _animation: {},
+      names,
+      props,
+      style: {
+        setProperty: (k, v) => props.set(k, v),
+        removeProperty: (k) => props.delete(k),
+      },
+      classList: {
+        add: (n) => names.add(n),
+        remove: (n) => names.delete(n),
+        contains: (n) => names.has(n),
+        toggle: (n, on) => (on ? names.add(n) : names.delete(n)),
+      },
+    };
+  };
+  const rules = {
+    "nsh-t-white60": { backdropFilter: "blur(12px)", backgroundColor: "rgba(255, 255, 255, 0.6)" },
+    "nsh-t-black40": { backdropFilter: "blur(12px)", backgroundColor: "rgba(0, 0, 0, 0.4)" },
+    "nsh-t-opaque": { webkitBackdropFilter: "blur(8px)", backgroundColor: "rgb(24, 24, 27)" },
+    "nsh-t-faint": { backdropFilter: "blur(12px)", backgroundColor: "rgba(255, 255, 255, 0.12)" },
+    "nsh-t-nofill": { backdropFilter: "blur(12px)", backgroundColor: "" },
+    "nsh-t-grad": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      backgroundImage: "linear-gradient(rgb(255, 255, 255), rgb(0, 0, 0))",
+    },
+    "nsh-t-mask": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      maskImage: "linear-gradient(black, transparent)",
+    },
+    "nsh-t-wmask": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      webkitMaskImage: "linear-gradient(black, transparent)",
+    },
+    "nsh-t-clip": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      backgroundClip: "text",
+    },
+    "nsh-t-plain": { backgroundColor: "rgba(255, 255, 255, 0.6)" },
+  };
+  for (const [name, style] of Object.entries(rules)) CLASSES.rules.set(name, { style });
+
+  // Stub minimal globals for installEnvironment() to verify the media-query change listener.
+  const queries = new Map();
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevAddEvent = globalThis.addEventListener;
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const prevMutationObserver = globalThis.MutationObserver;
+  const prevVisualViewport = globalThis.visualViewport;
+  const prevDevicePixelRatio = globalThis.devicePixelRatio;
+  globalThis.matchMedia = (q) => {
+    const listeners = [];
+    const mq = {
+      matches: false,
+      addEventListener: (type, fn) => { if (type === "change") listeners.push(fn); },
+      fire: (matches) => {
+        mq.matches = matches;
+        for (const fn of listeners) fn({ matches });
+      },
+    };
+    queries.set(q, mq);
+    return mq;
+  };
+  globalThis.addEventListener = () => {};
+  globalThis.window = { addEventListener: () => {} };
+  globalThis.document = {
+    documentElement: {},
+    body: { append() {} },
+    addEventListener: () => {},
+    createElement: () => ({ className: "" }),
+  };
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.visualViewport = null;
+  globalThis.devicePixelRatio = 1;
+  player.watchPageCache = () => {};
+  player.watchPartRetries = () => {};
+
+  try {
+    player.installEnvironment();
+    const rtQuery = queries.get("(prefers-reduced-transparency: reduce)");
+    assert.ok(rtQuery, "installEnvironment subscribes to prefers-reduced-transparency");
+    assert.equal(player.reducedTransparency, false);
+
+    const names = Object.keys(rules);
+    const els = new Map();
+    player.views = new Map();
+    names.forEach((cls, i) => {
+      const id = i + 1;
+      const el = makeView();
+      els.set(cls, el);
+      player.views.set(id, el);
+      player.op_s([, id, cls, null, null, null]);
+    });
+
+    // Setting off: no view gets nsh-solid or --nsh-solid.
+    for (const el of els.values()) {
+      assert.equal(el.names.has("nsh-solid"), false);
+      assert.equal(el.props.has("--nsh-solid"), false);
+    }
+
+    // Setting turns on while running: eligible views update in place.
+    rtQuery.fire(true);
+    assert.equal(player.reducedTransparency, true);
+    assert.equal(els.get("nsh-t-white60").names.has("nsh-solid"), true);
+    assert.equal(els.get("nsh-t-white60").props.get("--nsh-solid"), "rgb(255, 255, 255)");
+    assert.equal(els.get("nsh-t-black40").names.has("nsh-solid"), true);
+    assert.equal(els.get("nsh-t-black40").props.get("--nsh-solid"), "rgb(0, 0, 0)");
+    assert.equal(els.get("nsh-t-opaque").names.has("nsh-solid"), true);
+    assert.equal(els.get("nsh-t-opaque").props.get("--nsh-solid"), "rgb(24, 24, 27)");
+    for (const cls of ["nsh-t-faint", "nsh-t-nofill", "nsh-t-grad", "nsh-t-mask", "nsh-t-wmask", "nsh-t-clip", "nsh-t-plain"]) {
+      assert.equal(els.get(cls).names.has("nsh-solid"), false, cls);
+      assert.equal(els.get(cls).props.has("--nsh-solid"), false, cls);
+    }
+
+    // Dynamic style updates while setting is on toggle nsh-solid and update --nsh-solid.
+    const dynamic = els.get("nsh-t-white60");
+    player.op_s([, 1, "nsh-t-black40", null, null, null]);
+    assert.equal(dynamic.names.has("nsh-solid"), true);
+    assert.equal(dynamic.props.get("--nsh-solid"), "rgb(0, 0, 0)");
+    player.op_s([, 1, "nsh-t-faint", null, null, null]);
+    assert.equal(dynamic.names.has("nsh-solid"), false);
+    assert.equal(dynamic.props.has("--nsh-solid"), false);
+    player.op_s([, 1, "nsh-t-white60", null, null, null]);
+    assert.equal(dynamic.names.has("nsh-solid"), true);
+    assert.equal(dynamic.props.get("--nsh-solid"), "rgb(255, 255, 255)");
+
+    // Setting turns off while running: all solid marks and custom properties clear.
+    rtQuery.fire(false);
+    assert.equal(player.reducedTransparency, false);
+    for (const el of els.values()) {
+      assert.equal(el.names.has("nsh-solid"), false);
+      assert.equal(el.props.has("--nsh-solid"), false);
+    }
+  } finally {
+    globalThis.matchMedia = prevMatchMedia;
+    globalThis.addEventListener = prevAddEvent;
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+    globalThis.MutationObserver = prevMutationObserver;
+    globalThis.visualViewport = prevVisualViewport;
+    globalThis.devicePixelRatio = prevDevicePixelRatio;
+    for (const name of Object.keys(rules)) CLASSES.rules.delete(name);
+  }
+});
+
+test("a drawing's setTransform keeps the view scale and replaces its own transform", (t) => {
+  const { player } = fakePlayer();
+  const saved = globalThis.devicePixelRatio;
+  t.after(() => {
+    globalThis.devicePixelRatio = saved;
+  });
+  globalThis.devicePixelRatio = 2;
+  let m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  const cx = {
+    save() {},
+    restore() {},
+    clearRect() {},
+    setTransform(a, b, c, d, e, f) {
+      m = { a, b, c, d, e, f };
+    },
+    translate(x, y) {
+      m = { a: m.a, b: m.b, c: m.c, d: m.d, e: m.a * x + m.c * y + m.e, f: m.b * x + m.d * y + m.f };
+    },
+    scale(x, y) {
+      m = { a: m.a * x, b: m.b * x, c: m.c * y, d: m.d * y, e: m.e, f: m.f };
+    },
+  };
+  const icon = {
+    _slots: [],
+    _ops: [["setTransform", 2, 0, 0, 2, 0, 0], ["fillRect", 0, 0, 8, 8]],
+    _frame: [0, 0, 16, 16],
+    _canvas: { width: 0, height: 0, getContext: () => cx },
+  };
+  player.draw(icon);
+  // The view draws at 2 pixels per point; the drawing's own 2x transform is
+  // 4 pixels per point on the canvas, not 2.
+  assert.deepEqual(m, { a: 4, b: 0, c: 0, d: 4, e: 0, f: 0 });
+
+  // A transform placed before setTransform is replaced by it, so a UI scale or
+  // an earlier move does not leak into the drawing's transform.
+  icon._ops = [["translate", 20, 20], ["setTransform", 1, 0, 0, 1, 0, 0], ["fillRect", 0, 0, 10, 10]];
+  player.draw(icon);
+  assert.deepEqual(m, { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+
+  icon._ops = [["scale", 2, 2], ["setTransform", 1, 0, 0, 1, 0, 0], ["fillRect", 0, 0, 10, 10]];
+  player.draw(icon);
+  assert.deepEqual(m, { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+});
+
+test("read-only inputs do not fire onSubmitEditing, blur on Enter, or dispatch onPaste", async () => {
+  const { player, sent } = fakePlayer();
+  player.wasm.nsh_key = () => -1;
+  player.wasm.nsh_key_takes_typed = () => 0;
+  let pasteCalls = 0;
+  player.wasm.nsh_paste = () => {
+    pasteCalls += 1;
+    return -1;
+  };
+  let blurred = 0;
+  const listeners = {};
+  const field = {
+    tagName: "INPUT",
+    value: "readonly",
+    readOnly: true,
+    _count: 1,
+    addEventListener: (type, listener) => (listeners[type] = listener),
+    blur: () => (blurred += 1),
+  };
+  const el = { _id: 9, _field: field, _events: new Set(["onSubmitEditing", "onPaste"]), _config: { editable: false, submit: "blurAndSubmit" } };
+  player.wireInput(el, field);
+
+  const pressEnter = () => {
+    let prevented = false;
+    listeners.keydown({
+      key: "Enter",
+      keyCode: 13,
+      isComposing: false,
+      shiftKey: false,
+      altKey: false,
+      preventDefault: () => (prevented = true),
+    });
+    return prevented;
+  };
+
+  assert.equal(pressEnter(), false);
+  assert.equal(sent.filter(([name]) => name === "onSubmitEditing").length, 0);
+  assert.equal(blurred, 0);
+
+  let fileRead = 0;
+  let pastePrevented = 0;
+  const pasteEvent = {
+    preventDefault() {
+      pastePrevented += 1;
+    },
+    clipboardData: {
+      getData: (t) => (t === "text/plain" ? "clip" : ""),
+      files: [{ name: "a.png", type: "image/png", size: 2, arrayBuffer: () => { fileRead += 1; return Promise.resolve(new Uint8Array([1, 2]).buffer); } }],
+    },
+  };
+  player.pasted(el, pasteEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pasteCalls, 0);
+  assert.equal(fileRead, 0);
+  assert.equal(pastePrevented, 0);
+
+  // Announced-only `accessibilityState={{ disabled: true }}` on an editable input
+  // still honors `pasteBehavior="report"` (`pasteInserts: false`) and dispatches `onPaste`.
+  field.readOnly = false;
+  el._config.editable = true;
+  el._config.pasteInserts = false;
+  el._props = { disabled: true };
+  player.pasted(el, pasteEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pastePrevented, 1);
+  assert.equal(pasteCalls, 1);
+  assert.equal(fileRead, 1);
+
+  // Once editable and enabled, Enter submits and blurs, and paste dispatches onPaste.
+  el._props = {};
+  el._config.pasteInserts = true;
+  assert.equal(pressEnter(), true);
+  assert.equal(sent.filter(([name]) => name === "onSubmitEditing").length, 1);
+  assert.equal(blurred, 1);
+
+  player.pasted(el, pasteEvent);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pasteCalls, 2);
+  assert.equal(fileRead, 2);
+});
+
+test("a disabled input blocks pointer and direct focus, while accessibilityState.disabled alone does not", () => {
+  const { player, sent } = fakePlayer();
+  player.wasm.nsh_states = () => -1;
+  const focused = [];
+  const blurred = [];
+  const inserted = [];
+  const listeners = {};
+  const otherField = {
+    classList: { contains: (c) => c === "nsh-field" },
+    blur: () => blurred.push("other"),
+  };
+  const field = {
+    tagName: "INPUT",
+    value: "keep",
+    selectionStart: 4,
+    selectionEnd: 4,
+    classList: { contains: (c) => c === "nsh-field" },
+    addEventListener: (type, listener) => (listeners[type] = listener),
+    focus: () => {
+      focused.push("field");
+      listeners.focus?.();
+    },
+    blur: () => {
+      blurred.push("field");
+      listeners.blur?.();
+    },
+    setRangeText(...args) {
+      inserted.push(args);
+      this.value = this.value.slice(0, args[1]) + args[0] + this.value.slice(args[2]);
+    },
+    dispatchEvent() {},
+  };
+  const parent = { _id: 1, _props: {}, parentElement: null };
+  const inputView = { _id: 2, _kind: "input", _props: { disabled: true, viewDisabled: true }, _field: field, _events: new Set(["onFocus", "onBlur"]), parentElement: parent };
+  player.wireInput(inputView, field);
+  player.editable = (target) => target === field;
+  player.view = () => inputView;
+  player.viewOf = (target) => (target === field || target === inputView ? inputView : target === otherField ? { _kind: "input" } : null);
+  player.ancestors = (v) => (v === inputView ? [inputView, parent] : [v]);
+
+  const savedDocument = globalThis.document;
+  const savedWindow = globalThis.window;
+  globalThis.window = { focus() {} };
+  globalThis.document = { activeElement: otherField, hasFocus: () => true, execCommand: () => false };
+  try {
+    // Clicking the field or its padding while disabled prevents browser focus and blurs another active field.
+    for (const target of [field, inputView]) {
+      let prevented = false;
+      player.mouseDown({ target, button: 0, preventDefault: () => (prevented = true) });
+      assert.equal(prevented, true);
+    }
+    assert.deepEqual(focused, []);
+    assert.deepEqual(blurred, ["other", "other"]);
+
+    // Same when disabled via an ancestor view's `disabled` prop.
+    inputView._props = {};
+    parent._props = { disabled: true, viewDisabled: true };
+    for (const target of [field, inputView]) {
+      let prevented = false;
+      player.mouseDown({ target, button: 0, preventDefault: () => (prevented = true) });
+      assert.equal(prevented, true);
+    }
+    assert.deepEqual(focused, []);
+
+    // A focus event that still reaches a disabled field immediately blurs without firing onFocus or onBlur.
+    listeners.focus();
+    assert.deepEqual(sent, []);
+    assert.equal(blurred.filter((b) => b === "field").length, 1);
+
+    // insertText on a disabled input still inserts text while the focus guard suppresses onFocus/onBlur.
+    player.op_cmd([0, 2, "insertText", "x"]);
+    assert.equal(field.value, "keepx");
+    assert.equal(inserted.length, 1);
+    assert.deepEqual(sent, []);
+
+    // Announced-only `accessibilityState={{ disabled: true }}` (without `viewDisabled`) keeps pointer focus working.
+    focused.length = 0;
+    parent._props = {};
+    inputView._props = { disabled: true };
+    let fieldPrevented = false;
+    player.mouseDown({ target: field, button: 0, preventDefault: () => (fieldPrevented = true) });
+    assert.equal(fieldPrevented, false);
+    let paddingPrevented = false;
+    player.mouseDown({ target: inputView, button: 0, preventDefault: () => (paddingPrevented = true) });
+    assert.equal(paddingPrevented, true);
+    assert.deepEqual(focused, ["field"]);
+    assert.deepEqual(sent.map(([name]) => name), ["onFocus"]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+  }
+});
+
+test("pointerUp suppresses onPress and onLongPress when target becomes disabled, hidden, inert, or detached mid-press", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  inPage(() => {
+    globalThis.document.elementFromPoint = () => null;
+    const { player, sent } = dialogPlayer(false);
+    player.editable = () => false;
+    CLASSES.hidden.add("nsh-test-hidden-cls");
+    try {
+      const makeView = (id, events, parent = player.root) => {
+        const classes = new Set();
+        return {
+          _id: id,
+          _events: new Set(events),
+          _props: {},
+          _tracked: 0,
+          _class: null,
+          isConnected: true,
+          parentNode: parent,
+          style: {},
+          classList: { contains: (c) => classes.has(c), add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
+          getBoundingClientRect: () => ({ left: 100, top: 100, right: 200, bottom: 140 }),
+          // What the browser finds in the tree and in the computed styles.
+          closest() {
+            for (let v = this; v && v !== player.root; v = v.parentNode) if (v.inert || v._props.pointerEvents === "none") return v;
+            return null;
+          },
+          checkVisibility() {
+            for (let v = this; v && v !== player.root; v = v.parentNode) {
+              if (v.style.display === "none" || v.style.visibility === "hidden"
+                  || v.classList.contains("nsh-hidden") || CLASSES.hidden.has(v._class)) return false;
+            }
+            return true;
+          },
+        };
+      };
+
+      const runCase = (mutate) => {
+        sent.length = 0;
+        const container = makeView(1, [], player.root);
+        const button = makeView(2, ["onPressIn", "onPressOut", "onPress", "onLongPress"], container);
+        player.viewOf = () => button;
+        player.ancestors = () => [button, container];
+        const e = { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: button };
+        player.pointerDown(e);
+        mutate(button, container);
+        t.mock.timers.tick(600);
+        player.pointerUp({ ...e, buttons: 0 }, false);
+        return sent.map(([name]) => name);
+      };
+
+      assert.deepEqual(runCase(() => {}), ["onPressIn", "onLongPress", "onPressOut"]);
+      // Short press completes normally, including with pointerEvents="box-none" on self or ancestor.
+      const runShort = (mutate) => {
+        sent.length = 0;
+        const container = makeView(1, [], player.root);
+        const button = makeView(2, ["onPressIn", "onPressOut", "onPress"], container);
+        player.viewOf = () => button;
+        player.ancestors = () => [button, container];
+        const e = { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: button };
+        player.pointerDown(e);
+        mutate(button, container);
+        player.pointerUp({ ...e, buttons: 0 }, false);
+        return sent.map(([name]) => name);
+      };
+
+      assert.deepEqual(runShort(() => {}), ["onPressIn", "onPressOut", "onPress"]);
+      assert.deepEqual(runShort((b, c) => { b._props.pointerEvents = "box-none"; c._props.pointerEvents = "box-none"; }), ["onPressIn", "onPressOut", "onPress"]);
+      // Ancestor disabled (from the start or toggled mid-press) and ancestor `box-only`
+      // still complete the press, matching `pickPress` on `main`.
+      assert.deepEqual(runShort((_b, c) => { c._props.disabled = true; }), ["onPressIn", "onPressOut", "onPress"]);
+      assert.deepEqual(runCase((_b, c) => { c._props.disabled = true; }), ["onPressIn", "onLongPress", "onPressOut"]);
+      assert.deepEqual(runShort((_b, c) => { c._props.pointerEvents = "box-only"; }), ["onPressIn", "onPressOut", "onPress"]);
+      {
+        sent.length = 0;
+        const disabledParent = makeView(10, [], player.root);
+        disabledParent._props.disabled = true;
+        const childButton = makeView(11, ["onPressIn", "onPressOut", "onPress"], disabledParent);
+        player.viewOf = () => childButton;
+        player.ancestors = () => [childButton, disabledParent];
+        const e = { pointerId: 3, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: childButton };
+        player.pointerDown(e);
+        player.pointerUp({ ...e, buttons: 0 }, false);
+        assert.deepEqual(sent.map(([name]) => name), ["onPressIn", "onPressOut", "onPress"]);
+      }
+
+      // Disabling the target itself, hiding, inerting, pointerEvents="none", or detachment
+      // suppresses onPress and onLongPress, while still reporting onPressOut.
+      const suppressed = [
+        ["self disabled", (b) => { b._props.disabled = true; }],
+        ["self nsh-hidden", (b) => { b.classList.add("nsh-hidden"); }],
+        ["ancestor style hidden class", (_b, c) => { c._class = "nsh-test-hidden-cls"; }],
+        ["ancestor visibility hidden", (_b, c) => { c.style.visibility = "hidden"; }],
+        ["self display none", (b) => { b.style.display = "none"; }],
+        ["self pointerEvents none", (b) => { b._props.pointerEvents = "none"; }],
+        ["ancestor pointerEvents none", (_b, c) => { c._props.pointerEvents = "none"; }],
+        ["ancestor inert", (_b, c) => { c.inert = true; }],
+        ["self detached", (b) => { b.isConnected = false; }],
+        ["ancestor removing", (_b, c) => { c._removing = true; }],
+      ];
+      for (const [label, mutate] of suppressed) {
+        assert.deepEqual(runShort(mutate), ["onPressIn", "onPressOut"], `short press: ${label}`);
+        assert.deepEqual(runCase(mutate), ["onPressIn", "onPressOut"], `long press: ${label}`);
+      }
+
+      // Link press checks its host view's live state as well.
+      sent.length = 0;
+      const textView = makeView(3, [], player.root);
+      const run = { _link: { node: 4, events: new Set(["onPressIn", "onPressOut", "onPress"]) } };
+      player.viewOf = () => textView;
+      player.ancestors = () => [textView];
+      const le = { pointerId: 2, pointerType: "mouse", button: 0, buttons: 1, clientX: 150, clientY: 120, target: run };
+      player.pointerDown(le);
+      textView._props = { disabled: true };
+      player.pointerUp({ ...le, buttons: 0 }, false);
+      assert.deepEqual(sent.map(([name]) => name), ["onPressIn", "onPressOut"]);
+    } finally {
+      CLASSES.hidden.delete("nsh-test-hidden-cls");
+    }
+  });
 });

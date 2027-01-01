@@ -12,10 +12,10 @@
 //! pixels, never above its natural size nor [`MAX_DIMENSION`] a side):
 //! with WIC (COM initialized on each decoding thread) for PNG / JPEG /
 //! BMP / TIFF / ICO / HEIF / WebP when a codec is installed, shrunk by
-//! WIC's scaler and oriented from EXIF metadata; GIF and WebP animations,
-//! and what WIC cannot read, with the `image` crate (WebP with the feature
-//! `webp`: without it only WIC reads one). A view that grows past its bucket
-//! loads the next one.
+//! WIC's scaler and oriented from EXIF metadata (an icon's frame that fits:
+//! [`icon_frame`]); GIF and WebP animations, and what WIC cannot read, with
+//! the `image` crate (WebP with the feature `webp`: without it only WIC reads
+//! one). A view that grows past its bucket loads the next one.
 //! SVG images (sniffed from their bytes) are drawn by [`nsh_core::svg`] at
 //! the bucket's size; their picture keeps their intrinsic size in points,
 //! which they are laid out with and report. Canvases draw them as their
@@ -60,6 +60,7 @@ use std::{
         Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread::LocalKey,
     time::{Duration, Instant},
 };
 
@@ -77,7 +78,9 @@ use nsh_core::{
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{
+            E_FAIL, HWND, WINCODEC_ERR_COMPONENTINITIALIZEFAILURE, WINCODEC_ERR_COMPONENTNOTFOUND,
+        },
         Graphics::{
             Direct2D::{
                 CLSID_D2D1ColorMatrix, CLSID_D2D1GaussianBlur,
@@ -97,10 +100,11 @@ use windows::{
             Imaging::{
                 CLSID_WICImagingFactory, GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat24bppBGR,
                 GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat32bppBGR,
-                GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGB, IWICBitmapFrameDecode,
-                IWICBitmapSource, IWICImagingFactory, WICBitmapInterpolationModeFant,
-                WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical,
-                WICBitmapTransformOptions, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
+                GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGB, IWICBitmapDecoder,
+                IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory,
+                WICBitmapInterpolationModeFant, WICBitmapTransformFlipHorizontal,
+                WICBitmapTransformFlipVertical, WICBitmapTransformOptions,
+                WICBitmapTransformRotate90, WICBitmapTransformRotate180,
                 WICBitmapTransformRotate270, WICConvertBitmapSource,
                 WICDecodeMetadataCacheOnDemand,
             },
@@ -115,7 +119,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{KillTimer, SetTimer},
     },
-    core::{GUID, Interface, w},
+    core::{Error, GUID, HRESULT, Interface, w},
 };
 use windows_numerics::Matrix3x2;
 
@@ -294,6 +298,10 @@ impl Frame {
             return made;
         }
         let p = &self.pixels;
+        if p.data.is_empty() {
+            // The bitmap was all it had ([`Self::bitmap_alone`]).
+            return None;
+        }
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -343,6 +351,29 @@ impl Frame {
                 None
             }
         }
+    }
+
+    /// A frame of the bitmap this one has on this UI thread, without its
+    /// pixels: it draws until the device is lost. `None` before it was drawn
+    /// here.
+    fn bitmap_alone(&self) -> Option<Arc<Frame>> {
+        let generation = crate::gfx::generation();
+        let made = BITMAPS.with_borrow(|b| b.get(&self.id).cloned())?;
+        if made.0 != generation {
+            return None;
+        }
+        let frame = Frame::new(Pixels {
+            data: Vec::new(),
+            ..self.pixels
+        });
+        BITMAPS.with_borrow_mut(|b| b.insert(frame.id, made));
+        frame
+            .bitmap_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(UiThread::current());
+        frame.drawn.store(true, Ordering::Relaxed);
+        Some(frame)
     }
 
     /// Releases its bitmaps, each on the UI thread that holds it (any
@@ -572,26 +603,155 @@ pub(crate) fn is_opaque_wic_format(format: &GUID) -> bool {
     .contains(format)
 }
 
-/// Decodes the first frame of an encoded image with WIC, as premultiplied
-/// BGRA with EXIF orientation applied, its longest side at most `longest`
-/// pixels (0: its own; WIC's scaler shrinks it).
-fn decode_wic(bytes: &[u8], longest: u32) -> Result<Picture, String> {
+/// Whether `bytes` are an icon (ICO or CUR) of several images: one picture at
+/// several sizes.
+fn has_icon_sizes(bytes: &[u8]) -> bool {
+    matches!(bytes, [0, 0, 1 | 2, 0, low, high, ..] if [*low, *high] != [1, 0])
+}
+
+/// The size of each image of an icon, read from the bytes: from its own
+/// header, as the icon's directory cannot say one above 256. `None` for one
+/// that is not readable, or is not what the directory says.
+fn icon_sizes(bytes: &[u8]) -> impl Iterator<Item = Option<(u32, u32)>> + '_ {
+    let size = move |entry: usize| {
+        let entry = bytes.get(entry..)?.first_chunk::<16>()?;
+        let at = u32::from_le_bytes(*entry.last_chunk()?) as usize;
+        let header = bytes.get(at..)?.first_chunk::<24>()?;
+        let field = |i: usize| [header[i], header[i + 1], header[i + 2], header[i + 3]];
+        let (w, h) = if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+            (u32::from_be_bytes(field(16)), u32::from_be_bytes(field(20)))
+        } else if field(0) == [40, 0, 0, 0] {
+            // A bitmap: its height counts the mask below it.
+            let height = i32::from_le_bytes(field(8)) / 2;
+            (u32::from_le_bytes(field(4)), u32::try_from(height).ok()?)
+        } else {
+            return None;
+        };
+        let listed = |side: u32, byte: u8| side > 0 && byte == u8::try_from(side).unwrap_or(0);
+        (listed(w, entry[0]) && listed(h, entry[1])).then_some((w, h))
+    };
+    let count = match bytes {
+        [_, _, _, _, low, high, ..] => u16::from_le_bytes([*low, *high]) as usize,
+        _ => 0,
+    };
+    (0..count).map(move |i| size(6 + 16 * i))
+}
+
+/// The frame of an icon to show `longest` pixels long: the smallest at least
+/// that long, or the largest when none is (or `longest` is 0), as on Apple
+/// platforms. WIC lists an icon's frames in an order of its own, neither the
+/// file's nor by size; of two the same size the one with more colors is
+/// first, and wins here. With it its size, and the icon's own, its largest
+/// frame's.
+///
+/// Opening a frame costs more than reading `bytes`, so they say which size to
+/// look for, and the first frame of that size ends the search.
+fn icon_frame(
+    decoder: &IWICBitmapDecoder,
+    bytes: &[u8],
+    longest: u32,
+) -> windows::core::Result<(IWICBitmapFrameDecode, [(u32, u32); 2])> {
+    let side = |(w, h): (u32, u32)| w.max(h);
+    let fitter = |best, next| {
+        if fits_better(side(next), side(best), longest) {
+            next
+        } else {
+            best
+        }
+    };
+    let larger = |a, b| if side(b) > side(a) { b } else { a };
+    let mut count = 0;
+    let listed = icon_sizes(bytes)
+        .inspect(|_| count += 1)
+        .try_fold(None, |found, size| {
+            let size = size?;
+            let (best, largest) = found.unwrap_or((size, size));
+            Some(Some((fitter(best, size), larger(largest, size))))
+        })
+        .flatten();
+    let mut best: Option<((u32, u32), IWICBitmapFrameDecode)> = None;
+    let mut largest = (0, 0);
+    // SAFETY: COM calls on a live decoder and its frames.
+    unsafe {
+        if listed.is_none() {
+            count = decoder.GetFrameCount()?;
+        }
+        for i in 0..count {
+            // A damaged frame leaves the others to show.
+            let Ok(frame) = decoder.GetFrame(i) else {
+                continue;
+            };
+            let mut size = (0, 0);
+            if frame.GetSize(&mut size.0, &mut size.1).is_err() {
+                continue;
+            }
+            if let Some((wanted, largest)) = listed
+                && side(size) == side(wanted)
+            {
+                return Ok((frame, [size, largest]));
+            }
+            // Only for an icon whose bytes and frames disagree.
+            largest = larger(largest, size);
+            if best
+                .as_ref()
+                .is_none_or(|(best, _)| fits_better(side(size), side(*best), longest))
+            {
+                best = Some((size, frame));
+            }
+        }
+        let (size, frame) = match best {
+            Some(best) => best,
+            None => {
+                let frame = decoder.GetFrame(0)?;
+                let mut size = (0, 0);
+                frame.GetSize(&mut size.0, &mut size.1)?;
+                (size, frame)
+            }
+        };
+        Ok((frame, [size, largest]))
+    }
+}
+
+/// Whether an icon's frame `side` pixels long shows better than one `best`
+/// long at `longest` pixels (0: the largest does).
+fn fits_better(side: u32, best: u32, longest: u32) -> bool {
+    let fits = |side: u32| longest > 0 && side >= longest;
+    match (fits(side), fits(best)) {
+        (true, true) => side < best,
+        (false, false) => side > best,
+        (fits, _) => fits,
+    }
+}
+
+/// Decodes the first frame of an encoded image (an icon's that fits) with
+/// WIC, as premultiplied BGRA with EXIF orientation applied, its longest side
+/// at most `longest` pixels (0: its own; WIC's scaler shrinks it).
+fn decode_wic(bytes: &[u8], longest: u32) -> windows::core::Result<Picture> {
     WIC.with(|wic| {
-        let wic = wic.as_ref().ok_or("no WIC factory")?;
-        let e = |e: windows::core::Error| e.message();
+        let wic = wic
+            .as_ref()
+            .ok_or_else(|| Error::new(E_FAIL, "no WIC factory"))?;
         // SAFETY: COM calls on live objects of this thread; the stream
         // reads `bytes`, which outlive every object made from it here.
         unsafe {
-            let stream = wic.CreateStream().map_err(e)?;
-            stream.InitializeFromMemory(bytes).map_err(e)?;
-            let decoder = wic
-                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-                .map_err(e)?;
-            let frame = decoder.GetFrame(0).map_err(e)?;
-            let (mut raw_w, mut raw_h) = (0, 0);
-            frame.GetSize(&mut raw_w, &mut raw_h).map_err(e)?;
+            let stream = wic.CreateStream()?;
+            stream.InitializeFromMemory(bytes)?;
+            let decoder = wic.CreateDecoderFromStream(
+                &stream,
+                std::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )?;
+            let (frame, (raw_w, raw_h), icon_size) = if has_icon_sizes(bytes) {
+                let (frame, [size, largest]) = icon_frame(&decoder, bytes, longest)?;
+                (frame, size, Some(largest))
+            } else {
+                let frame = decoder.GetFrame(0)?;
+                let (mut w, mut h) = (0, 0);
+                frame.GetSize(&mut w, &mut h)?;
+                (frame, (w, h), None)
+            };
             if raw_w == 0 || raw_h == 0 {
-                return Err("empty image".into());
+                return Err(Error::new(E_FAIL, "empty image"));
             }
             let orientation = exif_orientation(&frame);
             let swaps = exif_swaps_axes(orientation);
@@ -617,40 +777,39 @@ fn decode_wic(bytes: &[u8], longest: u32) -> Result<Picture, String> {
                     .GetPixelFormat()
                     .is_ok_and(|format| is_opaque_wic_format(&format));
                 if opaque {
-                    let scaler = wic.CreateBitmapScaler().map_err(e)?;
-                    scaler
-                        .Initialize(&frame, raw_tw, raw_th, WICBitmapInterpolationModeFant)
-                        .map_err(e)?;
-                    WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &scaler).map_err(e)?
+                    let scaler = wic.CreateBitmapScaler()?;
+                    scaler.Initialize(&frame, raw_tw, raw_th, WICBitmapInterpolationModeFant)?;
+                    WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &scaler)?
                 } else {
-                    let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)
-                        .map_err(e)?;
-                    let scaler = wic.CreateBitmapScaler().map_err(e)?;
-                    scaler
-                        .Initialize(&converted, raw_tw, raw_th, WICBitmapInterpolationModeFant)
-                        .map_err(e)?;
-                    scaler.cast().map_err(e)?
+                    let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)?;
+                    let scaler = wic.CreateBitmapScaler()?;
+                    scaler.Initialize(
+                        &converted,
+                        raw_tw,
+                        raw_th,
+                        WICBitmapInterpolationModeFant,
+                    )?;
+                    scaler.cast()?
                 }
             } else {
-                WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).map_err(e)?
+                WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)?
             };
             if let Some(transform) = exif_transform(orientation) {
-                let rotator = wic.CreateBitmapFlipRotator().map_err(e)?;
-                rotator.Initialize(&source, transform).map_err(e)?;
-                source = rotator.cast().map_err(e)?;
+                let rotator = wic.CreateBitmapFlipRotator()?;
+                rotator.Initialize(&source, transform)?;
+                source = rotator.cast()?;
             }
             let (mut out_w, mut out_h) = (0, 0);
-            source.GetSize(&mut out_w, &mut out_h).map_err(e)?;
+            source.GetSize(&mut out_w, &mut out_h)?;
             let stride = out_w * 4;
             let mut data = vec![0u8; stride as usize * out_h as usize];
-            source
-                .CopyPixels(std::ptr::null(), stride, &mut data)
-                .map_err(e)?;
+            source.CopyPixels(std::ptr::null(), stride, &mut data)?;
             let pixels = Pixels {
                 width: out_w,
                 height: out_h,
                 data,
             };
+            let (w, h) = icon_size.unwrap_or((w, h));
             Ok(Picture::still(pixels, Natural::Pixels(w, h)))
         }
     })
@@ -658,7 +817,8 @@ fn decode_wic(bytes: &[u8], longest: u32) -> Result<Picture, String> {
 
 /// Reads an image's oriented pixel size from its header via WIC without
 /// decoding pixels, using a local WIC factory so callers on UI threads never
-/// retain TLS COM objects across `OleUninitialize`.
+/// retain TLS COM objects across `OleUninitialize`. `None` when WIC cannot
+/// read the image, or has no codec for the pixels of its container.
 fn wic_size(bytes: &[u8]) -> Option<(u32, u32)> {
     // SAFETY: initializes COM on this thread when needed; balanced below if it
     // succeeded (`S_OK` or `S_FALSE`), after all local COM objects drop.
@@ -682,9 +842,22 @@ fn read_wic_size(bytes: &[u8]) -> Option<(u32, u32)> {
         let decoder = wic
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .ok()?;
-        let frame = decoder.GetFrame(0).ok()?;
-        let (mut w, mut h) = (0, 0);
-        frame.GetSize(&mut w, &mut h).ok()?;
+        let (frame, (w, h)) = if has_icon_sizes(bytes) {
+            let (frame, [size, _]) = icon_frame(&decoder, bytes, 0).ok()?;
+            (frame, size)
+        } else {
+            let frame = decoder.GetFrame(0).ok()?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h).ok()?;
+            (frame, (w, h))
+        };
+        // The HEIF extension reads the size of an image whose pixels need an
+        // extension of their own, which may not be installed.
+        if let Some(heif) = Heif::of(bytes)
+            && !heif.has_decoder()
+        {
+            return None;
+        }
         if w == 0 || h == 0 {
             return None;
         }
@@ -696,8 +869,116 @@ fn read_wic_size(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// The images in a HEIF container, by the codec of their pixels. Windows
+/// decodes them with extensions of the Microsoft Store: one for the container
+/// and one for the codec.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Heif {
+    Heic,
+    Avif,
+}
+
+impl Heif {
+    fn of(bytes: &[u8]) -> Option<Heif> {
+        // Every ISO media file starts with this box: spares the others the
+        // sniffing.
+        if bytes.get(4..8) != Some(b"ftyp") {
+            return None;
+        }
+        match nsh_core::picker::sniff(bytes)? {
+            "image/heic" => Some(Heif::Heic),
+            "image/avif" => Some(Heif::Avif),
+            _ => None,
+        }
+    }
+
+    /// Whether Windows lists a decoder for its codec (COM is initialized on
+    /// this thread). Without the feature `media`, which links Media
+    /// Foundation, it does not say: a decode tells.
+    fn has_decoder(self) -> bool {
+        #[cfg(feature = "media")]
+        {
+            use windows::Win32::Media::MediaFoundation::{MFVideoFormat_AV1, MFVideoFormat_HEVC};
+            /// Looked for once: Windows takes milliseconds, and may stall for
+            /// longer. An extension installed later is found by the decode a
+            /// `false` leads to.
+            static FOUND: [OnceLock<bool>; 2] = [OnceLock::new(), OnceLock::new()];
+            *FOUND[self as usize].get_or_init(|| {
+                has_video_decoder(match self {
+                    Heif::Heic => MFVideoFormat_HEVC,
+                    Heif::Avif => MFVideoFormat_AV1,
+                })
+            })
+        }
+        #[cfg(not(feature = "media"))]
+        false
+    }
+
+    /// Why an image of it did not decode, when `error` says that Windows
+    /// lacks a codec.
+    fn missing(self, error: &Error) -> Option<&'static str> {
+        /// `MF_E_TOPO_CODEC_NOT_FOUND`: the container was read, and its
+        /// pixels have no codec.
+        const CODEC_NOT_FOUND: HRESULT = HRESULT(0xC00D_5212_u32 as i32);
+        let missing = [
+            WINCODEC_ERR_COMPONENTNOTFOUND,
+            WINCODEC_ERR_COMPONENTINITIALIZEFAILURE,
+            CODEC_NOT_FOUND,
+        ];
+        missing.contains(&error.code()).then_some(match self {
+            Heif::Heic => {
+                "HEIC images need the HEIF Image Extensions and the HEVC Video Extensions \
+                 from the Microsoft Store"
+            }
+            Heif::Avif => {
+                "AVIF images need the HEIF Image Extensions and the AV1 Video Extension \
+                 from the Microsoft Store"
+            }
+        })
+    }
+}
+
+/// Whether a Media Foundation decoder takes video of `subtype`.
+#[cfg(feature = "media")]
+fn has_video_decoder(subtype: GUID) -> bool {
+    use windows::Win32::{
+        Media::MediaFoundation::{
+            IMFActivate, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL,
+            MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+        },
+        System::Com::CoTaskMemFree,
+    };
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: subtype,
+    };
+    let (mut found, mut count) = (std::ptr::null_mut::<Option<IMFActivate>>(), 0);
+    // SAFETY: the out-pointers are live; on success the array holds `count`
+    // references, each released once here before the array is freed.
+    unsafe {
+        let listed = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_ALL,
+            Some(&input),
+            None,
+            &mut found,
+            &mut count,
+        );
+        if listed.is_err() || found.is_null() {
+            return false;
+        }
+        for i in 0..count as usize {
+            drop(found.add(i).read());
+        }
+        CoTaskMemFree(Some(found.cast()));
+    }
+    count > 0
+}
+
 /// The natural size of encoded `bytes` from their header, as displayed
-/// (EXIF orientations 5–8 turn it a quarter); an SVG's, parsed.
+/// (EXIF orientations 5–8 turn it a quarter); an SVG's, parsed. `None` when
+/// only a decode can tell: WIC does not read it, nor does the `image` crate
+/// as far as its header says.
 fn info_size(bytes: &[u8]) -> Option<Natural> {
     if nsh_core::svg::sniff(bytes) {
         return Natural::of(bytes);
@@ -710,6 +991,9 @@ fn info_size(bytes: &[u8]) -> Option<Natural> {
     if let Some((w, h)) = wic_size(bytes) {
         return Some(Natural::Pixels(w, h));
     }
+    // What the `image` crate decodes. A header can be read of images nothing
+    // here decodes, which have no size to report.
+    animation::format(bytes)?;
     Natural::of(bytes)
 }
 
@@ -754,10 +1038,18 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             Err(e) => log::debug!("image: not decoded as an animation: {e}"),
         }
     }
-    let wic_error = match decode_wic(bytes, longest) {
+    let error = match decode_wic(bytes, longest) {
         Ok(picture) => return Ok(picture),
         Err(e) => e,
     };
+    let wic_error = error.message();
+    // WIC's alone too.
+    if let Some(heif) = Heif::of(bytes) {
+        return Err(match heif.missing(&error) {
+            Some(missing) => format!("{wic_error}; {missing}"),
+            None => wic_error,
+        });
+    }
     // Without `webp` a WebP is WIC's alone, and this Windows has no codec
     // for it.
     #[cfg(not(feature = "webp"))]
@@ -890,9 +1182,21 @@ impl Load {
 impl Drop for Load {
     fn drop(&mut self) {
         if self.ticket.is_some() {
-            WAITING.with_borrow_mut(|w| w.remove(&self.ids.0));
-            PROGRESS.with_borrow_mut(|p| p.remove(&self.ids.1));
+            forget(&WAITING, self.ids.0);
+            forget(&PROGRESS, self.ids.1);
         }
+    }
+}
+
+/// Drops callback `id` of `table`, outside the table's borrow: what it holds
+/// may drop another [`Load`]. Never panics, as [`Load`]'s drop must not: a
+/// thread that is ending may have dropped the table and its callbacks
+/// already, and one dropped while the table is borrowed goes from the message
+/// loop.
+fn forget<T: 'static>(table: &'static LocalKey<Waiting<T>>, id: u64) {
+    let callback = table.try_with(|t| t.try_borrow_mut().map(|mut t| t.remove(&id)));
+    if let Ok(Err(_)) = callback {
+        UiThread::current().invoke(move || forget(table, id));
     }
 }
 
@@ -1147,12 +1451,25 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             &context,
             Priority::Prefetch,
             None,
-            Box::new(move |bytes| match bytes.map(|b| info_size(&b)) {
-                Ok(Some(natural)) => report(Ok(natural)),
-                Ok(None) => images()
-                    .load(decode, Box::new(move |r| report(r.map(|(d, _)| d.natural))))
-                    .detach(),
-                Err(e) => report(Err(e)),
+            Box::new(move |bytes| {
+                let bytes = match bytes {
+                    Ok(bytes) => bytes,
+                    Err(e) => return report(Err(e)),
+                };
+                // Bytes in memory arrive on the UI thread, where looking for
+                // a codec could hold it up.
+                let heif = Heif::of(&bytes).is_some();
+                let answer = move || match info_size(&bytes) {
+                    Some(natural) => report(Ok(natural)),
+                    None => images()
+                        .load(decode, Box::new(move |r| report(r.map(|(d, _)| d.natural))))
+                        .detach(),
+                };
+                if heif {
+                    loader().decode(Priority::Prefetch, answer).detach();
+                } else {
+                    answer();
+                }
             }),
         )
         .detach();
@@ -1167,6 +1484,25 @@ struct Fade {
     duration: f64,
 }
 
+/// A picture an image view shows in place of its source's, and the source it
+/// came from.
+struct Previous {
+    frame: Arc<Frame>,
+    natural: Natural,
+    /// Keeps the pixels, while they are there.
+    _lease: Lease,
+    source: Option<ImageSource>,
+}
+
+/// Whether `source` is a pixel buffer (`ImageSrc::rgba`): each is an image of
+/// its own, never in memory when it is set, and often a frame of a live
+/// picture.
+fn is_pixels(source: Option<&ImageSource>) -> bool {
+    source
+        .and_then(|s| s.data.as_ref())
+        .is_some_and(|d| d.rgba().is_some())
+}
+
 /// What an image view shows.
 #[derive(Default)]
 pub(crate) struct ImageState {
@@ -1178,6 +1514,11 @@ pub(crate) struct ImageState {
     lease: Lease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// The pixel buffer shown before this one, until this one is ready.
+    previous: Option<Box<Previous>>,
+    /// The first load of an earlier pixel buffer, and its generation: when
+    /// buffers come faster than they load, it still gets to its end.
+    earlier: Option<Box<(u64, ImageSource, Load)>>,
     /// Background stat check refreshing a cached unbundled file.
     refresh: Option<Ticket>,
     /// The source dimensions last reported via `onLoad` for this `generation`.
@@ -1206,6 +1547,66 @@ pub(crate) struct ImageState {
     rescale_pending: bool,
     /// A draw-time scale mismatch queued a rescale on the UI thread.
     rescaling: Cell<bool>,
+}
+
+impl ImageState {
+    /// The source changes to `next`: from one pixel buffer to another, what
+    /// shows stays until the new one is ready, and so does the first load
+    /// that would show something newer.
+    fn keep_pixels(&mut self, next: Option<&ImageSource>) {
+        if !is_pixels(next) || !is_pixels(self.source.as_ref()) {
+            self.previous = None;
+            self.earlier = None;
+            return;
+        }
+        // Only its size is read from here on: the app's pixels go now.
+        if let Some(source) = self.source.as_mut() {
+            source.data = None;
+        }
+        if let Some(picture) = self.image.take() {
+            self.previous = Some(Box::new(Previous {
+                frame: picture.frame,
+                natural: picture.natural,
+                _lease: std::mem::take(&mut self.lease),
+                source: self.source.take(),
+            }));
+        } else if self.earlier.is_none()
+            && let (Some(source), Some(load)) = (self.source.take(), self.load.take())
+        {
+            self.earlier = Some(Box::new((self.generation, source, load)));
+        }
+        // What it draws with is enough: the next decode gets the memory of
+        // its pixels.
+        if let Some(previous) = self.previous.as_mut()
+            && !previous.frame.data().is_empty()
+            && let Some(frame) = previous.frame.bitmap_alone()
+        {
+            previous.frame = frame;
+            previous._lease = Lease::none();
+        }
+    }
+
+    /// The load of an earlier source ended: its picture shows until the
+    /// source's is ready. Returns whether it does.
+    fn loaded_earlier(
+        &mut self,
+        generation: u64,
+        result: Result<(Picture, Lease), String>,
+    ) -> bool {
+        let Some(earlier) = self.earlier.take_if(|e| e.0 == generation) else {
+            return false;
+        };
+        let Ok((picture, lease)) = result else {
+            return false;
+        };
+        self.previous = Some(Box::new(Previous {
+            frame: picture.frame,
+            natural: picture.natural,
+            _lease: lease,
+            source: Some(earlier.1),
+        }));
+        true
+    }
 }
 
 /// Where an animation is in its timeline: pure bookkeeping, in monotonic
@@ -1431,7 +1832,7 @@ fn step(owner: (u64, NodeId), serial: u64) {
 
 /// Sets up an image view.
 pub(crate) fn create(view: &NshView) {
-    view.state_mut().image = Some(ImageState::default());
+    view.state_mut().image = Some(Box::default());
 }
 
 /// The size a window at `scale` shows an image in a box of `frame` at: the
@@ -1488,13 +1889,14 @@ pub(crate) fn set(
     mode: ResizeMode,
     options: &ImageOptions,
 ) {
-    {
+    let stays = {
         let mut s = view.state_mut();
         let id = s.id;
-        let image = s.image.get_or_insert_with(ImageState::default);
+        let image = s.image.get_or_insert_with(Box::default);
         image.owner = (surface.key(), id);
         let same_source = image.source.as_ref() == source;
         let same_placeholder = image.options.placeholder == options.placeholder;
+        let same_look = image.mode == mode && image.options == *options && image.fade.is_none();
         image.mode = mode;
         image.options = options.clone();
         if same_source && same_placeholder {
@@ -1505,6 +1907,7 @@ pub(crate) fn set(
             return;
         }
         if !same_source {
+            image.keep_pixels(source);
             image.generation += 1;
             image.source = source.cloned();
             image.image = None;
@@ -1525,8 +1928,12 @@ pub(crate) fn set(
             image.placeholder_lease = Lease::none();
             image.placeholder_load = None;
         }
+        same_look && image.image.is_none() && image.previous.is_some()
+    };
+    // The buffer before this one still shows as it did: nothing to draw yet.
+    if !stays {
+        view.changed();
     }
-    view.changed();
     let laid_out = {
         let frame = view.state().frame.size;
         frame.width.0 > 0.0 || frame.height.0 > 0.0
@@ -1976,9 +2383,20 @@ fn loaded(
     let (events, id, fades, reported) = {
         let mut s = view.state_mut();
         let (events, id) = (s.events, s.id);
-        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+        let Some(image) = s.image.as_mut() else {
             return;
         };
+        if image.generation != generation {
+            let changed = image.loaded_earlier(generation, result);
+            drop(s);
+            if changed {
+                view.changed();
+            }
+            return;
+        }
+        // A buffer replaces the one on screen at once, with no fade.
+        let replaces = image.previous.take().is_some();
+        image.earlier = None;
         image.load = None;
         image.refresh = None;
         let reported = match &result {
@@ -1995,7 +2413,7 @@ fn loaded(
                 let ms = image.options.fade_ms.unwrap_or(0.0);
                 image.alpha = 1.0;
                 image.fade = None;
-                if waited && ms > 0.0 {
+                if waited && !replaces && ms > 0.0 {
                     image.alpha = 0.0;
                     image.fade = Some(Fade {
                         start: None,
@@ -2469,6 +2887,11 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
             scale_changed_to(&surface, &view, draw_scale);
         });
     }
+    if let (None, Some(previous)) = (&image.image, &image.previous) {
+        let shown = (&*previous.frame, previous.natural);
+        draw_one(cx, state, image, shown, previous.source.as_ref());
+        return;
+    }
     let fading = image.fade.is_some();
     if let Some(placeholder) = &image.placeholder
         && (image.image.is_none() || fading)
@@ -2584,6 +3007,70 @@ mod tests {
     use nsh_core::image::loader::{Location, resolve};
 
     use super::*;
+
+    /// A load under way, as its view holds it, whose callback and progress
+    /// listener own `held`.
+    fn load_holding<H: Clone + 'static>(held: H) -> Load {
+        let listener = next_id();
+        let kept = held.clone();
+        PROGRESS.with_borrow_mut(|p| {
+            p.insert(
+                listener,
+                Rc::new(move |_, _| {
+                    let _ = &kept;
+                }),
+            )
+        });
+        let (id, _) = on_main(move |()| drop(held));
+        Load {
+            ticket: Some(Ticket::done()),
+            ids: (id, listener),
+        }
+    }
+
+    #[test]
+    fn a_load_dropped_as_its_thread_ends_does_not_panic() {
+        /// Gives up its load when the callback that owns it goes.
+        struct Owner(Option<Load>, std::sync::mpsc::Sender<(bool, bool)>);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                let load = self.0.take();
+                let gone = WAITING.try_with(|_| ()).is_err();
+                // Caught here: a panic while a thread's values are dropped
+                // ends the process.
+                let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(load)));
+                let _ = self.1.send((gone, dropped.is_ok()));
+            }
+        }
+
+        let (send, dropped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let owner = Owner(Some(load_holding(())), send);
+            // Never called: it goes with the thread's table.
+            let _ = on_main(move |()| drop(owner));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            dropped.recv(),
+            Ok((true, true)),
+            "(the callbacks were gone, the load dropped without a panic)"
+        );
+    }
+
+    #[test]
+    fn a_load_dropped_while_the_callbacks_are_borrowed_is_forgotten_later() {
+        std::thread::spawn(|| {
+            let held = Rc::new(());
+            let load = load_holding(held.clone());
+            assert_eq!(Rc::strong_count(&held), 3);
+            WAITING.with_borrow(|_| PROGRESS.with_borrow(|_| drop(load)));
+            pump_ui_messages();
+            assert_eq!(Rc::strong_count(&held), 1, "a callback was kept");
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn deferred_source_change_and_placeholder_epoch_races() {
@@ -2893,6 +3380,213 @@ mod tests {
         assert_eq!(w.max(h), 16);
         assert_eq!(small.natural, picture.natural);
         assert_eq!(small.cost(), (w * h * 4) as usize);
+    }
+
+    /// A `side` × `side` PNG of the color of its size.
+    fn icon_png(side: u32) -> Vec<u8> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(side, side, image::Rgba([side as u8, 0, 0, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        png.into_inner()
+    }
+
+    /// A `side` × `side` icon bitmap of `bits` (4 or 32) per pixel: its
+    /// header, a palette when it has one, its pixels (blue of the size at
+    /// 32 bits, 0x40 green at 4) and an all-opaque mask.
+    fn icon_bmp(side: u32, bits: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        for value in [40, side, 2 * side] {
+            out.extend(value.to_le_bytes());
+        }
+        out.extend(1u16.to_le_bytes());
+        out.extend(bits.to_le_bytes());
+        out.extend([0; 24]);
+        if bits == 4 {
+            out.extend([0, 0x40, 0, 0].repeat(16));
+            out.extend(vec![0; ((side * 4).div_ceil(32) * 4 * side) as usize]);
+        } else {
+            out.extend([side as u8, 0, 0, 255].repeat((side * side) as usize));
+        }
+        out.extend(vec![0; (side.div_ceil(32) * 4 * side) as usize]);
+        out
+    }
+
+    /// An ICO of `(side, bits per pixel, encoded image)` entries, in that
+    /// order.
+    fn icon_file(entries: &[(u32, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut out = vec![0, 0, 1, 0, entries.len() as u8, 0];
+        let mut offset = 6 + 16 * entries.len();
+        for (side, bits, data) in entries {
+            // 256 is written as 0.
+            let colors = if *bits == 4 { 16 } else { 0 };
+            out.extend([*side as u8, *side as u8, colors, 0, 1, 0]);
+            out.extend(bits.to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend((offset as u32).to_le_bytes());
+            offset += data.len();
+        }
+        for (.., data) in entries {
+            out.extend(data);
+        }
+        out
+    }
+
+    #[test]
+    fn a_multi_size_icon_shows_the_image_that_fits() {
+        for sides in [
+            [16, 32, 48, 256],
+            [256, 48, 32, 16],
+            [32, 256, 16, 48],
+            [48, 16, 256, 32],
+        ] {
+            for png in [true, false] {
+                let entries = sides.map(|side| {
+                    let data = if png {
+                        icon_png(side)
+                    } else {
+                        icon_bmp(side, 32)
+                    };
+                    (side, 32, data)
+                });
+                let icon = icon_file(&entries);
+                let label = format!("{sides:?}, PNG: {png}");
+                assert_eq!(info_size(&icon), Some(Natural::Pixels(256, 256)), "{label}");
+                // The size asked for, and the entry it is made from.
+                for (longest, from) in [
+                    (12, 16),
+                    (16, 16),
+                    (24, 32),
+                    (32, 32),
+                    (40, 48),
+                    (64, 256),
+                    (0, 256),
+                ] {
+                    let picture = decoded(&icon, longest).unwrap();
+                    let label = format!("{label}, at {longest}");
+                    let side = if longest == 0 { 256 } else { longest };
+                    assert_eq!(picture.frame.size(), (side, side), "{label}");
+                    assert_eq!(picture.natural, Natural::Pixels(256, 256), "{label}");
+                    let color = picture.frame.pixels.data[if png { 2 } else { 0 }];
+                    assert_eq!(color, from as u8, "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_icon_whose_directory_misleads_still_shows_the_image_that_fits() {
+        // The directory writes 512 as it does 256.
+        let large = icon_file(&[256, 512, 16].map(|side| (side, 32, icon_png(side))));
+        assert!(icon_sizes(&large).eq([256, 512, 16].map(|side| Some((side, side)))));
+        assert_eq!(info_size(&large), Some(Natural::Pixels(512, 512)));
+        for longest in [16, 256, 400] {
+            let picture = decoded(&large, longest).unwrap();
+            assert_eq!(picture.natural, Natural::Pixels(512, 512), "at {longest}");
+            assert_eq!(picture.frame.size(), (longest, longest));
+        }
+
+        // A size the image does not have, and an image that is damaged.
+        let sides = [16, 48, 32];
+        let icon = icon_file(&sides.map(|side| (side, 32, icon_png(side))));
+        let mut wrong = icon.clone();
+        wrong[6..8].copy_from_slice(&[200, 200]);
+        let mut damaged = icon.clone();
+        let first = 6 + 16 * sides.len();
+        damaged[first..first + 8].fill(0);
+        for (bytes, label) in [(&wrong, "wrong"), (&damaged, "damaged")] {
+            assert_eq!(icon_sizes(bytes).next(), Some(None), "{label}");
+            let picture = decoded(bytes, 32).unwrap();
+            assert_eq!(picture.natural, Natural::Pixels(48, 48), "{label}");
+            assert_eq!(picture.frame.pixels.data[2], 32, "{label}");
+        }
+
+        // Cut anywhere, it neither panics nor reads past the end.
+        for end in 0..icon.len() {
+            icon_sizes(&icon[..end]).for_each(drop);
+        }
+    }
+
+    #[test]
+    fn an_icon_prefers_full_color_to_a_palette_the_same_size() {
+        for depths in [[4, 32], [32, 4]] {
+            let icon = icon_file(&depths.map(|bits| (16, bits, icon_bmp(16, bits))));
+            for longest in [0, 16] {
+                let picture = decoded(&icon, longest).unwrap();
+                assert_eq!(
+                    picture.frame.pixels.data[..4],
+                    [16, 0, 0, 255],
+                    "{depths:?}"
+                );
+            }
+        }
+    }
+
+    /// The boxes of a HEIF image of `size` that say so, its pixels of the
+    /// codec `codec` (which its brand names too), and no pixels.
+    fn heif(brand: &[u8; 4], codec: &[u8; 4], (width, height): (u32, u32)) -> Vec<u8> {
+        fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+            let body = parts.concat();
+            let mut out = (body.len() as u32 + 8).to_be_bytes().to_vec();
+            out.extend(kind);
+            out.extend(body);
+            out
+        }
+        const PLAIN: &[u8] = &[0; 4];
+        let ispe = boxed(
+            b"ispe",
+            &[PLAIN, &width.to_be_bytes(), &height.to_be_bytes()],
+        );
+        let ipma = boxed(b"ipma", &[PLAIN, &[0, 0, 0, 1, 0, 1, 1, 0x81]]);
+        let iprp = boxed(b"iprp", &[&boxed(b"ipco", &[&ispe]), &ipma]);
+        let infe = boxed(b"infe", &[&[2, 0, 0, 0, 0, 1, 0, 0], codec, &[0]]);
+        let meta = boxed(
+            b"meta",
+            &[
+                PLAIN,
+                &boxed(b"hdlr", &[PLAIN, PLAIN, b"pict", &[0; 13]]),
+                &boxed(b"pitm", &[PLAIN, &[0, 1]]),
+                &boxed(b"iinf", &[PLAIN, &[0, 1], &infe]),
+                &iprp,
+            ],
+        );
+        [boxed(b"ftyp", &[brand, PLAIN, b"mif1", brand]), meta].concat()
+    }
+
+    #[test]
+    fn an_image_windows_has_no_codec_for_has_no_size() {
+        // H.266, which no extension of Windows' decodes, and a PSD: the
+        // header says a size, and nothing shows them.
+        let vvc = heif(b"vvic", b"vvc1", (640, 480));
+        let mut psd = b"8BPS\0\x01\0\0\0\0\0\0\0\x03".to_vec();
+        psd.extend([0, 0, 1, 0xe0, 0, 0, 2, 0x80, 0, 8, 0, 3]);
+        for bytes in [&vvc, &psd] {
+            assert_eq!(Natural::of(bytes), Some(Natural::Pixels(640, 480)));
+            assert!(decoded(bytes, 0).is_err());
+            assert_eq!(info_size(bytes), None);
+        }
+        let error = decoded(&vvc, 0).err().unwrap();
+        assert!(error.contains("HEIF Image Extensions"), "{error}");
+        assert!(!error.contains("not supported"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_heif_codec_is_named() {
+        let heic = Heif::of(&heif(b"heic", b"hvc1", (4, 2))).unwrap();
+        let avif = Heif::of(&heif(b"avif", b"av01", (4, 2))).unwrap();
+        assert_eq!((heic, avif), (Heif::Heic, Heif::Avif));
+        // No extension for the container, or none for the pixels.
+        for code in [0x8898_2f50_u32, 0x8898_2f8b, 0xc00d_5212] {
+            let error = Error::from_hresult(HRESULT(code as i32));
+            assert!(heic.missing(&error).unwrap().contains("HEVC"), "{code:x}");
+            assert!(avif.missing(&error).unwrap().contains("AV1"), "{code:x}");
+        }
+        // A damaged file: MF_E_INVALID_FILE_FORMAT.
+        let damaged = Error::from_hresult(HRESULT(0xc00d_36be_u32 as i32));
+        assert_eq!(heic.missing(&damaged), None);
+        // A PNG and a movie are neither.
+        assert_eq!(Heif::of(&icon_png(4)), None);
+        assert_eq!(Heif::of(b"\0\0\0\x10ftypisom\0\0\0\0"), None);
     }
 
     #[test]
@@ -4190,6 +4884,153 @@ mod tests {
             .and_then(|i| i.image.as_ref())
             .map(|p| p.frame.size());
         panic!("timed out waiting for SVG pixel size {expected:?}, got {actual:?}");
+    }
+
+    /// The source an `image()` of a buffer of one `pixel` repeated mounts.
+    fn pixels_source(pixel: [u8; 4]) -> ImageSource {
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem,
+            element::{ImageSrc, Root},
+            prelude::*,
+        };
+
+        thread_local! {
+            static SOURCE: RefCell<Option<ImageSrc>> = const { RefCell::new(None) };
+        }
+        #[component]
+        fn TestImage() -> impl IntoElement {
+            image(SOURCE.with_borrow_mut(|s| s.take().unwrap()))
+        }
+        SOURCE.set(Some(ImageSrc::rgba(4, 4, pixel.repeat(16))));
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(100.0), Points(100.0)));
+        core.mount_root(&Root::of::<TestImage>());
+        let batch = core.commit().unwrap();
+        batch
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::Image { source, .. } => source,
+                _ => None,
+            })
+            .expect("an image")
+    }
+
+    #[test]
+    fn a_pixel_buffer_shows_until_the_next_one_is_ready() {
+        use nsh_core::{MountItem, ViewKind};
+
+        if crate::gfx::get().is_err() {
+            // No Direct3D device, not even WARP.
+            return;
+        }
+        let surface = Surface::new(Default::default());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 2,
+                kind: ViewKind::Image,
+            },
+        );
+        let view = surface.view(2).unwrap();
+        view.state_mut().frame.size = nsh_core::geometry::size(Points(16.0), Points(16.0));
+        // What the view draws in its middle: red, green, blue, alpha.
+        let center = || {
+            let drawn = crate::render::snapshot(&surface, 1.0, Some(&view)).unwrap();
+            let at = ((drawn.height / 2 * drawn.width + drawn.width / 2) * 4) as usize;
+            let [b, g, r, a] = drawn.data[at..at + 4].try_into().unwrap();
+            [r, g, b, a]
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < deadline, "the buffer never showed");
+                pump_ui_messages();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        // The window behind the view.
+        const NONE: [u8; 4] = [255; 4];
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let show = |source: &ImageSource, fade_ms: Option<f32>| {
+            let options = ImageOptions {
+                fade_ms,
+                ..Default::default()
+            };
+            set(&surface, &view, Some(source), ResizeMode::Stretch, &options);
+        };
+        let generation = || view.state().image.as_ref().unwrap().generation;
+        let settled = || {
+            let s = view.state();
+            let i = s.image.as_ref().unwrap();
+            i.image.is_some() && i.previous.is_none() && i.earlier.is_none()
+        };
+
+        show(&pixels_source(RED), None);
+        assert_eq!(center(), NONE);
+        wait(&settled);
+        assert_eq!(center(), RED);
+
+        // The next buffer loads on another thread: the last one stays, and
+        // the new one takes its place at once.
+        show(&pixels_source(GREEN), Some(10_000.0));
+        assert_eq!(center(), RED);
+        let previous = |i: &ImageState| i.previous.as_ref().unwrap().frame.data().is_empty();
+        assert!(
+            previous(view.state().image.as_ref().unwrap()),
+            "its bitmap is enough"
+        );
+        wait(&settled);
+        assert_eq!(center(), GREEN);
+
+        // Buffers that come faster than they load: the first of them still
+        // gets to show, whatever came after it.
+        show(&pixels_source(RED), None);
+        let first = generation();
+        show(&pixels_source(GREEN), None);
+        show(&pixels_source(BLUE), None);
+        assert_eq!(center(), GREEN);
+        loaded(
+            &surface,
+            &view,
+            first,
+            Ok((from_rgba((4, 4, &RED.repeat(16))).unwrap(), Lease::none())),
+            true,
+        );
+        assert_eq!(center(), RED);
+        assert!(view.state().image.as_ref().unwrap().earlier.is_none());
+        wait(&settled);
+        assert_eq!(center(), BLUE);
+
+        // One that fails leaves nothing behind.
+        show(&pixels_source(RED), None);
+        assert_eq!(center(), BLUE);
+        let failed = Err("failed".to_owned());
+        loaded(&surface, &view, generation(), failed, true);
+        assert_eq!(center(), NONE);
+
+        // Another image clears the view, as it always did.
+        show(&pixels_source(RED), None);
+        wait(&settled);
+        let other = ImageSource {
+            uri: "asset:/missing.png".into(),
+            ..Default::default()
+        };
+        show(&other, None);
+        assert_eq!(center(), NONE);
+        show(&pixels_source(GREEN), None);
+        assert_eq!(center(), NONE);
+        wait(&settled);
+        set(
+            &surface,
+            &view,
+            None,
+            ResizeMode::Stretch,
+            &ImageOptions::default(),
+        );
+        assert_eq!(center(), NONE);
     }
 
     #[test]

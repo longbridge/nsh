@@ -60,6 +60,8 @@ mod native;
 mod navigation;
 mod network;
 mod notifications;
+#[cfg(feature = "nshs")]
+mod nshs;
 mod picker;
 mod popup;
 mod presence;
@@ -78,6 +80,7 @@ mod synth;
 mod system;
 mod text;
 mod text_input;
+mod touch_keyboard;
 mod transition;
 mod tray;
 mod view;
@@ -95,14 +98,16 @@ pub use nsh_engine::{
 };
 pub use windows;
 
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
+#[cfg(feature = "nshs")]
+pub use crate::nshs::nshs_app;
 pub use crate::{
     app::{
-        AppOptions, AppSource, AppView, debug_output, fatal_error, run_app, set_components,
-        set_ui_sets,
+        AppOptions, AppSource, AppView, WindowDisplay, debug_output, fatal_error, run_app,
+        set_components, set_ui_sets,
     },
     compose::Placement,
     image::AssetBase,

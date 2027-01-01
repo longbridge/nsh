@@ -214,7 +214,8 @@ app.connect_activate(|app| {
 
 A TSX app opens its windows with [`<Window>` and `Window.open`](../modules/nsh-desktop.md#windows): they run in the
 app's one JS runtime, so they share its signals and modules directly. Dialogs, panels and popups are transient for
-their parent window, and the window manager places every window.
+their parent window; on Wayland the compositor places every window, while on X11 explicit positions and EWMH window
+hints are applied.
 
 Native components are registered with `AppView::register_component`; see [Native components](./native-components.md#registering-on-linux-rust).
 `set_ui_sets(sets)` sets the UI sets every engine serves: NSH's (`nsh_base::registry()`) and your crates'
@@ -252,6 +253,7 @@ scrolls both ways while zoomed.
 | Alt+Left, Back key, mouse back button | Go back (also from a field) |
 | Ctrl+arrows, Home / End, with Shift; Ctrl+Backspace / Delete | Move, select and delete by word and line in a field, as in every GTK app |
 | Ctrl+Z, Ctrl+Shift+Z, Ctrl+X / C / V / A | Undo, redo, cut, copy, paste, select all (a `masked` field refuses cut and copy); Ctrl+A / Ctrl+C select and copy selectable text |
+| Shift + arrows, Home / End, with Ctrl | Extend the selection of a selectable view: by a character or a line, to the line's ends; with Ctrl by a word or a paragraph, to the view's ends; the scroll views around it follow |
 | Arrows; Page Up / Down, Space, Shift+Space; Home / End | Scroll the scroll view around the focused view or under the mouse by a line, a page, to the start / end (not while a field has the focus) |
 | Ctrl+W, F11, Ctrl+Q | Close the window, full screen, quit (`nsh package` and `nsh run` apps) |
 | Ctrl+R | Reloads the latest build (`nsh run`) |
@@ -278,7 +280,10 @@ Not supported:
   experiments using GTK 4.22's copy and paste nodes are not part of the renderer.
 - **Window `backdrop`**: no system material is drawn; the window keeps its own background.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
-- **Accessibility**: `accessible` grouping, custom `accessibilityActions`; live regions are announced instead.
+- **Accessibility**: `accessible` grouping; live regions are announced instead. Custom `accessibilityActions` are
+  exposed as `GAction` names without `label` (names using only ASCII letters, digits, `-`, and `.` without a leading
+  `x-` are used verbatim; other names are hex-encoded as `x-<hex>`, such as `move_up` → `x-6d6f76655f7570`, so prefer
+  ASCII letters, digits, `-`, and `.` for readable action names on Linux).
 
 ## See also
 

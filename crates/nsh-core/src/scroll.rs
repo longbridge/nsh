@@ -42,6 +42,8 @@ pub mod wheel_glide;
 
 use std::f32::consts::PI;
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::{
     Bounds, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
     StickyCell,
@@ -260,6 +262,9 @@ pub struct ScrollState {
     /// A horizontal list laid out right to left: children are placed
     /// mirrored (offsets stay left to right).
     pub mirrored: bool,
+    /// Where its built-in bar was last placed ([`visible_bar_shift`]).
+    #[doc(hidden)]
+    pub bar_shift: Point<Points>,
     /// Gestures, glides and the indicator.
     pub live: Live,
 }
@@ -278,6 +283,7 @@ impl Default for ScrollState {
             applied: 0,
             sticky: Vec::new(),
             mirrored: false,
+            bar_shift: Point::default(),
             live: Live::default(),
         }
     }
@@ -576,6 +582,7 @@ pub fn thumb_scroll(d: Points, range: Points, travel: Points) -> Points {
 
 /// The visible part's right and bottom edges in a view of `size`, or
 /// `None` when none of it is visible.
+#[inline]
 pub fn visible_edges(size: Size<Points>, visible: Bounds<Points>) -> Option<(Points, Points)> {
     let left = visible.origin.x.0.max(0.0);
     let top = visible.origin.y.0.max(0.0);
@@ -588,6 +595,7 @@ pub fn visible_edges(size: Size<Points>, visible: Bounds<Points>) -> Option<(Poi
 /// large as its scroll view) so its trailing edge sits on the visible part's
 /// bottom (`horizontal`) or right edge. Zero when unclipped or completely
 /// outside the visible region.
+#[inline]
 pub fn visible_bar_shift(
     size: Size<Points>,
     visible: Bounds<Points>,
@@ -600,6 +608,159 @@ pub fn visible_bar_shift(
         point(Points(0.0), bottom - size.height)
     } else {
         point(right - size.width, Points(0.0))
+    }
+}
+
+/// The views around (or at) scroll views that moved: their built-in bars are
+/// placed again, once the batch is applied or the motion of a bound value has
+/// stopped. A backend adds only views that hold a scroll view, and none is
+/// kept before the first built-in bar, so a change anywhere else costs nothing.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct MovedBars {
+    /// The scroll views with a built-in bar.
+    bars: FxHashSet<NodeId>,
+    batch: Vec<NodeId>,
+    /// Moved by a bound value, and whether since the timer last fired.
+    bound: Vec<(NodeId, bool)>,
+    /// Where each is in `bound`.
+    bound_at: FxHashMap<NodeId, usize>,
+    /// Where in `bound` the next is expected: every frame of a motion writes
+    /// the same views in the same order.
+    next: usize,
+    waiting: bool,
+}
+
+impl MovedBars {
+    /// How often it is asked which bound values have stopped, ms.
+    pub const SETTLE_MS: u64 = 100;
+
+    /// Scroll view `id` gets `cells`, a built-in bar maybe among them.
+    pub fn cells(&mut self, id: NodeId, cells: &[StickyCell]) {
+        if cells.iter().any(|c| c.pinned) {
+            self.bars.insert(id);
+        } else {
+            self.deleted(id);
+        }
+    }
+
+    /// Scroll view `id` is gone, or has no such bar any more.
+    pub fn deleted(&mut self, id: NodeId) {
+        if self.bars.remove(&id) && self.bars.is_empty() {
+            self.bound.clear();
+            self.bound_at.clear();
+        }
+    }
+
+    /// The scroll views with a built-in bar, when they are so few that
+    /// looking at each costs less than looking for them under `moved` views.
+    pub fn few(&self, moved: usize) -> Option<&FxHashSet<NodeId>> {
+        (self.bars.len() <= 2 * moved).then_some(&self.bars)
+    }
+
+    /// The batch being applied moves view `id`.
+    #[inline]
+    pub fn moved(&mut self, id: NodeId) {
+        if !self.bars.is_empty() {
+            self.batch.push(id);
+        }
+    }
+
+    /// The views the batch moved, some maybe more than once.
+    #[inline]
+    pub fn take(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.batch)
+    }
+
+    /// Those views' bars are placed: their list is kept for the next batch.
+    #[inline]
+    pub fn placed(&mut self, mut moved: Vec<NodeId>) {
+        if self.batch.is_empty() {
+            moved.clear();
+            self.batch = moved;
+        }
+    }
+
+    /// A bound value, which every frame of a motion writes, moves view `id`.
+    #[inline]
+    pub fn bound_moved(&mut self, id: NodeId) {
+        match self.bound.get_mut(self.next) {
+            Some((expected, moving)) if *expected == id => {
+                *moving = true;
+                self.next += 1;
+            }
+            _ => self.bound_moved_anew(id),
+        }
+    }
+
+    fn bound_moved_anew(&mut self, id: NodeId) {
+        if self.bars.is_empty() {
+            return;
+        }
+        let at = *self.bound_at.entry(id).or_insert(self.bound.len());
+        match self.bound.get_mut(at) {
+            Some((_, moving)) => *moving = true,
+            None => self.bound.push((id, true)),
+        }
+        self.next = at + 1;
+    }
+
+    /// Whether to start a timer of [`Self::SETTLE_MS`] that calls
+    /// [`Self::settled`]: bound values moved views and none runs. Asked after
+    /// each frame's writes.
+    #[inline]
+    pub fn starts_waiting(&mut self) -> bool {
+        self.next = 0;
+        !self.bound.is_empty() && !std::mem::replace(&mut self.waiting, true)
+    }
+
+    /// The timer fired: the views bound values moved that have stood still
+    /// since it last did. Those still moving need another.
+    pub fn settled(&mut self) -> Vec<NodeId> {
+        self.waiting = false;
+        let mut still = Vec::new();
+        self.bound.retain_mut(|(id, moving)| {
+            let moved = std::mem::take(moving);
+            if !moved {
+                still.push(*id);
+            }
+            moved
+        });
+        if !still.is_empty() {
+            let ids = self.bound.iter().enumerate();
+            self.bound_at = ids.map(|(at, (id, _))| (*id, at)).collect();
+        }
+        still
+    }
+
+    /// Leaves in `views`, those with the ids `moved`, the ones that none of
+    /// the others is around.
+    pub fn outermost<V: PartialEq>(
+        moved: &[NodeId],
+        views: &mut Vec<V>,
+        id: impl Fn(&V) -> NodeId,
+        parent: impl Fn(&V) -> Option<V>,
+    ) {
+        if moved.len() < 2 {
+            return;
+        }
+        let moved: FxHashSet<NodeId> = moved.iter().copied().collect();
+        // The rows of a list have one parent, asked once.
+        let mut last: Option<(V, bool)> = None;
+        views.retain(|view| {
+            let Some(p) = parent(view) else { return true };
+            if let Some((_, inside)) = last.as_ref().filter(|(l, _)| *l == p) {
+                return !inside;
+            }
+            let mut inside = moved.contains(&id(&p));
+            let mut around = parent(&p);
+            while let (false, Some(v)) = (inside, &around) {
+                inside = moved.contains(&id(v));
+                around = parent(v);
+            }
+            last = Some((p, inside));
+            !inside
+        });
     }
 }
 
@@ -730,6 +891,17 @@ impl ScrollState {
     pub fn origin(&self) -> Point<Points> {
         let inset = self.behavior.content_inset;
         point(self.x - inset.left, self.y - inset.top)
+    }
+
+    /// Whether a scroll has not come to rest: a wheel or a touchpad may
+    /// still go on, a glide or an eased move (to a snap point) runs. For the
+    /// test agents, which wait for it.
+    #[doc(hidden)]
+    pub fn in_motion(&self) -> bool {
+        matches!(
+            self.live.phase,
+            Phase::Wheel { .. } | Phase::Glide { .. } | Phase::Animate { .. }
+        )
     }
 
     /// Whether the content zooms: its props ask for it
@@ -2761,7 +2933,8 @@ pub fn reveal_delta(start: Points, end: Points, viewport: Points) -> Points {
 /// in part anyway, and moving it would move what the pointer is on (a web
 /// view the height of its page, focused by a click near its end or by its
 /// context menu). A backend gives both as they are between the view's content
-/// insets, where bars may float.
+/// insets, where bars may float; [`reveal`] has the rule for a span that is
+/// longer than what those leave but not than the whole viewport.
 pub fn reveal_focus_delta(start: Points, end: Points, viewport: Points) -> Points {
     Points(reveal_focus_by(start.0, end.0, viewport.0))
 }
@@ -2793,12 +2966,32 @@ fn reveal_focus_by(start: f32, end: f32, viewport: f32) -> f32 {
     }
 }
 
+/// [`reveal_focus_by`] for a span counted from the content inset before it:
+/// `clear` is what the insets leave of the `viewport`. A span longer than
+/// that, but not than the viewport, moves by the least that fills the clear
+/// part, and stays while it does. So the end that shows already, which a click
+/// may have focused it by, stays in sight. The macOS and the headless backend
+/// have the same rule.
+fn reveal_focus_within(start: f32, end: f32, clear: f32, viewport: f32) -> f32 {
+    let len = end - start;
+    if clear <= 0.0 || len <= clear + ROUNDING || len > viewport + ROUNDING {
+        reveal_focus_by(start, end, clear)
+    } else if start < 0.0 {
+        // From the other end: the span's end goes to that of the clear part.
+        // Only inwards: a move back for the margin would hide some of it.
+        -reveal_by(clear - end, clear - start, clear).max(0.0)
+    } else {
+        reveal_by(start, end, clear).max(0.0)
+    }
+}
+
 /// Scrolls the view (animated) so that the span of `len` points at
 /// `start` along its main axis (viewport coordinates, as measured now)
 /// shows between the content insets, as iOS and Android do for the focused
-/// field; how far it moves (0 when it shows already). Backends call it on
-/// each scroll view around the field, innermost first, less what the inner
-/// ones moved.
+/// field; how far the content has yet to go up or left from where it was
+/// measured, which in a mirrored view is against the offset: what an animated
+/// scroll already running has left, too. Backends call it on each scroll view
+/// around the field, innermost first, less what the inner ones have yet to go.
 ///
 /// A view the user is holding (a content drag or a grabbed indicator)
 /// stays where they put it: a reveal then would end their gesture, and
@@ -2808,22 +3001,32 @@ pub fn reveal(host: &impl ScrollHost, start: Points, len: Points) -> Points {
         return Points(0.0);
     }
     let (start, len) = (start.0, len.0);
-    let Some((base, pos, lead, dim, min, max)) = host.scroll(|s, size| {
+    let Some((base, pos, lead, clear, viewport, min, max)) = host.scroll(|s, size| {
         let (min, max) = s.limits(size);
-        (s.goal(), s.offset(), s.lead(), s.clear(size), min, max)
+        let (clear, viewport) = (s.clear(size), s.viewport(size));
+        (s.goal(), s.offset(), s.lead(), clear, viewport, min, max)
     }) else {
         return Points(0.0);
     };
+    // A mirrored view counts from its right.
+    let mirrored = host.scroll(|s, _| s.horizontal && s.mirrored) == Some(true);
+    let start = if mirrored {
+        viewport - start - len
+    } else {
+        start
+    };
     // Pending animations count from where they are headed.
     let start = start - (base - pos) - lead;
-    let delta = reveal_focus_by(start, start + len, dim);
+    let delta = reveal_focus_within(start, start + len, clear, viewport);
     let to = (base + delta).clamp(min, max.max(min));
-    if (to - base).abs() < 0.5 {
-        return Points(0.0);
-    }
-    interrupt(host);
-    animate_along(host, to, ANIMATION, false, true);
-    Points(to - base)
+    let to = if (to - base).abs() < 0.5 {
+        base
+    } else {
+        interrupt(host);
+        animate_along(host, to, ANIMATION, false, true);
+        to
+    };
+    Points(if mirrored { pos - to } else { to - pos })
 }
 
 /// How far inside a viewport's edges a drag and drop starts scrolling it
@@ -3536,6 +3739,81 @@ mod tests {
     }
 
     #[test]
+    fn moved_bars_wait_for_bound_values_to_stop() {
+        let sorted = |mut ids: Vec<NodeId>| {
+            ids.sort_unstable();
+            ids
+        };
+        let mut bars = MovedBars::default();
+        bars.moved(1);
+        bars.bound_moved(1);
+        assert!(bars.take().is_empty() && !bars.starts_waiting(), "no bar");
+        let bar = StickyCell {
+            pinned: true,
+            ..StickyCell::default()
+        };
+        bars.cells(8, &[bar]);
+        assert!(bars.few(0).is_none());
+        assert_eq!(bars.few(1).unwrap().len(), 1);
+        bars.moved(1);
+        bars.bound_moved(2);
+        bars.bound_moved(4);
+        assert!(bars.starts_waiting());
+        bars.bound_moved(2);
+        assert!(!bars.starts_waiting(), "one timer");
+        // A batch meanwhile places only what it moved.
+        assert_eq!(sorted(bars.take()), [1]);
+        assert!(bars.settled().is_empty(), "both moved since");
+        assert!(bars.starts_waiting(), "it is asked again");
+        // One that goes on for ever keeps no other waiting.
+        bars.bound_moved(4);
+        assert_eq!(sorted(bars.settled()), [2]);
+        assert!(bars.starts_waiting());
+        assert_eq!(sorted(bars.settled()), [4]);
+        assert!(!bars.starts_waiting());
+        bars.bound_moved(3);
+        assert!(bars.starts_waiting(), "a new motion");
+        // Written in any order, and one more than before.
+        for id in [5, 6, 3, 6, 5, 7] {
+            bars.bound_moved(id);
+        }
+        assert!(bars.settled().is_empty());
+        for id in [6, 7] {
+            bars.bound_moved(id);
+        }
+        assert_eq!(sorted(bars.settled()), [3, 5]);
+        bars.bound_moved(7);
+        assert_eq!(sorted(bars.settled()), [6]);
+        assert_eq!(sorted(bars.settled()), [7]);
+        bars.bound_moved(7);
+        bars.deleted(8);
+        bars.moved(1);
+        bars.bound_moved(7);
+        assert!(bars.take().is_empty(), "its only bar went");
+        assert!(!bars.starts_waiting(), "no timer without a bar");
+    }
+
+    #[test]
+    fn moved_bars_go_with_the_outermost_view() {
+        // 2 and 4 in 1, 6 in 4, 10 in 8.
+        let parent = |v: &NodeId| match v {
+            2 | 4 => Some(1),
+            6 => Some(4),
+            10 => Some(8),
+            _ => None,
+        };
+        let left = |ids: &[NodeId]| {
+            let mut views = ids.to_vec();
+            MovedBars::outermost(ids, &mut views, |v| *v, parent);
+            views
+        };
+        assert_eq!(left(&[2]), [2]);
+        assert_eq!(left(&[2, 4, 10]), [2, 4, 10], "rows and another branch");
+        assert_eq!(left(&[2, 6, 4]), [2, 4]);
+        assert_eq!(left(&[6, 2, 1, 4, 10, 8]), [1, 8]);
+    }
+
+    #[test]
     fn visible_bar_shift_follows_visible_edge() {
         let size = sz(300.0, 2000.0);
         let visible = Bounds::new(pt(0.0, 600.0), sz(300.0, 400.0));
@@ -4175,6 +4453,194 @@ mod tests {
         }
     }
 
+    /// A focused view longer than what the insets leave, but not than the
+    /// viewport, scrolls in unless it covers what they leave: showing in
+    /// part is no reason to stay, as it is for one longer than the viewport.
+    /// The end that shows already stays in sight: it may have been clicked.
+    #[test]
+    fn a_reveal_brings_in_a_view_longer_than_what_the_insets_leave() {
+        let by = |horizontal: bool, start: f32, len: f32| {
+            let size = if horizontal {
+                (10_000.0, 600.0)
+            } else {
+                (600.0, 10_000.0)
+            };
+            let mut s = scroll_state(size, horizontal);
+            (s.x, s.y) = if horizontal {
+                (Points(2000.0), Points(0.0))
+            } else {
+                (Points(0.0), Points(2000.0))
+            };
+            s.behavior.content_inset = EdgeInsets {
+                top: Points(64.0),
+                left: Points(64.0),
+                bottom: Points(80.0),
+                right: Points(80.0),
+            };
+            let host = TestHost::new(s);
+            host.viewport.set(sz(600.0, 600.0));
+            reveal(&host, Points(start), Points(len)).0
+        };
+        for horizontal in [false, true] {
+            // From 64 to 520 is clear. A few points show past either end.
+            assert_eq!(by(horizontal, 514.0, 470.0), 434.0);
+            assert_eq!(by(horizontal, -400.0, 470.0), -434.0);
+            // Where that put it, it stays; also where it covers what is clear.
+            assert_eq!(by(horizontal, 80.0, 470.0), 0.0);
+            assert_eq!(by(horizontal, 34.0, 470.0), 0.0);
+            assert_eq!(by(horizontal, 64.0, 470.0), 0.0);
+            assert_eq!(by(horizontal, 50.0, 470.0), 0.0);
+            // To a rounding: its end is where the clear part's is when it is
+            // the last view and the content is at its end.
+            assert_eq!(by(horizontal, 49.9, 470.0), 0.0);
+            assert_eq!(by(horizontal, 64.1, 470.0), 0.0);
+            // With less than the margin past an edge it does not go back for
+            // it, which would take some of it out of sight.
+            assert_eq!(by(horizontal, 70.0, 470.0), 0.0);
+            assert_eq!(by(horizontal, 44.0, 470.0), 0.0);
+            // As long as the viewport, to a rounding.
+            for len in [600.0, 600.4] {
+                assert_eq!(by(horizontal, 514.0, len), 434.0);
+                assert_eq!(by(horizontal, 0.0, len), 0.0);
+            }
+            // Longer than the viewport: it stays when some of it shows.
+            assert_eq!(by(horizontal, 514.0, 700.0), 0.0);
+            assert_eq!(by(horizontal, -630.0, 700.0), 0.0);
+            assert_eq!(by(horizontal, 530.0, 700.0), 450.0);
+        }
+    }
+
+    /// A right-to-left list counts from its right: its content follows the
+    /// offset to the right, so a view past the left edge takes a move onward
+    /// and one past the right edge a move back. The insets count from there
+    /// too. What it returns is what the backends take off the place in the
+    /// scroll views around it: how far the view went to the left.
+    #[test]
+    fn a_reveal_in_a_mirrored_list_moves_the_other_way() {
+        let run = |mirrored: bool, x: f32, start: f32, len: f32, inset: (f32, f32)| {
+            let mut s = scroll_state((1200.0, 40.0), true);
+            s.x = Points(x);
+            s.mirrored = mirrored;
+            s.behavior.content_inset = EdgeInsets {
+                left: Points(inset.0),
+                right: Points(inset.1),
+                ..EdgeInsets::default()
+            };
+            let host = TestHost::new(s);
+            let by = reveal(&host, Points(start), Points(len)).0;
+            let to = host.state.borrow().headed().x;
+            (by, to)
+        };
+        // Twelve views of 100 in 300: the fourth is past the left edge.
+        assert_eq!(run(true, 0.0, -100.0, 100.0, (0.0, 0.0)), (-116.0, 116.0));
+        // At 150 the second shows its left half at the right edge.
+        assert_eq!(run(true, 150.0, 250.0, 100.0, (0.0, 0.0)), (66.0, 84.0));
+        assert_eq!(run(true, 150.0, 100.0, 100.0, (0.0, 0.0)), (0.0, 150.0));
+        // The mirror image of a list laid out left to right, always.
+        for inset in [(0.0, 0.0), (40.0, 20.0)] {
+            for x in [0.0, 150.0, 500.0, 900.0] {
+                for len in [30.0, 100.0, 270.0, 300.0, 700.0] {
+                    for at in -20..20 {
+                        let start = at as f32 * 25.0;
+                        let (by, to) = run(false, x, start, len, inset);
+                        let (back, there) = run(true, x, 300.0 - start - len, len, inset);
+                        assert_eq!((back, there), (-by, to), "{x} {start} {len} {inset:?}");
+                    }
+                }
+            }
+        }
+        // One asked for while the last still runs counts from where that ends:
+        // the fifth view after the fourth moves one view on, back to back.
+        let mut s = scroll_state((1200.0, 40.0), true);
+        s.mirrored = true;
+        let host = TestHost::new(s);
+        reveal(&host, Points(-100.0), Points(100.0));
+        assert_eq!(host.state.borrow().pos().x, 0.0);
+        reveal(&host, Points(-200.0), Points(100.0));
+        assert_eq!(host.state.borrow().headed().x, 216.0);
+    }
+
+    /// A list 300 wide of twelve views of 100, 200 into the content of a
+    /// scroll view 300 wide. The focus goes along its views, some while the
+    /// scroll to the last one still runs: wherever it stops, both views come
+    /// to rest where they do when each scroll ends before the next key.
+    #[test]
+    fn reveals_in_a_row_leave_the_view_whole_in_each_scroll_view_around_it() {
+        for mirrored in [false, true] {
+            let run = |keys: &[usize], wait: f64| {
+                let mut s = scroll_state((1200.0, 40.0), true);
+                s.mirrored = mirrored;
+                let inner = TestHost::new(s);
+                let outer = TestHost::new(scroll_state((700.0, 40.0), true));
+                // Where a view shows in the list, and the list in the other.
+                let place = |view: usize| {
+                    let at = view as f32 * 100.0 - inner.state.borrow().x.0;
+                    let at = if mirrored { 200.0 - at } else { at };
+                    (at, 200.0 - outer.state.borrow().x.0)
+                };
+                let mut now = 0.0;
+                for &view in keys {
+                    let (at, list) = place(view);
+                    let moved = reveal(&inner, Points(at), Points(100.0)).0;
+                    reveal(&outer, Points(list + at - moved), Points(100.0));
+                    now += wait;
+                    inner.tick(now);
+                    outer.tick(now);
+                }
+                for host in [&inner, &outer] {
+                    host.tick(now + 1000.0);
+                }
+                let (at, list) = place(*keys.last().unwrap());
+                let whole = |at: f32| (0.0..=200.0).contains(&at);
+                assert!(
+                    whole(at) && whole(list + at),
+                    "{mirrored} {keys:?} {wait}: at {at}, the list at {list}"
+                );
+                (at, list)
+            };
+            let (on, back): (Vec<_>, Vec<_>) = ((0..12).collect(), (0..12).rev().collect());
+            let there: Vec<_> = on.iter().chain(&back).copied().collect();
+            for last in 1..=there.len() {
+                let keys = &there[..last];
+                let rested = run(keys, 1000.0);
+                for wait in [0.0, 30.0, 150.0] {
+                    let (at, list) = run(keys, wait);
+                    let near = (at - rested.0).abs() < 0.5 && (list - rested.1).abs() < 0.5;
+                    assert!(near, "{mirrored} {keys:?} {wait}: {at} {list}, not {rested:?}");
+                }
+            }
+        }
+    }
+
+    /// What a reveal returns is all the content has yet to go from where it
+    /// was measured: what a scroll that still runs has left, too, also when
+    /// that brings the view in already.
+    #[test]
+    fn a_reveal_returns_what_a_running_scroll_has_left_too() {
+        for (mirrored, sign) in [(false, 1.0), (true, -1.0)] {
+            let mut s = scroll_state((1200.0, 40.0), true);
+            s.mirrored = mirrored;
+            let host = TestHost::new(s);
+            let by = |view: f32| {
+                let at = view * 100.0 - host.state.borrow().x.0;
+                let at = if mirrored { 200.0 - at } else { at };
+                reveal(&host, Points(at), Points(100.0)).0 * sign
+            };
+            assert_eq!(by(3.0), 116.0);
+            // On to the next one: all of 216, not the 100 on top.
+            assert_eq!(by(4.0), 216.0);
+            // Back to one that shows where the scroll ends.
+            assert_eq!(by(3.0), 216.0);
+            host.tick(0.0);
+            host.tick(150.0);
+            let gone = host.state.borrow().x.0;
+            assert!(gone > 0.0 && gone < 216.0);
+            assert_eq!(by(3.0), 216.0 - gone);
+            host.tick(1000.0);
+            assert_eq!(by(3.0), 0.0);
+        }
+    }
+
     #[test]
     fn a_reveal_leaves_a_grabbed_indicator_alone() {
         // nsh#3976: pointing at a menu row beside the thumb focuses it;
@@ -4466,6 +4932,57 @@ mod tests {
         let host = paged();
         wheel_end(&host, 0.0, 0.0);
         assert_eq!(settle(&host), 0.0);
+    }
+
+    #[test]
+    fn a_wheel_is_in_motion_until_its_page_has_turned() {
+        // Pages of 500 pt; the view rests on the second.
+        for touchpad in [false, true] {
+            let mut s = scroll_state((300.0, 5000.0), false);
+            s.behavior.paging = true;
+            s.y = Points(500.0);
+            let host = TestHost::new(s);
+            let moving = || host.state.borrow().in_motion();
+            assert!(!moving());
+            if touchpad {
+                wheel_begin(&host);
+            }
+            wheel(&host, pt(0.0, 60.0));
+            // At rest between two pages: it may go on.
+            assert!(moving());
+            if touchpad {
+                wheel_settle(&host);
+                assert!(moving());
+            }
+            let mut now = 0.0;
+            while let Some(next) = deadline(&host, now) {
+                assert!(moving());
+                now = next + 1.0;
+                frame(&host, now);
+            }
+            assert!(!moving());
+            let page = if touchpad { 500.0 } else { 1000.0 };
+            assert_eq!(host.state.borrow().y.0, page);
+        }
+    }
+
+    #[test]
+    fn a_glide_is_in_motion_until_it_stops() {
+        let host = TestHost::new(scroll_state((300.0, 5000.0), false));
+        wheel_begin(&host);
+        wheel(&host, pt(0.0, 60.0));
+        wheel_end(&host, 0.0, 1000.0);
+        let gliding = || matches!(host.state.borrow().live.phase, Phase::Glide { .. });
+        let moving = || host.state.borrow().in_motion();
+        assert!(gliding() && moving());
+        let mut now = 0.0;
+        while gliding() {
+            assert!(moving());
+            now += 16.0;
+            assert!(now < 60_000.0);
+            frame(&host, now);
+        }
+        assert!(!moving());
     }
 
     /// A finger's, the thumb's or a touchpad's drag that something else ends

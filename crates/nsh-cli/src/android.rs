@@ -4,6 +4,7 @@
 //! Java libraries an app lists).
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     env, fs,
     io::{Read as _, Write as _},
@@ -17,6 +18,7 @@ use serde::Deserialize;
 use crate::apple::{Color, LaunchScreen, Themed};
 
 mod class_file;
+mod deflate;
 mod dev_route;
 mod libraries;
 mod library_manifest;
@@ -78,6 +80,12 @@ pub(crate) const ABIS: [&str; 3] = ["arm64-v8a", "armeabi-v7a", "x86_64"];
 /// the 64-bit and 32-bit processes of phones (`--run` adds the device's,
 /// an emulator's `x86_64`).
 pub(crate) const DEFAULT_ABIS: [&str; 2] = ["arm64-v8a", "armeabi-v7a"];
+
+/// Whether nshs (`--nshs`) runs on `abi`: it is made for 64-bit processors
+/// only. The development library of another ABI has QuickJS alone.
+pub(crate) fn has_nshs(abi: &str) -> bool {
+    abi != "armeabi-v7a"
+}
 
 /// The Android SDK.
 pub(crate) struct Sdk {
@@ -707,6 +715,7 @@ pub(crate) fn build_apk(sdk: &Sdk, apk: &Apk<'_>, out: &Path) -> anyhow::Result<
 pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> anyhow::Result<()> {
     let work = out.with_extension(format!("{}-work", format.extension()));
     let dir = out.parent().context("output directory")?;
+    crate::output_dir::check(dir, out)?;
     crate::output_dir::remove(dir, &work)?;
     fs::create_dir_all(&work)?;
 
@@ -875,6 +884,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         let unsigned = work.join("unsigned.aab");
         write_bundle(&base, &unsigned, apk, &java, compressed)?;
         sign_bundle(&apk.signing, &unsigned)?;
+        crate::output_dir::check(dir, out)?;
         fs::rename(&unsigned, out)?;
         crate::output_dir::remove(dir, &work)?;
         return Ok(());
@@ -890,6 +900,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         .arg(&unaligned)
         .arg(&aligned))?;
     sign(sdk, &apk.signing, &aligned)?;
+    crate::output_dir::check(dir, out)?;
     fs::rename(&aligned, out)?;
     crate::output_dir::remove(dir, &work)?;
     Ok(())
@@ -1539,11 +1550,17 @@ fn manifest_xml(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{package}">{permissions}
     <!-- Text actions (Translate and the like) the selection menu offers,
-        as TextView's: Android 11+ hides other apps' activities otherwise. -->
+        as TextView's, and the apps a file of no known type opens in
+        (`SystemUi.openPath`): Android 11+ hides other apps' activities
+        otherwise. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="application/octet-stream" />
         </intent>{queries}
     </queries>
     <application android:label="{label}"{icon}{cleartext}{backup}
@@ -1804,17 +1821,12 @@ fn add_files(
             zip.raw_copy_file_rename(file, format!("{}{name}", layout.linked))?;
         }
     }
-    // Level 9 shrinks the compressed native library by about 4% over the
-    // default level 6. Decompression speed does not depend on the level.
+    // Smaller than the default level 6. Decompression speed does not depend
+    // on the level.
     let deflate = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .compression_level(Some(9));
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    let lib = if compressed_libraries {
-        deflate
-    } else {
-        stored
-    };
     zip.start_file(layout.dex, deflate)?;
     let mut dex = Vec::new();
     fs::File::open(apk.runtime.join("classes.dex"))
@@ -1862,6 +1874,7 @@ fn add_files(
     } else {
         apk.abis
     };
+    let mut to_deflate = Vec::new();
     for abi in abis {
         if !available.contains(abi) {
             bail!(
@@ -1869,13 +1882,24 @@ fn add_files(
                 available.join(", ")
             );
         }
-        let so = libs.join(abi).join("libnsh.so");
-        zip.start_file(format!("{}/{abi}/libnsh.so", layout.lib), lib)?;
-        zip.write_all(&fs::read(&so)?)?;
+        let mut files = vec![(
+            format!("{}/{abi}/libnsh.so", layout.lib),
+            Cow::Owned(fs::read(libs.join(abi).join("libnsh.so"))?),
+        )];
         for (name, bytes) in libraries::native_for(&java.native, abi)? {
-            zip.start_file(format!("{}/{abi}/{name}", layout.lib), lib)?;
-            zip.write_all(bytes)?;
+            files.push((format!("{}/{abi}/{name}", layout.lib), Cow::Borrowed(bytes)));
         }
+        if compressed_libraries {
+            to_deflate.push(files);
+            continue;
+        }
+        for (name, bytes) in files {
+            zip.start_file(name, stored)?;
+            zip.write_all(&bytes)?;
+        }
+    }
+    for mut library in deflate::deflate_libraries(&to_deflate)? {
+        zip.raw_copy_file(library.by_index_raw(0)?)?;
     }
     for (path, bytes) in &apk.assets {
         // Bytecode and images are compressed already or small.
@@ -2170,28 +2194,38 @@ pub(crate) fn device_abis(sdk: &Sdk, serial: &str) -> anyhow::Result<Vec<String>
 }
 
 /// The ABI to build an app for device `serial`, whose ABIs are `device`
-/// (preferred first): the first one NSH builds for.
-pub(crate) fn preferred_abi(serial: &str, device: &[String]) -> anyhow::Result<String> {
-    device
+/// (preferred first): the first one NSH builds for. An error for an app on
+/// nshs (`nshs`) where that ABI has no nshs: its host would run the app on
+/// QuickJS instead.
+pub(crate) fn preferred_abi(serial: &str, device: &[String], nshs: bool) -> anyhow::Result<String> {
+    let abi = device
         .iter()
         .find(|abi| ABIS.contains(&abi.as_str()))
         .cloned()
-        .with_context(|| format!("{serial} runs none of {}", ABIS.join(", ")))
+        .with_context(|| format!("{serial} runs none of {}", ABIS.join(", ")))?;
+    if nshs && !has_nshs(&abi) {
+        bail!("{serial} runs {abi}, which nshs does not support: run without --nshs");
+    }
+    Ok(abi)
 }
 
 /// The ABIs a development build for device `serial` takes
 /// ([`dev_abis_of`] its ABIs).
 pub(crate) fn dev_abis(sdk: &Sdk, serial: &str) -> anyhow::Result<Vec<String>> {
-    dev_abis_of(serial, device_abis(sdk, serial).ok().as_deref())
+    dev_abis_of(
+        serial,
+        device_abis(sdk, serial).ok().as_deref(),
+        crate::nshs::packages_apps(),
+    )
 }
 
 /// The ABIs a development build for device `serial`, whose ABIs are
 /// `device`, takes: its preferred one ([`preferred_abi`]), as a debug
 /// library per ABI makes the APK too large to build. When the device's ABIs
 /// can't be read (`None`): every ABI of the runtime (empty).
-fn dev_abis_of(serial: &str, device: Option<&[String]>) -> anyhow::Result<Vec<String>> {
+fn dev_abis_of(serial: &str, device: Option<&[String]>, nshs: bool) -> anyhow::Result<Vec<String>> {
     match device {
-        Some(device) => Ok(vec![preferred_abi(serial, device)?]),
+        Some(device) => Ok(vec![preferred_abi(serial, device, nshs)?]),
         None => Ok(Vec::new()),
     }
 }
@@ -2857,7 +2891,7 @@ mod tests {
     fn an_app_is_built_for_the_devices_preferred_abi() {
         let abi = |list: &[&str]| {
             let device: Vec<String> = list.iter().map(|abi| abi.to_string()).collect();
-            super::preferred_abi("emulator-5554", &device).ok()
+            super::preferred_abi("emulator-5554", &device, false).ok()
         };
         assert_eq!(
             abi(&["arm64-v8a", "armeabi-v7a", "armeabi"]).as_deref(),
@@ -2869,6 +2903,17 @@ mod tests {
         assert_eq!(abi(&[]), None);
     }
 
+    /// An app on nshs is refused by a 32-bit device, whose host would run it
+    /// on QuickJS, and runs on every other.
+    #[test]
+    fn a_32_bit_device_runs_no_app_on_nshs() {
+        let abi = |device: &str| super::preferred_abi("emulator-5554", &[device.to_owned()], true);
+        assert_eq!(abi("arm64-v8a").unwrap(), "arm64-v8a");
+        assert_eq!(abi("x86_64").unwrap(), "x86_64");
+        let error = abi("armeabi-v7a").unwrap_err().to_string();
+        assert!(error.contains("--nshs"), "{error}");
+    }
+
     /// A development build takes the device's preferred ABI alone, every
     /// ABI of the runtime when the device's ABIs can't be read, and none
     /// for a device that runs none NSH builds for.
@@ -2877,7 +2922,7 @@ mod tests {
         let abis = |list: Option<&[&str]>| {
             let device: Option<Vec<String>> =
                 list.map(|list| list.iter().map(|abi| abi.to_string()).collect());
-            super::dev_abis_of("emulator-5554", device.as_deref()).ok()
+            super::dev_abis_of("emulator-5554", device.as_deref(), false).ok()
         };
         assert_eq!(
             abis(Some(&["x86_64", "arm64-v8a"])),
@@ -3294,7 +3339,10 @@ mod tests {
                 ..apk(false, false)
             });
             assert!(!none.contains("action.SEND"), "{none}");
-            assert!(!none.contains("action.VIEW"), "{none}");
+            // Beside the filters, `queries` names what `openPath` starts.
+            let filters = &none[none.find("<application").unwrap()..];
+            assert!(!filters.contains("action.VIEW"), "{none}");
+            assert_eq!(none.matches("action.VIEW").count(), 1, "{none}");
             assert!(!none.contains("SHARE_MIME_TYPES"), "{none}");
             assert!(!none.contains("singleTask"), "{none}");
         }
@@ -3864,11 +3912,17 @@ mod tests {
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Text actions (Translate and the like) the selection menu offers,
-        as TextView's: Android 11+ hides other apps' activities otherwise. -->
+        as TextView's, and the apps a file of no known type opens in
+        (`SystemUi.openPath`): Android 11+ hides other apps' activities
+        otherwise. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="application/octet-stream" />
         </intent>
     </queries>
     <application android:label="App"

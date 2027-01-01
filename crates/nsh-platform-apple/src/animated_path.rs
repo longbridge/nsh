@@ -38,15 +38,15 @@ type Outline = [Corner; 4];
 /// control points and its end. They have no length where a corner has fewer.
 type Corner = [CGPoint; 10];
 
-struct Element {
-    kind: CGPathElementType,
+pub(crate) struct Element {
+    pub(crate) kind: CGPathElementType,
     /// The control points and the end of a curve, else the end three times.
-    points: [CGPoint; 3],
+    pub(crate) points: [CGPoint; 3],
 }
 
 /// The elements of `path`, with the line that closes an outline where it has
 /// a length.
-fn elements(path: &CGPath) -> Vec<Element> {
+pub(crate) fn elements(path: &CGPath) -> Vec<Element> {
     #[derive(Default)]
     struct Visit {
         elements: Vec<Element>,
@@ -157,17 +157,28 @@ fn corner(elements: &[Element]) -> Option<Corner> {
 }
 
 /// Adds the outlines only `other` has: the inner edge of a border that fills
-/// the box here.
+/// the box here, which runs against the outer one.
 fn complete(outlines: &mut Vec<Outline>, other: &[Outline]) {
     for i in outlines.len()..other.len() {
         let Some(outer) = outlines.last() else { return };
-        outlines.push(folded(outer, &other[i - 1], &other[i]));
+        let inner = folded(outer, &other[i - 1], &back(&other[i]));
+        outlines.push(back(&inner));
     }
+}
+
+/// `outline` run through the other way.
+fn back(outline: &Outline) -> Outline {
+    array::from_fn(|c| {
+        let mut corner = outline[3 - c];
+        corner.reverse();
+        corner
+    })
 }
 
 /// The inner edge of a border that fills its box, whose outer edge is `edge`:
 /// where the sides across from each other meet. How wide the sides are is taken
-/// from the `outer` and `inner` edge at the other end.
+/// from the `outer` and `inner` edge at the other end. All of them run the same
+/// way.
 ///
 /// Every point is between those of the outer edge, so inside of it. On the way
 /// Core Animation turns the handle of a curve, which goes from an end of it to
@@ -265,12 +276,14 @@ mod tests {
     use super::*;
 
     /// Adds the outline of a box at `x` and `y` to `path`: `w` by `h`, with
-    /// `radii` across and down for the corners from the top left one on.
+    /// `radii` across and down for the corners from the top left one on. With
+    /// `back` it runs the other way.
     fn add_box(
         path: &CGMutablePath,
         [x, y, w, h]: [f32; 4],
         radii: [[f32; 2]; 4],
         continuous: bool,
+        back: bool,
     ) {
         let (p, m) = (Some(path), std::ptr::null());
         let cg = |p: nsh_core::Point<Points>| (f64::from(p.x.0), f64::from(p.y.0));
@@ -283,7 +296,7 @@ mod tests {
             bottom_right,
             bottom_left,
         };
-        rounded_rect(rect, corners, continuous, false, &mut |s| {
+        rounded_rect(rect, corners, continuous, back, &mut |s| {
             // SAFETY: a valid mutable path and a null transform.
             unsafe {
                 match s {
@@ -305,11 +318,12 @@ mod tests {
         });
     }
 
-    /// The outlines of boxes at `at`, `w` by `h` with corners of `r`.
+    /// The outlines of boxes at `at`, `w` by `h` with corners of `r`, the
+    /// second against the first, as a border's edges run.
     fn boxes(boxes: &[((f32, f32), f32, f32, f32)], continuous: bool) -> CFRetained<CGPath> {
         let path = CGMutablePath::new();
-        for &((x, y), w, h, r) in boxes {
-            add_box(&path, [x, y, w, h], [[r; 2]; 4], continuous);
+        for (i, &((x, y), w, h, r)) in boxes.iter().enumerate() {
+            add_box(&path, [x, y, w, h], [[r; 2]; 4], continuous, i > 0);
         }
         CGPath::retain(&path)
     }
@@ -328,13 +342,19 @@ mod tests {
         let share = [w / (tl + tr), h / (tr + br), w / (br + bl), h / (bl + tl)];
         let share = share.into_iter().fold(1.0, f32::min);
         let radii = radii.map(|r| r * share);
-        add_box(&path, [0.0, 0.0, w, h], radii.map(|r| [r; 2]), continuous);
+        add_box(
+            &path,
+            [0.0, 0.0, w, h],
+            radii.map(|r| [r; 2]),
+            continuous,
+            false,
+        );
         let [top, right, bottom, left] = widths;
         let inner = [left, top, w - left - right, h - top - bottom];
         if inner[2] > 0.0 && inner[3] > 0.0 {
             let sides = [[left, top], [right, top], [right, bottom], [left, bottom]];
             let corners = array::from_fn(|i| sides[i].map(|side| (radii[i] - side).max(0.0)));
-            add_box(&path, inner, corners, continuous);
+            add_box(&path, inner, corners, continuous, true);
         }
         CGPath::retain(&path)
     }
@@ -452,13 +472,14 @@ mod tests {
     /// the border alone.
     #[test]
     fn a_border_that_fills_its_box_keeps_its_inner_edge() {
-        let ring = |h: f32| {
-            let edges = [((0.0, 0.0), 80.0, h, 0.0), ((0.0, 0.0), 80.0, h - 4.0, 0.0)];
+        let ring = |w: f32, h: f32| {
+            let edges = [((0.0, 0.0), w, h, 0.0), ((0.0, 0.0), w, h - 4.0, 0.0)];
             boxes(&edges, false)
         };
-        let shut = boxes(&[((0.0, 0.0), 80.0, 4.0, 0.0)], false);
-        assert_near(&shown(&ring(100.0), &shut, 0.5), &ring(52.0));
-        assert_near(&shown(&shut, &ring(100.0), 0.5), &ring(52.0));
+        let shut = boxes(&[((0.0, 0.0), 40.0, 4.0, 0.0)], false);
+        let halfway = ring(60.0, 52.0);
+        assert_near(&shown(&ring(80.0, 100.0), &shut, 0.5), &halfway);
+        assert_near(&shown(&shut, &ring(80.0, 100.0), 0.5), &halfway);
     }
 
     /// In a box as narrow as its corners are round, no line closes the outer

@@ -1,0 +1,12 @@
+{
+  "name": "media-redirects",
+  "id": "com.longbridge.nsh.android.mediaredirects.tests",
+  "capabilities": {
+    "audio": true,
+    "network": {
+      "hosts": ["127.0.0.1", "0.0.0.0"],
+      "http": [{ "host": "localhost", "pathPrefix": "/granted" }]
+    }
+  },
+  "android": { "usesCleartextTraffic": true }
+}

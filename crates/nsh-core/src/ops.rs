@@ -267,7 +267,7 @@ events! {
     Pinch = "onPinch": "A touchpad pinch over the view (payload: [`EventPayload::Pinch`]; macOS, Linux, GPUI, Safari): the nearest listener around the view under the pointer hears it; one nearer than any view that pinches natively takes it, so nothing zooms or pinches natively ([`crate::input::wheel_listener`]); a pinch stays on the view its start went to.",
 
     WebEvaluation = "onWebEvaluation" as "": "A native WebView evaluation reply (internal; payload: id and a JSON envelope string data).",
-    MouseUp = "onMouseUp": "A mouse button was released over the view or a view inside it (payload: [`EventPayload::Mouse`], its `button` naming the released one, with where and the modifiers). The primary button's release also reports `onPressUp`.",
+    MouseUp = "onMouseUp": "A mouse button was released over the view or a view inside it, or elsewhere after that button's [`EventKind::MouseDown`] on the view (payload: [`EventPayload::Mouse`], its `button` naming the released one, with where and the modifiers). The primary button's release also reports `onPressUp`.",
     CanvasImage = "onCanvasImage": "A [`Command::RenderCanvas`] request finished (root only; payload: [`EventPayload::CanvasImage`]).",
     KeyDown = "onKeyDown": "A hardware key went down on the focused view or a view inside it (payload: [`EventPayload::Key`]). Notifications bubble to enabled listening ancestors within the same native window; returning from the listener cannot change handling, and `default_prevented` reports the mounted capture policy's decision for this transition. A focused native input reports only the keys it does not use (a function key, or Tab on a single-line input): it keeps the keys that edit it.",
     KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition and `cancelled` when the platform cancelled the release (for example Android's `FLAG_CANCELED`). It bubbles to enabled ancestors as `onKeyDown` does. Not every key down gets its up: when `lifecycle()` leaves `Active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports only the keys it lets through, as `onKeyDown` says.",
@@ -297,6 +297,7 @@ events! {
     MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
     TextInput = "onTextInput": "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly (payload: `text`). Text inputs report edits as `onChangeText` instead. Raised only while the view holds the focus; nothing while it composes.",
     FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops, Android and the Web).",
+    MouseDown = "onMouseDown": "A mouse button went down over the view or a view inside it (payload: [`EventPayload::Mouse`], its `button` naming the one pressed, with where and the modifiers), before the `onPressDown` or `onContextMenu` of the same press. The view hears that button's [`EventKind::MouseUp`] wherever it is released.",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -520,8 +521,8 @@ impl TouchPoint {
 
 /// Where the mouse is over a view ([`EventKind::MouseEnter`],
 /// [`EventKind::MouseMove`], [`EventKind::MouseLeave`]), and where a mouse
-/// button was released ([`EventKind::MouseUp`]), in points, as GPUI's
-/// `MouseMoveEvent`.
+/// button went down ([`EventKind::MouseDown`]) or was released
+/// ([`EventKind::MouseUp`]), in points, as GPUI's `MouseMoveEvent`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct MouseEvent {
@@ -534,7 +535,8 @@ pub struct MouseEvent {
     pub modifiers: crate::keymap::Modifiers,
     /// The button held down, if any (a drag).
     pub pressed_button: Option<MouseButton>,
-    /// The button that changed at this event: the released one on
+    /// The button that changed at this event: the pressed one on
+    /// [`EventKind::MouseDown`], the released one on
     /// [`EventKind::MouseUp`], none on a move.
     pub button: Option<MouseButton>,
     /// What the pointer is: the mouse, or a pen over a tablet (on Android
@@ -606,6 +608,20 @@ impl MouseEvent {
             button: None,
             pressure: if pressed_button.is_some() { 0.5 } else { 0.0 },
             ..Self::default()
+        }
+    }
+
+    /// Mouse `button` pressed at `position` in the view and `page_position`
+    /// in its root view, with `modifiers` held ([`EventKind::MouseDown`]).
+    pub fn pressed(
+        position: Point<Points>,
+        page_position: Point<Points>,
+        modifiers: crate::keymap::Modifiers,
+        button: MouseButton,
+    ) -> Self {
+        Self {
+            button: Some(button),
+            ..Self::new(position, page_position, modifiers, Some(button))
         }
     }
 
@@ -1558,8 +1574,8 @@ pub enum EventPayload {
     /// Touches (`onTouch`).
     Touch(Box<TouchEvent>),
     /// The mouse over a view (`onMouseEnter`, `onMouseMove`,
-    /// `onMouseLeave`) or a button released over it (`onMouseUp`, its
-    /// `button` naming the released one).
+    /// `onMouseLeave`), or a button pressed over it (`onMouseDown`) or
+    /// released (`onMouseUp`), `button` naming it.
     Mouse(MouseEvent),
     /// A non-primary mouse button click (`onAuxClick`).
     AuxClick(AuxClickEvent),
@@ -1957,6 +1973,11 @@ pub enum KeyboardType {
     /// keyboard (the closest it has).
     #[prop(rename = "numbers-and-punctuation")]
     NumbersAndPunctuation,
+    /// Letters and digits of the Latin alphabet (`ascii-capable`): codes,
+    /// commands. An input method that composes (Pinyin, Kana) shows its
+    /// Latin layout.
+    #[prop(rename = "ascii-capable")]
+    AsciiCapable,
     /// E-mail addresses (`email-address`).
     #[prop(rename = "email-address")]
     Email,
@@ -2070,8 +2091,8 @@ pub enum HeaderItemContent {
 pub struct HeaderItem {
     /// Optional key for keeping a `UIBarButtonItem` across updates: a kept
     /// button takes the new title, symbol, label, menu and state in place.
-    /// Without a key, a button is kept only while its position and its
-    /// content are unchanged; any other change makes a new one. It is also
+    /// Without a key, a button is kept only while its content is
+    /// unchanged; any other change makes a new one. It is also
     /// the button's accessibility identifier, as a view's `testID` is:
     /// tests name it by `id:<key>`.
     pub key: Option<Arc<str>>,
@@ -2789,6 +2810,15 @@ pub enum ScreenProp {
     /// and dialogs share it.
     #[prop(js = "statusBar", on = SCREEN | MODAL)]
     StatusBar(Option<StatusBarSetting>),
+    /// `systemBarsHidden`: the page or dialog fills the screen (iOS and
+    /// Android; ignored on the desktops and the web): `true` hides the status
+    /// bar whatever its `statusBar` says, and with it Android's navigation
+    /// bar, which a swipe from the edge shows for a moment, and iOS's home
+    /// indicator, which shows again on a touch. Not set, it is what the page
+    /// or dialog below says, as the fields of `statusBar`; the bars come back
+    /// when the page or dialog that hid them goes.
+    #[prop(js = "systemBarsHidden", on = SCREEN | MODAL)]
+    SystemBarsHidden(Option<bool>),
     /// `ios={{ supportedOrientations }}` / `android={{ supportedOrientations }}`:
     /// the orientations the screen may take while the page is shown
     /// (default: the app's). Of the pages in the tree and displayed (not
@@ -3435,6 +3465,13 @@ pub enum Command {
     /// core handles it; platforms never see it.
     #[doc(hidden)]
     CancelPress,
+    /// This view became the responder on a move: the presses on it and
+    /// inside it end without `onPress` or `onLongPress`, reporting
+    /// `onPressUp`. Android and iOS act on it. The desktops do so on
+    /// [`Command::SetJsResponder`] and the web once a press moves, so they
+    /// ignore it.
+    #[doc(hidden)]
+    EndPresses,
     /// Select a range of an input (UTF-16 units; equal for a caret).
     /// Platforms drop it when the same batch brought the input a value
     /// they dropped as stale (`MountItem::InputValue`'s `count`): its
@@ -3825,6 +3862,10 @@ pub struct StatusBarConfig {
     pub hidden: bool,
     /// Animate the change.
     pub animated: bool,
+    /// The page or dialog shown fills the screen (`systemBarsHidden`): the
+    /// status bar is hidden, and with it Android's navigation bar and iOS's
+    /// home indicator.
+    pub full_screen: bool,
 }
 
 /// A status bar setting: what it sets; the fields it leaves out keep the
@@ -4184,6 +4225,10 @@ pub enum Prop {
     /// removed, each row that stays keeping its cell (precedes the new
     /// `Count`). Set by the runtime's lists.
     ListDiff(std::rc::Rc<crate::list_diff::ListDiff>),
+    /// Whether a list classifies its items by type for cell pooling
+    /// (`itemType` / `List::item_type`), so the core queries item types only
+    /// for lists that use them. Set by the runtime's and components' lists.
+    ListTyped(bool),
     /// `inverted`: laid out from the end, item 0 last (chat style); starts scrolled
     /// to the end and keeps its distance from the end as content changes.
     #[prop(js = "inverted", on = LIST)]
@@ -4560,6 +4605,12 @@ pub enum Prop {
     /// layout, rather than laid out through (a holder of the app's JSX is).
     #[prop(js = "ownBox", internal)]
     OwnBox(bool),
+    /// Set by Rust components whose flex rows share their room equally (a
+    /// calendar's weeks): where its content gives the view's main size, it
+    /// is what its items need to flex by the same fraction, so equal shares
+    /// are each as wide as the widest item. Not a JS prop.
+    #[doc(hidden)]
+    IntrinsicFlexFraction(bool),
     /// An accessibility property.
     #[prop(nested)]
     Accessibility(AccessibilityProp),
@@ -5039,6 +5090,10 @@ impl Template {
     }
 }
 
+// A mount queues one op per change, thousands at once, and each takes the
+// size of the largest variant: box what would make it grow.
+const _: () = assert!(size_of::<Op>() <= 128);
+
 /// A mutation produced by the JS renderer.
 #[derive(Debug)]
 pub enum Op {
@@ -5139,15 +5194,16 @@ pub enum Op {
         /// Whether a handler is attached.
         enabled: bool,
     },
-    /// Records whether a component node has any `on…` handler attached
-    /// from JS (the presence record `Scope::has_listeners` reads): JS
-    /// hosts queue it as they register or drop component handlers, since
+    /// Records which events of a component node have an `on…` handler
+    /// attached from JS (the presence record `Scope::has_listeners` reads):
+    /// JS hosts queue it as they register or drop component handlers, since
     /// their handler table is theirs alone.
     SetListened {
         /// Component node id.
         host: NodeId,
-        /// Whether a handler is attached.
-        listened: bool,
+        /// The events with a handler, a bit each, in the order of the
+        /// component's spec (`element::__private::event_bit`); 0 for none.
+        events: u16,
     },
     /// Inserts (or moves) `child` into `parent` before `before`, or appends.
     Insert {

@@ -550,6 +550,57 @@ fn abort_signals_abort_once_and_propagate() {
     );
 }
 
+/// The DOM Standard keeps a signal of `AbortSignal.any` alive while it has
+/// something to run on abort, whether or not the app still holds it.
+#[test]
+fn abort_signal_any_keeps_its_listeners_alive() {
+    let host = Host::new().unwrap();
+    // In a function, so nothing but the sources can hold the signals.
+    host.eval_source(
+        r#"
+        (() => {
+            const out = globalThis.out = [];
+            const c = globalThis.c = new AbortController();
+            const other = new AbortController();
+            const target = globalThis.target = new EventTarget();
+            const any = () => AbortSignal.any([c.signal, other.signal]);
+            any().addEventListener("abort", () => out.push("listener"));
+            any().onabort = () => out.push("onabort");
+            target.addEventListener("x", () => out.push("x"), { signal: any() });
+
+            // Nothing left to run: the signal may be collected.
+            const removed = any();
+            const listener = () => {};
+            removed.addEventListener("abort", listener);
+            removed.removeEventListener("abort", listener);
+            globalThis.removed = new WeakRef(removed);
+            const cleared = any();
+            cleared.onabort = listener;
+            cleared.onabort = null;
+            globalThis.cleared = new WeakRef(cleared);
+            const piped = any();
+            new ReadableStream({ start: (k) => k.close() })
+                .pipeTo(new WritableStream(), { signal: piped });
+            globalThis.piped = new WeakRef(piped);
+        })();
+        "#,
+    )
+    .unwrap();
+    // Let the pipe finish.
+    host.run_jobs();
+    host.collect_garbage();
+    let out = run(
+        &host,
+        r#"
+        // Before the abort, which would free them anyway.
+        out.push([removed, cleared, piped].every((w) => w.deref() === undefined));
+        c.abort();
+        target.dispatchEvent(new Event("x"));
+        "#,
+    );
+    assert_eq!(out, r#"[true,"listener","onabort"]"#);
+}
+
 #[test]
 fn event_redispatch_preserves_is_trusted() {
     let host = Host::new().unwrap();
@@ -2356,6 +2407,24 @@ fn date_time_format_truncates_a_fractional_time_value() {
 }
 
 #[test]
+fn date_time_format_pads_the_minute_before_seconds() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const fmt = new Intl.DateTimeFormat("en", {
+            timeZone: "UTC",
+            minute: "numeric",
+            second: "numeric",
+        });
+        const { minute, second } = fmt.resolvedOptions();
+        globalThis.out = [fmt.format(245000), minute, second];
+        "#,
+    );
+    assert_eq!(out, r#"["04:05","2-digit","2-digit"]"#);
+}
+
+#[test]
 #[ignore]
 fn bench_first_web_global() {
     let n = 50;
@@ -2535,6 +2604,42 @@ fn multipart_form_data_validates_rfc_2046_delimiter_boundaries() {
     assert_eq!(
         out,
         r#"["a\r\n--abc-extra\r\n--abc--extra\r\nb","a\r\n--abc-extra\r\n--abc--extra\r\nb","ok",true,true]"#
+    );
+}
+
+#[test]
+fn numeric_dates_have_the_languages_zeros() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const d = new Date(Date.UTC(2026, 2, 5));
+        const digits = (tag, options) => {
+            const o = new Intl.DateTimeFormat(tag, options).resolvedOptions();
+            return [o.month, o.day];
+        };
+        globalThis.out = [
+            d.toLocaleDateString("en-GB", { timeZone: "UTC" }),
+            d.toLocaleDateString("en-CA", { timeZone: "UTC" }),
+            d.toLocaleDateString("en-US", { timeZone: "UTC" }),
+            digits("en-GB"),
+            digits("en-US"),
+            digits("en-GB", { day: "numeric" }),
+            ...["en-MX", "en-CN", "en-PR", "en-GU", "en-BR"].map((tag) => digits(tag).join()),
+            ...["en-AU", "en-SG", "en-GB"].map((tag) =>
+                digits(tag, { year: "2-digit", month: "numeric", day: "numeric" }).join()),
+            ...["en-AU", "en-SG", "en-GB"].map((tag) =>
+                d.toLocaleDateString(tag, { dateStyle: "short", timeZone: "UTC" })),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["05/03/2026","2026-03-05","3/5/2026",["2-digit","2-digit"],["numeric","numeric"],[null,"numeric"],"#,
+            r#""numeric,numeric","numeric,numeric","numeric,numeric","numeric,numeric","numeric,numeric","#,
+            r#""numeric,numeric","numeric,numeric","2-digit,2-digit","5/3/26","5/3/26","05/03/2026"]"#
+        )
     );
 }
 

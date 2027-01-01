@@ -1,5 +1,7 @@
 use std::cell::Cell;
 
+use any_engine::AnyEngine;
+
 use super::*;
 use crate::{
     Color, EventKind, IMAGE_SCALES, ImageScales, StyleValue,
@@ -1846,6 +1848,8 @@ fn access_errors(c: &mut Core<FakeEngine>, view: NodeId) -> Vec<String> {
         .collect()
 }
 
+/// One type for the engines fewer tests use.
+pub(super) mod any_engine;
 mod components;
 
 /// Rust components' touches and responder (`touch.rs`).
@@ -2125,7 +2129,7 @@ impl TextEngine for SizedEngine {
 
 /// The `tab_after` overlay `id`'s view was last mounted with in `batch`
 /// (`None` when its props were not mounted).
-fn tab_after_in(batch: &MountBatch, id: NodeId) -> Option<Option<NodeId>> {
+fn tab_after_in(batch: &MountBatch, id: NodeId) -> Option<Option<crate::TabAfter>> {
     batch.items.iter().rev().find_map(|i| match i {
         MountItem::ViewProps { id: at, props } if *at == id => Some(props.tab_after),
         _ => None,
@@ -3652,6 +3656,7 @@ mod audio;
 struct WordsEngine {
     greedy: bool,
     measures: Cell<u32>,
+    layouts: Rc<Cell<u32>>,
 }
 
 impl TextEngine for WordsEngine {
@@ -3688,6 +3693,7 @@ impl TextEngine for WordsEngine {
     }
 
     fn layout(&self, _: &String, _: Size<Points>) -> TextLayout {
+        self.layouts.set(self.layouts.get() + 1);
         TextLayout(Arc::new(()))
     }
 }
@@ -3746,7 +3752,7 @@ impl TextEngine for BreaksWordsEngine {
 /// absolutely positioned child), as #5252 shows it: the room the text is
 /// measured in is the zero width of that view less the text's inset.
 fn text_in_empty_view(words: &str, style: &[(&str, StyleValue<'_>)]) -> Size<Points> {
-    let mut c = Core::new(BreaksWordsEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BreaksWordsEngine, size_pt(320.0, 480.0));
     apply(
         &mut c,
         vec![
@@ -4110,15 +4116,22 @@ mod component_host;
 
 mod host_children;
 
+mod children_order;
+
 mod each_placeholder;
+
+mod culled_moves;
 
 mod canvas_draw;
 
 mod drag;
 
 mod drag_escape;
+mod drawn_items;
 
 mod ui_scale;
+
+mod window_scheme;
 
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions;
@@ -4964,12 +4977,12 @@ fn request_woff() {
 
 /// A core whose runtime has no WOFF decoder until it asks for it, as a web
 /// runtime published without the decoder's gate; the fonts it registers.
-fn core_without_woff_decoder() -> (Core<FontEngine>, RegisteredFonts) {
+fn core_without_woff_decoder() -> (Core<AnyEngine>, RegisteredFonts) {
     crate::text::woff::reset_for_test(None, Some(request_woff));
     WOFF_REQUESTS.with(|r| r.set(0));
     let engine = FontEngine::default();
     let fonts = engine.fonts.clone();
-    (Core::new(engine, size_pt(320.0, 480.0)), fonts)
+    (Core::any(engine, size_pt(320.0, 480.0)), fonts)
 }
 
 /// What `answer` resolved to, if it did.
@@ -4984,7 +4997,7 @@ fn answer_now<T>(answer: &mut crate::element::Answer<T>) -> Option<T> {
 /// `register_font(data)` in a task of `c`'s, as `registerFont` asks for it
 /// (`Action::RegisterFont`, applied as the core runs its tasks).
 fn register_font_answer(
-    c: &mut Core<FontEngine>,
+    c: &mut Core<AnyEngine>,
     data: &[u8],
 ) -> crate::element::Answer<Result<String, String>> {
     let answer = {
@@ -5129,8 +5142,8 @@ impl TextEngine for CountingPreparedEngine {
 fn kept_text_column(
     engine: &CountingPreparedEngine,
     count: u32,
-) -> (Core<CountingPreparedEngine>, Vec<(NodeId, NodeId)>) {
-    let mut c = Core::new(engine.clone(), Size::new(Points(400.0), Points(300.0)));
+) -> (Core<AnyEngine>, Vec<(NodeId, NodeId)>) {
+    let mut c = Core::any(engine.clone(), Size::new(Points(400.0), Points(300.0)));
     let mut ops = Vec::new();
     let mut ids = Vec::new();
     for i in 0..count {
@@ -5470,7 +5483,7 @@ fn pinned_at_end() -> (Core<FakeEngine>, NodeId) {
 
 mod lazy_rows_reading_their_position;
 
-fn desktop_keys(c: &mut Core<FakeEngine>, reduce_motion: bool) {
+fn desktop_keys<M: TextEngine>(c: &mut Core<M>, reduce_motion: bool) {
     c.set_environment(crate::element::Environment {
         os: crate::platform::Os::Linux,
         reduce_motion,
@@ -5617,8 +5630,11 @@ mod events;
 mod focus;
 mod hero_links;
 mod images;
+mod inline_margins;
+mod inline_widths;
 mod inputs;
 mod layout;
+mod layout_flex_fraction;
 mod lists;
 mod misc;
 mod overlays;

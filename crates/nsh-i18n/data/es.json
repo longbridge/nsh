@@ -9,14 +9,19 @@
     "currencyBefore": false,
     "currencySpace": " ",
     "compactShort": [[3, " mil"], [6, " M"], [9, " mil M"], [12, " B"]],
-    "compactLong": [[3, " mil"], [6, " millones"], [9, " mil millones"], [12, " billones"]]
+    "compactLong": [[3, " mil"], [6, " millones"], [9, " mil millones"], [12, " billones"]],
+    "compactLongOne": [[6, " millón"], [12, " billón"]]
   },
   "currencies": {"AFN": ["AFN", "؋"], "ARS": ["ARS", "$"], "AUD": ["AUD", "$"], "BRL": ["BRL", "R$"], "CAD": ["CAD", "$"], "CHF": ["CHF", "Fr."], "CLP": ["CLP", "$"], "CNY": ["CNY", "¥"], "COP": ["COP", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": ["GBP", "£"], "HKD": ["HKD", "$"], "IDR": ["IDR", "Rp"], "ILS": ["ILS", "₪"], "INR": ["INR", "₹"], "JPY": ["JPY", "¥"], "KRW": ["KRW", "₩"], "MXN": ["MXN", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["NZD", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["SGD", "$"], "THB": "฿", "TRY": ["TRY", "₺"], "TWD": ["TWD", "NT$"], "UAH": ["UAH", "₴"], "USD": ["US$", "$"], "VND": "₫", "ZAR": ["ZAR", "R"]},
   "currencyRegions": {
     "MX": {"EUR": ["EUR", "€"], "MXN": "$", "THB": ["THB", "฿"], "USD": ["USD", "$"], "VND": ["VND", "₫"]},
     "US": {"EUR": ["EUR", "€"], "JPY": "¥", "THB": ["THB", "฿"], "USD": "$", "VND": ["VND", "₫"]},
     "419": {"EUR": ["EUR", "€"], "THB": ["THB", "฿"], "USD": ["USD", "$"], "VND": ["VND", "₫"]},
-    "CO": {"COP": "$", "EUR": ["EUR", "€"], "THB": ["THB", "฿"], "VND": ["VND", "₫"]}
+    "CO": {"COP": "$", "EUR": ["EUR", "€"], "THB": ["THB", "฿"], "VND": ["VND", "₫"]},
+    "CU": {"EUR": ["EUR", "€"], "THB": ["THB", "฿"], "VND": ["VND", "₫"]},
+    "DO": {"EUR": ["EUR", "€"], "THB": ["THB", "฿"], "VND": ["VND", "₫"]},
+    "PR": {"EUR": ["EUR", "€"], "THB": ["THB", "฿"], "USD": "$", "VND": ["VND", "₫"]},
+    "SV": {"EUR": ["EUR", "€"], "THB": ["THB", "฿"], "USD": "$", "VND": ["VND", "₫"]}
   },
   "dates": {
     "hour12": false,

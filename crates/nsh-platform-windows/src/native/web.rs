@@ -21,9 +21,11 @@
 //! `Hosted::focus` / `Hosted::blur` let Tab, Shift+Tab, `ref.focus()` and
 //! `ref.blur()` enter and leave the page, a click on nsh content returns
 //! focus to the window, Tab out of the page (`MoveFocusRequested`) hands
-//! off to the next or previous stop, and history shortcuts (`Alt+Left` /
-//! `Alt+Right`, Browser Back / Forward via `AcceleratorKeyPressed`, and
-//! mouse side buttons) navigate the page when it has history or forward
+//! off to the next or previous stop, the app's shortcuts (`keymap`) take the
+//! keys the page has first, and history shortcuts (`Alt+Left` /
+//! `Alt+Right`, Browser Back / Forward, both in one `AcceleratorKeyPressed`
+//! handler, and mouse side buttons) navigate the page when it has history or forward
+
 //! Back to [`crate::navigation::go_back`] in the web view's window. The
 //! page is rasterized at the window's
 //! scale (`RasterizationScale`); its bounds are where its view is in the
@@ -65,14 +67,15 @@
 //!   for downloads, or closing the page): the page's URL and origin are the
 //!   base URL's and relative URLs resolve against it, as with
 //!   `loadHTMLString:baseURL:`. Without a base URL the HTML is loaded with
-//!   `NavigateToString`.
+//!   `NavigateToString`, or, too long for that, from an address of NSH's own
+//!   (`long_html_url`), where NSH answers every request itself.
 //! - `url_scheme`: the URL schemes the app serves are registered on the
 //!   environment as it is made and answered per web view
 //!   (`super::web_scheme`).
 //! - `scrollable={false}`: the wheel goes to the scroll views around the
 //!   web view instead of the page, and a style keeps the page's viewport
-//!   from scrolling (`overflow: hidden` on `html` and `body`) while scripts
-//!   still may, as a `UIScrollView` with scrolling disabled.
+//!   from scrolling ([`webview::scroll_script`]) while scripts still may, as
+//!   a `UIScrollView` with scrolling disabled.
 //! - `desktop={{ allowsBackForwardNavigationGestures }}`: WebView2's swipe navigation
 //!   (`IsSwipeNavigationEnabled`, touch swipes).
 //! - Color scheme: pages follow the surface's color scheme (`prefers-color-scheme`,
@@ -111,6 +114,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
+    hash::{BuildHasher, Hasher, RandomState},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{
@@ -134,7 +138,7 @@ use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler,
     CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
-    DownloadStartingEventHandler, FocusChangedEventHandler,
+    DOMContentLoadedEventHandler, DownloadStartingEventHandler, FocusChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH,
@@ -206,8 +210,15 @@ use crate::{
     view::{Hosted, ItemPointer, NshView},
 };
 
-/// Lets pages talk to the app: `window.nsh.postMessage(data)`.
-const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.chrome.webview.postMessage(String(data)); } };";
+/// Lets pages talk to the app: `window.nsh.postMessage(data)`. Only the page
+/// itself, not its frames: WebView2 runs document scripts in those too, but
+/// raises `WebMessageReceived` for what the top-level document posts alone.
+const BRIDGE: &str = "if (window === window.top) { window.nsh = window.nsh || { postMessage: function (data) { window.chrome.webview.postMessage(String(data)); } }; }";
+
+/// The most bytes of HTML `NavigateToString` takes: WebView2 makes a base64
+/// `data:` URL of them, and Chromium loads none of 2 MiB or more.
+const INLINE_HTML_MAX: usize =
+    ((2 << 20) - 1 - "data:text/html;charset=utf-8;base64,".len()) / 4 * 3;
 
 const VK_LEFT: u16 = 0x25;
 const VK_RIGHT: u16 = 0x27;
@@ -269,6 +280,39 @@ fn accelerator_history_key(
     u16::try_from(vk)
         .ok()
         .and_then(|vk| history_key(vk, modifiers))
+}
+
+/// Where a key the page has goes ([`route_page_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageKey {
+    /// One of the app's shortcuts took it.
+    Shortcut,
+    /// A history key no shortcut took.
+    History(History),
+    /// The page's.
+    Page,
+}
+
+/// Where a key the page has goes (`AcceleratorKeyPressed`): to one of the
+/// app's shortcuts first (`take`: whether one takes virtual key `vk`, an
+/// auto-repeat or not), then to the page's history; a key neither takes is
+/// the page's. Releases are the page's: a shortcut fires on its key down.
+fn route_page_key(
+    kind: COREWEBVIEW2_KEY_EVENT_KIND,
+    vk: u32,
+    status: COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+    modifiers: Modifiers,
+    take: impl FnOnce(u16, bool) -> bool,
+) -> PageKey {
+    if !history_key_event_kind(kind) {
+        return PageKey::Page;
+    }
+    if let Ok(key) = u16::try_from(vk)
+        && take(key, status.WasKeyDown.as_bool())
+    {
+        return PageKey::Shortcut;
+    }
+    accelerator_history_key(kind, vk, status, modifiers).map_or(PageKey::Page, PageKey::History)
 }
 
 /// The history action a non-touch/pen mouse button names (`XBUTTON1` = 3,
@@ -555,9 +599,7 @@ impl DownloadWatch {
             // SAFETY: a WebView2 call on the live operation.
             let _ = unsafe { self.operation.remove_StateChanged(registration) };
         }
-        WATCHES.with(|watches| {
-            watches.borrow_mut().remove(&self.key);
-        });
+        forget_watch(self.key);
         if let Some(page) = self.page.upgrade() {
             page.download_ended(&self.id);
         }
@@ -578,9 +620,7 @@ impl DownloadWatch {
             let _ = unsafe { self.operation.remove_StateChanged(registration) };
         }
         // The caller holds this watch; the registry no longer needs to.
-        WATCHES.with(|watches| {
-            watches.borrow_mut().remove(&self.key);
-        });
+        forget_watch(self.key);
         if let Some(request) = self.cancel_request.take() {
             self.report(
                 EventKind::WebViewReply,
@@ -937,7 +977,7 @@ pub(crate) struct WebItem {
     scroll_script: RefCell<ScriptSlot>,
     /// The engine's own user agent (restored when the app's is removed).
     default_agent: RefCell<Option<String>>,
-    /// The HTML served at its base URL (`baseUrl`).
+    /// The HTML served at its base URL (`baseUrl`), or at [`long_html_url`].
     html: RefCell<Option<HtmlDocument>>,
     /// The HTML loaded without a base URL (`NavigateToString`): WebView2
     /// reports that load in `NavigationStarting` as a `data:text/html` URI
@@ -949,6 +989,8 @@ pub(crate) struct WebItem {
     file: RefCell<Option<Vec<u8>>>,
     /// Active WebView2 filter and handler token for `html`.
     html_filter: RefCell<Option<HtmlFilter>>,
+    /// The requests to the addresses of [`long_html_url`] are answered here.
+    serves_long_html: Cell<bool>,
     /// Serves the URL schemes of its first props (`url_scheme`).
     schemes: RefCell<Option<super::web_scheme::SchemeServer>>,
     /// Those of its schemes WebView2 has registered: a page of any other
@@ -962,6 +1004,9 @@ pub(crate) struct WebItem {
     opening: RefCell<Vec<String>>,
     /// The navigation reported with `onLoadStart` and not ended yet.
     loading: RefCell<Option<Loading>>,
+    /// Whether the page shown runs scripts: it keeps the `javaScriptEnabled`
+    /// it was loaded with.
+    page_scripts: Cell<bool>,
     /// Where the last frame put it.
     at: Cell<Option<Placement>>,
     /// The controller's bounds applied (window pixels; `None`: hidden).
@@ -1023,6 +1068,7 @@ impl WebItem {
             defer_pending: Cell::new(0),
             opening: RefCell::default(),
             loading: RefCell::default(),
+            page_scripts: Cell::new(true),
             flushing_pending: Cell::new(false),
             scripts: RefCell::default(),
             scroll_script: RefCell::default(),
@@ -1031,6 +1077,7 @@ impl WebItem {
             inline_html: RefCell::new(None),
             file: RefCell::new(None),
             html_filter: RefCell::new(None),
+            serves_long_html: Cell::new(false),
             schemes: RefCell::new(None),
             page_schemes: RefCell::default(),
             app_page: RefCell::default(),
@@ -1719,6 +1766,16 @@ impl WebItem {
             Ok(())
         }));
         let weak = Rc::downgrade(self);
+        let parsed = DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
+            let (Some(item), Some(sender)) =
+                (weak.upgrade().filter(|item| item.is_active()), sender)
+            else {
+                return Ok(());
+            };
+            item.run_scripts_left(&sender, false);
+            Ok(())
+        }));
+        let weak = Rc::downgrade(self);
         let completed = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
             let (Some(item), Some(sender), Some(args)) =
                 (weak.upgrade().filter(|item| item.is_active()), sender, args)
@@ -1735,6 +1792,7 @@ impl WebItem {
                 args.NavigationId(&mut nav_id).ok().map(|()| nav_id)
             };
             if success.as_bool() {
+                item.run_scripts_left(&sender, true);
                 item.on_navigation_completed(nav_id, Ok(navigation(&sender, false)));
             } else {
                 item.on_navigation_completed(nav_id, Err(status.0));
@@ -1827,6 +1885,9 @@ impl WebItem {
             let _ = webview.add_NewWindowRequested(&popup, &mut token);
             let _ = webview.add_NavigationStarting(&starting, &mut token);
             let _ = webview.add_ContentLoading(&committed, &mut token);
+            if let Ok(webview) = webview.cast::<ICoreWebView2_2>() {
+                let _ = webview.add_DOMContentLoaded(&parsed, &mut token);
+            }
             let _ = webview.add_NavigationCompleted(&completed, &mut token);
             let _ = webview.add_WebMessageReceived(&message, &mut token);
             let _ = webview.add_ProcessFailed(&failed, &mut token);
@@ -1847,7 +1908,11 @@ impl WebItem {
         if let Some(asked) = &asked {
             state.url.clone_from(asked);
         }
-        *self.loading.borrow_mut() = id.map(|id| Loading { id, asked });
+        *self.loading.borrow_mut() = id.map(|id| Loading {
+            id,
+            asked,
+            scripts: self.javascript_enabled(),
+        });
         self.emitter.emit(EventKind::LoadStart, || state.payload());
         self.emitter
             .emit(EventKind::NavigationStateChange, || state.payload());
@@ -1882,9 +1947,46 @@ impl WebItem {
     /// The page of navigation `id` replaced the one before it and is still
     /// loading, perhaps for long: its URL is the current one from now on.
     fn on_load_committed(&self, id: u64, state: impl FnOnce() -> Navigation) {
-        if self.is_loading(id) {
+        let started = match &*self.loading.borrow() {
+            Some(l) if l.id == id => Some(l.scripts),
+            _ => None,
+        };
+        self.page_scripts
+            .set(started.unwrap_or_else(|| self.javascript_enabled()));
+        if started.is_some() {
             self.emitter
                 .emit(EventKind::NavigationStateChange, || state().payload());
+        }
+    }
+
+    /// Whether the page that is loaded next may run scripts.
+    fn javascript_enabled(&self) -> bool {
+        let applied = self.applied.borrow();
+        applied.as_ref().is_none_or(|p| p.javascript_enabled)
+    }
+
+    /// The document scripts to run again now that the document is parsed, or
+    /// has `loaded` with its style sheets. Those that wait for it do so with
+    /// a listener, and in a page without scripts Chromium calls none, the
+    /// app's own included.
+    fn scripts_left(&self, loaded: bool) -> Vec<String> {
+        let applied = self.applied.borrow();
+        let Some(p) = applied.as_ref().filter(|_| !self.page_scripts.get()) else {
+            return Vec::new();
+        };
+        let scroll = (!p.scrollable).then(|| webview::scroll_script(false));
+        let injected = p.injected_js.as_deref().filter(|_| !loaded);
+        scroll
+            .into_iter()
+            .chain(injected.map(after_content))
+            .collect()
+    }
+
+    fn run_scripts_left(&self, webview: &ICoreWebView2, loaded: bool) {
+        let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
+        for script in self.scripts_left(loaded) {
+            // SAFETY: a WebView2 call on the live web view, on its thread.
+            let _ = unsafe { webview.ExecuteScript(&HSTRING::from(script), none) };
         }
     }
 
@@ -1954,7 +2056,8 @@ impl WebItem {
                 && (origin == page || self.allows(url.strip_prefix("blob:").unwrap_or(url), false))
         });
         if !allowed {
-            log::warn!(target: "js", "web view {} capture is refused for a frame of {}, which the web view may not show", media.as_str(), frame.url());
+            let shown = nsh_core::access::shown_url(&frame.url());
+            log::warn!(target: "js", "web view {} capture is refused for a frame of {shown}, which the web view may not show", media.as_str());
         }
         allowed
     }
@@ -2021,7 +2124,13 @@ impl WebItem {
     /// A navigation to `url`, which the app's `webview` capability does not
     /// grant, was refused: the app hears it.
     fn navigation_refused(&self, url: &str) {
-        log::warn!(target: "js", "web view navigation to {url} is not granted");
+        // A relative link in HTML without a base URL leads nowhere, as on a
+        // page of `about:blank`.
+        if long_html_path(url).is_some() {
+            return;
+        }
+        let shown = nsh_core::access::shown_url(url);
+        log::warn!(target: "js", "web view navigation to {shown} is not granted");
         let message = format!("navigation to {url} is not granted");
         self.emitter.emit(EventKind::Error, || {
             EventPayload::Map(vec![
@@ -2150,7 +2259,8 @@ impl WebItem {
                 if url.is_empty() {
                     log::warn!(target: "js", "web view download without a URL is not granted");
                 } else {
-                    log::warn!(target: "js", "web view download from {url} is not granted");
+                    let shown = nsh_core::access::shown_url(&url);
+                    log::warn!(target: "js", "web view download from {shown} is not granted");
                 }
                 // SAFETY: WebView2 calls on the live event.
                 unsafe {
@@ -2295,9 +2405,7 @@ impl WebItem {
         if let Err(error) = unsafe { operation.add_StateChanged(&handler, &mut token) } {
             log::warn!("web view: cannot follow a download: {}", error.message());
             self.active_downloads.borrow_mut().remove(id);
-            WATCHES.with(|watches| {
-                watches.borrow_mut().remove(&watch.key);
-            });
+            forget_watch(watch.key);
             return None;
         }
         watch.registration.set(token);
@@ -2562,6 +2670,9 @@ impl WebItem {
             }
             Ok(())
         }));
+        // The window never hears the keys the page has: the app's shortcuts
+        // take theirs first, then the history keys go back and forward. One
+        // handler, so a key one of them took does nothing else.
         let weak = Rc::downgrade(self);
         let keys = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
             let (Some(item), Some(args)) = (weak.upgrade().filter(|item| item.is_active()), args)
@@ -2581,9 +2692,20 @@ impl WebItem {
             {
                 return Ok(());
             }
-            if let Some(way) = accelerator_history_key(kind, vk, status, crate::window::modifiers())
-                && (item.dialog_shown() || item.handle_history(way))
-            {
+            let shortcut = |vk: u16, repeat: bool| {
+                let (Some(surface), Some((window, _))) = (item.surface.upgrade(), item.host.get())
+                else {
+                    return false;
+                };
+                crate::keymap::component_key(&surface, window, vk, repeat)
+            };
+            let handled =
+                match route_page_key(kind, vk, status, crate::window::modifiers(), shortcut) {
+                    PageKey::Shortcut => true,
+                    PageKey::History(way) => item.dialog_shown() || item.handle_history(way),
+                    PageKey::Page => false,
+                };
+            if handled {
                 // SAFETY: a WebView2 call on the event's live object.
                 let _ = unsafe { args.SetHandled(true) };
             }
@@ -2821,6 +2943,12 @@ impl WebItem {
         let Some(surface) = self.surface.upgrade() else {
             return false;
         };
+        if long_html_path(url).is_some() {
+            let html = self.html.borrow();
+            return allow_inline_html
+                && self.allows_webviews()
+                && html.as_ref().is_some_and(|d| same_document(url, &d.base));
+        }
         let access = surface.native.access.borrow().clone();
         let (origin, hosts) = self
             .props
@@ -3237,26 +3365,24 @@ impl WebItem {
                     html,
                     base_url: Some(base),
                 } if !base.is_empty() => {
-                    *self.html.borrow_mut() =
-                        Some(HtmlDocument::new(base.to_string(), html.clone()));
-                    self.inline_html.borrow_mut().take();
                     self.serve_html(webview, base);
-                    let navigated = webview.Navigate(&HSTRING::from(&**base));
-                    if navigated.is_err() {
-                        self.clear_html(Some(webview));
-                    }
-                    navigated
+                    self.navigate_html(webview, base, html)
+                }
+                WebSource::Html { .. } if !self.allows_webviews() => {
+                    self.clear_html(Some(webview));
+                    self.inline_html.borrow_mut().take();
+                    self.navigation_refused("about:blank");
+                    Ok(())
+                }
+                WebSource::Html { html, .. } if html.len() > INLINE_HTML_MAX => {
+                    self.clear_html(Some(webview));
+                    self.serve_long_html(webview)
+                        .and_then(|()| self.navigate_html(webview, &long_html_url(), html))
                 }
                 WebSource::Html { html, .. } => {
                     self.clear_html(Some(webview));
-                    if self.allows_webviews() {
-                        *self.inline_html.borrow_mut() = Some(html.clone());
-                        webview.NavigateToString(&HSTRING::from(&**html))
-                    } else {
-                        self.inline_html.borrow_mut().take();
-                        self.navigation_refused("about:blank");
-                        Ok(())
-                    }
+                    *self.inline_html.borrow_mut() = Some(html.clone());
+                    webview.NavigateToString(&HSTRING::from(&**html))
                 }
                 WebSource::None => {
                     self.clear_html(Some(webview));
@@ -3273,6 +3399,23 @@ impl WebItem {
             self.opening.borrow_mut().pop();
         }
         self.emit_navigation_result(result);
+    }
+
+    /// Loads `html` as the document of `base`, whose requests are answered.
+    fn navigate_html(
+        &self,
+        webview: &ICoreWebView2,
+        base: &str,
+        html: &Arc<str>,
+    ) -> windows::core::Result<()> {
+        *self.html.borrow_mut() = Some(HtmlDocument::new(base.to_owned(), html.clone()));
+        self.inline_html.borrow_mut().take();
+        // SAFETY: a WebView2 call on the live web view, on its thread.
+        let navigated = unsafe { webview.Navigate(&HSTRING::from(base)) };
+        if navigated.is_err() {
+            self.clear_html(Some(webview));
+        }
+        navigated
     }
 
     /// `scrollable`: the page's viewport scrolls, or not (the style is
@@ -3312,7 +3455,7 @@ impl WebItem {
             // SAFETY: WebView2 call on the live web view, on its thread.
             if unsafe {
                 webview.AddScriptToExecuteOnDocumentCreated(
-                    &HSTRING::from(scroll_style(false)),
+                    &HSTRING::from(before_content(&webview::scroll_script(false))),
                     &handler,
                 )
             }
@@ -3323,7 +3466,9 @@ impl WebItem {
         }
         if self.scripts_active() {
             // SAFETY: WebView2 call on the live web view, on its thread.
-            let _ = unsafe { webview.ExecuteScript(&HSTRING::from(scroll_style(enabled)), none) };
+            let _ = unsafe {
+                webview.ExecuteScript(&HSTRING::from(webview::scroll_script(enabled)), none)
+            };
         }
     }
 
@@ -3366,6 +3511,39 @@ impl WebItem {
                 log::warn!("web view: cannot intercept baseUrl document request: {err}");
             }
         }
+    }
+
+    /// Answers every request to the addresses of [`long_html_url`], from the
+    /// first such page on: its document with the HTML, all else with nothing.
+    /// No host should be found there, but whoever runs the network can answer
+    /// all the same, and would run scripts in the app's page. This is not
+    /// taken back when the app shows another source, for this page stays until
+    /// the next one comes.
+    fn serve_long_html(&self, webview: &ICoreWebView2) -> windows::core::Result<()> {
+        if self.serves_long_html.get() {
+            return Ok(());
+        }
+        let (web, env) = (self.me.borrow().clone(), self.env.borrow().clone());
+        let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+            let (Some(args), Some(env)) = (args, &env) else {
+                return Ok(());
+            };
+            if long_html_path(&requested_url(&args)).is_none()
+                || web
+                    .upgrade()
+                    .is_some_and(|web| web.is_active() && web.handle_html_request(&args))
+            {
+                return Ok(());
+            }
+            let nothing = super::web_scheme::response(env, None, 404, "Not Found", "")?;
+            // SAFETY: a WebView2 call on the live event.
+            unsafe { args.SetResponse(&nothing) }
+        }));
+        super::web_scheme::watch(webview, &HSTRING::from("http://nsh-*.invalid:1/*"))?;
+        // SAFETY: a WebView2 call on the live web view, on its thread.
+        unsafe { webview.add_WebResourceRequested(&handler, &mut 0)? };
+        self.serves_long_html.set(true);
+        Ok(())
     }
 
     fn remove_html_filter(&self, webview: Option<&ICoreWebView2>) {
@@ -3424,30 +3602,21 @@ impl WebItem {
             });
             (uri, context, method, sec_fetch_dest)
         };
-        let html =
-            self.html.borrow_mut().as_mut().and_then(|doc| {
-                doc.take_response(&uri, context, &method, sec_fetch_dest.as_deref())
-            });
-        let Some(html) = html else {
+        let answer = self.html.borrow_mut().as_mut().and_then(|doc| {
+            let html = doc.take_response(&uri, context, &method, sec_fetch_dest.as_deref())?;
+            Some((html, doc.headers()))
+        });
+        let Some((html, headers)) = answer else {
             return false;
         };
         let Some(env) = self.env.borrow().clone() else {
             return false;
         };
-        // SAFETY: WebView2 calls on the live environment and event objects;
-        // the response holds the HTML.
-        unsafe {
-            if let Ok(response) = super::web_scheme::response(
-                &env,
-                Some(Arc::from(html)),
-                200,
-                "OK",
-                "Content-Type: text/html; charset=utf-8",
-            ) {
-                let _ = args.SetResponse(&response);
-            }
-        }
-        true
+        super::web_scheme::response(&env, Some(Arc::from(html)), 200, "OK", headers)
+            // SAFETY: a WebView2 call on the live event; the response holds
+            // the HTML.
+            .and_then(|response| unsafe { args.SetResponse(&response) })
+            .is_ok()
     }
 
     fn on_top_level_navigation_starting(&self, url: &str, navigation_id: Option<u64>) {
@@ -3508,11 +3677,7 @@ impl WebItem {
         }
         if self.should_defer_actions() {
             if let Command::Evaluate { request, .. } = command
-                && !self
-                    .applied
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|p| p.javascript_enabled)
+                && !self.javascript_enabled()
             {
                 self.evaluations.reject_scripts_disabled(*request);
             } else {
@@ -3539,12 +3704,8 @@ impl WebItem {
         }
         match command {
             Command::Evaluate { request, script } => {
-                let scripts = self
-                    .applied
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|p| p.javascript_enabled);
-                self.evaluations.start(*request, script, scripts);
+                self.evaluations
+                    .start(*request, script, self.javascript_enabled());
                 return;
             }
             Command::CancelEvaluate { request } => {
@@ -4993,6 +5154,16 @@ impl HtmlDocument {
         }
     }
 
+    /// The headers its response has. A page without a base URL tells no host
+    /// where it is.
+    fn headers(&self) -> &'static str {
+        if long_html_path(&self.base).is_some() {
+            "Content-Type: text/html; charset=utf-8\r\nReferrer-Policy: no-referrer"
+        } else {
+            "Content-Type: text/html; charset=utf-8"
+        }
+    }
+
     fn arm(&mut self, navigation_id: Option<u64>) {
         self.armed = Some(navigation_id.map_or(ArmedNavigation::Any, ArmedNavigation::Id));
     }
@@ -5150,6 +5321,39 @@ fn escape_webview_filter(uri: &str) -> String {
     escaped
 }
 
+/// Where HTML without a base URL is loaded that is too long for
+/// `NavigateToString`: an address of NSH's own, where only NSH answers
+/// ([`WebItem::serve_long_html`]). Its port is one browsers connect to on no
+/// host (a "bad port" of the Fetch standard), for WebView2 reports no
+/// WebSockets. The app hears of the address as `about:blank`, where shorter
+/// HTML is.
+///
+/// Its page has an origin, unlike shorter HTML's: a `sandbox` header would
+/// take that away, but from the sites in the page's frames too. So each load
+/// has an address of its own, and no page reads what another stored.
+fn long_html_url() -> String {
+    let random = RandomState::new().build_hasher().finish();
+    format!("http://nsh-{random:016x}.invalid:1/")
+}
+
+/// What follows the address in a `url` at one of [`long_html_url`].
+fn long_html_path(url: &str) -> Option<&str> {
+    let (host, path) = url.strip_prefix("http://nsh-")?.split_once('/')?;
+    host.ends_with(".invalid:1").then_some(path)
+}
+
+/// The URL a page asks for.
+fn requested_url(args: &ICoreWebView2WebResourceRequestedEventArgs) -> String {
+    let mut url = PWSTR::null();
+    // SAFETY: WebView2 getters on the live event; the string is taken over.
+    unsafe {
+        args.Request()
+            .and_then(|request| request.Uri(&mut url))
+            .map(|()| take_pwstr(url))
+            .unwrap_or_default()
+    }
+}
+
 fn html_filter_uri(base: &str) -> String {
     if let Ok(mut parsed) = url::Url::parse(base)
         && matches!(parsed.scheme(), "http" | "https")
@@ -5160,19 +5364,6 @@ fn html_filter_uri(base: &str) -> String {
     "*".to_owned()
 }
 
-/// The script that lets the page's viewport scroll, or keeps it from
-/// scrolling (a style on `html` and `body`; scripts still scroll it).
-fn scroll_style(enabled: bool) -> String {
-    format!(
-        "(function () {{ var on = {enabled}; var id = 'nsh-no-scroll'; \
-         function apply() {{ var s = document.getElementById(id); \
-         if (on) {{ if (s) s.remove(); return; }} \
-         if (!s && document.documentElement) {{ s = document.createElement('style'); s.id = id; \
-         s.textContent = 'html, body {{ overflow: hidden !important; }}'; document.documentElement.appendChild(s); }} }} \
-         if (document.documentElement) apply(); else document.addEventListener('readystatechange', apply, {{ once: true }}); }})();"
-    )
-}
-
 /// A navigation under way.
 #[derive(Debug)]
 struct Loading {
@@ -5180,6 +5371,10 @@ struct Loading {
     /// The URL the app itself asked for, when it did; `None` for a
     /// navigation the page or the user started, reload and history included.
     asked: Option<String>,
+    /// Whether its page runs scripts: WebView2 takes the setting as it starts
+    /// (each redirect is a start too), and a change on the way has to wait
+    /// for the next page.
+    scripts: bool,
 }
 
 /// The page's navigation state, as `WebViewNavigation`.
@@ -5204,6 +5399,14 @@ impl Navigation {
     }
 }
 
+/// What the app hears as the address of the page at `url`.
+fn page_address(url: String) -> String {
+    match long_html_path(&url) {
+        Some(path) => format!("about:blank{path}"),
+        None => url,
+    }
+}
+
 /// The navigation state of `webview`.
 fn navigation(webview: &ICoreWebView2, loading: bool) -> Navigation {
     let mut url = PWSTR::null();
@@ -5214,7 +5417,7 @@ fn navigation(webview: &ICoreWebView2, loading: bool) -> Navigation {
     unsafe {
         let url = webview
             .Source(&mut url)
-            .map(|()| take_pwstr(url))
+            .map(|()| page_address(take_pwstr(url)))
             .unwrap_or_default();
         let title = webview
             .DocumentTitle(&mut title)
@@ -5560,6 +5763,13 @@ thread_local! {
     static WATCH_KEYS: Cell<u64> = const { Cell::new(1) };
 }
 
+/// Lets the registry's reference to watch `key` go. A page dropped as its
+/// thread ends may find the registry gone already.
+fn forget_watch(key: u64) {
+    let watch = WATCHES.try_with(|watches| watches.borrow_mut().remove(&key));
+    drop(watch);
+}
+
 /// A key no other watch on this thread uses.
 fn next_watch_key() -> u64 {
     WATCH_KEYS.with(|keys| {
@@ -5710,6 +5920,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_download_stopped_as_its_thread_ends_does_not_panic() {
+        assert!(crate::native::runs_after_thread_value(&WATCHES, || {
+            forget_watch(1)
+        }));
+    }
+
+    #[test]
     fn escapes_js_strings() {
         assert_eq!(js_string("a\"b\\c\nd\u{1}"), r#""a\"b\\c\nd\u0001""#);
         assert_eq!(
@@ -5723,6 +5940,22 @@ mod tests {
         assert!(before_content("x()").starts_with("if (window === window.top) {\nx()"));
         let after = after_content("y()");
         assert!(after.contains("DOMContentLoaded") && after.contains("\ny()\n"));
+    }
+
+    /// WebView2 runs document scripts in every frame, and a frame has no way
+    /// to the app.
+    #[test]
+    fn document_scripts_run_in_the_main_frame_only() {
+        for script in [
+            BRIDGE.to_owned(),
+            before_content("x()"),
+            after_content("x()"),
+        ] {
+            assert!(
+                script.starts_with("if (window === window.top) {"),
+                "{script}"
+            );
+        }
     }
 
     #[test]
@@ -5992,6 +6225,44 @@ mod tests {
     }
 
     #[test]
+    fn html_too_long_for_a_data_url_has_an_address_of_its_own() {
+        // What WebView2 158 and 159 take.
+        assert_eq!(INLINE_HTML_MAX, 1_572_834);
+
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error]);
+        let address = long_html_url();
+        assert_ne!(address, long_html_url());
+        let show = |base: &str| {
+            let html = HtmlDocument::new(base.into(), Arc::from("<p>long</p>"));
+            *item.html.borrow_mut() = Some(html);
+        };
+        show("https://app.example/");
+        assert!(!item.allows(&address, true));
+        show(&address);
+        assert!(item.allows(&address, true));
+        assert!(item.allows(&format!("{address}#there"), true));
+
+        // Its relative links lead nowhere, which is no error.
+        let link = format!("{address}next.html");
+        assert!(!item.allows(&link, true));
+        item.navigation_refused(&link);
+        assert!(surface.take_events().is_empty());
+
+        assert_eq!(
+            page_address(format!("{address}#there")),
+            "about:blank#there"
+        );
+        for url in [
+            "https://app.example/",
+            "https://nsh-1.invalid:1/",
+            "http://nsh-1.example:1/",
+        ] {
+            assert_eq!(page_address(url.into()), url);
+        }
+    }
+
+    #[test]
     fn html_filter_lifecycle_scopes_replaces_rolls_back_and_clears() {
         let (_surface, item) = test_web_item();
         let target = FakeHtmlFilterTarget::default();
@@ -6250,6 +6521,53 @@ mod tests {
         assert_eq!(navigations(&surface), []);
     }
 
+    /// In a page without scripts nothing hears `DOMContentLoaded`: what the
+    /// document scripts leave to it runs from the host.
+    #[test]
+    fn a_page_without_scripts_gets_what_waits_for_its_document_from_the_host() {
+        let (_surface, item) = test_web_item();
+        let scripts = |on| {
+            *item.applied.borrow_mut() = Some(WebProps {
+                injected_js: Some("x()".into()),
+                injected_js_before: Some("y()".into()),
+                scrollable: false,
+                javascript_enabled: on,
+                ..WebProps::default()
+            });
+        };
+        let start = |id| item.on_load_started(Some(id), String::new(), Navigation::default());
+        let commit = |id| item.on_load_committed(id, Navigation::default);
+        scripts(true);
+        start(1);
+        commit(1);
+        assert!(item.scripts_left(false).is_empty());
+        // The page shown keeps its scripts, and one on its way gets them.
+        start(2);
+        scripts(false);
+        assert!(item.scripts_left(false).is_empty());
+        commit(2);
+        assert!(item.scripts_left(false).is_empty());
+        // The next goes without, unless they are back before a redirect.
+        for (redirected, left) in [
+            (
+                false,
+                vec![webview::scroll_script(false), after_content("x()")],
+            ),
+            (true, vec![]),
+        ] {
+            scripts(false);
+            start(3);
+            scripts(true);
+            if redirected {
+                start(3);
+            }
+            commit(3);
+            assert_eq!(item.scripts_left(false), left);
+            // The style sheets have loaded too: the page is looked at again.
+            assert_eq!(item.scripts_left(true), left[..left.len().min(1)]);
+        }
+    }
+
     #[test]
     fn a_load_the_app_asked_for_reports_its_url_at_once() {
         const SHOWN: &str = "https://app.example/";
@@ -6386,30 +6704,6 @@ mod tests {
             button_event(4, true, 1),
             (COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_DOWN, 2)
         );
-    }
-
-    #[test]
-    fn styles_scrolling() {
-        assert!(scroll_style(false).contains("var on = false"));
-        assert!(scroll_style(true).contains("var on = true"));
-        assert!(scroll_style(false).contains("overflow: hidden !important"));
-    }
-
-    #[test]
-    fn scroll_style_disabled_locks_html_and_body_overflow() {
-        let script = scroll_style(false);
-        assert!(script.contains("var on = false;"));
-        assert!(script.contains("var id = 'nsh-no-scroll';"));
-        assert!(script.contains("html, body { overflow: hidden !important; }"));
-    }
-
-    #[test]
-    fn scroll_style_enabled_removes_no_scroll_style_element() {
-        let script = scroll_style(true);
-        assert!(script.contains("var on = true;"));
-        assert!(script.contains("var id = 'nsh-no-scroll';"));
-        assert!(script.contains("var s = document.getElementById(id);"));
-        assert!(script.contains("if (on) { if (s) s.remove(); return; }"));
     }
 
     #[test]
@@ -9807,6 +10101,74 @@ mod tests {
         assert_eq!(history_button(0), None);
         assert_eq!(history_button(1), None);
         assert_eq!(history_button(2), None);
+    }
+
+    /// A key the page has goes to one of the app's shortcuts first, and a
+    /// shortcut that takes it leaves the page's history alone (`Alt+Left`
+    /// acts once); the shortcuts hear key downs only.
+    #[test]
+    fn the_apps_shortcuts_take_a_pages_key_before_its_history() {
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP;
+
+        let menu = COREWEBVIEW2_PHYSICAL_KEY_STATUS {
+            IsMenuKeyDown: BOOL(1),
+            ..Default::default()
+        };
+        let alt_left = |take: bool| {
+            let mut asked = None;
+            let way = route_page_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                u32::from(VK_LEFT),
+                menu,
+                Modifiers::default(),
+                |vk, repeat| {
+                    asked = Some((vk, repeat));
+                    take
+                },
+            );
+            (way, asked)
+        };
+        assert_eq!(alt_left(true), (PageKey::Shortcut, Some((VK_LEFT, false))));
+        assert_eq!(
+            alt_left(false),
+            (PageKey::History(History::Back), Some((VK_LEFT, false)))
+        );
+
+        // Ctrl+F: an app that binds it gets it, else the page finds.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let f = u32::from(b'F');
+        let down = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+        let status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+        assert_eq!(
+            route_page_key(down, f, status, ctrl, |_, _| true),
+            PageKey::Shortcut
+        );
+        assert_eq!(
+            route_page_key(down, f, status, ctrl, |_, _| false),
+            PageKey::Page
+        );
+
+        // An auto-repeat is asked as one; a release is the page's, unasked.
+        let held = COREWEBVIEW2_PHYSICAL_KEY_STATUS {
+            WasKeyDown: BOOL(1),
+            ..Default::default()
+        };
+        let mut repeat = None;
+        route_page_key(down, f, held, ctrl, |_, r| {
+            repeat = Some(r);
+            false
+        });
+        assert_eq!(repeat, Some(true));
+        let up = COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP;
+        assert_eq!(
+            route_page_key(up, f, status, ctrl, |_, _| unreachable!(
+                "a release is not asked"
+            )),
+            PageKey::Page
+        );
     }
 
     #[test]

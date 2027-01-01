@@ -110,7 +110,7 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
 /// (`nsh_engine::updates::launch`) or verifying one
 /// (`nsh_engine::load_package`) passes it, so a package needing a Rust
 /// nshm or a runtime part this build lacks is refused before it runs.
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub fn host_profile() -> nsh_engine::package::HostProfile {
     nsh_engine::host_profile(&ui_sets())
 }
@@ -145,6 +145,19 @@ impl AppSource {
             false
         }
     }
+}
+
+/// Which display [`AppOptions::display`] places the windows on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WindowDisplay {
+    /// Zero-based index into the displays (`0` is the primary one;
+    /// `--display` counts from `1`). Falls back to the primary display when
+    /// fewer are connected.
+    Index(usize),
+    /// A display other than the primary one, or the primary one when it is
+    /// the only display.
+    Secondary,
 }
 
 /// Options of an [`AppView`] and [`run_app`].
@@ -260,6 +273,16 @@ pub struct AppOptions {
     /// `nsh test --target windows --headless` sets it (the development
     /// host's `--headless`). False by default.
     pub headless: bool,
+    /// Which display the app's windows open on, centered on its work area
+    /// (`--display`, [`WindowDisplay`]): for the host's main window and any
+    /// `<Window>` without an explicit position, display or restored placement.
+    /// `None` leaves placement to the system and each window's own options.
+    pub display: Option<WindowDisplay>,
+    /// Keeps the content size a window asks for even when it exceeds its
+    /// display's work area (`--keep-window-size`): `nsh test --target windows`
+    /// sets it so tests laid out at a fixed viewport do not shrink on smaller
+    /// or scaled displays. False by default.
+    pub keep_size: bool,
 }
 
 impl Default for AppOptions {
@@ -288,6 +311,8 @@ impl Default for AppOptions {
             host: nsh_engine::HostChannel::default(),
             background: false,
             headless: false,
+            display: None,
+            keep_size: false,
         }
     }
 }
@@ -332,19 +357,25 @@ impl AppView {
     /// window (hidden until [`AppView::show`]) when `None`.
     pub fn new(parent: Option<HWND>, options: AppOptions) -> windows::core::Result<Rc<AppView>> {
         let composed = options.transparent;
-        AppView::make(parent, options, composed)
+        AppView::make(parent, options, composed, false)
     }
 
     /// [`AppView::new`]; `composed`: a top-level window is shown by a
     /// composition (no redirection bitmap) although it has a frame, for a
-    /// system backdrop to show through.
+    /// system backdrop to show through; `hidden_host`: a top-level standalone
+    /// app host that never shows (`NshHost`, empty title, `0x0`, no
+    /// composition).
     fn make(
         parent: Option<HWND>,
         options: AppOptions,
         composed: bool,
+        hidden_host: bool,
     ) -> windows::core::Result<Rc<AppView>> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
+        surface.display.set(options.display);
+        surface.keep_size.set(options.keep_size);
+        *surface.title.borrow_mut() = options.title.clone();
         if options.notifications {
             crate::notifications::start_app(
                 &options.app_id,
@@ -355,22 +386,30 @@ impl AppView {
         register_app_components(&options.components);
         surface.native.set_components(options.components.clone());
         surface.native.set_app_id(&options.app_id);
-        let transparent = options.transparent && parent.is_none();
-        let composed = (composed || transparent) && parent.is_none();
-        let hwnd = crate::window::create(&surface, &options.title, options.size, parent, composed)?;
+        let hidden_host = hidden_host && parent.is_none();
+        let transparent = options.transparent && parent.is_none() && !hidden_host;
+        let composed = (composed || transparent) && parent.is_none() && !hidden_host;
+        let hwnd = if hidden_host {
+            surface.hidden_host.set(true);
+            crate::window::create_host(&surface)?
+        } else {
+            crate::window::create(&surface, &options.title, options.size, parent, composed)?
+        };
         if parent.is_none() {
             crate::window::set_icon(hwnd, options.icon.as_deref());
             // The app's own windows ([`crate::app_window`]) show it too: the
             // visible window of a `mount(App)` or `<Window>` app is one.
             surface.icon.replace(options.icon.clone());
-            // The main window's attributes: a normal window's, with the
-            // options'.
-            if let Some(shell) = crate::window::shell(hwnd) {
-                let mut attrs = shell.attrs();
-                attrs.transparent = transparent;
-                attrs.taskbar = !options.skip_taskbar;
-                shell.set(attrs);
-                crate::shell::sync(&surface, hwnd, None, attrs);
+            if !hidden_host {
+                // The main window's attributes: a normal window's, with the
+                // options'.
+                if let Some(shell) = crate::window::shell(hwnd) {
+                    let mut attrs = shell.attrs();
+                    attrs.transparent = transparent;
+                    attrs.taskbar = !options.skip_taskbar;
+                    shell.set(attrs);
+                    crate::shell::sync(&surface, hwnd, None, attrs);
+                }
             }
         }
         let view = Rc::new(AppView {
@@ -420,6 +459,13 @@ impl AppView {
         let usable = |s: &Size<nsh_core::Points>| s.width.0 >= 1.0 && s.height.0 >= 1.0;
         let made = content_size(hwnd).filter(usable);
         crate::shell::apply(&self.surface, hwnd, &launch.attributes);
+        let keep_size = self.surface.keep_size.get();
+        let host_display = || {
+            self.surface
+                .display
+                .get()
+                .and_then(crate::window_state::resolve_display)
+        };
         let mode = match kept {
             Some(placement) => {
                 crate::window_state::set_placement(hwnd, placement);
@@ -430,21 +476,46 @@ impl AppView {
                 match (launch.default_position, launch.display) {
                     (Some(WindowPosition::At(at)), display) => {
                         if let Some(content) = content {
-                            crate::window_state::open_at(hwnd, content, Some(at), None, display);
+                            crate::window_state::open_at(
+                                hwnd,
+                                content,
+                                Some(at),
+                                None,
+                                display,
+                                keep_size,
+                            );
                         }
                     }
                     // The main window has no parent: centered on its display.
                     (Some(_), display) | (None, display @ Some(_)) => {
                         if let Some(content) = content {
-                            crate::window_state::open_at(hwnd, content, None, None, display);
+                            crate::window_state::open_at(
+                                hwnd,
+                                content,
+                                None,
+                                None,
+                                display.or_else(host_display),
+                                keep_size,
+                            );
                         }
                     }
                     (None, None) => {
                         if let Some(content) = content {
-                            if content_size(hwnd) != Some(content) {
-                                crate::window_state::size_content(hwnd, content);
+                            if let Some(display) = host_display() {
+                                crate::window_state::open_at(
+                                    hwnd,
+                                    content,
+                                    None,
+                                    None,
+                                    Some(display),
+                                    keep_size,
+                                );
+                            } else {
+                                if content_size(hwnd) != Some(content) {
+                                    crate::window_state::size_content(hwnd, content);
+                                }
+                                crate::window_state::open_in_work_area(hwnd, content, keep_size);
                             }
-                            crate::window_state::open_in_work_area(hwnd, content);
                         }
                     }
                 }
@@ -763,23 +834,38 @@ pub(crate) fn request_restart() -> bool {
 /// standby list without disk reads. A view embedded in another app leaves the
 /// process to that app.
 pub(crate) fn release_process_memory() {
-    use windows::Win32::{
-        Foundation::HANDLE,
-        System::{
-            Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact},
-            Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+    use windows::Win32::System::{
+        Memory::{
+            GetProcessHeap, HEAP_FLAGS, HeapCompact, HeapOptimizeResources, HeapSetInformation,
         },
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+        Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
     };
     if !STANDALONE.get() {
         return;
     }
-    // SAFETY: the process's own heap handles, read into a buffer of the
-    // count asked for; `usize::MAX` for both sizes empties the working set.
+    let optimize = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // SAFETY: the process heap lives as long as the process. The other heaps
+    // are left to Windows, which walks them under its own lock: they belong
+    // to system libraries and drivers, and one of their threads may destroy
+    // its heap at any time. `usize::MAX` for both sizes empties the working
+    // set.
     unsafe {
-        let mut heaps = vec![HANDLE::default(); GetProcessHeaps(&mut []) as usize];
-        let count = GetProcessHeaps(&mut heaps) as usize;
-        for heap in &heaps[..count.min(heaps.len())] {
-            HeapCompact(*heap, HEAP_FLAGS(0));
+        if let Ok(heap) = GetProcessHeap() {
+            HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        if let Err(error) = HeapSetInformation(
+            None,
+            HeapOptimizeResources,
+            Some((&raw const optimize).cast()),
+            size_of_val(&optimize),
+        ) {
+            log::debug!("could not optimize the heaps: {error}");
         }
         if let Err(error) = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) {
             log::debug!("could not empty the working set: {error}");
@@ -860,28 +946,35 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     if launch.attributes.transparent == Some(true) {
         options.transparent = true;
     }
+    let shown = !held && launch.visible_at_launch();
+    let hidden_host = !held && !shown;
     // A backdrop shows through a window without a redirection bitmap,
     // which only a window being made can drop. The app's `<Window
     // id="main" backdrop>` comes after the window is made (a development
-    // host's whole options do too): where the system draws backdrops the
-    // main window is composed in case one comes, and draws its opaque
-    // background until it does ([`crate::surface::Surface::transparent`]).
-    let composed = options.transparent
-        || held
-        || crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None;
+    // host's whole options do too): where the system draws backdrops a
+    // showable main window is composed in case one comes, and draws its
+    // opaque background until it does ([`crate::surface::Surface::transparent`]).
+    let composed = !hidden_host
+        && (options.transparent
+            || held
+            || crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None);
     // `restoreBounds`: where its last run left it (the engine keeps it
     // as it changes), fitted on the displays there are.
-    let kept = match app {
-        Some(app) if launch.restore_bounds => {
-            let mut config = EngineConfig::new(app);
-            config.support_dir = nsh_engine::support_dir();
-            config.data_dir = options.data_dir.clone();
-            config.storage = options.storage.clone();
-            config.main_window_placement(&crate::window_state::displays())
+    let kept = if !hidden_host {
+        match app {
+            Some(app) if launch.restore_bounds => {
+                let mut config = EngineConfig::new(app);
+                config.support_dir = nsh_engine::support_dir();
+                config.data_dir = options.data_dir.clone();
+                config.storage = options.storage.clone();
+                config.main_window_placement(&crate::window_state::displays())
+            }
+            _ => None,
         }
-        _ => None,
+    } else {
+        None
     };
-    let view = match AppView::make(None, options.clone(), composed) {
+    let view = match AppView::make(None, options.clone(), composed, hidden_host) {
         Ok(view) => view,
         Err(err) => {
             fatal_error(&format!("Cannot open a window: {err}"));
@@ -895,20 +988,24 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         view.surface.environment.set(env);
     }
     crate::linking::launch(view.surface());
-    // Place and size the main window (including hidden-title-bar frame and
-    // restored monitor placement/DPI) BEFORE starting the engine so frame 1
-    // lays out at the window's real logical size and DPI rather than the
-    // default 1200x800 size.
-    view.place_main_window(&launch, kept);
-    // A main window that will show maximized or full screen (its kept
-    // placement or nsh.json mode, held while it is hidden, or the process's
-    // start-up show state: a shortcut set to "Run: Maximized", `start /max`)
-    // is shown now, cloaked, so that it is already at that size when the
-    // engine starts.
-    if !held && launch.visible_at_launch() {
-        pre_show_large_main(view.surface(), view.hwnd());
+    if hidden_host {
+        seed_hidden_host(view.surface(), view.hwnd(), &launch, &options);
+    } else {
+        // Place and size the main window (including hidden-title-bar frame and
+        // restored monitor placement/DPI) BEFORE starting the engine so frame 1
+        // lays out at the window's real logical size and DPI rather than the
+        // default 1200x800 size.
+        view.place_main_window(&launch, kept);
+        // A main window that will show maximized or full screen (its kept
+        // placement or nsh.json mode, held while it is hidden, or the process's
+        // start-up show state: a shortcut set to "Run: Maximized", `start /max`)
+        // is shown now, cloaked, so that it is already at that size when the
+        // engine starts.
+        if shown {
+            pre_show_large_main(view.surface(), view.hwnd());
+        }
+        crate::window::sync_size_now(view.surface(), view.hwnd());
     }
-    crate::window::sync_size_now(view.surface(), view.hwnd());
     match source {
         AppSource::Rust(root) => view.load(App::Rust(root)),
         AppSource::Bundle(bundle) => {
@@ -935,7 +1032,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     crate::linking::attach(view.surface());
     install_shortcuts(&view);
     // The host never shows: the app opens the windows it declares.
-    if !held && launch.visible_at_launch() {
+    if shown {
         view.show();
     }
     let code = crate::window::run_loop();
@@ -1010,11 +1107,50 @@ fn pre_show_large_main(surface: &Rc<Surface>, hwnd: HWND) {
     crate::window_state::enter_held_mode(hwnd);
 }
 
+/// Seeds a hidden standalone host surface with the launch default size and
+/// target display's scale factor so `windowSize()` and `pixelRatio()` are
+/// populated before the first `<Window>` opens.
+fn seed_hidden_host(
+    surface: &Surface,
+    hwnd: HWND,
+    launch: &MainWindowOptions,
+    options: &AppOptions,
+) {
+    let usable = |s: &Size<nsh_core::Points>| s.width.0 >= 1.0 && s.height.0 >= 1.0;
+    let size = launch.default_size.filter(usable).unwrap_or_else(|| {
+        Size::new(
+            px(options.size.0.max(0) as f32),
+            px(options.size.1.max(0) as f32),
+        )
+    });
+    let target = launch.display.or_else(|| {
+        options
+            .display
+            .and_then(crate::window_state::resolve_display)
+    });
+    let displays = crate::window_state::displays();
+    let display = target
+        .and_then(|id| displays.iter().find(|d| d.id == id))
+        .or_else(|| displays.iter().find(|d| d.primary))
+        .or_else(|| displays.first());
+    let scale = display
+        .map(|d| d.scale_factor)
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or_else(|| {
+            let s = crate::window::dpi(hwnd) as f32 / 96.0;
+            if s.is_finite() && s > 0.0 { s } else { 1.0 }
+        });
+    surface.assume_host_window(size, scale);
+}
+
 /// Shows `surface`'s top-level window `hwnd`, in the mode nsh.json
 /// `window` opens it in. DWM composites it only once its background is
 /// drawn: it otherwise shows and animates the default light client surface,
 /// which flashes white on a dark appearance until the first frame.
 pub(crate) fn show_main(surface: &Rc<Surface>, hwnd: HWND) {
+    if surface.hidden_host.get() {
+        return;
+    }
     surface.main_unshown.set(false);
     crate::window::set_cloaked(hwnd, true);
     crate::window::fill_background(surface, hwnd);
@@ -1226,6 +1362,7 @@ mod tests {
                 ..Default::default()
             },
             true,
+            false,
         )
         .unwrap();
         let hwnd = view.hwnd();
@@ -1273,6 +1410,7 @@ mod tests {
                 ..Default::default()
             },
             true,
+            false,
         )
         .unwrap();
         let hwnd = view.hwnd();
@@ -1302,6 +1440,7 @@ mod tests {
                 ..Default::default()
             },
             true,
+            false,
         )
         .unwrap();
         let (surface, hwnd) = (view.surface(), view.hwnd());
@@ -1361,6 +1500,7 @@ mod tests {
                 ..Default::default()
             },
             true,
+            false,
         )
         .unwrap();
         let hwnd = view.hwnd();
@@ -1527,5 +1667,203 @@ mod tests {
         assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
         #[cfg(feature = "dev")]
         assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
+    }
+
+    fn class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 64];
+        // SAFETY: plain read into a local buffer on a live window.
+        let len = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buf) };
+        String::from_utf16_lossy(&buf[..len.max(0) as usize])
+    }
+
+    fn window_text(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        // SAFETY: plain read into a local buffer on a live window.
+        let len =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf) };
+        String::from_utf16_lossy(&buf[..len.max(0) as usize])
+    }
+
+    #[test]
+    fn hidden_standalone_host_uses_host_class_without_composition_or_menu_bar() {
+        use nsh_core::{
+            Command, MountBatch, MountItem, ROOT_ID, ViewKind,
+            desktop::{
+                DesktopCommand, MenuItem, OpenWindow, WindowAttributes, WindowKind, WindowOptions,
+                WindowRequest,
+            },
+        };
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT, RECT, WPARAM},
+            UI::WindowsAndMessaging::{
+                GetMenu, GetWindowRect, IsWindowVisible, MINMAXINFO, SendMessageW, WM_DPICHANGED,
+                WM_GETMINMAXINFO,
+            },
+        };
+
+        struct Cleanup {
+            surface: Rc<Surface>,
+            hwnd: HWND,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::app_window::close_all(&self.surface);
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.hwnd) };
+            }
+        }
+
+        let options = AppOptions {
+            title: "Hidden Host App".to_owned(),
+            size: (960, 640),
+            skip_taskbar: true,
+            ..Default::default()
+        };
+        let view = AppView::make(None, options.clone(), false, true).unwrap();
+        let surface = view.surface().clone();
+        let host = view.hwnd();
+        let _cleanup = Cleanup {
+            surface: surface.clone(),
+            hwnd: host,
+        };
+        seed_hidden_host(&surface, host, &MainWindowOptions::default(), &options);
+
+        assert!(surface.hidden_host.get());
+        assert_eq!(class_name(host), "NshHost");
+        assert_eq!(window_text(host), "");
+        let mut rect = RECT::default();
+        // SAFETY: plain query into a local `RECT` on the test's own window.
+        unsafe { GetWindowRect(host, &mut rect) }.unwrap();
+        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (0, 0));
+        // SAFETY: plain query on the test's own window.
+        assert!(!unsafe { IsWindowVisible(host) }.as_bool());
+        let (style, ex) = styles(host);
+        assert_eq!(style & WS_CAPTION.0, 0);
+        assert_eq!(ex & WS_EX_NOREDIRECTIONBITMAP.0, 0);
+        assert!(surface.base.borrow().is_none());
+        assert!(!surface.own_composition.get());
+
+        // `windowSize()` and `pixelRatio()` are seeded before any `<Window>` opens.
+        let env = surface.environment.get();
+        assert_eq!(env.window, Size::new(px(960.0), px(640.0)));
+        assert!(env.pixel_ratio.is_finite() && env.pixel_ratio > 0.0);
+        assert_eq!(env.pixel_ratio, surface.scale());
+
+        // `WM_GETMINMAXINFO` does not impose the 200x150 main-window minimum
+        // track size on a hidden host.
+        let mut minmax = MINMAXINFO {
+            ptMinTrackSize: POINT { x: 200, y: 150 },
+            ..Default::default()
+        };
+        // SAFETY: `minmax` lives for the synchronous `WM_GETMINMAXINFO` call.
+        unsafe {
+            SendMessageW(
+                host,
+                WM_GETMINMAXINFO,
+                Some(WPARAM(0)),
+                Some(LPARAM(&raw mut minmax as isize)),
+            );
+        }
+        assert_eq!((minmax.ptMinTrackSize.x, minmax.ptMinTrackSize.y), (0, 0));
+
+        // A runtime DPI change keeps the hidden host at 0x0 and preserves its
+        // seeded `windowSize()` while updating `pixelRatio()`.
+        let new_dpi: usize = if (env.pixel_ratio - 1.5).abs() < 0.01 {
+            192
+        } else {
+            144
+        };
+        let expected_scale = new_dpi as f32 / 96.0;
+        let suggested = RECT {
+            left: 10,
+            top: 20,
+            right: 410,
+            bottom: 320,
+        };
+        // SAFETY: `suggested` lives for the synchronous `WM_DPICHANGED` call on
+        // the test's own window.
+        unsafe {
+            SendMessageW(
+                host,
+                WM_DPICHANGED,
+                Some(WPARAM(new_dpi | (new_dpi << 16))),
+                Some(LPARAM(&suggested as *const RECT as isize)),
+            );
+        }
+        let mut after_dpi = RECT::default();
+        // SAFETY: plain query into a local `RECT` on the test's own window.
+        unsafe { GetWindowRect(host, &mut after_dpi) }.unwrap();
+        assert_eq!(
+            (
+                after_dpi.right - after_dpi.left,
+                after_dpi.bottom - after_dpi.top
+            ),
+            (0, 0)
+        );
+        let env_after_dpi = surface.environment.get();
+        assert_eq!(env_after_dpi.window, Size::new(px(960.0), px(640.0)));
+        assert_eq!(env_after_dpi.pixel_ratio, expected_scale);
+        assert_eq!(surface.scale(), expected_scale);
+
+        // Attempting to show the hidden host is ignored.
+        show_main(&surface, host);
+        crate::chrome::command(&surface, &DesktopCommand::Request(WindowRequest::Show));
+        // SAFETY: plain query on the test's own window.
+        assert!(!unsafe { IsWindowVisible(host) }.as_bool());
+
+        // Setting an application menu does not attach a Win32 menu bar to the
+        // hidden host, while a `<Window>` opened under it uses `NshWindow`,
+        // inherits `options.title` and gets the menu bar.
+        let menu = vec![MenuItem::Submenu {
+            label: "File".into(),
+            enabled: true,
+            items: Vec::new(),
+            icon: None,
+            symbol: None,
+            subtitle: None,
+            inline: false,
+        }];
+        crate::chrome::command(&surface, &DesktopCommand::SetMenu(Some(menu.into())));
+        // SAFETY: plain query on the test's own window.
+        assert!(unsafe { GetMenu(host) }.is_invalid());
+
+        let mut open = OpenWindow::default();
+        open.options = WindowOptions::new("main".to_owned());
+        open.options.kind = WindowKind::Normal;
+        open.options.attributes = WindowAttributes::default();
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Command {
+                    id: 2,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+                },
+            ],
+        });
+        let child = crate::app_window::hwnd_of(&surface, 2).expect("opened <Window>");
+        assert_eq!(class_name(child), "NshWindow");
+        assert_eq!(window_text(child), "Hidden Host App");
+        // SAFETY: plain queries on the test's own windows.
+        unsafe {
+            assert!(!GetMenu(child).is_invalid());
+            assert!(GetMenu(host).is_invalid());
+        }
+
+        // Updating the main window's title updates `surface.title` for future
+        // defaults without polluting the hidden host HWND's Win32 title.
+        let mut rename = WindowAttributes::default();
+        rename.title = Some("Renamed App".to_owned());
+        crate::shell::apply(&surface, host, &rename);
+        assert_eq!(surface.title.borrow().as_str(), "Renamed App");
+        assert_eq!(window_text(host), "");
+        assert_eq!(styles(host).0 & WS_CAPTION.0, 0);
     }
 }

@@ -14,9 +14,9 @@ use std::{
 use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
-    protocol::{BundleFormat, HostPlatform},
+    protocol::{BundleFormat, HostPlatform, shown_url},
 };
-use nsh_engine::{App, BYTECODE_VERSION, Bundle, Limits, Policy};
+use nsh_engine::{App, BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, Limits, Policy};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
@@ -52,7 +52,11 @@ impl DevSession {
         let container = view.upgrade()?.container.clone();
         let mtm = container.mtm();
         let ui = Rc::new(RefCell::new(DevUi::default()));
-        show_status(&ui, &container, &format!("Connecting to {url}…"));
+        show_status(
+            &ui,
+            &container,
+            &format!("Connecting to {}…", shown_url(&url)),
+        );
         // A test session (`nsh test --target ios`), or a development session
         // `nsh test --attach` may drive: the view keeps the model the agent's
         // steps see, from the first bundle on (the main queue is serial, so
@@ -86,6 +90,7 @@ impl DevSession {
         });
         host.device = device_name(mtm);
         host.bytecode_version = BYTECODE_VERSION.to_owned();
+        host.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
         host.ui_sets = crate::ui_sets()
             .iter()
             .flat_map(nsh_core::element::Registry::sets)
@@ -264,9 +269,12 @@ fn handle(view: &Rc<Inner>, ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             let mut bundle = match format {
                 // SAFETY: compiled for this runtime's bytecode version (the
                 // handshake) by the dev server the developer connected to.
-                BundleFormat::Bytecode => {
-                    unsafe { Bundle::bytecode(bytes) }.with_policy(Policy::development())
-                }
+                BundleFormat::Bytecode => match unsafe { Bundle::compiled(bytes) } {
+                    Ok(bundle) => bundle.with_policy(Policy::development()),
+                    Err(err) => {
+                        return show_error(ui, container, "Invalid bundle", &err.to_string(), true);
+                    }
+                },
                 BundleFormat::Source => match String::from_utf8(bytes) {
                     Ok(code) => Bundle::source(code).with_policy(Policy::development()),
                     Err(_) => {

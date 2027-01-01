@@ -131,6 +131,52 @@ test('a click with no pointer presses the view it lands on; the click of a press
 </script>`), 'passed');
 });
 
+for (const [name, splits, expected] of [
+  ['keeps the runs of its text', false, '10 onMouseEnter,the selection stays,10 onPress'],
+  ['splits the run it is in', true, '10 onMouseEnter,10 onPress'],
+]) {
+  test(`a press with no move before it presses a link whose hover style ${name}`, { skip: !chromium }, async () => {
+    assert.equal(await clicked((module) => `<!doctype html><style>body { margin:0; } #app { width:300px; height:200px; }
+  .plain, .link, .hovered { font:16px/20px monospace; } .hovered { text-decoration:underline; }</style>
+<div id="app"></div>
+<script type="module">
+  import { Player } from '${module}';
+  const { dataset } = document.body;
+  const p = new Player(document.querySelector('#app'), { history: false });
+  p.size = [300, 200];
+  p.wasm = new Proxy({}, { get: () => () => -1 });
+  p.call = (f) => f(p.wasm);
+  p.installInput();
+  p.op_c(['c', 2, 'text']);
+  p.root.append(p.view(2));
+  p.op_f(['f', 2, 0, 0, 300, 20]);
+  const draw = (runs) => p.op_t(['t', 2, 0, 0, 300, 20, runs, ['plain', 'link', 'hovered'], true, null, null, null,
+    [[10, ['onPress', 'onMouseEnter', 'onMouseLeave'], 1]]]);
+  const runs = (style) => [[0, 0, 'before ', 0, 0], [67, 0, 'link', style, 7, [[0, 4, 0]]], [106, 0, ' after', 0, 11]];
+  // A link with no style of its own is in the run of the words around it.
+  draw(${splits} ? [[0, 0, 'before link after', 0, 0, [[7, 11, 0]]]] : runs(1));
+  const words = document.querySelector('.nsh-run').firstChild, link = document.querySelector('.nsh-link');
+  const heard = [];
+  p.event = (id, kind) => {
+    heard.push(id + ' ' + kind);
+    if (kind !== 'onMouseEnter') return;
+    // The core draws the text again before the event returns.
+    getSelection().setBaseAndExtent(words, 1, words, 4);
+    draw(runs(2));
+    if (!${splits}) heard.push('the selection ' + (getSelection().anchorNode === words ? 'stays' : 'is lost'));
+  };
+  // The browser sends the press to the link it found, in the page or not by then.
+  link.addEventListener('pointerdown', () => addEventListener('pointerup', () => { dataset.result = heard.join(); }));
+  const { x, y, width, height } = link.getBoundingClientRect();
+  // Again until it lands: the browser drops what comes before the page's first frame.
+  for (let tries = 0; !dataset.result; tries++) {
+    if (tries % 25 === 0) dataset.click = [x + width / 2, y + height / 2];
+    await new Promise((r) => setTimeout(r, 20));
+  }
+</script>`), expected);
+  });
+}
+
 test('a page of a web view may take the whole screen and write the clipboard, not read it', { skip: !chromium }, async () => {
   assert.equal(await result((module) => `<!doctype html><style>body { margin:0; }</style>
 <div id="app"></div>

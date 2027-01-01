@@ -39,6 +39,14 @@ impl CallbackBox {
     pub(crate) fn echo(text: String) -> String {
         text
     }
+    /// `number` read from the page and given back.
+    pub(crate) fn echo_number(number: f64) -> f64 {
+        number
+    }
+    /// The array `0..count`, made for the page.
+    pub(crate) fn count_to(count: u32) -> Vec<u32> {
+        (0..count).collect()
+    }
     pub(crate) fn clear_kept() {
         let callbacks = KEPT.with(|kept| kept.take());
         drop(callbacks);
@@ -336,10 +344,10 @@ pub(crate) extern "C" fn nsh_browser_test_take_ops() -> u32 {
             Op::Release { id } => {
                 Value::array([Value::string("release").unwrap(), Value::number(id.into())]).unwrap()
             }
-            Op::SetListened { host, listened } => Value::array([
+            Op::SetListened { host, events } => Value::array([
                 Value::string("listened").unwrap(),
                 Value::number(host.into()),
-                Value(if listened { 3 } else { 2 }),
+                Value(if events == 0 { 2 } else { 3 }),
             ])
             .unwrap(),
             Op::SetProp {

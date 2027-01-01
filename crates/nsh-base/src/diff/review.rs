@@ -4,14 +4,14 @@
 //! to change, the split sides scrolling sideways together, and the text
 //! box's width that soft wrap follows.
 
-use std::{ops::Range, time::Duration};
+use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc, time::Duration};
 
 use nsh_core::prelude::*;
 
 use super::{
     DiffHunkBounds, DiffLine, DiffLineRange, DiffSide, DiffViewEvent, DiffVisibleRange,
-    controller::{Dv, line_at, wrap_columns},
-    files,
+    controller::{Dv, State, line_at, wrap_columns},
+    files::{self, Files},
     geometry::Geometry,
     layout::{self, Row},
 };
@@ -228,41 +228,142 @@ pub(crate) fn hunk_bounds(
         .collect()
 }
 
-/// The first change below `y` (a point under it), else the first.
-pub(crate) fn next_of(spans: &[(usize, Points, Points)], y: Points) -> Option<usize> {
-    spans
-        .iter()
-        .find(|(_, top, _)| *top > y + px(1.0))
-        .or(spans.first())
-        .map(|(hunk, ..)| *hunk)
+fn row_hunk(row: &Row) -> Option<usize> {
+    match row {
+        Row::Line { hunk, .. } => *hunk,
+        _ => None,
+    }
 }
 
-/// The last change above `y` (a point over it), else the last.
-pub(crate) fn previous_of(spans: &[(usize, Points, Points)], y: Points) -> Option<usize> {
-    spans
+/// The change of the first of `rows` that has one.
+fn first_hunk(rows: &[Row]) -> Option<usize> {
+    let i = rows.iter().position(|row| row_hunk(row).is_some())?;
+    row_hunk(&rows[i])
+}
+
+/// The change of the last of `rows` that has one. Reads the rows forwards, a
+/// block at a time: memory is slower to read backwards.
+fn last_hunk(rows: &[Row]) -> Option<usize> {
+    rows.rchunks(512)
+        .find(|rows| rows.iter().any(|row| row_hunk(row).is_some()))?
         .iter()
         .rev()
-        .find(|(_, top, _)| *top < y - px(1.0))
-        .or(spans.last())
-        .map(|(hunk, ..)| *hunk)
+        .find_map(row_hunk)
 }
 
-/// The change at `y`, else the first one that starts between `y` and
-/// `y + height`.
-pub(crate) fn current_of(
-    spans: &[(usize, Points, Points)],
-    y: Points,
-    height: Points,
-) -> Option<usize> {
-    spans
+/// Split the rows after the last top at or above `y`. The height tree
+/// accumulates in f64 but `top` rounds to points, so a top just past
+/// `y` can still compare equal to it.
+fn past_top(geometry: &Geometry, y: Points) -> usize {
+    if y < Points::ZERO || geometry.rows() == 0 {
+        return 0;
+    }
+    let mut end = geometry.row_at(y) + 1;
+    while end < geometry.rows() && geometry.top(end) <= y {
+        end += 1;
+    }
+    end
+}
+
+/// The first change starting more than a point below `y`, else the first.
+fn next_of(rows: &[Row], geometry: &Geometry, y: Points) -> Option<usize> {
+    let (before, after) = rows.split_at(past_top(geometry, y + px(1.0)));
+    // A change can have rows on both sides of the cut, even with a
+    // header in between. Only the first row of a change counts.
+    let last = last_hunk(before);
+    after
         .iter()
-        .find(|(_, top, bottom)| *top <= y && y < *bottom)
-        .or_else(|| {
-            spans
-                .iter()
-                .find(|(_, top, _)| *top >= y && *top < y + height)
-        })
-        .map(|(hunk, ..)| *hunk)
+        .filter_map(row_hunk)
+        .find(|&h| Some(h) != last)
+        .or_else(|| last.and_then(|_| first_hunk(before)))
+}
+
+/// The last change starting more than a point above `y`, else the last.
+fn previous_of(rows: &[Row], geometry: &Geometry, y: Points) -> Option<usize> {
+    let limit = y - px(1.0);
+    let mut end = (geometry.row_at(limit) + 1).min(rows.len());
+    while end > 0 && geometry.top(end - 1) >= limit {
+        end -= 1;
+    }
+    let (before, after) = rows.split_at(end);
+    last_hunk(before).or_else(|| last_hunk(after))
+}
+
+/// The change after (`by` 1) or before (`by` -1) change `at` of `count`, or
+/// `at` itself (`by` 0), among those that show; `None` when `at` does not.
+pub(super) fn step_hunk(
+    rows: &[Row],
+    files: &Files,
+    at: usize,
+    by: isize,
+    count: usize,
+) -> Option<usize> {
+    if at >= count {
+        return None;
+    }
+    if !files.any_collapsed() {
+        return Some((at as isize + by).rem_euclid(count as isize) as usize);
+    }
+    // One walk over the rows, which only the changes that show have, costs
+    // less than looking up each collapsed file.
+    let (mut first, mut last, mut found) = (None, None, false);
+    for row in rows {
+        let Some(h) = row_hunk(row) else { continue };
+        if h == at && !found {
+            found = true;
+            if by == 0 {
+                return Some(at);
+            }
+            if by < 0 && last.is_some() {
+                return last;
+            }
+        } else if h > at && found && by > 0 {
+            return Some(h);
+        }
+        first = first.or(Some(h));
+        last = Some(h);
+    }
+    if by > 0 { first } else { last }.filter(|_| found)
+}
+
+/// The change at `y`, else the first one starting in the view.
+fn current_of(rows: &[Row], geometry: &Geometry, y: Points, height: Points) -> Option<usize> {
+    let end = past_top(geometry, y);
+    if end > 0
+        && y < geometry.height()
+        && let Some(h) = row_hunk(&rows[end - 1])
+    {
+        return Some(h);
+    }
+    let i = end + rows[end..].iter().position(|row| row_hunk(row).is_some())?;
+    let h = row_hunk(&rows[i])?;
+    // A row between two parts of the same change is within its span.
+    (geometry.top(i) < y + height || rows[..end].iter().rev().find_map(row_hunk) == Some(h))
+        .then_some(h)
+}
+
+/// Where the rows are ([`Dv::placing`]).
+#[derive(Clone)]
+pub(crate) struct Placing {
+    rev: Signal<u64>,
+    geo: Signal<u64>,
+    st: Rc<RefCell<State>>,
+}
+
+impl Placing {
+    /// The top of row `row`.
+    pub(crate) fn top(&self, row: usize) -> Points {
+        self.rev.get();
+        self.geo.get();
+        self.st.borrow().geometry.top(row)
+    }
+
+    /// The height of row `row`'s lines.
+    pub(crate) fn height(&self, row: usize) -> Points {
+        self.rev.get();
+        self.geo.get();
+        self.st.borrow().geometry.text_height(row)
+    }
 }
 
 impl Dv {
@@ -544,16 +645,17 @@ impl Dv {
 
     /// The top of row `row`.
     pub(crate) fn row_top(&self, row: usize) -> Points {
-        self.rev.get();
-        self.geo.get();
-        self.st.borrow().geometry.top(row)
+        self.placing().top(row)
     }
 
-    /// The height of row `row`'s lines.
-    pub(crate) fn row_height(&self, row: usize) -> Points {
-        self.rev.get();
-        self.geo.get();
-        self.st.borrow().geometry.text_height(row)
+    /// What says where the rows are, for a row to keep: a clone of the
+    /// whole controller costs more than reading it.
+    pub(crate) fn placing(&self) -> Placing {
+        Placing {
+            rev: self.rev,
+            geo: self.geo,
+            st: self.st.clone(),
+        }
     }
 
     /// The height of every row.
@@ -1084,64 +1186,111 @@ impl Dv {
         )
     }
 
-    fn spans(&self) -> Vec<(usize, Points, Points)> {
-        let st = self.st.borrow();
-        hunk_spans(&st.rows, &st.geometry)
-    }
-
-    /// The change after (`by` 1) or before (`by` -1) the last one
-    /// navigated to, while the view is still there.
-    fn nav_from(&self, spans: &[(usize, Points, Points)], by: isize) -> Option<usize> {
+    /// Continue in change order while the view is still where we sent it.
+    fn nav_from(&self, by: isize) -> Option<usize> {
         let nav = self.nav.get()?;
         if nav.inset_top != self.content_inset_untracked().top {
             self.end_nav();
             return None;
         }
-        let at = spans
-            .iter()
-            .position(|(hunk, ..)| Some(*hunk) == nav.hunk())?;
-        let len = spans.len() as isize;
-        Some(spans[(at as isize + by).rem_euclid(len) as usize].0)
+        let at = nav.hunk()?;
+        let st = self.st.borrow();
+        step_hunk(&st.rows, &st.files, at, by, st.model.hunks.len())
     }
 
     pub(crate) fn next_hunk(&self) -> Option<usize> {
-        let spans = self.spans();
-        let hunk = self
-            .nav_from(&spans, 1)
-            .or_else(|| next_of(&spans, self.row_scroll_y()))?;
+        let hunk = self.nav_from(1).or_else(|| {
+            let st = self.st.borrow();
+            next_of(&st.rows, &st.geometry, self.row_scroll_y())
+        })?;
         self.go_to_hunk(hunk);
         Some(hunk)
     }
 
     pub(crate) fn previous_hunk(&self) -> Option<usize> {
-        let spans = self.spans();
-        let hunk = self
-            .nav_from(&spans, -1)
-            .or_else(|| previous_of(&spans, self.row_scroll_y()))?;
+        let hunk = self.nav_from(-1).or_else(|| {
+            let st = self.st.borrow();
+            previous_of(&st.rows, &st.geometry, self.row_scroll_y())
+        })?;
         self.go_to_hunk(hunk);
         Some(hunk)
     }
 
     pub(crate) fn current_hunk(&self) -> Option<usize> {
-        let spans = self.spans();
-        self.nav_from(&spans, 0).or_else(|| {
-            let height = self.viewport.get_untracked().height;
-            current_of(&spans, self.row_scroll_y(), height)
+        self.nav_from(0).or_else(|| {
+            let st = self.st.borrow();
+            current_of(
+                &st.rows,
+                &st.geometry,
+                self.row_scroll_y(),
+                self.viewport.get_untracked().height,
+            )
         })
     }
 
-    /// A split side scrolled sideways to `x`: the other follows.
-    pub(crate) fn side_scrolled(&self, side: DiffSide, x: Points) {
-        if !self.st.borrow().split || (x - self.hscroll_x.get()).abs() < px(0.5) {
+    /// Tells `side` to scroll horizontally to `x` and records it in
+    /// `hscroll_told` so a late report does not pull the other side back.
+    pub(crate) fn scroll_hscroll(&self, side: DiffSide, x: Points) {
+        record_hscroll_told(&mut self.hscroll_told.borrow_mut()[side as usize], x);
+        self.hscroll[side as usize].scroll_to(point(x, px(0.0)), false);
+    }
+
+    /// The text scrolled sideways to `x`: with sides (split), the other
+    /// than `side` follows.
+    pub(crate) fn side_scrolled(&self, side: Option<DiffSide>, x: Points) {
+        if self.st.borrow().split != side.is_some() {
             return;
         }
-        self.hscroll_x.set(x);
-        let follower = match side {
-            DiffSide::Old => self.hscroll[1],
-            DiffSide::New => self.hscroll[0],
-        };
-        follower.scroll_to(point(x, px(0.0)), false);
+        let mut cur = self.hscroll_x.get();
+        let follower = apply_hscroll(&mut cur, &mut self.hscroll_told.borrow_mut(), side, x);
+        self.hscroll_x.set(cur);
+        if let Some(follower) = follower {
+            self.hscroll[follower as usize].scroll_to(point(x, px(0.0)), false);
+        }
     }
+}
+
+fn record_hscroll_told(told: &mut VecDeque<Points>, x: Points) {
+    // One held at its end reports none of them.
+    if told.len() == 16 {
+        told.pop_front();
+    }
+    told.push_back(x);
+}
+
+/// Applies a sideways scroll report `x` from `side` (`None` in unified layout),
+/// returning the follower side to scroll to `x` if the other side must follow.
+fn apply_hscroll(
+    hscroll_x: &mut Points,
+    hscroll_told: &mut [VecDeque<Points>; 2],
+    side: Option<DiffSide>,
+    x: Points,
+) -> Option<DiffSide> {
+    let there = |at: Points| (x - at).abs() < px(0.5);
+    // Where it followed the other, which may be further on by now: that
+    // one would be pulled back.
+    if let Some(side) = side {
+        let told = &mut hscroll_told[side as usize];
+        if let Some(at) = told.iter().position(|&at| there(at)) {
+            told.drain(..=at);
+            return None;
+        }
+        // Any earlier target that was never reported (for example, a bounce
+        // back to 0 while the follower was already at 0) is stale once this
+        // side reports a real offset of its own.
+        told.clear();
+    }
+    if there(*hscroll_x) {
+        return None;
+    }
+    *hscroll_x = x;
+    let side = side?;
+    let follower = match side {
+        DiffSide::Old => DiffSide::New,
+        DiffSide::New => DiffSide::Old,
+    };
+    record_hscroll_told(&mut hscroll_told[follower as usize], x);
+    Some(follower)
 }
 
 #[cfg(test)]
@@ -1267,27 +1416,65 @@ mod tests {
 
     #[test]
     fn navigation_moves_from_the_top_of_the_view() {
-        let spans = vec![(0, px(10.0), px(50.0)), (1, px(70.0), px(80.0))];
-        assert_eq!(next_of(&spans, px(0.0)), Some(0));
+        let rows = rows();
+        let geometry = Geometry::new(&[1, 1, 3, 1, 1, 1], &[], px(10.0));
+        assert_eq!(next_of(&rows, &geometry, px(0.0)), Some(0));
         // At a change's top, the next is the one after it.
-        assert_eq!(next_of(&spans, px(10.0)), Some(1));
+        assert_eq!(next_of(&rows, &geometry, px(10.0)), Some(1));
         // After the last, the first.
-        assert_eq!(next_of(&spans, px(70.0)), Some(0));
-        assert_eq!(previous_of(&spans, px(70.0)), Some(0));
-        assert_eq!(previous_of(&spans, px(100.0)), Some(1));
+        assert_eq!(next_of(&rows, &geometry, px(70.0)), Some(0));
+        assert_eq!(previous_of(&rows, &geometry, px(70.0)), Some(0));
+        assert_eq!(previous_of(&rows, &geometry, px(100.0)), Some(1));
         // Before the first, the last.
-        assert_eq!(previous_of(&spans, px(10.0)), Some(1));
-        assert_eq!(next_of(&[], px(0.0)), None);
-        assert_eq!(previous_of(&[], px(0.0)), None);
+        assert_eq!(previous_of(&rows, &geometry, px(10.0)), Some(1));
+        assert_eq!(next_of(&[], &Geometry::default(), px(0.0)), None);
+        assert_eq!(previous_of(&[], &Geometry::default(), px(0.0)), None);
     }
 
     #[test]
     fn the_current_change_is_at_the_top_or_in_view() {
-        let spans = vec![(0, px(10.0), px(50.0)), (1, px(70.0), px(80.0))];
-        assert_eq!(current_of(&spans, px(20.0), px(100.0)), Some(0));
-        assert_eq!(current_of(&spans, px(55.0), px(100.0)), Some(1));
-        assert_eq!(current_of(&spans, px(0.0), px(5.0)), None);
-        assert_eq!(current_of(&spans, px(90.0), px(100.0)), None);
+        let rows = rows();
+        let geometry = Geometry::new(&[1, 1, 3, 1, 1, 1], &[], px(10.0));
+        assert_eq!(current_of(&rows, &geometry, px(20.0), px(100.0)), Some(0));
+        assert_eq!(current_of(&rows, &geometry, px(55.0), px(100.0)), Some(1));
+        assert_eq!(current_of(&rows, &geometry, px(0.0), px(5.0)), None);
+        assert_eq!(current_of(&rows, &geometry, px(90.0), px(100.0)), None);
+    }
+
+    #[test]
+    fn navigation_agrees_with_the_bounds_across_gaps_and_wraps() {
+        let mut rows = rows();
+        rows.insert(2, Row::File { file: 1 });
+        for wraps in [1, 4] {
+            let mut geometry = Geometry::new(&[1, wraps, 1, 2, 1, 1, 1], &[], px(17.1));
+            geometry.set_extra(1, px(11.3));
+            let spans = hunk_spans(&rows, &geometry);
+            for row in 0..=rows.len() {
+                for offset in [-1.1, -1., -0.1, 0., 0.1, 1., 1.1] {
+                    let y = geometry.top(row) + px(offset);
+                    let next = spans
+                        .iter()
+                        .find(|(_, top, _)| *top > y + px(1.))
+                        .or(spans.first());
+                    let prev = spans
+                        .iter()
+                        .rev()
+                        .find(|(_, top, _)| *top < y - px(1.))
+                        .or(spans.last());
+                    assert_eq!(next_of(&rows, &geometry, y), next.map(|s| s.0));
+                    assert_eq!(previous_of(&rows, &geometry, y), prev.map(|s| s.0));
+                    for height in [px(0.), px(1.), px(80.)] {
+                        let current = spans.iter().find(|(_, top, bottom)| {
+                            *top <= y && y < *bottom || *top >= y && *top < y + height
+                        });
+                        assert_eq!(
+                            current_of(&rows, &geometry, y, height),
+                            current.map(|s| s.0)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1306,5 +1493,45 @@ mod tests {
         // Not laid out, or no rows.
         assert_eq!(rows_in_view(&geometry, px(0.0), px(0.0)), 0..0);
         assert_eq!(rows_in_view(&Geometry::default(), px(0.0), px(100.0)), 0..0);
+    }
+
+    #[test]
+    fn unreported_follower_targets_are_cleared_before_a_later_scroll_back() {
+        let mut x = px(0.0);
+        let mut told = [VecDeque::new(), VecDeque::new()];
+
+        // Old bounces past its start and back to 0 while New is already at 0
+        // and never reports either target.
+        assert_eq!(
+            apply_hscroll(&mut x, &mut told, Some(DiffSide::Old), px(-10.0)),
+            Some(DiffSide::New)
+        );
+        assert_eq!(
+            apply_hscroll(&mut x, &mut told, Some(DiffSide::Old), px(0.0)),
+            Some(DiffSide::New)
+        );
+        assert_eq!(told[DiffSide::New as usize], [px(-10.0), px(0.0)]);
+
+        // User scrolls New to 30: not in `told`, so stale targets clear and
+        // Old follows.
+        assert_eq!(
+            apply_hscroll(&mut x, &mut told, Some(DiffSide::New), px(30.0)),
+            Some(DiffSide::Old)
+        );
+        assert_eq!(x, px(30.0));
+        assert!(told[DiffSide::New as usize].is_empty());
+
+        // Old acknowledges 30 (ignored).
+        assert_eq!(
+            apply_hscroll(&mut x, &mut told, Some(DiffSide::Old), px(30.0)),
+            None
+        );
+
+        // User scrolls New back to 0: must not be swallowed by the stale 0.
+        assert_eq!(
+            apply_hscroll(&mut x, &mut told, Some(DiffSide::New), px(0.0)),
+            Some(DiffSide::Old)
+        );
+        assert_eq!(x, px(0.0));
     }
 }

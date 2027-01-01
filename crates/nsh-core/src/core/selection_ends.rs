@@ -766,6 +766,7 @@ mod tests {
     use super::*;
     use crate::{
         EventKind, StyleValue, TextLayout,
+        core::tests::any_engine::AnyEngine,
         geometry::{Size, px},
         ops::{Op, Tag},
         selection::end_fields,
@@ -799,7 +800,12 @@ mod tests {
         1000 + section * 10 + n
     }
 
-    fn create(c: &mut Core<Fixed>, parent: NodeId, id: NodeId, style: &[(&str, StyleValue<'_>)]) {
+    fn create(
+        c: &mut Core<AnyEngine>,
+        parent: NodeId,
+        id: NodeId,
+        style: &[(&str, StyleValue<'_>)],
+    ) {
         let tag = match id {
             SCROLL => Tag::Scroll,
             900.. => Tag::Text,
@@ -810,7 +816,7 @@ mod tests {
         insert(c, parent, id);
     }
 
-    fn restyle(c: &mut Core<Fixed>, id: NodeId, style: &[(&str, StyleValue<'_>)]) {
+    fn restyle(c: &mut Core<AnyEngine>, id: NodeId, style: &[(&str, StyleValue<'_>)]) {
         let mut own = Box::<Style>::default();
         let mut patch = StylePatch::default();
         for &(key, value) in style {
@@ -820,7 +826,7 @@ mod tests {
         c.apply(Op::SetStyle { id, style, patch }).unwrap();
     }
 
-    fn insert(c: &mut Core<Fixed>, parent: NodeId, child: NodeId) {
+    fn insert(c: &mut Core<AnyEngine>, parent: NodeId, child: NodeId) {
         let before = None;
         c.apply(Op::Insert {
             parent,
@@ -835,7 +841,7 @@ mod tests {
         10_000 + id
     }
 
-    fn create_text(c: &mut Core<Fixed>, parent: NodeId, id: NodeId) {
+    fn create_text(c: &mut Core<AnyEngine>, parent: NodeId, id: NodeId) {
         create(c, parent, id, &[]);
         let text = format!("text {id}");
         let own = characters(id);
@@ -847,8 +853,8 @@ mod tests {
     /// down, up or in a row, among children that are hidden. With `mixed`,
     /// some sections wrap up or have a child with no height, and the last
     /// child shows above all others.
-    fn page(direction: &str, mixed: bool) -> Core<Fixed> {
-        let mut c = Core::new(Fixed, Size::new(px(400.0), px(300.0)));
+    fn page(direction: &str, mixed: bool) -> Core<AnyEngine> {
+        let mut c = Core::any(Fixed, Size::new(px(400.0), px(300.0)));
         create(&mut c, ROOT, HEADER, &[]);
         create_text(&mut c, HEADER, 900);
         create(
@@ -911,7 +917,7 @@ mod tests {
         c
     }
 
-    fn scroll_to(c: &mut Core<Fixed>, y: f32) {
+    fn scroll_to(c: &mut Core<AnyEngine>, y: f32) {
         c.set_scroll_offset(SCROLL, point(px(0.0), px(y)), 0);
         let _ = c.commit();
     }
@@ -971,7 +977,7 @@ mod tests {
         let number = StyleValue::Number;
         let absolute = ("position", StyleValue::Str("absolute"));
         for shape in ["wrap", "label", "badge", "divider", "reverse", "placed"] {
-            let mut c = Core::new(Fixed, Size::new(px(400.0), px(300.0)));
+            let mut c = Core::any(Fixed, Size::new(px(400.0), px(300.0)));
             create(&mut c, ROOT, SCROLL, &[("height", number(200.0))]);
             let direction = match shape {
                 "wrap" => "row",
@@ -1014,7 +1020,7 @@ mod tests {
             let _ = c.commit();
             let area = c.key(SCROLL).unwrap();
             let parent = c.key(4).unwrap();
-            let small = |c: &Core<Fixed>, shape: &str| {
+            let small = |c: &Core<AnyEngine>, shape: &str| {
                 let listed = list_texts(&Nodes(c), &area);
                 let made = |i: usize| c.nodes[listed[i].view as usize].created;
                 let three = |&i: &usize| made(i) && made(i + 1) && made(i + 2);
@@ -1030,7 +1036,7 @@ mod tests {
                 });
                 assert_eq!(texts, 3, "{shape}");
             };
-            let kept = |c: &Core<Fixed>| {
+            let kept = |c: &Core<AnyEngine>| {
                 let orders = c.child_orders.borrow();
                 orders.kept.iter().any(|(key, _)| *key == parent)
             };
@@ -1075,12 +1081,12 @@ mod tests {
                 create(&mut c, 4, 702, &style("flex"));
                 let _ = c.commit();
                 let key = c.key(702).unwrap();
-                let frame = |c: &Core<Fixed>| {
+                let frame = |c: &Core<AnyEngine>| {
                     let frame = c.nodes[key as usize].frame;
                     (frame.top(), frame.bottom())
                 };
                 let at = frame(&c);
-                let listed = |c: &Core<Fixed>| match c.child_order(parent) {
+                let listed = |c: &Core<AnyEngine>| match c.child_order(parent) {
                     ChildOrder::Sorted(keys) => keys.contains(&key),
                     order => panic!("{order:?}"),
                 };
@@ -1105,7 +1111,7 @@ mod tests {
 
     /// What a platform reports with everything selected: the ends of what is
     /// mounted now.
-    fn report(c: &mut Core<Fixed>, ends: [NodeId; 2]) -> (EventPayload, bool) {
+    fn report(c: &mut Core<AnyEngine>, ends: [NodeId; 2]) -> (EventPayload, bool) {
         let mut fields = vec![
             ("text", PayloadValue::Str("mounted".into())),
             ("start", PayloadValue::Number(7.0)),
@@ -1173,7 +1179,7 @@ mod tests {
         assert!(!told);
         let whole = text(&payload);
         assert_eq!(whole.matches("text").count(), 3 * SECTIONS as usize);
-        let made = |c: &Core<Fixed>| {
+        let made = |c: &Core<AnyEngine>| {
             let whole = c.whole_selection.as_ref().unwrap();
             (whole.stale, whole.text.as_ptr())
         };

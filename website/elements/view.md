@@ -95,7 +95,7 @@ set (`flexDirection: "column"`, `flex-col`, `.flex_col()`). A view that sets no 
 `View` has one prop of its own, `selectable` (`.selectable(true)` in Rust): the texts inside the view select together, as one selection ([Text selection](./text-selection.md)). The rest are the [common props](./index.md#common-props): its styles (`style`, `class`,
 `classList`; the `Styled` methods in Rust), `disabled`, the press props (`onPress`, `onLongPress`, `onPressDown`,
 `onPressUp`, `delayLongPress`, `hitSlop`), the state styles (`activeStyle`, `hoverStyle`,
-`focusStyle`, `disabledStyle`, `checkedStyle`), `onMouseEnter` / `onMouseMove` / `onMouseLeave`, `onWheel`, `onPinch`, `onMouseUp`, `onAuxClick`, `onContextMenu`,
+`focusStyle`, `disabledStyle`, `checkedStyle`), `onMouseEnter` / `onMouseMove` / `onMouseLeave`, `onWheel`, `onPinch`, `onMouseDown` / `onMouseUp`, `onAuxClick`, `onContextMenu`,
 `onFileDragEnter` / `onFileDragLeave` / `onFileDrop`, the drag and drop props inside the app (`dragValue`, `dragPreview`, `canDrop` and their events, [Drag and drop](./drag-and-drop.md)), `focusable`, `captureKeys`, `onKeyDown` / `onKeyUp`, `onLayout`, `ref`, `nativeID`, `testID`, the page's
 markup on the web (`web={{ element }}`), the
 gesture props (`pan`, `pinch`, `rotation` and their events), the touch and responder props, the accessibility props
@@ -177,7 +177,8 @@ view()
 | `onMouseMove` | `.on_mouse_move` | `MouseEvent` | The mouse moved over the view (or a view inside it), with or without a button down, or a modifier key was pressed or released while it rests there with none down: `position`, `pagePosition` (`Point`s), `modifiers` and `pressedButton` (`"left"`, `"right"`, `"middle"`, `"back"`, `"forward"` or `null`); at most once a frame. |
 | `onWheel` | `.on_wheel` | `WheelEvent` | A mouse wheel or touchpad scrolled over the view (or a view inside it): `position`, `pagePosition`, `delta`, `deltaMode` (`"lines"` or `"points"`) and `modifiers`; a listener nearer than the scroll views under the pointer takes the wheel ([wheel](./index.md#wheel)). |
 | `onPinch` | `.on_pinch` | `PinchEvent` | A touchpad pinched over the view (or a view inside it): `position`, `pagePosition`, `delta` (the change of scale since the last event), `phase` (`"start"`, `"move"`, `"end"`) and `modifiers`; macOS, Linux, the GPUI backend and Safari, from the start of a pinch to its end ([touchpad pinches](./index.md#wheel)). |
-| `onMouseUp` | `.on_mouse_up` | `MouseEvent` | A mouse button was released over the view (or a view inside it): `button`, `position`, `pagePosition` and `modifiers`; desktops, the terminal and the web, never iOS or Android. A release outside the view is not reported (no pointer capture). |
+| `onMouseDown` | `.on_mouse_down` | `MouseEvent` | A mouse button went down over the view (or a view inside it); the view then hears that button's `onMouseUp` wherever it is released. Desktops, the terminal and the web, never iOS or Android. |
+| `onMouseUp` | `.on_mouse_up` | `MouseEvent` | A mouse button was released over the view (or a view inside it): `button`, `position`, `pagePosition` and `modifiers`; desktops, the terminal and the web, never iOS or Android. A release outside the view is reported only after the view's `onMouseDown`. |
 | `onAuxClick` | `.on_aux_click` | `AuxClickEvent` | A non-primary mouse button was pressed and released within 10 points without an existing action taking either transition: `button` (with `nativeButton` when `"other"`), `position`, `pagePosition` and `modifiers`; dispatched after `onMouseUp` from the nearest live shared ancestor ([auxiliary clicks](./index.md#auxiliary-clicks)). Desktops, the terminal and the web, never iOS or Android. |
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | A context menu was asked for over the view: the secondary button, the keyboard in the browser or a screen reader on macOS and Windows ([context menus](./index.md#context-menus)). |
 | `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }` (`FileDragEvent`) | A drag of local files or web links entered the active destination with its offered files, types and links. |
@@ -186,7 +187,7 @@ view()
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition?, modifiers }` (`FileDropEvent`) | Local files, directories or web links were dropped on the destination (desktops, iOS, Android and the Web). |
 | `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`; `onDragOver`: `{ value, x, y, width, height }` (`DragEvent`) | A drag the destination takes came over it / moved over it, with the pointer in it / left it. |
 | `onDrop` | `.on_drop` | `{ value, x, y, width, height }` (`DragEvent`) | A drag inside the app was let go over the view; listening makes it a drop destination. |
-| `onLayout` | `.on_layout` | `{ bounds }` (`Bounds<Points>`) | The frame relative to the parent changed. |
+| `onLayout` | `.on_layout` | `{ bounds }` (`Bounds<Points>`) | The frame relative to the parent changed. At a fractional display scale the size can change by one device pixel when only the position did. A listener that keeps bringing its own view back to the same frames is stopped after about 4,000 rounds of layout, with a warning. |
 | `onPanStart` / `onPanEnd` | `.on_pan_start` / `.on_pan_end` | `PanEvent` | A drag bound with `pan` started / ended; `cancelled` is true when the system cancels it. |
 | `onPinchStart` / `onPinchEnd` | `.on_pinch_start` / `.on_pinch_end` | `{ scale, velocity }` | A pinch bound with `pinch` started / ended. |
 | `onRotationStart` / `onRotationEnd` | `.on_rotation_start` / `.on_rotation_end` | `{ rotation, velocity }` | A rotation bound with `rotation` started / ended. |
@@ -231,12 +232,9 @@ named after the file next to it, or `image-<n>` when there is none. Readable fil
 picture next to it, the drag drops its `uris` as above. A drag that promises files drops those files instead of its
 pictures.
 
-On Win32, a drag that carries a picture as image data (`PNG`, `image/png`, `JPEG`, `image/jpeg`, `image/gif`,
-`image/webp`, `CF_DIBV5` or `CF_DIB`) is taken too, either alone or beside an unreadable local file path.
-`onFileDragEnter` gives `uris: []` with the picture's MIME type without reading its bytes, and `onFileDrop` gives
-`uris: []` and the image in `files`, with `pagePosition`. Encoded images keep their type except BMP and TIFF, which
-become PNG; `CF_DIBV5` and `CF_DIB` become PNG as well. The image is named after the unreadable file next to it, or
-`image-1.<ext>` when there is none. When a drag carries readable local files, it drops their `uris` as above.
+On Win32, Native Shell accepts promised virtual files (`FileGroupDescriptorW` or `FileGroupDescriptor` with `FileContents`), such as mail attachments or entries dragged from an archive. Because these files are read only on release, `onFileDragEnter` gives empty `uris` and `mimeTypes` (when a browser link drag attaches only a `.url` shortcut promise alongside its web link, Native Shell skips that shortcut promise so the drag still arrives in `links`). `onFileDrop` reads promised file contents synchronously on the UI thread during the drop — so slow on-demand sources block the window while reading — and delivers `uris: []`, the files in `files` (each with `file`, `name`, `type`, `size` and `status`), `mimeTypes`, `pagePosition` and `modifiers`. Directory entries are skipped, and a total limit of 512 MiB applies across a drop: files exceeding the remaining budget report `status: "tooLarge"` without reading their bytes.
+
+On Win32, Native Shell also accepts pictures dragged as image data (`PNG`, `image/png`, `JPEG`, `image/jpeg`, `image/gif`, `image/webp`, `CF_DIBV5` or `CF_DIB`), either alone or beside an unreadable local file path. `onFileDragEnter` gives `uris: []` with the picture's MIME type without reading its bytes, and `onFileDrop` gives `uris: []` and the image in `files`, with `pagePosition`. Encoded images keep their type except BMP and TIFF, which become PNG. `CF_DIBV5` and `CF_DIB` become PNG as well. The image is named after the unreadable file next to it, or `image-1.<ext>` when there is none. Readable local files take precedence over promised files and image data, and promised files take precedence over image data.
 
 On iOS (and iPadOS), a view with `onFileDrop` takes the files of a drag, such as images and documents dragged from Photos,
 Files, Safari or the app's own web views. The closest view
@@ -263,10 +261,12 @@ absolute `http:` and `https:` URLs with a host qualify as links. Native Shell ig
 image data) and a URL, it arrives as that file only. Separate items in the same drag each arrive in their own field, in
 the drag's order. macOS (AppKit), Linux (GTK), Windows (Win32) and the Web deliver links (`links` is empty on iOS,
 Android and the GPUI backend for now). On Win32, local `file:` links dragged from a browser arrive in `uris` alongside
-`CF_HDROP` drops, and pictures dragged as image data arrive in `files`. On Linux, an image dragged out of a browser
-arrives as its link; on Windows, an image offered only as promised file contents arrives as its link. On
-the Web and Windows, a drag carrying files delivers files only. Browsers also withhold drag data until the drop, so
+`CF_HDROP` drops. Promised virtual files and pictures dragged as image data arrive in `files`. On Linux, an image
+dragged out of a browser arrives as its link. On the Web and Windows, a drag carrying files delivers files only. Browsers also withhold drag data until the drop, so
 `onFileDragEnter` reports an empty `links` array on the Web.
+
+On Windows, an alert or action sheet blocks drops in the window that shows it. If a drag is already over
+a destination there, it receives `onFileDragLeave`. Other windows can still accept drops.
 
 `onFileDragOver` tells where the drag is in the destination (`position`) and which modifier keys are held
 (`modifiers`), as it comes, moves, or a key goes down or up while it rests. `onFileDrop` has the keys held at the

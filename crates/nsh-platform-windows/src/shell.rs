@@ -73,6 +73,8 @@ pub(crate) struct Attrs {
     /// It shows in screen captures and recordings.
     pub(crate) capture: bool,
     pub(crate) progress: Option<WindowProgress>,
+    /// Its own color scheme (`colorScheme`); `None`: the app's.
+    pub(crate) color_scheme: Option<nsh_core::platform::ColorScheme>,
 }
 
 impl Default for Attrs {
@@ -103,6 +105,7 @@ impl Default for Attrs {
             shadow: true,
             capture: true,
             progress: None,
+            color_scheme: None,
         };
         attrs.merge(&WindowAttributes::for_kind(WindowKind::Normal));
         attrs
@@ -148,7 +151,8 @@ impl Attrs {
             backdrop,
             shadow,
             capture,
-            progress
+            progress,
+            color_scheme
         );
         if let Some(pointer) = diff.pointer_events {
             self.click_through = pointer == WindowPointerEvents::None;
@@ -722,8 +726,16 @@ pub(crate) fn apply(surface: &Surface, hwnd: HWND, diff: &WindowAttributes) {
         shell.set(after);
     }
     if let Some(title) = &diff.title {
-        // SAFETY: a plain call with a NUL-terminated string.
-        let _ = unsafe { SetWindowTextW(hwnd, &windows::core::HSTRING::from(title.as_str())) };
+        if hwnd == surface.hwnd() {
+            *surface.title.borrow_mut() = title.clone();
+        }
+        if hwnd != surface.hwnd() || !surface.hidden_host.get() {
+            // SAFETY: a plain call with a NUL-terminated string.
+            let _ = unsafe { SetWindowTextW(hwnd, &windows::core::HSTRING::from(title.as_str())) };
+        }
+    }
+    if hwnd == surface.hwnd() && surface.hidden_host.get() {
+        return;
     }
     sync(surface, hwnd, Some(before), after);
 }
@@ -778,8 +790,13 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
             surface.invalidate();
         }
     }
-    if before.is_none() {
+    if changed(&|b| b.color_scheme != after.color_scheme) {
         set_color_scheme(surface, hwnd, Appearance::System);
+        if before.is_some() {
+            // Its background, its caption's buttons and menu bar, and its
+            // popups follow ([`dark`]); its views the core styles again.
+            crate::app_window::scheme_changed(surface, hwnd);
+        }
     }
     if changed(&|b| b.progress != after.progress) && (before.is_some() || after.progress.is_some())
     {
@@ -1040,7 +1057,7 @@ pub(crate) fn set_color_scheme(surface: &Surface, hwnd: HWND, scheme: Appearance
     let dark = match scheme {
         Appearance::Dark => true,
         Appearance::Light => false,
-        _ => crate::system::dark(surface),
+        _ => dark(surface, hwnd),
     };
     if crate::window::set_dark_title_bar(hwnd, dark) {
         refresh_backdrop(hwnd);
@@ -1098,8 +1115,18 @@ fn backdrop_refresh(backdrop: Backdrop) -> Vec<i32> {
 }
 
 /// Draws window `hwnd` (its caption buttons) dark: the app's scheme.
-pub(crate) fn dark(surface: &Surface, _hwnd: HWND) -> bool {
-    crate::system::dark(surface)
+pub(crate) fn dark(surface: &Surface, hwnd: HWND) -> bool {
+    match own_scheme(surface, hwnd) {
+        Some(scheme) => scheme == nsh_core::platform::ColorScheme::Dark,
+        None => crate::system::dark(surface),
+    }
+}
+
+/// The color scheme of its own of window `hwnd` (`colorScheme`), or of the
+/// window an overlay's popup window `hwnd` belongs to.
+fn own_scheme(surface: &Surface, hwnd: HWND) -> Option<nsh_core::platform::ColorScheme> {
+    let of = |hwnd: HWND| crate::window::shell(hwnd).and_then(|s| s.attrs().color_scheme);
+    of(hwnd).or_else(|| crate::popup::host_of(surface, hwnd).and_then(of))
 }
 
 /// The progress on the window's taskbar button.
@@ -1335,7 +1362,10 @@ pub(crate) fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option
     let bottom_extra = b.max(0);
     let (_, mt, _, mb) = crate::window_state::margins(hwnd, rect);
     let attrs = crate::window::shell(hwnd).map(|s| s.attrs());
-    let work = crate::window_state::resize_area_of(hwnd);
+    let keep_size = crate::window::surface_of(hwnd).is_some_and(|s| s.keep_size.get());
+    let work = (!keep_size)
+        .then(|| crate::window_state::resize_area_of(hwnd))
+        .flatten();
     let next = clamp_content_resize_frame(
         rect,
         (

@@ -26,12 +26,16 @@
     "periodSpace": " ",
     "hourSuffix": "",
     "numeric": [["year", "-"], ["month", "-"], ["day", ""]],
+    "padDay": true,
+    "padMonth": true,
+    "shortDayMonth": true,
     "shortYear2digit": false,
     "text": [["day", " "], ["month", " "], ["year", ""]],
     "textLong": null,
     "weekdayFirst": true,
     "weekdaySep": ", ",
     "dateTimeSep": " ",
+    "dateTimeAt": " kl. ",
     "names": {
       "months": [
         "januari",
@@ -221,5 +225,6 @@
       "quarter": {"past": {"other": "−{0} kv"}, "future": {"other": "+{0} kv."}, "relative": {"0": "detta kv.", "1": "nästa kv.", "-1": "förra kv."}},
       "year": {"past": {"other": "−{0} år"}, "future": {"other": "+{0} år"}, "relative": {"0": "i år", "1": "nästa år", "-1": "förra året"}}
     }
-  }
+  },
+  "regions": {"FI": {"dates": {"padDay": false, "padMonth": false}}}
 }

@@ -341,10 +341,10 @@ pub(crate) struct AppConfig {
     /// drops a value they would refuse.
     pub(crate) data_dir: Option<String>,
     /// The directory of the packaged app's log files (`"logDir":
-    /// "${homeDir}/.myapp/logs/ui"`), in place of `logs` in its data
-    /// directory. Spelled and checked like [`Self::data_dir`]; written into
-    /// `app.json` for the desktop release runners, and [`read_config`] drops
-    /// a value they would refuse.
+    /// "${homeDir}/.myapp/logs/ui"`), in place of
+    /// [`nsh_engine::logging::log_directory`]'s default. Spelled and checked
+    /// like [`Self::data_dir`]; written into `app.json` for the desktop
+    /// release runners, and [`read_config`] drops a value they would refuse.
     pub(crate) log_dir: Option<String>,
     /// Gives the app's address (`UrlScheme.setUrl`) to the system on iOS
     /// and macOS (`"handoff": true`), so Handoff continues it on the user's
@@ -355,9 +355,10 @@ pub(crate) struct AppConfig {
     pub(crate) handoff: bool,
     /// Native features a package always includes (`"features": ["plot"]`),
     /// which nothing in the bundle shows it uses: what its Rust code or a
-    /// computed import needs (`native_features`).
+    /// computed import needs (`native_features`). An object also leaves
+    /// `highlight` and `math` out (`{ "plot": true, "math": false }`).
     #[serde(default)]
-    pub(crate) features: Vec<String>,
+    pub(crate) features: crate::native_features::AppFeatures,
     /// The file types the app opens (`"fileTypes"`: `[{ "name": "Video",
     /// "extensions": ["mp4"] }]`), which packages declare to the system;
     /// the app hears the files through `Application.on("openFiles", ...)`
@@ -1753,13 +1754,10 @@ impl AppConfig {
             return Ok(None);
         };
         let image = render_svg_icon(source)?;
-        fs::create_dir_all(dir)?;
         let path = dir.join(format!("icon-{}.png", format!("{target:?}").to_lowercase()));
-        let mut file =
-            fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
-        image
-            .write_to(&mut file, image::ImageFormat::Png)
-            .with_context(|| format!("write {}", path.display()))?;
+        crate::output_dir::write_with(dir, &path, |file| {
+            Ok(image.write_to(file, image::ImageFormat::Png)?)
+        })?;
         Ok(Some(path))
     }
 
@@ -1868,6 +1866,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         ignored.push(format!("tui.pointsPerCell: {e}"));
         config.tui.points_per_cell = None;
     }
+    config.features.check(&mut ignored);
     let (schemes, schemes_ignored) =
         nsh_core::url_scheme::schemes_from_json_lenient(&serde_json::json!(config.schemes));
     config.schemes = schemes;
@@ -2521,7 +2520,7 @@ fn trimmed_runner(entry: &Path, target: PackageTarget) -> bool {
     }
 }
 
-struct PackageIconPng(PathBuf);
+pub(crate) struct PackageIconPng(PathBuf);
 
 impl Drop for PackageIconPng {
     fn drop(&mut self) {
@@ -2570,10 +2569,161 @@ fn render_package_svg(bytes: &[u8]) -> anyhow::Result<image::RgbaImage> {
     Ok(canvas)
 }
 
-/// Checks the selected target's icon and rasterizes SVGs. Existing PNGs
-/// go to their original packagers, as Android's adaptive layers do, SVGs
-/// included.
-fn prepare_package_icon(
+fn ios_transparent_icon_error(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}: iOS app icons cannot have transparent pixels (App Store Connect rejects them with ITMS-90717); fill the background or set an opaque `icon.ios` (or `.icon`) in nsh.json",
+        path.display()
+    )
+}
+
+/// Checks that an RGBA iOS icon has no transparent pixels and strips its
+/// unused alpha channel.
+fn opaque_ios_rgba_icon(image: image::RgbaImage, path: &Path) -> anyhow::Result<image::RgbImage> {
+    if image.pixels().any(|p| p[3] != u8::MAX) {
+        return Err(ios_transparent_icon_error(path));
+    }
+    Ok(image::DynamicImage::ImageRgba8(image).into_rgb8())
+}
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Copies raw PNG color-space ancillary chunks (`iCCP`, `sRGB`, `gAMA`,
+/// `cHRM`, `cICP`) from before the first `IDAT` chunk so stripping an unused
+/// alpha channel preserves the source image's colorimetry verbatim.
+fn extract_png_color_chunks(bytes: &[u8]) -> Vec<u8> {
+    const COLOR_CHUNKS: [[u8; 4]; 5] = [*b"iCCP", *b"sRGB", *b"gAMA", *b"cHRM", *b"cICP"];
+
+    let mut kept = Vec::new();
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return kept;
+    }
+    let mut pos = PNG_SIGNATURE.len();
+    while let Some(header) = bytes.get(pos..pos + 8) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let kind = [header[4], header[5], header[6], header[7]];
+        let Some(end) = pos.checked_add(12).and_then(|n| n.checked_add(len)) else {
+            break;
+        };
+        let Some(chunk) = bytes.get(pos..end) else {
+            break;
+        };
+        if kind == *b"IDAT" || kind == *b"IEND" {
+            break;
+        }
+        if COLOR_CHUNKS.contains(&kind) {
+            kept.extend_from_slice(chunk);
+        }
+        pos = end;
+    }
+    kept
+}
+
+/// Checks that an iOS app icon PNG has no transparent pixels and, if it
+/// carries an unused alpha channel, returns the opaque pixels with the alpha
+/// channel removed (plus any raw PNG color-space chunks) so `actool` receives
+/// an alpha-free PNG accepted by App Store Connect (ITMS-90717). Returns
+/// `None` when the file already has no alpha channel and can be copied
+/// verbatim.
+fn prepare_opaque_ios_png(path: &Path) -> anyhow::Result<Option<(image::DynamicImage, Vec<u8>)>> {
+    use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader};
+
+    let read = || format!("read {}", path.display());
+    let file = fs::File::open(path).with_context(read)?;
+    let reader = ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format()
+        .with_context(read)?;
+    if reader.format() != Some(ImageFormat::Png) {
+        bail!(
+            "{} is not a PNG: iOS app icons must be an opaque PNG, SVG or Icon Composer .icon",
+            path.display()
+        );
+    }
+    let decoder = reader.into_decoder().with_context(read)?;
+    if !decoder.color_type().has_alpha() {
+        return Ok(None);
+    }
+    let image = DynamicImage::from_decoder(decoder).with_context(read)?;
+    let opaque = match image {
+        DynamicImage::ImageRgba8(img) => DynamicImage::ImageRgb8(opaque_ios_rgba_icon(img, path)?),
+        DynamicImage::ImageRgba16(img) => {
+            if img.pixels().any(|p| p[3] != u16::MAX) {
+                return Err(ios_transparent_icon_error(path));
+            }
+            DynamicImage::ImageRgb16(DynamicImage::ImageRgba16(img).into_rgb16())
+        }
+        DynamicImage::ImageLumaA8(img) => {
+            if img.pixels().any(|p| p[1] != u8::MAX) {
+                return Err(ios_transparent_icon_error(path));
+            }
+            DynamicImage::ImageLuma8(DynamicImage::ImageLumaA8(img).into_luma8())
+        }
+        DynamicImage::ImageLumaA16(img) => {
+            if img.pixels().any(|p| p[1] != u16::MAX) {
+                return Err(ios_transparent_icon_error(path));
+            }
+            DynamicImage::ImageLuma16(DynamicImage::ImageLumaA16(img).into_luma16())
+        }
+        DynamicImage::ImageRgba32F(img) => {
+            if img.pixels().any(|p| p[3] < 1.0) {
+                return Err(ios_transparent_icon_error(path));
+            }
+            DynamicImage::ImageRgb8(DynamicImage::ImageRgba32F(img).into_rgb8())
+        }
+        other => other,
+    };
+    let color_chunks = extract_png_color_chunks(&fs::read(path).with_context(read)?);
+    Ok(Some((opaque, color_chunks)))
+}
+
+/// Writes an alpha-free PNG to `dest`, preserving any raw PNG color-space
+/// chunks (`iCCP`, `sRGB`, `gAMA`, `cHRM`, `cICP`) from the source image.
+fn write_opaque_png(
+    dest: &Path,
+    image: &image::DynamicImage,
+    color_chunks: &[u8],
+) -> anyhow::Result<()> {
+    use image::ImageEncoder as _;
+
+    let mut encoded = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut encoded)
+        .write_image(
+            image.as_bytes(),
+            image.width(),
+            image.height(),
+            image.color().into(),
+        )
+        .with_context(|| format!("encode {}", dest.display()))?;
+    if !color_chunks.is_empty()
+        && encoded.starts_with(PNG_SIGNATURE)
+        && let Some(ihdr_len_bytes) = encoded.get(8..12)
+    {
+        let ihdr_len = u32::from_be_bytes([
+            ihdr_len_bytes[0],
+            ihdr_len_bytes[1],
+            ihdr_len_bytes[2],
+            ihdr_len_bytes[3],
+        ]) as usize;
+        let after_ihdr = PNG_SIGNATURE.len() + 12 + ihdr_len;
+        if after_ihdr <= encoded.len() {
+            let mut with_chunks = Vec::with_capacity(encoded.len() + color_chunks.len());
+            with_chunks.extend_from_slice(&encoded[..after_ihdr]);
+            with_chunks.extend_from_slice(color_chunks);
+            with_chunks.extend_from_slice(&encoded[after_ihdr..]);
+            encoded = with_chunks;
+        }
+    }
+    fs::write(dest, &encoded).with_context(|| format!("write {}", dest.display()))?;
+    Ok(())
+}
+
+/// Checks the selected target's icon, rasterizes SVGs, and prepares an
+/// alpha-free PNG for iOS device packages (`PackageTarget::Ios`, rejecting
+/// transparent pixels and stripping unused alpha channels once before
+/// building). Simulator builds (`PackageTarget::IosSimulator`, including Rust
+/// apps under `nsh run --target ios`), existing alpha-free PNGs, and non-iOS
+/// PNGs go straight to their original packagers, as Android's adaptive layers
+/// do, SVGs included.
+pub(crate) fn prepare_package_icon(
     config: &mut AppConfig,
     target: PackageTarget,
     dir: &Path,
@@ -2585,6 +2735,25 @@ fn prepare_package_icon(
             "{}: .icon is only for iOS and macOS; set a per-platform icon in nsh.json or pass --icon with a PNG or SVG",
             icon.display()
         );
+    }
+    if target == PackageTarget::Ios {
+        let Some(icon) = config.icon(target).filter(|path| !is_composer_icon(path)) else {
+            return Ok(None);
+        };
+        let prepared = if is_svg(icon) {
+            let rgb = opaque_ios_rgba_icon(render_svg_icon(icon)?, icon)?;
+            Some((image::DynamicImage::ImageRgb8(rgb), Vec::new()))
+        } else {
+            prepare_opaque_ios_png(icon)?
+        };
+        let Some((image, color_chunks)) = prepared else {
+            return Ok(None);
+        };
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!("icon-ios-opaque-{}.png", std::process::id()));
+        write_opaque_png(&path, &image, &color_chunks)?;
+        config.icon = Some(AppIcon::All(path.clone()));
+        return Ok(Some(PackageIconPng(path)));
     }
     let Some(png) = config.svg_icon_png(target, dir)? else {
         return Ok(None);
@@ -2746,19 +2915,42 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // root (`rust_app::RustApp::runtime`).
     let mut built = if crate::rust_app::is_root(&entry) {
         // Its runner keeps what its code spells and what `nsh.json` keeps
-        // (`rust_app::rust_runner_features`).
-        crate::rust_app::set_rust_kept_features(config.features.clone());
+        // (`rust_app::rust_runner_features`), set before its workspace was
+        // written (`rust_app::set_rust_app_features`).
         crate::build::rust_root()
     } else {
         let split = matches!(options.target, PackageTarget::Web);
         let mut built = crate::build::compile_package(&entry, split, config)
             .map_err(|e| e.into_error(&entry))?;
-        ui::done(format!("built {} {}", ui::path(&entry), built.summary("")));
+        // (An app that runs on nshs is compiled with it below.)
+        let checked = match split {
+            true => crate::nshs::built_note(),
+            false => "",
+        };
+        ui::done(format!(
+            "built {}{checked} {}",
+            ui::path(&entry),
+            built.summary("")
+        ));
+        // nshs's code in place of QuickJS's; the bundler's build is for
+        // what the app ships and declares. (Its errors name the sources'
+        // lines without a map.)
+        if crate::nshs::packages_apps() {
+            let step = ui::Step::start("compiling with nshs");
+            let info = crate::build::app_info(&entry, config);
+            built.bytecode = crate::nshs::package(&entry, Some(info))?;
+            built.source_map = None;
+            step.done(format!(
+                "compiled with nshs, {} KB",
+                built.bytecode.len() / 1024
+            ));
+        }
         // Beside the package, never in it: it holds the app's sources. A
         // browser reports positions in the site's own files, not in this
         // bundle, so a web app gets none.
         if !split && let Some(map) = built.source_map.take() {
             crate::sign::write_source_map(
+                options.out,
                 &source_map_path(options.out, &name, options.target),
                 &map,
             )?;
@@ -2799,6 +2991,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // web), which links them where used, not by the set. What that code
     // calls by name counts as well (`prompt_for_update`'s window).
     if !crate::rust_app::is_root(&entry)
+        && !crate::nshs::packages_apps()
         && let Some(uses) = built.native_use.as_ref()
     {
         crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
@@ -2819,6 +3012,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
+        && !crate::nshs::packages_apps()
         && (has_crates
             || (needs_source_trimmed_runner(&options) && trimmed_runner(&entry, options.target)))
     {
@@ -2902,7 +3096,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if options.target == PackageTarget::Ios && !lipo_archs(&runner)?.iter().any(|a| a == "arm64") {
         bail!("iOS device runner must contain arm64: {}", runner.display());
     }
-    let linked = link_ios_runner(&options, config, &built, &mut runner);
+    let linked = link_ios_runner(&options, config, &built, &mut runner)?;
 
     fs::create_dir_all(options.out)?;
     let app = options.out.join(format!("{name}.app"));
@@ -3014,7 +3208,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
                     None
                 } else {
                     let file = options.out.join(format!("{executable}.entitlements"));
-                    plist::Value::Dictionary(entitlements).to_file_xml(&file)?;
+                    let entitlements = plist::Value::Dictionary(entitlements);
+                    crate::output_dir::write_plist(options.out, &file, &entitlements)?;
                     Some(file)
                 }
             };
@@ -3075,7 +3270,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             config.add_links_to_entitlements(&mut requested)?;
             let entitlements = profile.entitlements(&id, requested, "ios.entitlements")?;
             let path = options.out.join(format!("{executable}.entitlements"));
-            entitlements.to_file_xml(&path)?;
+            crate::output_dir::write_plist(options.out, &path, &entitlements)?;
             codesign(&app, identity, Some(&path))?;
             let ipa = options.out.join(format!("{name}.ipa"));
             make_ipa(&app, &ipa)?;
@@ -3096,11 +3291,21 @@ struct App<'a> {
 /// The ABIs of an APK: `requested`, else [`android::DEFAULT_ABIS`] and the
 /// preferred ABI of the device it is installed on (`device`: its ABIs,
 /// preferred first), when the runtime is built for it: an emulator's
-/// `x86_64`.
+/// `x86_64`. For an app on nshs (`nshs`) those it runs on
+/// ([`android::has_nshs`]).
 ///
 /// [`android::DEFAULT_ABIS`]: crate::android::DEFAULT_ABIS
-fn apk_abis(requested: &[String], device: Option<&[String]>) -> anyhow::Result<Vec<String>> {
-    use crate::android::{ABIS, DEFAULT_ABIS};
+/// [`android::has_nshs`]: crate::android::has_nshs
+fn apk_abis(
+    requested: &[String],
+    device: Option<&[String]>,
+    nshs: bool,
+) -> anyhow::Result<Vec<String>> {
+    use crate::android::{ABIS, DEFAULT_ABIS, has_nshs};
+    let runs = |abi: &str| !nshs || has_nshs(abi);
+    if let Some(abi) = requested.iter().find(|abi| !runs(abi)) {
+        bail!("--nshs does not support {abi}: leave it out of --abi, or package without --nshs");
+    }
     if !requested.is_empty() {
         let mut abis = Vec::new();
         for abi in requested {
@@ -3118,14 +3323,25 @@ fn apk_abis(requested: &[String], device: Option<&[String]>) -> anyhow::Result<V
         }
         return Ok(abis);
     }
-    let mut abis: Vec<String> = DEFAULT_ABIS.iter().map(|abi| abi.to_string()).collect();
+    let mut abis: Vec<String> = (DEFAULT_ABIS.iter().filter(|abi| runs(abi)))
+        .map(|abi| abi.to_string())
+        .collect();
     if let Some(abi) = device
         .unwrap_or_default()
         .iter()
-        .find(|abi| ABIS.contains(&abi.as_str()))
+        .find(|abi| ABIS.contains(&abi.as_str()) && runs(abi))
         && !abis.contains(abi)
     {
         abis.push(abi.clone());
+    }
+    if let Some(device) = device
+        && nshs
+        && !device.iter().any(|abi| abis.contains(abi))
+    {
+        bail!(
+            "the device runs {}, which --nshs does not support",
+            device.join(", ")
+        );
     }
     Ok(abis)
 }
@@ -3150,7 +3366,11 @@ fn package_android(
         Some(serial) => Some(android::device_abis(&sdk, serial)?),
         None => None,
     };
-    let abis = apk_abis(options.abis, device.as_deref())?;
+    let abis = apk_abis(
+        options.abis,
+        device.as_deref(),
+        crate::nshs::packages_apps(),
+    )?;
     // A TSX app's own library is a saving, never a requirement
     // (`trimmed_runner`): a failure (no NDK, a Rust target, crates.io)
     // leaves it the prebuilt library, with every native feature.
@@ -3468,7 +3688,7 @@ fn link_android_libraries(
                 "linked the library without {} parts",
                 left_out.len()
             ));
-            ui::debug(format!("left out: {}", left_out.join(", ")));
+            config.features.note_left_out(&left_out);
             Some(dir)
         }
         Err(e) => {
@@ -3518,7 +3738,7 @@ fn package_linux(
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
         fs::create_dir_all(options.out)?;
-        let linked = options.out.join("nsh-linux-app.linked");
+        let linked = crate::runner_link::output(options.out, "nsh-linux-app.linked")?;
         let step = ui::Step::start("linking the runner with the parts the app imports");
         match crate::runner_link::link(crate::runner_link::Os::Linux, &kit, &gates, &linked) {
             Ok(left_out) => {
@@ -3526,7 +3746,7 @@ fn package_linux(
                     "linked the runner without {} parts",
                     left_out.len()
                 ));
-                ui::debug(format!("left out: {}", left_out.join(", ")));
+                config.features.note_left_out(&left_out);
                 runner = linked;
             }
             Err(e) => {
@@ -3579,7 +3799,7 @@ fn package_linux(
         dir.join(format!("{id}.metainfo.xml")),
         crate::linux_store::metainfo(&store_app),
     )?;
-    let _ = fs::remove_file(&archive);
+    crate::output_dir::remove_file(options.out, &archive)?;
     let output = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
@@ -3725,7 +3945,7 @@ fn package_tui(
         resources.join("app.json"),
         tui_app_json(config, name, id, version).to_string(),
     )?;
-    let _ = fs::remove_file(&archive);
+    crate::output_dir::remove_file(options.out, &archive)?;
     let output = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
@@ -3850,7 +4070,7 @@ fn package_macos(
         executable,
     } = *app;
     let mut runners = macos_runners(options.arch)?;
-    let linked = link_macos_runner(options, config, built, &mut runners);
+    let linked = link_macos_runner(options, config, built, &mut runners)?;
     let app = options.out.join(format!("{name}.app"));
     let step = ui::Step::start(format!("packaging {}", ui::path(&app)));
     crate::output_dir::remove(options.out, &app)?;
@@ -4009,9 +4229,10 @@ fn seal_macos_app(
     let path = out.join(format!("{executable}.entitlements"));
     if entitlements.is_empty() {
         // Not one an earlier package left: the signing would apply it.
-        let _ = fs::remove_file(&path);
+        crate::output_dir::remove_file(out, &path)?;
     } else {
-        plist::Value::Dictionary(entitlements.clone()).to_file_xml(&path)?;
+        let entitlements = plist::Value::Dictionary(entitlements.clone());
+        crate::output_dir::write_plist(out, &path, &entitlements)?;
         entitlements_path = Some(path);
     }
     let Some(identity) = identity else {
@@ -4078,6 +4299,14 @@ fn macos_signing(
 ) -> anyhow::Result<(Option<Profile>, plist::Dictionary)> {
     let mut entitlements = config.macos.entitlements()?;
     config.web_media_entitlements(&mut entitlements);
+    // nshs makes native code as the app runs, which Hardened Runtime
+    // forbids without this.
+    if crate::nshs::packages_apps() {
+        entitlements.insert(
+            "com.apple.security.cs.allow-unsigned-executable-memory".into(),
+            true.into(),
+        );
+    }
     let Some(path) = options.profiles.first() else {
         return Ok((None, entitlements));
     };
@@ -4260,9 +4489,7 @@ fn productbuild_args(app: &Path, installer: &str, pkg: &Path) -> Vec<OsString> {
 
 /// Builds Mac App Store package `pkg` of the signed `app`.
 fn productbuild(app: &Path, installer: &str, pkg: &Path) -> anyhow::Result<()> {
-    if pkg.exists() {
-        fs::remove_file(pkg)?;
-    }
+    crate::output_dir::remove_file(pkg.parent().context("pkg directory")?, pkg)?;
     let output = Command::new("productbuild")
         .args(productbuild_args(app, installer, pkg))
         .output()
@@ -4364,14 +4591,23 @@ fn link_macos_runner(
     config: &AppConfig,
     built: &crate::build::Built,
     runners: &mut [MacRunner],
-) -> Option<PathBuf> {
+) -> anyhow::Result<Option<PathBuf>> {
     use crate::runner_link::Os;
-    let [runner] = runners else { return None };
-    if runner.fat || crate::rust_app::current().is_some() {
-        return None;
+    let [runner] = runners else {
+        return Ok(None);
+    };
+    if crate::nshs::packages_apps() {
+        return Ok(None);
     }
-    let uses = built.native_use.as_ref()?;
-    let kit = crate::runner_link::kit_for(&runner.path)?;
+    if runner.fat || crate::rust_app::current().is_some() {
+        return Ok(None);
+    }
+    let Some(uses) = built.native_use.as_ref() else {
+        return Ok(None);
+    };
+    let Some(kit) = crate::runner_link::kit_for(&runner.path) else {
+        return Ok(None);
+    };
     let mut gates = crate::native_features::part_gates(
         Some(uses),
         &config.features,
@@ -4384,9 +4620,9 @@ fn link_macos_runner(
     }
     if let Err(e) = fs::create_dir_all(options.out) {
         ui::warn(format!("kept the prebuilt runner: {e}"));
-        return None;
+        return Ok(None);
     }
-    let linked = options.out.join("nsh-macos-app.linked");
+    let linked = crate::runner_link::output(options.out, "nsh-macos-app.linked")?;
     let step = ui::Step::start("linking the runner with the parts the app imports");
     match crate::runner_link::link(Os::Macos, &kit, &gates, &linked) {
         Ok(left_out) => {
@@ -4394,9 +4630,9 @@ fn link_macos_runner(
                 "linked the runner without {} parts",
                 left_out.len()
             ));
-            ui::debug(format!("left out: {}", left_out.join(", ")));
+            config.features.note_left_out(&left_out);
             runner.path = linked.clone();
-            Some(linked)
+            Ok(Some(linked))
         }
         Err(e) => {
             step.done("kept the prebuilt runner");
@@ -4404,7 +4640,7 @@ fn link_macos_runner(
                 "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
             ));
             let _ = fs::remove_file(&linked);
-            None
+            Ok(None)
         }
     }
 }
@@ -4419,13 +4655,17 @@ fn link_ios_runner(
     config: &AppConfig,
     built: &crate::build::Built,
     runner: &mut PathBuf,
-) -> Option<PathBuf> {
+) -> anyhow::Result<Option<PathBuf>> {
     use crate::runner_link::Os;
     if crate::rust_app::current().is_some() {
-        return None;
+        return Ok(None);
     }
-    let uses = built.native_use.as_ref()?;
-    let kit = crate::runner_link::kit_for(runner)?;
+    let Some(uses) = built.native_use.as_ref() else {
+        return Ok(None);
+    };
+    let Some(kit) = crate::runner_link::kit_for(runner) else {
+        return Ok(None);
+    };
     let mut gates = crate::native_features::part_gates(
         Some(uses),
         &config.features,
@@ -4438,9 +4678,9 @@ fn link_ios_runner(
     }
     if let Err(e) = fs::create_dir_all(options.out) {
         ui::warn(format!("kept the prebuilt runner: {e}"));
-        return None;
+        return Ok(None);
     }
-    let linked = options.out.join("nsh-ios-app.linked");
+    let linked = crate::runner_link::output(options.out, "nsh-ios-app.linked")?;
     let step = ui::Step::start("linking the runner with the parts the app imports");
     match crate::runner_link::link(Os::Ios, &kit, &gates, &linked) {
         Ok(left_out) => {
@@ -4448,9 +4688,9 @@ fn link_ios_runner(
                 "linked the runner without {} parts",
                 left_out.len()
             ));
-            ui::debug(format!("left out: {}", left_out.join(", ")));
+            config.features.note_left_out(&left_out);
             *runner = linked.clone();
-            Some(linked)
+            Ok(Some(linked))
         }
         Err(e) => {
             step.done("kept the prebuilt runner");
@@ -4458,7 +4698,7 @@ fn link_ios_runner(
                 "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
             ));
             let _ = fs::remove_file(&linked);
-            None
+            Ok(None)
         }
     }
 }
@@ -5177,8 +5417,11 @@ fn compile_assets(
     };
     let work = app.with_extension("xcassets-work");
     let out = app.parent().context("app directory")?;
-    crate::output_dir::ensure_no_symlinks(out, Path::new(work.file_name().context("app name")?))?;
     let catalog = work.join("Assets.xcassets");
+    let partial = work.join("partial.plist");
+    // A run that failed left the directory with what it holds.
+    crate::output_dir::remove(out, &catalog)?;
+    crate::output_dir::remove_file(out, &partial)?;
     fs::create_dir_all(&catalog)?;
     fs::write(
         catalog.join("Contents.json"),
@@ -5215,7 +5458,6 @@ fn compile_assets(
             })?;
         }
     }
-    let partial = work.join("partial.plist");
     let mut command = Command::new("xcrun");
     command.args(["actool", "--compile"]).arg(app).args([
         "--platform",
@@ -5421,6 +5663,7 @@ fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
     let staging = ipa.with_extension("payload");
     let payload = staging.join("Payload");
     let out = ipa.parent().context("ipa directory")?;
+    crate::output_dir::check(out, ipa)?;
     crate::output_dir::remove(out, &staging)?;
     fs::create_dir_all(&payload)?;
     let status = Command::new("ditto")
@@ -5430,7 +5673,7 @@ fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
     if !status.success() {
         bail!("copying the app failed");
     }
-    let _ = fs::remove_file(ipa);
+    crate::output_dir::remove_file(out, ipa)?;
     // `--keepParent`: entries start with `Payload/`; `--norsrc`: no
     // `__MACOSX/` resource forks.
     let status = Command::new("ditto")
@@ -5466,7 +5709,7 @@ pub(crate) mod tests {
         assert!(!needs(|_, _| {}));
         assert!(needs(|b, _| b.native_use.as_mut().unwrap().web_view = true));
         assert!(needs(|b, _| b.native_use = None));
-        assert!(needs(|_, c| c.features = vec!["webview".into()]));
+        assert!(needs(|_, c| c.features = ["webview"].into()));
         assert!(needs(|b, _| {
             let mut granted = nsh_core::access::Capabilities::default();
             granted.webview = Some(Vec::new());
@@ -6081,24 +6324,45 @@ pub(crate) mod tests {
     fn an_apk_takes_the_phones_abis_and_the_devices() {
         let abis = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         let phones = abis(&["arm64-v8a", "armeabi-v7a"]);
-        assert_eq!(apk_abis(&[], None).unwrap(), phones);
+        assert_eq!(apk_abis(&[], None, false).unwrap(), phones);
         // A phone: nothing more.
         assert_eq!(
-            apk_abis(&[], Some(&abis(&["arm64-v8a", "armeabi-v7a", "armeabi"]))).unwrap(),
+            apk_abis(
+                &[],
+                Some(&abis(&["arm64-v8a", "armeabi-v7a", "armeabi"])),
+                false
+            )
+            .unwrap(),
             phones
         );
         // An emulator: its own, first of those the runtime has.
         assert_eq!(
-            apk_abis(&[], Some(&abis(&["x86_64", "arm64-v8a"]))).unwrap(),
+            apk_abis(&[], Some(&abis(&["x86_64", "arm64-v8a"])), false).unwrap(),
             abis(&["arm64-v8a", "armeabi-v7a", "x86_64"])
         );
         // --abi, once each.
         let only = abis(&["arm64-v8a", "arm64-v8a"]);
-        assert_eq!(apk_abis(&only, None).unwrap(), abis(&["arm64-v8a"]));
-        let error = apk_abis(&only, Some(&abis(&["x86_64"])))
+        assert_eq!(apk_abis(&only, None, false).unwrap(), abis(&["arm64-v8a"]));
+        let error = apk_abis(&only, Some(&abis(&["x86_64"])), false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("x86_64"), "{error}");
+    }
+
+    /// nshs has no 32-bit ARM support, which a package asks for by default.
+    #[test]
+    fn an_apk_on_nshs_has_no_32_bit_abi() {
+        let abis = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(apk_abis(&[], None, true).unwrap(), abis(&["arm64-v8a"]));
+        // A device with nothing else, and --abi.
+        let error = apk_abis(&[], Some(&abis(&["armeabi-v7a", "armeabi"])), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("armeabi-v7a"), "{error}");
+        let error = apk_abis(&abis(&["arm64-v8a", "armeabi-v7a"]), None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("armeabi-v7a"), "{error}");
     }
 
     #[test]
@@ -7006,6 +7270,45 @@ pub(crate) mod tests {
         );
     }
 
+    /// `"features"` is a list of those kept, or an object that also leaves
+    /// some out; an entry that does not read is dropped alone (#9476).
+    #[test]
+    fn features_are_a_list_or_an_object() {
+        let read = |features: &str| {
+            let text = format!(r#"{{ "features": {features} }}"#);
+            let (mut config, mut ignored) = super::parse_config(&text).unwrap();
+            config.features.check(&mut ignored);
+            let of = config.features;
+            (of.keep.join(","), of.leave_out.join(","), ignored)
+        };
+        let ok = |keep: &str, out: &str| (keep.to_owned(), out.to_owned(), Vec::new());
+        assert_eq!(read(r#"["plot", "shader"]"#), ok("plot,shader", ""));
+        assert_eq!(read("[]"), ok("", ""));
+        assert_eq!(read("{}"), ok("", ""));
+        assert_eq!(
+            read(r#"{ "plot": true, "highlight": false, "math": false }"#),
+            ok("plot", "highlight,math")
+        );
+        // Options of a newer NSH: the others still count.
+        let (keep, out, ignored) =
+            read(r#"{ "highlight": { "languages": ["rust"] }, "math": false }"#);
+        assert_eq!((keep.as_str(), out.as_str()), ("", "math"));
+        assert_eq!(ignored.len(), 1, "{ignored:?}");
+        assert!(
+            ignored[0].starts_with("features.highlight: "),
+            "{ignored:?}"
+        );
+        // Without any other part the app would fail.
+        let (_, out, ignored) = read(r#"{ "editor": false, "math": false }"#);
+        assert_eq!(out, "math");
+        assert_eq!(
+            ignored,
+            ["features.editor: only `highlight` and `math` can be left out"]
+        );
+        let (keep, _, ignored) = read(r#"["plot", 1]"#);
+        assert_eq!((keep.as_str(), ignored.len()), ("plot", 1));
+    }
+
     #[test]
     fn android_features_are_required_unless_an_entry_says_otherwise() {
         let feature = |name: &str, required| AndroidFeature {
@@ -7809,6 +8112,445 @@ pub(crate) mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+        out
+    }
+
+    fn parse_png_chunks(bytes: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+        assert!(bytes.starts_with(PNG_SIGNATURE));
+        let mut chunks = Vec::new();
+        let mut pos = PNG_SIGNATURE.len();
+        while pos + 8 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = bytes[pos + 4..pos + 8].try_into().unwrap();
+            let data = bytes[pos + 8..pos + 8 + len].to_vec();
+            let expected_crc =
+                u32::from_be_bytes(bytes[pos + 8 + len..pos + 12 + len].try_into().unwrap());
+            let mut crc = flate2::Crc::new();
+            crc.update(&kind);
+            crc.update(&data);
+            assert_eq!(crc.sum(), expected_crc, "bad CRC for chunk {:?}", kind);
+            chunks.push((kind, data));
+            pos += 12 + len;
+        }
+        chunks
+    }
+
+    fn write_indexed_trns_png(path: &Path, trns_alpha: u8) {
+        use std::io::Write as _;
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 3, 0, 0, 0]); // 8-bit indexed color
+
+        let mut raw = Vec::new();
+        for _ in 0..4 {
+            raw.push(0); // filter: None
+            raw.extend_from_slice(&[0; 4]);
+        }
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib.write_all(&raw).unwrap();
+        let idat = zlib.finish().unwrap();
+
+        let mut bytes = Vec::from(*PNG_SIGNATURE);
+        bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        bytes.extend_from_slice(&png_chunk(b"PLTE", &[0x12, 0x34, 0x56]));
+        bytes.extend_from_slice(&png_chunk(b"tRNS", &[trns_alpha]));
+        bytes.extend_from_slice(&png_chunk(b"IDAT", &idat));
+        bytes.extend_from_slice(&png_chunk(b"IEND", &[]));
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn ios_icon_accepts_opaque_png_and_strips_unused_alpha() {
+        use image::ImageDecoder as _;
+
+        let dir = std::env::temp_dir().join(format!("nsh-ios-opaque-icon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Pure RGB8 PNG has no alpha channel and is kept verbatim (None).
+        let rgb = dir.join("rgb.png");
+        image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]))
+            .save(&rgb)
+            .unwrap();
+        assert!(prepare_opaque_ios_png(&rgb).unwrap().is_none());
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(rgb.clone())),
+            ..Default::default()
+        };
+        assert!(
+            prepare_package_icon(&mut config, PackageTarget::Ios, &dir.join(".nsh"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(config.icon(PackageTarget::Ios), Some(rgb.as_path()));
+
+        // Opaque RGBA8 PNG strips the unused alpha channel once into a temp
+        // RGB8 PackageIconPng for device packages without modifying the source
+        // file on disk.
+        let rgba = dir.join("rgba-opaque.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 50, 60, 255]))
+            .save(&rgba)
+            .unwrap();
+        let source_bytes = fs::read(&rgba).unwrap();
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(rgba.clone())),
+            ..Default::default()
+        };
+        let generated = prepare_package_icon(&mut config, PackageTarget::Ios, &dir.join(".nsh"))
+            .unwrap()
+            .unwrap();
+        let staged = config.icon(PackageTarget::Ios).unwrap().to_owned();
+        assert_ne!(staged, rgba);
+        let decoder = image::ImageReader::open(&staged)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .into_decoder()
+            .unwrap();
+        assert!(!decoder.color_type().has_alpha());
+        assert_eq!(
+            image::open(&staged).unwrap().into_rgb8().get_pixel(0, 0).0,
+            [40, 50, 60]
+        );
+        drop(generated);
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&rgba).unwrap(), source_bytes);
+
+        // Opaque RGBA16 and Grayscale+Alpha PNGs also strip their alpha channels.
+        let rgba16 = dir.join("rgba16-opaque.png");
+        image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_pixel(
+            8,
+            8,
+            image::Rgba([1000, 2000, 3000, u16::MAX]),
+        )
+        .save(&rgba16)
+        .unwrap();
+        let (stripped16, _) = prepare_opaque_ios_png(&rgba16).unwrap().unwrap();
+        assert_eq!(stripped16.color(), image::ColorType::Rgb16);
+
+        let la8 = dir.join("la8-opaque.png");
+        image::GrayAlphaImage::from_pixel(8, 8, image::LumaA([128, 255]))
+            .save(&la8)
+            .unwrap();
+        let (stripped_la, _) = prepare_opaque_ios_png(&la8).unwrap().unwrap();
+        assert_eq!(stripped_la.color(), image::ColorType::L8);
+
+        // Indexed PNG with an all-opaque tRNS chunk strips to alpha-free RGB8;
+        // a transparent tRNS entry is rejected.
+        let pal_opaque = dir.join("pal-trns-opaque.png");
+        write_indexed_trns_png(&pal_opaque, 255);
+        let (stripped_pal, _) = prepare_opaque_ios_png(&pal_opaque).unwrap().unwrap();
+        assert_eq!(stripped_pal.color(), image::ColorType::Rgb8);
+
+        let pal_trans = dir.join("pal-trns-trans.png");
+        write_indexed_trns_png(&pal_trans, 0);
+        let err = prepare_opaque_ios_png(&pal_trans).unwrap_err().to_string();
+        assert!(err.contains("ITMS-90717"), "{err}");
+
+        // Non-PNG input fails clearly.
+        let bad = dir.join("not-a-png.png");
+        fs::write(&bad, b"not a png").unwrap();
+        let err = prepare_opaque_ios_png(&bad).unwrap_err().to_string();
+        assert!(err.contains("not a PNG"), "{err}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ios_icon_strips_unused_alpha_and_preserves_color_chunks() {
+        use std::io::Write as _;
+
+        use image::ImageDecoder as _;
+
+        let dir = std::env::temp_dir().join(format!("nsh-ios-color-chunks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build a valid opaque RGBA8 PNG tagged with iCCP, sRGB, gAMA, cHRM and cICP.
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+
+        let row = [
+            0u8, 0x12, 0x34, 0x56, 0xff, 0x12, 0x34, 0x56, 0xff, 0x12, 0x34, 0x56, 0xff, 0x12,
+            0x34, 0x56, 0xff,
+        ];
+        let mut raw = Vec::with_capacity(row.len() * 4);
+        for _ in 0..4 {
+            raw.extend_from_slice(&row);
+        }
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib.write_all(&raw).unwrap();
+        let idat = zlib.finish().unwrap();
+
+        let mut iccp_payload = Vec::from(*b"Display P3\0\0");
+        let mut icc_zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        icc_zlib.write_all(b"dummy-icc-profile").unwrap();
+        iccp_payload.extend_from_slice(&icc_zlib.finish().unwrap());
+        let srgb_payload = vec![0u8]; // Perceptual
+        let gama_payload = 45455u32.to_be_bytes().to_vec(); // 1 / 2.2
+        let chrm_payload: Vec<u8> = [
+            31270u32, 32900, 68000, 32000, 26500, 69000, 15000, 6000, // Display P3 primaries
+        ]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+        let cicp_payload = vec![12u8, 13, 0, 1]; // Display P3 / sRGB transfer / full range
+
+        let make_tagged_rgba = |extra_chunks: &[([u8; 4], &[u8])]| -> Vec<u8> {
+            let mut bytes = Vec::from(*PNG_SIGNATURE);
+            bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+            for (kind, data) in extra_chunks {
+                bytes.extend_from_slice(&png_chunk(kind, data));
+            }
+            bytes.extend_from_slice(&png_chunk(b"IDAT", &idat));
+            bytes.extend_from_slice(&png_chunk(b"IEND", &[]));
+            bytes
+        };
+
+        // Test both spec-compliant combinations:
+        // 1) sRGB + gAMA + cHRM + cICP (no iCCP)
+        // 2) iCCP + gAMA + cHRM + cICP
+        let srgb_chunks = [
+            (*b"sRGB", srgb_payload.as_slice()),
+            (*b"gAMA", gama_payload.as_slice()),
+            (*b"cHRM", chrm_payload.as_slice()),
+            (*b"cICP", cicp_payload.as_slice()),
+        ];
+        let iccp_chunks = [
+            (*b"iCCP", iccp_payload.as_slice()),
+            (*b"gAMA", gama_payload.as_slice()),
+            (*b"cHRM", chrm_payload.as_slice()),
+            (*b"cICP", cicp_payload.as_slice()),
+        ];
+        let cases = [
+            ("srgb-tagged.png", &srgb_chunks[..]),
+            ("iccp-tagged.png", &iccp_chunks[..]),
+        ];
+
+        for (file_name, expected_chunks) in cases {
+            let src = dir.join(file_name);
+            fs::write(&src, make_tagged_rgba(expected_chunks)).unwrap();
+
+            let mut config = AppConfig {
+                icon: Some(AppIcon::All(src)),
+                ..Default::default()
+            };
+            let generated =
+                prepare_package_icon(&mut config, PackageTarget::Ios, &dir.join(".nsh"))
+                    .unwrap()
+                    .unwrap();
+            let staged = config.icon(PackageTarget::Ios).unwrap().to_owned();
+
+            let decoder = image::ImageReader::open(&staged)
+                .unwrap()
+                .with_guessed_format()
+                .unwrap()
+                .into_decoder()
+                .unwrap();
+            assert_eq!(decoder.color_type(), image::ColorType::Rgb8);
+            assert_eq!(
+                image::open(&staged).unwrap().into_rgb8().get_pixel(0, 0).0,
+                [0x12, 0x34, 0x56]
+            );
+
+            let out_chunks = parse_png_chunks(&fs::read(&staged).unwrap());
+            let idat_pos = out_chunks
+                .iter()
+                .position(|(kind, _)| kind == b"IDAT")
+                .unwrap();
+            assert_eq!(out_chunks[0].0, *b"IHDR");
+            for &(expected_kind, expected_data) in expected_chunks {
+                let matches: Vec<_> = out_chunks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (kind, _))| *kind == expected_kind)
+                    .collect();
+                assert_eq!(matches.len(), 1, "{file_name} chunk {:?}", expected_kind);
+                let (idx, (_, data)) = matches[0];
+                assert!(
+                    idx > 0 && idx < idat_pos,
+                    "{file_name} chunk {:?} order",
+                    expected_kind
+                );
+                assert_eq!(
+                    data.as_slice(),
+                    expected_data,
+                    "{file_name} chunk {:?} payload",
+                    expected_kind
+                );
+            }
+
+            drop(generated);
+        }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ios_icon_rejects_transparent_png_pixels() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-ios-transparent-icon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let semi = dir.join("semi.png");
+        let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(15, 15, image::Rgba([255, 0, 0, 254]));
+        img.save(&semi).unwrap();
+
+        let clear = dir.join("clear.png");
+        let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        img.save(&clear).unwrap();
+
+        for icon in [&semi, &clear] {
+            let mut config = AppConfig {
+                icon: Some(AppIcon::All(icon.clone())),
+                ..Default::default()
+            };
+            let err = prepare_package_icon(&mut config, PackageTarget::Ios, &dir.join(".nsh"))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err.contains(&icon.display().to_string())
+                    && err.contains("ITMS-90717")
+                    && err.contains("`icon.ios`"),
+                "{err}"
+            );
+        }
+
+        // Simulator builds and non-iOS platforms continue to accept transparent PNGs untouched.
+        for target in [
+            PackageTarget::IosSimulator,
+            PackageTarget::Macos,
+            PackageTarget::Windows,
+            PackageTarget::Linux,
+            PackageTarget::Android,
+            PackageTarget::Web,
+        ] {
+            let mut config = AppConfig {
+                icon: Some(AppIcon::All(clear.clone())),
+                ..Default::default()
+            };
+            assert!(
+                prepare_package_icon(&mut config, target, &dir.join(".nsh"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ios_svg_icon_strips_unused_alpha_and_rejects_transparency() {
+        use image::ImageDecoder as _;
+
+        let dir = std::env::temp_dir().join(format!("nsh-ios-svg-icon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let scratch = dir.join(".nsh");
+
+        // An opaque square SVG rasterizes to an alpha-free RGB8 PNG for iOS device builds.
+        let opaque_svg = dir.join("opaque.svg");
+        fs::write(
+            &opaque_svg,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+                <rect width="64" height="64" fill="#112233"/>
+            </svg>"##,
+        )
+        .unwrap();
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(opaque_svg.clone())),
+            ..Default::default()
+        };
+        let generated = prepare_package_icon(&mut config, PackageTarget::Ios, &scratch)
+            .unwrap()
+            .unwrap();
+        let png = config.icon(PackageTarget::Ios).unwrap().to_owned();
+        let decoder = image::ImageReader::open(&png)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .into_decoder()
+            .unwrap();
+        assert_eq!(decoder.color_type(), image::ColorType::Rgb8);
+        assert_eq!(
+            image::open(&png).unwrap().into_rgb8().get_pixel(512, 512).0,
+            [0x11, 0x22, 0x33]
+        );
+        drop(generated);
+
+        // A transparent SVG fails for iOS device packages naming the original
+        // SVG path, while simulator builds and non-iOS targets keep straight alpha.
+        let trans_svg = dir.join("transparent.svg");
+        fs::write(
+            &trans_svg,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+                <circle cx="32" cy="32" r="20" fill="#112233"/>
+            </svg>"##,
+        )
+        .unwrap();
+        let trans_scratch = dir.join(".nsh-trans");
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(trans_svg.clone())),
+            ..Default::default()
+        };
+        let err = prepare_package_icon(&mut config, PackageTarget::Ios, &trans_scratch)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains(&trans_svg.display().to_string()) && err.contains("ITMS-90717"),
+            "{err}"
+        );
+        assert!(!trans_scratch.exists());
+
+        for target in [PackageTarget::IosSimulator, PackageTarget::Web] {
+            let mut config = AppConfig {
+                icon: Some(AppIcon::All(trans_svg.clone())),
+                ..Default::default()
+            };
+            let generated = prepare_package_icon(&mut config, target, &scratch)
+                .unwrap()
+                .unwrap();
+            let png = config.icon(target).unwrap().to_owned();
+            assert_eq!(image::open(&png).unwrap().color(), image::ColorType::Rgba8);
+            drop(generated);
+        }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ios_icon_alpha_check_skips_composer_documents() {
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(PathBuf::from("Notes.icon"))),
+            ..Default::default()
+        };
+        for target in [PackageTarget::Ios, PackageTarget::IosSimulator] {
+            assert!(
+                prepare_package_icon(&mut config, target, Path::new("."))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     fn nsh_json_icon_is_one_for_every_target_or_one_per_platform() {
         let dir = std::env::temp_dir().join(format!("nsh-icon-config-{}", std::process::id()));
@@ -8539,6 +9281,91 @@ pub(crate) mod tests {
         fs::remove_file(app.join("Assets.car")).unwrap();
         assert!(compile(None).unwrap().is_empty());
         assert!(app.join("Assets.car").is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Xcode"]
+    fn ios_package_icon_strips_opaque_alpha_for_actool_and_rejects_transparency() {
+        let dir = std::env::temp_dir().join(format!("nsh-ios-actool-alpha-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("Notes.app");
+        let scratch = dir.join(".nsh");
+        fs::create_dir_all(&app).unwrap();
+
+        let catalog = dir.join("Assets.xcassets");
+        write_icon_set(&catalog, "Sunset", [240, 110, 20]);
+
+        let rgba_opaque = dir.join("opaque-rgba.png");
+        image::RgbaImage::from_pixel(1024, 1024, image::Rgba([20, 120, 220, 255]))
+            .save(&rgba_opaque)
+            .unwrap();
+        let mut config = AppConfig {
+            icon: Some(AppIcon::All(rgba_opaque.clone())),
+            ..Default::default()
+        };
+        let staged = prepare_package_icon(&mut config, PackageTarget::Ios, &scratch)
+            .unwrap()
+            .unwrap();
+        let keys = compile_assets(
+            config.icon(PackageTarget::Ios),
+            None,
+            Some(&catalog),
+            &app,
+            "iphoneos",
+            IOS_MINIMUM,
+        )
+        .unwrap();
+        drop(staged);
+        let icons = keys["CFBundleIcons"].as_dictionary().unwrap();
+        assert_eq!(
+            icons["CFBundlePrimaryIcon"].as_dictionary().unwrap()["CFBundleIconName"].as_string(),
+            Some("AppIcon")
+        );
+        assert!(
+            icons["CFBundleAlternateIcons"]
+                .as_dictionary()
+                .unwrap()
+                .contains_key("Sunset")
+        );
+        let info = Command::new("xcrun")
+            .args(["assetutil", "--info"])
+            .arg(app.join("Assets.car"))
+            .output()
+            .unwrap();
+        assert!(info.status.success());
+        let assets: Vec<serde_json::Value> = serde_json::from_slice(&info.stdout).unwrap();
+        let app_icons: Vec<_> = assets
+            .iter()
+            .filter(|item| {
+                item.get("Name").and_then(serde_json::Value::as_str) == Some("AppIcon")
+                    && item.get("AssetType").and_then(serde_json::Value::as_str)
+                        == Some("Icon Image")
+            })
+            .collect();
+        assert!(!app_icons.is_empty());
+        assert!(
+            app_icons
+                .iter()
+                .all(|item| item.get("Opaque") == Some(&serde_json::Value::Bool(true))),
+            "{app_icons:?}"
+        );
+
+        let rgba_trans = dir.join("transparent-rgba.png");
+        let mut img = image::RgbaImage::from_pixel(1024, 1024, image::Rgba([20, 120, 220, 255]));
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        img.save(&rgba_trans).unwrap();
+        let mut trans_config = AppConfig {
+            icon: Some(AppIcon::All(rgba_trans)),
+            ..Default::default()
+        };
+        let err = prepare_package_icon(&mut trans_config, PackageTarget::Ios, &scratch)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("ITMS-90717"), "{err}");
+
         fs::remove_dir_all(dir).unwrap();
     }
 

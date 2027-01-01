@@ -35,6 +35,8 @@ struct Node {
     disposed: bool,
     /// This node was explicitly removed from a parent via `remove_child`.
     removed: bool,
+    /// The last `captureKeys` sent for it named keys ([`Dom::keep_capture`]).
+    captures: bool,
     /// What effects gave it that the user can type over ([`Dom::edited`]).
     texts: Option<Box<Texts>>,
 }
@@ -87,6 +89,7 @@ impl Dom {
                 content: None,
                 disposed: false,
                 removed: false,
+                captures: false,
                 texts: None,
             },
         );
@@ -124,6 +127,7 @@ impl Dom {
                     content: None,
                     disposed: false,
                     removed: false,
+                    captures: false,
                     texts: None,
                 },
             );
@@ -591,9 +595,10 @@ impl Dom {
     /// The running effect gives input `id` (at `slot`) its `text`, or, with
     /// none, what gave it one no longer does. Whether the input is to be sent
     /// it: one that has that text already keeps what the user typed over it,
-    /// unless this run answers that ([`Self::rewrite_texts`]). In a spread the
-    /// effect is a new one on each run.
-    fn keep_text(&self, slot: usize, id: NodeId, text: Option<&String>) -> bool {
+    /// unless this run answers that ([`Self::rewrite_texts`]), and one that
+    /// had none keeps its `defaultValue` while the effect reads `undefined`
+    /// (`given` is false). In a spread the effect is a new one on each run.
+    fn keep_text(&self, slot: usize, id: NodeId, text: Option<&String>, given: bool) -> bool {
         let Some(reactive) = self.bindings.reactive.borrow().upgrade() else {
             return true;
         };
@@ -614,13 +619,22 @@ impl Dom {
         // The text goes to the input whatever was typed: nothing is left to
         // watch for.
         reactive.edited(id, &[]);
+        let sent = given || node.texts.is_some();
         node.texts = text.map(|text| {
             Box::new(Texts::Input {
                 text: text.clone(),
                 binding: reactive.text_binding(),
             })
         });
-        true
+        sent
+    }
+    /// Node at `slot` is given a key capture rule, one that names keys if
+    /// `keys`. Whether to send it: a view without a rule has none to take back.
+    fn keep_capture(&self, slot: usize, keys: bool) -> bool {
+        self.nodes
+            .borrow_mut()
+            .get_mut(slot)
+            .is_some_and(|node| std::mem::replace(&mut node.captures, keys) || keys)
     }
     /// The running effect returns prop `name` of the Rust component on `id`
     /// (of spec `spec`).
@@ -751,7 +765,7 @@ impl Dom {
                 let host = Self::id(args.index(0)?)?;
                 self.bindings.ops.borrow_mut().push(Op::SetListened {
                     host,
-                    listened: args.index(1)?.truthy(),
+                    events: args.index(1)?.as_number().unwrap_or(0.0) as u16,
                 });
                 Ok(Value(0))
             }
@@ -857,7 +871,16 @@ impl Dom {
                             ..
                         } = &op
                     {
-                        self.keep_text(slot, id, args.index(3)?.truthy().then_some(text))
+                        let text = args.index(3)?.truthy().then_some(text);
+                        let given =
+                            text.is_none() || !compat::Value::new(value.clone()).is_undefined();
+                        self.keep_text(slot, id, text, given)
+                    } else if let Op::SetProp {
+                        prop: Prop::KeyCapture(rule),
+                        ..
+                    } = &op
+                    {
+                        self.keep_capture(slot, !rule.is_none())
                     } else {
                         true
                     };

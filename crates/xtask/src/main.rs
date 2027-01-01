@@ -77,18 +77,28 @@ enum Task {
         /// Only classes.dex: no libnsh.so (an app builds its own).
         #[arg(long)]
         dex_only: bool,
+        /// With nshs in place of QuickJS (`nsh package --nshs`); the
+        /// development runtime has both.
+        #[arg(long)]
+        nshs: bool,
         /// With `--release`: also make each library's link kit, as the
         /// distribution has it (a fat LTO build, minutes per ABI).
-        #[arg(long, requires = "release", conflicts_with_all = ["dev", "dex_only"])]
+        #[arg(long, requires = "release", conflicts_with_all = ["dev", "dex_only", "nshs"])]
         link_kits: bool,
     },
     /// Run clippy on the Android crate and `nsh-extra`'s modules for
-    /// Android (with the NDK set up).
+    /// Android (with the NDK set up), then type check them for ARMv7.
     ClippyAndroid,
     /// Build only the Android embedding libraries.
     AndroidEmbed(android::EmbedOptions),
     /// Build the distribution in `dist/nsh`.
-    Dist,
+    Dist {
+        /// Build only this part (repeatable; default: all this machine
+        /// builds). The release builds a platform's parts on several
+        /// machines and joins their `dist/nsh`.
+        #[arg(long = "part", value_name = "PART")]
+        parts: Vec<dist::Part>,
+    },
     /// Build only the iOS embedding XCFrameworks.
     IosEmbed(ios::Options),
     /// Build the WebAssembly runtime and the website's demos.
@@ -165,18 +175,22 @@ fn task(task: Task) -> anyhow::Result<()> {
             dev,
             abi,
             dex_only,
+            nshs,
             link_kits,
         } => {
             let abis = if abi.is_empty() {
-                android::ABIS.iter().map(|a| a.to_string()).collect()
+                (android::ABIS.iter())
+                    .filter(|abi| dev || !nshs || **abi != "armeabi-v7a")
+                    .map(|abi| abi.to_string())
+                    .collect()
             } else {
                 abi
             };
-            android::build(release, dev, &abis, dex_only, link_kits, None).map(|_| ())
+            android::build(release, dev, nshs, &abis, dex_only, link_kits, None).map(|_| ())
         }
         Task::ClippyAndroid => android::clippy(),
         Task::AndroidEmbed(options) => android::embed(options).map(|out| term::note(out.display())),
-        Task::Dist => dist::dist(),
+        Task::Dist { parts } => dist::dist(&parts),
         Task::IosEmbed(options) => ios::build(options).map(|out| term::note(out.display())),
         Task::Web { out } => web::build(&out),
         Task::EmojiData { version } => emoji::generate(&version),

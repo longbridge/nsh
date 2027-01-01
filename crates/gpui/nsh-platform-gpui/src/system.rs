@@ -1470,14 +1470,17 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
                 // GPUI hands it to the system's opener (`NSWorkspace`,
                 // `ShellExecuteW`, the desktop portal / `xdg-open`) and
                 // reports nothing back: it went out.
-                cx.open_url(&url);
+                let opened = has_opener(&url);
+                if opened {
+                    cx.open_url(&url);
+                }
                 if let Some(surface) = Surface::by_key(key) {
                     surface.event(
                         ROOT_ID,
                         EventKind::OpenUrl,
                         EventPayload::Map(vec![
                             ("id", PayloadValue::Number(id as f64)),
-                            ("opened", PayloadValue::Bool(true)),
+                            ("opened", PayloadValue::Bool(opened)),
                         ]),
                     );
                 }
@@ -1538,12 +1541,16 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         }
         Command::Announce(text) => crate::access::announce(surface, text),
         Command::PerfMonitor(on) => surface.set_stats(*on),
-        // The status bar is a phone's; layout animations arrive as mount
-        // items. `Back` and `Desktop` are routed by the mounter.
+        // The status bar and the screen's orientations are a phone's; layout
+        // animations arrive as mount items. `Back` and `Desktop` are routed by
+        // the mounter.
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
+        | Command::Orientations(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
+        // `SetJsResponder` ends them.
+        | Command::EndPresses
         // The caret stays where the focus before it put it.
         | Command::SetSelectionAt(_)
         // The app's address: this platform keeps none.
@@ -1653,6 +1660,56 @@ fn pick_files(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::FilePic
         })
         .detach();
     });
+}
+
+/// Whether the system's opener takes `url` as a URL. The URL passed
+/// `nsh_core::open_url`'s check; `ShellExecuteW` also tries one whose scheme
+/// no app registered as a name of the shell's, so on Windows only registered
+/// schemes reach it, as in the Win32 backend.
+#[cfg(not(windows))]
+fn has_opener(_url: &str) -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn has_opener(url: &str) -> bool {
+    let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
+    let registered = is_url_scheme(scheme);
+    if !registered {
+        log::debug!("gpui: no app opens `{scheme}:` URLs");
+    }
+    registered
+}
+
+/// Whether an app, installed or packaged, registered `scheme` for its URLs:
+/// Windows marks the scheme's class with a value named `URL Protocol`.
+#[cfg(windows)]
+fn is_url_scheme(scheme: &str) -> bool {
+    use windows_sys::{
+        Win32::{
+            Foundation::ERROR_SUCCESS,
+            System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_ANY, RegGetValueW},
+        },
+        w,
+    };
+    if scheme.is_empty() {
+        return false;
+    }
+    let scheme: Vec<u16> = scheme.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: plain call with valid NUL-terminated strings; it only asks
+    // whether the value is there.
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            scheme.as_ptr(),
+            w!("URL Protocol"),
+            RRF_RT_ANY,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    found == ERROR_SUCCESS
 }
 
 /// A request on local paths ([`nsh_core::file_dialog`]): GPUI's open and
@@ -1864,6 +1921,9 @@ fn overlays_of(surface: &Surface) -> Vec<OverlayKind> {
 /// The batch is applied: overlays stay over items hosted on the root
 /// since (they are drawn in the order hosted).
 pub(crate) fn end_batch(surface: &Surface) {
+    if surface.root.state().natives.is_empty() {
+        return;
+    }
     let ours: Vec<Rc<dyn Hosted>> = overlays_of(surface).iter().map(|k| k.item()).collect();
     if ours.is_empty() {
         return;
@@ -3008,6 +3068,18 @@ pub(crate) fn set_clipboard_text(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn only_registered_schemes_reach_the_opener() {
+        // Others depend on the apps installed.
+        for url in ["http://example.com", "HTTPS://example.com"] {
+            assert!(has_opener(url), "{url}");
+        }
+        for url in ["nsh-unregistered:x", "calc.exe:x", "txtfile:x", "shell:x"] {
+            assert!(!has_opener(url), "{url}");
+        }
+    }
 
     /// The engine hears the system's scheme, not the one the app forces,
     /// and a window the app's appearance was given to is not the system's.

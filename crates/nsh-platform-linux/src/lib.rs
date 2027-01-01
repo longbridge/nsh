@@ -23,6 +23,7 @@ mod app;
 mod audio;
 mod canvas;
 mod chrome;
+mod composite;
 mod decor;
 mod desktop_file;
 #[cfg(feature = "dev")]
@@ -71,6 +72,7 @@ mod transition;
 mod tray;
 mod view;
 mod window;
+mod x11;
 #[cfg(feature = "dev")]
 mod xtest;
 
@@ -83,7 +85,7 @@ pub use nsh_engine::{
     App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Limits, Root,
 };
 
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;

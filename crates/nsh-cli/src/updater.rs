@@ -197,9 +197,8 @@ pub(crate) fn add_config(
     // The release archives' names have it (`platform_archive_name`).
     crate::package::check_file_version(version(config))?;
     runtime.manifest_id = manifest_id.filter(|m| *m != id).map(str::to_owned);
-    fs::create_dir_all(out)?;
     let source = out.join(format!(".{CONFIG_ASSET}"));
-    fs::write(&source, serde_json::to_vec(&runtime)?)?;
+    crate::output_dir::write(out, &source, serde_json::to_vec(&runtime)?)?;
     built.assets.push(crate::build::Asset {
         path: CONFIG_ASSET.to_owned(),
         source,
@@ -268,6 +267,7 @@ pub(crate) fn map_shipped_extensions<T>(
         let verified = trust
             .verify(&bytes, "")
             .with_context(|| format!("{file}: the app's extensions.roots refuse it"))?;
+        crate::sign::check_files(&bytes).with_context(|| file.to_string())?;
         let Some(extension) = &verified.extension else {
             bail!("{file} is a package of an app, not an extension");
         };
@@ -335,7 +335,8 @@ pub(crate) fn copy_archive(
         platform,
         extension,
     ));
-    fs::copy(archive, &release).with_context(|| format!("copy {}", archive.display()))?;
+    crate::output_dir::copy(archive, out, &release)
+        .with_context(|| format!("copy {}", archive.display()))?;
     ui::done(format!("update archive {}", ui::path(&release)));
     Ok(())
 }
@@ -367,6 +368,7 @@ pub(crate) fn archive_macos_app(
         first,
         "tar.gz",
     ));
+    crate::output_dir::check(out, &release)?;
     let output = Command::new("tar")
         .env("COPYFILE_DISABLE", "1")
         .arg("-czf")
@@ -391,7 +393,8 @@ pub(crate) fn archive_macos_app(
             platform,
             "tar.gz",
         ));
-        fs::copy(&release, &copy).with_context(|| format!("copy {}", release.display()))?;
+        crate::output_dir::copy(&release, out, &copy)
+            .with_context(|| format!("copy {}", release.display()))?;
         ui::done(format!("update archive {}", ui::path(&copy)));
     }
     Ok(())
@@ -422,6 +425,39 @@ fn archive_platform(file: &str, version: &str) -> Option<String> {
         .or_else(|| rest.strip_suffix(".zip"))
         .or_else(|| rest.strip_suffix(".apk"))?;
     (!platform.is_empty()).then(|| platform.to_owned())
+}
+
+/// Checks that the APK `file` is of the `version` a manifest is about to
+/// offer, whatever its file name says: `nsh package` gives both the version
+/// in `nsh.json`. Any other semver version is refused, a prerelease of
+/// `version` too. A label that is not semver, or differs in build metadata
+/// only (`1.3.0+free`), is of an APK built by other means: a warning.
+fn check_apk_version(file: &str, apk: &[u8], version: &str) -> anyhow::Result<()> {
+    let found = crate::apk_version::version_name(apk).with_context(|| file.to_owned())?;
+    let Some(found) = found else {
+        ui::warn(format!(
+            "{file}: its versionName cannot be read, so it is not checked to be {version}"
+        ));
+        return Ok(());
+    };
+    if found == version {
+        return Ok(());
+    }
+    let differs = semver::Version::parse(&found).is_ok_and(|found| {
+        semver::Version::parse(version).map_or(true, |version| {
+            found.cmp_precedence(&version) != std::cmp::Ordering::Equal
+        })
+    });
+    if differs {
+        bail!(
+            "{file} is version {found} (its versionName), nsh.json's is {version}: package the \
+             app again, or pass the APK of this version"
+        );
+    }
+    ui::warn(format!(
+        "{file}: its versionName is {found}, the manifest offers {version}"
+    ));
+    Ok(())
 }
 
 /// The version of `previous`, an archive of `platform` named as `nsh
@@ -496,9 +532,8 @@ fn write_delta(
         .or_else(|| file.strip_suffix(".zip"))
         .unwrap_or(file);
     let name = format!("{stem}.from-{from}.patch");
-    fs::create_dir_all(options.out)?;
     let path = options.out.join(&name);
-    fs::write(&path, &patch)?;
+    crate::output_dir::write(options.out, &path, &patch)?;
     ui::done(format!(
         "wrote {} ({}% of the archive)",
         ui::path(&path),
@@ -603,9 +638,8 @@ fn write_package_delta_within(
         old.build,
         &base_identity[..12]
     );
-    fs::create_dir_all(options.out)?;
     let path = options.out.join(&name);
-    fs::write(&path, &patch)?;
+    crate::output_dir::write(options.out, &path, &patch)?;
     ui::done(format!(
         "wrote {} ({}% of the package)",
         ui::path(&path),
@@ -758,13 +792,13 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
         asset.url = url;
         asset.sha256 = Some(nsh_updater::sha256(&bytes));
         asset.size = Some(bytes.len() as u64);
-        let is_apk = archive.extension().is_some_and(|e| e == "apk");
-        if !is_apk {
+        if archive.extension().is_some_and(|e| e == "apk") {
+            check_apk_version(file, &bytes, version)?;
+        } else {
             for previous in options.previous {
                 let Some(from) = previous_version(previous, &name, &platform) else {
                     continue;
                 };
-                fs::create_dir_all(options.out)?;
                 if let Some(delta) = write_delta(previous, &from, archive, &bytes, &options)? {
                     asset.deltas.push(delta);
                 }
@@ -828,14 +862,13 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
     manifest.platforms = platforms;
     manifest.package = package;
     let bytes = serde_json::to_vec_pretty(&manifest)?;
-    fs::create_dir_all(options.out)?;
     for (file, bytes) in &notes_files {
         let path = options.out.join(file);
-        fs::write(&path, bytes)?;
+        crate::output_dir::write(options.out, &path, bytes)?;
         ui::done(format!("wrote {}", ui::path(&path)));
     }
     let path = options.out.join(MANIFEST);
-    fs::write(&path, &bytes)?;
+    crate::output_dir::write(options.out, &path, &bytes)?;
     ui::done(format!("wrote {}", ui::path(&path)));
     match (options.key, &runtime.public_key) {
         (Some(key), Some(public)) => {
@@ -846,7 +879,7 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
             nsh_updater::verify(public, &bytes, signature.as_bytes())
                 .context("--key is not the key of nsh.json's updater.publicKey")?;
             let path = options.out.join(SIGNATURE);
-            fs::write(&path, format!("{signature}\n"))?;
+            crate::output_dir::write(options.out, &path, format!("{signature}\n"))?;
             ui::done(format!("wrote {}", ui::path(&path)));
         }
         (None, Some(_)) => {
@@ -903,6 +936,7 @@ fn package_asset(
             format!("{file}: the app's roots (updater.packages.roots) refuse it")
         })?;
     }
+    crate::sign::check_files(&bytes).with_context(|| file.to_owned())?;
     let mut asset = PackageAsset::default();
     asset.version = app.version.clone();
     asset.build = app.build;
@@ -1065,8 +1099,8 @@ mod tests {
         let config: AppConfig =
             serde_json::from_str(&fs::read_to_string(dir.join("nsh.json")).unwrap()).unwrap();
         let built_apk = dir.join("My App.apk");
-        let apk_bytes = b"PK\x03\x04fake-apk-payload";
-        fs::write(&built_apk, apk_bytes).unwrap();
+        let apk_bytes = crate::apk_version::tests::apk("1.3.0");
+        fs::write(&built_apk, &apk_bytes).unwrap();
 
         let mut archives = Vec::new();
         for platform in
@@ -1079,22 +1113,32 @@ mod tests {
         }
 
         let out = dir.join("out");
-        manifest(ManifestOptions {
-            archives: &archives,
-            package: None,
-            entry: &dir,
-            key: None,
-            notes: &[],
-            links: &[
-                "android=https://play.google.com/store/apps/details?id=com.example.app".to_owned(),
-            ],
-            previous: &[],
-            previous_packages: &[],
-            base_url: Some("https://github.com/owner/repo/releases/download/v1.3.0"),
-            channel: None,
-            out: &out,
-        })
-        .unwrap();
+        let write = || {
+            manifest(ManifestOptions {
+                archives: &archives,
+                package: None,
+                entry: &dir,
+                key: None,
+                notes: &[],
+                links: &[
+                    "android=https://play.google.com/store/apps/details?id=com.example.app"
+                        .to_owned(),
+                ],
+                previous: &[],
+                previous_packages: &[],
+                base_url: Some("https://github.com/owner/repo/releases/download/v1.3.0"),
+                channel: None,
+                out: &out,
+            })
+        };
+        // An older APK under the new version's name.
+        fs::write(&archives[1], crate::apk_version::tests::apk("1.2.0")).unwrap();
+        let error = write().unwrap_err().to_string();
+        assert!(error.contains("is version 1.2.0"), "{error}");
+        assert!(!out.join(MANIFEST).exists());
+
+        fs::write(&archives[1], &apk_bytes).unwrap();
+        write().unwrap();
         let written: Manifest =
             serde_json::from_slice(&fs::read(out.join(MANIFEST)).unwrap()).unwrap();
         let arm64 = written.platforms.get("android-aarch64").unwrap();
@@ -1104,7 +1148,7 @@ mod tests {
         );
         assert_eq!(
             arm64.sha256.as_deref(),
-            Some(nsh_updater::sha256(apk_bytes).as_str())
+            Some(nsh_updater::sha256(&apk_bytes).as_str())
         );
         assert_eq!(arm64.size, Some(apk_bytes.len() as u64));
         assert!(written.platforms.contains_key("android-arm"));
@@ -1114,6 +1158,28 @@ mod tests {
             "https://play.google.com/store/apps/details?id=com.example.app"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_apk_of_another_version_is_refused() {
+        let check = |found: &str, version: &str| {
+            check_apk_version("a.apk", &crate::apk_version::tests::apk(found), version)
+        };
+        assert!(check("1.3.0", "1.3.0").is_ok());
+        for (found, version) in [
+            ("1.2.0", "1.3.0"),
+            ("1.3.0", "1.3.0-beta.1"),
+            ("1.3.0-beta.1", "1.3.0"),
+            ("1.3.0-beta.1", "1.3.0-beta.10"),
+            ("1.3.10", "1.3.1"),
+        ] {
+            let error = check(found, version).unwrap_err().to_string();
+            assert!(error.contains(found) && error.contains(version), "{error}");
+        }
+        // Labels of other builds.
+        for found in ["1.3.0+free", "1.3", "Winter release"] {
+            assert!(check(found, "1.3.0").is_ok(), "{found}");
+        }
     }
 
     /// A manifest names the ids `nsh.json` says it replaces and the channel

@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use nsh_core::{
-    ApproxTextEngine, Bounds, EventKind, EventPayload, MountBatch, MountItem, MouseEvent, NodeId,
-    Points, Size, geometry::px, keymap::Modifiers,
+    ApproxTextEngine, Bounds, Command, EventKind, EventPayload, MountBatch, MountItem, MouseEvent,
+    NodeId, Points, Size, geometry::px, keymap::Modifiers,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
+use nsh_engine::{Engine, EngineConfig, Environment};
 
 use crate::ChannelSink;
 
@@ -49,7 +49,7 @@ fn start_source(
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("App.tsx"), source).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry: dir.join("App.tsx"),
         minify: false,
         ui_sets: vec![nsh_base::registry().into()],
@@ -65,7 +65,7 @@ fn start_source(
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }),
+        app: nsh_engine::App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(400.0), px(800.0)),
         trace: false,
         content_culling: false,
@@ -104,13 +104,15 @@ fn start_source(
 }
 
 /// What the batches tell until the log text satisfies `done`: the log, the
-/// last frame of view `box` and its id, the last font size of the log.
+/// last frame of view `box` and its id, the last font size of the log, the
+/// window the app opened.
 #[derive(Default)]
 struct Seen {
     log: String,
     frame: Option<Bounds<Points>>,
     font: Option<f32>,
     box_id: Option<NodeId>,
+    window: Option<NodeId>,
 }
 
 fn until(rx: &Receiver<MountBatch>, seen: &mut Seen, done: impl Fn(&Seen) -> bool) {
@@ -127,6 +129,12 @@ fn until(rx: &Receiver<MountBatch>, seen: &mut Seen, done: impl Fn(&Seen) -> boo
                 MountItem::Text { text, .. } if text.text.starts_with("log ") => {
                     seen.log = text.text.clone();
                     seen.font = Some(text.spans[0].style.font_size.0);
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(command),
+                } if matches!(**command, nsh_core::desktop::DesktopCommand::OpenWindow(_)) => {
+                    seen.window = Some(*id);
                 }
                 _ => {}
             }
@@ -205,6 +213,63 @@ fn a_new_scale_lays_the_app_out_again() {
     assert_eq!(seen.frame.unwrap().size.width, px(100.0));
 }
 
+const TITLE_BAR_APP: &str = r#"import { mount, Text, View } from "nsh";
+import { currentWindow, Window } from "nsh/desktop";
+
+function Bar() {
+  const win = currentWindow();
+  return (
+    <View testID="box">
+      <Text>{`log ${win.titleBar().height},${win.titleBar().left}`}</Text>
+    </View>
+  );
+}
+
+mount(() => (
+  <Window id="main" defaultSize={{ width: 400, height: 300 }} titleBar={{ style: "hidden", height: 40 }}>
+    <Bar />
+  </Window>
+));
+"#;
+
+/// The room a window's buttons take is the same on the screen at every
+/// scale, so the app reads another one after the embedding app zooms,
+/// though the platform reports none.
+#[test]
+fn a_windows_title_bar_area_follows_ui_scale() {
+    use nsh_core::{
+        desktop::WindowEvent,
+        geometry::Edges,
+        platform::{Idiom, Os},
+    };
+
+    let environment = Environment {
+        os: Os::MacOs,
+        idiom: Idiom::Desktop,
+        ..environment(1.0)
+    };
+    let (engine, rx) = start_source("title-bar", TITLE_BAR_APP, environment, false);
+    let mut seen = Seen::default();
+    until(&rx, &mut seen, |s| {
+        s.log == "log 0,0" && s.window.is_some() && s.box_id.is_some()
+    });
+    engine.control().dispatch_event(
+        seen.window.unwrap(),
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::TitleBar(Edges {
+            top: px(50.0),
+            left: px(75.0),
+            ..Default::default()
+        }))),
+    );
+    until(&rx, &mut seen, |s| s.log == "log 50,75");
+    engine.control().set_environment(Environment {
+        ui_scale: 1.25,
+        ..environment
+    });
+    until(&rx, &mut seen, |s| s.log == "log 40,60");
+}
+
 const SCREEN_INSETS_APP: &str = r#"import { mount, safeAreaInsets, Text, View } from "nsh";
 import { NavPage, NavStack, createNavStack } from "nsh/base";
 
@@ -238,6 +303,7 @@ struct InsetsSeen {
     screen_id: Option<NodeId>,
     child_id: Option<NodeId>,
     child_y: Option<Points>,
+    header: Option<Points>,
     log: String,
 }
 
@@ -256,6 +322,7 @@ fn until_insets(
                     id,
                     kind: ViewKind::Screen,
                 } => seen.screen_id = Some(*id),
+                MountItem::ScreenConfig { config, .. } => seen.header = Some(config.header_height),
                 MountItem::ViewProps { id, props }
                     if props.test_id.as_deref() == Some("envchild") =>
                 {
@@ -304,20 +371,24 @@ fn screen_insets_follow_ui_scale() {
             left: px(4.0),
         }),
     );
+    // The native header above the content is measured in them too, once, and
+    // keeps its size.
+    engine.control().set_screen_header(sid, Some(px(52.0)));
+    let header = Some(px(52.0));
     until_insets(&rx, &mut seen, |s| {
-        s.log == "insets 22,4,17,2" && s.child_y == Some(px(44.0))
+        s.log == "insets 22,4,17,2" && s.child_y == Some(px(44.0)) && s.header == header
     });
 
     // Changing ui_scale dynamically re-scales the screen's reported insets
     // for both JS `safeAreaInsets()` and core `env(safe-area-inset-*)`.
     engine.control().set_environment(environment(0.5));
     until_insets(&rx, &mut seen, |s| {
-        s.log == "insets 88,16,68,8" && s.child_y == Some(px(44.0))
+        s.log == "insets 88,16,68,8" && s.child_y == Some(px(44.0)) && s.header == header
     });
 
     // Returning to 1.0 restores the exact platform-point insets with no drift.
     engine.control().set_environment(environment(1.0));
     until_insets(&rx, &mut seen, |s| {
-        s.log == "insets 44,8,34,4" && s.child_y == Some(px(44.0))
+        s.log == "insets 44,8,34,4" && s.child_y == Some(px(44.0)) && s.header == header
     });
 }

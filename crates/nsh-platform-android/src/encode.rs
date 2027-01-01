@@ -735,6 +735,7 @@ pub(crate) fn encode(
                         });
                         e.bool(c.hidden);
                         e.bool(c.animated);
+                        e.bool(c.full_screen);
                     }
                     Command::Dialog(d) => {
                         // Unbox first: moving `buttons` and then `input` out of
@@ -776,6 +777,7 @@ pub(crate) fn encode(
                         e.bool(block);
                     }
                     Command::ClearJsResponder => e.int(15),
+                    Command::EndPresses => e.int(77),
                     Command::SetSelection { start, end } => {
                         e.int(16);
                         e.int(start as i32);
@@ -1105,6 +1107,8 @@ pub(crate) fn encode(
                                 e.bool(actions.play);
                                 e.bool(actions.pause);
                                 e.bool(actions.stop);
+                                e.bool(actions.next_track);
+                                e.bool(actions.previous_track);
                             }
                             _ => e.int(-1),
                         }
@@ -1127,6 +1131,7 @@ pub(crate) fn encode(
                                 e.int(id as i32);
                                 e.string(notification.id);
                                 e.string(notification.title);
+                                e.string(notification.subtitle);
                                 e.string(notification.body);
                                 e.bool(notification.silent);
                                 // The app's sound as a raw resource name, "" for none.
@@ -1367,7 +1372,13 @@ fn view_style(e: &mut Encoded, s: &ViewStyle) {
         BorderStyle::Dotted => 2,
     });
     e.float(s.opacity);
-    e.bool(s.overflow_hidden);
+    e.int(if s.overflow_hidden {
+        1
+    } else if s.overflow_visible {
+        2
+    } else {
+        0
+    });
     for v in view_transform(&s.transform, |_| None) {
         e.float(v);
     }
@@ -1593,10 +1604,10 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::Progress => 5,
         Cursor::Help => 6,
         Cursor::Crosshair => 7,
-        Cursor::Move => 8,
+        Cursor::Move | Cursor::AllScroll => 8,
         Cursor::Grab => 9,
         Cursor::Grabbing => 10,
-        Cursor::NotAllowed => 11,
+        Cursor::NotAllowed | Cursor::NoDrop => 11,
         Cursor::ZoomIn => 12,
         Cursor::ZoomOut => 13,
         // Android's pointer icons have no single-arrow or barred resize
@@ -1607,6 +1618,10 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
         Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
         Cursor::VerticalText => 19,
+        Cursor::ContextMenu => 20,
+        Cursor::Alias => 21,
+        Cursor::Copy => 22,
+        Cursor::Cell => 23,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
@@ -1856,6 +1871,9 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     if s.invalid {
         flags |= 1 << 14;
     }
+    if s.required {
+        flags |= 1 << 15;
+    }
     e.int(flags);
     match &a.value {
         Some(v) => {
@@ -1922,11 +1940,14 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     // Beside the accessibility state's: that one is also set by an
     // `accessibilityState` alone, which keeps no focus from an input.
     e.bool(p.disabled);
-    // A slider's thumb, dragged sideways: `Box.java` `keepsEdgeSwipe`.
+    // A slider's thumb or a vertical splitter bar, dragged sideways:
+    // `Box.java` `keepsEdgeSwipe`.
     e.bool(
-        a.role == AccessibilityRole::Adjustable
-            && a.orientation == Some(nsh_core::geometry::Axis::Horizontal)
-            && !p.disabled,
+        !p.disabled
+            && ((a.role == AccessibilityRole::Adjustable
+                && a.orientation == Some(nsh_core::geometry::Axis::Horizontal))
+                || (a.role == AccessibilityRole::Splitter
+                    && a.orientation == Some(nsh_core::geometry::Axis::Vertical))),
     );
     e.bool(p.selectable_view);
     e.bool(p.continues_text);
@@ -1968,6 +1989,7 @@ fn key_capture(e: &mut Encoded, capture: &KeyCapture) {
                 e.int(crate::keymap::capture_modifiers(key.modifiers));
             }
         }
+        KeyCapture::AllButTab => e.int(3),
         // A future rule this Android runtime does not know captures none.
         _ => e.int(0),
     }
@@ -2025,6 +2047,7 @@ fn role_index(role: AccessibilityRole) -> i32 {
         Textbox => 45,
         TabPanel => 46,
         Status => 47,
+        Splitter => 48,
     }
 }
 
@@ -2092,6 +2115,7 @@ fn input(e: &mut Encoded, c: &InputConfig) {
         KeyboardType::Url => 5,
         KeyboardType::Numeric => 6,
         KeyboardType::NumbersAndPunctuation => 7,
+        KeyboardType::AsciiCapable => 9,
     });
     e.int(match c.return_key {
         ReturnKeyType::Default => 0,
@@ -2176,6 +2200,7 @@ fn input(e: &mut Encoded, c: &InputConfig) {
         Some(axes) => e.string(axes),
         None => e.int(-1),
     }
+    e.float(s.line_height.0);
 }
 
 // --- Canvas drawings (`CanvasPainter.java`) ---------------------------------
@@ -2528,6 +2553,15 @@ mod tests {
         assert_eq!(
             role_index(AccessibilityRole::Status),
             role_index(AccessibilityRole::TabPanel) + 1
+        );
+    }
+
+    /// A splitter follows the roles `A11y.java` already names.
+    #[test]
+    fn a_splitter_follows_the_roles_a11y_java_names() {
+        assert_eq!(
+            role_index(AccessibilityRole::Splitter),
+            role_index(AccessibilityRole::Status) + 1
         );
     }
 
@@ -2986,6 +3020,18 @@ mod tests {
             ]
         );
 
+        // The rules without keys: their mode alone, as `KeyCaptures.java`
+        // names it.
+        for (rule, mode) in [
+            (KeyCapture::None, 0),
+            (KeyCapture::All, 1),
+            (KeyCapture::AllButTab, 3),
+        ] {
+            let mut e = Encoded::default();
+            key_capture(&mut e, &rule);
+            assert_eq!(e.bytes, i32::to_le_bytes(mode), "{rule:?}");
+        }
+
         for (focusable, expected) in [(None, -1), (Some(false), 0), (Some(true), 1)] {
             let props = ViewProps {
                 focusable,
@@ -3135,12 +3181,20 @@ mod tests {
             let ints = encoded.bytes.as_chunks::<4>().0;
             i32::from_le_bytes(ints[ints.len() - 10])
         };
-        let (slider, tabs) = (AccessibilityRole::Adjustable, AccessibilityRole::Tablist);
+        let (slider, splitter, tabs) = (
+            AccessibilityRole::Adjustable,
+            AccessibilityRole::Splitter,
+            AccessibilityRole::Tablist,
+        );
         let (sideways, upright) = (Some(Axis::Horizontal), Some(Axis::Vertical));
         assert_eq!(encoded(slider, sideways, false), 1);
         assert_eq!(encoded(slider, sideways, true), 0);
         assert_eq!(encoded(slider, upright, false), 0);
         assert_eq!(encoded(slider, None, false), 0);
+        assert_eq!(encoded(splitter, upright, false), 1);
+        assert_eq!(encoded(splitter, upright, true), 0);
+        assert_eq!(encoded(splitter, sideways, false), 0);
+        assert_eq!(encoded(splitter, None, false), 0);
         assert_eq!(encoded(tabs, sideways, false), 0);
     }
 
@@ -3151,6 +3205,7 @@ mod tests {
         let config = InputConfig {
             style: ResolvedTextStyle {
                 letter_spacing: Points(2.5),
+                line_height: Points(24.0),
                 font_variant: FontVariant(FontVariant::TABULAR_NUMS | FontVariant::SMALL_CAPS),
                 ..ResolvedTextStyle::default()
             },
@@ -3199,31 +3254,38 @@ mod tests {
         assert_eq!(with_variant[7], 2.5f32.to_bits() as i32);
         let encoded = encode_for(config.clone());
         assert!(
-            matches!(&encoded.objects[with_variant[with_variant.len() - 2] as usize],
+            matches!(&encoded.objects[with_variant[with_variant.len() - 3] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'tnum' 1")
         );
-        assert_eq!(with_variant.last(), Some(&-1));
+        assert_eq!(with_variant[with_variant.len() - 2], -1);
+        assert_eq!(with_variant.last(), Some(&(24.0f32.to_bits() as i32)));
 
         let mut explicit = config.clone();
+        explicit.style.line_height = Points(22.75);
         explicit.style.font_feature_settings =
             nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3").unwrap();
         explicit.style.font_variation_settings =
             nsh_core::FontVariationSettings::parse("'wdth' 75.5, 'GRAD' 150").unwrap();
         let ints = ints_for(explicit.clone());
         let objects = encode_for(explicit.clone()).objects;
-        assert!(matches!(&objects[ints[ints.len() - 2] as usize],
+        assert!(matches!(&objects[ints[ints.len() - 3] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'ss01' 3, 'tnum' 0"));
-        assert!(matches!(&objects[*ints.last().unwrap() as usize],
+        assert!(matches!(&objects[ints[ints.len() - 2] as usize],
             Obj::Str(s) if s == "'GRAD' 150, 'wdth' 75.5"));
+        assert_eq!(ints.last(), Some(&(22.75f32.to_bits() as i32)));
 
         let mut reset = explicit;
         reset.style.letter_spacing = Points(0.0);
+        reset.style.line_height = Points(0.0);
         reset.style.font_variant = FontVariant(0);
         reset.style.font_feature_settings = Default::default();
         reset.style.font_variation_settings = Default::default();
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
-        assert_eq!(reset_ints[reset_ints.len() - 2..], [-1, -1]);
+        assert_eq!(
+            reset_ints[reset_ints.len() - 3..],
+            [-1, -1, 0.0f32.to_bits() as i32]
+        );
     }
 
     #[test]

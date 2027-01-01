@@ -204,12 +204,21 @@ mod external {
     pub(super) const SENT: u8 = 2;
 }
 
+/// Why a view has a frame due (`Shared::due`).
+mod due {
+    pub(super) const NONE: u8 = 0;
+    /// Its renderer animates.
+    pub(super) const ANIMATES: u8 = 1;
+    /// Something changed.
+    pub(super) const CHANGED: u8 = 2;
+}
+
 /// What the main thread and the render thread share of a view.
 #[derive(Default)]
 struct Shared {
     frames: Mutex<SharedFrames>,
-    /// A frame is due: something changed, or its renderer animates.
-    due: AtomicBool,
+    /// Whether a frame is due, and why ([`due`]).
+    due: AtomicU8,
     /// Set by [`GpuWaker::wake`] from an external thread.
     external_dirty: AtomicU8,
     /// The renderer animates or found no free destination.
@@ -438,7 +447,7 @@ impl View {
         {
             self.changed = true;
         }
-        self.shared.due.store(true, Ordering::Release);
+        self.shared.due.store(due::CHANGED, Ordering::Release);
     }
 
     fn needs_render(&self) -> bool {
@@ -450,7 +459,7 @@ impl View {
         // `SeqCst` pairs with `external_dirty.fetch_max(DIRTY, SeqCst)` and each
         // backend's `ticking.store(false, SeqCst)` / `ticking.load(SeqCst)`
         // Dekker handshake so a wake cannot be missed on weakly-ordered CPUs.
-        (self.shared.due.load(Ordering::SeqCst)
+        (self.shared.due.load(Ordering::SeqCst) != due::NONE
             || self.shared.external_dirty.load(Ordering::SeqCst) != external::CLEAN)
             && has_area(self.pixels)
             && self.shared.shows()
@@ -579,7 +588,12 @@ impl GpuViews {
                 }
             }) as OnError
         });
-        shared.due.store(source.is_some(), Ordering::Release);
+        let due = if source.is_some() {
+            due::CHANGED
+        } else {
+            due::NONE
+        };
+        shared.due.store(due, Ordering::Release);
         self.send(Command::Set(id, shared, source, report));
     }
 
@@ -708,7 +722,7 @@ impl GpuViews {
             view.shared
                 .external_dirty
                 .store(external::CLEAN, Ordering::Release);
-            view.shared.due.store(false, Ordering::Release);
+            view.shared.due.store(due::NONE, Ordering::Release);
             self.send(Command::Remove(id));
         }
     }
@@ -1047,7 +1061,7 @@ impl RenderView {
                 self.shared
                     .external_dirty
                     .store(external::CLEAN, Ordering::Release);
-                self.shared.due.store(false, Ordering::Release);
+                self.shared.due.store(due::NONE, Ordering::Release);
                 #[cfg(target_os = "macos")]
                 self.shared.clock.store(false, Ordering::SeqCst);
                 self.fail("The GPU renderer panicked");
@@ -1069,7 +1083,13 @@ impl RenderView {
         #[cfg(not(target_os = "macos"))]
         let check = !external;
         let animating = self.renderer.is_some() && !self.dirty && check && self.animating();
-        let due = self.renderer.is_some() && (self.dirty || external || animating);
+        let due = if self.renderer.is_some() && (self.dirty || external) {
+            due::CHANGED
+        } else if animating {
+            due::ANIMATES
+        } else {
+            due::NONE
+        };
         #[cfg(target_os = "macos")]
         if !self.dirty || self.renderer.is_none() {
             self.shared.clock.store(animating, Ordering::SeqCst);
@@ -1101,7 +1121,7 @@ fn make_waker(shared: &Arc<Shared>, wake: &Arc<Mutex<Option<Wake>>>) -> GpuWaker
             .external_dirty
             .fetch_max(external::DIRTY, Ordering::SeqCst)
             != external::CLEAN;
-        shared.due.store(true, Ordering::SeqCst);
+        shared.due.store(due::CHANGED, Ordering::SeqCst);
         if !was_dirty && let Some(wake) = wake.upgrade() {
             let cb = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
             if let Some(cb) = cb {
@@ -1286,7 +1306,7 @@ fn run(
         }
         let Some(device) = opened.as_ref().and_then(Option::as_ref) else {
             for view in views.values() {
-                view.shared.due.store(false, Ordering::Release);
+                view.shared.due.store(due::NONE, Ordering::Release);
             }
             continue;
         };
@@ -1563,6 +1583,14 @@ fn render(
         view.dirty = true;
     }
     if !view.dirty && !view.animating() {
+        // An animation that ended since the last frame leaves none due. A
+        // change marked meanwhile stays: its command or wake comes next.
+        let _ = view.shared.due.compare_exchange(
+            due::ANIMATES,
+            due::NONE,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
         #[cfg(target_os = "macos")]
         view.shared.clock.store(false, Ordering::SeqCst);
         return false;
@@ -1603,7 +1631,12 @@ fn render(
             if view.presenter.is_some() {
                 // The pool can be full at either lookup. Keep the change
                 // for the next display frame, even if a wake brought it.
-                view.shared.due.store(true, Ordering::Release);
+                let due = if view.dirty {
+                    due::CHANGED
+                } else {
+                    due::ANIMATES
+                };
+                view.shared.due.store(due, Ordering::Release);
                 view.shared.clock.store(true, Ordering::SeqCst);
             }
             return false;
@@ -1905,6 +1938,36 @@ mod tests {
             finish(&mut views);
             assert_eq!(frames.load(Ordering::Relaxed) as usize, held.len() + 1);
             assert!(!views.needs_clock() && !views.has_unscheduled_change());
+        }
+
+        #[test]
+        fn an_animation_that_ends_while_the_pool_is_full_stops_the_clock() {
+            let (source, running, asked) = timed();
+            let Some((mut views, _)) = presenting(source) else {
+                return;
+            };
+            let mut held = Vec::new();
+            loop {
+                let before = asked.load(Ordering::SeqCst);
+                views.tick(|_| {});
+                finish(&mut views);
+                // Asked before a frame and after it: only before it once no
+                // surface is free (the first is not asked for before).
+                if !held.is_empty() && asked.load(Ordering::SeqCst) == before + 1 {
+                    break;
+                }
+                let surface = views.with_surface(1, Type::retain).unwrap();
+                surface.increment_use_count();
+                held.push(surface);
+            }
+            assert!(views.needs_clock() && views.wants_frame());
+            running.store(false, Ordering::SeqCst);
+            views.tick(|_| {});
+            finish(&mut views);
+            assert!(!views.needs_clock() && !views.wants_frame());
+            for surface in &held {
+                surface.decrement_use_count();
+            }
         }
 
         #[test]
@@ -2346,6 +2409,61 @@ mod tests {
         assert!(!views.wants_frame(), "the clear was delivered");
     }
 
+    /// Animates while `running`; counts how often it said it does.
+    struct Timed {
+        running: Arc<AtomicBool>,
+        asked: Arc<AtomicUsize>,
+    }
+
+    impl GpuRenderer for Timed {
+        fn animating(&self) -> bool {
+            let running = self.running.load(Ordering::SeqCst);
+            self.asked.fetch_add(running.into(), Ordering::SeqCst);
+            running
+        }
+
+        fn render(&mut self, _: &mut GpuFrame<'_>) {}
+    }
+
+    fn timed() -> (GpuSource, Arc<AtomicBool>, Arc<AtomicUsize>) {
+        let running = Arc::new(AtomicBool::new(true));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let shared = (running.clone(), asked.clone());
+        let source = nsh_gpu::renderer_source(move || Timed {
+            running: shared.0.clone(),
+            asked: shared.1.clone(),
+        });
+        (source, running, asked)
+    }
+
+    /// An animation that ends on its own, between two frames, stops the
+    /// clock, and a later one runs and ends again.
+    #[test]
+    fn an_animation_that_ends_between_frames_stops_the_clock() {
+        let (source, running, asked) = timed();
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        views.set(1, Some(source));
+        for round in 1..=2 {
+            running.store(true, Ordering::SeqCst);
+            views.set_size(1, size(px(2.0 * round as f32), px(2.0)), 1.0);
+            // One frame, after which it is still running.
+            let before = asked.load(Ordering::SeqCst);
+            views.tick(|_| {});
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while asked.load(Ordering::SeqCst) == before {
+                let worker = views.worker.as_ref().unwrap();
+                if matches!(*worker.device.lock().unwrap(), Opened::Failed) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "no frame within five seconds");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(views.wants_frame(), "round {round}: it animates");
+            running.store(false, Ordering::SeqCst);
+            settle(&mut views, round);
+        }
+    }
+
     /// A view out of sight with a frame due asks no frame of its own, but
     /// says it waits for sight, so a backend that hears of no view coming
     /// back keeps asking; one in sight wants its frame. No render thread
@@ -2358,7 +2476,7 @@ mod tests {
             scale: 1.0,
             ..View::default()
         };
-        view.shared.due.store(true, Ordering::Release);
+        view.shared.due.store(due::CHANGED, Ordering::Release);
         #[cfg(target_os = "android")]
         view.shared.windowed.store(true, Ordering::Release);
         views.views.insert(1, view);
@@ -2369,7 +2487,10 @@ mod tests {
         views.set_hidden(1, false);
         assert!(views.wants_frame() && !views.due_out_of_sight());
         // Nothing due: it waits for nothing.
-        views.views[&1].shared.due.store(false, Ordering::Release);
+        views.views[&1]
+            .shared
+            .due
+            .store(due::NONE, Ordering::Release);
         views.set_hidden(1, true);
         assert!(!views.wants_frame() && !views.due_out_of_sight());
     }

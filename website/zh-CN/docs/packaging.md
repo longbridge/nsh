@@ -296,7 +296,7 @@ Android 默认由系统决定屏幕方向。需要固定或限制整个应用的
 
 在宽度至少 600 dp 的屏幕上，Android 16 会对目标 API 36（默认值）的应用忽略它，平板或展开的折叠屏会以任意方向显示应用：页面要按两种方向布局。
 
-不写该键时不会生成此属性，保持 Android 默认行为。`nsh run --target android` 也会对开发宿主应用相同的设置。页面级的 [`supportedOrientations`](../elements/nav-stack.md#navpage-属性) 在页面显示期间仍会临时覆盖它，页面退出后恢复为应用声明的方向。
+不写该键时不会生成此属性，保持 Android 默认行为。`nsh run --target android` 也会对开发宿主应用相同的设置。页面级的 [`supportedOrientations`](../elements/nav-stack.md#navpage-属性) 在页面显示期间仍会临时覆盖它，页面退出后恢复为应用声明的方向；应用运行时也可以用 [`setSupportedOrientations`](../modules/nsh-mobile.md#setsupportedorientations) 覆盖它。
 
 ### 明文 HTTP
 
@@ -869,7 +869,7 @@ nsh package --target windows --run
 写出 `.nsh\out\<Name>\`（带应用图标的可执行文件 `<Name>.exe`、`nsh\assets\…`、包含窗口标题、应用 id、版本、外观和 nsh.json 中窗口设置的 `nsh\app.json`，以及
 TSX 应用的 `nsh\bundle.nshc`），以及同样内容的 `.nsh\out\<Name>.zip`。TSX 应用不需要任何工具；Rust 应用的 runner 用 Visual Studio
 Build Tools 构建。请在 Windows 上打包：运行器是为构建它的机器构建的，而且只有
-Windows 能嵌入图标。应用可以从目录被复制到的任何位置运行。`nsh package` 还会写出 Inno Setup 脚本 `.nsh\out\<Name>.iss`，装有 Inno Setup 6
+Windows 能嵌入图标。应用可以从目录被复制到的任何位置运行。`nsh package` 还会写出 Inno Setup 脚本 `.nsh\out\<Name>.iss`，装有 Inno Setup
 时编译成 `.nsh\out\<Name>-setup.exe`：按用户安装（不需要管理员权限），带开始菜单快捷方式和“已安装的应用”条目，并支持原地升级。见 [Windows](./windows.md#打包)。
 
 ### MSIX
@@ -893,7 +893,7 @@ nsh package --target windows --format msix --sign cert.pfx  # 签名后可在 St
 
 在负责打包的 Windows 机器（或 CI runner）上：
 
-1. **安装工具。** TSX 应用不需要任何工具；Rust 应用的 runner 用 Visual Studio Build Tools 构建。安装程序需要 Inno Setup 6：`winget install JRSoftware.InnoSetup`。
+1. **安装工具。** TSX 应用不需要任何工具；Rust 应用的 runner 用 Visual Studio Build Tools 构建。安装程序需要 Inno Setup 7：`winget install JRSoftware.InnoSetup.7`。也可以用 Inno Setup 6，但它做出的安装程序没有中文。
 2. **获取代码签名证书**：从证书颁发机构购买，或使用 Azure Trusted Signing 这样的云签名服务。未签名的可执行文件照样能运行，但 SmartScreen 会提示发布者未知，一些杀毒软件也会对它们抱有怀疑。
 3. **安装 Windows SDK** 以获得 `signtool.exe`（它随 Visual Studio 安装程序的 Windows SDK 组件提供）。
 
@@ -917,7 +917,7 @@ nsh package --target windows
 .nsh\out\<Name>\           the app: <Name>.exe and nsh\
 .nsh\out\<Name>.zip        the same, as an archive
 .nsh\out\<Name>.iss        the Inno Setup script
-.nsh\out\<Name>-setup.exe  the installer, when Inno Setup 6 is installed
+.nsh\out\<Name>-setup.exe  the installer, when Inno Setup is installed
 ```
 
 安装程序不需要管理员权限：它为当前用户安装到 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式和可用于卸载的“已安装的应用”条目，并在原位升级已安装的副本（会先关闭应用）。无论升级还是卸载，应用的数据都会保留，只有 `nsh.json` `windows.removeOnUninstall` 列出的路径会被卸载程序删掉。详情见[打包：Windows](./packaging.md#windows)。
@@ -928,12 +928,12 @@ nsh package --target windows
 
 ```powershell
 signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /n "Example Inc" .nsh\out\Notes\Notes.exe
-& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" .nsh\out\Notes.iss
+& "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe" .nsh\out\Notes.iss
 signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /n "Example Inc" .nsh\out\Notes-setup.exe
 signtool verify /pa .nsh\out\Notes-setup.exe
 ```
 
-`ISCC.exe` 用 `nsh package` 写出的脚本重新编译安装程序，这次包含已签名的可执行文件；它的路径取决于 Inno Setup 的安装位置（为整台机器安装时是 `C:\Program Files (x86)\Inno Setup 6\ISCC.exe`）。如果你也发布 `.zip`，同样要从已签名的目录重新制作。始终加上时间戳（`/tr`）：这样证书过期后签名仍然有效。
+`ISCC.exe` 用 `nsh package` 写出的脚本重新编译安装程序，这次包含已签名的可执行文件；它的路径取决于 Inno Setup 的安装位置（为整台机器安装时是 `C:\Program Files\Inno Setup 7\ISCC.exe`）。如果你也发布 `.zip`，同样要从已签名的目录重新制作。始终加上时间戳（`/tr`）：这样证书过期后签名仍然有效。
 
 #### 分发
 
@@ -953,7 +953,7 @@ SmartScreen 根据信誉做判断，信誉随着人们下载和运行同一证�
 
 | 问题 | 处理方法 |
 |---|---|
-| `.nsh\out` 中没有 `<Name>-setup.exe` | 没有安装 Inno Setup 6，或不在 `nsh package` 查找的位置：用 `winget install JRSoftware.InnoSetup` 安装，或用 `ISCC.exe` 编译 `.nsh\out\<Name>.iss`。 |
+| `.nsh\out` 中没有 `<Name>-setup.exe` | 没有安装 Inno Setup，或不在 `nsh package` 查找的位置：用 `winget install JRSoftware.InnoSetup.7` 安装，或用 `ISCC.exe` 编译 `.nsh\out\<Name>.iss`。 |
 | 可执行文件显示默认图标 | 它是在 macOS 或 Linux 上打包的：在 Windows 上打包才能嵌入图标。 |
 | 无法识别 `signtool` | 在 Developer PowerShell 中运行，或把 Windows SDK 的 `bin\<version>\x64` 目录加入 `PATH`。 |
 | `SignTool Error: No certificates were found that met all the given criteria` | 证书不在 `signtool` 搜索的存储中，或 `/n` 与证书的使用者不匹配：用 `certutil -user -store My` 列出证书。 |
@@ -1219,7 +1219,7 @@ NSH 在 iOS 上不读取用户默认设置（温度单位取自区域设置）�
 在 `nsh.json` 中（`"icon": "icon.png"`）或通过 `--icon` 提供一张正方形 PNG（最好是 1024×1024）或 SVG。
 打包时，NSH 保持 SVG 的宽高比，将它居中绘制到 1024×1024 的 PNG 上，再生成各平台的图标资源：
 
-- **iOS：** 由 Xcode 的 `actool` 编译进应用的资源目录（`Assets.car`），iOS 所需的各种尺寸都由它生成。
+- **iOS：** 由 Xcode 的 `actool` 编译进应用的资源目录（`Assets.car`），iOS 所需的各种尺寸都由它生成。App Store Connect 要求图标完全不透明且不含 Alpha 通道（ITMS-90717）：面向真机的 `nsh package --target ios` 打包会自动剥离全不透明 PNG/SVG 中未使用的 Alpha 通道（保留色彩空间 chunk），并在图标包含透明像素时直接报错；模拟器打包（`--target ios-simulator`）以及 TSX/Rust 应用的 `nsh run --target ios` 不受限制，继续按原样编译 `ios/Assets.xcassets`。
 - **Android：** 缩放到 192×192，用作启动器图标（`mipmap-xxxhdpi`）；也可以用自适应图标，见下文。
 - **macOS：** 由 `sips` 转换为 `AppIcon.icns`。`nsh run --target macos` 和 `nsh test --target macos` 会在程序坞和应用切换器里显示这张 PNG。
 - **Linux：** 复制为 `<id>.png`，`.desktop` 文件以它作为 `Icon`。

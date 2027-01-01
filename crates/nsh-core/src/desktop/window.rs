@@ -195,8 +195,9 @@ pub struct TitleBarOptions {
     /// window's top left corner (macOS's traffic lights). On Windows the
     /// caption buttons move `x` in from the top right corner and `y` down,
     /// with the same inset below them, so their hover fills stay inside an
-    /// inset header. GTK places its window buttons by the desktop's
-    /// decoration layout, so on Linux it has no effect.
+    /// inset header; `y` stops where the buttons are 24 points tall. GTK
+    /// places its window buttons by the desktop's decoration layout, so on
+    /// Linux it has no effect.
     pub controls_offset: Option<Point<Points>>,
     /// Who draws the window's buttons (close, minimize, maximize):
     /// `System` keeps the platform's; `App` hides them for an app that
@@ -534,6 +535,12 @@ attributes! {
     smooth_wheel: bool = "smoothWheel", plain;
     /// Progress on its taskbar button or the Dock's icon.
     progress: Option<WindowProgress> = "progress", nullable;
+    /// Its own color scheme: its title bar and frame, its backdrop, the
+    /// menus and popovers opened from it, and inside it `colorScheme()`,
+    /// `dark()`, `dark:` classes and the theme's colors. `null` (the
+    /// default) follows the app's (`setColorScheme`, `nsh.json`
+    /// `"appearance"`, else the system's), which it never changes.
+    color_scheme: Option<crate::platform::ColorScheme> = "colorScheme", nullable;
 }
 
 // `window().attributes(WindowAttributes { .. })`: a static value.
@@ -571,6 +578,7 @@ impl WindowAttributes {
             capture: Some(true),
             smooth_wheel: Some(false),
             progress: Some(None),
+            color_scheme: Some(None),
         };
         match kind {
             WindowKind::Normal => normal,
@@ -1151,7 +1159,8 @@ pub(crate) struct WindowRecord {
     pub(crate) sent: WindowAttributes,
     /// Set since the last commit (merged over `sent`).
     pub(crate) pending: WindowAttributes,
-    /// The content size last sent for `sizeToContent`.
+    /// The content size last sent for `sizeToContent`, in the screen's
+    /// points (the content's times the UI scale).
     pub(crate) fitted: Option<Size<Points>>,
     /// The size it opened at, its content's until the platform reports
     /// it (`Core::set_root_size`).

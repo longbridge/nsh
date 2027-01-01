@@ -34,9 +34,9 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
-    protocol::{BundleFormat, HostPlatform},
+    protocol::{BundleFormat, HostPlatform, shown_url},
 };
-use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
+use nsh_engine::{App, BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, HotUpdate, Limits, Policy};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     runtime::AnyObject, sel,
@@ -135,7 +135,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         error: None,
     }));
     SESSIONS.with(|s| s.borrow_mut().insert(key, ui.clone()));
-    show_status(&ui, &format!("Connecting to {url}…"));
+    show_status(&ui, &format!("Connecting to {}…", shown_url(&url)));
 
     let surface = view.surface();
     surface.set_error_handler(Box::new(move |message| {
@@ -152,6 +152,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
     let mut host = HostInfo::new(HostPlatform::MacOs);
     host.device = device_name();
     host.bytecode_version = BYTECODE_VERSION.to_owned();
+    host.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
     host.ui_sets = crate::app::ui_sets()
         .iter()
         .flat_map(nsh_core::element::Registry::sets)
@@ -362,9 +363,10 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 // SAFETY: compiled for this runtime's bytecode version (the
                 // handshake) by the dev server the developer connected to,
                 // a trusted source (docs/dev/sandbox.md).
-                BundleFormat::Bytecode => {
-                    unsafe { Bundle::bytecode(bytes) }.with_policy(Policy::development())
-                }
+                BundleFormat::Bytecode => match unsafe { Bundle::compiled(bytes) } {
+                    Ok(bundle) => bundle.with_policy(Policy::development()),
+                    Err(err) => return show_error(ui, "Invalid bundle", &err.to_string(), true),
+                },
                 BundleFormat::Source => match String::from_utf8(bytes) {
                     Ok(code) => Bundle::source(code).with_policy(Policy::development()),
                     Err(_) => {
@@ -384,8 +386,14 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             // attributes with the first commit.
             bundle = bundle
                 .with_main_window(window.as_deref())
-                .with_application(application.as_deref())
-                .with_extensions(dev_extensions(extensions));
+                .with_application(application.as_deref());
+            // (Extension packages run on QuickJS only.)
+            #[cfg(any(feature = "js", feature = "nshs"))]
+            {
+                bundle = bundle.with_extensions(dev_extensions(extensions));
+            }
+            #[cfg(not(any(feature = "js", feature = "nshs")))]
+            drop(extensions);
             bundle = match bundle
                 .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
@@ -1020,6 +1028,7 @@ fn hide_error(ui: &RefCell<DevUi>) {
 
 /// The extensions the dev server sends with the app (`nsh run --extension`),
 /// as the engine runs them: from source, on no trial.
+#[cfg(any(feature = "js", feature = "nshs"))]
 fn dev_extensions(
     extensions: Vec<nsh_dev::protocol::DevExtension>,
 ) -> Vec<nsh_engine::LaunchedExtension> {

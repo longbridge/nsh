@@ -9,7 +9,8 @@
     "currencyBefore": true,
     "currencySpace": " ",
     "compactShort": [[3, " mil"], [6, " mi"], [9, " bi"], [12, " tri"]],
-    "compactLong": [[3, " mil"], [6, " milhões"], [9, " bilhões"], [12, " trilhões"]]
+    "compactLong": [[3, " mil"], [6, " milhões"], [9, " bilhões"], [12, " trilhões"]],
+    "compactLongOne": [[6, " milhão"], [9, " bilhão"], [12, " trilhão"]]
   },
   "currencies": {"AFN": ["AFN", "؋"], "ARS": ["ARS", "$"], "AUD": ["AU$", "$"], "BRL": "R$", "CAD": ["CA$", "$"], "CHF": ["CHF", "Fr."], "CLP": ["CLP", "$"], "CNY": ["CN¥", "¥"], "COP": ["COP", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": "£", "HKD": ["HK$", "$"], "IDR": ["IDR", "Rp"], "ILS": "₪", "INR": "₹", "JPY": ["JP¥", "¥"], "KRW": "₩", "MXN": ["MX$", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["NZ$", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["SGD", "$"], "THB": "฿", "TRY": ["TRY", "₺"], "TWD": "NT$", "UAH": ["UAH", "₴"], "USD": ["US$", "$"], "VND": "₫", "ZAR": ["ZAR", "R"]},
   "dates": {
@@ -21,12 +22,15 @@
     "periodSpace": " ",
     "hourSuffix": "",
     "numeric": [["day", "/"], ["month", "/"], ["year", ""]],
+    "padDay": true,
+    "padMonth": true,
     "shortYear2digit": false,
     "text": [["day", " de "], ["month", " de "], ["year", ""]],
     "textLong": null,
     "weekdayFirst": true,
     "weekdaySep": ", ",
     "dateTimeSep": ", ",
+    "dateTimeAt": " às ",
     "names": {
       "months": [
         "janeiro",
@@ -229,6 +233,16 @@
     }
   },
   "regions": {
-    "PT": {"numbers": {"group": " ", "minGrouping": 2, "currencyBefore": false, "currencySpace": " "}}
+    "PT": {
+      "numbers": {
+        "group": " ",
+        "minGrouping": 2,
+        "currencyBefore": false,
+        "currencySpace": " ",
+        "compactShort": [[3, " mil"], [6, " M"], [9, " mM"], [12, " Bi"]],
+        "compactLong": [[3, " mil"], [6, " milhões"], [9, " mil milhões"], [12, " biliões"]],
+        "compactLongOne": [[6, " milhão"], [12, " bilião"]]
+      }
+    }
   }
 }

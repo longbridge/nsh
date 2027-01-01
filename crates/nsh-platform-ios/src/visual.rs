@@ -19,6 +19,7 @@ use nsh_core::{
     canvas::FillRule,
     geometry::{Points, px},
 };
+use nsh_platform_apple::gradient_layer::set_colors;
 use objc2::{
     DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -28,9 +29,9 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGMutablePath;
 use objc2_foundation::{NSArray, NSNumber, NSObjectProtocol, NSString, ns_string};
 use objc2_quartz_core::{
-    CAGradientLayer, CALayer, CAShapeLayer, CAShapeLayerFillRule, kCAFillRuleEvenOdd,
-    kCAFillRuleNonZero, kCAGradientLayerAxial, kCAGradientLayerConic, kCAGradientLayerRadial,
-    kCALineCapButt, kCALineCapRound,
+    CABasicAnimation, CAGradientLayer, CALayer, CAShapeLayer, CAShapeLayerFillRule,
+    kCAFillRuleEvenOdd, kCAFillRuleNonZero, kCAGradientLayerAxial, kCAGradientLayerConic,
+    kCAGradientLayerRadial, kCALineCapButt, kCALineCapRound,
 };
 use objc2_ui_kit::{
     UIBlurEffect, UIBlurEffectStyle, UIColor, UIView, UIViewAnimating, UIViewAnimationCurve,
@@ -1221,6 +1222,10 @@ fn add_reversed(path: &CFRetained<CGMutablePath>, rect: CGRect, radii: CornerRad
     crate::decor::add_rounded(path, rect, radii, true);
 }
 
+/// The scale of a gradient line's picture: the finest displays', which one of
+/// a lower scale draws as well.
+const PICTURE_SCALE: CGFloat = 3.0;
+
 /// Configures `g` to draw `gradient` over a `size` box.
 fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
     let (w, h) = (size.width.max(1.0), size.height.max(1.0));
@@ -1228,40 +1233,26 @@ fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
     // line, but a repeating radial gradient's rings past the ending shape
     // to the farthest corner (Core Animation repeats nothing).
     let reach = shape_gradient_geometry(g, gradient, w, h);
-    let stops = gradient.unrolled_stops(
-        nsh_core::Size::new(nsh_core::Points(w as f32), nsh_core::Points(h as f32)),
-        nsh_core::geometry::Percentage(reach as f32),
-    );
-    // A transparent stop takes its neighbor's hue (as CSS's premultiplied
-    // mixing does), so fades to transparent do not darken.
-    let colors: Vec<Retained<objc2::runtime::AnyObject>> = (0..stops.len())
-        .map(|i| {
-            let c = stops[i].0;
-            let c = if c.is_transparent() {
-                let neighbor = stops[i + 1..]
-                    .iter()
-                    .chain(stops[..i].iter().rev())
-                    .map(|(n, _)| *n)
-                    .find(|n| !n.is_transparent());
-                neighbor.map_or(c, |n| Color(n.0 & 0xffff_ff00))
-            } else {
-                c
-            };
-            let color = crate::text::cg_color(c);
-            // SAFETY: a CGColor, which `colors` takes; CF objects are
-            // Objective-C objects.
-            unsafe {
-                Retained::from_raw(CFRetained::into_raw(color).as_ptr().cast()).expect("color")
+    set_colors(g, gradient, size, reach, PICTURE_SCALE);
+    // In the middle of an animated resize the picture may be new, and the
+    // ends headed to those of the gradient before. Where the size is new too,
+    // `Decor::apply_along` moves them on.
+    // SAFETY: a plain getter.
+    let resize = unsafe { g.animationForKey(ns_string!("bounds")) };
+    if let Some(Ok(resize)) = resize.map(|a| a.downcast::<CABasicAnimation>()) {
+        crate::decor::move_picture(g, &resize);
+        let is_headed_elsewhere = |key| {
+            crate::interaction::value(g, key)
+                .is_some_and(|now| crate::interaction::is_headed_elsewhere(g, key, &now))
+        };
+        if !is_headed_elsewhere(ns_string!("bounds")) {
+            for key in [ns_string!("startPoint"), ns_string!("endPoint")] {
+                if is_headed_elsewhere(key) {
+                    g.removeAnimationForKey(key);
+                }
             }
-        })
-        .collect();
-    let locations: Vec<Retained<NSNumber>> = stops
-        .iter()
-        .map(|(_, p)| NSNumber::new_f64(p.0 as f64))
-        .collect();
-    // SAFETY: an array of CGColors, as `colors` documents.
-    unsafe { g.setColors(Some(&NSArray::from_retained_slice(&colors))) };
-    g.setLocations(Some(&NSArray::from_retained_slice(&locations)));
+        }
+    }
 }
 
 /// Sets `g`'s type and its start and end points for `gradient` over a

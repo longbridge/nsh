@@ -166,7 +166,11 @@ fn groups_role(role: Role) -> bool {
 fn is_range(role: Role) -> bool {
     matches!(
         role,
-        Role::Slider | Role::ProgressIndicator | Role::SpinButton | Role::ScrollBar
+        Role::Slider
+            | Role::ProgressIndicator
+            | Role::SpinButton
+            | Role::ScrollBar
+            | Role::Splitter
     )
 }
 
@@ -180,6 +184,7 @@ fn focusable(role: Role) -> bool {
             | Role::PasswordInput
             | Role::SearchInput
             | Role::Slider
+            | Role::Splitter
             | Role::CheckBox
             | Role::ComboBox
             | Role::MenuItem
@@ -270,6 +275,7 @@ pub(crate) fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Op
         AxRole::Dialog => Role::Dialog,
         AxRole::AlertDialog => Role::AlertDialog,
         AxRole::TabPanel => Role::TabPanel,
+        AxRole::Splitter => Role::Splitter,
     })
 }
 
@@ -537,6 +543,9 @@ fn describe(
     }
     if state.invalid {
         node.set_invalid(Invalid::True);
+    }
+    if state.required {
+        node.set_required();
     }
     let range = range_of(a, role);
     if let Some((min, max, now)) = range {
@@ -1814,12 +1823,15 @@ mod tests {
             (AxRole::Dialog, Role::Dialog),
             (AxRole::AlertDialog, Role::AlertDialog),
             (AxRole::TabPanel, Role::TabPanel),
+            (AxRole::Splitter, Role::Splitter),
         ] {
             assert_eq!(
                 role_for(&with_role(role), ViewKind::View, false),
                 Some(expected)
             );
         }
+        assert!(is_range(Role::Splitter));
+        assert!(focusable(Role::Splitter));
         let root = view(0, ViewKind::View, Accessibility::default());
         root.set_invalidate(Rc::new(|| {}));
         let toggle = pressable(
@@ -1919,6 +1931,7 @@ mod tests {
             Accessibility {
                 state: AccessibilityState {
                     invalid: true,
+                    required: true,
                     ..Default::default()
                 },
                 ..labelled("Password")
@@ -1942,6 +1955,7 @@ mod tests {
         assert_eq!(s.description(), Some("Volume"));
         assert!(s.is_busy());
         assert_eq!(s.invalid(), None);
+        assert!(!s.is_required());
         assert_eq!(s.live(), Some(Live::Assertive));
         assert!(s.supports_action(Action::Increment));
         assert!(!s.supports_action(Action::Decrement));
@@ -1963,6 +1977,8 @@ mod tests {
         assert!(f.supports_action(Action::SetValue));
         // Its content rejected by the app (ARIA's `aria-invalid`).
         assert_eq!(f.invalid(), Some(Invalid::True));
+        // Required before submission (ARIA's `aria-required`).
+        assert!(f.is_required());
     }
 
     /// `visibility: hidden` takes the view and its subtree out of the tree,

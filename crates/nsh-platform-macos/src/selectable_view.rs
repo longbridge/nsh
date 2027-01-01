@@ -484,12 +484,6 @@ impl AreaSelection {
             .is_some_and(|a| !a.model.is_empty())
     }
 
-    /// The selected text, as a copy gives it (`None` without a selection,
-    /// or one of hidden characters only).
-    pub(crate) fn text(&self, surface: &Surface) -> Option<String> {
-        self.copy(surface).map(|(text, _)| text)
-    }
-
     /// The selected text of the views there are: what a menu's title
     /// shows, without waiting for the engine ([`Self::copy`]).
     pub(crate) fn mounted_text(&self) -> Option<String> {
@@ -501,7 +495,8 @@ impl AreaSelection {
 
     /// The selected text and its HTML ([`SelectionModel::html`]: with
     /// bold, italic or links), as a copy puts them on the pasteboard
-    /// (`None` as [`Self::text`]). The engine makes it when some of the
+    /// (`None` without a selection or for hidden characters only).
+    /// The engine makes it when some of the
     /// area's texts have no view (`EngineControl::selection_copy`).
     pub(crate) fn copy(&self, surface: &Surface) -> Option<(String, Option<String>)> {
         let active = self.active.borrow();
@@ -915,11 +910,7 @@ pub(crate) fn cursor_above(view: &NshView) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        rc::Rc,
-        sync::{Arc, Mutex, MutexGuard},
-        time::Instant,
-    };
+    use std::{rc::Rc, sync::Arc, time::Instant};
 
     use nsh_core::{
         AttributedText, Bounds, Color, LayoutAnimation, LayoutCurve, LayoutTransition, MountBatch,
@@ -927,19 +918,13 @@ mod tests {
         ViewProps, ViewStyle,
     };
     use nsh_engine::Environment;
-    use objc2::MainThreadMarker;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
     use super::*;
-
-    fn lock_detached() -> MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
+    use crate::test_appkit::lock as lock_detached;
 
     fn mounted_surface(width: f32, height: f32) -> Rc<Surface> {
-        // SAFETY: detached view hierarchy confined to the test thread.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, Environment::default());
         surface.root.set_test_top_shown(true);
         let frame = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
@@ -1126,6 +1111,78 @@ mod tests {
                 selected.contains("row 4"),
                 "after scrolling +120pt, viewport y=50 must select through row 4, got `{selected}`"
             );
+        }
+    }
+
+    #[test]
+    fn a_hidden_page_keeps_its_selection_but_not_the_keys() {
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+        use objc2_foundation::{NSPoint, NSString};
+
+        let _lock = lock_detached();
+        let engine = crate::text::CoreTextEngine::default();
+        let esc = NSString::from_str("\u{1b}");
+        let key = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, 0, None, &esc, &esc, false, 53
+        ).unwrap();
+        for area in [true, false] {
+            let surface = mounted_surface(300.0, 120.0);
+            let mut items = vec![];
+            for (id, parent, kind) in [
+                (2, ROOT_ID, ViewKind::View),
+                (3, 2, ViewKind::View),
+                (4, 3, ViewKind::Text),
+            ] {
+                items.extend([
+                    MountItem::Create { id, kind },
+                    frame_item(id, 0.0, 0.0, 300.0, 32.0),
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                ]);
+            }
+            let mut props = Box::<ViewProps>::default();
+            props.selectable_view = area;
+            items.push(MountItem::ViewProps { id: 3, props });
+            let mut row = make_row_text(&engine, 4, "selected words", 300.0);
+            if let MountItem::Text { text, .. } = &mut row {
+                Arc::make_mut(text).selectable = (!area).then_some(true);
+            }
+            items.push(row);
+            apply_batch(&surface, &MountBatch { items });
+            let view = |id| surface.mounter.borrow().views[&id].clone();
+            if area {
+                down(&surface, &view(3), 1.0, 10.0, 2, false, false);
+            } else {
+                crate::text::selection_down(&surface, Some(&view(4)), 1.0, 10.0, 2, false, false);
+            }
+            let hide = |hidden| {
+                let mut style = Box::<ViewStyle>::default();
+                style.hidden = hidden;
+                apply_batch(
+                    &surface,
+                    &MountBatch {
+                        items: vec![MountItem::ViewStyle { id: 2, style }],
+                    },
+                );
+            };
+            let selected = || crate::text::selection_text(&surface);
+            assert_eq!(selected().as_deref(), Some("selected"));
+            hide(true);
+            let handled = [
+                crate::text::can_copy(&surface),
+                selected().is_some(),
+                crate::text::select_all(&surface),
+                crate::text::selection_key(&surface, &key),
+            ];
+            assert_eq!(handled, [false; 4], "area: {area}");
+            hide(false);
+            assert_eq!(selected().as_deref(), Some("selected"));
+            assert!(crate::text::can_copy(&surface));
+            assert!(crate::text::selection_key(&surface, &key));
+            assert_eq!(selected(), None);
         }
     }
 

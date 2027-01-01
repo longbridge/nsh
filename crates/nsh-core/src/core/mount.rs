@@ -69,15 +69,25 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Creates the native views of `key`'s subtree if needed, wiring up the
-    /// children in order.
-    pub(super) fn ensure_created(&mut self, key: Key) {
-        let has_attachments = self.attachment_blocks.contains(&key);
+    /// children in order. Whether it had its view already.
+    pub(super) fn ensure_created(&mut self, key: Key) -> bool {
         let node = &mut self.nodes[key as usize];
         if node.created || node.layout.is_none() {
             // Put back, or moved: maybe to another window.
             self.smooth_stale |= self.smooth_windows;
-            return;
+            let created = node.created;
+            let bits = node.prop_bits;
+            if bits & (prop_bit::WAITS_APART | prop_bit::HOLDS_CULLED) != 0 {
+                if bits & prop_bit::WAITS_APART != 0 {
+                    self.rejoin_paced(key);
+                }
+                if bits & prop_bit::HOLDS_CULLED != 0 {
+                    self.culled_moved(key);
+                }
+            }
+            return created;
         }
+        let has_attachments = self.attachment_blocks.contains(&key);
         let was_opaque_overlay = node.is_overlay();
         let (parent, u, n) = (
             node.parent,
@@ -85,6 +95,8 @@ impl<M: TextEngine> Core<M> {
             node.reclaim_nodes as i32,
         );
         node.created = true;
+        // What it holds is held back again below.
+        node.prop_bits &= !prop_bit::HOLDS_CULLED;
         self.pace.made += 1;
         if !self.cull_walking {
             self.cull_epoch += 1;
@@ -106,6 +118,7 @@ impl<M: TextEngine> Core<M> {
         let culled_frame = std::mem::take(&mut node.culled)
             .then_some(node.frame)
             .filter(|f| !f.origin.x.0.is_nan());
+        let follows = node.rare().follow.is_some();
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
         if node.kind == Kind::Modal {
@@ -119,7 +132,7 @@ impl<M: TextEngine> Core<M> {
         // `laid_follower` of it, so `place_follower` has nothing to place:
         // lay it out again, which does.
         if culled_frame.is_some()
-            && self.nodes[key as usize].rare().follow.is_some()
+            && follows
             && let Some(layout) = self.nodes[key as usize].layout
         {
             self.layout.mark_dirty(layout);
@@ -138,6 +151,7 @@ impl<M: TextEngine> Core<M> {
             scroll.target = None;
             scroll.landing = None;
             scroll.pending.clear();
+            scroll.ahead = 0.0;
         }
         // A list in its parent's viewport is a plain view clipping its
         // cells.
@@ -147,7 +161,7 @@ impl<M: TextEngine> Core<M> {
         let keep_emitted = culled_frame.is_some()
             && node.emitted.is_some()
             && !matches!(kind, Kind::Input | Kind::Scroll)
-            && node.rare().follow.is_none()
+            && !follows
             && self.layout.grid().is_none();
         let mut flags = self.mount_state_inner(key, keep_emitted);
         let node = &mut self.nodes[key as usize];
@@ -157,6 +171,12 @@ impl<M: TextEngine> Core<M> {
                 rare.attached.clear();
             }
             flags |= dirty::TEXT_BUILD;
+            // What is around it may have got wider while it was culled.
+            if let Some(layout) = node.layout
+                && self.text_cx(layout).cut != Cut::Around
+            {
+                self.queue_widened(key, layout);
+            }
         }
         self.mount.push(MountItem::Create {
             id,
@@ -212,19 +232,6 @@ impl<M: TextEngine> Core<M> {
             if let Some(size) = content {
                 self.set_scroll_content(key, size);
             }
-            // And its behavior, before any zoom it is made for: the
-            // platforms make it zoomable from its zoom limits and drop a
-            // zoom to a view that does not zoom. Marked, it would go out
-            // with the next round's flush, after this round's commands.
-            if flags & dirty::SCROLL_BEHAVIOR != 0
-                && let Some(scroll) = &self.nodes[key as usize].scroll
-            {
-                self.mount.push(MountItem::ScrollBehavior {
-                    id,
-                    behavior: Box::new(scroll.behavior.clone()),
-                });
-                flags &= !dirty::SCROLL_BEHAVIOR;
-            }
             if kind == Kind::Canvas
                 && self.nodes[key as usize]
                     .rare()
@@ -255,7 +262,7 @@ impl<M: TextEngine> Core<M> {
         // The overlays its view hosts now (in it, or in its spans).
         self.queue_overlays_in(key, false);
         if !kind.is_container() {
-            return;
+            return false;
         }
         // Bottom to top: by `zIndex`, then in order.
         self.flush_detached_node(key);
@@ -268,7 +275,9 @@ impl<M: TextEngine> Core<M> {
             for (idx, &child) in children.iter().enumerate() {
                 let c = &self.nodes[child as usize];
                 if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
-                    self.ensure_created(child);
+                    if self.ensure_created(child) {
+                        self.put_back.push(self.nodes[child as usize].id);
+                    }
                     if self.nodes[child as usize].created {
                         created_end = idx as u32 + 1;
                     }
@@ -289,7 +298,9 @@ impl<M: TextEngine> Core<M> {
             for (idx, child) in ordered {
                 let c = &self.nodes[child as usize];
                 if c.layout.is_some() && !c.is_overlay() && !self.hold_back(scope, child) {
-                    self.ensure_created(child);
+                    if self.ensure_created(child) {
+                        self.put_back.push(self.nodes[child as usize].id);
+                    }
                     let c = &self.nodes[child as usize];
                     if c.created && c.stack_rank() == (0, false) {
                         created_end = created_end.max(idx as u32 + 1);
@@ -309,6 +320,7 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.children = children;
         node.created_end = created_end;
+        false
     }
 
     /// Resets what `key`'s native view was last sent and returns what a new
@@ -633,11 +645,12 @@ impl<M: TextEngine> Core<M> {
                 ));
             }
             if flags & dirty::IMAGE != 0
-                && let Some(image) = &node.rare().image
+                && let rare = node.rare()
+                && let Some(image) = &rare.image
             {
                 // The style's `objectFit`; an image covers its box by
                 // default.
-                let resize_mode = node.rare().object_fit.unwrap_or_default();
+                let resize_mode = rare.image_fit.object_fit.unwrap_or_default();
                 // Bundled assets with variants: the one for the screen.
                 let ratio = self.components.environment.pixel_ratio;
                 self.mount.push(MountItem::Image {
@@ -653,7 +666,7 @@ impl<M: TextEngine> Core<M> {
                         blur_radius: image.options.blur_radius,
                         fade_ms: image.options.fade_ms,
                         position: node.view_style.object_position,
-                        rendering: node.view_style.image_rendering,
+                        rendering: rare.image_fit.rendering,
                         current_color: image.svg_current_color.then(|| self.resolved_paint(key).1),
                     },
                 });
@@ -908,6 +921,11 @@ impl<M: TextEngine> Core<M> {
                         .paragraph
                         .font_multiplier(&self.font_scaling, style.font_size);
                     config.style = scaled(style, multiplier);
+                    if config.multiline && config.style.line_height.0 > 0.0 {
+                        config.style.line_height = self
+                            .text_engine
+                            .round_input_line_height(config.style.line_height);
+                    }
                     config.align = directed_align(
                         node.text_style.text_align.unwrap_or_default(),
                         node.rtl && !node.text_style.text_align_physical,

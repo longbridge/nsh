@@ -22,6 +22,8 @@ pub enum RunEvent {
 ///
 /// `poll` waits at most its argument. Polling is bounded because crossterm
 /// cannot be woken from the engine thread; idle polls never draw a frame.
+/// The rest of a wait `poll` returns [`RunEvent::Idle`] from early is waited
+/// here, where it ends once the pictures being encoded are ready to draw.
 /// Terminal setup and restoration belong to the host. This function uses
 /// only the public surface API and stops the app on exit or transport error.
 pub fn run_app<B: Backend>(
@@ -62,7 +64,7 @@ pub fn run_app<B: Backend>(
                         remaining.min(due.saturating_duration_since(Instant::now()))
                     });
                     if !remaining.is_zero() {
-                        std::thread::sleep(remaining);
+                        view.wait(remaining);
                     }
                 }
                 RunEvent::Exit => return Ok(()),

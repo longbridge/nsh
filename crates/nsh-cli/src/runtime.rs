@@ -257,6 +257,10 @@ pub(crate) fn test_android(abis: &[String]) -> anyhow::Result<PathBuf> {
 /// else only `abis` (none named: xtask's defaults, every ABI).
 fn android_xtask_args(release: bool, dev: bool, abis: &[String], dex_only: bool) -> Vec<&str> {
     let mut args = vec!["android"];
+    // (The development runtime runs apps on either VM.)
+    if crate::nshs::packages_apps() && !dev {
+        args.push("--nshs");
+    }
     if release {
         args.push("--release");
     }
@@ -284,10 +288,15 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
     let exe = cli_exe()?;
     let bin = exe.parent().context("cli has no parent directory")?;
     let dist = bin.join("../runtime/android").join(variant);
-    if dist.join("classes.dex").exists() && distribution_current("android") {
+    // (No distribution has a library of nshs: [`locate`].)
+    let nshs = crate::nshs::packages_apps() && !dev && !dex_only;
+    if nshs && cli_build().is_none() {
+        bail!("--nshs packages with a runner built from an nsh checkout (or NSH_RUNTIME)");
+    }
+    if !nshs && dist.join("classes.dex").exists() && distribution_current("android") {
         return Ok(dist);
     }
-    if add_component("android", &dist.join("classes.dex"))? {
+    if !nshs && add_component("android", &dist.join("classes.dex"))? {
         return Ok(dist);
     }
     // Cargo checkout: `cargo xtask android [--release] [--dev]` output.
@@ -312,11 +321,14 @@ fn prebuilt_android(dev: bool, abis: &[String], dex_only: bool) -> anyhow::Resul
         };
         cargo(root, &args, what)?;
     }
-    let name = if dev {
+    let mut name = if dev {
         format!("{profile}-dev")
     } else {
         profile.into_owned()
     };
+    if crate::nshs::packages_apps() && !dev {
+        name.push_str("-nshs");
+    }
     let built = bin
         .parent()
         .context("cli is not in a target directory")?
@@ -706,12 +718,19 @@ pub(crate) fn locate(
     }
     let exe = cli_exe()?;
     let bin = exe.parent().context("cli has no parent directory")?;
+    // A development host runs apps on either VM; a release runner has the
+    // app's only, and no distribution ships nshs's: a checkout builds it.
+    let nshs = runner && crate::nshs::packages_apps();
+    if nshs && cli_build().is_none() {
+        bail!("--nshs packages with a runner built from an nsh checkout (or NSH_RUNTIME)");
+    }
     // Distribution: bin/nsh + runtime/.
     let dist = bin.join("../runtime").join(platform.dir()).join(&file_name);
-    if dist.exists() && platform.component().is_none_or(distribution_current) {
+    if !nshs && dist.exists() && platform.component().is_none_or(distribution_current) {
         return Ok(prebuilt(dist));
     }
-    if let Some(component) = platform.component()
+    if !nshs
+        && let Some(component) = platform.component()
         && add_component(component, &dist)?
     {
         return Ok(prebuilt(dist));
@@ -727,8 +746,11 @@ pub(crate) fn locate(
         let mut args = vec!["build", "-p", name];
         // Web views need WebKitGTK 6.0 to build: without it, the host shows
         // a placeholder instead (#2377).
-        if matches!(platform, Platform::Linux) && !runner && !linux_web_views() {
-            args.push("--no-default-features");
+        let web_views = !matches!(platform, Platform::Linux) || runner || linux_web_views();
+        if nshs {
+            args.extend(["--no-default-features", "--features", "nshs"]);
+        } else if !web_views {
+            args.extend(["--no-default-features", "--features", "js,nshs"]);
         }
         // GPUI has its own workspace. Run there so Cargo reads its config,
         // and ask Cargo where it builds rather than imposing the CLI's target.
@@ -778,7 +800,11 @@ pub(crate) fn locate(
     let path = match &root {
         Some(root) if cfg!(target_os = "macos") && triple.is_none() => stable_copy(
             &path,
-            &root.join(".nsh/hosts").join(profile).join(&file_name),
+            &root.join(".nsh/hosts").join(profile).join(if nshs {
+                format!("{file_name}-nshs")
+            } else {
+                file_name
+            }),
         )?,
         _ => path,
     };
@@ -1119,12 +1145,41 @@ pub(crate) fn exe_suffix(triple: Option<&str>) -> &'static str {
     }
 }
 
+/// Removes a host macOS `SDKROOT` from `cmd` when cross-compiling for iOS
+/// devices or the iOS Simulator.
+///
+/// macOS shells and CI runners frequently export
+/// `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`. `rustc` and
+/// `cc` only skip `SDKROOT` values containing `MacOSX.platform`, so a
+/// CommandLineTools macOS SDK path is passed via `-isysroot` to iOS target
+/// compilers in the same Cargo invocation. Removing a macOS `SDKROOT` lets
+/// `rustc` and `cc` resolve the matching `iphoneos` or `iphonesimulator` SDK
+/// via `xcrun`, while keeping host build scripts and proc-macros working via
+/// macOS's default SDK lookup and preserving explicit non-macOS `SDKROOT`
+/// overrides (such as a pinned `iPhoneOS*.sdk`).
+pub(crate) fn clear_macos_sdkroot_for_ios(
+    cmd: &mut Command,
+    triple: Option<&str>,
+    env_var: impl Fn(&str) -> Option<OsString>,
+) {
+    if let Some(triple) = triple
+        && crate::apple::is_ios_sdk_triple(triple)
+        && env_var("SDKROOT")
+            .as_deref()
+            .is_some_and(crate::apple::is_macos_sdkroot)
+    {
+        cmd.env_remove("SDKROOT");
+    }
+}
+
 /// Sets up `cmd` (`cargo` with no arguments yet) to build for `triple`.
-/// A Windows (MSVC) build off Windows links with cargo-xwin, whose
-/// `cargo xwin build` takes the same arguments as `cargo build`, and links
-/// the C runtime statically so the executable needs no Visual C++
-/// redistributable on the machine it runs on.
+/// Clears a host macOS `SDKROOT` for iOS device and simulator builds
+/// ([`clear_macos_sdkroot_for_ios`]). A Windows (MSVC) build off Windows links
+/// with cargo-xwin, whose `cargo xwin build` takes the same arguments as
+/// `cargo build`, and links the C runtime statically so the executable needs no
+/// Visual C++ redistributable on the machine it runs on.
 pub(crate) fn cross_build(cmd: &mut Command, triple: Option<&str>) -> anyhow::Result<()> {
+    clear_macos_sdkroot_for_ios(cmd, triple, |name| env::var_os(name));
     if cfg!(windows) || triple != Some(WINDOWS_TRIPLE) {
         return Ok(());
     }
@@ -1949,5 +2004,79 @@ mod tests {
             cmd_env(&cmd, "AR_wasm32_unknown_unknown"),
             Some(ar_pf.into())
         );
+    }
+
+    #[test]
+    fn ios_cross_build_clears_only_macos_sdkroot() {
+        use std::{ffi::OsString, process::Command};
+
+        let sdkroot_entry = |triple: Option<&str>, sdkroot: Option<&str>| {
+            let mut cmd = Command::new("cargo");
+            super::clear_macos_sdkroot_for_ios(&mut cmd, triple, |name| {
+                (name == "SDKROOT").then(|| sdkroot.map(OsString::from))?
+            });
+            cmd.get_envs()
+                .find(|(k, _)| *k == "SDKROOT")
+                .map(|(_, v)| v.map(ToOwned::to_owned))
+        };
+
+        // CommandLineTools, Xcode, versioned, lowercase, and shorthand macOS SDKROOT
+        // values are removed for iOS device and simulator triples.
+        for triple in [
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-sim",
+            "x86_64-apple-ios",
+        ] {
+            for macos_sdk in [
+                "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+                "/Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk",
+                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+                "/opt/sdks/macosx15.2.sdk",
+                "macosx",
+            ] {
+                assert_eq!(
+                    sdkroot_entry(Some(triple), Some(macos_sdk)),
+                    Some(None),
+                    "expected SDKROOT removal for {triple} with {macos_sdk}"
+                );
+            }
+            // Explicit non-macOS SDKROOT values and unset SDKROOT are untouched.
+            for preserved in [
+                Some(
+                    "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk",
+                ),
+                Some(
+                    "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator18.2.sdk",
+                ),
+                Some("/Users/macosx-ci/sdks/iPhoneOS.sdk"),
+                None,
+            ] {
+                assert_eq!(
+                    sdkroot_entry(Some(triple), preserved),
+                    None,
+                    "expected SDKROOT untouched for {triple} with {preserved:?}"
+                );
+            }
+        }
+
+        // macOS native/cross, Mac Catalyst (uses macosx SDK), and non-iOS targets
+        // keep SDKROOT untouched.
+        let clt = Some("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk");
+        for triple in [
+            None,
+            Some("aarch64-apple-darwin"),
+            Some("x86_64-apple-darwin"),
+            Some("aarch64-apple-ios-macabi"),
+            Some("x86_64-apple-ios-macabi"),
+            Some("aarch64-linux-android"),
+            Some("x86_64-unknown-linux-gnu"),
+            Some("wasm32-unknown-unknown"),
+        ] {
+            assert_eq!(
+                sdkroot_entry(triple, clt),
+                None,
+                "expected SDKROOT untouched for {triple:?}"
+            );
+        }
     }
 }

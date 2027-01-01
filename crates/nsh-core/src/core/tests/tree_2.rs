@@ -541,6 +541,209 @@ fn a_waiting_view_taken_out_of_its_parent_is_not_made() {
 }
 
 #[test]
+fn views_waiting_in_a_list_taken_out_are_made_once_it_is_put_back() {
+    // A page kept while it is shown elsewhere: its list is taken out as
+    // some of its rows' views wait. Their parents, made already, are not
+    // made anew as the list comes back, so only the wait can make them.
+    let (mut c, view, _) = paced_cells();
+    let waiting = c.pace.waiting.clone();
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 2,
+        }],
+    );
+    drain_paced_without(&mut c, view);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        }],
+    );
+    for _ in 0..200 {
+        c.commit();
+        if !c.has_paced_mounts() {
+            break;
+        }
+    }
+    let unmade = (waiting.iter())
+        .filter(|&&(key, _)| !c.nodes[key as usize].created)
+        .count();
+    assert_eq!(unmade, 0, "of {}", waiting.len());
+}
+
+#[test]
+fn moving_a_view_leaves_the_views_of_a_page_kept_out_alone() {
+    // A page is kept out of the tree with views waiting in it: a row moved
+    // or put back in another page looks at none of them.
+    let (mut c, view, _) = paced_cells();
+    let mut ops = child_view(5000, ROOT_ID, 10.0, &[]);
+    ops.extend(child_view(5001, ROOT_ID, 10.0, &[]));
+    ops.push(Op::Remove {
+        parent: ROOT_ID,
+        child: 2,
+    });
+    apply(&mut c, ops);
+    drain_paced_without(&mut c, view);
+    // Waits no more: looked at, it would leave.
+    let row = c.key(5000).unwrap();
+    c.pace.apart.push(vec![(row, 5000)]);
+    let apart = c.pace.apart.clone();
+    assert!(apart.len() > 1);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 5000,
+            before: None,
+        }],
+    );
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 5001,
+        }],
+    );
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 5001,
+            before: None,
+        }],
+    );
+    c.commit();
+    assert_eq!(c.pace.apart, apart);
+    assert!(!c.has_paced_mounts());
+}
+
+#[test]
+fn a_part_moved_in_a_page_kept_out_waits_for_the_page() {
+    // The list is moved while the page around it is out: its waiting views
+    // are not looked at until the page is put back, and then all are made.
+    let (mut c, view, _) = paced_cells();
+    let waiting = c.pace.waiting.clone();
+    let mut ops = child_view(5000, ROOT_ID, 400.0, &[]);
+    ops.extend(child_view(5001, 5000, 10.0, &[]));
+    ops.push(Op::Insert {
+        parent: 5000,
+        child: 2,
+        before: None,
+    });
+    ops.push(Op::Remove {
+        parent: ROOT_ID,
+        child: 5000,
+    });
+    apply(&mut c, ops);
+    drain_paced_without(&mut c, view);
+    // Waits no more: looked at, it would leave.
+    let row = c.key(5001).unwrap();
+    c.pace.apart.push(vec![(row, 5001)]);
+    let apart = c.pace.apart.clone();
+    assert!(apart.len() > 1);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 5000,
+            child: 2,
+            before: Some(5001),
+        }],
+    );
+    assert!(!c.has_paced_mounts());
+    c.commit();
+    assert_eq!(c.pace.apart, apart);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 5000,
+            before: None,
+        }],
+    );
+    for _ in 0..200 {
+        c.commit();
+        if !c.has_paced_mounts() {
+            break;
+        }
+    }
+    let unmade = (waiting.iter())
+        .filter(|&&(key, _)| !c.nodes[key as usize].created)
+        .count();
+    assert_eq!(unmade, 0, "of {}", waiting.len());
+}
+
+#[test]
+fn views_waiting_in_a_part_taken_out_mark_every_view_around_them() {
+    // The waiting views are ranked by where they are, so those of two cells
+    // may take turns: any cell put back on its own has to know of its views.
+    let (mut c, view, _) = paced_cells();
+    let half = c.pace.waiting.len() / 2;
+    let (first, last) = c.pace.waiting.split_at(half);
+    c.pace.waiting = (first.iter().zip(last.iter().rev()))
+        .flat_map(|(a, b)| [*a, *b])
+        .collect();
+    // Nested, so that the page is out with the list.
+    let mut ops = child_view(5000, ROOT_ID, 400.0, &[]);
+    ops.push(Op::Insert {
+        parent: 5000,
+        child: 2,
+        before: None,
+    });
+    ops.push(Op::Remove {
+        parent: ROOT_ID,
+        child: 5000,
+    });
+    apply(&mut c, ops);
+    drain_paced_without(&mut c, view);
+    let apart: Vec<_> = c.pace.apart.iter().flatten().copied().collect();
+    assert!(apart.len() > 1);
+    for (key, _) in apart {
+        let mut around = c.nodes[key as usize].parent;
+        while around != NO_KEY {
+            let node = &c.nodes[around as usize];
+            assert!(node.prop_bits & prop_bit::WAITS_APART != 0, "{}", node.id);
+            around = node.parent;
+        }
+    }
+}
+
+#[test]
+fn views_kept_apart_leave_once_they_are_released() {
+    // Pages dropped while they wait do not pile up.
+    let (mut c, view, _) = paced_cells();
+    apply(&mut c, child_view(5000, ROOT_ID, 10.0, &[]));
+    apply(&mut c, child_view(5001, ROOT_ID, 10.0, &[]));
+    let row = c.key(5000).unwrap();
+    let kept = c.key(5001).unwrap();
+    c.pace.apart.push(vec![(row, 5000)]);
+    // Of a part still there, only the first is released.
+    c.pace.apart.push(vec![(row, 5000), (kept, 5001)]);
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 5000,
+            },
+            Op::Release { id: 5000 },
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 2,
+            },
+        ],
+    );
+    drain_paced_without(&mut c, view);
+    assert_eq!(c.pace.apart.len(), 2);
+    assert_eq!(c.pace.apart[0], [(kept, 5001)]);
+}
+
+#[test]
 fn a_waiting_view_whose_parent_is_released_is_not_made() {
     // Its parent goes, released before it: the view is an orphan until its
     // own release comes.
@@ -1766,7 +1969,7 @@ fn bench_backdrop_shader_inputs() {
 /// text in it, it stays a box placed by its edges, as an image.
 #[test]
 fn a_view_in_a_text_stands_on_the_line_by_its_own_first_baseline() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,
@@ -1825,7 +2028,7 @@ fn a_view_in_a_text_stands_on_the_line_by_its_own_first_baseline() {
         c.apply(op).unwrap();
     }
     c.commit().unwrap();
-    let baseline = |c: &mut Core<BaselineEngine>, i: usize| {
+    let baseline = |c: &mut Core<AnyEngine>, i: usize| {
         let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
         let cx = c.text_cx(layout);
         let a = cx.text.attachments[i];
@@ -1840,7 +2043,7 @@ fn a_view_in_a_text_stands_on_the_line_by_its_own_first_baseline() {
     // The swatch stands on its bottom edge.
     assert_eq!(baseline(&mut c, 1), (None, Points(10.0)));
     // A style replaces the one before it: the padding goes with each.
-    let set = |c: &mut Core<BaselineEngine>, align: &'static str| {
+    let set = |c: &mut Core<AnyEngine>, align: &'static str| {
         c.apply(style_op(
             4,
             &[
@@ -1864,7 +2067,7 @@ fn a_view_in_a_text_stands_on_the_line_by_its_own_first_baseline() {
 /// standing on the line by.
 #[test]
 fn a_view_in_a_text_stands_on_the_line_where_its_padding_puts_its_text() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,
@@ -1904,7 +2107,7 @@ fn a_view_in_a_text_stands_on_the_line_where_its_padding_puts_its_text() {
     for op in ops {
         c.apply(op).unwrap();
     }
-    let baseline = |c: &mut Core<BaselineEngine>| {
+    let baseline = |c: &mut Core<AnyEngine>| {
         c.commit().unwrap();
         let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
         let cx = c.text_cx(layout);
@@ -1924,7 +2127,7 @@ fn a_view_in_a_text_stands_on_the_line_where_its_padding_puts_its_text() {
 /// absolutely positioned text, out of the flow, never gives it.
 #[test]
 fn a_hidden_or_positioned_text_gives_a_view_in_a_text_no_baseline() {
-    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BaselineEngine, size_pt(320.0, 480.0));
     let insert = |parent, child| Op::Insert {
         parent,
         child,
@@ -1987,13 +2190,13 @@ fn a_hidden_or_positioned_text_gives_a_view_in_a_text_no_baseline() {
         c.apply(op).unwrap();
     }
     c.commit().unwrap();
-    let baseline = |c: &mut Core<BaselineEngine>| {
+    let baseline = |c: &mut Core<AnyEngine>| {
         let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
         let cx = c.text_cx(layout);
         let a = cx.text.attachments[0];
         cx.alignments.baseline(a.index)
     };
-    let display = |c: &mut Core<BaselineEngine>, value: &'static str| {
+    let display = |c: &mut Core<AnyEngine>, value: &'static str| {
         c.apply(style_op(
             8,
             &[
@@ -3477,6 +3680,17 @@ fn retag_in_place_preserves_order_and_avoids_shifts() {
                 .collect();
             let expected_ids: Vec<NodeId> = (0..n).map(|i| 10 + i).collect();
             assert_eq!(child_ids, expected_ids);
+            // And in native order, each below a sibling already there.
+            let mut native: Vec<NodeId> = Vec::new();
+            for item in &batch.items {
+                if let MountItem::Insert { child, before, .. } = item {
+                    let at = before.map_or(native.len(), |b| {
+                        native.iter().position(|c| *c == b).expect("not there")
+                    });
+                    native.insert(at, *child);
+                }
+            }
+            assert_eq!(native, expected_ids, "order={order_kind}");
             let parent_layout = c.nodes[parent_key as usize].layout.unwrap();
             let layout_ids: Vec<NodeId> = c
                 .layout

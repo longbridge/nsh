@@ -88,6 +88,7 @@ mod net;
 mod picker;
 mod presenting;
 mod press;
+mod preview;
 mod scroll_edge;
 mod scroll_handoff;
 mod scroll_watch;
@@ -241,7 +242,7 @@ macro_rules! ui_sets {
 /// choosing a package (`nsh_engine::updates::launch`) or verifying one
 /// (`nsh_engine::load_package`) passes it, so a package needing a Rust
 /// nshm or a runtime part this build lacks is refused before it runs.
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub fn host_profile() -> nsh_engine::package::HostProfile {
     nsh_engine::host_profile(&ui_sets())
 }
@@ -277,7 +278,10 @@ pub use crate::{
     image::AssetBase,
     scroll_watch::{ScrollHandle, ScrollWatcher, ScrollWatchers},
     surface::{Surface, SurfaceOptions},
-    system::{preferred_status_bar_style, prefers_status_bar_hidden, status_bar_animation},
+    system::{
+        preferred_status_bar_style, prefers_home_indicator_auto_hidden, prefers_status_bar_hidden,
+        status_bar_animation,
+    },
     text::CoreTextEngine,
     view::AppView,
 };

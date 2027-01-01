@@ -12,9 +12,10 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{Sender, channel},
     },
+    time::Duration,
 };
 
 use nsh_core::image::loader::Transport;
@@ -22,6 +23,7 @@ use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
 use nsh_platform_apple::{
+    head_deadline::{self, HeadDeadline, TIMED_OUT},
     http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly},
     shared_data::shared_data,
 };
@@ -63,15 +65,20 @@ pub(crate) fn embedded_network(app: EmbeddedApp) -> Arc<dyn Network> {
 /// Bytes the bound stream pair buffers between the writer and the task.
 const BODY_BUFFER: usize = 64 << 10;
 
+/// How long a request may go without moving before its response's head. (The
+/// body has no deadline: an event stream may be quiet for long.)
+const HEAD_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+
 /// A task: its session's number ([`Session`]) and, as those repeat from one
 /// session to the next, its identifier.
 type TaskKey = (u32, usize);
 
-/// A task under way: what the delegate reports to, and how much of its
-/// response is stored.
+/// A task under way: what the delegate reports to, how much of its response
+/// is stored, and its deadline until the response's head.
 struct Reporting {
     events: FetchEvents,
     keep: Keep,
+    head: Option<HeadDeadline>,
 }
 
 type Tasks = Mutex<FxHashMap<TaskKey, Reporting>>;
@@ -101,11 +108,48 @@ fn report(session: u32, task: &NSURLSessionTask, event: FetchEvent) {
     let mut tasks = tasks().lock().expect("tasks");
     let done = matches!(event, FetchEvent::End | FetchEvent::Failed(_));
     if let Some(task) = tasks.get_mut(&key) {
+        if matches!(event, FetchEvent::Head(_)) {
+            task.head = None;
+        }
         (task.events)(event);
     }
     if done {
         tasks.remove(&key);
     }
+}
+
+/// Task `key` moved, which puts its deadline off.
+fn moved(key: TaskKey) {
+    let mut tasks = tasks().lock().expect("tasks");
+    if let Some(head) = tasks.get_mut(&key).and_then(|task| task.head.as_mut()) {
+        head.moved();
+    }
+}
+
+/// Whether a timer runs [`end_late`]: one for all tasks, however many start.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Fails the tasks whose deadline passed; how long until the next one's.
+fn end_late() -> Option<Duration> {
+    let mut tasks = tasks().lock().expect("tasks");
+    let mut next: Option<Duration> = None;
+    tasks.retain(|_, task| {
+        let Some(head) = &task.head else {
+            return true;
+        };
+        let Some(left) = head.left() else {
+            (task.events)(FetchEvent::Failed(TIMED_OUT.to_owned()));
+            head.task().cancel();
+            return false;
+        };
+        next = Some(next.map_or(left, |next| next.min(left)));
+        true
+    });
+    if next.is_none() {
+        // Under the lock: a task registered later starts the timer again.
+        WATCHED.store(false, Ordering::Relaxed);
+    }
+    next
 }
 
 struct UrlSessionNetwork {
@@ -261,6 +305,7 @@ impl UrlSessionNetwork {
             return Box::new(Failed);
         };
         let ns = NSMutableURLRequest::requestWithURL(&url);
+        head_deadline::no_timeout(&ns);
         // `GET` is what a request is made with.
         if request.method != "GET" {
             ns.setHTTPMethod(&NSString::from_str(&request.method));
@@ -310,8 +355,12 @@ impl UrlSessionNetwork {
             events = Box::new(move |e| (reported.lock().expect("events"))(e));
             (output, shared)
         });
+        let head = Some(HeadDeadline::new(
+            Retained::into_super(task.clone()),
+            HEAD_LIMIT,
+        ));
         // Registered before the task starts: the delegate may report at once.
-        (tasks().lock().expect("tasks")).insert(key, Reporting { events, keep });
+        (tasks().lock().expect("tasks")).insert(key, Reporting { events, keep, head });
         let body = writer.map(|(output, events)| {
             let (tx, rx) = channel::<Option<Vec<u8>>>();
             let output = Output(output);
@@ -322,6 +371,9 @@ impl UrlSessionNetwork {
             tx
         });
         task.resume();
+        if !WATCHED.swap(true, Ordering::Relaxed) {
+            head_deadline::watch(HEAD_LIMIT, end_late);
+        }
         Box::new(Task { task, key, body })
     }
 }
@@ -433,11 +485,12 @@ define_class!(
         fn will_redirect(
             &self,
             _session: &NSURLSession,
-            _task: &NSURLSessionTask,
+            task: &NSURLSessionTask,
             response: &NSHTTPURLResponse,
             request: &NSURLRequest,
             completion: &block2::DynBlock<dyn Fn(*mut NSURLRequest)>,
         ) {
+            moved((self.ivars().session, task.taskIdentifier()));
             let next = if self.ivars().follow {
                 self.ivars().memory_only.redirected(response);
                 request as *const NSURLRequest as *mut NSURLRequest
@@ -445,6 +498,18 @@ define_class!(
                 std::ptr::null_mut()
             };
             completion.call((next,));
+        }
+
+        #[unsafe(method(URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:))]
+        fn did_send_body_data(
+            &self,
+            _session: &NSURLSession,
+            task: &NSURLSessionTask,
+            _sent: i64,
+            _total: i64,
+            _expected: i64,
+        ) {
+            moved((self.ivars().session, task.taskIdentifier()));
         }
 
         #[unsafe(method(URLSession:task:needNewBodyStream:))]
@@ -570,8 +635,8 @@ mod tests {
         io::{BufRead, BufReader, Write},
         net::TcpListener,
         path::Path,
-        sync::atomic::{AtomicBool, AtomicUsize},
-        time::{Duration, Instant},
+        sync::{atomic::AtomicUsize, mpsc::Receiver},
+        time::Instant,
     };
 
     use nsh_core::image::loader::Get;
@@ -782,7 +847,10 @@ mod tests {
         assert_eq!(stores.settle(signed_in, &response, tagged), again);
         assert_eq!(made(&[], true, false), Keep::Allowed);
         assert_eq!(made(&header("Cookie"), false, true), Keep::Nothing);
-        assert_eq!(stores.settle(Keep::Nothing, &response, signs_in), Keep::Nothing);
+        assert_eq!(
+            stores.settle(Keep::Nothing, &response, signs_in),
+            Keep::Nothing
+        );
         assert_eq!(stores.settle(Keep::Allowed, &response, signs_in), once);
         // Another response signed the user in or out while it was under way.
         assert_eq!(stores.settle(keep, &response, plain), once);
@@ -1060,5 +1128,136 @@ mod tests {
         let sent = server.count();
         assert_eq!(server.get(&*app, path, token, true).len(), old);
         assert_eq!(server.count(), sent, "sent again");
+    }
+
+    /// The URL of a server that hands its one connection to `serve`.
+    fn one_connection(serve: impl FnOnce(std::net::TcpStream) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || serve(listener.accept().unwrap().0));
+        url
+    }
+
+    /// Longer than [`HEAD_LIMIT`].
+    const LATE: Duration = Duration::from_secs(4);
+
+    /// An event stream may be quiet for longer than the head may take.
+    #[test]
+    fn a_quiet_body_goes_on() {
+        let url = one_connection(|mut socket| {
+            let request = BufReader::new(socket.try_clone().unwrap()).lines();
+            (request.map_while(Result::ok)).find(|line| line.is_empty());
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            socket.write_all(head.as_bytes()).unwrap();
+            socket.write_all(b"a").unwrap();
+            std::thread::sleep(LATE);
+            socket.write_all(b"b").unwrap();
+        });
+        let (tx, rx) = channel();
+        let _task = network().fetch(
+            HttpRequest::get(url),
+            Box::new(move |event| drop(tx.send(event))),
+        );
+        // Nor does the system end it, whose own limit is a minute.
+        for reporting in tasks().lock().unwrap().values() {
+            if let Some(head) = &reporting.head {
+                let request = head.task().originalRequest().unwrap();
+                assert!(request.timeoutInterval() > 24.0 * 60.0 * 60.0);
+            }
+        }
+        let mut body = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                FetchEvent::Data(data) => body.extend(data),
+                FetchEvent::End => break,
+                FetchEvent::Failed(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(body, b"ab");
+    }
+
+    #[test]
+    fn a_response_that_does_not_begin_times_out() {
+        let (closed_tx, closed) = channel();
+        let url = one_connection(move |socket| {
+            let lines = BufReader::new(socket).lines();
+            let _ = closed_tx.send(lines.map_while(Result::ok).count());
+        });
+        let (tx, rx) = channel();
+        let start = Instant::now();
+        let _task = network().fetch(
+            HttpRequest::get(url),
+            Box::new(move |event| drop(tx.send(event))),
+        );
+        match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+            FetchEvent::Failed(error) => assert_eq!(error, TIMED_OUT),
+            _ => panic!("the response began"),
+        }
+        assert!(start.elapsed() >= HEAD_LIMIT);
+        // The connection went with it.
+        closed.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    /// One timer ends them all, each at its own time, and starts again for
+    /// a request after the last one.
+    #[test]
+    fn requests_time_out_one_by_one() {
+        let start = || {
+            let url = one_connection(|socket| {
+                BufReader::new(socket).lines().map_while(Result::ok).count();
+            });
+            let (tx, rx) = channel();
+            let events: FetchEvents = Box::new(move |event| drop(tx.send((event, Instant::now()))));
+            let start = Instant::now();
+            (network().fetch(HttpRequest::get(url), events), rx, start)
+        };
+        let took = |(_task, rx, start): (Box<dyn FetchTask>, Receiver<_>, Instant)| {
+            let (event, at): (FetchEvent, Instant) =
+                rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(matches!(event, FetchEvent::Failed(error) if error == TIMED_OUT));
+            assert!(at - start >= HEAD_LIMIT);
+            at
+        };
+        let first = start();
+        std::thread::sleep(Duration::from_secs(1));
+        let second = start();
+        assert!(took(first) < took(second));
+        took(start());
+    }
+
+    /// The parts of a body put the deadline off: an upload may take longer.
+    #[test]
+    fn a_long_upload_does_not_time_out() {
+        let url = one_connection(|socket| {
+            let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+            // The end of the chunked body.
+            lines
+                .by_ref()
+                .map_while(Result::ok)
+                .find(|line| line == "0");
+            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            (&socket).write_all(answer.as_bytes()).unwrap();
+        });
+        let mut request = HttpRequest::get(url);
+        request.method = "POST".into();
+        request.body = HttpBody::Stream;
+        let (tx, rx) = channel();
+        let mut task = network().fetch(request, Box::new(move |event| drop(tx.send(event))));
+        let mut parts = 0;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                FetchEvent::BodyWanted if parts < LATE.as_secs() => {
+                    std::thread::sleep(Duration::from_secs(1));
+                    parts += 1;
+                    task.send(b"part\n".to_vec());
+                }
+                FetchEvent::BodyWanted => task.finish(),
+                FetchEvent::Head(head) => assert_eq!(head.status, 200),
+                FetchEvent::End => break,
+                FetchEvent::Failed(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
     }
 }

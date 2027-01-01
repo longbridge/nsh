@@ -534,7 +534,9 @@ fn BottomBar(cx: Scope<NoEvent>) -> impl IntoElement {
 - `"division"`：屏幕在这里分开（折痕）。让内容避开它：把居中的栏移到一侧，或在中间留出空隙。
 - `"occlusion"`：这里被遮住（摄像头）。让重要内容避开它。
 
-每个区域的 `bounds` 已经包含可交互内容需要留出的边距。系统自己的控件（alert、菜单、sheet、分栏视图）会自己避开；这个列表是给应用自己的布局用的。只做小调整，不要整体换布局，这样折叠时界面不会跳动。平台不报告时列表为空：iOS 27.1 之前、其他设备，以及其他平台。Android 的折叠屏（Jetpack WindowManager 的 display feature）可能是下一个来源。
+在 iOS 上，每个区域的 `bounds` 已经包含可交互内容需要留出的边距。在 Android 上，它就是宿主传入的折痕本身，不含边距：显示屏无缝折叠时它是一条 1 像素宽的线，应用要让按钮自己再留出一段距离。系统自己的控件（alert、菜单、sheet、分栏视图）会自己避开；这个列表是给应用自己的布局用的。只做小调整，不要整体换布局，这样折叠时界面不会跳动。平台不报告时列表为空：iOS 27.1 之前、其他设备，以及其他平台。
+
+在 Android 上，系统只通过 Jetpack 库 WindowManager 告知折痕，嵌入原生应用的 NSH 应用要经由宿主获得：宿主自带这个库，把分隔显示屏的折痕传给 [`NshView.setWindowFold`](./android.md#折叠屏)，应用就会在折痕穿过其视图的位置读到一个 `"division"`。NSH 单独打包的应用没有这样的宿主，在 Android 上读不到折痕。
 
 ```tsx tabs
 import { View, reservedRegions } from "nsh";
@@ -638,7 +640,7 @@ Android 上默认使用 `filesDir/nsh/<app id>`。
 
 没有可用路径时（例如在 Web 上），两个 Rust 函数均返回 `None`，`process.dataDir` 为 `null`。写入前请先创建目录。
 
-打包的桌面应用把日志写到其中的 `logs/app.log`：Rust 中是 `log_file()`，TSX 中是 `process.logFile`
+打包的桌面应用把日志写到其中的 `logs/app.log`，Linux 上默认改为写到 `~/.local/state/<id>` 下：Rust 中是 `log_file()`，TSX 中是 `process.logFile`
 （[桌面上的日志文件和级别](./dev-server-and-debugging.md#log-files-and-levels-on-the-desktop)）。
 
 ```rust

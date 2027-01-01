@@ -52,8 +52,9 @@ use windows::{
 use crate::surface::Surface;
 
 /// The extensions the dialog offers.
-const EXTENSIONS: [&str; 12] = [
-    "jpg", "jpeg", "jpe", "png", "gif", "webp", "heic", "heif", "avif", "tif", "tiff", "bmp",
+const EXTENSIONS: [&str; 16] = [
+    "jpg", "jpeg", "jpe", "jfif", "pjpeg", "pjp", "png", "gif", "webp", "heic", "heif", "avif",
+    "tif", "tiff", "bmp", "dib",
 ];
 
 /// Shows the dialog for pick `id`.
@@ -76,8 +77,20 @@ pub(crate) fn pick_images(surface: &Rc<Surface>, id: u32, request: PickRequest) 
             control.dispatch_event(ROOT_ID, EventKind::Pick, EventPayload::Picked { id, files });
         });
     if let Err(e) = spawned {
-        log::warn!("cannot show the file dialog: {e}");
+        pick_not_started(surface, id, e);
     }
+}
+
+pub(crate) fn pick_not_started(surface: &Surface, id: u32, e: std::io::Error) {
+    log::warn!("cannot show the file dialog: {e}");
+    surface.event(
+        ROOT_ID,
+        EventKind::Pick,
+        EventPayload::Picked {
+            id,
+            files: Vec::new(),
+        },
+    );
 }
 
 /// The paths picked in the dialog; none when it was cancelled.
@@ -858,6 +871,24 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_pick_is_answered_when_its_thread_cannot_start() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        pick_not_started(&surface, 7, std::io::Error::other("cannot start thread"));
+        assert_eq!(
+            surface.take_events(),
+            [(
+                ROOT_ID,
+                EventKind::Pick,
+                EventPayload::Picked {
+                    id: 7,
+                    files: Vec::new()
+                }
+            )]
+        );
+    }
+
     fn px(w: i32, h: i32) -> Size<DevicePixels> {
         Size::new(DevicePixels(w), DevicePixels(h))
     }
@@ -1547,7 +1578,7 @@ mod tests {
     fn dialog_extensions_cover_all_supported_image_formats() {
         let mut expected = [
             "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "tif", "tiff", "bmp",
-            "jpe",
+            "jpe", "jfif", "pjpeg", "pjp", "dib",
         ];
         let mut actual = EXTENSIONS;
         expected.sort_unstable();
