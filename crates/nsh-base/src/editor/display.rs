@@ -2290,6 +2290,7 @@ fn wrap<const ASCII: bool>(
     let mut break_at: Option<(usize, f32)> = None;
     let mut at_offset = from;
     let mut at_start_x = 0.0;
+    let spaced = !ascii && fonts.may_space();
     let mut before = Side::None;
     // The part of x that is space between Chinese and other text: a tab is
     // as wide as without it ([`DisplayMap::row_text`]).
@@ -2302,24 +2303,26 @@ fn wrap<const ASCII: bool>(
         }
         // Asked of a unit past the edge, and of each in an ASCII line.
         let blank = || label.is_none() && unit.chars().all(char::is_whitespace);
+        // The space before it, which a unit starting a row does not have.
+        let mut space = 0.0;
         let advance = match label {
-            Some(label) => label.width,
-            None if ascii => faced.advance(start + at, unit, x),
-            None => faced.advance(start + at, unit, x - spaces),
-        };
-        // With the space before it, which a unit starting a row does not
-        // have.
-        let mut reach = advance;
-        if !ascii {
-            match label {
-                Some(_) => before = Side::None,
-                None => reach += faced.at(start + at).space_before(&mut before, unit),
+            Some(label) => {
+                before = Side::None;
+                label.width
             }
-        }
+            None if ascii => faced.advance(start + at, unit, x),
+            None => {
+                let metrics = faced.at(start + at);
+                if spaced {
+                    space = metrics.space_before(&mut before, unit);
+                }
+                metrics.advance(unit, x - spaces)
+            }
+        };
         // `at < text.len()` keeps end-of-line empty-range labels on the last
         // visual row: they never soft-wrap, so a long EOL label overflows the
         // wrap width and triggers horizontal scroll.
-        while at > row_start && at < text.len() && x + reach > available && !blank() {
+        while at > row_start && at < text.len() && x + space + advance > available && !blank() {
             let found = if ascii {
                 break_at
                     .filter(|&(offset, _)| offset > row_start)
@@ -2345,7 +2348,7 @@ fn wrap<const ASCII: bool>(
                 at_start_x - found.next
             };
             if end == at {
-                reach = advance;
+                space = 0.0;
             }
             // Empty-range labels already accumulated at `at` move with `at`.
             x = moved_x + (x - at_start_x);
@@ -2355,9 +2358,9 @@ fn wrap<const ASCII: bool>(
             available = width - indent;
             break_at = None;
         }
-        x += reach;
-        if !ascii {
-            spaces += reach - advance;
+        x += space + advance;
+        if spaced {
+            spaces += space;
         }
         // The indentation is no place to break: a row of only it is no use.
         if ascii && blank() && at + unit.len() > lead {
@@ -2744,13 +2747,14 @@ impl Metrics {
     /// one and how wide it is depends on the font, the app's language and
     /// the user's, so it is what the platform's text is wider by: `c` is
     /// measured beside an ideograph, as all of them and the kana have the
-    /// same.
+    /// same, and so do the ASCII letters and digits: `A` stands for them.
     #[cold]
     #[inline(never)]
     fn space_beside(&self, c: char, after: bool) -> f32 {
         if !self.spaces() {
             return 0.0;
         }
+        let c = if c.is_ascii_alphanumeric() { 'A' } else { c };
         if let Some(&space) = self.beside.borrow().get(&(c, after)) {
             return space;
         }
@@ -2765,12 +2769,10 @@ impl Metrics {
     }
 
     /// Whether the platform draws Chinese or Japanese apart from other text
-    /// at all. Most draw no space: a letter and a digit tell, a few times as
-    /// an engine may round a width up to a point.
+    /// at all. Most draw no space: a letter tells, on both sides as an engine
+    /// may round a width up to a point.
     fn spaces(&self) -> bool {
-        *self
-            .spaces
-            .get_or_init(|| self.wider(&"中A1 ".repeat(4)) > 1.0)
+        *self.spaces.get_or_init(|| self.wider("A中中中A") > 1.0)
     }
 
     /// Whether `c`, no ideograph or kana, has the space beside a letter as
@@ -2934,6 +2936,15 @@ impl Fonts {
             x += metrics.advance(unit, x);
         }
         (x + spaces, spaces)
+    }
+
+    /// Whether a font may have the space ([`Metrics::space_beside`]): not
+    /// once the platform said it draws none.
+    fn may_space(&self) -> bool {
+        let faces = self.faces.iter().map(|face| &face.metrics);
+        std::iter::once(&self.base)
+            .chain(faces)
+            .any(|metrics| metrics.spaces.get() != Some(&false))
     }
 
     /// Whether a label starts or ends at byte `at`.
@@ -3492,9 +3503,10 @@ mod tests {
                 widths(text)
             })
         };
-        // All of their characters were measured.
+        // All of their characters were measured. `中a` asked for the space
+        // before every letter and digit, so the one after them is left.
         assert_eq!(count("中b中c中2中3中", none), 0);
-        assert_eq!(count("中b中c中2中3中", spaced(&asked)), 8);
+        assert_eq!(count("中b中c中2中3中", spaced(&asked)), 1);
     }
 
     #[test]
