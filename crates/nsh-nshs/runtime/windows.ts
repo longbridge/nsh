@@ -223,7 +223,7 @@ type Scheme = "light" | "dark";
 const schemes: Map<number, Cell<Scheme | null>> = new Map<number, Cell<Scheme | null>>();
 /** Whether a window has had one: until then `colorScheme()` and what else
  * follows it read the app's alone, and look for no window. */
-let schemesUsed = false;
+export let schemesUsed = false;
 /** Written as the first window gets one: what read the app's before runs
  * again, and reads its window's. */
 export const firstScheme: Cell<boolean> = new Cell<boolean>(false, null, false);

@@ -17,7 +17,7 @@ import {
   write,
 } from "nsh-reactive";
 import { bindProp, element, insert, prop, setRootHandler, spread } from "nsh:rt";
-import { firstScheme, mountRoot, ownScheme } from "nsh:windows";
+import { firstScheme, mountRoot, ownScheme, schemesUsed } from "nsh:windows";
 import {
   accentIn,
   appInfoJson,
@@ -576,17 +576,20 @@ function sameInWindows<T>(): (a: T, b: T) => boolean {
   };
 }
 
-/** The app's color scheme. */
-const colorScheme$ = computed<"light" | "dark">(
+/** The app's color scheme. (A `memo`, and `schemesUsed` asked before anything
+ * else: `token()` and components read it over and over.) */
+const colorScheme$: () => "light" | "dark" = memo<"light" | "dark">(
   (): "light" | "dark" => {
     environment();
     track(firstScheme);
     return colorSchemeName() === "dark" ? "dark" : "light";
   },
-  { equals: sameInWindows<"light" | "dark">() },
+  sameInWindows<"light" | "dark">(),
+  false,
 );
 /** The window's own, else the app's. */
-export const colorScheme: Accessor<"light" | "dark"> = (): "light" | "dark" => ownScheme() ?? colorScheme$();
+export const colorScheme: Accessor<"light" | "dark"> = (): "light" | "dark" =>
+  schemesUsed ? (ownScheme() ?? colorScheme$()) : colorScheme$();
 
 /** The environment's facts the accessors below read, as `environmentJson()` gives them. */
 interface EnvironmentFacts {
@@ -658,18 +661,20 @@ export const lifecycle: Accessor<"active" | "inactive" | "background"> = (): "ac
 function sameJson(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
-const accentColor$ = computed<string | null>(
+const accentColor$: () => string | null = memo<string | null>(
   (): string | null => {
     track(firstScheme);
     return facts$().accentColor;
   },
-  { equals: sameInWindows<string | null>() },
+  sameInWindows<string | null>(),
+  false,
 );
 /** In the shade of the color scheme the window shows. */
 export const accentColor: Accessor<string | null> = (): string | null => {
   const shown = accentColor$();
+  if (!schemesUsed || shown === null) return shown;
   const own = ownScheme();
-  if (own === null || shown === null) return shown;
+  if (own === null) return shown;
   return accentIn(own === "dark");
 };
 const reservedRegions$ = computed<readonly ReservedRegion[]>((): readonly ReservedRegion[] => facts$().reservedRegions, {
