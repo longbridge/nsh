@@ -572,7 +572,7 @@ impl Driver for Headless {
         self.catch_up();
         Ok(self
             .screen()
-            .view_style_with_shadows(selector)?
+            .view_style_with_shadows(selector, &self.animated_ends())?
             .map(crate::style_protocol::view_style))
     }
     fn native_component(

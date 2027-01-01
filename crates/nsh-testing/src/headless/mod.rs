@@ -741,7 +741,6 @@ impl Headless {
         let mut screen = Screen::default();
         screen.keep_images();
         screen.set_viewport(viewport);
-        screen.set_clock(clock.clone());
         if let Some(bar) = system_bar {
             screen.set_system_bar(bar);
         } else {
@@ -1370,6 +1369,12 @@ impl Headless {
     /// What is on screen, from the batches applied so far.
     pub fn screen(&self) -> &Screen {
         &self.screen
+    }
+
+    /// The values the app's animations leave on the views they are bound to.
+    #[cfg(feature = "js")]
+    pub(crate) fn animated_ends(&self) -> crate::bound::Ends {
+        self.animator.ends()
     }
 
     /// Forgets the commands the app sent so far ([`Screen::clear_commands`]),

@@ -23,7 +23,10 @@ use nsh_core::{
     platform::Os,
 };
 
-use crate::selector::{Matcher, Selector, TextMatch};
+use crate::{
+    bound::Ends,
+    selector::{Matcher, Selector, TextMatch},
+};
 
 /// The surface's root view: every app view hangs below it.
 const ROOT: NodeId = 1;
@@ -216,8 +219,6 @@ impl WindowFocus {
 #[derive(Debug, Default)]
 pub struct Screen {
     nodes: HashMap<NodeId, View>,
-    /// What the app's animations put on the views they are bound to.
-    bound: crate::bound::Bound,
     /// Children of each view, bottom to top.
     children: HashMap<NodeId, Vec<NodeId>>,
     commands: Vec<(NodeId, Command)>,
@@ -938,13 +939,7 @@ impl Screen {
         }
     }
 
-    /// The clock the app's animations run on.
-    pub(crate) fn set_clock(&mut self, clock: nsh_core::time::Clock) {
-        self.bound.set_clock(clock);
-    }
-
     fn apply_item(&mut self, item: &MountItem) {
-        self.bound.apply(item);
         match item {
             MountItem::Create { id, kind } => {
                 let view = View {
@@ -1597,15 +1592,17 @@ impl Screen {
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
         Ok(self
-            .view_style_with_shadows(selector)?
+            .view_style_with_shadows(selector, &Ends::new())?
             .map(|(style, _)| style))
     }
 
     /// The same style as [`Screen::view_style`], together with its resolved
     /// shadow layers in paint declaration order. An unshadowed view has an empty slice.
+    /// The values animated values end at (`bound`) win over the style's.
     pub(crate) fn view_style_with_shadows(
         &self,
         selector: &str,
+        bound: &Ends,
     ) -> Result<Option<(ViewStyle, &[nsh_core::BoxShadow])>, String> {
         let parsed = Selector::parse(selector)?;
         let id = match self.resolve(&parsed)[..] {
@@ -1614,8 +1611,6 @@ impl Screen {
             ref all => return Err(format!("`{selector}` matches {} views", all.len())),
         };
         let view = self.nodes.get(&id);
-        // What an animated value is bound to is its, not the style's.
-        let bound = self.bound.ends();
         let opacity_of = |id: NodeId, v: &View| {
             let animated = bound.get(&id).and_then(|b| b.opacity);
             animated.or(v.opacity).unwrap_or(1.0)

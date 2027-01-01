@@ -123,6 +123,13 @@ impl Animator {
         self.graph.pan_values(id)
     }
 
+    /// The bound values of every view once its animations have ended.
+    #[cfg(feature = "js")]
+    pub(crate) fn ends(&self) -> crate::bound::Ends {
+        let now = self.clock.now();
+        crate::bound::ends(&self.graph, (now - self.epoch).as_secs_f64())
+    }
+
     /// Starts the frames when something animates.
     fn wake(&mut self) {
         if self.graph.animating() && self.next.is_none() {

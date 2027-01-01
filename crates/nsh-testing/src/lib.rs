@@ -32,6 +32,8 @@
 #[cfg(feature = "agent")]
 pub mod agent;
 mod bound;
+#[cfg(any(test, feature = "agent"))]
+mod followed;
 #[cfg(feature = "js")]
 mod data_dir;
 mod drag;
