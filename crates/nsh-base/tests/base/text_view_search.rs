@@ -301,6 +301,54 @@ fn moving_a_styled_match_keeps_all_footnotes_in_place() {
     wait(&mut app, "needle", &[None; 6]);
 }
 
+static DISCLOSURE_SPANS_MADE: AtomicUsize = AtomicUsize::new(0);
+
+#[component]
+fn FootnoteDisclosure() -> impl IntoElement {
+    use nsh_base::{TextViewPart, TextViewParts, text_view::Parser};
+
+    provide_context(TextViewParts::new().part(TextViewPart::Strong, |style| {
+        DISCLOSURE_SPANS_MADE.fetch_add(1, Ordering::Relaxed);
+        style
+    }));
+    let parser = Parser::new();
+    let mut doc = parser.markdown("Body[^a][^b]\n\n[^a]: First\n\n[^b]: **needle**");
+    doc.footnotes[0].children = parser
+        .html("<details><summary>More</summary><p><strong>Still open</strong></p></details>")
+        .blocks;
+    let at = doc.plain_text().find("needle").unwrap() as u32;
+    let ranges = signal(Vec::new());
+    view()
+        .child(
+            text_view()
+                .test_id("view")
+                .document(doc)
+                .search_matches(move || ranges.get()),
+        )
+        .child(button("Find", move || {
+            ranges.set(vec![TextViewRange::new(at, at + 6)])
+        }))
+        .child(button("Clear", move || ranges.set(Vec::new())))
+}
+
+#[test]
+fn changing_matches_keeps_a_disclosure_in_another_footnote_open() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        FootnoteDisclosure,
+    >()))
+    .unwrap();
+    app.wait_for("More").unwrap();
+    app.press("text:More").unwrap();
+    app.wait_for("Still open").unwrap();
+    assert_eq!(DISCLOSURE_SPANS_MADE.load(Ordering::Relaxed), 2);
+    for (button, background, made) in [("text:Find", Some(0.25), 3), ("text:Clear", None, 4)] {
+        app.press(button).unwrap();
+        wait(&mut app, "needle", &[background]);
+        assert!(app.shows("Still open"), "{button}");
+        assert_eq!(DISCLOSURE_SPANS_MADE.load(Ordering::Relaxed), made);
+    }
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct AsideProps {
     /// Whether the app shows the `<aside>` itself.

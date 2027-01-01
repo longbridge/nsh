@@ -19,6 +19,8 @@
 //! blocks it leaves and enters. In footnotes the spans themselves follow
 //! the current index, so the notes stay in place.
 
+use std::rc::Rc;
+
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
 use super::{
@@ -74,40 +76,21 @@ impl JsValue for TextViewRange {
     }
 }
 
-/// Marks `ranges` in `parsed`, including custom nodes when the view shows
-/// their content. Only body blocks record `current` in the marked document.
+/// The marked document, as a whole for the search tests.
+#[cfg(test)]
 pub(crate) fn mark(
     parsed: &Parsed,
     ranges: &[TextViewRange],
     current: Option<u32>,
     custom: bool,
 ) -> Parsed {
-    let mut marker = Marker::new(ranges, current, custom);
-    if marker.ranges.is_empty() {
-        return parsed.clone();
-    }
-    let mut blocks = Vec::with_capacity(parsed.blocks.len());
-    for (i, block) in parsed.blocks.iter().enumerate() {
-        if marker.touches_block(block) {
-            let mut block = Block::clone(block);
-            marker.block(&mut block);
-            blocks.push(SharedBlock::new(block));
-        } else if marker.next >= marker.ranges.len() {
-            blocks.extend(parsed.blocks[i..].iter().cloned());
-            break;
-        } else {
-            blocks.push(block.clone());
-        }
-    }
-    // Footnotes share one region. Their spans follow the current match
-    // directly, so advancing it leaves the marked notes equal.
-    marker.current = None;
+    let (blocks, tail) = Marker::new(ranges, custom).body(parsed, || current);
     let mut footnotes = parsed.footnotes.clone();
-    for block in footnotes.iter_mut().flat_map(|note| &mut note.children) {
-        if marker.touches_block(block) {
-            marker.block(block);
-        } else if marker.next >= marker.ranges.len() {
-            break;
+    if let Some(tail) = tail {
+        for (note, marked) in footnotes.iter_mut().zip(tail.notes(parsed)) {
+            if let Some(children) = marked {
+                note.children = children.to_vec();
+            }
         }
     }
     Parsed { blocks, footnotes }
@@ -261,9 +244,10 @@ impl ByteCursor {
 }
 
 /// The walk over a document's plain text, marking the matches.
-struct Marker {
+#[derive(Clone, PartialEq)]
+pub(super) struct Marker {
     /// The ranges, by start, apart, each with its place among the app's.
-    ranges: Vec<(u32, u32, u32)>,
+    ranges: Rc<[(u32, u32, u32)]>,
     current: Option<u32>,
     /// Whether custom nodes are marked.
     custom: bool,
@@ -274,7 +258,7 @@ struct Marker {
 }
 
 impl Marker {
-    fn new(ranges: &[TextViewRange], current: Option<u32>, custom: bool) -> Self {
+    pub(super) fn new(ranges: &[TextViewRange], custom: bool) -> Self {
         let mut apart = Vec::with_capacity(ranges.len());
         let mut sorted = true;
         for (i, r) in ranges.iter().enumerate() {
@@ -303,8 +287,8 @@ impl Marker {
         }
         apart.truncate(write);
         Self {
-            ranges: apart,
-            current,
+            ranges: apart.into(),
+            current: None,
             custom,
             cursor: 0,
             next: 0,
@@ -341,6 +325,55 @@ impl Marker {
         }
         self.cursor += len;
         false
+    }
+
+    /// Only body matches need the current index. Keep the walk's place
+    /// for the notes, including a range that crosses into the first one.
+    pub(super) fn body(
+        mut self,
+        parsed: &Parsed,
+        current: impl FnOnce() -> Option<u32>,
+    ) -> (Vec<SharedBlock>, Option<Self>) {
+        let mut current = Some(current);
+        let mut blocks = Vec::with_capacity(parsed.blocks.len());
+        for (i, block) in parsed.blocks.iter().enumerate() {
+            if self.touches_block(block) {
+                if let Some(read) = current.take() {
+                    self.current = read();
+                }
+                let mut block = Block::clone(block);
+                self.block(&mut block);
+                blocks.push(SharedBlock::new(block));
+            } else if self.next >= self.ranges.len() {
+                blocks.extend(parsed.blocks[i..].iter().cloned());
+                break;
+            } else {
+                blocks.push(block.clone());
+            }
+        }
+        self.current = None;
+        let more = self.next < self.ranges.len() && !parsed.footnotes.is_empty();
+        (blocks, more.then_some(self))
+    }
+
+    /// Only copy notes that a range reaches. Their spans follow the
+    /// current index directly, so this walk depends on the ranges alone.
+    pub(super) fn notes(mut self, parsed: &Parsed) -> Vec<Option<Rc<[Block]>>> {
+        let mut notes = Vec::new();
+        for note in &parsed.footnotes {
+            if self.next >= self.ranges.len() {
+                break;
+            }
+            let mut marked = None;
+            for (i, block) in note.children.iter().enumerate() {
+                if self.touches_block(block) {
+                    let children = marked.get_or_insert_with(|| note.children.clone());
+                    self.block(&mut children[i]);
+                }
+            }
+            notes.push(marked.map(Rc::from));
+        }
+        notes
     }
 
     fn blocks(&mut self, blocks: &mut [Block], sep: u32) {
@@ -566,7 +599,30 @@ mod tests {
         for b in &marked.blocks {
             block(b, &mut out);
         }
+        for b in marked.footnotes.iter().flat_map(|note| &note.children) {
+            block(b, &mut out);
+        }
         out
+    }
+
+    #[test]
+    fn the_notes_resume_a_match_across_the_body_boundary() {
+        let mut doc = parsed("🦀A");
+        doc.footnotes = parsed("a[^a] b[^b]\n\n[^a]: B🚀\n\n[^b]: C").footnotes;
+        assert_eq!(doc.document().plain_text(), "🦀A\n\nB🚀\n\nC");
+        let ranges = [TextViewRange::new(10, 11), TextViewRange::new(2, 8)];
+        let marked = mark(&doc, &ranges, Some(1));
+        assert_eq!(
+            matches(&marked),
+            [
+                (1, true, "A".into()),
+                (1, false, "B🚀".into()),
+                (0, false, "C".into()),
+            ]
+        );
+        let (_, tail) = Marker::new(&ranges[..1], true)
+            .body(&doc, || panic!("a note-only search read the current index"));
+        assert!(tail.is_some());
     }
 
     /// The ranges of `needle` in `parsed`'s plain text, in UTF-16.
