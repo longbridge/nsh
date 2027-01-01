@@ -68,8 +68,9 @@ use crate::{
     },
     sink_place::Scrolling,
     sink_text::{
-        COMPOSITION_END_WAIT, HeldPress, SinkEdit, backspace_len, common_prefix, deleted_text,
-        exact_deletion, is_replacement, replayed_backspaces, sink_edit, utf16_to_byte,
+        COMPOSITION_END_WAIT, HeldPress, SinkEdit, backspace_len, common_prefix, common_suffix,
+        deleted_text, exact_deletion, is_replacement, replayed_backspaces, sink_edit,
+        utf16_to_byte,
     },
 };
 
@@ -2560,9 +2561,11 @@ impl Rv {
     /// (input rules), else `insert_text` over it, which keeps the marks of
     /// the text it replaces (`marks_across`). Replayed as Backspaces and
     /// typing, a bold word replaced whole would take the marks of the text
-    /// before it. False when the caret's textblock does not read the text
-    /// the sink replaced there, or the new text breaks the line: the change
-    /// is replayed then.
+    /// before it. What both texts end with before the caret is not replaced:
+    /// a correction further back (iOS makes one as a tap moves the caret)
+    /// leaves the text after the word as it is, with its marks. False when
+    /// the caret's textblock does not read the text the sink replaced there,
+    /// or the new text breaks the line: the change is replayed then.
     fn sink_replace(&self, before: &str, after: &str, text: &str, composed: bool) -> bool {
         if text.contains('\n') || !self.editable() {
             return false;
@@ -2571,9 +2574,18 @@ impl Rv {
         let Some((from, to)) = caret_text_range(&state, before, after) else {
             return false;
         };
-        if self.some_hook(&state, |p, d| {
-            p.handle_text_input(&state, from, to, text, d)
-        }) {
+        // The first character is replaced in any case: the new text has its marks.
+        let kept = match (before.char_indices().nth(1), after) {
+            (Some((second, _)), "") => common_suffix(&before[second..], text),
+            _ => 0,
+        };
+        let (text, kept) = text.split_at(text.len() - kept);
+        let to = to - utf16_len(kept);
+        if !text.is_empty()
+            && self.some_hook(&state, |p, d| {
+                p.handle_text_input(&state, from, to, text, d)
+            })
+        {
             return true;
         }
         let mut tr = state.tr();
@@ -7389,14 +7401,14 @@ fn caret_text_range(state: &EditorState, before: &str, after: &str) -> Option<(u
     reads.then(|| (head - back, head + ahead))
 }
 
-/// Puts `text` over `from..to`, the text around the caret. The caret ends
-/// after it, where the sink's own caret stands for it ([`SinkEdit::caret`]),
-/// also when the text replaced started at the caret (which maps the caret
-/// before the new text).
+/// Puts `text` over `from..to`, the text around the caret or before it. A
+/// caret there ends after it, where the sink's own caret stands for it
+/// ([`SinkEdit::caret`]), also when the text replaced started at the caret
+/// (which maps the caret before the new text).
 fn insert_over(tr: &mut Transaction, text: &str, from: usize, to: usize) {
     tr.insert_text(text, Some(from), Some(to));
     let end = from + utf16_len(text);
-    if tr.selection().head() != end {
+    if tr.selection().head() < end {
         let caret = TextSelection::create(tr.doc(), end, None);
         tr.set_selection(caret);
     }

@@ -1553,6 +1553,20 @@ fn a_corrected_word_keeps_its_marks() {
     see(&mut app, &tree(r#"doc(paragraph("x ", bold("the")))"#));
     see(&mut app, "Sel 6-6");
 
+    // The new word ends with the whole old one.
+    let (mut app, _) = start_corrected(
+        text_doc(json!([plain("x "), bold("ello")])),
+        Os::Ios,
+        Some(true),
+        None,
+    );
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 7-7");
+    sink_correct(&mut app, 2, 6, "hello", "x hello");
+    see(&mut app, &tree(r#"doc(paragraph("x ", bold("hello")))"#));
+    see(&mut app, "Sel 8-8");
+
     let (mut app, _) = start_corrected(text_doc(json!([bold("i")])), Os::Ios, Some(true), None);
     focus(&mut app);
     keys(&mut app, &["end"]);
@@ -1560,6 +1574,35 @@ fn a_corrected_word_keeps_its_marks() {
     sink_correct(&mut app, 0, 1, "I", "I");
     see(&mut app, &tree(r#"doc(paragraph(bold("I")))"#));
     see(&mut app, "Sel 2-2");
+}
+
+/// A correction further back than the caret leaves what stands between the
+/// two as it is, with its marks, and the caret where it was. UIKit makes one
+/// as a tap moves the caret along the line, in the text the sink is set to
+/// for the new caret. Only UIKit says what it replaces.
+#[test]
+fn a_correction_keeps_the_marks_after_the_word() {
+    for os in [Os::Ios, Os::Android] {
+        let (mut app, _) = start_corrected(
+            text_doc(json!([plain("x helllo "), bold("now"), plain(" and")])),
+            os,
+            Some(true),
+            None,
+        );
+        focus(&mut app);
+        keys(&mut app, &["end"]);
+        see(&mut app, "Sel 17-17");
+        assert_eq!(sink(&app).as_deref(), Some("x helllo now and"), "{os:?}");
+        if os == Os::Ios {
+            sink_replacing(&mut app, 2, 8, "hello");
+        }
+        sink_text(&mut app, "x hello now and");
+        see(
+            &mut app,
+            &tree(r#"doc(paragraph("x hello ", bold("now"), " and"))"#),
+        );
+        see(&mut app, "Sel 16-16");
+    }
 }
 
 /// A textblock's first word corrected whole ("hte" to "the") is replaced,
