@@ -3212,8 +3212,8 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     let cut = if drawn.text.shadow.is_none() {
         cut(drawn.content, layer.bounds().size)
     } else {
-        let size = view.view_frame().size;
-        cuts(drawn, reach(layer), size, state.clips())
+        // Found as it was painted: this runs for each text that changes.
+        raster.cuts()
     };
     drawn.cut.set(cut);
     true

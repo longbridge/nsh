@@ -96,7 +96,9 @@ pub(crate) struct Raster {
     size: CGSize,
     scale: CGFloat,
     /// That layer's top left in its view: not zero where a shadow passes it.
-    origin: [f32; 2],
+    origin: [i16; 2],
+    /// Whether it misses some of a text with a shadow ([`super::cut`]).
+    cut: bool,
     /// What it shows: the item's text and layout, to tell it from another
     /// item of the same view in the batch.
     text: Arc<AttributedText>,
@@ -114,6 +116,11 @@ impl Raster {
     /// Whether it shows `text` laid out as `layout`.
     pub(super) fn shows(&self, text: &Arc<AttributedText>, layout: &TextLayout) -> bool {
         Arc::ptr_eq(&self.text, text) && Arc::ptr_eq(&self.layout.0, &layout.0)
+    }
+
+    /// Whether it misses some of its text, which has a shadow.
+    pub(super) fn cuts(&self) -> bool {
+        self.cut
     }
 }
 
@@ -316,8 +323,8 @@ struct Move {
 }
 
 /// A layer's origin as [`Raster::origin`]: whole points.
-fn origin_of(layer: CGRect) -> [f32; 2] {
-    [layer.origin.x as f32, layer.origin.y as f32]
+fn origin_of(layer: CGRect) -> [i16; 2] {
+    [layer.origin.x as i16, layer.origin.y as i16]
 }
 
 /// Margin (in points) outside a clipping ancestor's viewport within which
@@ -1252,6 +1259,7 @@ impl Target<'_> {
             size: layer.size,
             scale,
             origin: origin_of(layer),
+            cut: self.job.cuts(),
             text: self.job.text.clone(),
             layout: self.job.layout.clone(),
         })
@@ -1341,6 +1349,12 @@ impl Job {
             self.size,
             self.clips,
         )
+    }
+
+    /// Whether its picture misses some of a text with a shadow: it clips the
+    /// glyphs to the layer without the shadow ([`super::paint_in`]).
+    fn cuts(&self) -> bool {
+        self.text.shadow.is_some() && super::cut(self.content, self.size)
     }
 
     /// The portion of the layer (from top-left, in points) that actually
@@ -1469,6 +1483,7 @@ impl Job {
             size: layer.size,
             scale,
             origin: origin_of(layer),
+            cut: self.cuts(),
             text: self.text.clone(),
             layout: self.layout.clone(),
         })
