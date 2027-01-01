@@ -228,7 +228,7 @@ pub(super) const PRESSES: [EventKind; 4] = [
 ];
 
 /// The events a `disabled` view does not mount ([`Node::mounted_events`]).
-pub(super) const DISABLED_OFF: [EventKind; 10] = [
+pub(super) const DISABLED_OFF: [EventKind; 11] = [
     EventKind::Press,
     EventKind::LongPress,
     EventKind::PressDown,
@@ -239,6 +239,7 @@ pub(super) const DISABLED_OFF: [EventKind; 10] = [
     EventKind::FileDragOver,
     EventKind::FileDragLeave,
     EventKind::FileDrop,
+    EventKind::TextDrop,
 ];
 
 /// Whether `disabled` changes what a view with `events` mounts.

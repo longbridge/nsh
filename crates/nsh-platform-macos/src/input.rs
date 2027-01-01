@@ -5732,9 +5732,25 @@ pub(crate) fn hit_target(root: &NshView, x: f32, y: f32) -> Option<HitTarget> {
 
 /// The closest file-drop listener under the pointer, within its modal root.
 pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
-    let mut view = pick(&event_root(surface), x, y)?.view;
+    let view = pick(&event_root(surface), x, y)?.view;
+    drop_listener(view, EventKind::FileDrop)
+}
+
+/// The closest view that takes text let go at `(x, y)`; none on an input,
+/// whose text view takes what text it can itself.
+pub(crate) fn text_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
+    let view = pick(&event_root(surface), x, y)?.view;
+    if view.kind() == ViewKind::Input {
+        return None;
+    }
+    drop_listener(view, EventKind::TextDrop)
+}
+
+/// The closest of `view` and the views around it, in its window and modal,
+/// that listens to drops of `kind`.
+fn drop_listener(mut view: NshView, kind: EventKind) -> Option<NshView> {
     loop {
-        if view.state().events.contains(EventKind::FileDrop) {
+        if view.state().events.contains(kind) {
             return Some(view);
         }
         if view.kind() == ViewKind::Modal || view.id() == ROOT_ID {
