@@ -125,21 +125,32 @@ impl Format {
         self.hour.is_some() || (self.second.is_some() && !dates.short_minute)
     }
 
+    /// Whether a date of a day and a month has the language's zeros, with
+    /// the year asked for or without one.
+    fn pads_date(&self, dates: &Dates) -> bool {
+        match self.year {
+            None => !dates.short_day_month,
+            Some(Num::TwoDigit) => !dates.no_pad_year_2digit || self.weekday.is_some(),
+            Some(Num::Numeric) => true,
+        }
+    }
+
     /// Whether a day asked for as `"numeric"` has two digits: in a numeric
     /// date, where the language pads it there (`05/03/2026`). Beside a
     /// `"2-digit"` month it is written as asked for.
     pub(crate) fn pads_day(&self, dates: &Dates) -> bool {
-        dates.pad_day
-            && self.month == Some(Month::Num(Num::Numeric))
-            && (self.year.is_some() || !dates.short_day_month)
+        dates.pad_day && self.month == Some(Month::Num(Num::Numeric)) && self.pads_date(dates)
     }
 
     /// Whether a month asked for as `"numeric"` has two digits: as
-    /// [`Self::pads_day`], not alone.
+    /// [`Self::pads_day`], and beside a year alone (`03/2026`).
     pub(crate) fn pads_month(&self, dates: &Dates) -> bool {
         dates.pad_month
-            && self.day != Some(Num::TwoDigit)
-            && (self.year.is_some() || (self.day.is_some() && !dates.short_day_month))
+            && match self.day {
+                None => self.year.is_some(),
+                Some(Num::Numeric) => self.pads_date(dates),
+                Some(Num::TwoDigit) => false,
+            }
     }
 }
 
@@ -578,7 +589,7 @@ fn time_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::locale::resolve;
+    use crate::locale::{all_languages, resolve};
 
     /// 2026-10-16 (a Friday) 15:04:05.678 UTC.
     const T: f64 = 1_792_163_045_678.0;
@@ -665,8 +676,9 @@ mod tests {
     fn numeric_dates_have_the_languages_zeros() {
         // 2026-03-05 09:04:05 UTC.
         const T: f64 = 1_772_701_445_000.0;
-        let write = |tag: &str, f: Format| -> String {
-            let locale = resolve(&[tag.to_owned()], "en-US");
+        let mut languages = all_languages();
+        let mut write = |tag: &str, f: Format| -> String {
+            let locale = languages.resolve(&[tag.to_owned()], "en-US");
             format(T, 0, Zone::Utc, None, None, &f, &locale)
                 .into_iter()
                 .map(|p| p.value)
@@ -693,6 +705,16 @@ mod tests {
             assert_eq!(write(tag, day_month), day, "{tag}");
             assert_eq!(write(tag, month_year), month, "{tag}");
         }
+        // English has none where CLDR writes it as the United States do, nor
+        // where it has no English (Mexico, China, Brazil, Korea). The order
+        // is not CLDR's `3/5/2026`.
+        for tag in [
+            "en-AS", "en-BI", "en-CN", "en-GU", "en-MH", "en-MP", "en-MX", "en-PR", "en-UM",
+            "en-VI", "en-BR", "en-KR",
+        ] {
+            assert_eq!(write(tag, DATE), "5/3/2026", "{tag}");
+            assert_eq!(write(tag, month_year), "3/2026", "{tag}");
+        }
         // Without a year these have none; `sv-SE` is `5/3` in CLDR.
         for (tag, date, day, month) in [
             ("en-AU", "05/03/2026", "5/3", "03/2026"),
@@ -703,6 +725,33 @@ mod tests {
             assert_eq!(write(tag, day_month), day, "{tag}");
             assert_eq!(write(tag, month_year), month, "{tag}");
         }
+        // With a two-digit year and no weekday these have none.
+        let short_year = Format {
+            year: Some(Num::TwoDigit),
+            ..DATE
+        };
+        for (tag, date, month) in [
+            ("en-AU", "5/3/26", "03/26"),
+            ("en-SG", "5/3/26", "03/26"),
+            ("fr-BE", "5/3/26", "03/26"),
+            ("en-GB", "05/03/26", "03/26"),
+            ("en-NZ", "5/03/26", "03/26"),
+            ("fr-FR", "05/03/26", "03/26"),
+        ] {
+            assert_eq!(write(tag, short_year), date, "{tag}");
+            let short_month = Format {
+                day: None,
+                ..short_year
+            };
+            assert_eq!(write(tag, short_month), month, "{tag}");
+        }
+        let weekday = Format {
+            weekday: Some(Text::Short),
+            ..short_year
+        };
+        assert_eq!(write("en-SG", weekday), "Thu, 05/03/26");
+        assert_eq!(write("en-SG", DATE), "05/03/2026");
+        assert_eq!(write("fr-BE", DATE), "05/03/2026");
         // One field asked for as `"2-digit"` leaves the other as asked for.
         let two_digit_month = Format {
             month: Some(Month::Num(Num::TwoDigit)),

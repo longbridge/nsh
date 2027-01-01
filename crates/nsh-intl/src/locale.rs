@@ -14,7 +14,7 @@
 //! `percentBefore`, `currencyGroup`, `currencyDecimal`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits; and in `dates` the `calendar` (Gregorian),
-//! `buddhistEra`, `dateTimeAt`, `short`, `shortMinute`, `padDay`, `padMonth`, `shortDayMonth` and the names' `monthsNarrow`,
+//! `buddhistEra`, `dateTimeAt`, `short`, `shortMinute`, `padDay`, `padMonth`, `shortDayMonth`, `noPadYear2digit` and the names' `monthsNarrow`,
 //! `monthsAlone` and `monthsStanding`, which only some languages have,
 //! as is `compactLongOne` in `numbers`.
 //!
@@ -275,6 +275,10 @@ pub struct Dates {
     /// `5/3` beside `05/03/2026`).
     #[serde(default)]
     pub short_day_month: bool,
+    /// Nor has a date with a two-digit year and no weekday (Australian
+    /// `5/3/26`).
+    #[serde(default)]
+    pub no_pad_year_2digit: bool,
     pub am: String,
     pub pm: String,
     /// The day period before the time (`오후 3:04`).
@@ -829,11 +833,26 @@ fn read(
 }
 
 /// The region whose data `region` of `lang` is written with: Spanish in the
-/// regions that write both `1,234.5` and `3:04 p. m.` as `419`, their
-/// parent in CLDR (`parentLocales`); any other as itself.
+/// regions that write both `1,234.5` and `3:04 p. m.` as `419`, and English
+/// in those with zeros in a numeric date (`05/03/2026`) as `001`, both
+/// above them in CLDR (`parentLocales`); any other as itself. CLDR has no
+/// English for Brazil, Korea or Mexico: browsers write `en` there, without
+/// the zeros.
 fn region_data<'a>(lang: &str, region: &'a str) -> &'a str {
     match (lang, region) {
         ("es", "CU" | "DO" | "GT" | "HN" | "NI" | "PA" | "PE" | "PR" | "SV") => "419",
+        (
+            "en",
+            "150" | "AE" | "AG" | "AI" | "AT" | "BB" | "BM" | "BS" | "BW" | "BZ" | "CC" | "CH"
+            | "CK" | "CM" | "CX" | "CY" | "CZ" | "DE" | "DG" | "DK" | "DM" | "EE" | "ER" | "ES"
+            | "FI" | "FJ" | "FK" | "FM" | "FR" | "GB" | "GD" | "GE" | "GG" | "GH" | "GI" | "GM"
+            | "GS" | "GY" | "HU" | "ID" | "IL" | "IM" | "IO" | "IT" | "JE" | "JM" | "KE" | "KI"
+            | "KN" | "KY" | "LC" | "LR" | "LS" | "LT" | "LV" | "MG" | "MO" | "MS" | "MT" | "MU"
+            | "MV" | "MW" | "MY" | "NA" | "NF" | "NG" | "NL" | "NO" | "NR" | "NU" | "PG" | "PK"
+            | "PL" | "PN" | "PT" | "PW" | "RO" | "RW" | "SB" | "SC" | "SD" | "SE" | "SH" | "SI"
+            | "SK" | "SL" | "SS" | "SX" | "SZ" | "TC" | "TK" | "TO" | "TT" | "TV" | "TZ" | "UA"
+            | "UG" | "VC" | "VG" | "VU" | "WS" | "ZM",
+        ) => "001",
         _ => region,
     }
 }

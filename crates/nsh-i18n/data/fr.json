@@ -231,6 +231,7 @@
     }
   },
   "regions": {
+    "BE": {"dates": {"noPadYear2digit": true}},
     "CH": {"numbers": {"decimal": ",", "group": "'", "percent": "%", "currencyDecimal": "."}},
     "CA": {"numbers": {"group": " "}, "dates": {"numeric": [["year", "-"], ["month", "-"], ["day", ""]]}}
   }

@@ -33,8 +33,6 @@
     "periodSpace": " ",
     "hourSuffix": "",
     "numeric": [["day", "/"], ["month", "/"], ["year", ""]],
-    "padDay": true,
-    "padMonth": true,
     "shortYear2digit": false,
     "text": [["day", " "], ["month", " "], ["year", ""]],
     "textLong": null,
@@ -232,8 +230,6 @@
       "dates": {
         "hour12": true,
         "numeric": [["month", "/"], ["day", "/"], ["year", ""]],
-        "padDay": false,
-        "padMonth": false,
         "shortYear2digit": true,
         "text": [["month", " "], ["day", ", "], ["year", ""]]
       }
@@ -242,8 +238,6 @@
       "dates": {
         "hour12": true,
         "numeric": [["month", "/"], ["day", "/"], ["year", ""]],
-        "padDay": false,
-        "padMonth": false,
         "shortYear2digit": true,
         "text": [["month", " "], ["day", ", "], ["year", ""]]
       }
@@ -252,8 +246,6 @@
       "dates": {
         "hour12": true,
         "numeric": [["month", "/"], ["day", "/"], ["year", ""]],
-        "padDay": false,
-        "padMonth": false,
         "shortYear2digit": true,
         "text": [["month", " "], ["day", ", "], ["year", ""]]
       }
@@ -262,16 +254,27 @@
       "dates": {
         "hour12": true,
         "numeric": [["year", "-"], ["month", "-"], ["day", ""]],
+        "padDay": true,
+        "padMonth": true,
         "text": [["month", " "], ["day", ", "], ["year", ""]]
       }
     },
-    "AU": {"numbers": {"exponential": "e"}, "dates": {"hour12": true, "shortDayMonth": true}},
-    "NZ": {"dates": {"hour12": true, "padDay": false, "shortDayMonth": true}},
-    "IN": {"numbers": {"indian": true}, "dates": {"hour12": true, "padDay": false, "padMonth": false}},
-    "BE": {"dates": {"padDay": false, "padMonth": false}},
-    "HK": {"dates": {"padDay": false, "padMonth": false}},
-    "IE": {"dates": {"padDay": false, "padMonth": false}},
-    "ZA": {"numbers": {"group": " ", "decimal": ","}},
-    "ZW": {"dates": {"padDay": false, "padMonth": false}}
+    "001": {"dates": {"padDay": true, "padMonth": true}},
+    "AU": {
+      "numbers": {"exponential": "e"},
+      "dates": {
+        "hour12": true,
+        "padDay": true,
+        "padMonth": true,
+        "shortDayMonth": true,
+        "noPadYear2digit": true,
+        "shortYear2digit": true
+      }
+    },
+    "JP": {"dates": {"padDay": true, "padMonth": true, "shortDayMonth": true}},
+    "SG": {"dates": {"padDay": true, "padMonth": true, "noPadYear2digit": true, "shortYear2digit": true}},
+    "NZ": {"dates": {"hour12": true, "padMonth": true, "shortDayMonth": true}},
+    "IN": {"numbers": {"indian": true}, "dates": {"hour12": true}},
+    "ZA": {"numbers": {"group": " ", "decimal": ","}, "dates": {"padDay": true, "padMonth": true}}
   }
 }

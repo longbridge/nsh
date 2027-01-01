@@ -2625,12 +2625,21 @@ fn numeric_dates_have_the_languages_zeros() {
             digits("en-GB"),
             digits("en-US"),
             digits("en-GB", { day: "numeric" }),
+            ...["en-MX", "en-CN", "en-PR", "en-GU", "en-BR"].map((tag) => digits(tag).join()),
+            ...["en-AU", "en-SG", "en-GB"].map((tag) =>
+                digits(tag, { year: "2-digit", month: "numeric", day: "numeric" }).join()),
+            ...["en-AU", "en-SG", "en-GB"].map((tag) =>
+                d.toLocaleDateString(tag, { dateStyle: "short", timeZone: "UTC" })),
         ];
         "#,
     );
     assert_eq!(
         out,
-        r#"["05/03/2026","2026-03-05","3/5/2026",["2-digit","2-digit"],["numeric","numeric"],[null,"numeric"]]"#
+        concat!(
+            r#"["05/03/2026","2026-03-05","3/5/2026",["2-digit","2-digit"],["numeric","numeric"],[null,"numeric"],"#,
+            r#""numeric,numeric","numeric,numeric","numeric,numeric","numeric,numeric","numeric,numeric","#,
+            r#""numeric,numeric","numeric,numeric","2-digit,2-digit","5/3/26","5/3/26","05/03/2026"]"#
+        )
     );
 }
 
