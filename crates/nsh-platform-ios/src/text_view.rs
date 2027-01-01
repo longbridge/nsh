@@ -1303,6 +1303,100 @@ mod tests {
         }
     }
 
+    /// A text's shadow shows past a view as large as the text, as in a
+    /// larger one, unless the view clips.
+    #[test]
+    fn a_shadow_shows_past_its_view() {
+        use nsh_core::{Points as P, TextEngine as _};
+        use nsh_platform_apple::canvas_image::bitmap_context;
+        use objc2_core_graphics::CGBitmapContextGetData;
+
+        const SIDE: usize = 160;
+        const AT: f32 = 60.0;
+        // SAFETY: the views are made, used and dropped on this thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = crate::text::CoreTextEngine::default();
+        // The pixels of a text in a view at `origin` and of `size` (the
+        // text's own without one), its box at `at` in it.
+        let shown = |shadow: (f32, f32, f32), roomy: bool, clips: bool| {
+            let mut text = AttributedText {
+                shadow: Some(nsh_core::TextShadow {
+                    color: nsh_core::Color(0x0000_ffff),
+                    offset_x: P(shadow.0),
+                    offset_y: P(shadow.1),
+                    radius: P(shadow.2),
+                }),
+                ..AttributedText::default()
+            };
+            text.push(
+                "MgM",
+                nsh_core::ResolvedTextStyle {
+                    font_size: P(15.0),
+                    line_height: P(21.0),
+                    color: nsh_core::Color(0xff00_00ff),
+                    ..nsh_core::ResolvedTextStyle::default()
+                },
+            );
+            let text = Arc::new(text);
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, None);
+            let size = nsh_core::Size::new(P(size.width.0.ceil()), P(size.height.0.ceil()));
+            let layout = engine.layout(&prepared, size);
+            let (origin, view_size, at) = if roomy {
+                (0.0, (SIDE as f32, SIDE as f32), AT)
+            } else {
+                (AT, (size.width.0, size.height.0), 0.0)
+            };
+            let view = TextView::new(mtm);
+            view.setFrame(CGRect::new(
+                CGPoint::new(origin as CGFloat, origin as CGFloat),
+                CGSize::new(view_size.0 as CGFloat, view_size.1 as CGFloat),
+            ));
+            view.layer().setMasksToBounds(clips);
+            let content = Bounds::new(nsh_core::Point::new(P(at), P(at)), size);
+            view.set_layout(text, layout, content);
+            let host = CALayer::new();
+            host.setFrame(CGRect::new(
+                CGPoint::ZERO,
+                CGSize::new(SIDE as CGFloat, SIDE as CGFloat),
+            ));
+            host.addSublayer(&view.layer());
+            view.layer().displayIfNeeded();
+            if let Some((layer, _)) = &*view.ivars().overflow.borrow() {
+                layer.setNeedsDisplay();
+                layer.displayIfNeeded();
+            }
+            let cx = bitmap_context(SIDE, SIDE).unwrap();
+            host.renderInContext(&cx);
+            // SAFETY: the live bitmap has `SIDE` tightly packed rows of BGRA.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                    SIDE * SIDE * 4,
+                )
+            };
+            (pixels.to_vec(), size)
+        };
+        for shadow in [(0.0, 4.0, 8.0), (-20.0, -24.0, 0.0), (18.0, 26.0, 3.0)] {
+            let (whole, size) = shown(shadow, true, false);
+            let (tight, _) = shown(shadow, false, false);
+            let far = tight
+                .iter()
+                .zip(&whole)
+                .filter(|(a, b)| a.abs_diff(**b) > 2);
+            assert_eq!(far.count(), 0, "{shadow:?}");
+            let (clipped, _) = shown(shadow, false, true);
+            let inside = |i: usize| {
+                let (x, y) = ((i % SIDE) as f32, (SIDE - 1 - i / SIDE) as f32);
+                (AT..AT + size.width.0).contains(&x) && (AT..AT + size.height.0).contains(&y)
+            };
+            let px = clipped.as_chunks::<4>().0;
+            let outside = (0..px.len()).filter(|&i| !inside(i) && px[i][3] > 0);
+            assert_eq!(outside.count(), 0, "{shadow:?} clipped");
+        }
+    }
+
     /// `textShadow` falls under the glyphs by its offset, drawn by the view
     /// and by the layer of a line past its box.
     #[test]
