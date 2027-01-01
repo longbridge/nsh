@@ -648,9 +648,9 @@ Inputs draw their text, the text being edited and their placeholders in the inhe
 does: under `antialiased`, without the font smoothing AppKit's text drawing otherwise applies. A masked input's dots
 keep AppKit's smoothing while it is edited: AppKit edits it with a secure field editor of its own.
 
-A single-line password shown as plain text uses the shared field editor. While it edits that password,
-automatic spelling correction, smart quotes, smart dashes and text replacement are off. The next ordinary
-field gets the editor's previous settings back, even if that field has `autoCorrect` off.
+The single-line fields of a window share its field editor. While it edits a field with `autoCorrect` off, or a
+password shown as plain text, automatic spelling correction, smart quotes, smart dashes and text replacement are
+off. The next field with `autoCorrect` on gets the editor's previous settings back.
 
 The first input configuration selects the field, secure field or multiline view. If a command
 or a value needs an editor earlier, it gets a regular field. Changing kind transfers the text as
