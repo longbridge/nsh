@@ -143,7 +143,10 @@ impl InputState {
             typed.replaced.clear();
             return;
         }
-        let answered = self.composing.is_some() || typed.composing || typed.echoes(&self.value);
+        // An empty value answers nothing: it is how an app clears its input,
+        // also while a keyboard composes each word typed (Android).
+        let composing = self.composing.is_some() || typed.composing;
+        let answered = composing && !self.value.is_empty() || typed.echoes(&self.value);
         typed.keep(self.serial, old, answered);
     }
 

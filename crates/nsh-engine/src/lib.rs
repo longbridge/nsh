@@ -5380,7 +5380,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 ..,
             )
             | Message::InputComposing(_, Some(_)))
-                if self.state.may_send =>
+                if self.state.may_send && !ends_composition(&message) =>
             {
                 // A Return, a shortcut or a press in the same turn may have
                 // sent a draft and emptied its input: the core has to know the
@@ -8088,6 +8088,21 @@ fn handle<M: TextEngine>(
 
 /// [`handle`] for a message in the app's points; `replayed`: an event that
 /// waited in [`AreaWaits`].
+/// Whether an `onCompositionChange` says that an input method composes, not
+/// that it stopped.
+fn composes(payload: &EventPayload) -> bool {
+    let EventPayload::Map(map) = payload else {
+        return false;
+    };
+    (map.iter()).any(|(name, value)| *name == "composing" && *value == PayloadValue::Bool(true))
+}
+
+/// A composition's end has nothing to commit before it: what the app set
+/// meanwhile is judged once it ended.
+fn ends_composition(message: &Message) -> bool {
+    matches!(message, Message::Event(_, EventKind::CompositionChange, payload, ..) if !composes(payload))
+}
+
 fn handle_in_app_points<M: TextEngine>(
     script: Option<&Script>,
     state: &mut State<M>,
@@ -8188,12 +8203,8 @@ fn handle_in_app_points<M: TextEngine>(
                     *text = moved;
                 }
             }
-            if event == EventKind::CompositionChange
-                && let EventPayload::Map(map) = &payload
-            {
-                let composing = (map.iter()).any(|(name, value)| {
-                    *name == "composing" && *value == PayloadValue::Bool(true)
-                });
+            if event == EventKind::CompositionChange {
+                let composing = composes(&payload);
                 state.core.input_composition_told(id, composing);
             }
             // The platform knows the caret in the input, the core where

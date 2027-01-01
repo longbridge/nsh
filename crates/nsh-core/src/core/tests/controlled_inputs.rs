@@ -867,6 +867,38 @@ fn a_composition_the_app_was_told_of_after_it_emptied_the_input_loses_the_old_te
 }
 
 #[test]
+fn an_input_emptied_while_a_keyboard_composes_loses_the_old_text() {
+    // Android composes each word typed: the app sends "one" before it ends.
+    for told in [true, false] {
+        let mut app = Apart::new();
+        if told {
+            app.core.input_composition_told(2, true);
+        } else {
+            app.core.input_composing(2, Some("one"));
+        }
+        app.edit("one");
+        app.set("").unwrap();
+        assert_eq!(app.edit("onet"), "t", "{told}");
+    }
+}
+
+#[test]
+fn a_composition_nobody_is_told_of_any_more_answers_nothing() {
+    let mut app = Apart::new();
+    let listen = |enabled| Op::Listen {
+        id: 2,
+        event: EventKind::CompositionChange,
+        enabled,
+    };
+    app.core.apply(listen(true)).unwrap();
+    app.core.input_composition_told(2, true);
+    app.edit("one");
+    app.core.apply(listen(false)).unwrap();
+    app.set("/").unwrap();
+    assert_eq!(app.edit("onet"), "/t");
+}
+
+#[test]
 fn return_before_the_apps_text_arrived_submits_the_apps_text() {
     let mut app = Apart::new();
     app.edit("one");

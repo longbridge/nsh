@@ -365,6 +365,13 @@ impl<M: TextEngine> Core<M> {
                 let node = &mut self.nodes[key as usize];
                 let before = node.events;
                 node.events.set(event, enabled);
+                // Nobody is told of the end of a composition any more.
+                if !enabled
+                    && event == EventKind::CompositionChange
+                    && let Some(typed) = node.input.as_mut().and_then(|i| i.typed.as_mut())
+                {
+                    typed.composing = false;
+                }
                 if PRESSES.contains(&event) || HANDLED.contains(&event) {
                     self.sync_grid_role(key);
                 }
