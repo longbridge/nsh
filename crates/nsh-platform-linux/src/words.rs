@@ -12,12 +12,18 @@ use std::{
     ffi::{CString, c_char, c_int, c_void},
     ops::Range,
     ptr::NonNull,
+    rc::{self, Rc},
     sync::{Arc, Mutex, Once, OnceLock, Weak},
     time::Duration,
 };
 
 use gtk4::glib;
-use nsh_core::text_edit::{byte_to_utf16, utf16_to_byte};
+use nsh_core::{
+    AttributedText, NodeId,
+    text_edit::{byte_to_utf16, utf16_to_byte},
+};
+
+use crate::{surface::Surface, text::LinuxLayout};
 
 type Open = unsafe extern "C" fn(c_int, *const c_char, *const u16, i32, *mut c_int) -> *mut c_void;
 type SetText = unsafe extern "C" fn(*mut c_void, *const u16, i32, *mut c_int);
@@ -151,20 +157,76 @@ const SHORT: usize = 256;
 
 thread_local! {
     static ITERATOR: RefCell<Option<WordIterator>> = const { RefCell::new(None) };
-    /// The last text [`prepare`] queued. A `Weak` keeps the address
-    /// from being given to another text.
-    static QUEUED: RefCell<Weak<nsh_core::AttributedText>> = const { RefCell::new(Weak::new()) };
+    /// The press in a long text [`prepare`] queued last.
+    static QUEUED: RefCell<Option<Pressed>> = const { RefCell::new(None) };
     static CHECK: OnceCell<glib::Source> = const { OnceCell::new() };
+}
+
+/// A press to look at once the main loop is idle. Holds only what costs the
+/// press nothing to keep: finding the view and the character waits.
+struct Pressed {
+    surface: rc::Weak<Surface>,
+    view: NodeId,
+    /// A `Weak` also keeps the address from being given to another text.
+    text: Weak<AttributedText>,
+    /// In the window's coordinates.
+    point: (f32, f32),
+}
+
+impl Pressed {
+    /// Loads the dictionary if the text, when it is still there, has Chinese
+    /// or Japanese.
+    fn check(&self) {
+        if START.is_completed() {
+            return;
+        }
+        if let Some(text) = self.text.upgrade()
+            && contains_spaceless(&text.text)
+        {
+            let at = self.offset(&text).unwrap_or(0);
+            start_for(Some((text, at)));
+        }
+    }
+
+    /// The byte offset in `text` of the caret position nearest the press,
+    /// while the view still shows that text.
+    fn offset(&self, text: &Arc<AttributedText>) -> Option<usize> {
+        let surface = self.surface.upgrade()?;
+        let view = surface.mounter.borrow().views.get(&self.view)?.clone();
+        let (x, y) = crate::input::local(&surface, &view, self.point.0, self.point.1);
+        let state = view.state();
+        let drawn = state.text.as_ref()?;
+        if !Arc::ptr_eq(&drawn.text, text) {
+            return None;
+        }
+        let origin = drawn.content.origin;
+        let hit = drawn
+            .layout
+            .downcast::<LinuxLayout>()?
+            .hit_test(x - origin.x.0, y - origin.y.0);
+        Some(utf16_to_byte(&text.text, hit.offset))
+    }
 }
 
 /// A press in `text`, which a double click may follow: loads the dictionary
 /// in the background when the text has Chinese or Japanese. The whole text
-/// counts, not the character pressed, which would take a second hit test.
-pub(crate) fn prepare(text: &Arc<nsh_core::AttributedText>) {
+/// counts, not the character at `point`, which would take a second hit test.
+pub(crate) fn prepare(
+    surface: &Rc<Surface>,
+    view: NodeId,
+    text: &Arc<AttributedText>,
+    point: (f32, f32),
+) {
     // Equal byte and UTF-16 lengths mean ASCII.
     if START.is_completed() || text.text.len() == text.len_utf16() as usize {
         return;
     }
+    let pressed = || Pressed {
+        surface: Rc::downgrade(surface),
+        view,
+        text: Arc::downgrade(text),
+        point,
+    };
     // In an app without Chinese or Japanese the check never ends in a start,
     // so every press would pay for it. A short text takes less time to check
     // than to queue; a long one is checked once, after its first press.
@@ -172,10 +234,19 @@ pub(crate) fn prepare(text: &Arc<nsh_core::AttributedText>) {
         if !contains_spaceless(&text.text) {
             return;
         }
-    } else if QUEUED.with_borrow(|queued| std::ptr::eq(queued.as_ptr(), Arc::as_ptr(text))) {
+        // Once in an app, so a source to keep would not pay.
+        let pressed = pressed();
+        glib::idle_add_local_once(move || pressed.check());
         return;
     }
-    QUEUED.set(Arc::downgrade(text));
+    if QUEUED.with_borrow(|queued| {
+        queued
+            .as_ref()
+            .is_some_and(|p| std::ptr::eq(p.text.as_ptr(), Arc::as_ptr(text)))
+    }) {
+        return;
+    }
+    QUEUED.set(Some(pressed()));
     CHECK.with(|check| {
         let source = check.get_or_init(check_source);
         // SAFETY: a source this thread keeps.
@@ -183,7 +254,7 @@ pub(crate) fn prepare(text: &Arc<nsh_core::AttributedText>) {
     });
 }
 
-/// The source that checks the text of `QUEUED` once the main loop is idle.
+/// The source that checks the press of `QUEUED` once the main loop is idle.
 /// Kept, as waking one costs a press less than adding one. It is a timeout
 /// because an idle source is always ready.
 fn check_source() -> glib::Source {
@@ -196,11 +267,11 @@ fn check_source() -> glib::Source {
             if START.is_completed() {
                 return glib::ControlFlow::Break;
             }
-            if let Some(text) = QUEUED.with_borrow(Weak::upgrade)
-                && contains_spaceless(&text.text)
-            {
-                start_for(Some(text));
-            }
+            QUEUED.with_borrow(|queued| {
+                if let Some(pressed) = queued {
+                    pressed.check();
+                }
+            });
             glib::ControlFlow::Continue
         },
     );
@@ -240,9 +311,24 @@ pub(crate) fn start() {
     start_for(None);
 }
 
-/// Loads the dictionary, then looks up a word of `pressed` while the main
-/// thread is idle, so that a double click there finds everything ready.
-fn start_for(pressed: Option<Arc<nsh_core::AttributedText>>) {
+/// The character whose word a double click at the caret position `at` of
+/// `text` asks for: the one after it, or else the one before. Where neither
+/// is Chinese or Japanese, the first of `text` that is.
+fn spaceless_near(text: &str, at: usize) -> Option<usize> {
+    let (before, after) = text.split_at_checked(at)?;
+    let next = after.chars().next().map(|c| (at, c));
+    let all = text.char_indices();
+    next.into_iter()
+        .chain(before.char_indices().next_back())
+        .chain(all)
+        .find(|&(_, c)| nsh_core::words::is_spaceless(c))
+        .map(|(at, _)| at)
+}
+
+/// Loads the dictionary, then looks up the word at the byte offset `pressed`
+/// names in its text while the main thread is idle, so that a double click
+/// there finds everything ready.
+fn start_for(pressed: Option<(Arc<AttributedText>, usize)>) {
     START.call_once(|| {
         let worker = std::thread::Builder::new()
             .name("nsh-words".into())
@@ -262,11 +348,9 @@ fn start_for(pressed: Option<Arc<nsh_core::AttributedText>>) {
                     None => log::debug!("no system ICU: no dictionary words in Chinese, Japanese"),
                 }
                 let _ = ICU.set(icu);
-                if let (Some(_), Some(text)) = (icu, pressed) {
+                if let (Some(_), Some((text, at))) = (icu, pressed) {
                     glib::idle_add_once(move || {
-                        let mut chars = text.text.char_indices();
-                        let first = chars.find(|&(_, c)| nsh_core::words::is_spaceless(c));
-                        if let Some((at, _)) = first {
+                        if let Some(at) = spaceless_near(&text.text, at) {
                             nsh_core::words::spaceless_word_at(&text.text, at);
                         }
                     });
@@ -367,6 +451,23 @@ mod tests {
                 assert!(contains_spaceless(&format!("，{pad}{c}择")));
             }
         }
+    }
+
+    #[test]
+    fn the_word_looked_up_is_the_pressed_one() {
+        let text = "ab 选择，北京";
+        let at = |s: &str| text.find(s).unwrap();
+        assert_eq!(spaceless_near(text, at("择")), Some(at("择")));
+        assert_eq!(spaceless_near(text, at("北")), Some(at("北")));
+        // Before the comma, and at the end: the character before.
+        assert_eq!(spaceless_near(text, at("，")), Some(at("择")));
+        assert_eq!(spaceless_near(text, text.len()), Some(at("京")));
+        // Not at the press: the first one.
+        assert_eq!(spaceless_near(text, 1), Some(at("选")));
+        assert_eq!(spaceless_near("ab", 1), None);
+        // Inside a character, or past the end.
+        assert_eq!(spaceless_near("选", 1), None);
+        assert_eq!(spaceless_near("选", 9), None);
     }
 
     #[test]

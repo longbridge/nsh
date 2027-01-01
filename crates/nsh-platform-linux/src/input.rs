@@ -2349,7 +2349,7 @@ fn hover_link(surface: &Surface, link: Option<(NshView, nsh_core::TextLink)>, x:
 }
 
 /// A point in root coordinates in `view`'s.
-fn local(surface: &Surface, view: &NshView, x: f32, y: f32) -> (f32, f32) {
+pub(crate) fn local(surface: &Surface, view: &NshView, x: f32, y: f32) -> (f32, f32) {
     local_in(&event_root(surface), view, x, y)
 }
 
@@ -2531,13 +2531,15 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
     };
     // RichEditor hears PressDown on a view around its texts; selectable texts
     // and views select here on the main thread.
-    if (selects
+    if selects
         || press
             .as_ref()
-            .is_some_and(|p| p.events.contains(EventKind::PressDown)))
-        && let Some(drawn) = &hit.view.state().text
+            .is_some_and(|p| p.events.contains(EventKind::PressDown))
     {
-        crate::words::prepare(&drawn.text);
+        let state = hit.view.state();
+        if let Some(drawn) = &state.text {
+            crate::words::prepare(surface, state.id, &drawn.text, (x, y));
+        }
     }
     if touch && press.is_none() {
         input.taps.take();
