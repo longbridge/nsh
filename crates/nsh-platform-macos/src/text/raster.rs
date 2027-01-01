@@ -92,9 +92,11 @@ pub(crate) struct Raster {
     /// ([`Atlas`]) or a stepped surface of its own larger than it
     /// ([`stepped`]); `None` when it is all of its own surface.
     place: Option<Place>,
-    /// The layer bounds (points) and density it was painted for.
-    layer: CGRect,
+    /// The layer size (points) and density it was painted for.
+    size: CGSize,
     scale: CGFloat,
+    /// That layer's top left in its view: not zero where a shadow passes it.
+    origin: [f32; 2],
     /// What it shows: the item's text and layout, to tell it from another
     /// item of the same view in the batch.
     text: Arc<AttributedText>,
@@ -266,8 +268,7 @@ struct Home {
     text: Arc<AttributedText>,
     layout: TextLayout,
     content: nsh_core::Bounds<Points>,
-    layer: CGRect,
-    plain: CGSize,
+    size: CGSize,
 }
 
 /// An atlas as [`State::atlases`] knows it.
@@ -310,8 +311,13 @@ struct Move {
     text: Arc<AttributedText>,
     layout: TextLayout,
     content: nsh_core::Bounds<Points>,
-    layer: CGRect,
-    plain: CGSize,
+    size: CGSize,
+    clips: bool,
+}
+
+/// A layer's origin as [`Raster::origin`]: whole points.
+fn origin_of(layer: CGRect) -> [f32; 2] {
+    [layer.origin.x as f32, layer.origin.y as f32]
 }
 
 /// Margin (in points) outside a clipping ancestor's viewport within which
@@ -386,6 +392,11 @@ impl State {
         false
     }
 
+    /// Whether node `id` clips.
+    fn clips(&self, id: NodeId) -> bool {
+        self.clips.get(&id).copied().unwrap_or(false)
+    }
+
     /// `id`'s text is no longer (or not only) where it was last painted.
     fn leave(&mut self, id: NodeId) {
         let Some(home) = self.homes.remove(&id) else {
@@ -433,8 +444,8 @@ impl State {
                     text: home.text.clone(),
                     layout: home.layout.clone(),
                     content: home.content,
-                    layer: home.layer,
-                    plain: home.plain,
+                    size: home.size,
+                    clips: self.clips(*id),
                 })
             })
             .collect();
@@ -494,8 +505,7 @@ impl State {
                         text: job.text.clone(),
                         layout: job.layout.clone(),
                         content: job.content,
-                        layer: job.layer,
-                        plain: job.plain,
+                        size: job.size,
                     },
                 );
                 if let Some(used) = self.atlases.get_mut(&key) {
@@ -721,28 +731,27 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
             }
             // A text that clips keeps its underlines inside its box
             // (`view.rs` `desired_content_bounds`).
-            let below = if state.clips.get(&id).copied().unwrap_or(false) {
+            let clips = state.clips(id);
+            let below = if clips {
                 0.0
             } else {
                 super::underline_overflow(layout)
             };
-            // Its content layer's size: a nowrap line past the box
-            // widens it, and underlines below the box lengthen
-            // it, unless the view clips (not known here: such a
-            // text draws on the main thread, `show` refusing the size).
-            let plain = CGSize::new(
-                super::overflow_width(text, *content, size.width.0 as CGFloat, false),
-                size.height.0 as CGFloat + below,
-            );
-            let clips = state.clips.get(&id).copied().unwrap_or(false);
             Some(Job {
                 id,
                 created: created.contains(&id),
+                clips,
                 text: text.clone(),
                 layout: layout.clone(),
                 content: *content,
-                layer: super::drawn_box(text, layout, *content, plain, clips),
-                plain,
+                // Its content layer's size: a nowrap line past the box
+                // widens it, and underlines below the box lengthen
+                // it, unless the view clips (not known here: such a
+                // text draws on the main thread, `show` refusing the size).
+                size: CGSize::new(
+                    super::overflow_width(text, *content, size.width.0 as CGFloat, false),
+                    size.height.0 as CGFloat + below,
+                ),
             })
         })
         .collect();
@@ -778,8 +787,8 @@ fn paint(
             text: m.text.clone(),
             layout: m.layout.clone(),
             content: m.content,
-            layer: m.layer,
-            plain: m.plain,
+            size: m.size,
+            clips: m.clips,
         })
         .collect();
     let (more, alone) = Atlas::pack(moving, scale);
@@ -941,8 +950,8 @@ fn paint_all(
         // Long texts first, spread over the threads in turn, so no thread
         // gets all of the long ones.
         targets.sort_unstable_by(|a, b| {
-            let area = |t: &Target<'_>| t.job.layer.size.width * t.job.layer.size.height;
-            area(b).total_cmp(&area(a))
+            (b.job.size.width * b.job.size.height)
+                .total_cmp(&(a.job.size.width * a.job.size.height))
         });
         let targets = &targets;
         // Each share's rasters; a share that panicked leaves its empty: the
@@ -1236,11 +1245,13 @@ impl Target<'_> {
     /// The raster of its place in its atlas, painted or not yet.
     fn raster(&self, scale: CGFloat) -> Option<Raster> {
         let (atlas, place) = self.atlas?;
+        let layer = self.job.layer();
         Some(Raster {
             surface: atlas.surface.clone(),
             place: Some(place),
-            layer: self.job.layer,
+            size: layer.size,
             scale,
+            origin: origin_of(layer),
             text: self.job.text.clone(),
             layout: self.job.layout.clone(),
         })
@@ -1311,14 +1322,27 @@ struct Job {
     text: Arc<AttributedText>,
     layout: TextLayout,
     content: nsh_core::Bounds<Points>,
-    /// Its content layer's bounds (points): past the view's top left, its
-    /// origin is negative ([`super::drawn_box`]).
-    layer: CGRect,
-    /// The layer's size without the text's shadow.
-    plain: CGSize,
+    /// Its view's size (points), which its content layer has without the
+    /// text's shadow ([`Job::layer`]).
+    size: CGSize,
+    /// Whether the view clips.
+    clips: bool,
 }
 
 impl Job {
+    /// Its content layer's bounds (points): past the view's top left, its
+    /// origin is negative. Not kept: few texts have a shadow, and every text
+    /// of a batch is moved about as it is packed.
+    fn layer(&self) -> CGRect {
+        super::drawn_box(
+            &self.text,
+            &self.layout,
+            self.content,
+            self.size,
+            self.clips,
+        )
+    }
+
     /// The portion of the layer (from top-left, in points) that actually
     /// receives ink. Wide flex-stretched views with short left-aligned text
     /// pack only their tight ink box instead of empty trailing whitespace;
@@ -1339,7 +1363,7 @@ impl Job {
                 // Underlines can reach past the tight box.
                 (px, py.max(super::underline_overflow(&self.layout) + 2.0))
             };
-            let (origin, size) = (self.layer.origin, self.layer.size);
+            let CGRect { origin, size } = self.layer();
             let w = (self.content.origin.x.0 as CGFloat - origin.x + tight.width + pad_x)
                 .min(size.width)
                 .max(1.0);
@@ -1348,7 +1372,7 @@ impl Job {
                 .max(1.0);
             return Some(CGSize::new(w, h));
         }
-        Some(self.layer.size)
+        Some(self.layer().size)
     }
 
     /// Its picture's size in pixels at `scale`, if it is painted off the
@@ -1364,12 +1388,12 @@ impl Job {
 
     /// Draws it in `cx`, in points from its picture's top left, y down.
     fn draw(&self, cx: &CGContext, laid: &CoreTextLayout, scale: CGFloat) {
-        let origin = self.layer.origin;
+        let origin = self.layer().origin;
         if origin != CGPoint::ZERO {
             CGContext::translate_ctm(Some(cx), -origin.x, -origin.y);
         }
         let (text, base) = (&self.text, pixel_space(scale));
-        super::paint_in(cx, text, laid, self.content, None, None, base, self.plain);
+        super::paint_in(cx, text, laid, self.content, None, None, base, self.size);
     }
 
     /// Its picture at `scale`, or `None` when the main thread is to draw
@@ -1438,11 +1462,13 @@ impl Job {
             surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
             painted?;
         }
+        let layer = self.layer();
         Some(Raster {
             place: ((sw, sh) != (w, h)).then_some((0, 0, w, h)),
             surface,
-            layer: self.layer,
+            size: layer.size,
             scale,
+            origin: origin_of(layer),
             text: self.text.clone(),
             layout: self.layout.clone(),
         })
@@ -1930,7 +1956,11 @@ pub(crate) fn trim_idle() {
 /// nothing the raster leaves out; whether it could (the layer's size and
 /// density are those it was painted for).
 pub(super) fn show(layer: &CALayer, raster: &Raster) -> bool {
-    if layer.bounds() != raster.layer || layer.contentsScale() != raster.scale {
+    let bounds = layer.bounds();
+    if bounds.size != raster.size
+        || origin_of(bounds) != raster.origin
+        || layer.contentsScale() != raster.scale
+    {
         return false;
     }
     let ptr = &*raster.surface as *const IOSurfaceRef as *mut objc2::runtime::AnyObject;

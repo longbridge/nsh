@@ -3209,10 +3209,13 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     if !plain || !raster::show(layer, &raster) {
         return false;
     }
-    let size = view.view_frame().size;
-    drawn
-        .cut
-        .set(cuts(drawn, reach(layer), size, state.clips()));
+    let cut = if drawn.text.shadow.is_none() {
+        cut(drawn.content, layer.bounds().size)
+    } else {
+        let size = view.view_frame().size;
+        cuts(drawn, reach(layer), size, state.clips())
+    };
+    drawn.cut.set(cut);
     true
 }
 
