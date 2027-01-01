@@ -21,7 +21,7 @@ use nsh_core::{
     AccessibilityValue, PropertyValue, StyleDecl, StyleKey, TextLineBreak,
     element::{EventKind, EventPayload, Style},
     keymap::Modifiers,
-    platform::{Idiom, Os},
+    platform::Idiom,
     prelude::*,
 };
 use serde_json::Value;
@@ -3472,13 +3472,6 @@ fn sink(rv: Rv) -> impl IntoElement {
         // is the sink's to say: off unless the app turns it on, as before
         // the props, and off in a code block.
         .auto_correct(move || props.auto_correct.get() && !in_code.get())
-        .when(os() == Os::Ios, |sink| {
-            // While the app's list for a suggestion shows, a press may choose
-            // from it: the word corrected first is another query, and its row
-            // may be gone.
-            let suggesting = rv.suggesting;
-            sink.__correct_on_press(move || !suggesting.get())
-        })
         .auto_capitalize(move || match props.auto_capitalize.get() {
             mode if !in_code.get() => mode,
             _ => AutoCapitalize::None,

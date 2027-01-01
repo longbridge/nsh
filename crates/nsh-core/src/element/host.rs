@@ -869,14 +869,6 @@ impl Input {
         self.bind_prop(on, |on: bool| Prop::SpellCheck(Some(on)))
     }
 
-    /// For an editor's sink: whether a press elsewhere has the keyboard make
-    /// the correction it has pending, before the press acts (iOS; default
-    /// yes).
-    #[doc(hidden)]
-    pub fn __correct_on_press(self, on: impl IntoReactive<bool>) -> Self {
-        self.bind_prop(on, Prop::CorrectOnPress)
-    }
-
     /// What it holds, for autofill and suggestions.
     pub fn auto_fill(self, kind: impl IntoReactive<AutoFill>) -> Self {
         self.bind_prop(kind, |kind: AutoFill| Prop::AutoFill(kind))

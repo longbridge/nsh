@@ -346,6 +346,9 @@ struct Sink {
     /// the new text before that text is the replacement's own, not a move
     /// to follow (`sink_selection`). Kept as `deletion` is.
     replacement: Option<((usize, usize), String)>,
+    /// It was told that the app's list for a suggestion shows
+    /// (`sync_suggesting`).
+    suggesting: bool,
 }
 
 /// A composition the app's change ended, which the platform may commit after.
@@ -833,8 +836,6 @@ pub(crate) struct Rv {
     pub(crate) sel_rev: Signal<u64>,
     /// The decorations changed.
     pub(crate) deco_rev: Signal<u64>,
-    /// The app's list for a suggestion shows (followed on iOS only).
-    pub(crate) suggesting: Signal<bool>,
     /// A block's frame or a text's lines changed.
     pub(crate) layout_rev: Signal<u64>,
     /// A top-level block's frame changed: the only layout a long
@@ -1004,7 +1005,6 @@ impl Rv {
             doc_rev,
             sel_rev,
             deco_rev: signal(0),
-            suggesting: signal(false),
             layout_rev: signal(0),
             doc_frames_rev: signal(0),
             doc_frames_pending: Rc::default(),
@@ -1071,7 +1071,6 @@ impl Rv {
         };
         rv.sync_tree(&state);
         rv.sync_decorations(&state);
-        rv.sync_suggesting(&state);
         rv.sync_active_blocks();
         // An `autoFocus` view opens the keyboard before any move of the caret
         // sets the sink: empty, it would read as the start of a sentence.
@@ -1656,12 +1655,17 @@ impl Rv {
         true
     }
 
-    /// Whether the app's list for a suggestion shows. Only iOS asks: a press
-    /// there has the last word corrected first.
+    /// Tells the sink when the app's list for a suggestion opens or closes.
+    /// On iOS a press has the last word corrected first, and while the list
+    /// shows the press may choose from it: the corrected word is another
+    /// query, and the row under the finger may be gone.
     fn sync_suggesting(&self, state: &EditorState) {
-        if os() == Os::Ios {
-            let shows = |suggestion: &SuggestionState| suggestion.open;
-            self.suggesting.set(state.any_plugin_state(shows));
+        if os() != Os::Ios {
+            return;
+        }
+        let shows = state.any_plugin_state(|suggestion: &SuggestionState| suggestion.open);
+        if std::mem::replace(&mut self.sink.borrow_mut().suggesting, shows) != shows {
+            self.input.__correct_on_press(!shows);
         }
     }
 
@@ -5371,7 +5375,10 @@ impl Rv {
         } else {
             RichEditorEvent::Blur
         });
-        if !focused {
+        if focused {
+            // The list may show already in an editor that is mounted again.
+            self.sync_suggesting(&self.st.borrow());
+        } else {
             self.held_press.forget();
             self.drag.borrow_mut().take();
             self.drop_at.set(None);
