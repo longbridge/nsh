@@ -1085,8 +1085,9 @@ The commands, each a helper of `nsh/base`:
 RichEditor reads and writes tables in HTML (`<table>` with `<th>` / `<td>`, `colspan`, `rowspan` and `data-colwidth`)
 and Markdown. In Markdown, a GFM pipe table keeps soft breaks in cell text when you save and reopen it.
 RichEditor uses this format for tables with a header row, no merged cells and one paragraph of text per cell.
-It writes other tables as HTML, including tables with a line break inside inline code.
-Code blocks in cells keep their line breaks.
+It writes other tables as HTML. A table with soft breaks stays in HTML if switching to a pipe table would
+change a line break or an escaped pipe in inline code. When you reopen an HTML table, soft breaks in
+ordinary text can become spaces. Code blocks in cells keep their line breaks.
 In plain text a row is a line of its cells separated by tabs.
 
 ## Accessibility

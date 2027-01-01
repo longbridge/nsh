@@ -36,7 +36,8 @@
 //! read from GFM pipe tables, the first row as header cells, and from
 //! HTML `<table>` blocks. A pipe table needs a header row, no merged cells
 //! and one paragraph of text per cell. Character references keep soft
-//! breaks in the row. A line ending inside a code span requires HTML.
+//! breaks in the row. Tables with soft breaks stay in HTML if switching
+//! to a pipe table would change inline code.
 //!
 //! Collapsible details blocks (`details` with `detailsSummary`,
 //! `detailsContent` and `open`, `rich_editor::details`) read from paired
@@ -1582,6 +1583,12 @@ struct Writer<'a> {
     details: Option<DetailsTypes>,
 }
 
+enum InlineContext {
+    Paragraph,
+    Heading(u64),
+    TableCell,
+}
+
 impl Writer<'_> {
     /// A container's blocks, separated by blank lines.
     fn blocks(&self, node: &Node) -> String {
@@ -1591,7 +1598,7 @@ impl Writer<'_> {
     /// Blocks separated by blank lines, or inline content as one line.
     fn fragment(&self, fragment: &Fragment) -> String {
         if fragment.child_count() > 0 && fragment.child(0).is_inline() {
-            return self.inline(fragment, None);
+            return self.inline(fragment, InlineContext::Paragraph);
         }
         self.block_nodes(fragment.children())
     }
@@ -1618,7 +1625,7 @@ impl Writer<'_> {
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 6);
-            let mut title = self.inline(node.content(), Some(level));
+            let mut title = self.inline(node.content(), InlineContext::Heading(level));
             // ATX headings end at the first line break. Setext headings
             // can span lines and express the first two levels.
             let setext = level <= 2 && title.contains('\n');
@@ -1673,7 +1680,7 @@ impl Writer<'_> {
         }) {
             self.details(node)
         } else if node.is_textblock() {
-            self.inline(node.content(), None)
+            self.inline(node.content(), InlineContext::Paragraph)
         } else if name == n.image {
             image_text(node)
         } else if node.is_leaf() {
@@ -1710,43 +1717,48 @@ impl Writer<'_> {
     fn pipe_table(&self, table: &Node) -> Option<String> {
         let mut lines = Vec::new();
         let mut width = None;
+        let mut switching_to_pipes = false;
+        let mut lossy_code = false;
         // Each column's alignment: its first row's cell's paragraph's.
         let mut aligns = Vec::new();
-        for i in 0..table.child_count() {
-            let row = table.child(i);
-            let mut cells = Vec::new();
-            for j in 0..row.child_count() {
-                let cell = row.child(j);
+        for (i, row) in table.content().children().iter().enumerate() {
+            let mut cells = Vec::with_capacity(row.child_count());
+            for cell in row.content().children() {
                 let header = table_role(cell.ty()) == Some(TableRole::HeaderCell);
                 if header != (i == 0) || colspan(cell) != 1 || rowspan(cell) != 1 {
                     return None;
                 }
                 let paragraph = cell.first_child()?;
+                let content = paragraph.content();
                 if cell.child_count() != 1
                     || paragraph.ty().name() != self.names.paragraph
-                    || (0..paragraph.child_count()).any(|k| !paragraph.child(k).is_text())
+                    || content.children().iter().any(|run| !run.is_text())
                 {
                     return None;
                 }
-                let mut text = self.inline(paragraph.content(), None);
-                // Two single-byte searches avoid decoding every character in a long cell.
+                let mut text = self.inline(content, InlineContext::TableCell);
+                // Single-byte searches avoid decoding every character in a long cell.
                 let has_lf = text.contains('\n');
-                let has_cr = text.contains('\r');
-                // A code span reads references literally. A break elsewhere
-                // in the same cell can still use a reference.
-                if (has_lf || has_cr)
-                    && paragraph.content().children().iter().any(|run| {
-                        run.marks().iter().any(|m| m.ty.name() == self.names.code)
-                            && run.text().is_some_and(|s| s.contains(['\r', '\n']))
-                    })
-                {
-                    return None;
+                let has_break = has_lf || text.contains('\r');
+                let has_pipe = text.contains('|');
+                if has_break || (has_pipe && text.contains('\\')) {
+                    let backtick = text.contains('`');
+                    // An LF, or a CR in a cell with backticks, used to force HTML.
+                    // Keep that fallback when GFM would change code in any cell.
+                    // Existing pipe tables would lose whitespace if sent to HTML.
+                    switching_to_pipes |= has_lf || (has_break && backtick);
+                    if backtick && !lossy_code {
+                        lossy_code = self.cell_code_would_change(content);
+                    }
+                    if switching_to_pipes && lossy_code {
+                        return None;
+                    }
+                    if has_break {
+                        text = escape_cell_breaks(&text);
+                    }
                 }
-                if has_lf {
-                    text = text.replace('\n', LINE_FEED_REFERENCE);
-                }
-                if has_cr {
-                    text = text.replace('\r', "&#13;");
+                if has_pipe {
+                    text = escape_cell_pipes(text);
                 }
                 if i == 0 {
                     aligns.push(
@@ -1758,7 +1770,7 @@ impl Writer<'_> {
                         },
                     );
                 }
-                cells.push(escape_cell_pipes(text));
+                cells.push(text);
             }
             match width {
                 None => width = Some(cells.len()),
@@ -1771,6 +1783,15 @@ impl Writer<'_> {
             }
         }
         (width? > 0).then(|| lines.join("\n"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cell_code_would_change(&self, content: &Fragment) -> bool {
+        content.children().iter().any(|run| {
+            run.marks().iter().any(|m| m.ty.name() == self.names.code)
+                && run.text().is_some_and(code_needs_html)
+        })
     }
 
     fn list(&self, node: &Node, alternate: bool) -> String {
@@ -1844,14 +1865,18 @@ impl Writer<'_> {
     /// A textblock's inline content with its marks. Separate from
     /// `inline_runs` so that an empty block costs only this test.
     #[inline]
-    fn inline(&self, block: &Fragment, heading_level: Option<u64>) -> String {
+    fn inline(&self, block: &Fragment, context: InlineContext) -> String {
         match block.last_child() {
-            Some(last) => self.inline_runs(block, last, heading_level),
+            Some(last) => self.inline_runs(block, last, context),
             None => String::new(),
         }
     }
 
-    fn inline_runs(&self, block: &Fragment, last: &Node, heading_level: Option<u64>) -> String {
+    fn inline_runs(&self, block: &Fragment, last: &Node, context: InlineContext) -> String {
+        let heading_level = match context {
+            InlineContext::Heading(level) => Some(level),
+            _ => None,
+        };
         let n = self.names;
         let mut out = String::new();
         let break_len = if heading_level.is_none()
@@ -1977,7 +2002,19 @@ impl Writer<'_> {
                     if leading_break {
                         let rest = text.trim_start_matches(['\r', '\n']);
                         let br = &text[..text.len() - rest.len()];
-                        line_start = write_soft_break(&mut out, br, referenced);
+                        // A break alone cannot open a nested mark. Close any
+                        // ending outer marks before the cell turns the LF into
+                        // a reference, or `**A&#10;**B` reads as literal stars.
+                        if matches!(context, InlineContext::TableCell)
+                            && keep != 0
+                            && !referenced
+                            && matches!(text, "\n" | "\r\n")
+                            && !out.ends_with(['\r', '\n'])
+                        {
+                            pending_break = Some((br, false));
+                        } else {
+                            line_start = write_soft_break(&mut out, br, referenced);
+                        }
                         text = rest;
                     }
                     let trailing_break =
@@ -2746,13 +2783,39 @@ fn escape(
     out
 }
 
+#[cold]
+#[inline(never)]
+fn escape_cell_breaks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + LINE_FEED_REFERENCE.len() - 1);
+    let mut start = 0;
+    for (i, c) in text.bytes().enumerate() {
+        if let Some(reference) = line_ending_reference(char::from(c)) {
+            out.push_str(&text[start..i]);
+            out.push_str(reference);
+            start = i + 1;
+        }
+    }
+    out.push_str(&text[start..]);
+    out
+}
+
+/// Code reads references literally. GFM also consumes one backslash
+/// before a pipe, so it can keep only an even number of them in code.
+fn code_needs_html(text: &str) -> bool {
+    let mut escaped = false;
+    for c in text.bytes() {
+        if matches!(c, b'\r' | b'\n') || (c == b'|' && escaped) {
+            return true;
+        }
+        escaped = c == b'\\' && !escaped;
+    }
+    false
+}
+
 /// `text` with each pipe the inline writer left bare escaped (in code
 /// spans), so a GFM table cell ends only at its own pipes: pipes already
 /// escaped (after an odd run of backslashes) stay as they are.
 fn escape_cell_pipes(text: String) -> String {
-    if !text.contains('|') {
-        return text;
-    }
     let mut escaped = false;
     let mut is_bare = |c: u8| {
         let bare = c == b'|' && !escaped;
@@ -4653,6 +4716,81 @@ mod tests {
         assert_eq!(table.child(1).child(0).text_content(), "a\r\nb");
         assert_eq!(table.child(1).child(1).text_content(), "1  2");
         assert_eq!(out, md);
+    }
+
+    #[test]
+    fn a_break_with_extra_marks_in_a_cell_follows_the_closing_delimiter() {
+        use crate::rich_editor::tables::test_util::{doc, p, schema, table, th, tr};
+        let schema = schema();
+        let f = MarkdownFormat::default();
+        let bold = schema.mark("bold", None).unwrap();
+        let italic = schema.mark("italic", None).unwrap();
+        for (br, references) in [("\n", "&#10;"), ("\r\n", "&#13;&#10;")] {
+            let paragraph = p("").copy(Fragment::from(vec![
+                schema.text("A", vec![bold.clone()]),
+                schema.text(br, vec![bold.clone(), italic.clone()]),
+                schema.text("B", vec![]),
+            ]));
+            let source = doc(vec![table(vec![tr(vec![th("").copy(paragraph.into())])])]);
+            let md = f.serialize(&source).unwrap();
+            assert_eq!(md, format!("| **A**{references}B |\n| --- |\n"));
+            let (back, stable) = round_trip_in(schema.clone(), &md);
+            let cell = back.child(0).child(0).child(0);
+            assert_eq!(cell.text_content(), format!("A{br}B"));
+            assert_eq!(stable, md);
+        }
+    }
+
+    #[test]
+    fn table_soft_breaks_keep_backslashes_in_code() {
+        use crate::rich_editor::tables::test_util::{doc, p, schema, table, td, th, tr};
+        let schema = schema();
+        let f = MarkdownFormat::default();
+        let code = schema.mark("code", None).unwrap();
+        for (text, pipe_table) in [
+            (r"grep a\|b", false),
+            (r"grep a\\|b", true),
+            (r"grep a\\\|b", false),
+            ("grep a|b", true),
+        ] {
+            let run = schema.text(text, vec![code.clone()]);
+            let paragraph = p("").copy(run.into());
+            let cell = td("").copy(paragraph.into());
+            for column in 0..2 {
+                let mut cells = vec![cell.clone(), td("x\ny")];
+                cells.swap(0, column);
+                let source = doc(vec![table(vec![tr(vec![th("A"), th("B")]), tr(cells)])]);
+                let md = f.serialize(&source).unwrap();
+                let back = f.parse(&schema, &md).unwrap();
+                if pipe_table {
+                    assert!(md.starts_with('|'), "{md:?}");
+                    assert!(back.eq(&source), "{md:?}");
+                } else {
+                    assert!(md.starts_with("<table"), "{md:?}");
+                    assert!(back.child(0).child(1).child(column).eq(&cell), "{md:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn existing_pipe_tables_keep_whitespace_beside_code() {
+        use crate::rich_editor::tables::test_util::{doc, p, schema, table, td, th, tr};
+        let schema = schema();
+        let f = MarkdownFormat::default();
+        let run = schema.text(r"grep a\|b", vec![schema.mark("code", None).unwrap()]);
+        let paragraph = p("").copy(run.into());
+        let code = td("").copy(paragraph.into());
+        for text in ["x  y", "x\ry", "x\n", "\nx", "x\ty"] {
+            let source = doc(vec![table(vec![
+                tr(vec![th("A"), th("B")]),
+                tr(vec![code.clone(), td(text)]),
+            ])]);
+            let md = f.serialize(&source).unwrap();
+            assert!(md.starts_with('|'), "{md:?}");
+            let back = f.parse(&schema, &md).unwrap();
+            assert_eq!(back.child(0).child(1).child(1).text_content(), text);
+        }
     }
 
     #[test]

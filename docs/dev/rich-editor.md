@@ -852,10 +852,11 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
 - Formats: Markdown reads GFM pipe tables (the first row as header cells, short rows filled) and HTML blocks
   starting with `<table` (through `DomParser`); it writes a pipe table when the table has a header row of header cells
   only, no merged cells and one paragraph of text per cell. Character references for LF and CR keep soft breaks
-  within the row. A code span reads references literally, so a line ending inside one requires HTML.
-  The writer emits other tables as one line of HTML. As in a details summary, character references keep line
-  breaks in preformatted text, including blank lines in code blocks. `MarkdownFormat::losses` omits table nodes
-  in both formats. Plain text writes each row as a line of tab-separated cells.
+  within the row. Code spans read references literally, and GFM consumes a backslash before each escaped pipe.
+  A multiline table stays in HTML if switching to pipes would change a line ending or an escaped pipe in code.
+  Existing pipe tables keep their output. The writer emits other tables as one line of HTML. The HTML reader
+  folds ordinary whitespace but keeps line breaks in preformatted text, including blank lines in code blocks.
+  `MarkdownFormat::losses` omits table nodes in both formats. Plain text writes each row as a line of tab-separated cells.
 
 Not ported yet: pasting cells into tables (prosemirror-tables' `clipCells` / `insertCells`; pasting into a cell
 selection replaces the cells' content through the `replace` hook). Column resizing is the view's (above), not a
