@@ -254,7 +254,7 @@ pub(crate) fn package(
                     "linked the runner without {} parts",
                     left_out.len()
                 ));
-                ui::debug(format!("left out: {}", left_out.join(", ")));
+                config.features.note_left_out(&left_out);
                 runner = linked;
             }
             Err(e) => {
