@@ -2877,10 +2877,10 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
     })
 }
 
-/// Whether GSK measures hinted glyphs with an unhinted copy of their font: GTK 4.16
-/// does with the font itself.
+/// Whether GSK measures hinted glyphs with an unhinted copy of their font: before
+/// GTK 4.18 it does with the font itself (4.14.0 and 4.14.1 apart).
 fn gsk_measures_with_copies() -> bool {
-    gtk::minor_version() != 16
+    gtk::minor_version() >= 18
 }
 
 /// The copies of the hinted fonts used last that GSK measures their glyphs with
@@ -2901,6 +2901,9 @@ impl UnhintedCopies {
     const MOST: usize = 128;
 
     fn keep(&mut self, font: &pango::Font) {
+        if !gsk_measures_with_copies() {
+            return;
+        }
         match self.recent.iter().rposition(|(of, _)| of == font) {
             Some(at) if at + 1 == self.recent.len() => {}
             Some(at) => self.recent[at..].rotate_left(1),
@@ -2915,7 +2918,7 @@ impl UnhintedCopies {
     }
 
     /// `None` where GSK measures with the font itself, an unhinted one or any on
-    /// GTK 4.16, and before Pango 1.52.
+    /// an older GTK, and before Pango 1.52.
     fn copy(&mut self, font: &pango::Font) -> Option<pango::Font> {
         use std::{ffi::c_void, sync::OnceLock};
 
@@ -2960,9 +2963,6 @@ impl UnhintedCopies {
             }
             options.set_hint_style(cairo::HintStyle::None);
             options.set_subpixel_order(cairo::SubpixelOrder::Default);
-            if gtk::minor_version() < 16 {
-                options.set_hint_metrics(cairo::HintMetrics::Off);
-            }
             let context = pango::Context::new();
             context.set_round_glyph_positions(options.hint_metrics() == cairo::HintMetrics::On);
             pangocairo::functions::context_set_font_options(&context, Some(&options));
@@ -3019,7 +3019,7 @@ struct Placed {
     /// [`layout_vertical_overflow`].
     overflow: (f32, f32),
     /// [`edge_lines`].
-    edges: (f32, f32),
+    edges: EdgeLines,
 }
 
 impl Default for Placed {
@@ -3027,7 +3027,7 @@ impl Default for Placed {
         Self {
             frame: (f32::NAN, f32::NAN),
             overflow: (0.0, 0.0),
-            edges: (f32::INFINITY, f32::INFINITY),
+            edges: EdgeLines::NONE,
         }
     }
 }
@@ -3151,15 +3151,15 @@ pub(crate) fn background_overflow(state: &ViewState) -> (f32, f32, f32) {
 pub(crate) fn clip_room(state: &ViewState) -> Option<(f32, f32)> {
     let drawn = state.text.as_ref()?;
     let layout = drawn.layout.downcast::<LinuxLayout>()?;
-    let (above, below) = drawn.placed(layout, state.frame.size.height.0).edges;
+    let EdgeLines { above, below, size } = drawn.placed(layout, state.frame.size.height.0).edges;
     // Glyphs are about as tall as their font size: from a quarter more on, a line
     // holds what hinting adds. The room goes on to half more, where the clip then
     // holds the whole text node and GSK can drop it. Continuous corners are drawn
     // in pieces, which it would only make larger.
     let most = if state.style.continuous_corners {
-        1.25
+        1.25 * size
     } else {
-        1.5
+        1.5 * size
     };
     if above >= most && below >= most {
         return None;
@@ -3173,28 +3173,46 @@ pub(crate) fn clip_room(state: &ViewState) -> Option<(f32, f32)> {
     (above > 0.0 || below > 0.0).then_some((above, below))
 }
 
-/// How many times as high as the largest font size the lines at the top and the
-/// bottom edge of a frame are, for [`clip_room`]: infinite for none there, and for
-/// a text that shows something other than glyphs past the frame.
-fn edge_lines(text: &AttributedText, layout: &LinuxLayout, top: f32, height: f32) -> (f32, f32) {
-    let none = (f32::INFINITY, f32::INFINITY);
+/// The lines at the top and the bottom edge of a frame, for [`clip_room`].
+#[derive(Clone, Copy)]
+struct EdgeLines {
+    /// Their heights: infinite for none there, and for a text that shows
+    /// something other than glyphs past the frame.
+    above: f32,
+    below: f32,
+    /// The largest font size of the text.
+    size: f32,
+}
+
+impl EdgeLines {
+    const NONE: Self = Self {
+        above: f32::INFINITY,
+        below: f32::INFINITY,
+        size: 0.0,
+    };
+}
+
+fn edge_lines(text: &AttributedText, layout: &LinuxLayout, top: f32, height: f32) -> EdgeLines {
     let (Some(first), Some(last)) = (layout.lines.first(), layout.lines.last()) else {
-        return none;
+        return EdgeLines::NONE;
     };
     let above = top + first.info.y.0;
     let below = height - (top + last.info.y.0 + last.info.height.0);
     if above < -1.0 || below < -1.0 || (above >= 1.0 && below >= 1.0) || text.has_backgrounds() {
-        return none;
+        return EdgeLines::NONE;
     }
-    let size = (text.spans.iter()).fold(0.0, |most: f32, s| most.max(s.style.font_size.0));
     let edge = |gap: f32, line: &Line| {
-        if gap < 1.0 && size > 0.0 {
-            line.info.height.0 / size
+        if gap < 1.0 {
+            line.info.height.0
         } else {
             f32::INFINITY
         }
     };
-    (edge(above, first), edge(below, last))
+    EdgeLines {
+        above: edge(above, first),
+        below: edge(below, last),
+        size: (text.spans.iter()).fold(0.0, |most: f32, s| most.max(s.style.font_size.0)),
+    }
 }
 
 /// No less than the most of [`overflow`], for a view that may be skipped.
@@ -5871,7 +5889,7 @@ mod tests {
                 let other = context.load_font(&pango::FontDescription::from_string("serif 9px"));
                 let mut copies = UnhintedCopies::default();
                 let Some(copy) = copies.copy(&font) else {
-                    // GTK 4.16, or before Pango 1.52.
+                    // Before GTK 4.18 or Pango 1.52.
                     continue;
                 };
                 let mut glyphs = pango::GlyphString::new();
@@ -6736,6 +6754,9 @@ mod tests {
     /// other copies for GSK, and an animated font size leaves only the last ones.
     #[test]
     fn kept_copies_are_few_and_of_the_font_map() {
+        if !gsk_measures_with_copies() {
+            return;
+        }
         MAIN_FONTS.with_borrow_mut(|fonts| *fonts = None);
         let kept = || MAIN_FONTS.with_borrow(|f| f.as_ref().unwrap().unhinted.recent.len());
         let desc = |size: usize| Arc::from(format!("sans-serif {size}px"));

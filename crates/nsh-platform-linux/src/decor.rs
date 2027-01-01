@@ -238,6 +238,10 @@ pub(crate) struct PiecewiseClip {
     scale: f32,
 }
 
+/// The largest box, in device pixels, that [`append_clipped`] masks whole: up to
+/// about twice as many, one image costs a GPU less than those of the corners.
+const MASKED_WHOLE: f32 = 160.0 * 160.0;
+
 /// Appends `node` clipped to the continuous-cornered box of `clip`.
 ///
 /// Masking the whole subtree with the path ([`push_clip`]) makes GSK render
@@ -247,6 +251,9 @@ pub(crate) struct PiecewiseClip {
 /// no offscreen) and the four corner squares, which alone are masked with
 /// the path. The cuts sit on device pixels, so neighboring pieces meet
 /// without an antialiased seam.
+///
+/// Each masked piece is an image of its own, so a small box with something in
+/// several corners is masked whole, in one ([`MASKED_WHOLE`]).
 pub(crate) fn append_clipped(
     snapshot: &gtk::Snapshot,
     clip: &PiecewiseClip,
@@ -254,7 +261,7 @@ pub(crate) fn append_clipped(
 ) {
     let s = &clip.shape;
     let (ox, oy) = clip.origin;
-    let k = clip.scale.max(1.0);
+    let k = clip.scale;
     let snap_x = |x: f32| (((ox + x) * k).round() / k - ox).clamp(0.0, s.w);
     // The box's top and bottom.
     let (y0, y1) = (s.y, s.y + s.h);
@@ -281,11 +288,7 @@ pub(crate) fn append_clipped(
     };
     // Pieces without any of the node need no clip.
     let drawn = node.bounds();
-    let plain = |r: Option<graphene::Rect>| {
-        if let Some(r) = r.filter(|r| r.intersection(&drawn).is_some()) {
-            snapshot.append_node(gsk::ClipNode::new(node, &r));
-        }
-    };
+    let shows = |r: &graphene::Rect| r.intersection(&drawn).is_some();
     let (bottom, right) = (bottom.max(top), right.max(left));
     // The box's own edges off device pixels: a rectangle clip there is cut
     // to whole pixels by some renderers (GL scissors), dropping the
@@ -301,14 +304,10 @@ pub(crate) fn append_clipped(
     let x1 = inner(s.w, ox, false).clamp(right, s.w);
     let band0 = inner(y0, oy, true).clamp(y0, top);
     let band1 = inner(y1, oy, false).clamp(bottom, y1);
-    plain(rect(x0, top, x1, bottom));
-    plain(rect(left, band0, right, top));
-    plain(rect(left, bottom, right, band1));
-    let path = s.path();
     // The corners' outer sides reach past the box: there the path alone
     // antialiases the edge, not the path and the clip twice over.
     let o = 1.0;
-    for r in [
+    let masked = [
         rect(-o, y0 - o, left, top),
         rect(right, y0 - o, s.w + o, top),
         rect(right, bottom, s.w + o, y1 + o),
@@ -318,10 +317,23 @@ pub(crate) fn append_clipped(
         rect(left, y0 - o, right, band0).filter(|_| band0 > y0),
         rect(left, band1, right, y1 + o).filter(|_| band1 < y1),
     ]
-    .into_iter()
-    .flatten()
-    .filter(|r| r.intersection(&drawn).is_some())
-    {
+    .map(|r| r.filter(shows));
+    let path = s.path();
+    if s.w * s.h * k * k <= MASKED_WHOLE && masked.iter().flatten().count() > 1 {
+        snapshot.push_fill(&path, gsk::FillRule::Winding);
+        snapshot.append_node(node);
+        snapshot.pop();
+        return;
+    }
+    let plain = [
+        rect(x0, top, x1, bottom),
+        rect(left, band0, right, top),
+        rect(left, bottom, right, band1),
+    ];
+    for r in plain.into_iter().flatten().filter(shows) {
+        snapshot.append_node(gsk::ClipNode::new(node, &r));
+    }
+    for r in masked.into_iter().flatten() {
         snapshot.push_clip(&r);
         snapshot.push_fill(&path, gsk::FillRule::Winding);
         snapshot.append_node(node);
@@ -1650,6 +1662,33 @@ mod tests {
         });
     }
 
+    /// A small box with something in its corners is one image, not one for each
+    /// corner; a large one stays in pieces, and a box with empty corners has none.
+    #[test]
+    fn a_small_continuous_clip_is_one_mask() {
+        crate::gtk_test::run(|| {
+            let fills = |w: f32, h: f32, scale: f32, inset: f32| {
+                let clip = PiecewiseClip {
+                    shape: Shape::new((0.0, 0.0, w, h), [4.0; 4], true),
+                    origin: (0.0, 0.0),
+                    scale,
+                };
+                let filled = graphene::Rect::new(0.0, 0.0, w, h).inset_r(inset, inset);
+                let node = gsk::ColorNode::new(&rgba(RED), &filled).upcast();
+                let s = gtk::Snapshot::new();
+                append_clipped(&s, &clip, &node);
+                let drawn = s.to_node().expect("a node").serialize();
+                let text = String::from_utf8_lossy(&drawn).into_owned();
+                text.matches("fill {").count()
+            };
+            assert_eq!(fills(80.0, 20.0, 1.0, 0.0), 1);
+            assert_eq!(fills(80.0, 24.0, 1.0, 8.0), 0);
+            assert_eq!(fills(160.0, 100.0, 1.0, 0.0), 1);
+            assert_eq!(fills(160.0, 100.0, 2.0, 0.0), 4);
+            assert_eq!(fills(600.0, 390.0, 1.0, 0.0), 4);
+        });
+    }
+
     #[test]
     fn piecewise_continuous_clip_matches_the_path_mask() {
         crate::gtk_test::run(|| {
@@ -1693,6 +1732,7 @@ mod tests {
                     (1.6, (13.3, 7.7), 1.0, [20.0; 4]),
                     (2.0, (0.5, 0.25), 0.0, [24.0, 0.0, 12.0, 60.0]),
                     (1.6, (0.0, 0.0), 0.0, [100.0; 4]),
+                    (0.8, (3.0, 7.7), 0.0, [20.0; 4]),
                 ] {
                     let shape = Shape::new((0.0, -above, 300.0, 180.0 + above), radii, true);
                     let render = |draw: &dyn Fn(&gtk::Snapshot)| {

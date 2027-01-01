@@ -915,7 +915,7 @@ impl Drop for ScaleScope {
 /// text node by the glyphs' unhinted ink, while the cairo renderer draws
 /// them hinted, with the baseline rounded to the pixel grid, a pixel or so
 /// beyond. Damage that follows the bounds misses those pixels.
-pub(crate) const TEXT_OVERHANG: f32 = 2.0;
+const TEXT_OVERHANG: f32 = 2.0;
 
 struct OrderedReadingChildren {
     ordered: Vec<glib::WeakRef<gtk::Widget>>,
