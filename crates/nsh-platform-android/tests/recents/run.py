@@ -53,8 +53,9 @@ adb = [SDK / "platform-tools" / "adb"]
 if os.environ.get("ANDROID_SERIAL"):
     adb += ["-s", os.environ["ANDROID_SERIAL"]]
 PACKAGE, SENDER = "com.longbridge.nsh.recentschecks", "com.longbridge.nsh.recentssender"
-NEW_TASK, SINGLE_TOP, CLEAR_TOP, NEW_DOCUMENT = 0x10000000, 0x20000000, 0x04000000, 0x00080000
-SHEET = NEW_DOCUMENT | 0x08000000  # The system's share sheet adds this and FLAG_ACTIVITY_MULTIPLE_TASK.
+NEW_TASK, SINGLE_TOP, CLEAR_TOP = 0x10000000, 0x20000000, 0x04000000
+NEW_DOCUMENT, MULTIPLE_TASK = 0x00080000, 0x08000000
+SHEET = NEW_DOCUMENT | MULTIPLE_TASK  # The system's share sheet adds these.
 
 
 def shell(*args):
@@ -174,7 +175,7 @@ try:
             start(opened, intent, NEW_TASK | SINGLE_TOP)
             # The system makes the activity again first, and may hand it the link only once it shows.
             name = f"{activity} opened by a {what} after its process was killed"
-            wait(name, lambda: re.search(rf"{count}=1 .*restored=true", said()))
+            wait(name, lambda: "restored=true" in said() and re.search(rf"{count}=1 ", said()))
             print(f"PASS {name}")
             shell("am", "force-stop", PACKAGE)
             start(opened, intent)
@@ -220,6 +221,8 @@ try:
             "a link that names it": ("links", lambda: start(activity, LINK)),
             "a link that names it, for a document's task":
                 ("links", lambda: start(activity, LINK, NEW_TASK | NEW_DOCUMENT)),
+            "a link that names it, for one of many tasks":
+                ("links", lambda: start(activity, LINK, NEW_TASK | MULTIPLE_TASK)),
             "a link that names it, in another app's task": ("links", lambda: send(activity, LINK)),
             "a press": ("presses", lambda: start(activity, [*LAUNCH, *PRESS], NEW_TASK | SINGLE_TOP | CLEAR_TOP)),
             "a press with an SDK's intent": ("presses", lambda: start(activity, PRESS)),
@@ -241,6 +244,24 @@ try:
                 home()
                 check(f"{name}, opened by its icon", start(activity), "apps", 1)
             below_a_page(name, activity)
+        # The second comes while the process starts.
+        shell("am", "force-stop", PACKAGE)
+        send(opener, LINK, NEW_TASK, "--ez", "twice", "true")
+        name = f"{activity} started by two links at once"
+        wait(name, lambda: "links=2 " in said())
+        print(f"PASS {name}")
+        for what, opened, flags in [("a link", opener, NEW_TASK),
+                                    ("a link that names it, for a document's task", activity, NEW_TASK | NEW_DOCUMENT)]:
+            shell("am", "force-stop", PACKAGE)
+            start(opened, LINK, flags)
+            start("RecentsProbe$Anew")
+            name = f"{activity} started by {what}, made again for a configuration change"
+            wait(name, lambda: re.search(rf"{activity} .*restored=true", said()))
+            time.sleep(1)
+            counts = re.findall(r"links=(\d+)", said())
+            print(f"{'PASS' if counts[-1] == '1' else 'FAIL'} {name}: {counts[-1]} links, expected 1")
+            if counts[-1] != "1":
+                failed.append(name)
         # Up to Android 10 the system opens the app in such a task, also when asked for a new one.
         shell("am", "force-stop", PACKAGE)
         shell("am", "force-stop", SENDER)

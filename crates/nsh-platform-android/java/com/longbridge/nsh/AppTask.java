@@ -66,7 +66,8 @@ final class AppTask {
      * <li>in the app's task, when something is above the first and the intent is not the icon's: an SDK's, or a link's
      * that names the activity;
      * <li>in the task of another app that names the activity without asking for a new task;
-     * <li>in a task for a document, if it is asked for one. The system brings neither the icon nor an SDK's page to it.
+     * <li>in a task of its own, if it is asked for one for a document or for many. The system brings neither the icon
+     * nor an SDK's page to it.
      * </ul>
      */
     @SuppressWarnings("deprecation")
@@ -74,7 +75,7 @@ final class AppTask {
         Intent intent = activity.getIntent();
         int flags = intent.getFlags();
         boolean handsOn = true;
-        if ((flags & Intent.FLAG_ACTIVITY_NEW_DOCUMENT) == 0) {
+        if ((flags & (Intent.FLAG_ACTIVITY_NEW_DOCUMENT | Intent.FLAG_ACTIVITY_MULTIPLE_TASK)) == 0) {
             boolean root = activity.isTaskRoot();
             if (root && (flags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0) return false;
             boolean own = false;

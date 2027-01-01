@@ -51,6 +51,15 @@ public final class RecentsProbe extends Application implements Application.Activ
         }
     }
 
+    /** Makes the app's activity again, as the system does for a configuration change it does not take. */
+    public static final class Anew extends Activity {
+        @Override protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            ((RecentsProbe) getApplication()).app.recreate();
+            finish();
+        }
+    }
+
     /** Another app's activity ({@code SenderManifest.xml}), which passes on what it gets, with the flags it is told. */
     public static final class Sender extends Activity {
         @Override protected void onCreate(Bundle state) {
@@ -77,6 +86,7 @@ public final class RecentsProbe extends Application implements Application.Activ
             }
             if (intent.hasExtra("strange")) intent.putExtra(Intent.EXTRA_STREAM, new Strange());
             startActivity(intent);
+            if (intent.hasExtra("twice")) startActivity(new Intent(intent).setData(Uri.parse("recents://two")));
             // Before the activity it opens runs.
             if (intent.hasExtra("revokes")) {
                 revokeUriPermission(intent.getParcelableExtra(Intent.EXTRA_STREAM),
@@ -95,6 +105,7 @@ public final class RecentsProbe extends Application implements Application.Activ
     }
 
     @Override public void onActivityResumed(Activity activity) {
+        if (activity instanceof OpenActivity) return; // It shows nothing.
         int presses;
         try {
             Field field = Notifications.class.getDeclaredField("presses");

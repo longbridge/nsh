@@ -15,9 +15,26 @@ public final class OpenActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        AppTask.handOn(this, getParentActivityIntent(), getIntent());
+        handOn(getIntent());
+    }
+
+    /** Another one that comes before this ends, as while the process starts. */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handOn(intent);
+    }
+
+    /** Not in {@link #onCreate}: the system gives a finished activity no more intents. */
+    @Override
+    protected void onResume() {
+        super.onResume();
+        finish();
+    }
+
+    private void handOn(Intent intent) {
+        AppTask.handOn(this, getParentActivityIntent(), intent);
         // `finish` reads the extras, which may be of a class the app does not have.
         setIntent(new Intent());
-        finish();
     }
 }

@@ -747,8 +747,10 @@ Things that were found the hard way. Read the section of the area you change bef
   without a window, so a link that starts the app shows none. A press in the system's shade, on a notification or the
   media controls, closes what is above the app too (`Notifications.launch`). Where the system makes a second activity
   of the app all the same, for an SDK's intent above such a page or a link that names the activity, that one hands on
-  what it was opened with and finishes (`AppTask.leavesToFirst`). `tests/recents/run.py` checks this on a device or
-  emulator.
+  what it was opened with and finishes (`AppTask.leavesToFirst`). An activity made again for a configuration change
+  never does, as it runs the app. `OpenActivity` finishes in `onResume`, not in `onCreate`: a second link that comes
+  while the process starts goes to the same activity (`onNewIntent`), and the system drops it for a finished one.
+  `tests/recents/run.py` checks this on a device or emulator.
 - **Android, bold text** (Android 12+, `Configuration.fontWeightAdjustment`): only `TextView` follows it by itself, and it
   adds to the weight of whatever typeface it is given. `TextLayouts.typeface` adds the same for NSH's own texts,
   canvases and measuring; a `TextView` (an input's `EditText`, a tab's label) is given `plainTypeface` or `weighted`, or

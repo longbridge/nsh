@@ -34,7 +34,8 @@ public final class AppActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        if (AppTask.leavesToFirst(this)) return;
+        // Made again (a configuration change, its process killed), it is the one that runs the app, whatever opened it.
+        if (state == null && AppTask.leavesToFirst(this)) return;
         Intent intent = AppTask.opened(getIntent());
         setIntent(intent);
         DevActivity.edgeToEdge(this);

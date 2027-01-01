@@ -20,5 +20,6 @@
     <activity-alias android:name="com.longbridge.nsh.OpenDevActivity" android:targetActivity="com.longbridge.nsh.OpenActivity" android:exported="true" android:parentActivityName="com.longbridge.nsh.DevActivity" />
     <activity android:name="com.longbridge.nsh.RecentsProbe$Page" android:exported="true" />
     <activity android:name="com.longbridge.nsh.RecentsProbe$Again" android:exported="true" android:taskAffinity="" />
+    <activity android:name="com.longbridge.nsh.RecentsProbe$Anew" android:exported="true" />
   </application>
 </manifest>
