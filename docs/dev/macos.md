@@ -1176,6 +1176,12 @@ the old owner's loss first. If no observed window takes it, the next turn
 of the main queue settles the loss. Every `AppView` in a shared host window
 sees the same result (`tests/native/popup_focus_blur.rs`).
 
+When a panel takes focus while another window has the keyboard, it waits
+for its owner to become key. `popup::sync` gives the panel the keyboard
+once, so a later handoff back to the owner stays there. If the press
+that brought the owner forward reaches an input there after the handoff,
+`focus_enters` returns the keyboard to the owner.
+
 A mounted non-input view that is a focus stop participates in AppKit's key
 view loop alongside native text inputs (`input::is_key_stop`, from
 `ViewProps::focus_stop`): one listening to `onPress`, or any
