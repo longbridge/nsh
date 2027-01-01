@@ -428,7 +428,11 @@ impl<M: TextEngine> Core<M> {
         self.collect_text(key, base, &mut text, &mut parts, false);
         // Kept for as long as the block shows it: no room past its runs.
         text.spans.shrink_to_fit();
-        let mut alignments = parts.alignments;
+        let TextAttachments {
+            alignments,
+            padding,
+            ..
+        } = parts;
         self.hide_attachments(key, false);
         if self.font_scaling.is_curved() {
             let paragraph = &self.nodes[key as usize].rare().paragraph;
@@ -449,10 +453,10 @@ impl<M: TextEngine> Core<M> {
         let merge_paint_spans = self.text_engine.shapes_across_paint_spans();
         let cx = self.text_cx(layout);
         cx.deferred = deferred;
-        if parts.padding.is_empty() {
+        if padding.is_empty() {
             cx.spacers = Vec::new();
         } else {
-            text.join_padding(&parts.padding, &mut alignments, &mut cx.spacers);
+            text.join_padding(&padding, &mut cx.spacers);
         }
         let pretty_changed = cx.pretty.is_some() != pretty;
         if pretty_changed {

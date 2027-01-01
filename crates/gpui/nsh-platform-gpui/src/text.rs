@@ -1144,7 +1144,14 @@ impl Builder<'_> {
             let b = range.start + off;
             let span = self.span_of_byte(b);
             let level = levels.as_ref().map_or(base.number(), |l| l[off].number());
-            let attachment = c == ATTACHMENT_CHAR;
+            // Padding inside a word stands on a word joiner.
+            let attachment = c == ATTACHMENT_CHAR
+                || c == '\u{2060}'
+                    && self
+                        .t
+                        .attachments
+                        .binary_search_by_key(&self.utf16[b], |a| a.index)
+                        .is_ok();
             match pieces.last_mut() {
                 Some(p) if p.span == span && p.level == level && !attachment && !p.attachment => {
                     p.end = b + c.len_utf8();

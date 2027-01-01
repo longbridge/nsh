@@ -1773,14 +1773,15 @@ final class TextLayouts {
 
     /**
      * Whether the character at {@code index} is the glue of a span's
-     * padding: a U+2060 WORD JOINER beside an empty attachment, as
+     * padding: a U+2060 WORD JOINER beside an empty attachment or under one, as
      * `AttributedText::is_padding_glue` in nsh-core. The whole text answers,
      * not only the copied range: a range can start or end between the glue
      * and its attachment.
      */
     private static boolean isPaddingGlue(Spanned spanned, CharSequence text, int index) {
         return spanned != null && text.charAt(index) == '\u2060'
-                && (emptyAttachmentAt(spanned, index - 1) || emptyAttachmentAt(spanned, index + 1));
+                && (emptyAttachmentAt(spanned, index - 1) || emptyAttachmentAt(spanned, index + 1)
+                || emptyAttachmentAt(spanned, index));
     }
 
     /** Whether an empty attachment's placeholder is at {@code index}. */

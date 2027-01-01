@@ -591,7 +591,8 @@ struct Atom {
     width: f32,
     kind: AtomKind,
     /// The synthetic word joiner of a span's horizontal padding: zero wide,
-    /// kept for line breaking but never drawn in the DOM.
+    /// kept for line breaking but never drawn in the DOM. Of an attachment:
+    /// the padding itself, standing on a word joiner.
     padding_glue: bool,
     /// UTF-16 offsets in the text.
     start: u32,
@@ -883,7 +884,11 @@ impl wrap::Item for Atom {
     }
 
     fn text(&self) -> &str {
-        &self.text
+        match self.kind {
+            // Padding inside a word: it holds on to both sides.
+            AtomKind::Attachment(..) if self.padding_glue => "\u{2060}",
+            _ => &self.text,
+        }
     }
 
     fn in_wide_word(&self) -> bool {
@@ -1330,9 +1335,6 @@ impl WebTextEngine {
             let mut pos = 0;
             while let Some((next, c, len)) = step_cluster(&s, pos) {
                 let single = next - pos == c.len_utf8();
-                let attachment = (single && c == OBJECT)
-                    .then(|| attachments.get(&at))
-                    .flatten();
                 let newline = c == '\n';
                 let space = single && (c == ' ' || c == '\t');
                 let cjk = wrap::is_cjk(c);
@@ -1340,6 +1342,12 @@ impl WebTextEngine {
                 // zero-width atom while a word joiner the text owns stays
                 // in its word.
                 let glue = single && c == '\u{2060}' && padding_glue.binary_search(&at).is_ok();
+                // Padding inside a word stands on a joiner beside its own.
+                let beside = |i: u32| units.get(i as usize) == Some(&0x2060);
+                let joined = glue && (beside(at + 1) || at > 0 && beside(at - 1));
+                let attachment = (single && c == OBJECT || joined)
+                    .then(|| attachments.get(&at))
+                    .flatten();
                 if newline || space || cjk || attachment.is_some() || glue {
                     if let Some(wb) = word_byte.take() {
                         push(out, &s[wb..pos], AtomKind::Text, word_start, at);
@@ -1355,6 +1363,9 @@ impl WebTextEngine {
                             at,
                             at + len,
                         );
+                        if joined && let Some(atom) = out.last_mut() {
+                            atom.padding_glue = true;
+                        }
                         pos = next;
                     } else if cjk || glue {
                         push(out, &s[pos..next], AtomKind::Text, at, at + len);
@@ -2637,7 +2648,7 @@ impl TextEngine for WebTextEngine {
                     part.start,
                     part.ellipsis,
                 );
-                if part.padding_glue {
+                if part.padding_glue && part.kind == AtomKind::Text {
                     // Its sides cannot merge into one run: their offsets
                     // are not contiguous in the run's text without it.
                     merge = false;

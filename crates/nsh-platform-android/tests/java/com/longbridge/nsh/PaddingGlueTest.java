@@ -125,8 +125,14 @@ public final class PaddingGlueTest extends android.app.Instrumentation {
 
         // Padding later in the same text does not make every U+2060 synthetic.
         String mixed = "a\u2060b \uFFFC\u2060code\u2060\uFFFC";
-        return check("a word joiner before padded text", attachments(mixed, 0, 4, 11), 0, mixed.length(),
+        problem = check("a word joiner before padded text", attachments(mixed, 0, 4, 11), 0, mixed.length(),
                 "a\u2060b code");
+        if (problem != null) return problem;
+
+        // Padding inside a word stands on a joiner itself.
+        String joined = "a\u2060b non\u2060\u2060bc\u2060\u2060-like";
+        return check("padding inside a word", attachments(joined, 0, 7, 12), 0, joined.length(),
+                "a\u2060b nonbc-like");
     }
 
     private static String nonemptyAttachments() {

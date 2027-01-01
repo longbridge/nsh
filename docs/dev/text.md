@@ -360,23 +360,30 @@
   edge separately. It skips spaces, nonwrapping text and edges held by a neighboring spacer's inner joiner.
   For nested, touching or empty spans, find each group of consecutive spacers once and look at the characters
   on either side. At the start or end of the paragraph there is no word to split. Punctuation on the outside
-  can already hold the attachment, including quotation marks on either side. `padding_break_by_class` answers
-  common pairs without a scan, including letters and digits, ideographs and Hangul syllables, and a Latin letter
-  before a hyphen or a percent sign. Otherwise compare breaks with and without the padding from that edge's
-  safe split through the next character.
+  can already hold the attachment, including quotation marks on either side. `HOLDS`, a table by UAX #14 class,
+  answers whether the two characters stay together without the padding; a test derives it from `unicode_linebreak`.
+  Where the characters before them count as well (combining marks, spaces, regional indicators, a hyphen after a
+  Hebrew letter), compare breaks with and without the padding from that edge's safe split through the next character.
   Leave two characters of line break class SA to the platform's dictionary (Thai, Lao, Khmer, Burmese).
-  Where padding adds a break (between a padded `Vec` and the `s` after it), insert a joiner on that outer edge
-  too and shift the UTF-16 offsets, without collecting the paragraph again.
+  Where padding adds a break (between a padded `Vec` and the `s` after it), the attachment itself stands on U+2060
+  in place of U+FFFC: `n[U+2060][U+2060]Vec[U+2060][U+2060]s`. Both take one UTF-16 unit and three bytes, so no
+  offset moves and the engine shapes no more characters than without it. Find an attachment by its offset
+  (`AttributedText::attachments`), not only by U+FFFC. U+2060 is transparent to cursive joining, so letters would
+  join across the padding, and takes the bidi level of what precedes it, so the padding could stand on the wrong side
+  of a number or a word. `joiner_hides` therefore keeps U+FFFC between cursive letters, and where the
+  nearest letter on either side may run right to left (or is over 32 characters away).
+  Android still breaks there: `StaticLayout` writes U+FFFC over every `ReplacementSpan` before it looks for breaks
+  (`MeasuredParagraph`), so the padding acts as it does elsewhere in a line.
   (Some engines use U+034F COMBINING GRAPHEME JOINER for this; a combining mark would join the grapheme cluster
   before it, the space before a padded span, so an engine that breaks only between clusters could not break after
   that space). The joiner is default ignorable: no engine draws it or gives it an advance. Both are synthetic:
   `TextGeometry` skips them in its offsets (the core adds the glue's offsets to the spacers), and copies, screen
   readers and `text_without_attachments` leave the glue out with the padding (`AttributedText::is_padding_glue`:
-  a word joiner beside an empty attachment, which macOS's link elements also skip when they map VoiceOver's label
-  offsets back into the text). The web isolates exactly these joiners as zero-width atoms and leaves them out of its
-  DOM runs (browser copy, search and selection therefore leave them out too) while hit offsets stay those of the
-  laid-out text; its wide-word splitting counts the glued padding, and its last-resort cuts cross no attachment or
-  U+2060.
+  a word joiner beside an empty attachment or under one, which macOS's link elements also skip when they map
+  VoiceOver's label offsets back into the text). The web isolates exactly these joiners as zero-width atoms and
+  leaves them out of its DOM runs (browser copy, search and selection therefore leave them out too) while hit
+  offsets stay those of the laid-out text; its wide-word splitting counts the glued padding, and its last-resort
+  cuts cross no attachment or U+2060.
 - **Baseline shift**: `verticalAlign` on a nested `<Text>` moves its characters off its parent's baseline, as CSS
   shifts an inline box: `sub` and `super` (a fifth or a third of the parent's font size and a point, rounded down
   to whole points, Blink's and WebKit's offsets), a length in points (`4`, `"0.25rem"`, negative lowers) or a

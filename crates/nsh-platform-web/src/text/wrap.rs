@@ -37,7 +37,8 @@ pub(crate) trait Item {
     fn piece(&self) -> Piece;
     /// Its width on the line.
     fn width(&self) -> f32;
-    /// Its text (empty for a newline or an attachment).
+    /// Its text (empty for a newline or an attachment, U+2060 for padding
+    /// inside a word).
     fn text(&self) -> &str;
     /// Whether it is a character of a word wider than a line, which is
     /// cut into characters: the line may break between it and the texts
@@ -202,9 +203,8 @@ pub(crate) fn breaks_between(before: &impl Item, after: &impl Item) -> bool {
     match (before.piece(), after.piece()) {
         (_, Piece::Space | Piece::Newline) => false,
         (Piece::Space | Piece::Newline, _) => true,
-        (Piece::Object, Piece::Object) => true,
-        (Piece::Object, Piece::Text) => !holds_before(after),
-        (Piece::Text, Piece::Object) => !holds_after(before),
+        // An object has no text, but for padding inside a word ([`glue`]).
+        (Piece::Object, _) | (_, Piece::Object) => !holds_after(before) && !holds_before(after),
         (Piece::Text, Piece::Text) => {
             !holds_after(before) && !holds_before(after) && cut_between(before, after)
         }

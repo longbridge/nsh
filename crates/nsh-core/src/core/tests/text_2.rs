@@ -2139,6 +2139,68 @@ fn span_padding_does_not_split_the_word_around_it() {
 }
 
 #[test]
+fn padding_inside_a_word_stands_on_a_joiner_where_letters_do_not_change() {
+    for (before, inner, after, joined) in [
+        ("a non", "bc", "-like", [true, true]),
+        ("see ", "bc", ", and", [false, false]),
+        ("请使用", "bc", "类型", [false, false]),
+        ("של", "ום", "ים", [true, true]),
+        // U+2060 would join these letters across the padding, or move it to
+        // the other side of the number or word.
+        ("ال", "قطار", "ات", [false, false]),
+        ("של", "bc", "ים", [false, false]),
+        ("של", "12", "ים", [false, false]),
+        ("בשנים ", "1990", "–1995", [false, false]),
+        ("קובץ ", "abc", "-ים", [false, false]),
+        ("קובץ a", "bc", "d", [true, true]),
+        ("in ", "1990", "-1995", [false, true]),
+    ] {
+        let mut c = core();
+        apply(&mut c, hidden_span_ops(false));
+        apply(
+            &mut c,
+            [(3, before), (5, inner), (7, ""), (8, after)]
+                .map(|(id, text)| Op::SetText {
+                    id,
+                    text: text.into(),
+                })
+                .into_iter()
+                .chain([style_op(
+                    4,
+                    &[("paddingHorizontal", StyleValue::Number(4.0))],
+                )])
+                .collect(),
+        );
+        let text = text_item(&c.commit().unwrap()).unwrap();
+        let [l, r] = joined.map(|j| if j { '\u{2060}' } else { '\u{fffc}' });
+        assert_eq!(
+            text.text,
+            format!("{before}{l}\u{2060}{inner}\u{2060}{r}{after}")
+        );
+        let plain = format!("{before}{inner}{after}");
+        let all = 0..text.len_utf16();
+        assert_eq!(text.copied_text(all.clone()), plain);
+        assert_eq!(
+            text.copied_utf16_len(all.clone()) as usize,
+            plain.encode_utf16().count()
+        );
+        assert_eq!(text.copied_html(all.clone()).0, plain);
+        assert_eq!(text.visible_text(), plain);
+        assert_eq!(text.text_without_attachments(all), plain);
+        // The padding has its own width, whatever it stands on.
+        let units = plain.chars().count() as f32;
+        let engine = crate::ApproxTextEngine;
+        let prepared = engine.prepare(&text);
+        let width = engine.measure(&prepared, None).width.0;
+        let font = text.spans[0].style.font_size.0;
+        assert!(
+            (width - units * font * 0.55 - 8.0).abs() < 0.01,
+            "{plain}: {width}"
+        );
+    }
+}
+
+#[test]
 fn span_padding_leaves_thai_word_breaks_to_the_platform() {
     let mut c = core();
     apply(&mut c, hidden_span_ops(false));

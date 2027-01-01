@@ -2019,7 +2019,7 @@ pub(super) fn lines_start_left(text: &AttributedText) -> bool {
 }
 
 /// Whether `c` is in a block of a right-to-left script.
-pub(super) fn is_right_to_left(c: char) -> bool {
+pub(crate) fn is_right_to_left(c: char) -> bool {
     matches!(
         c as u32,
         0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
