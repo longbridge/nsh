@@ -2475,7 +2475,13 @@ pub trait Interactive: Element {
         )
     }
 
-    /// Its frame changed (relative to its parent).
+    /// Its frame changed (relative to its parent). Its edges are on whole
+    /// device pixels, so at a fractional pixel ratio its size can change by
+    /// a pixel when only its position did.
+    ///
+    /// A listener whose changes keep bringing its view back to the same
+    /// frames is stopped after about 4,000 rounds of layout, with a warning:
+    /// it does not hear the last one.
     fn on_layout<M>(self, listener: impl IntoListener<Bounds<Points>, M>) -> Self {
         self.on(
             EventKind::Layout,

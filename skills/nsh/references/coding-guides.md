@@ -895,6 +895,8 @@ on resolved geometry.
 - Put measurement and geometry in the layer that owns the behavior.
 - Observe layout only when ordinary layout cannot express the relationship.
 - Never write unrelated app state on every layout event.
+- Never size or place a view by what its own `onLayout` reports. When the reports bring the view back to the same
+  frames for about 4,000 rounds, NSH ends the loop: it leaves out the last report and logs a warning.
 - Treat measured data as revision-scoped; it can become stale after text size, width, theme or content changes.
 - Let `nsh/base`'s overlays place popups: their placement, flipping and safe-area margins follow one policy.
 
