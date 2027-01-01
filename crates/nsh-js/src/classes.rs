@@ -2754,6 +2754,109 @@ pub(crate) mod tests {
             .collect())
     }
 
+    /// What a prebuilt library's functions read of an object is what they read
+    /// in an app built from source: each field asked for, and nothing else.
+    mod prebuilt {
+        use nsh_core::element::prebuilt::{App, Library, library, registry};
+
+        use super::*;
+
+        /// An order.
+        #[derive(Clone, JsObject)]
+        pub(crate) struct Order {
+            name: Option<String>,
+            total: Option<f64>,
+        }
+
+        /// Orders.
+        #[module]
+        pub(crate) struct Orders;
+
+        #[module]
+        impl Orders {
+            /// As text.
+            pub(crate) fn show(order: Order) -> String {
+                format!("{:?} {:?}", order.name, order.total)
+            }
+
+            /// How many.
+            pub(crate) fn count(orders: Vec<Order>) -> usize {
+                orders.len()
+            }
+
+            /// As it came.
+            pub(crate) fn echo(value: nsh_core::JsonValue) -> nsh_core::JsonValue {
+                value
+            }
+        }
+
+        fn set() -> Registry {
+            let mut set = Registry::ui_set("test/orders");
+            set.module::<Orders>();
+            set
+        }
+
+        extern "C" fn entry(app: *const App) -> *const Library {
+            // SAFETY: what `registry` calls it with.
+            unsafe { library(app, set) }
+        }
+
+        fn shown(set: Registry) -> Vec<String> {
+            let host = Host::with_options(HostOptions {
+                ui_sets: vec![set],
+                ..HostOptions::default()
+            });
+            let host = host.unwrap();
+            let code = r#"
+                import { text as show } from "nsh:rt";
+                import { Orders } from "test/orders";
+                const attempt = (f) => { try { return JSON.stringify(f()); } catch (e) { return String(e); } };
+                class Book { name = "book"; get total() { return 42; } }
+                const own = { name: "own", total: 1 };
+                own.self = own;
+                let deep = null;
+                for (let i = 0; i < 1000; i++) deep = [deep];
+                const values = [
+                    new Book(),
+                    own,
+                    { name: "deep", deep },
+                    Object.create({ name: "inherited" }),
+                    new Proxy({}, { get: (_, key) => (key === "name" ? "proxied" : 3) }),
+                    { get name() { throw new RangeError("from the getter"); } },
+                    { name: 5 },
+                    () => 1,
+                    new Map(),
+                ];
+                for (const value of values) show(attempt(() => Orders.show(value)));
+                // As many entries as a call reads, which undeclared fields do
+                // not count in.
+                const wide = { name: "a", b: 1, c: 2, d: 3, e: 4, f: 5, g: 6 };
+                show(attempt(() => Orders.count(Array(300000).fill(wide))));
+                show(attempt(() => Orders.count(Array(400000).fill(wide))).slice(-50));
+                show(attempt(() => Orders.echo({ b: [1.5, null, new Book()], a: undefined, f() {} })));
+                show(attempt(() => Orders.echo(own)));
+                show(attempt(() => Orders.echo(Symbol("s"))));
+            "#;
+            host.eval_source(code).unwrap();
+            let texts = host.take_ops().ops.into_iter().filter_map(|op| match op {
+                nsh_core::Op::CreateText { text, .. } => Some(text.to_string()),
+                _ => None,
+            });
+            texts.collect()
+        }
+
+        #[test]
+        fn a_librarys_functions_read_as_the_source_does() {
+            // SAFETY: an entry of this process.
+            let prebuilt = unsafe { registry(entry) }.unwrap();
+            let source = shown(set());
+            assert_eq!(source.len(), 14, "{source:#?}");
+            assert_eq!(source[0], r#""Some(\"book\") Some(42.0)""#);
+            assert_eq!(source[9], "300000");
+            assert_eq!(shown(prebuilt), source);
+        }
+    }
+
     fn retained_test_rows(host: &Host) -> nsh_core::element::Rows {
         use nsh_core::element::{JsOwned, JsValue};
 

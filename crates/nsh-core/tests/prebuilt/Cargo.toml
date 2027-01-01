@@ -7,3 +7,4 @@ license = "Apache-2.0"
 
 [dependencies]
 nsh-core = { version = "0.12", default-features = false }
+log = "0.4"

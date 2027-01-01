@@ -249,7 +249,12 @@ fn open(nshm: &PrebuiltNshm, dir: &Path) -> anyhow::Result<Option<Library>> {
 /// constants, and nothing that names a file.
 fn described(about: &About, nshm: &PrebuiltNshm) -> Result<SetDescription, String> {
     if about.name != nshm.name || about.version != nshm.version {
-        return Err(format!("it describes {} {}", about.name, about.version));
+        return Err(format!(
+            "it describes {} {}. Its author has to make the library again for {} and publish it: \
+             until then, use another version, or list a copy of the nshm by \"path\" to build it \
+             from source",
+            about.name, about.version, nshm.version
+        ));
     }
     let mut sets = Description::from_json(&about.description.to_string())?.sets;
     let (Some(set), true) = (sets.pop(), sets.is_empty()) else {

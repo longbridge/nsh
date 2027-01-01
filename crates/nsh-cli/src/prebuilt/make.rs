@@ -53,6 +53,8 @@ pub(crate) fn make(dir: &Path) -> anyhow::Result<()> {
     if meta.asks_for_macos() {
         refused.push("what it adds to the app's package ([package.metadata.nsh] macos)".to_owned());
     }
+    let crates = crates(&manifest)?;
+    refused.extend(other_nshm(&crates, &name));
     if !refused.is_empty() {
         bail!(
             "{name} cannot be a prebuilt library, which only has functions of plain data \
@@ -90,7 +92,7 @@ pub(crate) fn make(dir: &Path) -> anyhow::Result<()> {
         description,
         imports,
         starts_by_itself: checked.starts_by_itself,
-        crates: crates(&manifest)?,
+        crates: crates.iter().map(Crate::to_string).collect(),
     };
     let out = dir.join("prebuilt").join(MACOS);
     fs::create_dir_all(&out)?;
@@ -209,8 +211,39 @@ fn short(library: &str) -> &str {
     name.split('.').next().unwrap_or(name)
 }
 
-/// The crates the library is made of, `name version` each.
-fn crates(manifest: &Path) -> anyhow::Result<Vec<String>> {
+/// A crate the library is made of.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Crate {
+    name: String,
+    version: String,
+    dir: PathBuf,
+}
+
+impl Crate {
+    fn is_nshm(&self) -> bool {
+        rust_app::specifier_of(&self.dir).is_some()
+    }
+}
+
+/// As `library.json` lists it.
+impl std::fmt::Display for Crate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.name, self.version)
+    }
+}
+
+/// The Rust nshm among `crates`, which the one named `name` depends on. The
+/// library would have a copy of each to itself, and the app another: what the
+/// app does through one (a connection it opens) the other does not see.
+fn other_nshm(crates: &[Crate], name: &str) -> Vec<String> {
+    let others = crates.iter().filter(|c| c.name != name && c.is_nshm());
+    others
+        .map(|c| format!("the Rust nshm `{}`, which it depends on", c.name))
+        .collect()
+}
+
+/// The crates the library is made of.
+fn crates(manifest: &Path) -> anyhow::Result<Vec<Crate>> {
     let mut cargo = rust_app::cargo_command();
     cargo
         .args([
@@ -229,19 +262,18 @@ fn crates(manifest: &Path) -> anyhow::Result<Vec<String>> {
         .flatten()
         .filter_map(|node| node["id"].as_str())
         .collect();
-    let mut crates: Vec<String> = metadata["packages"]
+    let mut crates: Vec<Crate> = metadata["packages"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|p| p["id"].as_str().is_some_and(|id| resolved.contains(&id)))
-        // The generated crate around it has no version.
-        .filter(|p| p["version"] != "0.0.0")
+        .filter(|p| p["name"] != rust_app::LIBRARY)
         .filter_map(|p| {
-            Some(format!(
-                "{} {}",
-                p["name"].as_str()?,
-                p["version"].as_str()?
-            ))
+            Some(Crate {
+                name: p["name"].as_str()?.to_owned(),
+                version: p["version"].as_str()?.to_owned(),
+                dir: Path::new(p["manifest_path"].as_str()?).parent()?.to_owned(),
+            })
         })
         .collect();
     crates.sort();
@@ -269,6 +301,39 @@ fn output(command: &mut Command) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_has_no_other_nshm() {
+        let base = crate::temp::dir("library-nshm").unwrap();
+        let made = |name: &str, code: &str| {
+            let dir = base.join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
+            fs::write(dir.join("src/lib.rs"), code).unwrap();
+            Crate {
+                name: name.to_owned(),
+                version: "1.0.0".to_owned(),
+                dir,
+            }
+        };
+        let crates = [
+            made(
+                "acme-pool",
+                "#[native_module(\"acme-pool\")]\nfn native() {}\n",
+            ),
+            made(
+                "acme-query",
+                "#[native_module(\"acme-query\")]\nfn native() {}\n",
+            ),
+            made("serde", "pub fn native_module() {}\n"),
+        ];
+        assert_eq!(
+            other_nshm(&crates, "acme-query"),
+            ["the Rust nshm `acme-pool`, which it depends on"]
+        );
+        assert!(other_nshm(&crates[1..], "acme-query").is_empty());
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn libraries_are_named_as_nm_names_them() {

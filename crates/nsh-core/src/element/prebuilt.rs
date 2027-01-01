@@ -2,40 +2,44 @@
 //! links or loads without Rust.
 //!
 //! The library holds the nshm and its own copy of `nsh-core`, whatever
-//! release that is, so nothing of Rust crosses between it and the app: one C
-//! function returns a [`Library`], a table of C functions, and values cross
-//! as bytes in the encoding below ([`Node`]). A later release of nsh reads
-//! the libraries of the earlier ones: a change to the table or the encoding
-//! takes a new [`ABI`], and the old ones stay readable.
+//! release that is, so nothing of Rust crosses between it and the app: each
+//! gives the other a table of C functions ([`Library`], [`App`]). A call
+//! reads its arguments from the app as its conversions ask for them, so they
+//! read what they read in an app built from source; its result crosses as
+//! bytes ([`Node`]). A later release of nsh reads the libraries of the
+//! earlier ones: a change to the tables or the encoding takes a new [`ABI`],
+//! and the old ones stay readable.
 //!
 //! What works is a function that takes and returns data. The library's
 //! `nsh-core` has no running app, so components, classes, signals, callbacks
 //! and a [`super::ModuleCx`] cannot cross: [`source_only`] names them, and
 //! `nsh` refuses to make the library. A function that asks for the app in
-//! its body (a dialog, the clipboard) fails when it is called, saying why.
+//! its body (a dialog, the clipboard) fails when it is called, saying why;
+//! the app's directories and its log reach it through [`App`], and `async`
+//! functions run in a tokio runtime of the library's own.
 //!
 //! For nsh's tools and generated code; all of it may change.
 
 use std::{
+    backtrace::{Backtrace, BacktraceStatus},
     cell::{Cell, RefCell},
     ffi::c_void,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
     pin::Pin,
     rc::Rc,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll, Wake, Waker},
+    time::Duration,
 };
 
 use super::{
-    CallbackHandle, ClassInstance, Constant, ConstantValue, ErrorClass, ErrorFields, FunctionCall,
-    FunctionKind, FunctionSpec, JsClass, JsHost, JsKind, JsOwned, JsRaw, ModuleFuture, ModuleSpec,
-    PropError, Registry, SetCrate, TaskStart, Thrown, ToJs, panic_message,
+    CallbackHandle, ClassInstance, Constant, ConstantValue, EngineContext, ErrorClass, ErrorFields,
+    FunctionCall, FunctionKind, FunctionSpec, JsHost, JsKind, JsOwned, JsRaw, ModuleFuture,
+    ModuleSpec, PropError, Registry, SetCrate, TaskStart, Thrown, ToJs, panic_message,
 };
-use crate::{JsonValue, NodeId};
+use crate::{JsonValue, NodeId, app_dirs::AppDirs, time::Instant};
 
 /// The version of the table and the encoding this nsh-core makes, and the
 /// latest it reads.
@@ -44,12 +48,12 @@ pub const ABI: u32 = 1;
 /// The first version this nsh-core still reads.
 pub const OLDEST: u32 = 1;
 
-/// Values nested deeper than this do not cross (an object holding itself).
+/// Results nested deeper than this are not read.
 const MAX_DEPTH: usize = 256;
 
 // --- The table ------------------------------------------------------------------
 
-/// Bytes the library allocated, which its [`Library::free`] takes back.
+/// Bytes one side allocated, which its `free` takes back.
 #[repr(C)]
 pub struct Buffer {
     ptr: *mut u8,
@@ -71,6 +75,17 @@ impl Buffer {
             len: bytes.len(),
             capacity: bytes.capacity(),
         }
+    }
+
+    /// # Safety
+    ///
+    /// Nobody freed it.
+    unsafe fn as_slice(&self) -> &[u8] {
+        if self.ptr.is_null() {
+            return &[];
+        }
+        // SAFETY: the parts of a vector, which the caller says is still one.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 
@@ -121,6 +136,164 @@ pub struct Waking {
     drop: extern "C" fn(*const c_void),
 }
 
+/// What a call asks the app while it runs ([`App::ask`]): about a value of
+/// its host, or about the app. The numbers stay. One the app does not know is
+/// an error, which the call throws: a library that can do without the answer
+/// looks at [`App`]'s version first.
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u32)]
+enum Question {
+    /// Argument `len` of the call, borrowed: a value.
+    Arg,
+    /// The value's place in [`KINDS`].
+    Kind,
+    Bool,
+    Number,
+    String,
+    Bytes,
+    Date,
+    /// The length of an array.
+    Len,
+    /// Item `len` of an array, owned: a value.
+    Index,
+    /// The field named by the text, owned: a value.
+    Field,
+    /// The names of the fields: an encoded array.
+    Keys,
+    /// As `JSON.stringify` sees it: encoded.
+    Json,
+    /// The text errors show for it.
+    Describe,
+    /// Lets an owned value go.
+    Free,
+    /// The app's directories as [`AppDirs`] has them, and its log file:
+    /// paths, or nothing. Of the calling thread's engine, and no value's.
+    DataDir,
+    CacheDir,
+    LogFile,
+    /// The nanoseconds a manual clock of the calling thread's engine moved (a
+    /// test's), and its milliseconds since the Unix epoch; nothing on the
+    /// system's.
+    ClockElapsed,
+    ClockUnix,
+}
+
+const QUESTIONS: [Question; 19] = [
+    Question::Arg,
+    Question::Kind,
+    Question::Bool,
+    Question::Number,
+    Question::String,
+    Question::Bytes,
+    Question::Date,
+    Question::Len,
+    Question::Index,
+    Question::Field,
+    Question::Keys,
+    Question::Json,
+    Question::Describe,
+    Question::Free,
+    Question::DataDir,
+    Question::CacheDir,
+    Question::LogFile,
+    Question::ClockElapsed,
+    Question::ClockUnix,
+];
+
+/// How [`Question::Kind`] says a kind: one a library does not know is
+/// [`JsKind::Other`] to it.
+const KINDS: [JsKind; 9] = [
+    JsKind::Undefined,
+    JsKind::Null,
+    JsKind::Bool,
+    JsKind::Number,
+    JsKind::String,
+    JsKind::Array,
+    JsKind::Function,
+    JsKind::Object,
+    JsKind::Other,
+];
+
+/// The app's answer to a [`Question`]: [`VALUE`] with what the question says
+/// (a boolean is a number, a text or a path the bytes), [`NOTHING`], or
+/// [`ERROR`] with its text.
+#[repr(C)]
+pub struct Told {
+    kind: u32,
+    number: f64,
+    value: JsRaw,
+    buffer: Buffer,
+}
+
+/// The value is none of what was asked for.
+const NOTHING: u32 = 4;
+
+impl Told {
+    const NOTHING: Told = Told {
+        kind: NOTHING,
+        number: 0.0,
+        value: JsRaw([0; 2]),
+        buffer: Buffer::EMPTY,
+    };
+
+    fn number(number: f64) -> Told {
+        Told {
+            kind: VALUE,
+            number,
+            ..Told::NOTHING
+        }
+    }
+
+    fn value(value: JsRaw) -> Told {
+        Told {
+            kind: VALUE,
+            value,
+            ..Told::NOTHING
+        }
+    }
+
+    fn bytes(bytes: Vec<u8>) -> Told {
+        Told {
+            kind: VALUE,
+            buffer: Buffer::of(bytes),
+            ..Told::NOTHING
+        }
+    }
+}
+
+/// What the app gives the entry of a library, for as long as the process
+/// runs. Its first two fields stay as they are in every version, and a later
+/// one only adds to the end, so a library finds what it was made with.
+#[repr(C)]
+pub struct App {
+    /// The latest version this nsh knows.
+    abi: u32,
+    /// The size of the table, in bytes.
+    size: u32,
+    /// Answers [`Question`] `question` about `value` of `host`, the one of
+    /// the call that asks (null for a question about the app). `text` and
+    /// `len` are the question's.
+    ask: extern "C" fn(
+        host: *const c_void,
+        question: u32,
+        value: JsRaw,
+        text: *const u8,
+        len: usize,
+    ) -> Told,
+    /// Frees the buffer of an answer.
+    free: extern "C" fn(buffer: Buffer),
+    /// Logs a line at `level` (1 an error, 5 a trace), from any thread. At 0
+    /// it is a panic, which no filter drops: for the app's log file, as the
+    /// library has printed it.
+    log: extern "C" fn(
+        level: u32,
+        target: *const u8,
+        target_len: usize,
+        text: *const u8,
+        len: usize,
+    ),
+}
+
 /// What the entry of a library returns, for as long as the process runs.
 ///
 /// The first two fields stay as they are in every version; what follows
@@ -133,11 +306,12 @@ pub struct Library {
     size: u32,
     /// The nshm: its module's specifier, crate and functions, encoded.
     describe: extern "C" fn() -> Buffer,
-    /// Calls function `function` (its place in the description) with its
-    /// arguments, an encoded array.
-    call: extern "C" fn(function: u32, args: *const u8, len: usize) -> Answer,
+    /// Calls function `function` (its place in the description), which asks
+    /// `host` for its arguments until it returns. `log` is the most detailed
+    /// level the app logs (0: none).
+    call: extern "C" fn(function: u32, host: *const c_void, log: u32) -> Answer,
     /// Polls a task; one that answered is dropped all the same.
-    poll: extern "C" fn(task: *mut c_void, waking: Waking) -> Answer,
+    poll: extern "C" fn(task: *mut c_void, waking: Waking, log: u32) -> Answer,
     /// Drops a task, finished or not.
     drop_task: extern "C" fn(task: *mut c_void),
     /// Frees a buffer of an answer or the description.
@@ -145,11 +319,11 @@ pub struct Library {
 }
 
 /// The C function a library exports.
-pub type Entry = unsafe extern "C" fn() -> *const Library;
+pub type Entry = unsafe extern "C" fn(app: *const App) -> *const Library;
 
 // --- Values ---------------------------------------------------------------------
 
-/// A value as it crosses: what JS data is, apart from its VM.
+/// A value as it crosses to the app: what JS data is, apart from its VM.
 ///
 /// Encoded as a tag byte, then: a number or a date as 8 bytes, a string or
 /// bytes as their length (4 bytes) and themselves, an array as its length
@@ -168,12 +342,7 @@ enum Node {
     Date(f64),
     Array(Vec<Rc<Node>>),
     Object(Vec<(String, Rc<Node>)>),
-    /// A value that is no data (a function, an instance of a class), by the
-    /// text errors show for it.
-    Opaque(JsKind, String),
 }
-
-const OPAQUE: [JsKind; 3] = [JsKind::Function, JsKind::Object, JsKind::Other];
 
 impl Node {
     fn text(text: &str) -> Rc<Node> {
@@ -208,9 +377,7 @@ impl Node {
 
     fn to_json(&self) -> JsonValue {
         match self {
-            Node::Undefined | Node::Null | Node::Opaque(JsKind::Function | JsKind::Other, _) => {
-                JsonValue::Null
-            }
+            Node::Undefined | Node::Null => JsonValue::Null,
             Node::Bool(b) => JsonValue::Bool(*b),
             // As the app's host reads one.
             Node::Number(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => JsonValue::from(*n as i64),
@@ -225,19 +392,14 @@ impl Node {
                     .map(|(i, b)| (i.to_string(), JsonValue::from(*b)))
                     .collect(),
             ),
-            Node::Date(_) | Node::Opaque(..) => JsonValue::Object(Default::default()),
+            Node::Date(_) => JsonValue::Object(Default::default()),
             Node::Array(items) => {
                 JsonValue::Array(items.iter().map(|item| item.to_json()).collect())
             }
             Node::Object(fields) => JsonValue::Object(
                 fields
                     .iter()
-                    .filter(|(_, value)| {
-                        !matches!(
-                            **value,
-                            Node::Undefined | Node::Opaque(JsKind::Function | JsKind::Other, _)
-                        )
-                    })
+                    .filter(|(_, value)| **value != Node::Undefined)
                     .map(|(key, value)| (key.clone(), value.to_json()))
                     .collect(),
             ),
@@ -299,11 +461,6 @@ impl Writer {
         self.0.extend_from_slice(key.as_bytes());
     }
 
-    fn opaque(&mut self, kind: JsKind, text: &str) {
-        let at = OPAQUE.iter().position(|k| *k == kind).unwrap_or(1);
-        self.bytes(10 + at as u8, text.as_bytes());
-    }
-
     fn node(&mut self, node: &Node) {
         match node {
             Node::Undefined => self.0.push(0),
@@ -327,61 +484,9 @@ impl Writer {
                     self.node(value);
                 }
             }
-            Node::Opaque(kind, text) => self.opaque(*kind, text),
         }
-    }
-
-    /// Value `v` of `host`, read as the library's conversions may.
-    fn value(&mut self, host: &dyn JsHost, v: JsRaw, depth: usize) -> Result<(), PropError> {
-        if depth > MAX_DEPTH {
-            return Err(PropError(format!(
-                "nested more than {MAX_DEPTH} levels deep"
-            )));
-        }
-        match host.kind(v) {
-            JsKind::Undefined => self.0.push(0),
-            JsKind::Null => self.0.push(1),
-            JsKind::Bool => self.0.push(2 + u8::from(host.bool(v) == Some(true))),
-            JsKind::Number => self.number(4, host.number(v).unwrap_or(f64::NAN)),
-            JsKind::String => self.bytes(5, host.string(v).unwrap_or_default().as_bytes()),
-            JsKind::Array => {
-                let len = host.len(v)?.unwrap_or(0);
-                self.list(8, len);
-                for i in 0..len {
-                    let item = JsOwned::new(host, host.index(v, i)?);
-                    self.value(host, item.get().raw(), depth + 1)?;
-                }
-            }
-            JsKind::Object => {
-                if let Some(bytes) = host.bytes(v) {
-                    self.bytes(6, &bytes);
-                    return Ok(());
-                }
-                if let Some(millis) = host.date(v) {
-                    self.number(7, millis);
-                    return Ok(());
-                }
-                let shown = host.describe(v);
-                if host.class(v) != Some(JsClass::Object) || shown != PLAIN {
-                    self.opaque(JsKind::Object, &shown);
-                    return Ok(());
-                }
-                let keys = host.keys(v)?;
-                self.list(9, keys.len());
-                for key in keys {
-                    let field = JsOwned::new(host, host.field(v, &key)?);
-                    self.key(&key);
-                    self.value(host, field.get().raw(), depth + 1)?;
-                }
-            }
-            kind @ (JsKind::Function | JsKind::Other) => self.opaque(kind, &host.describe(v)),
-        }
-        Ok(())
     }
 }
-
-/// How the app's host shows a plain object.
-const PLAIN: &str = "an object";
 
 fn encode(node: &Node) -> Vec<u8> {
     let mut out = Writer::default();
@@ -439,7 +544,9 @@ impl<'a> Reader<'a> {
 
     fn node(&mut self, depth: usize) -> Result<Rc<Node>, PropError> {
         if depth > MAX_DEPTH {
-            return Err(malformed());
+            return Err(PropError(format!(
+                "a prebuilt nshm gives no value nested more than {MAX_DEPTH} levels deep"
+            )));
         }
         Ok(Rc::new(match self.tag()? {
             0 => Node::Undefined,
@@ -460,7 +567,6 @@ impl<'a> Reader<'a> {
                 let fields = (0..len).map(|_| Ok((self.str()?.to_owned(), self.node(depth + 1)?)));
                 Node::Object(fields.collect::<Result<_, PropError>>()?)
             }
-            tag @ 10..=12 => Node::Opaque(OPAQUE[tag as usize - 10], self.str()?.to_owned()),
             _ => return Err(malformed()),
         }))
     }
@@ -468,7 +574,9 @@ impl<'a> Reader<'a> {
     /// The value as one of `host`'s, made as it is read.
     fn value<'h>(&mut self, host: &'h dyn JsHost, depth: usize) -> Result<JsOwned<'h>, PropError> {
         if depth > MAX_DEPTH {
-            return Err(malformed());
+            return Err(PropError(format!(
+                "a prebuilt nshm gives no value nested more than {MAX_DEPTH} levels deep"
+            )));
         }
         let raw = match self.tag()? {
             0 => host.undefined(),
@@ -578,38 +686,39 @@ fn name(text: &str) -> &'static str {
 
 // --- In the library ---------------------------------------------------------------
 
-/// This `nsh-core` is a library's own copy, with no app around it.
-#[cfg(not(test))]
-static IN_LIBRARY: AtomicBool = AtomicBool::new(false);
-
-// The tests of this crate play both sides in one process: a library is the
-// thread that calls it, and the other tests are none.
-#[cfg(test)]
-thread_local! {
-    static IN_LIBRARY: AtomicBool = const { AtomicBool::new(false) };
+crate::pooled_thread_local! {
+    /// Whether the app is calling this copy of `nsh-core`, a library's, on
+    /// this thread: where code built from source would find the app.
+    static CALLED: Cell<bool> = const { Cell::new(false) };
 }
 
-fn in_library<R>(f: impl FnOnce(&AtomicBool) -> R) -> R {
-    #[cfg(not(test))]
-    return f(&IN_LIBRARY);
-    #[cfg(test)]
-    IN_LIBRARY.with(f)
+/// Says [`CALLED`] until it drops.
+struct Called(bool);
+
+impl Called {
+    fn enter() -> Called {
+        Called(CALLED.with(|called| called.replace(true)))
+    }
 }
 
-/// Why Rust code finds no app where it asks for one, when this is a
-/// library's copy of `nsh-core`.
-pub(crate) fn no_app() -> Option<&'static str> {
-    in_library(|there| there.load(Ordering::Relaxed)).then_some(
-        "this function asks the running app for something (a dialog, the clipboard, a signal, a \
-         timer), which a prebuilt nshm cannot: the app has to build the nshm from source",
-    )
+impl Drop for Called {
+    fn drop(&mut self) {
+        CALLED.with(|called| called.set(self.0));
+    }
 }
 
-/// Panics in a library's copy of `nsh-core`, where the answer "no app" would
-/// be read as "nothing limits this" ([`super::access`]): the call throws.
+const NO_APP: &str = "this function asks the running app for something (a dialog, the clipboard, \
+                      a signal, a timer), which a prebuilt nshm cannot: the app has to build the \
+                      nshm from source";
+
+/// Panics in a call of a library, where the answer "no app" would be read as
+/// "nothing limits this" ([`super::access`]): the call throws. On a thread
+/// the library started there is no app from source either.
 pub(crate) fn refuse_without_app() {
-    if let Some(why) = no_app() {
-        panic!("{why}");
+    // A value dropped while the call unwinds: it throws already, and a second
+    // panic would end the process.
+    if CALLED.with(Cell::get) && !std::thread::panicking() {
+        panic!("{NO_APP}");
     }
 }
 
@@ -622,6 +731,235 @@ pub(crate) fn of_app<T>(found: Option<T>) -> Option<T> {
     found
 }
 
+/// The app's table, in a library.
+static APP: OnceLock<&App> = OnceLock::new();
+
+/// An answer of the app, whose buffer goes back with it.
+struct Reply(&'static App, Told);
+
+impl Reply {
+    fn to(
+        app: &'static App,
+        host: *const c_void,
+        question: Question,
+        value: JsRaw,
+        text: &str,
+        len: usize,
+    ) -> Reply {
+        Reply(
+            app,
+            (app.ask)(host, question as u32, value, text.as_ptr(), len),
+        )
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the app's buffer, which lives until `free`.
+        unsafe { self.1.buffer.as_slice() }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(self.bytes()).into_owned()
+    }
+
+    /// Itself, or the error it is.
+    fn checked(self) -> Result<Reply, PropError> {
+        match self.1.kind {
+            ERROR => Err(PropError(self.text())),
+            _ => Ok(self),
+        }
+    }
+
+    /// Itself, unless it is nothing. An error that the caller cannot pass on
+    /// is no "nothing": the call throws it.
+    fn some(self) -> Option<Reply> {
+        match self.1.kind {
+            VALUE => Some(self),
+            NOTHING => None,
+            _ => panic!("{}", self.text()),
+        }
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        let buffer = std::mem::replace(&mut self.1.buffer, Buffer::EMPTY);
+        if !buffer.ptr.is_null() {
+            (self.0.free)(buffer);
+        }
+    }
+}
+
+/// What the app answers to `question` about itself; nothing where this is no
+/// library.
+fn of_this_app(question: Question) -> Option<Reply> {
+    let app = APP.get()?;
+    Reply::to(app, std::ptr::null(), question, JsRaw([0; 2]), "", 0).some()
+}
+
+fn path_of_app(question: Question) -> Option<PathBuf> {
+    Some(path_of(of_this_app(question)?.bytes()))
+}
+
+/// How far the manual clock of the engine that calls moved ([`crate::time`]);
+/// `None` on the system's, and in what is no call of a library.
+pub(crate) fn clock_elapsed() -> Option<Duration> {
+    let called = CALLED.with(Cell::get);
+    let reply = called.then(|| of_this_app(Question::ClockElapsed))??;
+    Some(Duration::from_nanos(reply.1.number as u64))
+}
+
+/// [`crate::time::now`] without a clock of this thread's own. A manual one's
+/// instants count from one of the library's: they compare with each other.
+#[inline(never)]
+pub(crate) fn now() -> Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    match clock_elapsed() {
+        Some(elapsed) => *ORIGIN.get_or_init(Instant::now) + elapsed,
+        None => Instant::now(),
+    }
+}
+
+/// [`crate::time::unix_ms`] on a manual clock, as [`clock_elapsed`].
+pub(crate) fn unix_ms() -> Option<f64> {
+    let called = CALLED.with(Cell::get);
+    let reply = called.then(|| of_this_app(Question::ClockUnix))??;
+    Some(reply.1.number)
+}
+
+#[cfg(unix)]
+fn path_of(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::OsStr::from_bytes(bytes).into()
+}
+
+#[cfg(unix)]
+fn bytes_of(path: PathBuf) -> Vec<u8> {
+    use std::os::unix::ffi::OsStringExt as _;
+    path.into_os_string().into_vec()
+}
+
+#[cfg(not(unix))]
+fn path_of(bytes: &[u8]) -> PathBuf {
+    String::from_utf8_lossy(bytes).into_owned().into()
+}
+
+#[cfg(not(unix))]
+fn bytes_of(path: PathBuf) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
+}
+
+/// The app's log file ([`super::log_file`]), for a library.
+pub(crate) fn log_file() -> Option<PathBuf> {
+    path_of_app(Question::LogFile)
+}
+
+/// In the context a call of a library has: only part of the app's.
+struct PartOfApp;
+
+/// The engine's context in a call of a library: what crosses of the app's.
+pub(crate) fn context() -> Option<EngineContext> {
+    CALLED.with(Cell::get).then(|| {
+        let dirs = AppDirs {
+            data_dir: path_of_app(Question::DataDir),
+            cache_dir: path_of_app(Question::CacheDir),
+        };
+        EngineContext::default().with(dirs).with(PartOfApp)
+    })
+}
+
+/// A `T` the thread's `current` context has not: in a call of a library,
+/// what crosses of the app's, and a refusal for the rest, as in the work a
+/// call gives to `blocking`.
+#[cold]
+pub(crate) fn missing_context<T: Send + Sync + 'static>(
+    current: Option<EngineContext>,
+) -> Option<Arc<T>> {
+    let called = context();
+    let partial = current.is_some_and(|context| context.get::<PartOfApp>().is_some());
+    let found = called.as_ref().and_then(EngineContext::get::<T>);
+    if found.is_none() && (called.is_some() || partial) && !std::thread::panicking() {
+        panic!("{NO_APP}");
+    }
+    found
+}
+
+/// The runtime of a library's own, made by its first `async` call: tokio's
+/// timers, IO and `spawn` find it there as they find the app's from source.
+#[cfg(not(target_arch = "wasm32"))]
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            // As many as the app's tasks have.
+            .worker_threads(2)
+            .thread_name("nshm-tasks")
+            .enable_all()
+            .build()
+            .expect("the runtime of the nshm's async functions starts")
+    })
+}
+
+/// The `log` facade of a library: its lines are the app's. Which levels go
+/// there is the app's, told with each call.
+struct AppLog;
+
+impl log::Log for AppLog {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if let Some(app) = APP.get() {
+            let (target, text) = (record.target(), record.args().to_string());
+            let level = record.level() as u32;
+            (app.log)(
+                level,
+                target.as_ptr(),
+                target.len(),
+                text.as_ptr(),
+                text.len(),
+            );
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Whether `app` is the one of this copy of `nsh-core`, as in its own tests:
+/// then the library's `log` is the app's.
+fn is_this(app: &'static App) -> bool {
+    std::ptr::eq(app, &THIS_APP)
+}
+
+fn set_log_level(level: u32) {
+    if APP.get().is_none_or(|app| is_this(app)) {
+        return;
+    }
+    let level = log::LevelFilter::iter().nth(level as usize);
+    log::set_max_level(level.unwrap_or(log::LevelFilter::Trace));
+}
+
+/// Has a library's `log` and its panics reach the app's log, as the library
+/// has a copy of `log` and of the standard library to itself.
+fn pass_on_logs() {
+    if log::set_logger(&AppLog).is_err() {
+        return;
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        let Some(app) = APP.get() else { return };
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let mut text = format!("thread '{name}' {info}");
+        let backtrace = Backtrace::capture();
+        if backtrace.status() == BacktraceStatus::Captured {
+            text.push_str(&format!("\nstack backtrace:\n{backtrace}"));
+        }
+        (app.log)(0, text.as_ptr(), 0, text.as_ptr(), text.len());
+    }));
+}
+
 struct Served {
     functions: Vec<FunctionCall>,
     description: Vec<u8>,
@@ -630,8 +968,12 @@ struct Served {
 static SERVED: OnceLock<Served> = OnceLock::new();
 
 /// The table of the nshm whose set `make` makes: what the entry of its
-/// library returns.
-pub fn library(make: fn() -> Registry) -> *const Library {
+/// library returns to the app whose table is `app`.
+///
+/// # Safety
+///
+/// `app` is what [`registry`] calls an entry with.
+pub unsafe fn library(app: *const App, make: fn() -> Registry) -> *const Library {
     static LIBRARY: Library = Library {
         abi: ABI,
         size: size_of::<Library>() as u32,
@@ -641,8 +983,19 @@ pub fn library(make: fn() -> Registry) -> *const Library {
         drop_task,
         free,
     };
-    in_library(|there| there.store(true, Ordering::Relaxed));
+    // SAFETY: a table starts with its size in every version.
+    if (unsafe { (*app).size } as usize) < size_of::<App>() {
+        // An earlier nsh: it refuses the version of this table.
+        return &LIBRARY;
+    }
+    // SAFETY: a table with all this library knows of, kept while the process
+    // runs.
+    let app: &'static App = unsafe { &*app };
+    if APP.set(app).is_ok() && !is_this(app) {
+        pass_on_logs();
+    }
     let served = catch_unwind(|| {
+        let _called = Called::enter();
         SERVED.get_or_init(|| serve(&make()));
     });
     if served.is_err() {
@@ -731,17 +1084,12 @@ enum Running {
     Done,
 }
 
-extern "C" fn call(function: u32, args: *const u8, len: usize) -> Answer {
-    // SAFETY: the app passes the bytes of the arguments, which live until
-    // the call returns.
-    let args = unsafe { std::slice::from_raw_parts(args, len) };
+extern "C" fn call(function: u32, host: *const c_void, log: u32) -> Answer {
+    set_log_level(log);
+    let _called = Called::enter();
     let called = catch_unwind(AssertUnwindSafe(|| {
-        let args = match decode(args).map(Rc::unwrap_or_clone) {
-            Ok(Node::Array(args)) => args,
-            _ => return Err(Thrown::from("the arguments of the call do not read")),
-        };
         let host = LibraryHost {
-            args,
+            app: APP.get().map(|app| (*app, host)),
             ..LibraryHost::default()
         };
         let function = SERVED
@@ -792,50 +1140,60 @@ impl Drop for AppWaker {
     }
 }
 
-extern "C" fn poll(task: *mut c_void, waking: Waking) -> Answer {
+extern "C" fn poll(task: *mut c_void, waking: Waking, log: u32) -> Answer {
+    set_log_level(log);
+    let _called = Called::enter();
     let waker = Waker::from(Arc::new(AppWaker(waking)));
     // SAFETY: a task `call` made, which the app polls from one thread until
     // it drops it.
     let task = unsafe { &mut *task.cast::<Running>() };
     let polled = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _runtime = runtime().enter();
         if let Running::Start(_) = task
             && let Running::Start(start) = std::mem::replace(task, Running::Done)
         {
             *task = Running::Future(start());
         }
         let Running::Future(future) = task else {
-            return Some(Err("the task ended already".into()));
+            return Answer::of(Err("the task ended already".into()));
         };
         let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&waker)) else {
-            return None;
+            return Answer::PENDING;
         };
         *task = Running::Done;
         let host = LibraryHost::default();
-        Some(result.and_then(|value| Ok(host.node_of(value.to_js_value(&host)?.into_raw()))))
+        let value = |value: Box<dyn ToJs>| Ok(host.node_of(value.to_js_value(&host)?.into_raw()));
+        Answer::of(result.and_then(value))
     }));
-    match polled {
-        Ok(None) => Answer::PENDING,
-        Ok(Some(result)) => Answer::of(result),
-        Err(payload) => Answer::of(Err(panic_message(payload).into())),
-    }
+    polled.unwrap_or_else(|payload| Answer::of(Err(panic_message(payload).into())))
 }
 
 extern "C" fn drop_task(task: *mut c_void) {
     // SAFETY: a task `call` made, dropped once.
     let task = unsafe { Box::from_raw(task.cast::<Running>()) };
+    let _called = Called::enter();
     // The drop of what the author's code holds may panic.
     let _ = catch_unwind(AssertUnwindSafe(|| drop(task)));
 }
 
-/// The JS host the library's functions convert with: its values are
-/// [`Node`]s, which live as long as the call.
+/// The JS host the library's functions convert with: the values of the app's
+/// it reads, by asking the app, and those it makes, as [`Node`]s. Both live as
+/// long as the call.
 #[derive(Default)]
 struct LibraryHost {
-    values: RefCell<Vec<Rc<Node>>>,
-    args: Vec<Rc<Node>>,
-    /// Where the field after the one last read is: an object is mostly read
-    /// in its own order, a map of many keys always.
-    next_field: Cell<usize>,
+    values: RefCell<Vec<Held>>,
+    /// The app and its host of the call; none to convert a task's result.
+    app: Option<(&'static App, *const c_void)>,
+    /// How many of `values` are arguments: of a call without an app.
+    #[cfg(test)]
+    args: usize,
+}
+
+#[derive(Clone)]
+enum Held {
+    Made(Rc<Node>),
+    App(JsRaw),
 }
 
 fn cannot(what: &str) -> PropError {
@@ -843,135 +1201,219 @@ fn cannot(what: &str) -> PropError {
 }
 
 impl LibraryHost {
-    fn put(&self, node: Rc<Node>) -> JsRaw {
+    fn hold(&self, value: Held) -> JsRaw {
         let mut values = self.values.borrow_mut();
-        values.push(node);
+        values.push(value);
         JsRaw([(values.len() - 1) as u64, 0])
     }
 
-    fn node_of(&self, v: JsRaw) -> Rc<Node> {
+    fn put(&self, node: Rc<Node>) -> JsRaw {
+        self.hold(Held::Made(node))
+    }
+
+    fn held(&self, v: JsRaw) -> Held {
         self.values.borrow()[v.0[0] as usize].clone()
+    }
+
+    fn node_of(&self, v: JsRaw) -> Rc<Node> {
+        made(self.held(v))
     }
 
     /// The node of a value given away: taken out, so that what is made of
     /// it holds the only reference and changes in place.
     fn taken(&self, v: JsRaw) -> Rc<Node> {
-        let gone = Rc::new(Node::Undefined);
-        std::mem::replace(&mut self.values.borrow_mut()[v.0[0] as usize], gone)
+        let gone = Held::Made(Rc::new(Node::Undefined));
+        let taken = std::mem::replace(&mut self.values.borrow_mut()[v.0[0] as usize], gone);
+        made(taken)
+    }
+
+    fn ask(&self, question: Question, v: JsRaw, text: &str, len: usize) -> Reply {
+        let (app, host) = self.app.expect("a value of the app's in its call");
+        Reply::to(app, host, question, v, text, len)
+    }
+
+    /// What `v` is as `question` asks: `own` of a value made here.
+    fn read<T>(
+        &self,
+        v: JsRaw,
+        question: Question,
+        own: impl FnOnce(&Node) -> Option<T>,
+        of: impl FnOnce(&Reply) -> T,
+    ) -> Option<T> {
+        match self.held(v) {
+            Held::Made(node) => own(&node),
+            Held::App(v) => self.ask(question, v, "", 0).some().map(|reply| of(&reply)),
+        }
+    }
+}
+
+fn made(held: Held) -> Rc<Node> {
+    match held {
+        Held::Made(node) => node,
+        Held::App(_) => panic!("an argument cannot be given back from a prebuilt nshm as it is"),
     }
 }
 
 impl JsHost for LibraryHost {
     fn kind(&self, v: JsRaw) -> JsKind {
-        match &*self.node_of(v) {
-            Node::Undefined => JsKind::Undefined,
-            Node::Null => JsKind::Null,
-            Node::Bool(_) => JsKind::Bool,
-            Node::Number(_) => JsKind::Number,
-            Node::String(_) => JsKind::String,
-            Node::Array(_) => JsKind::Array,
-            Node::Object(_) | Node::Bytes(_) | Node::Date(_) => JsKind::Object,
-            Node::Opaque(kind, _) => *kind,
-        }
+        let own = |node: &Node| {
+            Some(match node {
+                Node::Undefined => JsKind::Undefined,
+                Node::Null => JsKind::Null,
+                Node::Bool(_) => JsKind::Bool,
+                Node::Number(_) => JsKind::Number,
+                Node::String(_) => JsKind::String,
+                Node::Array(_) => JsKind::Array,
+                Node::Object(_) | Node::Bytes(_) | Node::Date(_) => JsKind::Object,
+            })
+        };
+        let of = |reply: &Reply| {
+            let kind = KINDS.get(reply.1.number as usize);
+            kind.copied().unwrap_or(JsKind::Other)
+        };
+        self.read(v, Question::Kind, own, of)
+            .unwrap_or(JsKind::Other)
     }
 
     fn bool(&self, v: JsRaw) -> Option<bool> {
-        match *self.node_of(v) {
-            Node::Bool(b) => Some(b),
+        let own = |node: &Node| match node {
+            Node::Bool(b) => Some(*b),
             _ => None,
-        }
+        };
+        self.read(v, Question::Bool, own, |reply| reply.1.number != 0.0)
     }
 
     fn number(&self, v: JsRaw) -> Option<f64> {
-        match *self.node_of(v) {
-            Node::Number(n) => Some(n),
+        let own = |node: &Node| match node {
+            Node::Number(n) => Some(*n),
             _ => None,
-        }
+        };
+        self.read(v, Question::Number, own, |reply| reply.1.number)
     }
 
     fn string(&self, v: JsRaw) -> Option<String> {
-        match &*self.node_of(v) {
+        let own = |node: &Node| match node {
             Node::String(s) => Some(s.clone()),
             _ => None,
-        }
+        };
+        self.read(v, Question::String, own, Reply::text)
     }
 
     fn bytes(&self, v: JsRaw) -> Option<Vec<u8>> {
-        match &*self.node_of(v) {
+        let own = |node: &Node| match node {
             Node::Bytes(bytes) => Some(bytes.clone()),
             _ => None,
-        }
-    }
-
-    fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError> {
-        Ok(match &*self.node_of(v) {
-            Node::Array(items) => Some(items.len()),
-            _ => None,
-        })
-    }
-
-    fn index(&self, v: JsRaw, i: usize) -> Result<JsRaw, PropError> {
-        let item = match &*self.node_of(v) {
-            Node::Array(items) => items.get(i).cloned(),
-            _ => None,
         };
-        Ok(item.map_or_else(|| self.undefined(), |item| self.put(item)))
-    }
-
-    fn field(&self, v: JsRaw, key: &str) -> Result<JsRaw, PropError> {
-        let node = self.node_of(v);
-        let Node::Object(fields) = &*node else {
-            return Ok(self.undefined());
-        };
-        let next = self.next_field.get();
-        let at = if fields.get(next).is_some_and(|(k, _)| k == key) {
-            Some(next)
-        } else {
-            // The last, as JS has it: `set_field` may have set one twice.
-            fields.iter().rposition(|(k, _)| k == key)
-        };
-        let Some(at) = at else {
-            return Ok(self.undefined());
-        };
-        self.next_field.set(at + 1);
-        Ok(self.put(fields[at].1.clone()))
-    }
-
-    fn keys(&self, v: JsRaw) -> Result<Vec<String>, PropError> {
-        Ok(match &*self.node_of(v) {
-            Node::Object(fields) => fields.iter().map(|(key, _)| key.clone()).collect(),
-            _ => Vec::new(),
-        })
+        self.read(v, Question::Bytes, own, |reply| reply.bytes().to_owned())
     }
 
     fn date(&self, v: JsRaw) -> Option<f64> {
-        match *self.node_of(v) {
-            Node::Date(millis) => Some(millis),
+        let own = |node: &Node| match node {
+            Node::Date(millis) => Some(*millis),
             _ => None,
+        };
+        self.read(v, Question::Date, own, |reply| reply.1.number)
+    }
+
+    fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError> {
+        match self.held(v) {
+            Held::Made(node) => Ok(match &*node {
+                Node::Array(items) => Some(items.len()),
+                _ => None,
+            }),
+            Held::App(v) => {
+                let reply = self.ask(Question::Len, v, "", 0).checked()?;
+                Ok(reply.some().map(|reply| reply.1.number as usize))
+            }
+        }
+    }
+
+    fn index(&self, v: JsRaw, i: usize) -> Result<JsRaw, PropError> {
+        match self.held(v) {
+            Held::Made(node) => {
+                let item = match &*node {
+                    Node::Array(items) => items.get(i).cloned(),
+                    _ => None,
+                };
+                Ok(item.map_or_else(|| self.undefined(), |item| self.put(item)))
+            }
+            Held::App(v) => {
+                let reply = self.ask(Question::Index, v, "", i).checked()?;
+                Ok(self.hold(Held::App(reply.1.value)))
+            }
+        }
+    }
+
+    fn field(&self, v: JsRaw, key: &str) -> Result<JsRaw, PropError> {
+        match self.held(v) {
+            Held::Made(node) => {
+                let field = match &*node {
+                    // The last, as JS has it: `set_field` may have set one
+                    // twice.
+                    Node::Object(fields) => fields.iter().rfind(|(k, _)| k == key),
+                    _ => None,
+                };
+                Ok(field.map_or_else(|| self.undefined(), |(_, field)| self.put(field.clone())))
+            }
+            Held::App(v) => {
+                let reply = self.ask(Question::Field, v, key, key.len()).checked()?;
+                Ok(self.hold(Held::App(reply.1.value)))
+            }
+        }
+    }
+
+    fn keys(&self, v: JsRaw) -> Result<Vec<String>, PropError> {
+        match self.held(v) {
+            Held::Made(node) => Ok(match &*node {
+                Node::Object(fields) => fields.iter().map(|(key, _)| key.clone()).collect(),
+                _ => Vec::new(),
+            }),
+            Held::App(v) => {
+                let reply = self.ask(Question::Keys, v, "", 0).checked()?;
+                let mut reader = Reader(reply.bytes());
+                if reader.tag()? != 8 {
+                    return Err(malformed());
+                }
+                let len = reader.count()?;
+                let key = |_| match reader.tag()? {
+                    5 => Ok(reader.str()?.to_owned()),
+                    _ => Err(malformed()),
+                };
+                (0..len).map(key).collect()
+            }
         }
     }
 
     fn to_json(&self, v: JsRaw) -> Result<JsonValue, PropError> {
-        Ok(self.node_of(v).to_json())
+        match self.held(v) {
+            Held::Made(node) => Ok(node.to_json()),
+            Held::App(v) => {
+                let reply = self.ask(Question::Json, v, "", 0).checked()?;
+                Ok(decode(reply.bytes())?.to_json())
+            }
+        }
     }
 
     /// As the app's host shows it.
     fn describe(&self, v: JsRaw) -> String {
-        match &*self.node_of(v) {
-            Node::Undefined => "undefined".to_owned(),
-            Node::Null => "null".to_owned(),
-            Node::Bool(b) => b.to_string(),
-            Node::Number(n) if *n == f64::INFINITY => "Infinity".to_owned(),
-            Node::Number(n) if *n == f64::NEG_INFINITY => "-Infinity".to_owned(),
-            Node::Number(n) => n.to_string(),
-            Node::String(s) => match s.char_indices().nth(40) {
-                Some((end, _)) => format!("{:?}", format!("{}…", &s[..end])),
-                None => format!("{s:?}"),
-            },
-            Node::Array(_) => "an array".to_owned(),
-            Node::Object(_) | Node::Bytes(_) | Node::Date(_) => PLAIN.to_owned(),
-            Node::Opaque(_, text) => text.clone(),
-        }
+        let own = |node: &Node| {
+            Some(match node {
+                Node::Undefined => "undefined".to_owned(),
+                Node::Null => "null".to_owned(),
+                Node::Bool(b) => b.to_string(),
+                Node::Number(n) if *n == f64::INFINITY => "Infinity".to_owned(),
+                Node::Number(n) if *n == f64::NEG_INFINITY => "-Infinity".to_owned(),
+                Node::Number(n) => n.to_string(),
+                Node::String(s) => match s.char_indices().nth(40) {
+                    Some((end, _)) => format!("{:?}", format!("{}…", &s[..end])),
+                    None => format!("{s:?}"),
+                },
+                Node::Array(_) => "an array".to_owned(),
+                Node::Object(_) | Node::Bytes(_) | Node::Date(_) => "an object".to_owned(),
+            })
+        };
+        self.read(v, Question::Describe, own, Reply::text)
+            .unwrap_or_default()
     }
 
     fn style(&self, _v: JsRaw) -> Result<crate::StylePatch, PropError> {
@@ -994,7 +1436,23 @@ impl JsHost for LibraryHost {
         None
     }
 
-    fn free(&self, _v: JsRaw) {}
+    fn free(&self, v: JsRaw) {
+        let held = {
+            let mut values = self.values.borrow_mut();
+            let at = v.0[0] as usize;
+            // Conversions free what they read last first: nothing grows with
+            // what an argument holds.
+            if at + 1 == values.len() {
+                values.pop()
+            } else {
+                let gone = Held::Made(Rc::new(Node::Undefined));
+                Some(std::mem::replace(&mut values[at], gone))
+            }
+        };
+        if let Some(Held::App(v)) = held {
+            self.ask(Question::Free, v, "", 0);
+        }
+    }
 
     fn undefined(&self) -> JsRaw {
         self.put(Rc::new(Node::Undefined))
@@ -1036,7 +1494,9 @@ impl JsHost for LibraryHost {
     fn set_field(&self, obj: JsRaw, key: &str, value: JsRaw) -> Result<(), PropError> {
         let value = self.taken(value);
         let mut values = self.values.borrow_mut();
-        if let Node::Object(fields) = Rc::make_mut(&mut values[obj.0[0] as usize]) {
+        if let Held::Made(object) = &mut values[obj.0[0] as usize]
+            && let Node::Object(fields) = Rc::make_mut(object)
+        {
             // One set again is there twice, and the app sets it twice too:
             // looking for it would read a large map over for each key.
             fields.push((key.to_owned(), value));
@@ -1053,8 +1513,15 @@ impl JsHost for LibraryHost {
     }
 
     fn arg(&self, i: usize) -> JsRaw {
-        match self.args.get(i) {
-            Some(arg) => self.put(arg.clone()),
+        #[cfg(test)]
+        if i < self.args {
+            return JsRaw([i as u64, 0]);
+        }
+        if self.app.is_none() {
+            return self.undefined();
+        }
+        match self.ask(Question::Arg, JsRaw([0; 2]), "", i).some() {
+            Some(reply) => self.hold(Held::App(reply.1.value)),
             None => self.undefined(),
         }
     }
@@ -1067,19 +1534,15 @@ impl JsHost for LibraryHost {
     // what a host without an app answers would grant everything, or drop the
     // work without a word.
     fn system(&self) -> super::System {
-        refuse_without_app();
-        super::System::default()
+        panic!("{NO_APP}");
     }
 
-    fn start_task(&self, task: TaskStart) {
-        refuse_without_app();
-        drop(task);
+    fn start_task(&self, _task: TaskStart) {
+        panic!("{NO_APP}");
     }
 
-    fn on_cleanup(&self, f: Box<dyn FnOnce()>) -> Box<dyn FnOnce()> {
-        refuse_without_app();
-        drop(f);
-        Box::new(|| {})
+    fn on_cleanup(&self, _f: Box<dyn FnOnce()>) -> Box<dyn FnOnce()> {
+        panic!("{NO_APP}");
     }
 
     fn construct(&self, _instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
@@ -1089,14 +1552,145 @@ impl JsHost for LibraryHost {
 
 // --- In the app --------------------------------------------------------------------
 
+/// The table libraries get.
+static THIS_APP: App = App {
+    abi: ABI,
+    size: size_of::<App>() as u32,
+    ask,
+    free,
+    log: log_line,
+};
+
+extern "C" fn ask(
+    host: *const c_void,
+    question: u32,
+    value: JsRaw,
+    text: *const u8,
+    len: usize,
+) -> Told {
+    let answered = catch_unwind(AssertUnwindSafe(|| {
+        let question = QUESTIONS.get(question as usize).copied();
+        let question = question.ok_or_else(|| {
+            PropError("a prebuilt nshm asks what this nsh does not know".to_owned())
+        })?;
+        if let Some(told) = about_app(question) {
+            return Ok(told.unwrap_or(Told::NOTHING));
+        }
+        // SAFETY: the host `call_library` passed, in whose call the library
+        // asks.
+        let host = unsafe { *host.cast::<&dyn JsHost>() };
+        // SAFETY: the name of a field, which lives until this returns.
+        let key = || unsafe { std::slice::from_raw_parts(text, len) };
+        about_value(host, question, value, key, len)
+    }));
+    let error = |text: String| Told {
+        kind: ERROR,
+        ..Told::bytes(text.into_bytes())
+    };
+    match answered {
+        Ok(Ok(told)) => told,
+        Ok(Err(refused)) => error(refused.0),
+        Err(payload) => error(panic_message(payload)),
+    }
+}
+
+/// The answer to a question about the app, which may be nothing; `None` for
+/// one about a value.
+fn about_app(question: Question) -> Option<Option<Told>> {
+    let dirs = super::engine_context::entered::<AppDirs>;
+    let path = |path: Option<PathBuf>| path.map(|path| Told::bytes(bytes_of(path)));
+    let clock = crate::time::entered_manual;
+    Some(match question {
+        Question::DataDir => path(dirs().and_then(|dirs| dirs.data_dir.clone())),
+        Question::CacheDir => path(dirs().and_then(|dirs| dirs.cache_dir.clone())),
+        Question::LogFile => path(crate::log_file::path().map(Into::into)),
+        Question::ClockElapsed => clock().map(|(moved, _)| Told::number(moved.as_nanos() as f64)),
+        Question::ClockUnix => clock().map(|(_, unix_ms)| Told::number(unix_ms)),
+        _ => return None,
+    })
+}
+
+fn about_value<'a>(
+    host: &dyn JsHost,
+    question: Question,
+    v: JsRaw,
+    key: impl FnOnce() -> &'a [u8],
+    at: usize,
+) -> Result<Told, PropError> {
+    let text = |text: String| Told::bytes(text.into_bytes());
+    let told = match question {
+        Question::Arg => Some(Told::value(host.arg(at))),
+        Question::Kind => {
+            let kind = host.kind(v);
+            let at = KINDS.iter().position(|k| *k == kind);
+            at.map(|at| Told::number(at as f64))
+        }
+        Question::Bool => host.bool(v).map(|b| Told::number(f64::from(b))),
+        Question::Number => host.number(v).map(Told::number),
+        Question::String => host.string(v).map(text),
+        Question::Bytes => host.bytes(v).map(Told::bytes),
+        Question::Date => host.date(v).map(Told::number),
+        Question::Len => host.len(v)?.map(|len| Told::number(len as f64)),
+        Question::Index => Some(Told::value(host.index(v, at)?)),
+        Question::Field => {
+            let key = std::str::from_utf8(key()).map_err(|_| malformed())?;
+            Some(Told::value(host.field(v, key)?))
+        }
+        Question::Keys => {
+            let keys = host.keys(v)?;
+            let mut out = Writer::default();
+            out.list(8, keys.len());
+            for key in keys {
+                out.bytes(5, key.as_bytes());
+            }
+            Some(Told::bytes(out.0))
+        }
+        Question::Json => Some(Told::bytes(encode(&node_of_json(&host.to_json(v)?)))),
+        Question::Describe => Some(text(host.describe(v))),
+        Question::Free => {
+            host.free(v);
+            None
+        }
+        // About no value: `about_app`'s.
+        _ => None,
+    };
+    Ok(told.unwrap_or(Told::NOTHING))
+}
+
+extern "C" fn log_line(
+    level: u32,
+    target: *const u8,
+    target_len: usize,
+    text: *const u8,
+    len: usize,
+) {
+    // SAFETY: two texts of the library's, which live until this returns.
+    let (target, text) = unsafe {
+        (
+            std::slice::from_raw_parts(target, target_len),
+            std::slice::from_raw_parts(text, len),
+        )
+    };
+    let (target, text) = (
+        String::from_utf8_lossy(target),
+        String::from_utf8_lossy(text),
+    );
+    // A logger that panics must not unwind into the library.
+    let _ = catch_unwind(|| {
+        if level == 0 {
+            return crate::log_file::write_panic(&text);
+        }
+        let level = log::Level::iter().nth(level as usize - 1);
+        log::log!(target: &target, level.unwrap_or(log::Level::Trace), "{text}");
+    });
+}
+
 /// A function of a library, for the glue to call as it calls one of the
 /// app's own ([`FunctionCall::Library`]).
 pub struct LibraryFunction {
     library: &'static Library,
     /// Its place in the description.
     index: u32,
-    /// How many arguments it takes.
-    params: usize,
     /// It gives a promise.
     is_async: bool,
     /// [`call_library`], by a pointer: a runner linked without a library has
@@ -1131,12 +1725,8 @@ impl LibraryFunction {
 }
 
 fn call_library(f: &LibraryFunction, host: &dyn JsHost) -> Result<LibraryAnswer, Thrown> {
-    let mut args = Writer::default();
-    args.list(8, f.params);
-    for i in 0..f.params {
-        args.value(host, host.arg(i), 0)?;
-    }
-    let answer = (f.library.call)(f.index, args.0.as_ptr(), args.0.len());
+    let host_of_call = std::ptr::from_ref(&host).cast();
+    let answer = (f.library.call)(f.index, host_of_call, log::max_level() as u32);
     if answer.kind == TASK {
         let task = LibraryTask {
             library: f.library,
@@ -1172,11 +1762,8 @@ impl Bytes {
     }
 
     fn as_slice(&self) -> &[u8] {
-        if self.buffer.ptr.is_null() {
-            return &[];
-        }
         // SAFETY: the library's buffer, which lives until `free`.
-        unsafe { std::slice::from_raw_parts(self.buffer.ptr, self.buffer.len) }
+        unsafe { self.buffer.as_slice() }
     }
 }
 
@@ -1222,7 +1809,7 @@ impl Future for LibraryTask {
             wake,
             drop: drop_waker,
         };
-        let answer = (self.library.poll)(self.task, waking);
+        let answer = (self.library.poll)(self.task, waking, log::max_level() as u32);
         if answer.kind == PENDING {
             return Poll::Pending;
         }
@@ -1245,7 +1832,7 @@ impl Drop for LibraryTask {
 /// process runs.
 pub unsafe fn registry(entry: Entry) -> Result<Registry, String> {
     // SAFETY: the caller's word.
-    let table = unsafe { entry() };
+    let table = unsafe { entry(&THIS_APP) };
     if table.is_null() {
         return Err("it did not start: its `#[native_module]` function panicked".to_owned());
     }
@@ -1303,7 +1890,6 @@ fn module_of(library: &'static Library, module: &Node, index: &mut u32) -> Modul
             call: FunctionCall::Library(Box::leak(Box::new(LibraryFunction {
                 library,
                 index: *index,
-                params,
                 is_async,
                 call: call_library,
             }))),

@@ -2023,4 +2023,4 @@ impl<T: 'static> IntoReactive<Option<T>> for Option<T> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

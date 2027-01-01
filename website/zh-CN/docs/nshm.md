@@ -1084,8 +1084,14 @@ nsh package --target macos
 | 接收回调或 `ModuleCx` 的函数 | 应用里的值传不进库。 |
 | 文件（`assets!`）和 `[package.metadata.nsh]` 中的 macOS 配置 | 应用打包时会缺少它们。 |
 | 不属于 macOS 的动态库 | 用户的机器上没有。 |
+| 它依赖的另一个 Rust nshm | 库里会有一份它的副本，状态与应用里的不相通。 |
 
-库带着自己的一份 NSH 核心，外面没有应用。库里的代码如果向应用要东西，例如 `access()`、`fetch`、剪贴板、signal 或 `sleep`，调用就会失败，并在 TSX 中抛出说明原因的错误。
+库带着自己的一份 NSH 核心，用到的每个 crate 也各有一份：
+
+- **应用的目录和日志照常可用**：`nsh_core::data_dir()`、`nsh_core::cache_dir()` 和 `log` 的宏。
+- **`async` 代码也照常可用**：`background`、`blocking`，以及 tokio 的定时器、IO 和 `spawn`。它们运行在库自己的 tokio runtime 上。
+- **向应用要其他东西会失败**：`access()`、`fetch`、`timer`、剪贴板或 signal。调用会在 TSX 中抛出说明原因的错误。
+- **两个库都用到的 crate 有两份**。一份里的 `static` 值与另一份无关。
 
 ### 构建脚本
 

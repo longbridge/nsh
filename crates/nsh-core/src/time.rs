@@ -29,7 +29,7 @@ pub use self::wasm::Instant;
 pub fn now() -> Instant {
     CURRENT.with(|current| match &*current.borrow() {
         Some(clock) => clock.now(),
-        None => Instant::now(),
+        None => crate::element::prebuilt::now(),
     })
 }
 
@@ -38,21 +38,40 @@ pub fn now() -> Instant {
 pub fn unix_ms() -> f64 {
     CURRENT.with(|current| match &*current.borrow() {
         Some(clock) => clock.unix_ms(),
-        None => system_unix_ms(),
+        None => crate::element::prebuilt::unix_ms().unwrap_or_else(system_unix_ms),
     })
 }
 
 /// Whether the current thread's clock is manual: time moves only when it
 /// is told to.
 pub fn manual() -> bool {
-    CURRENT.with(|current| current.borrow().as_ref().is_some_and(Clock::is_manual))
+    CURRENT.with(|current| match &*current.borrow() {
+        Some(clock) => clock.is_manual(),
+        None => crate::element::prebuilt::clock_elapsed().is_some(),
+    })
 }
 
 /// The current thread's clock ([`Clock::enter`]), else the system's: for
 /// what keeps reading an engine's time outside its calls (a browser realm's
 /// `Date` between pumps).
 pub fn current() -> Clock {
-    CURRENT.with(|current| current.borrow().clone().unwrap_or_default())
+    CURRENT.with(|current| {
+        current.borrow().clone().unwrap_or_else(|| {
+            // A manual clock stays in the app: it moves after the call.
+            if crate::element::prebuilt::clock_elapsed().is_some() {
+                crate::element::prebuilt::refuse_without_app();
+            }
+            Clock::default()
+        })
+    })
+}
+
+/// How far the manual clock entered on this thread moved, and its wall time
+/// ([`unix_ms`]); `None` on the system's. What a prebuilt library asks.
+pub(crate) fn entered_manual() -> Option<(Duration, f64)> {
+    let clock = CURRENT.with(|current| current.borrow().clone())?;
+    let elapsed = clock.manual_state()?.elapsed;
+    Some((elapsed, clock.unix_ms()))
 }
 
 /// A display frame's time at 60 Hz: what a manual clock that moves with

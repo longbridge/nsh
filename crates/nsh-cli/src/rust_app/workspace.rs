@@ -102,7 +102,7 @@ const RUST_MEMBERS: [&str; 8] = [
 ];
 
 /// The generated crate of an nshm's prebuilt library.
-const LIBRARY: &str = "nsh_nshm_library";
+pub(crate) const LIBRARY: &str = "nsh_nshm_library";
 
 impl RustApp {
     /// The generated workspace.
@@ -501,8 +501,11 @@ incremental = false
             &format!(
                 "//! The prebuilt library of {}, for `nsh`.\n\n\
                  #[unsafe(export_name = {entry:?})]\n\
-                 pub extern \"C\" fn entry() -> *const nsh_core::element::prebuilt::Library {{\n    \
-                 nsh_core::element::prebuilt::library({})\n}}\n{}",
+                 pub unsafe extern \"C\" fn entry(\n    \
+                 app: *const nsh_core::element::prebuilt::App,\n\
+                 ) -> *const nsh_core::element::prebuilt::Library {{\n    \
+                 // SAFETY: nsh calls an entry with its own table.\n    \
+                 unsafe {{ nsh_core::element::prebuilt::library(app, {}) }}\n}}\n{}",
                 krate.package,
                 set_fn(krate),
                 self.app_sets(""),

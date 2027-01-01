@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    sync::atomic::AtomicUsize,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -113,6 +113,18 @@ impl Format {
         map.into_iter().map(|(k, n)| (k, n + 1)).collect()
     }
 
+    /// Panics holding what asks for the app as it drops.
+    pub(crate) fn guarded() {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = crate::element::engine_id();
+            }
+        }
+        let _guard = Guard;
+        panic!("boom")
+    }
+
     /// Which engine calls.
     pub(crate) fn engine() -> bool {
         crate::element::engine_id().is_some()
@@ -121,6 +133,48 @@ impl Format {
     /// The system it runs on, or none.
     pub(crate) fn system() -> bool {
         crate::element::try_os().is_some()
+    }
+
+    /// The app's files.
+    pub(crate) fn directories() -> Vec<Option<String>> {
+        [crate::data_dir(), crate::cache_dir()]
+            .map(|dir| dir.map(|dir| dir.display().to_string()))
+            .into()
+    }
+
+    /// The same, in the work it gives away.
+    pub(crate) async fn directories_later() -> Vec<Option<String>> {
+        crate::element::blocking(Self::directories).await.unwrap()
+    }
+
+    /// What a host gives of its own.
+    pub(crate) fn hosts() -> Option<u32> {
+        crate::element::engine_context::<u32>().map(|n| *n)
+    }
+
+    /// The same, in the work it gives away.
+    pub(crate) async fn hosts_later() -> Option<u32> {
+        crate::element::blocking(Self::hosts).await.unwrap()
+    }
+
+    /// nsh's timer, which is the app's.
+    pub(crate) async fn sleeps() {
+        crate::element::timer(Duration::from_millis(1)).await;
+    }
+
+    /// tokio's timer, and work on its threads, which ask for no app.
+    pub(crate) async fn works(text: String) -> String {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let there = crate::element::background(async move {
+            crate::element::timer(Duration::from_millis(1)).await;
+            format!("{text} {:?}", crate::element::try_os())
+        });
+        there.await.unwrap()
+    }
+
+    /// How many.
+    pub(crate) fn count(rows: Vec<Row>) -> usize {
+        rows.len()
     }
 
     /// After another thread answers.
@@ -157,8 +211,9 @@ fn set() -> Registry {
     set
 }
 
-extern "C" fn entry() -> *const Library {
-    library(set)
+extern "C" fn entry(app: *const App) -> *const Library {
+    // SAFETY: what `registry` calls it with.
+    unsafe { library(app, set) }
 }
 
 fn loaded() -> Registry {
@@ -180,12 +235,22 @@ fn called(name: &str, args: Vec<Node>) -> Result<Node, Thrown> {
     called_in(&loaded(), name, args)
 }
 
+/// The host of a call of `args`, which are its own values.
+fn with_args(args: Vec<Node>) -> LibraryHost {
+    LibraryHost {
+        args: args.len(),
+        values: RefCell::new(
+            args.into_iter()
+                .map(|arg| Held::Made(Rc::new(arg)))
+                .collect(),
+        ),
+        app: None,
+    }
+}
+
 fn called_in(set: &Registry, name: &str, args: Vec<Node>) -> Result<Node, Thrown> {
     // The app's side reads values the same way through any host.
-    let host = LibraryHost {
-        args: args.into_iter().map(Rc::new).collect(),
-        ..LibraryHost::default()
-    };
+    let host = with_args(args);
     let raw = match function(set, name).call(&host)? {
         LibraryAnswer::Value(raw) => raw,
         LibraryAnswer::Task(start) => {
@@ -280,10 +345,7 @@ fn values_cross_both_ways() {
 fn a_call_throws_as_the_nshms_own_code_does() {
     // What the function throws when the app links its source.
     let own = |name: &str, args: Vec<Node>| {
-        let host = LibraryHost {
-            args: args.into_iter().map(Rc::new).collect(),
-            ..LibraryHost::default()
-        };
+        let host = with_args(args);
         let modules = set().module_specs();
         let f = modules[0].functions.iter().find(|f| f.name == name);
         let FunctionCall::Sync(f) = f.unwrap().call else {
@@ -294,10 +356,6 @@ fn a_call_throws_as_the_nshms_own_code_does() {
     for (name, args) in [
         ("times", vec![string("x")]),
         ("times", vec![]),
-        (
-            "times",
-            vec![Node::Opaque(JsKind::Function, "a function".to_owned())],
-        ),
         ("reverse", vec![Node::Array(vec![])]),
         ("more", vec![Node::Array(vec![Rc::new(fields(vec![]))])]),
         ("refuse", vec![string("/a")]),
@@ -330,13 +388,111 @@ fn a_map_keeps_its_keys() {
 #[test]
 fn a_function_that_needs_the_app_says_so() {
     for name in [
-        "asks", "allowed", "granted", "starts", "cleans", "engine", "system",
+        "asks", "allowed", "granted", "starts", "cleans", "engine", "system", "hosts", "sleeps",
     ] {
         let Err(Thrown::Error(message)) = called(name, vec![]) else {
             panic!("{name} ran")
         };
         assert!(message.contains("build the nshm from source"), "{message}");
     }
+}
+
+/// An nshm keeps its files where the app's are.
+#[test]
+fn a_function_finds_the_apps_directories() {
+    use crate::{app_dirs::AppDirs, element::EngineContext};
+    let list = |items: [Node; 2]| Ok(Node::Array(items.map(Rc::new).into()));
+    assert_eq!(
+        called("directories", vec![]),
+        list([Node::Null, Node::Null])
+    );
+    let _entered = EngineContext::default()
+        .with(AppDirs {
+            data_dir: Some("/app/data".into()),
+            cache_dir: None,
+        })
+        .enter();
+    // What a library asks, whose copy of nsh-core has no context entered.
+    let _called = Called::enter();
+    let asked = context().unwrap();
+    let asked = asked.get::<AppDirs>().unwrap();
+    assert_eq!(asked.data_dir.as_deref(), Some("/app/data".as_ref()));
+    assert_eq!(asked.cache_dir, None);
+}
+
+/// A test's clock is a library's too, while the app calls it.
+#[test]
+fn a_function_reads_the_apps_clock() {
+    use crate::time::{self, Clock};
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(5));
+    let _entered = clock.enter();
+    let asked = |question| of_this_app(question).map(|reply| reply.1.number);
+    loaded();
+    clock.advance_to(clock.now() + Duration::from_millis(250));
+    assert_eq!(asked(Question::ClockElapsed), Some(250e6));
+    assert_eq!(asked(Question::ClockUnix), Some(5250.0));
+    let now = {
+        let _called = Called::enter();
+        assert_eq!(super::unix_ms(), Some(5250.0));
+        super::now()
+    };
+    clock.advance_to(clock.now() + Duration::from_secs(1));
+    let _called = Called::enter();
+    assert_eq!(super::now() - now, Duration::from_secs(1));
+    drop(_called);
+    assert_eq!(super::clock_elapsed(), None, "on a thread of its own");
+    assert_eq!(time::unix_ms(), 6250.0);
+}
+
+/// What this nsh does not know is no "nothing".
+#[test]
+fn an_unknown_question_is_an_error() {
+    let told = ask(std::ptr::null(), 1000, JsRaw([0; 2]), std::ptr::null(), 0);
+    let reply = Reply(&THIS_APP, told);
+    assert!(
+        reply
+            .checked()
+            .is_err_and(|e| e.0.contains("does not know"))
+    );
+    for (i, question) in QUESTIONS.into_iter().enumerate() {
+        assert_eq!(question as usize, i);
+    }
+}
+
+/// A guard whose drop asks for the app, as the call is refused: the call
+/// throws, and the app goes on.
+#[test]
+fn a_refusal_while_unwinding_ends_nothing() {
+    let Err(Thrown::Error(message)) = called("guarded", vec![]) else {
+        panic!("it ran")
+    };
+    assert_eq!(message, "boom");
+}
+
+/// Work a function gives to other threads has what it has from source, or
+/// fails.
+#[test]
+fn work_on_other_threads_runs() {
+    let none = Node::Array(vec![Rc::new(Node::Null), Rc::new(Node::Null)]);
+    assert_eq!(called("directoriesLater", vec![]), Ok(none));
+    assert_eq!(called("works", vec![string("a")]), Ok(string("a None")));
+    let refused = called("hostsLater", vec![]).unwrap_err();
+    assert!(refused.message().contains("JoinError"), "{refused:?}");
+}
+
+/// The arguments stay the app's: a library reads what it asks for, and
+/// keeps nothing of them.
+#[test]
+fn an_argument_is_read_as_it_is_asked_for() {
+    let row = |n: u32| {
+        let mut row = vec![("name", string("a")), ("count", Node::Number(f64::from(n)))];
+        // Not declared, and nested deeper than anything crosses.
+        let deep = (0..2 * MAX_DEPTH).fold(Node::Null, |node, _| Node::Array(vec![Rc::new(node)]));
+        row.push(("deep", deep));
+        Rc::new(fields(row))
+    };
+    let rows = Node::Array((0..50).map(row).collect());
+    assert_eq!(called("count", vec![rows]), Ok(Node::Number(50.0)));
 }
 
 #[test]
@@ -393,15 +549,15 @@ fn bytes_of_another_build_are_refused() {
 
 #[test]
 fn an_unknown_table_is_refused() {
-    extern "C" fn later() -> *const Library {
+    extern "C" fn later(app: *const App) -> *const Library {
         // SAFETY: `entry`'s table lives as long as the process.
-        let known = unsafe { &*entry() };
+        let known = unsafe { &*entry(app) };
         Box::leak(Box::new(Library {
             abi: ABI + 1,
             ..*known
         }))
     }
-    extern "C" fn none() -> *const Library {
+    extern "C" fn none(_: *const App) -> *const Library {
         std::ptr::null()
     }
     // SAFETY: entries of this process.
@@ -468,6 +624,34 @@ fn libraries_of_earlier_releases_still_run() {
             Ok(Node::Bytes(vec![2, 0]))
         );
         assert_eq!(called("later", string("a")), Ok(string("later")));
+        assert_eq!(called("works", Node::Undefined), Ok(Node::Number(42.0)));
+        {
+            use crate::{app_dirs::AppDirs, element::EngineContext};
+            let _entered = EngineContext::default()
+                .with(AppDirs {
+                    data_dir: Some("/app/\u{e9}".into()),
+                    cache_dir: None,
+                })
+                .enter();
+            let found = [string("/app/\u{e9}"), Node::Null, Node::Null];
+            let found = found.into_iter().map(Rc::new);
+            assert_eq!(
+                called("directories", Node::Undefined),
+                Ok(Node::Array(found.clone().chain(found).collect()))
+            );
+        }
+        {
+            let start = SystemTime::UNIX_EPOCH + Duration::from_secs(5);
+            let _entered = crate::time::Clock::manual(start).enter();
+            assert_eq!(called("time", Node::Undefined), Ok(Node::Number(5000.0)));
+        }
+        #[cfg(debug_assertions)]
+        {
+            use crate::element::reactive::tests::write_warnings::{capture, take};
+            capture();
+            assert_eq!(called("log", string("a line")), Ok(Node::Undefined));
+            assert_eq!(take(), ["a line"]);
+        }
         let refused = |name, arg| called(name, arg).unwrap_err().message().to_owned();
         assert_eq!(refused("later", string("")), "nothing to say");
         assert_eq!(refused("refuse", string("/a")), "too far");

@@ -161,7 +161,7 @@ mod prebuilt {
 
     use nsh_core::element::{
         Registry,
-        prebuilt::{Library, registry},
+        prebuilt::{App, Library, registry},
     };
 
     /// The app's sets, while [`add_to`] has the gate add to them: a gate
@@ -170,14 +170,14 @@ mod prebuilt {
 
     /// The entry of a slot no nshm takes.
     #[unsafe(no_mangle)]
-    extern "C" fn nsh_library_none() -> *const Library {
+    extern "C" fn nsh_library_none(_: *const App) -> *const Library {
         std::ptr::null()
     }
 
     macro_rules! slots {
         ($($slot:ident)*) => {
             unsafe extern "C" {
-                $(fn $slot() -> *const Library;)*
+                $(fn $slot(app: *const App) -> *const Library;)*
             }
             const SLOTS: &[nsh_core::element::prebuilt::Entry] = &[$($slot),*];
         };
@@ -197,7 +197,10 @@ mod prebuilt {
             // SAFETY: the link points the slot at the entry of a library `nsh`
             // checked, which is part of this executable.
             unsafe { registry(*slot) }
-                .inspect_err(|why| log::error!("a prebuilt nshm is not used: {why}"))
+                .inspect_err(|why| {
+                    // The runner has no logger yet.
+                    nsh_engine::logging::at_start(format!("a prebuilt nshm is not used: {why}"));
+                })
                 .ok()
         });
         // SAFETY: `add_to`'s, which waits for this call and does not touch it.

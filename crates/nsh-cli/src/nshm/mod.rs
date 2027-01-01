@@ -112,6 +112,16 @@ fn ensure(dir: &Path, config: &serde_json::Value, nsh: &NshOf) -> anyhow::Result
     Ok(resolved)
 }
 
+/// An app's nshm as [`prebuilt`] resolved them, for [`crates`] in the same
+/// command: what they are of (the directory and its `nsh.json`), and they.
+type Kept = (PathBuf, serde_json::Value, Vec<Resolved>);
+
+static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
+
+fn kept() -> std::sync::MutexGuard<'static, Option<Kept>> {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Writes the lock of `resolved` when it differs from `old`.
 fn write_lock(dir: &Path, old: &Lock, resolved: &[Resolved]) -> anyhow::Result<()> {
     let new = Lock::of(resolved);
@@ -145,7 +155,11 @@ pub(crate) fn crates(
     target: Option<Os>,
 ) -> anyhow::Result<Vec<(String, AppCrate)>> {
     let deps = dep::read_all(config)?;
-    let resolved = ensure(dir, config, nsh)?;
+    // Once: a session that builds again resolves again.
+    let resolved = match kept().take() {
+        Some((of, with, resolved)) if of == dir && with == *config => resolved,
+        _ => ensure(dir, config, nsh)?,
+    };
     check_targets(&resolved, &deps)?;
     rust_crates(&resolved, &deps, Some(nsh), target)
 }
@@ -194,6 +208,7 @@ pub(crate) fn prebuilt(
     let packages: Vec<&Locked> = resolved.iter().map(|r| &r.locked).collect();
     let linked = linked_for(&deps, &packages, target);
     let mut found = Vec::new();
+    let mut from_source = false;
     for r in resolved.iter().filter(|r| linked.contains(&r.locked.name)) {
         let Some(module) = &r.locked.module else {
             continue;
@@ -212,7 +227,8 @@ pub(crate) fn prebuilt(
                 .clone()
                 .any(|file| file.split('/').next() == Some(directory));
         if r.own || has_features || !has_library || matches!(r.origin, Origin::Path(_)) {
-            return Ok(None);
+            from_source = true;
+            break;
         }
         found.push(PrebuiltNshm {
             name: r.locked.name.clone(),
@@ -222,7 +238,10 @@ pub(crate) fn prebuilt(
             files: r.locked.prebuilt.clone(),
         });
     }
-    Ok(Some(found))
+    // No Rust of the app's own: `crates` would resolve them with this same
+    // nsh.
+    *kept() = Some((dir, config, resolved));
+    Ok((!from_source).then_some(found))
 }
 
 /// The names of `packages` (the lock's, or a resolution's) linked for

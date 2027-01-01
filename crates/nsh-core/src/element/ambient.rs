@@ -1208,7 +1208,8 @@ pub(crate) fn updater_host() -> Option<std::sync::Arc<dyn crate::runtime::Update
 /// let folder = log_file().and_then(|file| file.parent().map(Path::to_path_buf));
 /// ```
 pub fn log_file() -> Option<std::path::PathBuf> {
-    crate::log_file::path().map(std::path::Path::to_path_buf)
+    let own = crate::log_file::path().map(std::path::Path::to_path_buf);
+    own.or_else(super::prebuilt::log_file)
 }
 
 /// Opens `url` outside the app (TS: `openUrl` of `nsh/device`): a web page

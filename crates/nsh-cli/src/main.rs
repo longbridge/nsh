@@ -1542,6 +1542,12 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
                 ui::path(&args.entry)
             );
         }
+        if let Some(flag) = args.for_apps() {
+            anyhow::bail!(
+                "{flag} is for an app, and {} is an nshm",
+                ui::path(&args.entry)
+            );
+        }
         return prebuilt::make::make(&args.entry).map(|()| ExitCode::SUCCESS);
     }
     if let Some(entry) = command.entry_mut() {
@@ -1785,6 +1791,34 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
 }
 
 impl PackageArgs {
+    /// The first flag given that says how to package an app, which an nshm's
+    /// library has no use for.
+    fn for_apps(&self) -> Option<&'static str> {
+        [
+            (self.nshs, "--nshs"),
+            (self.out.is_some(), "--out"),
+            (self.name.is_some(), "--name"),
+            (self.id.is_some(), "--id"),
+            (self.version.is_some(), "--app-version"),
+            (self.build.is_some(), "--build"),
+            (self.icon.is_some(), "--icon"),
+            (self.sign.is_some(), "--sign"),
+            (!self.profile.is_empty(), "--profile"),
+            (self.installer_sign.is_some(), "--installer-sign"),
+            (self.keystore.is_some(), "--keystore"),
+            (self.key_alias.is_some(), "--key-alias"),
+            (!self.abi.is_empty(), "--abi"),
+            (self.format != crate::android::Format::default(), "--format"),
+            (self.arch.is_some(), "--arch"),
+            (self.run, "--run"),
+            (self.device.is_some(), "--device"),
+            (self.asset_url.is_some(), "--asset-url"),
+            (self.shared_runtime, "--shared-runtime"),
+        ]
+        .into_iter()
+        .find_map(|(given, flag)| given.then_some(flag))
+    }
+
     /// Whether the package may link prebuilt nshm ([`prebuilt`]): one for
     /// macOS on this Mac's processor, whose runner has a link kit.
     fn takes_prebuilt(&self) -> bool {

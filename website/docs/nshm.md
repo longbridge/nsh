@@ -1287,8 +1287,14 @@ A library can only have functions whose parameters and results are plain data: n
 | Functions that take a callback or a `ModuleCx` | The app's values cannot cross into the library. |
 | Files (`assets!`) and `[package.metadata.nsh]` keys for macOS | The app would ship without them. |
 | Dynamic libraries that are not part of macOS | The app's machine does not have them. |
+| Another Rust nshm it depends on | The library would have a copy of it with its own state, apart from the app's. |
 
-A library has its own copy of NSH's core, with no app around it. Code in it that asks the app for something, such as `access()`, `fetch`, the clipboard, a signal or `sleep`, fails: the call throws an error in TSX that says so.
+A library has its own copy of NSH's core and of every crate it uses:
+
+- **The app's directories and log work as usual**: `nsh_core::data_dir()`, `nsh_core::cache_dir()` and the `log` macros.
+- **So does `async` code**: `background`, `blocking`, and tokio's timers, IO and `spawn`. They run on a tokio runtime of the library's own.
+- **Code that asks the app for anything else fails**: `access()`, `fetch`, `timer`, the clipboard or a signal. The call throws an error in TSX that says so.
+- **A crate that two libraries use exists twice.** Its `static` values in one are not those in the other.
 
 ### Build scripts
 

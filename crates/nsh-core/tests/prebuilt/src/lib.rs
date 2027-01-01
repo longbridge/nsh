@@ -6,7 +6,10 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use nsh_core::{element::access, prelude::*};
+use nsh_core::{
+    element::{access, background, blocking, log_file},
+    prelude::*,
+};
 
 /// An entry.
 #[derive(Clone, JsObject)]
@@ -51,6 +54,27 @@ impl Abi {
     /// Asks the app what it may do: refused.
     pub fn allowed() -> bool {
         !access().is_some_and(|access| !access.allows_speech())
+    }
+    /// Where the app keeps its files: read in the call, then on another
+    /// thread.
+    pub async fn directories() -> Vec<Option<String>> {
+        let read = || [nsh_core::data_dir(), nsh_core::cache_dir(), log_file()];
+        let mut found = read().to_vec();
+        found.extend(blocking(read).await.unwrap());
+        let text = |dir: std::path::PathBuf| dir.display().to_string();
+        found.into_iter().map(|dir| dir.map(text)).collect()
+    }
+    /// Logs a line.
+    pub fn log(line: String) {
+        log::warn!("{line}");
+    }
+    /// The time, in milliseconds since the Unix epoch.
+    pub fn time() -> f64 {
+        nsh_core::time::unix_ms()
+    }
+    /// Waits for work on the runtime's threads.
+    pub async fn works() -> u32 {
+        background(async { 42 }).await.unwrap()
     }
     /// Waits for another thread.
     pub async fn later(text: String) -> Result<String, String> {

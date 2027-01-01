@@ -1542,8 +1542,11 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   points a slot of the runner's link kit at each entry (`nsh_library_<i>`, gate `nsh_feature_prebuilt`,
   `crates/nsh-macos-app`). `nsh run` and `nsh test` link the same object to a dynamic library, which `nsh_dev::prebuilt`
   loads: in `nsh-macos-host`, told by `NSH_NSHM_LIBRARIES`, and in `nsh` itself for headless tests. No release runner has
-  that code. How calls cross is `nsh_core::element::prebuilt`: a versioned C table and an encoding of plain data. Raise
-  `ABI` when it changes, and keep reading from `OLDEST` on, as published libraries stay in use.
+  that code. How calls cross is `nsh_core::element::prebuilt`: two versioned C tables, the library's and the app's, and
+  an encoding of plain data for results. Arguments are not encoded: the library's `JsHost` asks the app's for each value
+  its conversions read. Raise `ABI` when they change, and keep reading from `OLDEST` on, as published libraries stay in
+  use. What `nsh-core` keeps for a thread or the process is empty in a library: a new reader of such state has to ask the
+  app (`Question`) or refuse (`of_app`, `refuse_without_app`) there, never answer as if there were no app.
 - `"targets"` (an app's entries only; `manifest.rs` refuses them in an nshm's, `check_targets` on a TSX nshm) lists
   the `platform.os` names a Rust nshm is linked for. Resolution and `nsh.lock` ignore it. `main.rs` passes the
   command's target (`run::Target::os`, `PackageTarget::asset_target`, this machine's for a headless `nsh test`,
