@@ -726,10 +726,17 @@ impl Mounter {
                 }
             }
         });
+        let mut translucent = rustc_hash::FxHashSet::default();
         crate::view::VIEW_IDS.with_borrow_mut(|ids| {
             ids.clear();
             let mut texts = rustc_hash::FxHashSet::default();
             for item in items {
+                if let MountItem::ViewStyle { id, style } = item
+                    && style.opacity < 1.0
+                    && !self.views.contains_key(id)
+                {
+                    translucent.insert(*id);
+                }
                 let (id, view) = match item {
                     MountItem::Create {
                         id,
@@ -779,6 +786,7 @@ impl Mounter {
                 }
             }
         });
+        crate::view::TRANSLUCENT_IDS.set(translucent);
         self.deleting.clear();
         self.deleting
             .extend(items.iter().filter_map(|item| match item {
@@ -824,6 +832,7 @@ impl Mounter {
         self.unfocused.get_mut().clear();
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
         crate::view::VIEW_IDS.with_borrow_mut(|ids| ids.clear());
+        crate::view::TRANSLUCENT_IDS.take();
         if !self.dirty_sticky.is_empty() {
             for id in self.dirty_sticky.drain() {
                 if let Some(view) = self.views.get(&id) {

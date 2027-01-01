@@ -4027,6 +4027,12 @@ thread_local! {
     /// their `Insert` too, and one made a leaf meanwhile would become a view
     /// again, its siblings with it (#2066).
     pub(crate) static VIEW_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
+
+    /// The views the batch being applied makes, translucent from the start.
+    /// One in a box could be a box too, but a listener it gets later would
+    /// make it a view then, and all others like it: it is one at once
+    /// ([`NshView::settle_leaf`]).
+    pub(crate) static TRANSLUCENT_IDS: RefCell<rustc_hash::FxHashSet<NodeId>> = RefCell::default();
 }
 
 /// Makes `view` layer-backed with the policies every view of ours uses.
@@ -6866,6 +6872,12 @@ impl NshView {
 
     /// [`Self::box_ok`] but for its child views.
     fn box_style_ok(&self, need_cell: bool) -> bool {
+        self.stays_box(need_cell) && self.state().opacity() >= 1.0
+    }
+
+    /// [`Self::box_style_ok`] with any opacity, which a box takes as its
+    /// view's layer would.
+    fn stays_box(&self, need_cell: bool) -> bool {
         if self.kind() != ViewKind::View || VIEW_IDS.with_borrow(|ids| ids.contains(&self.id())) {
             return false;
         }
@@ -6894,7 +6906,6 @@ impl NshView {
             && s.natives().is_empty()
             && s.input_count == 0
             && s.scroll.is_none()
-            && s.opacity() >= 1.0
     }
 
     /// A text with no listener (but [`leaf_events`]), props, tracked states,
@@ -7129,13 +7140,21 @@ impl NshView {
         let ok = match self.kind() {
             ViewKind::Text => self.leaf_eligible(),
             ViewKind::View => {
-                let mixed = !parent.is_cell_leaf()
+                // What is in a box stays one as it turns translucent: a table
+                // gives a cell to another row as it scrolls, whose style may
+                // differ, and in time each would become a view.
+                let in_box = parent.is_cell_leaf();
+                let mixed = !in_box
                     && parent
                         .container()
                         .subviews()
                         .iter()
                         .any(|v| is_child_view(&v));
-                self.box_ok(mixed)
+                if in_box && !TRANSLUCENT_IDS.with_borrow(|ids| ids.contains(&self.id())) {
+                    self.container().subviews().count() == 0 && self.stays_box(mixed)
+                } else {
+                    self.box_ok(mixed)
+                }
             }
             _ => false,
         };
@@ -8040,6 +8059,49 @@ mod tests {
         other.restyle();
         assert!(shown(&cell) == shown(&other));
         assert!(shown(&cell) != red);
+    }
+
+    /// What a table's cell holds keeps its box as the cell goes from a row
+    /// that is solid to one that is translucent.
+    #[test]
+    fn a_box_in_a_cell_that_turns_translucent_stays_a_leaf() {
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
+        let style = |v: &NshView, opacity: f32, color: nsh_core::Color| {
+            let mut s = v.state_mut();
+            s.style_box_mut().opacity = opacity;
+            s.style_box_mut().background_color = color;
+            drop(s);
+            v.place();
+            v.settle_leaf();
+        };
+        let opacity = |v: &NshView| v.shown_layer().expect("a layer").opacity();
+        let red = nsh_core::Color::rgba(255, 0, 0, 255);
+        let blue = nsh_core::Color::rgba(0, 0, 255, 255);
+        let row = NshView::new(mtm, 1, ViewKind::View);
+        let cell = NshView::mounted(mtm, 2, ViewKind::View);
+        cell.state_mut().props_mut().accessibility.role = nsh_core::AccessibilityRole::Cell;
+        cell.insert_before(&row, None);
+        let pill = NshView::mounted(mtm, 3, ViewKind::View);
+        pill.insert_before(&cell, None);
+        let text = NshView::mounted(mtm, 4, ViewKind::Text);
+        text.insert_before(&pill, None);
+        assert!(pill.is_leaf_layer() && text.is_leaf_layer());
+        style(&pill, 0.5, red);
+        assert!(cell.is_leaf_layer() && pill.is_leaf_layer() && text.is_leaf_layer());
+        assert_eq!(opacity(&pill), 0.5);
+        style(&pill, 1.0, blue);
+        assert!(pill.is_leaf_layer());
+        assert_eq!(opacity(&pill), 1.0);
+
+        // Something else makes it a view, whose layer then has the opacity
+        // alone.
+        style(&pill, 0.5, red);
+        pill.state_mut().tracked = 1;
+        pill.settle_leaf();
+        assert!(!pill.is_leaf_layer());
+        assert_eq!(pill.ns().layer().expect("its layer").opacity(), 0.5);
+        assert!(pill.ivars().cell_box.borrow().is_none());
     }
 
     #[test]

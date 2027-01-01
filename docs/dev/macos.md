@@ -237,8 +237,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   mixing with a non-leaf sibling materializes them together in z-order). A box draws a solid background, one corner
   radius, and one solid side or two facing ones around square corners (`decor::BoxBorder`: a plain layer per side), so a row
   with a rule stays a box. Styles come after their `Insert` in a batch: `Mounter::begin_batch` reads them first, so
-  that a view or text a leaf's layer cannot show goes in as a view at once. A text that only hears the mouse coming and
-  going (`leaf_events`), as every text that can be cut does, stays a leaf until its hint is made. A deleted text that
+  that a view or text a leaf's layer cannot show goes in as a view at once. A box in a box (what a table's cell holds)
+  stays one as it turns translucent, for a cell goes from row to row; one that is mounted translucent is a view
+  (`TRANSLUCENT_IDS`). A text that only hears the mouse coming and going (`leaf_events`), as every text that can be cut does, stays a leaf until its hint is made. A deleted text that
   never was more than a leaf is reset and kept for the next text created (`NshView::recycle`, up to 1024 a surface): freeing an `NSView`
   costs more than all else its release does. Native, web and video holders keep mask
   translation on so Auto Layout can size their hosted views from the holder's frame (#7199).
