@@ -122,15 +122,19 @@ running for it. On the web a panic ends the page's engine.
 An app's Rust code calls wgpu from the main module, so one that held both of wgpu's web backends would make every
 visitor download both. `nsh package --target web` instead builds the runtime of an app that makes GPU renderers a second
 time, with `nsh-gpu`'s feature `webgl` (`WebKind::WebGl`, `web::publish_webgl`), and the page's script loads that one in
-a browser with no WebGPU, or whose WebGPU gives no adapter (`web/start.js`). The head's script requests the runtime
-before an adapter can be asked for, by `navigator.gpu` alone (`web/prefetch.js`); the page's script ends that download
-when the other runtime is the one to load, with the head's `runtimeEnd`. It waits a second for the adapter: past that,
-the app starts with its usual runtime. A browser that was just started answers only once its GPU process runs, later
-than a near server sends the app: the usual runtime compiles while the page waits (`compile` in `web/start.js`), and the
-player takes the module (`createPlayer`'s `wasm`), so that a browser with WebGPU shows the app no later for the
-question. The first holds nothing of the second; the build of such an app takes longer, and only that of such an app. An
-app that pins an nsh whose `nsh-gpu` has no `webgl` gets the usual runtime alone (`Nsh::has_webgl`). The development
-host has WebGPU only.
+a browser with no WebGPU, or whose WebGPU gives no adapter (`web/start.js`). The first holds nothing of the second; the
+build of such an app takes longer, and only that of such an app. An app that pins an nsh whose `nsh-gpu` has no `webgl`
+gets the usual runtime alone (`Nsh::has_webgl`). The development host has WebGPU only.
+
+The page keeps the adapter's last answer in `localStorage` (`nsh-webgpu`, `yes` or `none`: the browser's, so one for all
+the apps of an origin) and loads that runtime at once. It asks WebGPU again once the app started, for the next visit:
+asked earlier, a browser that was just started would wake its GPU process while the app starts. After a change, one
+visit draws with WebGL 2 where WebGPU is back, or reports `onError` where it is gone. Without a last answer (the first
+visit, a browser that keeps nothing) the page waits for one, as the choice must not depend on which comes first: the
+head's script (`web/prefetch.js`) asks, and the usual runtime compiles meanwhile (`compile` in `web/start.js`), which
+the player takes (`createPlayer`'s `wasm`). The page waits a second at most, then starts the app with its usual runtime,
+and keeps `yes` until an answer comes. The head's script requests the runtime by `navigator.gpu` and the last answer;
+the page's script ends that download when the other runtime is the one to load, with the head's `runtimeEnd`.
 
 The second runtime is a member of its own in the app's workspace (`web-webgl`, `rust-web-webgl`;
 `RustApp::web_members`), with the library and features of the first and `nsh-gpu` with `webgl`. Cargo writes a package's

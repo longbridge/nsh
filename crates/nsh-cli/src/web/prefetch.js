@@ -9,15 +9,21 @@
 // Not `<link rel=preload>`: WebKit does not hand a preload still in flight
 // to the `fetch` of the same URL, which downloads the file again.
 //
-// The first is the runtime. A browser without WebGPU loads the other one of
-// an app with GPU views (`data-webgl`); a guess, so the page's script can
-// end this download (`runtimeEnd`), also once the module compiles from it.
-// One with WebGPU is asked for its adapter here (`gpuAdapter`), as early as
-// the page can: the page's script waits for the answer.
+// The first is the runtime. Of an app with GPU views, a browser without WebGPU,
+// or without an adapter the last time (`nsh-webgpu`), loads the other one
+// (`data-webgl`): a guess, whose download the page's script can end
+// (`runtimeEnd`). Without a last answer that script waits for the adapter's
+// (`gpuAdapter`), asked for here in an async function: a page script that
+// replaced `requestAdapter` must not stop this one.
 const list = document.getElementById("nsh-fetch");
 const paths = JSON.parse(list.textContent);
-if (!navigator.gpu && list.dataset.webgl) paths[0] = list.dataset.webgl;
-const gpuAdapter = list.dataset.webgl ? navigator.gpu?.requestAdapter().catch(() => null) : undefined;
+let gpuAdapter;
+if (list.dataset.webgl) {
+  let last;
+  try { last = localStorage.getItem("nsh-webgpu"); } catch { /* Storage is off. */ }
+  if (!navigator.gpu || last === "none") paths[0] = list.dataset.webgl;
+  else if (!last) gpuAdapter = (async () => navigator.gpu.requestAdapter())().catch(() => null);
+}
 const runtimeEnd = new AbortController();
 const fetches = new Map(paths.map((path, i) => {
   const url = new URL(path, document.baseURI).href;

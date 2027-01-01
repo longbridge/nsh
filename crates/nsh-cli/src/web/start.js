@@ -80,19 +80,54 @@ const loadFont = (font) => {
   return loads.get(font);
 };
 
+// Whether WebGPU gave an adapter the last time an app with GPU views started
+// here: "yes" or "none", or null when it is not known. It is a matter of the
+// browser, so the apps of an origin share it, outside their own storage
+// (`nsh:<app id>:`).
+const adapterKey = "nsh-webgpu";
+let lastAdapter = null;
+if (app.webgl && navigator.gpu) {
+  try { lastAdapter = localStorage.getItem(adapterKey); } catch { /* Storage is off. */ }
+}
+function keepAdapter(answer) {
+  if (answer === lastAdapter) return;
+  try { localStorage.setItem(adapterKey, answer); } catch { /* Storage is off: the next visit waits for the answer too. */ }
+}
+
+// Asks WebGPU for an adapter and keeps the answer. The head's script asked
+// already (its `gpuAdapter`) when there is no last answer, if it ran. The
+// async function takes what a script that replaced `requestAdapter` throws or
+// returns.
+async function askAdapter() {
+  const asked = typeof gpuAdapter === "undefined" ? (async () => navigator.gpu.requestAdapter())().catch(() => null) : gpuAdapter;
+  const has = !!(await asked);
+  keepAdapter(has ? "yes" : "none");
+  return has;
+}
+
+// Whether WebGPU gives an adapter: by the last answer, asked for again once
+// the app started. Without one the app waits, but not for an answer that does
+// not come: it starts with its usual runtime, and the next visit does not wait.
+async function hasAdapter() {
+  if (lastAdapter) return lastAdapter !== "none";
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      keepAdapter("yes");
+      resolve(true);
+    }, 1000);
+  });
+  const has = await Promise.race([askAdapter(), late]);
+  clearTimeout(timer);
+  return has;
+}
+
 // Whether an app with GPU views draws them with WebGL 2: this browser has no
 // WebGPU, or has it and gives no adapter (a blocked driver, some systems).
-// Without WebGL 2 either, its usual runtime reports it. The head's script
-// asked already (its `gpuAdapter`), if it ran. The app does not wait for an
-// answer that does not come, and starts with its usual runtime.
+// Without WebGL 2 either, its usual runtime reports it.
 async function drawsWithWebGl() {
-  if (!app.webgl) return false;
-  let timer;
-  const late = new Promise((resolve) => { timer = setTimeout(resolve, 1000, true); });
-  const asked = typeof gpuAdapter === "undefined" ? navigator.gpu?.requestAdapter().catch(() => null) : gpuAdapter;
-  const adapter = await Promise.race([asked, late]);
-  clearTimeout(timer);
-  return !adapter && !!document.createElement("canvas").getContext("webgl2");
+  if (!app.webgl || (navigator.gpu && await hasAdapter())) return false;
+  return !!document.createElement("canvas").getContext("webgl2");
 }
 
 // The runtime's module, as the player compiles it: streamed when it is
@@ -208,13 +243,13 @@ try {
     table.then((texts) => { tables[next] = texts; }, () => early.delete(next));
   }
   // A browser that was just started takes longer to answer for its adapter
-  // than a near server to send the app: the usual runtime compiles while
-  // it is asked, so a browser with WebGPU starts the app no later for it.
-  const ahead = app.webgl && navigator.gpu ? compile(take(app.wasm)) : null;
+  // than a near server to send the app: the first time, the usual runtime
+  // compiles while it is asked. Later the runtime to load is known.
+  const ahead = app.webgl && navigator.gpu && !lastAdapter ? compile(take(app.wasm)) : null;
   ahead?.catch(() => {});
   const [{ createPlayer }, webgl] = await Promise.all([import(url(app.runtime)), drawsWithWebGl()]);
-  // The head's script guessed from `navigator.gpu` alone: the download of
-  // the runtime this browser does not load ends here, compiling or not.
+  // The head's script guessed: the download of the runtime this browser
+  // does not load ends here, compiling or not.
   if (webgl ? ahead || requested.delete(app.wasm) : requested.delete(app.webgl?.wasm)) ending?.abort();
   if (webgl) Object.assign(app, app.webgl);
   let host;
@@ -284,4 +319,9 @@ try {
   starting = false;
   show();
   fail("This app could not be loaded.", String(err?.message ?? err));
+} finally {
+  // The first question to a browser that was just started wakes its GPU side:
+  // only now, for the next visit. Also when the app did not start: the last
+  // answer may be why.
+  if (lastAdapter) askAdapter();
 }

@@ -4,8 +4,10 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 
 const source = await readFile(new URL("start.js", import.meta.url), "utf8");
+const head = await readFile(new URL("prefetch.js", import.meta.url), "utf8");
 const base = "https://app.example/";
 
 /** An element of the stand-in page: what `start.js` sets on it. */
@@ -477,6 +479,137 @@ test("an app with GPU views gets the runtime this browser can draw them with", a
   } finally {
     Object.defineProperty(globalThis, "navigator", navigator);
   }
+});
+
+/** Runs `run` with `navigator.gpu` as `gpu` and the browser's storage as `stored`, or one that refuses without it. */
+async function withGpu(gpu, stored, run) {
+  const kept = ["navigator", "localStorage"].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  Object.defineProperty(globalThis, "navigator", { value: { gpu }, configurable: true });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, get: () => storage(stored) });
+  try {
+    return await run();
+  } finally {
+    for (const [name, was] of kept) was ? Object.defineProperty(globalThis, name, was) : delete globalThis[name];
+  }
+}
+
+function storage(stored) {
+  if (!stored) throw new Error("storage is off");
+  return { getItem: (key) => stored[key] ?? null, setItem: (key, value) => { stored[key] = value; } };
+}
+
+const gpuApp = { glue: "glue.js", webgl: { wasm: "nsh.webgl.wasm", glue: "glue.webgl.js", sides: {} } };
+const usualWasm = `${base}nsh.0123456789.wasm`;
+const webglWasm = `${base}nsh.webgl.wasm`;
+const module = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
+const fetchModule = (url) => Promise.resolve(response(url, { bytes: module }));
+
+test("an app with GPU views starts on the adapter's last answer, and keeps the new one for the next visit", async () => {
+  for (const [last, adapter, wasm] of [["yes", {}, usualWasm], ["none", null, webglWasm], ["yes", null, usualWasm], ["none", {}, webglWasm]]) {
+    const stored = { "nsh-webgpu": last };
+    let answer;
+    const gpu = { requestAdapter: () => new Promise((resolve) => { answer = resolve; }) };
+    await withGpu(gpu, stored, async () => {
+      // It starts before the adapter is asked for, which would slow the start.
+      const createPlayer = () => ({ ...startingPlayer(), runModule: async () => assert.equal(answer, undefined) });
+      const { options, requested, status } = await start({ createPlayer, app: gpuApp, fetch: fetchModule });
+      assert.equal(status.hidden, true);
+      assert.equal(options.webgl, wasm === webglWasm);
+      // Only the runtime it loads is requested, and the player compiles it.
+      assert.deepEqual(requested, [wasm]);
+      assert.equal((await options.wasm).url, wasm);
+      assert.deepEqual(stored, { "nsh-webgpu": last });
+      answer(adapter);
+      await new Promise(setImmediate);
+      assert.deepEqual(stored, { "nsh-webgpu": adapter ? "yes" : "none" });
+    });
+  }
+});
+
+test("an app that could not start on the adapter's last answer still gets the new one for the next visit", async () => {
+  const stored = { "nsh-webgpu": "none" };
+  await withGpu({ requestAdapter: async () => ({}) }, stored, async () => {
+    const createPlayer = () => { throw new Error("no runtime"); };
+    const { status } = await start({ createPlayer, app: gpuApp, fetch: fetchModule });
+    assert.equal(status.className, "failed");
+    await new Promise(setImmediate);
+    assert.deepEqual(stored, { "nsh-webgpu": "yes" });
+  });
+});
+
+test("an app with GPU views waits for the adapter only the first time", async () => {
+  for (const [adapter, answer, wasm] of [[{}, "yes", usualWasm], [null, "none", webglWasm]]) {
+    const stored = {};
+    await withGpu({ requestAdapter: async () => adapter }, stored, async () => {
+      const first = await start({ createPlayer: startingPlayer, app: gpuApp, fetch: fetchModule });
+      assert.equal(first.options.webgl, wasm === webglWasm);
+      assert.deepEqual(stored, { "nsh-webgpu": answer });
+      const second = await start({ createPlayer: startingPlayer, app: gpuApp, fetch: fetchModule });
+      assert.deepEqual(second.requested, [wasm]);
+    });
+  }
+  // Without WebGPU there is nothing to keep, nor in an app without GPU views.
+  const stored = {};
+  await withGpu(undefined, stored, () => start({ createPlayer: startingPlayer, app: gpuApp, fetch: fetchModule }));
+  await withGpu({ requestAdapter: async () => ({}) }, stored, () => start({ createPlayer: startingPlayer }));
+  assert.deepEqual(stored, {});
+});
+
+test("an adapter that answers too late is waited for once", async () => {
+  const stored = {};
+  let answer;
+  const { setTimeout: later } = globalThis;
+  globalThis.setTimeout = (fn, ms, ...args) => later(fn, 0, ...args);
+  try {
+    await withGpu({ requestAdapter: () => new Promise((resolve) => { answer = resolve; }) }, stored, async () => {
+      const { options } = await start({ createPlayer: startingPlayer, app: gpuApp, fetch: fetchModule });
+      assert.equal(options.webgl, false);
+      assert.deepEqual(stored, { "nsh-webgpu": "yes" });
+      answer(null);
+      await new Promise(setImmediate);
+      assert.deepEqual(stored, { "nsh-webgpu": "none" });
+    });
+  } finally {
+    globalThis.setTimeout = later;
+  }
+});
+
+test("an app with GPU views starts when the browser keeps nothing, or a script replaced requestAdapter", async () => {
+  const replaced = [() => { throw new Error("replaced"); }, () => undefined, () => null];
+  for (const stored of [null, {}]) {
+    for (const requestAdapter of [async () => null, ...replaced]) {
+      const { options, status } = await withGpu({ requestAdapter }, stored, () => start({ createPlayer: startingPlayer, app: gpuApp, fetch: fetchModule }));
+      assert.equal(options.webgl, true);
+      assert.equal(status.hidden, true);
+    }
+  }
+});
+
+test("the head's script requests the runtime the browser drew with last, and always hands over its requests", async () => {
+  const run = (gpu, stored, webgl = "nsh.webgl.wasm") => {
+    const list = { textContent: JSON.stringify(["nsh.0123456789.wasm", "app.js"]), dataset: webgl ? { webgl } : {} };
+    const page = { document: { baseURI: base, getElementById: () => list }, navigator: { gpu }, URL, AbortController, fetch: fetchModule };
+    Object.defineProperty(page, "localStorage", { get: () => storage(stored) });
+    const { fetches, gpuAdapter } = runInNewContext(`${head}\n;({ fetches, gpuAdapter })`, page);
+    return { runtime: [...fetches.keys()][0], gpuAdapter };
+  };
+  const gpu = { requestAdapter: async () => "adapter" };
+  // It asks for the adapter only when the page's script waits for it.
+  for (const [last, runtime, adapter] of [[undefined, usualWasm, "adapter"], ["yes", usualWasm], ["none", webglWasm]]) {
+    const page = run(gpu, { "nsh-webgpu": last });
+    assert.equal(page.runtime, runtime);
+    assert.equal(await page.gpuAdapter, adapter);
+  }
+  assert.deepEqual(run(undefined, {}), { runtime: webglWasm, gpuAdapter: undefined });
+  assert.equal(run(gpu, null).runtime, usualWasm);
+  for (const requestAdapter of [() => { throw new Error("replaced"); }, () => undefined]) {
+    const page = run({ requestAdapter }, {});
+    assert.equal(page.runtime, usualWasm);
+    assert.equal(await page.gpuAdapter ?? null, null);
+  }
+  // An app without GPU views asks for no adapter and reads nothing.
+  const asked = { requestAdapter: () => assert.fail("asked for an adapter") };
+  assert.deepEqual(run(asked, { "nsh-webgpu": "none" }, null), { runtime: usualWasm, gpuAdapter: undefined });
 });
 
 test("the page keeps the spinner while the entry's side modules and code load", async () => {

@@ -211,6 +211,13 @@ for (const [how, setup] of [['WebGPU'], ['WebGL 2 without WebGPU', NO_WEBGPU], [
           assert.equal(loaded(webgl), setup ? 1 : 0);
           if (setup !== NO_ADAPTER) assert.equal(loaded(webgpu), setup ? 0 : 1);
           assert.equal(requests.filter((r) => GPU.test(r)).length, 1, 'both views share one GPU module');
+          // The next visit knows the adapter's answer: it requests that runtime alone.
+          assert.equal(await evaluate("localStorage.getItem('nsh-webgpu')"), setup === NO_WEBGPU ? null : setup ? 'none' : 'yes');
+          requests.length = 0;
+          await evaluate('window.left = true; location.reload()');
+          await until("!window.left && document.querySelector('[data-testid=drawn]')?.textContent === '#ff0000'", 'a frame after a reload');
+          assert.equal(loaded(webgl), setup ? 1 : 0);
+          assert.equal(loaded(webgpu), setup ? 0 : 1);
         }, setup);
       } finally {
         server.close();
