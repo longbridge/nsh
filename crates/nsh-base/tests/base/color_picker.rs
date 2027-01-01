@@ -1918,3 +1918,71 @@ fn an_eyedropper_disabled_while_picking_ignores_the_answer() {
     answer(req3, 0x22c5_5eff);
     probe.wait_until("enabled pick commit", |p| p.state == "State 1 1 1 6");
 }
+
+#[test]
+fn unchanged_interactions_do_not_emit_change_end() {
+    let mut app = start(ColorFormat::Hex, false);
+    app.wait_for("text:Unchanged").unwrap();
+
+    // 1. Submitting invalid text in ColorField reverts without emitting ChangeEnd.
+    app.type_text("label:Color", "not-a-color").unwrap();
+    app.press_key("return").unwrap();
+    app.settle();
+    assert!(app.shows("Unchanged"));
+    assert!(app.shows("Ends "));
+    assert!(!app.shows("Ends #"));
+
+    // 2. Pressing a ColorArea thumb without moving emits no ChangeEnd.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "label:Area".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+            TouchAction::Up {
+                target: "label:Area".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+        ],
+    )])
+    .unwrap();
+    app.settle();
+    assert!(app.shows("Unchanged"));
+    assert!(!app.shows("Ends #"));
+
+    // 3. Pressing a ColorSlider thumb without moving emits no ChangeEnd.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "label:Alpha".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+            TouchAction::Up {
+                target: "label:Alpha".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+        ],
+    )])
+    .unwrap();
+    app.settle();
+    assert!(app.shows("Unchanged"));
+    assert!(!app.shows("Ends #"));
+
+    // 4. Nudging Alpha (already at 100%) upward emits no ChangeEnd.
+    app.focus("label:Alpha").unwrap();
+    app.press_key("right").unwrap();
+    app.settle();
+    assert!(app.shows("Unchanged"));
+    assert!(!app.shows("Ends #"));
+
+    // 5. Pressing a ColorSwatch once emits one ChangeEnd; pressing the same
+    //    swatch a second time (no color change) emits no additional ChangeEnd.
+    app.press("label:Red").unwrap();
+    app.wait_for("text:Ends #ff0000").unwrap();
+    app.press("label:Red").unwrap();
+    app.settle();
+    assert!(app.shows("Ends #ff0000"));
+    assert!(!app.shows("Ends #ff0000, #ff0000"));
+}
