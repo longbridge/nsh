@@ -22,6 +22,8 @@ struct Named {
     times: u64,
     /// What converting it takes, without what rules add.
     own: Cost,
+    /// How many elements it counts as.
+    elements: u64,
     draws: Drawn,
     /// The bits of those that rules may name for what it draws, or for itself.
     takes: u64,
@@ -59,15 +61,27 @@ impl Cost {
     }
 }
 
-/// The resources that rules name, a bit for each.
-pub(super) struct Chains {
+/// What [`TextScan::added_within`] tells of the copies that usvg makes of paints.
+#[derive(Clone, Copy)]
+pub(super) struct Contexts {
+    /// What the largest pattern takes, with what rules add to it.
+    pub(super) pattern: u64,
+    /// How many fills and strokes may be a copy, if no rule makes them one.
+    pub(super) paints: u64,
+}
+
+/// The resources that rules name, a bit for each, and the others.
+struct Chains {
     named: Vec<Named>,
+    others: Vec<Named>,
     /// How many more steps along their chains are taken: many resources for the same
     /// elements have too many.
     left: u32,
     /// The most that rules add to a resource for each element in it, where an element
     /// names it without a rule.
     linked: Cost,
+    /// See [`Contexts`].
+    pattern: u64,
 }
 
 const ALL: u64 = u64::MAX;
@@ -111,24 +125,55 @@ impl Chains {
         Some(own.with(self.add(draws, of, free)?, 1))
     }
 
+    /// Tells what rules add to each resource.
+    fn link(&mut self) -> Option<()> {
+        self.left = 512;
+        self.linked = Cost::default();
+        for at in 0..self.named.len() {
+            let all = self.cost(at, ALL)?;
+            let Named {
+                kind,
+                own,
+                elements,
+                ..
+            } = self.named[at];
+            self.link_one(kind, own, all, elements);
+        }
+        for at in 0..self.others.len() {
+            let Named {
+                kind,
+                own,
+                elements,
+                draws,
+                takes,
+                ..
+            } = self.others[at];
+            let added = self.add(draws, takes, ALL)?;
+            self.link_one(kind, own, own.with(added, 1), elements);
+        }
+        Some(())
+    }
+
     /// Takes in that a resource takes `all` instead of its `own`.
-    fn link(&mut self, own: Cost, all: Cost) {
-        // For each element that it counts as.
-        let each = |all: u64, own: u64, elements: u64| (all - own).div_ceil(elements);
+    fn link_one(&mut self, kind: ResourceKind, own: Cost, all: Cost, elements: u64) {
+        if kind == ResourceKind::Pattern {
+            self.pattern = self.pattern.max(all.again);
+        }
+        let each = |all: u64, own: u64| (all - own).div_ceil(elements);
         self.linked = self.linked.most(Cost {
-            again: each(all.again, own.again, own.again),
-            made: each(all.made, own.made, own.again),
+            again: each(all.again, own.again),
+            made: each(all.made, own.made),
         });
     }
 
     /// `all`, with what rules add to the resources that elements of `total` name.
-    fn added(&self, all: Cost, total: &Expansion) -> Added {
+    fn with_linked(&self, all: Cost, total: &Expansion) -> Cost {
         // The shapes are those outside of resources. What is in one counts at each use.
         let inside = match total.again == total.nodes {
             true => 0,
             false => total.again.saturating_sub(total.shapes),
         };
-        all.with(self.linked, inside.into()).added()
+        all.with(self.linked, inside.into())
     }
 }
 
@@ -141,8 +186,10 @@ impl TextScan<'_, '_> {
         }
         let mut chains = Chains {
             named: Vec::with_capacity(count as usize),
+            others: Vec::new(),
             left: 128,
             linked: Cost::default(),
+            pattern: 0,
         };
         for index in 0..self.references.resources.len() {
             let times = self.references.resources[index].named;
@@ -166,6 +213,7 @@ impl TextScan<'_, '_> {
                 again: load.again,
                 made: load.made,
             },
+            elements: load.again,
             draws: load.draws,
             takes: ALL,
         })
@@ -183,22 +231,74 @@ impl TextScan<'_, '_> {
     ) -> Option<Added> {
         let mut chains = self.chains(rules, sheets)?;
         let drawn = self.drawn_outside(total, Rounds::NONE);
-        if !is_matched {
-            let all = chains.add(drawn, ALL, ALL)?;
-            return Some(chains.added(all, total));
+        let added = |scan: &Self, chains: &mut Chains| {
+            if !is_matched {
+                let all = chains.add(drawn, ALL, ALL)?;
+                return Some(chains.with_linked(all, total));
+            }
+            let mut all = Cost::default();
+            for name in rules.names.iter().filter(|name| name.reach != Reach::None) {
+                let mut named = chains.named.iter();
+                let at = named.position(|of| of.index == name.resource)?;
+                let kind = chains.named[at].kind as usize;
+                let of = scan.drawn_for(&name.matched, total, Rounds::NONE).of(kind);
+                let times = of.min(drawn.of(kind));
+                if times > 0 {
+                    all = all.with(chains.cost(at, ALL)?, times);
+                }
+            }
+            Some(chains.with_linked(all, total))
+        };
+        let all = added(self, &mut chains)?;
+        if self.references.has_context {
+            self.contexts = self.contexts(&mut chains, total, |chains| added(self, chains));
         }
-        let mut all = Cost::default();
-        for name in rules.names.iter().filter(|name| name.reach != Reach::None) {
-            let mut named = chains.named.iter();
-            let at = named.position(|of| of.index == name.resource)?;
-            let kind = chains.named[at].kind as usize;
-            let of = self.drawn_for(&name.matched, total, Rounds::NONE).of(kind);
-            let times = of.min(drawn.of(kind));
-            if times > 0 {
-                all = all.with(chains.cost(at, ALL)?, times);
+        Some(all.added())
+    }
+
+    /// See [`Contexts`]. `added` tells what rules add to `total`.
+    fn contexts(
+        &self,
+        chains: &mut Chains,
+        total: &Expansion,
+        added: impl FnOnce(&mut Chains) -> Option<Cost>,
+    ) -> Option<Contexts> {
+        let pattern = chains.pattern;
+        // The same once more, with these paints for what each resource takes.
+        let mut all = Vec::new();
+        let mut left = 1 << 14;
+        for of in chains.named.iter_mut().chain(&mut chains.others) {
+            let paints = self
+                .references
+                .context_paints(of.index as usize, &mut left)?;
+            // The resource counts there, but has no paint itself.
+            of.own = Cost {
+                again: (of.elements - 1) * paints,
+                made: 0,
+            };
+            if paints > 0 {
+                all.push(of.index);
             }
         }
-        Some(chains.added(all, total))
+        if all.is_empty() {
+            return Some(Contexts { pattern, paints: 0 });
+        }
+        chains.link()?;
+        let paints = added(chains)?.again;
+        // Elements may name these without a rule too, which may be for each that was counted.
+        all.sort_unstable();
+        let is_linked = self
+            .references
+            .any_linked(|index| all.binary_search(&(index as u32)).is_ok());
+        let linked = if is_linked {
+            2 * u64::from(total.again)
+        } else {
+            0
+        };
+        Some(Contexts {
+            pattern,
+            paints: paints.saturating_add(linked),
+        })
     }
 
     /// The chains of what `rules` name for what each resource draws. `None` if one draws
@@ -247,18 +347,12 @@ impl TextScan<'_, '_> {
         }
         let mut chains = Chains {
             named,
+            others,
             left: 512,
             linked: Cost::default(),
+            pattern: 0,
         };
-        for at in 0..chains.named.len() {
-            let own = chains.named[at].own;
-            let all = chains.cost(at, ALL)?;
-            chains.link(own, all);
-        }
-        for of in &others {
-            let added = chains.add(of.draws, of.takes, ALL)?;
-            chains.link(of.own, of.own.with(added, 1));
-        }
+        chains.link()?;
         Some(chains)
     }
 }

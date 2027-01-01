@@ -4203,8 +4203,8 @@ fn svg_context_paints_by_rules_are_only_counted_where_they_may_be_large() {
 /// is the document counted exactly.
 #[test]
 fn svg_context_paints_beside_many_patterns_are_not_counted_exactly() {
-    let ran = |rules: &str, body: &str| {
-        let hatch = "<path d='M0 0h9'/>".repeat(20);
+    let ran_with = |hatch: usize, rules: &str, body: &str| {
+        let hatch = "<path d='M0 0h9'/>".repeat(hatch);
         let doc = format!(
             "<svg xmlns='{SVG_NS}' width='32' height='32'><style>.l{{marker-end:url(#m)}}.h{{fill:url(#p)}}{rules}</style><pattern id='p' width='9' height='9' patternUnits='userSpaceOnUse'>{hatch}</pattern><marker id='d'><path d='M0 0h1' fill='context-fill'/></marker>{body}</svg>"
         );
@@ -4214,6 +4214,8 @@ fn svg_context_paints_beside_many_patterns_are_not_counted_exactly() {
             Ok(exact::RUNS.get() - before)
         })
     };
+    // With fewer shapes in the hatch, each line may have a copy.
+    let ran = |rules: &str, body: &str| ran_with(300, rules, body);
     let marker = |part: &str| {
         format!("<marker id='m'><path d='M0 0L4 2L0 4z' fill='context-stroke'/>{part}</marker>")
     };
@@ -4299,6 +4301,90 @@ fn svg_context_paints_beside_many_patterns_are_not_counted_exactly() {
     let part = marker("<path d='M0 0h1' marker-end='url(#d)'/>");
     for around in ["class='h'", "fill='url(#p)'", "style='fill:url(#p)'"] {
         let doc = format!("<defs {around}>{part}</defs>{all}");
-        assert_eq!(ran("", &doc), Ok(1), "{around}");
+        assert_eq!(ran_with(100, "", &doc), Ok(1), "{around}");
     }
+}
+
+/// Rules that are not for a class are compared with the elements that have a pattern or a
+/// marker already, and with what is in each resource.
+#[test]
+fn svg_context_paints_by_rules_for_tags_are_only_counted_where_they_may_be_large() {
+    const LINE: &str = "<path class='l' d='M1 1h9' stroke='red'/>";
+    let ran = |rules: &str, lines: &str| {
+        let shapes = |count: usize| "<path d='M0 0h9'/>".repeat(count);
+        let (hatch, dots) = (shapes(200), shapes(50));
+        let doc = format!(
+            "<svg xmlns='{SVG_NS}' width='32' height='32'><style>.l{{marker-end:url(#m)}}{rules}</style><pattern id='p' width='9' height='9' patternUnits='userSpaceOnUse'>{hatch}</pattern><marker id='m'><path d='M0 0L4 2L0 4z' fill='context-stroke'/></marker><marker id='d'>{dots}</marker><rect width='9' height='9' fill='url(#p)'/>{lines}</svg>"
+        );
+        guarded(doc.as_bytes(), |checked, _| {
+            let before = exact::RUNS.get();
+            let result = check_text(&checked.doc, checked.css.as_ref(), checked.nesting.context);
+            Ok((result, exact::RUNS.get() - before))
+        })
+        .unwrap()
+    };
+    let lines = LINE.repeat(1000);
+    for (selector, exact) in [
+        ("pattern path", 0),
+        ("pattern>path", 0),
+        ("#p path", 0),
+        ("#p > *", 0),
+        ("pattern path, #none", 0),
+        ("[id=\"p\"] path", 0),
+        // The shape that has the hatch gets a marker by this one.
+        ("[width]", 1),
+    ] {
+        let rule = format!("{selector}{{marker-end:url(#d)}}");
+        assert_eq!(ran(&rule, &lines), (Ok(false), exact), "{selector}");
+    }
+    // Each line has a copy of the hatch with its dots: few lines may.
+    let tag = "pattern path{marker-end:url(#d)}";
+    let painted = |count: usize| LINE.replace("red", "url(#p)").repeat(count);
+    assert_eq!(ran(tag, &painted(40)), (Ok(false), 0));
+    assert_eq!(ran(tag, &painted(400)), (Err(Error::TooManyNodes), 1));
+    // All of these have a pattern by a rule, or from what is around them.
+    let plain = LINE.replace("stroke='red'", "").repeat(400);
+    for (rules, lines) in [
+        ("path{stroke:url(#p)}", plain.clone()),
+        ("svg>path{stroke:url(#p)}", plain.clone()),
+        ("g{stroke:url(#p)}", format!("<g>{plain}</g>")),
+        ("svg{fill:red}", format!("<g stroke='url(#p)'>{plain}</g>")),
+        ("g g{stroke:url(#p)}", format!("<g><g>{plain}</g></g>")),
+    ] {
+        let rules = format!("{tag}{rules}");
+        assert_eq!(
+            ran(&rules, &lines),
+            (Err(Error::TooManyNodes), 1),
+            "{rules}"
+        );
+    }
+    // Here none has one.
+    for rules in ["g{stroke:url(#p)}", "rect{fill:url(#p)}"] {
+        let rules = format!("{tag}{rules}");
+        assert_eq!(ran(&rules, &lines), (Ok(false), 0), "{rules}");
+    }
+}
+
+/// A paint that a rule makes a copy is not among those that the elements say.
+#[test]
+fn svg_safety_context_paints_by_rules_for_tags_are_counted() {
+    let counted = |rule: &str, head: &str| {
+        // The copies are more than is taken only if each line has both.
+        let lines = "<path d='M1 1h9' stroke='url(#p)' marker-end='url(#m)'/>".repeat(60);
+        let doc = format!(
+            "<svg xmlns='{SVG_NS}' width='32' height='32'><style>pattern path{{marker-end:url(#d)}}{rule}</style><pattern id='p' width='9' height='9' patternUnits='userSpaceOnUse'>{}</pattern><marker id='m'><path d='M0 0h1' {head}/><path d='M0 0h1' {head}/></marker><marker id='d'>{}</marker>{lines}</svg>",
+            "<path d='M0 0h9'/>".repeat(200),
+            "<path d='M0 0h9'/>".repeat(50),
+        );
+        guarded(doc.as_bytes(), |checked, _| {
+            check_text(&checked.doc, checked.css.as_ref(), checked.nesting.context)
+        })
+    };
+    assert_eq!(counted("", ""), Ok(false));
+    assert_eq!(
+        counted("", "fill='context-stroke'"),
+        Err(Error::TooManyNodes)
+    );
+    let rule = "marker path{fill:context-stroke}";
+    assert_eq!(counted(rule, ""), Err(Error::TooManyNodes));
 }

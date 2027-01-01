@@ -1034,6 +1034,8 @@ struct TextScan<'a, 'input> {
     /// What the rules for what resources draw name, and how many levels of it there may
     /// be. [`Self::matched`] takes the names of these.
     reached: Option<Box<(Loads, u64)>>,
+    /// What is told of the copies of paints, if [`chains`] tell what rules add.
+    contexts: Option<chains::Contexts>,
     /// Whether a resource that is converted counts as an element of what it
     /// draws, as rules may name others for it.
     counts_resources: bool,
@@ -1071,6 +1073,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             made: (0, 0),
             is_matched: false,
             reached: None,
+            contexts: None,
             counts_resources: false,
             has_middle: false,
             visiting: Vec::new(),
@@ -1350,8 +1353,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
             let drawn = Drawn::default().with(drawn, rounds.all);
             all_of(Self::spread(drawn, Added::default(), loads, levels, limit))
         };
-        let grown = added_to(most_drawn, &markers).saturating_add(plain);
-        let (made, chars) = if self.is_matched {
+        let mut grown = added_to(most_drawn, &markers).saturating_add(plain);
+        if let Some(contexts) = self.contexts {
+            grown = grown.min(contexts.pattern.max(gradient.into()));
+        }
+        let (made, chars) = if self.is_matched || self.contexts.is_some() {
             let (made, chars) = self.made;
             (most(made, added.made), most(chars, added.chars))
         } else {
@@ -1377,8 +1383,24 @@ impl<'a, 'input> TextScan<'a, 'input> {
             made.saturating_add(chars).saturating_mul(of) <= layers::MAX_VISITS.into()
                 && again.saturating_mul(of) <= limit
         };
+        let is_few = |paints: u64, copied: u64| {
+            let copies = paints.saturating_mul(copied.saturating_add(1));
+            made.saturating_add(copies) <= layers::MAX_VISITS.into()
+                && again.saturating_add(copies) <= limit
+        };
         if are_few(made, grown) {
             return true;
+        }
+        // Few elements may have such a paint. These are in resources, which hold no text.
+        if let Some(contexts) = self.contexts
+            && !has_copies
+            && !has_text
+            && is_few(contexts.paints, grown)
+        {
+            let has_context = |&it: &roxmltree::Node<'_, '_>| style_text(it).contains("context-");
+            if !sheets.styles.iter().any(has_context) {
+                return true;
+            }
         }
         // The copies are of gradients only, if no pattern is the paint around an element.
         let of_gradients = gradient == 0 || are_few(made, gradient.into());
@@ -1393,6 +1415,17 @@ impl<'a, 'input> TextScan<'a, 'input> {
             || of_gradients && !self.references.may_pattern_be_around(Some(&rules))
         {
             return true;
+        }
+        // The chains of resources tell more, where a rule is not for a class.
+        if self.contexts.is_none()
+            && !self.is_matched
+            && !inherits
+            && rounds == Rounds::NONE
+            && let Some(added) = self.added_within(&total, &rules, sheets, false)
+            && self.contexts.is_some()
+        {
+            self.added = added;
+            return self.has_few_copies(sheets, styled);
         }
         // Even what is drawn without what rules add may be too much.
         if self.is_matched || inherits || !are_few(most(self.made.0, 0), plain) {
