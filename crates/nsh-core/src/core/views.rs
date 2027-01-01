@@ -577,7 +577,8 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Adds what `elements` put in their parent ([`Self::placed`]) to `nodes`.
+    /// Adds what `elements` put in their parent ([`Self::placed`]) to `nodes`
+    /// (0 for a `Children`: [`Self::placed_with_children`]).
     pub(super) fn add_placed(&self, elements: &[Expanded], nodes: &mut Vec<NodeId>) {
         for e in elements {
             match e.part {
@@ -587,6 +588,37 @@ impl<M: TextEngine> Core<M> {
                 _ => nodes.push(e.id),
             }
         }
+    }
+
+    /// What `elements` of the view of `inst`, `host`'s, put in their parent,
+    /// with the JS children where a region that stays has them together.
+    #[cold]
+    #[inline(never)]
+    fn placed_with_children(
+        &self,
+        elements: &[Expanded],
+        host: NodeId,
+        inst: &Instance,
+    ) -> Vec<NodeId> {
+        let mut flat = Vec::with_capacity(elements.len());
+        self.flatten_regions(elements, &mut flat);
+        let mut nodes = Vec::with_capacity(flat.len() + inst.js_children.len());
+        for e in flat {
+            match e.part {
+                Part::Children if inst.children_are_at(e) => {
+                    self.add_children_here(host, inst, &mut nodes);
+                }
+                // (Placed elsewhere since.)
+                Part::Children => {}
+                Part::Filled(name) => {
+                    if let Some(fill) = self.fill_of(inst, name) {
+                        nodes.extend(self.fill_nodes_here(fill, None));
+                    }
+                }
+                _ => self.add_placed(std::slice::from_ref(e), &mut nodes),
+            }
+        }
+        nodes
     }
 
     /// The first node region `region` puts in its parent now, if any,
@@ -602,7 +634,10 @@ impl<M: TextEngine> Core<M> {
     /// The node an element of `inst`'s view puts first in its parent now.
     fn node_of(&self, e: &Expanded, inst: Option<&Instance>) -> Option<NodeId> {
         match e.part {
-            Part::Children => self.first_child(inst?),
+            // (Placed elsewhere since, they are not here.)
+            Part::Children => inst
+                .filter(|inst| inst.children_are_at(e))
+                .and_then(|inst| self.first_child(inst)),
             Part::Filled(name) => self
                 .fill_of(inst?, name)
                 .and_then(|f| self.fill_nodes_here(f, None).first().copied()),
@@ -801,7 +836,10 @@ impl<M: TextEngine> Core<M> {
                 region,
                 elements,
                 run,
-            } => self.reconcile_region(region, elements, run),
+            } => {
+                self.reconcile_region(region, elements, run);
+                self.restore_replaced();
+            }
             Patch::Placeholders {
                 region,
                 replacements,
@@ -990,7 +1028,8 @@ impl<M: TextEngine> Core<M> {
         let parent = state.parent;
         // The JS children were placed by this region: placed again below.
         let old_place = inst.children_at;
-        if state.children.iter().any(|e| e.part == Part::Children) {
+        let had_children = state.children.iter().any(|e| inst.children_are_at(e));
+        if had_children {
             inst.children_at = Placement::None;
         }
         // Rows kept where they were update through their item bindings:
@@ -1086,6 +1125,11 @@ impl<M: TextEngine> Core<M> {
         // What it holds resolves past its end to what follows it: its
         // regions, the JS children, what fills a slot.
         self.set_region_anchors(&out, host, &inst, state.anchor);
+        // (Or a row that stays is the children.)
+        let placeholder = match placeholder {
+            None if had_children => children_row(&out),
+            placeholder => placeholder,
+        };
         if let Some(at) = placeholder {
             let at_place = place(self.anchor_after(&out[at + 1..], host, &inst, state.anchor));
             self.place_children(&mut out, at, &mut inst, at_place);
@@ -1107,6 +1151,10 @@ impl<M: TextEngine> Core<M> {
                 // (As `placed` has it, without a list of its own for each.)
                 _ => nodes.push(e.id),
             }
+        }
+        // (A region that stays has them together: 0 stands for them.)
+        if inst.placed_together() && nodes.contains(&0) {
+            nodes = self.placed_with_children(&out, host, &inst);
         }
         self.children_placed(host, &mut inst, old_place);
         self.components.instances.insert(host, inst);
@@ -1526,6 +1574,27 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Puts the JS children back that left the tree as a view released where
+    /// it had them, after a later run or another region placed them
+    /// ([`Self::unplace_children`]).
+    #[inline]
+    pub(super) fn restore_replaced(&mut self) {
+        if !self.components.children_replaced.is_empty() {
+            self.restore_children();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restore_children(&mut self) {
+        for host in std::mem::take(&mut self.components.children_replaced) {
+            if let Some(inst) = self.components.instances.get(&host) {
+                let children = self.children_here(host, inst).into_iter().collect();
+                self.put_back_in(host, &children);
+            }
+        }
+    }
+
     /// Puts those of `children` that are `host`'s and out of the tree where
     /// its view has them.
     fn put_back_in(&mut self, host: NodeId, children: &FxHashSet<NodeId>) {
@@ -1834,6 +1903,13 @@ impl<M: TextEngine> Core<M> {
             }
         }
     }
+}
+
+/// Which of `rows` is the JS children.
+#[cold]
+#[inline(never)]
+fn children_row(rows: &[Expanded]) -> Option<usize> {
+    rows.iter().position(|e| e.part == Part::Children)
 }
 
 /// A placeholder element for a region of `tag` (it has no node).

@@ -686,7 +686,7 @@ pub(super) struct Instance {
     pub(super) fills: Vec<Fill>,
     /// Version of the latest slot-fill placement in this view.
     fill_placements: u32,
-    /// Version of the latest `Part::Children` placement in this view.
+    /// Version of the latest placement of the JS children in this view.
     children_placement: u32,
     /// What the view this one is in gives its element besides styles (its
     /// inline style, animated values, insets): they apply to its root,
@@ -876,6 +876,31 @@ pub(super) enum FillPart {
 }
 
 impl Instance {
+    /// Whether `e` is where its view has the JS children together: not one
+    /// that another run or region placed them in place of since.
+    #[inline(always)] // Asked of every row a region has.
+    pub(super) fn children_are_at(&self, e: &Expanded) -> bool {
+        matches!(e.part, Part::Children) && e.filled_placement == self.children_placement
+    }
+
+    /// Whether its view has placed the JS children together.
+    pub(super) fn placed_together(&self) -> bool {
+        self.children_owner.is_some()
+    }
+
+    /// Whether its view may place the JS children: nothing in it does, or
+    /// what did is of a run that is gone. A region runs again, and another
+    /// one opens, before what the last run made is released.
+    fn may_place_children(&self) -> bool {
+        match self.children_at {
+            Placement::None => true,
+            Placement::Each { .. } => self.js_kids.is_none_or(|kids| !kids.is_live()),
+            Placement::At(..) | Placement::Nested(..) => {
+                self.children_owner.is_some_and(|owner| !owner.is_live())
+            }
+        }
+    }
+
     fn new(
         inner: Inner,
         spec: Option<Arc<ComponentSpec>>,
@@ -1027,6 +1052,8 @@ pub(super) struct Expanded {
     /// The placement version a `Filled` part established when this element
     /// was applied. `fill.at` is the current placement: an older part
     /// leaving after a newer one moved the fill must not take it away again.
+    /// The same of where the JS children are ([`Instance::children_placement`]):
+    /// a `Children`, or the region of `children_each` (another region: 0).
     /// Of a `JsChild`, the host of the view it is in ([`Self::view_host`]).
     filled_placement: u32,
     pub(super) children: Vec<Expanded>,
@@ -1618,6 +1645,10 @@ pub(super) struct Components {
     /// nothing in the views would put them in again
     /// ([`Core::put_back_children`]).
     pub(super) back_each: Vec<(NodeId, NodeId)>,
+    /// Hosts whose view placed the JS children anew before it released
+    /// where it had them, which took them out of the tree: put back after
+    /// the region that did ([`Core::restore_replaced`]).
+    pub(super) children_replaced: Vec<NodeId>,
     #[cfg(test)]
     pub(super) cleanup_work: super::views::CleanupWork,
     /// The handlers dispatches looked at to find a node's (for a probe that
@@ -1988,6 +2019,7 @@ impl Default for Components {
             child_away: false,
             child_waits: false,
             back_each: Vec::new(),
+            children_replaced: Vec::new(),
             #[cfg(test)]
             cleanup_work: Default::default(),
             #[cfg(test)]
@@ -4089,6 +4121,7 @@ impl<M: TextEngine> Core<M> {
             let failed = self.render(host, &mut inst);
             let rerooted = inst.rooted != rooted;
             self.components.instances.insert(host, inst);
+            self.restore_replaced();
             if rerooted {
                 self.follow_base(host, rooted);
             }
@@ -5919,7 +5952,7 @@ impl<M: TextEngine> Core<M> {
             return Vec::new();
         }
         // The JS children were placed directly in this element: placed again below.
-        if old.iter().any(|e| e.part == Part::Children) {
+        if old.iter().any(|e| inst.children_are_at(e)) {
             inst.children_at = Placement::None;
         }
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
@@ -6319,55 +6352,6 @@ impl<M: TextEngine> Core<M> {
         host: NodeId,
         inst: &mut Instance,
     ) -> (Vec<Expanded>, Option<usize>) {
-        // `children_each`: one wrapper per JS child, keyed by it; in a view,
-        // a region following them.
-        let new = if new.iter().any(
-            |child| matches!(child, NewChild::Made(_, e) if matches!(e.kind, ElKind::EachChild(_))),
-        ) {
-            let mut each = Vec::with_capacity(new.len() + inst.js_children.len());
-            for child in new {
-                let NewChild::Made(owner, el) = child else {
-                    each.push(child);
-                    continue;
-                };
-                let ElKind::EachChild(place) = &el.kind else {
-                    each.push(NewChild::Made(owner, el));
-                    continue;
-                };
-                if inst.children_at != Placement::None {
-                    log::error!(target: "js", "a view places its children once");
-                    continue;
-                }
-                let nested = parent != host && self.is_host(parent);
-                inst.children_at = Placement::Each { parent, nested };
-                {
-                    let children = match inst.js_kids {
-                        Some(children) => children,
-                        None => *inst.js_kids.insert(crate::element::signal_with(
-                            inst.js_kids(),
-                            crate::element::SignalEquals::Never,
-                        )),
-                    };
-                    // A wrapper per child, kept while the child stays; its
-                    // position follows it.
-                    let place = place.clone();
-                    let count = crate::element::computed(move || children.with(Vec::len));
-                    let region = crate::element::each(
-                        children,
-                        |&(child, _): &(NodeId, JsText)| child,
-                        move |child, index| {
-                            let at = Position::of(index.node(), count.node());
-                            let (child, text) = child.get_untracked();
-                            place(Child::js(child, text), at)
-                        },
-                    );
-                    each.push(NewChild::Made(owner, region.0));
-                }
-            }
-            each
-        } else {
-            new
-        };
         let mut old: Vec<Option<Expanded>> = old.into_iter().map(Some).collect();
         let mut out = Vec::with_capacity(new.len());
         let mut placeholder = None;
@@ -6439,17 +6423,28 @@ impl<M: TextEngine> Core<M> {
             // What fills a slot this view placed there stays (another
             // view's): it leaves first.
             self.unplace_filled(&o, inst);
-            if nested && o.part == Part::Children {
-                // The JS children passed on stay (JS's): they leave.
-                for &child in &inst.js_children {
-                    let _ = self.intercept(Op::Remove { parent, child });
+            // (Most that leave are views with nothing in them.)
+            let replaced = inst.children_at != Placement::None
+                && !(o.part == Part::Node && o.children.is_empty())
+                && self.unplace_children(&o, inst);
+            if nested && self.passes_children(&o) {
+                // The JS children passed on stay (JS's): they leave, unless
+                // another run passes them on here again.
+                let again = matches!(inst.children_at, Placement::Nested(at, _) if at == parent);
+                if !(replaced && again) {
+                    for &child in &inst.js_children {
+                        let _ = self.intercept(Op::Remove { parent, child });
+                    }
                 }
-            } else if nested {
+            }
+            if nested && o.part != Part::Children {
                 for node in self.placed(&o) {
                     self.forget_nested(parent, node);
                 }
             }
-            self.unplace_children(&o, inst);
+            if replaced {
+                self.components.children_replaced.push(host);
+            }
             if part {
                 self.part_with(o);
             } else {
@@ -6540,7 +6535,7 @@ impl<M: TextEngine> Core<M> {
                 out.push(e);
             }
             ElKind::Children => {
-                if placeholder.is_some() || inst.children_at != Placement::None {
+                if placeholder.is_some() || !inst.may_place_children() {
                     log::error!(target: "js", "a view places its children once");
                     return;
                 }
@@ -6552,7 +6547,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 *placeholder = Some(out.len());
                 inst.children_owner = Some(crate::element::Owner::current());
-                out.push(Expanded::js(0, Part::Children));
+                let mut e = Expanded::js(0, Part::Children);
+                // (A row that is the children, as with `JsChild` below.)
+                e.key = el.key;
+                out.push(e);
             }
             ElKind::JsChild(id) => {
                 // Taken over, not released (that would detach it).
@@ -6569,8 +6567,13 @@ impl<M: TextEngine> Core<M> {
                     out.push(e);
                 }
             }
-            // Expanded above.
-            ElKind::EachChild(_) => {}
+            ElKind::EachChild(place) => {
+                if placeholder.is_some() || !inst.may_place_children() {
+                    log::error!(target: "js", "a view places its children once");
+                    return;
+                }
+                out.push(self.place_each(parent, place, host, inst));
+            }
             // A view's region: bound, its nodes come with its patches.
             ElKind::Region(region) => {
                 let id = self.bind_region(host, parent, region, inst);
@@ -6706,6 +6709,47 @@ impl<M: TextEngine> Core<M> {
                 out.push(e);
             }
         }
+    }
+
+    /// `children_each` in `parent`: one wrapper per JS child, keyed by it; in
+    /// a view, a region following them.
+    #[inline(never)]
+    fn place_each(
+        &mut self,
+        parent: NodeId,
+        place: PlaceFn,
+        host: NodeId,
+        inst: &mut Instance,
+    ) -> Expanded {
+        let nested = parent != host && self.is_host(parent);
+        // (A signal of a run that is gone went with it.)
+        let children = match inst.js_kids.filter(|kids| kids.is_live()) {
+            Some(children) => children,
+            None => *inst.js_kids.insert(crate::element::signal_with(
+                inst.js_kids(),
+                crate::element::SignalEquals::Never,
+            )),
+        };
+        // A wrapper per child, kept while the child stays; its position
+        // follows it.
+        let count = crate::element::computed(move || children.with(Vec::len));
+        let rows = crate::element::each(
+            children,
+            |&(child, _): &(NodeId, JsText)| child,
+            move |child, index| {
+                let at = Position::of(index.node(), count.node());
+                let (child, text) = child.get_untracked();
+                place(Child::js(child, text), at)
+            },
+        );
+        let ElKind::Region(rows) = rows.0.kind else {
+            unreachable!("`each` is a region")
+        };
+        let region = self.bind_region(host, parent, rows, inst);
+        let mut out = [super::views::region_placeholder(region)];
+        self.place_children(&mut out, 0, inst, Placement::Each { parent, nested });
+        let [rows] = out;
+        rows
     }
 
     /// Where `child` is among the content (`js_children`) of the nested
@@ -7209,8 +7253,9 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Stamps the latest `Part::Children` placement version on `out[at]` and
-    /// records `inst.children_at`.
+    /// Stamps the latest version of the JS children's placement on `out[at]`
+    /// (`Part::Children`, or the region of `children_each`) and records
+    /// `inst.children_at`.
     pub(super) fn place_children(
         &self,
         out: &mut [Expanded],
@@ -7223,30 +7268,50 @@ impl<M: TextEngine> Core<M> {
         inst.children_at = at_place;
     }
 
-    /// `e` and what it holds leave this view: if it held the active
-    /// `Part::Children` placement (including inside a nested region), clear
-    /// `inst.children_at` without clobbering a newer placement made in the
-    /// same commit.
-    pub(super) fn unplace_children(&self, e: &Expanded, inst: &mut Instance) {
+    /// Whether `e`, content of a nested component, is where the view passes
+    /// its JS children on to it: together, or in a region that does.
+    fn passes_children(&self, e: &Expanded) -> bool {
         match e.part {
-            Part::Children => {
-                if e.filled_placement != 0 && inst.children_placement == e.filled_placement {
-                    inst.children_at = Placement::None;
-                }
+            Part::Children => true,
+            // (Not the rows of `children_each`: each is its own.)
+            Part::Region(region) if e.filled_placement == 0 => {
+                let state = self.components.regions.get(&region);
+                state.is_some_and(|state| state.children.iter().any(|e| self.passes_children(e)))
             }
-            Part::Region(region) => {
-                if let Some(state) = self.components.regions.get(&region) {
-                    for c in &state.children {
-                        self.unplace_children(c, inst);
-                    }
-                }
-            }
-            _ => {
-                for c in &e.children {
-                    self.unplace_children(c, inst);
-                }
-            }
+            _ => false,
         }
+    }
+
+    /// `e` and what it holds leave this view: if it held the active place of
+    /// the JS children (`Part::Children` or the region of `children_each`,
+    /// including inside a nested region), clear `inst.children_at`. Returns
+    /// whether it held one that a newer placement, made in the same commit,
+    /// took over from: that one stays, but as `e` is released the children
+    /// leave the tree ([`Components::children_replaced`]).
+    pub(super) fn unplace_children(&self, e: &Expanded, inst: &mut Instance) -> bool {
+        let held = match e.part {
+            Part::Children | Part::Region(_) => e.filled_placement,
+            _ => 0,
+        };
+        if held != 0 {
+            let active = inst.children_placement == held;
+            if active {
+                inst.children_at = Placement::None;
+            }
+            return !active && inst.children_at != Placement::None;
+        }
+        let children = match e.part {
+            Part::Region(region) => match self.components.regions.get(&region) {
+                Some(state) => &state.children,
+                None => return false,
+            },
+            _ => &e.children,
+        };
+        let mut replaced = false;
+        for c in children {
+            replaced |= self.unplace_children(c, inst);
+        }
+        replaced
     }
 
     /// `e` and what it holds leave this view: what fills a slot it placed

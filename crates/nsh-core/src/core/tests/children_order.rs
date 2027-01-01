@@ -795,10 +795,7 @@ fn at_three(props: GroupProps, shown: bool) -> impl IntoElement {
     let pages = signal(0u32);
     PAGES.with(|s| s.set(Some(pages)));
     let children = props.children;
-    view().child(when(
-        move || (pages.get() == 3) == shown,
-        move || children,
-    ))
+    view().child(when(move || (pages.get() == 3) == shown, move || children))
 }
 
 #[component]
@@ -1364,4 +1361,334 @@ fn a_child_that_left_is_not_shown_by_a_region_of_a_nested_component() {
     stays_gone_as_the_gate_opens::<EachToGatedShells>(&mut wrong);
     stays_gone_as_the_gate_opens::<EachToEachToGated>(&mut wrong);
     wrong.finish();
+}
+
+/// How a view shows its children ([`Shows`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// One by one in a view.
+    Each,
+    /// One by one in a view, each in a view of its own.
+    EachWrapped,
+    /// One by one in the content of a component.
+    EachInShell,
+    /// Together in a view.
+    All,
+    /// Together in the content of a component.
+    AllInShell,
+    /// Together, where the region is.
+    Bare,
+    /// Together and by a view, in another region there.
+    InWhen,
+    Not,
+}
+
+/// What of a view shows them each of its two ways in turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Turns {
+    /// One region, which runs again.
+    Region,
+    /// A `when` for each way: as one closes the other opens.
+    Whens,
+    /// The same, the second way first.
+    WhensBack,
+}
+
+thread_local! {
+    static SHOWS: Cell<([Way; 2], Turns, bool, u32)> =
+        const { Cell::new(([Way::Each; 2], Turns::Region, false, 0)) };
+}
+
+/// Shows its children in one of two ways, by whether the pages are odd, as
+/// [`SHOWS`] says: the ways, how it turns from one to the other, whether it
+/// does in the content of a component, and the pages at first.
+#[component]
+fn Shows(props: GroupProps) -> impl IntoElement {
+    fn show(way: Way, kids: &Children) -> AnyElement {
+        let kids = *kids;
+        match way {
+            Way::Each => view()
+                .test_id("each")
+                .children_each(kids, |child, _| child)
+                .into_element(),
+            Way::EachWrapped => view()
+                .test_id("each")
+                .children_each(kids, |child, _| view().test_id("own").child(child))
+                .into_element(),
+            Way::EachInShell => shell().children_each(kids, |child, _| child).into_element(),
+            Way::All => view().test_id("all").child(kids).into_element(),
+            Way::AllInShell => shell().child(kids).into_element(),
+            Way::Bare => kids.into_element(),
+            Way::InWhen => when(
+                || true,
+                move || vec![view().test_id("by").into_element(), kids.into_element()],
+            )
+            .into_element(),
+            Way::Not => view().test_id("not").into_element(),
+        }
+    }
+    let ([even, odd], turns, in_shell, at_first) = SHOWS.with(Cell::get);
+    let pages = signal(at_first);
+    PAGES.with(|s| s.set(Some(pages)));
+    let kids = props.children;
+    let is_odd = move || pages.get() % 2 == 1;
+    let (evens, odds) = (kids, kids);
+    let regions = match turns {
+        Turns::Region => vec![dynamic(move || {
+            vec![show(if is_odd() { odd } else { even }, &kids)]
+        })],
+        Turns::Whens | Turns::WhensBack => {
+            let mut whens = vec![
+                when(move || !is_odd(), move || show(even, &evens)).into_element(),
+                when(is_odd, move || show(odd, &odds)).into_element(),
+            ];
+            if turns == Turns::WhensBack {
+                whens.reverse();
+            }
+            whens
+        }
+    };
+    if in_shell {
+        shell()
+            .children(regions)
+            .child(view().test_id("tail"))
+            .into_element()
+    } else {
+        view()
+            .test_id("row")
+            .children(regions)
+            .child(view().test_id("tail"))
+            .into_element()
+    }
+}
+
+/// A region that places the children runs again, or another one places them
+/// as it closes: they are all there, where a view made so has them, whatever
+/// JS did to them in that commit.
+#[test]
+fn children_stay_as_another_run_places_them() {
+    use Way::*;
+    let ways = [
+        Each,
+        EachWrapped,
+        EachInShell,
+        All,
+        AllInShell,
+        Bare,
+        InWhen,
+        Not,
+    ];
+    let mut wrong = Vec::new();
+    for turns in [Turns::Region, Turns::Whens, Turns::WhensBack] {
+        for in_shell in [false, true] {
+            for (even, odd) in ways.into_iter().flat_map(|a| ways.map(|b| (a, b))) {
+                let shows = |pages| SHOWS.with(|s| s.set(([even, odd], turns, in_shell, pages)));
+                shows(0);
+                let mut kids: Vec<NodeId> = vec![1000, 1002, 1004];
+                let mut c = mount_js::<Shows>(&kids);
+                let back = |child, before| Op::Insert {
+                    parent: 2,
+                    child,
+                    before,
+                };
+                let steps: [(&str, u32, Vec<Op>, &[NodeId]); 8] = [
+                    ("turned", 1, vec![], &[1000, 1002, 1004]),
+                    ("turned back", 2, vec![], &[1000, 1002, 1004]),
+                    ("turned twice", 4, vec![], &[1000, 1002, 1004]),
+                    ("one left", 5, vec![js_removes(1002)], &[1000, 1004]),
+                    (
+                        "one joined",
+                        6,
+                        js_child(1006, Some(1004)),
+                        &[1000, 1006, 1004],
+                    ),
+                    (
+                        "one moved",
+                        7,
+                        vec![js_removes(1000), back(1000, None)],
+                        &[1006, 1004, 1000],
+                    ),
+                    (
+                        "no turn, one left",
+                        7,
+                        vec![js_removes(1004)],
+                        &[1006, 1000],
+                    ),
+                    (
+                        "no turn, one joined",
+                        7,
+                        js_child(1008, None),
+                        &[1006, 1000, 1008],
+                    ),
+                ];
+                for (step, pages, ops, after) in steps {
+                    apply(&mut c, ops);
+                    write(&mut c, || set_pages(pages));
+                    kids = after.to_vec();
+                    let signal = PAGES.with(Cell::get);
+                    shows(pages);
+                    let fresh = mount_js::<Shows>(&kids);
+                    PAGES.with(|s| s.set(signal));
+                    let (got, expected) = (within(&c, 2), within(&fresh, 2));
+                    if got != expected {
+                        wrong.push(format!(
+                            "{turns:?} {even:?} {odd:?} in_shell {in_shell}: {step}\n  got      {}\n  expected {}",
+                            got.join(" "),
+                            expected.join(" ")
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Rows by [`KIDS`], of which the one with key 0 shows the children, as
+/// [`SHOWS`]' first way says, and the others a view of their own.
+#[component]
+fn RowsAround(props: GroupProps) -> impl IntoElement {
+    let ([way, _], _, in_shell, _) = SHOWS.with(Cell::get);
+    let rows = signal(vec![0u32]);
+    KIDS.with(|s| s.set(Some(rows)));
+    let kids = props.children;
+    let rows = each(
+        rows,
+        |&i| i,
+        move |i, _| {
+            let i = i.get_untracked();
+            match way {
+                _ if i != 0 => view().test_id(&format!("row-{i}")).into_element(),
+                Way::Bare => kids.into_element(),
+                Way::InWhen => when(|| true, move || kids).into_element(),
+                _ => view().test_id("all").child(kids).into_element(),
+            }
+        },
+    );
+    if in_shell {
+        shell()
+            .child(rows)
+            .child(view().test_id("tail"))
+            .into_element()
+    } else {
+        view()
+            .test_id("row")
+            .child(rows)
+            .child(view().test_id("tail"))
+            .into_element()
+    }
+}
+
+/// The row of an `each` that is the children, or a region with them, keeps
+/// them and its place as rows come, go and move around it.
+#[test]
+fn children_stay_in_a_row_that_stays() {
+    let mut wrong = Vec::new();
+    for way in [Way::Bare, Way::InWhen, Way::All] {
+        for in_shell in [false, true] {
+            SHOWS.with(|s| s.set(([way; 2], Turns::Region, in_shell, 0)));
+            let mut c = mount_js::<RowsAround>(&[4, 6]);
+            let steps: [&[u32]; 9] = [
+                &[0, 1],
+                &[2, 0, 1],
+                &[3, 2, 0, 1, 5],
+                &[0, 3, 2, 1, 5],
+                &[1, 5, 3, 0],
+                &[7, 0],
+                &[0],
+                &[8, 9, 0, 10],
+                &[10, 0, 8],
+            ];
+            for rows in steps {
+                write(&mut c, || set_kids(rows));
+                let mut expected = Vec::new();
+                for &i in rows {
+                    match i {
+                        0 if way == Way::All => {
+                            expected.extend(["all", "kid-4", "kid-6"].map(String::from))
+                        }
+                        0 => expected.extend(["kid-4", "kid-6"].map(String::from)),
+                        _ => expected.push(format!("row-{i}")),
+                    }
+                }
+                expected.push("tail".into());
+                let mut got = within(&c, 2);
+                got.retain(|id| id != "row");
+                if got != expected {
+                    wrong.push(format!(
+                        "{way:?}, in_shell {in_shell}: {rows:?}\n  got      {}\n  expected {}",
+                        got.join(" "),
+                        expected.join(" ")
+                    ));
+                }
+            }
+            // And JS's changes after that.
+            apply(&mut c, js_child(8, Some(6)));
+            write(&mut c, || set_kids(&[10, 0, 11]));
+            apply(&mut c, vec![js_removes(4)]);
+            let _ = c.commit();
+            let mut got = within(&c, 2);
+            got.retain(|id| id != "row" && id != "all");
+            if got.join(" ") != "row-10 kid-8 kid-6 row-11 tail" {
+                wrong.push(format!(
+                    "{way:?}, in_shell {in_shell}: then {}",
+                    got.join(" ")
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Children JS makes while they show.
+#[derive(Clone, PartialEq, Props)]
+struct LazyGroupProps {
+    #[prop(lazy)]
+    children: crate::element::Prop<Children>,
+}
+
+/// Shows its children one by one while the pages are even.
+#[component]
+fn Folds(props: LazyGroupProps) -> impl IntoElement {
+    let pages = signal(0);
+    PAGES.with(|s| s.set(Some(pages)));
+    view().test_id("row").child(when(
+        move || pages.get() % 2 == 0,
+        move || view().children_each(props.children.get(), |child, _| child),
+    ))
+}
+
+/// JS hears that lazy children placed one by one are not any more, as it does
+/// of those placed together, and makes them again as they are.
+#[test]
+fn lazy_children_one_by_one_go_as_their_region_closes() {
+    let mut c = mount_js::<Folds>(&[]);
+    let wanted = |c: &mut Core<FakeEngine>| {
+        let mut events = Vec::new();
+        c.take_events(&mut events);
+        let wanted = events.into_iter().filter_map(|event| match event {
+            crate::element::JsEvent::Children { host: 2, wanted } => Some(wanted),
+            _ => None,
+        });
+        wanted.collect::<Vec<_>>()
+    };
+    assert_eq!(wanted(&mut c), [true], "mounted");
+    apply(&mut c, js_child(4, None));
+    let _ = c.commit();
+    assert_eq!(within(&c, 2), ["kid-4"]);
+    write(&mut c, || set_pages(1));
+    assert_eq!(wanted(&mut c), [false], "closed");
+    apply(&mut c, vec![js_removes(4)]);
+    let _ = c.commit();
+    write(&mut c, || set_pages(2));
+    assert_eq!(wanted(&mut c), [true], "open again");
+    apply(&mut c, js_child(6, None));
+    let _ = c.commit();
+    assert_eq!(within(&c, 2), ["kid-6"]);
 }
