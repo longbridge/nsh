@@ -2678,7 +2678,7 @@ mod tests {
             });
             style
         };
-        let shape = |css: &str| crate::css::clip_path(css).unwrap();
+        let shape = |css: &str| crate::css::clip_path(css).unwrap().0;
         let corner = |cut: f32| {
             shape(&format!(
                 "polygon(0 0, calc(100% - {cut}px) 0, 100% {cut}px, 100% 100%)"

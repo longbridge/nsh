@@ -494,14 +494,55 @@ pub struct Decomposed {
     pub perspective: Option<Points>,
 }
 
+/// The entries of a transform, in order, and which are lengths in `rem`.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Parsed {
+    pub(crate) ops: Vec<TransformOp>,
+    rems: u32,
+    /// An entry past the 32nd is in `rem`.
+    past: bool,
+}
+
+impl Parsed {
+    fn push(&mut self, op: TransformOp) {
+        self.ops.push(op);
+    }
+
+    /// An entry that is in `rem` when `rem`.
+    fn push_length(&mut self, (op, rem): (TransformOp, bool)) {
+        if rem {
+            match 1_u32.checked_shl(self.ops.len() as u32) {
+                Some(bit) => self.rems |= bit,
+                None => self.past = true,
+            }
+        }
+        self.ops.push(op);
+    }
+
+    /// Which entries are in `rem`, the first at bit 0; none where the text
+    /// has to tell, for more entries than there are bits.
+    pub(crate) fn rems(&self) -> u32 {
+        if self.past { 0 } else { self.rems }
+    }
+}
+
+impl From<Vec<TransformOp>> for Parsed {
+    fn from(ops: Vec<TransformOp>) -> Self {
+        Parsed {
+            ops,
+            ..Self::default()
+        }
+    }
+}
+
 /// CSS's `transform` (`"translateX(10px) rotate(45deg) scale(1.5)"`,
 /// `"none"`) as entries, in order: `translate()` / `translateX()` /
 /// `translateY()` (lengths, or percentages of the view's size), `scale()`
 /// / `scaleX()` / `scaleY()`, `rotate()` / `rotateZ()` / `rotateX()` /
 /// `rotateY()`, `skew()` / `skewX()` / `skewY()` (angles) and
 /// `perspective()`. `None` for anything else.
-pub(crate) fn parse_css(s: &str) -> Option<Vec<TransformOp>> {
-    let mut out = Vec::new();
+pub(crate) fn parse_css(s: &str) -> Option<Parsed> {
+    let mut out = Parsed::default();
     let mut rest = s.trim();
     if rest == "none" {
         return Some(out);
@@ -520,26 +561,29 @@ pub(crate) fn parse_css(s: &str) -> Option<Vec<TransformOp>> {
 }
 
 /// One function of [`parse_css`], pushed onto `out`.
-fn function(name: &str, args: &[&str], out: &mut Vec<TransformOp>) -> Option<()> {
+fn function(name: &str, args: &[&str], out: &mut Parsed) -> Option<()> {
     use TransformKind::*;
     let op = |kind, value| TransformOp { kind, value };
     match name {
         "translate" if matches!(args.len(), 1 | 2) => {
-            out.push(translation(false, args[0])?);
+            out.push_length(translation_unit(false, args[0])?);
             if let Some(y) = args.get(1) {
-                out.push(translation(true, y)?);
+                out.push_length(translation_unit(true, y)?);
             }
         }
         "translateX" | "translateY" if args.len() == 1 => {
-            out.push(translation(name == "translateY", args[0])?)
+            out.push_length(translation_unit(name == "translateY", args[0])?)
         }
         "scale" if args.len() == 1 => out.push(op(Scale, crate::css::amount(args[0])?)),
         "scale" if args.len() == 2 => {
             out.push(op(ScaleX, crate::css::amount(args[0])?));
             out.push(op(ScaleY, crate::css::amount(args[1])?));
         }
+        "perspective" if args.len() == 1 => {
+            let (value, rem) = crate::css::length_unit(args[0])?;
+            out.push_length((op(Perspective, value), rem));
+        }
         "scaleX" | "scaleY" | "rotate" | "rotateZ" | "rotateX" | "rotateY" | "skewX" | "skewY"
-        | "perspective"
             if args.len() == 1 =>
         {
             let kind = match name {
@@ -547,7 +591,6 @@ fn function(name: &str, args: &[&str], out: &mut Vec<TransformOp>) -> Option<()>
                 other => TransformKind::parse(other)?,
             };
             let value = match kind {
-                Perspective => crate::css::length(args[0])?,
                 k if k.is_angle() => crate::css::angle(args[0])?,
                 _ => crate::css::amount(args[0])?,
             };
@@ -567,37 +610,44 @@ fn function(name: &str, args: &[&str], out: &mut Vec<TransformOp>) -> Option<()>
 /// A translation along x (or y when `vertical`) as CSS writes one: a
 /// length (`"10px"`, `"2rem"`, `"0"`), or a percentage of the view's size.
 pub fn translation(vertical: bool, s: &str) -> Option<TransformOp> {
+    translation_unit(vertical, s).map(|(op, _)| op)
+}
+
+/// [`translation`], and whether it is in `rem`.
+fn translation_unit(vertical: bool, s: &str) -> Option<(TransformOp, bool)> {
     use TransformKind::*;
-    let (kind, value) = match s.trim().strip_suffix('%') {
+    let (kind, (value, rem)) = match s.trim().strip_suffix('%') {
         Some(p) => (
             if vertical {
                 TranslateYFraction
             } else {
                 TranslateXFraction
             },
-            crate::css::number(p)? / 100.0,
+            (crate::css::number(p)? / 100.0, false),
         ),
         None => (
             if vertical { TranslateY } else { TranslateX },
-            crate::css::length(s)?,
+            crate::css::length_unit(s)?,
         ),
     };
-    Some(TransformOp { kind, value })
+    Some((TransformOp { kind, value }, rem))
 }
 
 /// CSS's `translate` property (`"10px"`, `"10px 50%"`, `"none"`): x, then
 /// y when given.
-pub(crate) fn parse_translate(s: &str) -> Option<Vec<TransformOp>> {
+pub(crate) fn parse_translate(s: &str) -> Option<Parsed> {
     let s = s.trim();
     if s == "none" {
-        return Some(Vec::new());
+        return Some(Parsed::default());
     }
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    match parts[..] {
-        [x] => Some(vec![translation(false, x)?]),
-        [x, y] => Some(vec![translation(false, x)?, translation(true, y)?]),
-        _ => None,
+    let mut out = Parsed::default();
+    for (i, part) in s.split_whitespace().enumerate() {
+        if i == 2 {
+            return None;
+        }
+        out.push_length(translation_unit(i == 1, part)?);
     }
+    (!out.ops.is_empty()).then_some(out)
 }
 
 /// CSS's `rotate` property (`"45deg"`, `"x 90deg"`, `"none"`): a turn
@@ -662,7 +712,13 @@ mod tests {
     fn css_transforms_parse_as_a_browser_reads_them() {
         use TransformKind::*;
         let ops = |s: &str| {
-            parse_css(s).map(|ops| ops.iter().map(|o| (o.kind, o.value)).collect::<Vec<_>>())
+            parse_css(s).map(|parsed| {
+                parsed
+                    .ops
+                    .iter()
+                    .map(|o| (o.kind, o.value))
+                    .collect::<Vec<_>>()
+            })
         };
         assert_eq!(
             ops("translateX(10px) rotate(45deg) scale(1.5)"),

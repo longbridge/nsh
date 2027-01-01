@@ -2300,24 +2300,25 @@ impl EnvEdges {
 /// <length>)`, `calc(env(name) + <length>)` or `calc(<length> +
 /// env(name))`. `None` when `s` uses no `env()`; else the length part (in
 /// points) and the variable (none when an unknown name's fallback stands
-/// in for it), or an error for anything else.
-pub(crate) fn env_length(s: &str) -> Option<Result<(f32, Option<EnvVar>), StyleError>> {
+/// in for it), or an error for anything else. Then whether the length is in
+/// `rem` (not for an unknown name's: its text tells).
+pub(crate) fn env_length(s: &str) -> Option<Result<(f32, Option<EnvVar>, bool), StyleError>> {
     if !s.contains("env(") {
         return None;
     }
     // One term: `env(...)` or a length.
-    fn term(s: &str) -> Option<(f32, Option<EnvVar>)> {
+    fn term(s: &str) -> Option<(f32, Option<EnvVar>, bool)> {
         let Some(args) = s.strip_prefix("env(").and_then(|r| r.strip_suffix(')')) else {
-            return Some((css::length(s)?, None));
+            return css::length_unit(s).map(|(length, rem)| (length, None, rem));
         };
         let (name, fallback) = match args.split_once(',') {
             Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
             None => (args.trim(), None),
         };
         match EnvVar::parse(name) {
-            Some(var) => Some((0.0, Some(var))),
+            Some(var) => Some((0.0, Some(var), false)),
             // CSS: an unknown variable is its fallback.
-            None => Some((css::length(fallback?)?, None)),
+            None => Some((css::length(fallback?)?, None, false)),
         }
     }
     let parse = |s: &str| {
@@ -2349,7 +2350,7 @@ pub(crate) fn env_length(s: &str) -> Option<Result<(f32, Option<EnvVar>), StyleE
         if a.1.is_some() && b.1.is_some() {
             return None;
         }
-        Some((a.0 + b.0, a.1.or(b.1)))
+        Some((a.0 + b.0, a.1.or(b.1), a.2 || b.2))
     };
     Some(parse(s).ok_or(StyleError::InvalidValue))
 }
@@ -2369,38 +2370,44 @@ fn edges(key: StyleKey) -> &'static [usize] {
     }
 }
 
-/// The length part of an `env()` value, in points ([`env_length`]).
-fn env_points(v: StyleValue<'_>) -> Points {
-    match v {
-        StyleValue::Str(s) => px(env_length(s).and_then(Result::ok).map_or(0.0, |(l, _)| l)),
-        _ => Points::ZERO,
+/// The value of an `env()` and a length, in `rem` or not.
+fn env_value(length: f32, var: EnvVar, rem: bool) -> PropertyValue {
+    match rem {
+        true => PropertyValue::EnvRems(px(length), var),
+        false => PropertyValue::EnvLength(px(length), var),
     }
 }
 
 /// A padding edge: its length and its `env()` term.
-fn padding_edge(v: StyleValue<'_>) -> Result<(LengthPercentage, Option<EnvVar>), StyleError> {
+fn padding_edge(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     if let StyleValue::Str(s) = v
         && let Some(env) = env_length(s)
     {
-        let (length, var) = env?;
+        let (length, var, rem) = env?;
         // Padding is never negative.
         if length < 0.0 {
             return Err(StyleError::InvalidValue);
         }
-        return Ok((LengthPercentage::length(length), var));
+        return Ok(match var {
+            Some(var) => env_value(length, var, rem),
+            None => PropertyValue::Lp(LengthPercentage::length(length)),
+        });
     }
-    Ok((lp_or_zero(v)?, None))
+    Ok(PropertyValue::Lp(lp_or_zero(v)?))
 }
 
 /// A margin edge: its length and its `env()` term.
-fn margin_edge(v: StyleValue<'_>) -> Result<(LengthPercentageAuto, Option<EnvVar>), StyleError> {
+fn margin_edge(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
     if let StyleValue::Str(s) = v
         && let Some(env) = env_length(s)
     {
-        let (length, var) = env?;
-        return Ok((LengthPercentageAuto::length(length), var));
+        let (length, var, rem) = env?;
+        return Ok(match var {
+            Some(var) => env_value(length, var, rem),
+            None => PropertyValue::Lpa(LengthPercentageAuto::length(length)),
+        });
     }
-    Ok((lpa_or_zero(v)?, None))
+    Ok(PropertyValue::Lpa(lpa_or_zero(v)?))
 }
 
 /// Properties named by start and end (`marginStart`, `borderTopEndRadius`
@@ -2978,9 +2985,16 @@ pub enum PropertyValue {
     /// [`PropertyValue::TransformRems`]: its edges from the top, then its
     /// radii from the top left.
     InsetRems(crate::ClipInset, u8),
-    /// [`PropertyValue::Filters`], as [`PropertyValue::TransformRems`]: its
-    /// `blur()`s.
+    /// [`PropertyValue::Filters`], as [`PropertyValue::TransformRems`]:
+    /// three bits for each filter, for the radius of a `blur()` or the
+    /// offsets and the blur of a `drop-shadow()`.
     FilterRems(Rc<[(Filter, bool)]>, u32),
+    /// [`PropertyValue::TextShadow`], as [`PropertyValue::TransformRems`]:
+    /// its offsets, then its blur.
+    TextShadowRems(TextShadow, bool, u8),
+    /// [`PropertyValue::EnvLength`] with its length in `rem`, in points at
+    /// the default base font size.
+    EnvRems(Points, EnvVar),
     /// The property's default (`null`).
     Default,
     /// `borderStyle`, `outlineStyle`: the style and whether it hides the
@@ -3155,6 +3169,10 @@ impl std::hash::Hash for PropertyValue {
             V::TransformRems(steps, rems) => (steps.len(), rems).hash(state),
             V::InsetRems(c, rems) => (c.offsets, c.fractions, c.radii, rems).hash(state),
             V::FilterRems(l, rems) => (l.len(), rems).hash(state),
+            V::TextShadowRems(s, named, rems) => {
+                (s.color, s.offset_x, s.offset_y, s.radius, named, rems).hash(state)
+            }
+            V::EnvRems(p, var) => (p, discriminant(var)).hash(state),
             V::TransformOrigin(o) => (o.x, o.y, o.z).hash(state),
             V::FontWeight(w) => w.hash(state),
             V::LineHeight(l) => {
@@ -3307,6 +3325,10 @@ impl PropertyValue {
 
     #[cold]
     fn keep_rem_of(&mut self, key: StyleKey, s: &str) {
+        // Marked as it was parsed.
+        if self.reads_rem() {
+            return;
+        }
         let ends = s.trim_end().as_bytes().last_chunk::<3>();
         let ends = ends.is_some_and(|unit| unit.eq_ignore_ascii_case(b"rem"));
         if ends {
@@ -3323,9 +3345,6 @@ impl PropertyValue {
                 return;
             }
         }
-        if self.mark_rems(s) {
-            return;
-        }
         if let Some(written) = WrittenInRem::find(key, s) {
             *self = PropertyValue::Rem(written);
             return;
@@ -3335,53 +3354,6 @@ impl PropertyValue {
         }
         let value = std::mem::replace(self, PropertyValue::Default);
         *self = PropertyValue::Rem(WrittenInRem::keep(key, s, value));
-    }
-
-    /// Marks which lengths of a transform, an `inset()` or a list of filters
-    /// are in `rem`, going by the numbers of its text `s`: a text is not kept
-    /// then, which would take two allocations. `false` if they do not match
-    /// one to one (a `calc()`, a `drop-shadow()`).
-    fn mark_rems(&mut self, s: &str) -> bool {
-        use PropertyValue as V;
-        let mut numbers = css::Numbers::new(s);
-        let marked = match self {
-            V::Transform(steps) => {
-                let lengths = steps.iter().map(|&(kind, value, _)| {
-                    use TransformKind::{Perspective, TranslateX, TranslateY};
-                    matches!(kind, TranslateX | TranslateY | Perspective).then_some(value)
-                });
-                let Some(rems @ 1..) = numbers.rems_of(lengths) else {
-                    return false;
-                };
-                V::TransformRems(std::mem::take(steps), rems)
-            }
-            V::Filters(list) => {
-                let all = list.iter();
-                if all
-                    .clone()
-                    .any(|(f, _)| matches!(f, Filter::DropShadow { .. }))
-                {
-                    return false;
-                }
-                let lengths = all.map(|(filter, _)| match filter {
-                    Filter::Blur(radius) => Some(radius.0),
-                    _ => None,
-                });
-                let Some(rems @ 1..) = numbers.rems_of(lengths) else {
-                    return false;
-                };
-                V::FilterRems(list.clone(), rems)
-            }
-            V::ClipPath(Some(ClipPath::Inset(inset))) => {
-                let Some(rems @ 1..) = css::inset_rems(s, inset) else {
-                    return false;
-                };
-                V::InsetRems(*inset, rems)
-            }
-            _ => return false,
-        };
-        *self = marked;
-        true
     }
 
     /// The points of a value that is one length, for the properties that take
@@ -3435,14 +3407,31 @@ impl PropertyValue {
                 Some(Ok(PropertyValue::ClipPath(Some(inset.into()))))
             }
             PropertyValue::FilterRems(list, rems) => {
-                let list = list.iter().enumerate().map(|(i, &(filter, named))| {
-                    let filter = match filter {
-                        Filter::Blur(radius) => Filter::Blur(radius * scale(*rems, i)),
-                        other => other,
-                    };
+                let list = list.iter().enumerate().map(|(i, &(mut filter, named))| {
+                    let lengths = css::filter_lengths(&mut filter).into_iter().enumerate();
+                    for (n, length) in lengths {
+                        if let Some(length) = length {
+                            length.0 *= scale(rems >> (3 * i).min(31), n);
+                        }
+                    }
                     (filter, named)
                 });
                 Some(Ok(PropertyValue::Filters(list.collect())))
+            }
+            PropertyValue::TextShadowRems(shadow, named, rems) => {
+                let mut shadow = *shadow;
+                let lengths = [
+                    &mut shadow.offset_x,
+                    &mut shadow.offset_y,
+                    &mut shadow.radius,
+                ];
+                for (i, length) in lengths.into_iter().enumerate() {
+                    length.0 *= scale((*rems).into(), i);
+                }
+                Some(Ok(PropertyValue::TextShadow(Some((shadow, *named)))))
+            }
+            PropertyValue::EnvRems(p, var) => {
+                Some(Ok(PropertyValue::EnvLength(*p * (rem / REM_SIZE), *var)))
             }
             _ => None,
         }
@@ -3458,6 +3447,8 @@ impl PropertyValue {
                 | PropertyValue::TransformRems(..)
                 | PropertyValue::InsetRems(..)
                 | PropertyValue::FilterRems(..)
+                | PropertyValue::TextShadowRems(..)
+                | PropertyValue::EnvRems(..)
                 | PropertyValue::LineHeight(LineHeight::Rems(_))
         )
     }
@@ -4542,20 +4533,14 @@ impl StyleKey {
             | K::MarginTop
             | K::MarginRight
             | K::MarginBottom
-            | K::MarginLeft => match margin_edge(value)? {
-                (_, Some(var)) => PropertyValue::EnvLength(env_points(value), var),
-                (v, None) => PropertyValue::Lpa(v),
-            },
+            | K::MarginLeft => margin_edge(value)?,
             K::Padding
             | K::PaddingHorizontal
             | K::PaddingVertical
             | K::PaddingTop
             | K::PaddingRight
             | K::PaddingBottom
-            | K::PaddingLeft => match padding_edge(value)? {
-                (_, Some(var)) => PropertyValue::EnvLength(env_points(value), var),
-                (v, None) => PropertyValue::Lp(v),
-            },
+            | K::PaddingLeft => padding_edge(value)?,
             K::Gap | K::RowGap | K::ColumnGap => PropertyValue::Lp(lp_or_zero(value)?),
             K::BorderWidth
             | K::BorderTopWidth
@@ -4675,12 +4660,12 @@ impl StyleKey {
             )?,
             K::Rotate => transform_value(
                 value,
-                crate::transform::parse_rotate,
+                |s| crate::transform::parse_rotate(s).map(Into::into),
                 Some(TransformKind::Rotate),
             )?,
             K::Scale => transform_value(
                 value,
-                crate::transform::parse_scale,
+                |s| crate::transform::parse_scale(s).map(Into::into),
                 Some(TransformKind::Scale),
             )?,
             K::TransformOrigin => PropertyValue::TransformOrigin(match keyword(value)? {
@@ -4776,19 +4761,15 @@ impl StyleKey {
                 None => None,
                 Some(s) => Some(FontVariant::parse(s).ok_or(StyleError::InvalidValue)?),
             }),
-            K::TextShadow => {
-                let layers = match keyword(value)? {
-                    None => Vec::new(),
-                    Some(s) => crate::css::text_shadows(s).ok_or(StyleError::InvalidValue)?,
-                };
-                // One text shadow natively: the widest layer stands for all,
-                // as the classes' does.
-                PropertyValue::TextShadow(
-                    layers
-                        .into_iter()
-                        .max_by(|a, b| a.0.radius.0.total_cmp(&b.0.radius.0)),
-                )
-            }
+            K::TextShadow => match keyword(value)? {
+                None => PropertyValue::TextShadow(None),
+                Some(s) => match css::text_shadow(s).ok_or(StyleError::InvalidValue)? {
+                    (Some((shadow, colored)), rems @ 1..) => {
+                        PropertyValue::TextShadowRems(shadow, colored, rems)
+                    }
+                    (shadow, _) => PropertyValue::TextShadow(shadow),
+                },
+            },
             K::NumberOfLines => PropertyValue::NumberOfLines(match value {
                 StyleValue::Null => None,
                 StyleValue::Number(n) if n >= 0.0 => Some(n as u32),
@@ -4866,22 +4847,26 @@ impl StyleKey {
                 None | Some("none") => Rc::from([]),
                 Some(s) => css::gradients(s).ok_or(StyleError::InvalidValue)?.into(),
             }),
-            K::ClipPath => PropertyValue::ClipPath(match keyword(value)? {
-                None | Some("none") => None,
-                Some(s) => Some(css::clip_path(s).ok_or(StyleError::InvalidValue)?),
-            }),
-            K::Filter => PropertyValue::Filters(match keyword(value)? {
-                None => Rc::from([]),
-                Some(s) => css::filter_list(s).ok_or(StyleError::InvalidValue)?.into(),
-            }),
-            K::BackdropFilter => PropertyValue::Filters(match keyword(value)? {
-                None => Rc::from([]),
-                Some(s) => css::filters(s)
-                    .ok_or(StyleError::InvalidValue)?
-                    .into_iter()
-                    .map(|f| (f, true))
-                    .collect(),
-            }),
+            K::ClipPath => match keyword(value)? {
+                None | Some("none") => PropertyValue::ClipPath(None),
+                Some(s) => match css::clip_path(s).ok_or(StyleError::InvalidValue)? {
+                    (ClipPath::Inset(inset), rems @ 1..) => PropertyValue::InsetRems(inset, rems),
+                    (clip, _) => PropertyValue::ClipPath(Some(clip)),
+                },
+            },
+            K::Filter | K::BackdropFilter => {
+                let (mut list, rems) = match keyword(value)? {
+                    None => (Vec::new(), 0),
+                    Some(s) => css::filter_list(s).ok_or(StyleError::InvalidValue)?,
+                };
+                if self == K::BackdropFilter {
+                    list.iter_mut().for_each(|(_, named)| *named = true);
+                }
+                match rems {
+                    0 => PropertyValue::Filters(list.into()),
+                    rems => PropertyValue::FilterRems(list.into(), rems),
+                }
+            }
             K::GlassEffect => PropertyValue::GlassEffect(match keyword(value)? {
                 None => crate::Glass::default(),
                 Some(s) => crate::Glass::parse(s).ok_or(StyleError::InvalidValue)?,
@@ -4971,20 +4956,24 @@ impl StyleKey {
 /// number as one `number` step, `null` as none.
 fn transform_value(
     value: StyleValue<'_>,
-    parse: fn(&str) -> Option<Vec<crate::TransformOp>>,
+    parse: fn(&str) -> Option<crate::transform::Parsed>,
     number: Option<TransformKind>,
 ) -> Result<PropertyValue, StyleError> {
-    let ops = match value {
-        StyleValue::Null => Vec::new(),
+    let parsed = match value {
+        StyleValue::Null => Default::default(),
         StyleValue::Number(n) => {
             let kind = number.ok_or(StyleError::InvalidValue)?;
-            vec![crate::TransformOp { kind, value: n }]
+            vec![crate::TransformOp { kind, value: n }].into()
         }
         StyleValue::Str(s) => parse(s).ok_or(StyleError::InvalidValue)?,
     };
-    Ok(PropertyValue::Transform(
-        ops.iter().map(|op| (op.kind, op.value, None)).collect(),
-    ))
+    let steps = (parsed.ops.iter())
+        .map(|op| (op.kind, op.value, None))
+        .collect();
+    Ok(match parsed.rems() {
+        0 => PropertyValue::Transform(steps),
+        rems => PropertyValue::TransformRems(steps, rems),
+    })
 }
 
 /// `lineHeight`: a number is points (React Native); strings, which
@@ -5342,6 +5331,10 @@ impl Style {
             }
             V::InsetRems(inset, _) => self.apply_value(key, &V::ClipPath(Some((*inset).into()))),
             V::FilterRems(list, _) => self.apply_value(key, &V::Filters(list.clone())),
+            V::TextShadowRems(shadow, named, _) => {
+                self.apply_value(key, &V::TextShadow(Some((*shadow, *named))))
+            }
+            V::EnvRems(p, var) => self.apply_value(key, &V::EnvLength(*p, *var)),
             V::Deferred(text, probe) => {
                 self.apply_value(key, probe)?;
                 self.pending.current_values.push((key, text.clone()));
@@ -5376,6 +5369,8 @@ impl Style {
                 | V::TransformRems(..)
                 | V::InsetRems(..)
                 | V::FilterRems(..)
+                | V::TextShadowRems(..)
+                | V::EnvRems(..)
                 | V::Default
         ) {
             if !matches!(value, V::Default) {

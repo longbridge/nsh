@@ -296,9 +296,11 @@ fn values_written_alike_in_rem_are_kept_once() {
     let clip = "inset(calc(1rem + 4px))";
     let others = [
         (StyleKey::BoxShadow, "0 1px 1rem red"),
-        (StyleKey::Filter, "drop-shadow(0 1px 1rem red)"),
-        (StyleKey::BackdropFilter, "drop-shadow(0 1px 1rem red)"),
-        (StyleKey::TextShadow, "0 1px 1rem red"),
+        (StyleKey::TextShadow, "0 1px 1rem red, 0 0 1px red"),
+        (
+            StyleKey::BackgroundImage,
+            "linear-gradient(red 1rem, blue 2rem)",
+        ),
         (StyleKey::ClipPath, "inset(calc(2rem + 4px))"),
     ];
     let first = kept(StyleKey::ClipPath, clip);
@@ -310,8 +312,8 @@ fn values_written_alike_in_rem_are_kept_once() {
             assert!(shared(first, &kept(*key, text)), "{text}");
         }
     }
-    assert!(!shared(&first, &firsts[4]));
-    assert_ne!(first, firsts[4]);
+    assert!(!shared(&first, &firsts[3]));
+    assert_ne!(first, firsts[3]);
     // Many others in between: made again, and equal.
     for n in 0..40 {
         kept(StyleKey::ClipPath, &format!("inset(calc({n}rem + 1px))"));
@@ -358,22 +360,43 @@ fn lengths_marked_as_rem_are_those_written_so() {
             "brightness(16) blur(1rem) hue-rotate(16deg) blur(16px)",
         ),
         (K::BackdropFilter, "saturate(180%) blur(0.5rem)"),
+        (K::Filter, "brightness() blur() blur(1rem)"),
+        (K::Filter, "blur(1rem) drop-shadow(0 1px 1rem #1e1e16)"),
+        (K::Filter, "drop-shadow(-1rem #1e1e16 16px)"),
+        (K::BackdropFilter, "drop-shadow(1rem 16px 2px) blur(2px)"),
+        (K::ClipPath, "inset(calc(1px + 50%) 1rem)"),
+        (K::ClipPath, "inset(1px 2px 3px 1rem round 1px 1rem)"),
+        (K::TextShadow, "0 1px 1rem #ff0000"),
+        (K::TextShadow, "#ff0000 16px -1rem"),
+        (K::MarginTop, "calc(0.5rem + env(safe-area-inset-top))"),
+        (K::MarginLeft, "calc(env(safe-area-inset-left) + -1rem)"),
+        (K::Padding, "calc(env(safe-area-inset-bottom) + 1REM)"),
     ];
     // Kept with their text: a number of theirs is no length of the value.
     let written = [
         (K::ClipPath, "inset(calc(1rem + 4px) 2rem)"),
         (K::ClipPath, "polygon(0 0, 1rem 0, 1rem 16px)"),
-        (K::Filter, "brightness() blur(1rem)"),
-        (K::Filter, "blur() blur(1rem)"),
-        (K::Filter, "blur(1rem) drop-shadow(0 1px 1rem #1e1e16)"),
+        (K::TextShadow, "0 1px 1rem #ff0000, 0 1px 4px #00ff00"),
+        (K::MarginTop, "calc(1rem + env(unknown, 1px))"),
+        (K::MarginTop, "env(unknown, 1rem)"),
     ];
+    // More than there are bits for.
+    let many = |one: &str| [one; 33].join(" ");
+    let (moves, blurs) = (many("translateX(1rem)"), many("blur(1rem)"));
+    let written = (written.into_iter())
+        .chain([(K::Transform, &*moves), (K::Filter, &*blurs)])
+        .collect::<Vec<_>>();
     let texts = marked.iter().map(|v| (v, true));
     for (&(key, text), marks) in texts.chain(written.iter().map(|v| (v, false))) {
         let value = kept(key, text);
         assert!(value.reads_rem(), "{text}");
         let kind = matches!(
             value,
-            V::TransformRems(..) | V::InsetRems(..) | V::FilterRems(..)
+            V::TransformRems(..)
+                | V::InsetRems(..)
+                | V::FilterRems(..)
+                | V::TextShadowRems(..)
+                | V::EnvRems(..)
         );
         assert_eq!(kind, marks, "{text}");
         for size in [16.0, 20.0, 32.0] {
