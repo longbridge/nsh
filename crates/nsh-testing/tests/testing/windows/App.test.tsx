@@ -104,6 +104,24 @@ test("the close button closes a window, unless it keeps itself open", async () =
   await expect(() => app.window("guard").pressClose()).rejects.toThrow('no window "guard" is open');
 });
 
+for (const platform of ["windows", "linux"] as const) {
+  test(`Alt+F4 closes the window it is pressed in, also with Quit in the menu, on ${platform}`, async () => {
+    const app = await open("./App.tsx", { ...DESKTOP, platform });
+    await app.press("Open guard");
+    await app.waitFor("Focused: guard");
+    await app.keyboard.press("alt+f4");
+    await app.waitFor("Log: guard closePress shortcut");
+    expect(app.window("guard").state()?.visible).toBe(true);
+
+    await app.press("Open dialog");
+    await app.waitFor("Focused: dialog");
+    await app.keyboard.press("alt+f4");
+    await app.waitFor("Log: dialog closePress");
+    expect(app.windowIds()).toEqual(["main", "guard"]);
+    expect(app.quit()).toBe(false);
+  });
+}
+
 test("a window's picture needs a real platform, as the main window's does", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await expect(() => app.window("notes").screenshot()).rejects.toThrow('no window "notes" is open');

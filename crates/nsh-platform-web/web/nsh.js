@@ -16978,9 +16978,29 @@ class Player {
       if (e.key === "Enter") this.keyPressEnd(true);
       return;
     }
-    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey && (this.overlayTab(e.shiftKey, focus) || this.trapTab(e.shiftKey, focus))) {
-      e.preventDefault();
-      return;
+    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (this.overlayTab(e.shiftKey, focus) || this.trapTab(e.shiftKey, focus)) {
+        e.preventDefault();
+        return;
+      }
+      // Native Shift+Tab from a view's hidden IME proxy (a child of the view)
+      // would land on the view itself, whose focus handler immediately
+      // redirects back to the proxy. Move focus to the owner without firing a
+      // blur/focus pair so the browser steps to the stop before the owner.
+      if (e.shiftKey && focus?._imeOwner && document.activeElement === focus) {
+        const owner = focus._imeOwner;
+        focus._imeDetaching = true;
+        owner._imeRestoring = true;
+        try {
+          owner.focus({ preventScroll: true });
+        } finally {
+          owner._imeRestoring = false;
+          focus._imeDetaching = false;
+        }
+        setTimeout(() => {
+          if (document.activeElement === owner && owner._textInput) this.activateImeProxy(owner);
+        });
+      }
     }
     const dialog = this.dialogs?.[this.dialogs.length - 1];
     if (dialog) {
@@ -17025,10 +17045,12 @@ class Player {
     const stops = [...modal.querySelectorAll(TAB_STOPS)]
       .filter((el) => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length > 0);
     if (!stops.length) return false;
-    const at = stops.indexOf(focus?.closest?.(TAB_STOPS) ?? focus);
-    const inside = at >= 0 && modal.contains(focus);
+    const active = focus?._imeOwner ?? focus;
+    const at = stops.indexOf(active?.closest?.(TAB_STOPS) ?? active);
+    const inside = at >= 0 && modal.contains(active);
     if (inside && (back ? at > 0 : at < stops.length - 1)) return false;
-    stops[back ? stops.length - 1 : 0].focus();
+    const target = stops[back ? stops.length - 1 : 0];
+    if (target !== active) target.focus();
     return true;
   }
 
@@ -17051,13 +17073,14 @@ class Player {
     const overlays = [...tabAfters].filter((el) => scope.contains(el));
     if (!overlays.length && !this.restacked) return false;
     const order = this.tabStops(scope, true);
-    if (!scope.contains(focus)) {
+    const active = focus?._imeOwner ?? focus;
+    if (!scope.contains(active)) {
       // From outside the modal: to the stop at its end the key goes to.
       if (!modal || !order.length) return false;
       order[back ? order.length - 1 : 0].focus();
       return true;
     }
-    const stop = focus?.closest?.(TAB_STOPS) ?? focus;
+    const stop = active?.closest?.(TAB_STOPS) ?? active;
     const at = order.indexOf(stop);
     if (at < 0) return false;
     const dom = this.tabStops(scope, false);
@@ -17101,7 +17124,7 @@ class Player {
       return false;
     }
     if (next === near) return false;
-    next.focus();
+    if (next !== active) next.focus();
     return true;
   }
 

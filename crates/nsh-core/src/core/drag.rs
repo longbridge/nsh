@@ -27,11 +27,11 @@
 //! drag, when the drag starts or when it comes into the tree during it (a
 //! list's new rows): a Rust function at once, the app's JS function in the
 //! next JS turn ([`Action::DropAnswer`]); until it answers it takes
-//! nothing. That answer is a snapshot for the drag; everything else is
-//! looked at again on every move and every tick, from the last layout:
-//! whether it still listens to `onDrop`, is enabled, is in the drag's root
-//! view, where it is and whether the views around it clip it under the
-//! pointer ([`Core::shows_at`]). So a destination that moved, scrolled or
+//! nothing. The drag remembers the hit boxes of enabled destinations
+//! that take it until the geometry or the answers change. Each move
+//! tests the boxes again. For a box under the pointer the core checks
+//! its root view and what clips it there ([`Core::shows_at`]).
+//! So a destination that moved, scrolled or
 //! went away is never hit at a stale place, one partly clipped takes a drag
 //! only where it shows, and the release drops on what is under the pointer
 //! then. The innermost destination under the pointer that
@@ -39,9 +39,9 @@
 //!
 //! The destination's `onDragOver` and `onDrop` give the pointer in it
 //! ([`DragEvent::position`]): logical points from the top left corner of
-//! its border box as laid out, scrolling counted, its transforms not. In a
-//! zoomed scroll view it takes a drag over the box it shows as
-//! ([`Core::shown`]), and hears of the pointer in its own points still.
+//! its hit box, in its own points even in a zoomed scroll view.
+//! The hit box and the edges that scroll follow translations and sticky
+//! pinning as the clips do ([`Core::drag_bounds`]).
 //!
 //! The drag ends on release (a drop when a destination is under the
 //! pointer: its `onDrop`), on Escape (a
@@ -74,7 +74,7 @@ use std::time::Duration;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Core, Key, Kind, NO_KEY, measure::valid, touch::Side};
+use super::{Core, Key, Kind, NO_KEY, measure::Mover, touch::Side};
 use crate::{
     Command, EventKind, EventPayload, NodeId, Op, PointerType, Prop, ROOT_ID, Tag, TextEngine,
     TouchEvent, TouchPhase, TouchPoint,
@@ -163,19 +163,31 @@ struct MadePreview {
 /// A drop destination, from the last layout.
 struct Destination {
     key: Key,
-    /// The box it shows as in its root view, whose coordinates the pointer
-    /// is in, and the scale the zooms around it show it at.
+    /// The hit box in the root view.
     shown: Bounds<Points>,
-    scale: f32,
-    /// The size it is laid out at.
-    size: Size<Points>,
 }
 
-impl Destination {
-    /// Where `at`, in its root view, is in it: in its own points, as
-    /// `size`.
-    fn position(&self, at: Point<Points>) -> Point<Points> {
-        in_own_points(at, &self.shown, self.scale)
+/// A destination was asked whether it takes the drag's value: the number of
+/// the asking (from bit 2), and the answer in one word, as a drag keeps one
+/// for each destination of the page.
+#[derive(Clone, Copy)]
+struct Asked(u32);
+
+impl Asked {
+    const TAKES: u32 = 1;
+    const WAITS: u32 = 2;
+
+    /// `takes`: `None` while its JS function has not answered.
+    fn new(ask: u32, takes: Option<bool>) -> Self {
+        Self(ask << 2 | takes.map_or(Self::WAITS, u32::from))
+    }
+
+    fn is(self, ask: u32) -> bool {
+        self.0 >> 2 == ask
+    }
+
+    fn takes(self) -> bool {
+        self.0 & Self::TAKES != 0
     }
 }
 
@@ -210,9 +222,17 @@ struct Drag {
     /// The destination under the pointer that takes the value, and where
     /// the pointer was in it as last told (`onDragOver`).
     over: Option<(NodeId, Point<Points>)>,
-    /// Each destination asked: the number of the asking, and whether it
-    /// takes the value (`None`: its JS function has not answered yet).
-    answers: FxHashMap<NodeId, (u32, Option<bool>)>,
+    /// Geometry last hit-tested at `pointer`, before changing drag flags; 0
+    /// to test it again.
+    resolved_at: u64,
+    /// Boxes accepting the drag at `resolved_at`. Moving the pointer alone
+    /// only tests them again, even if it crosses into another destination.
+    destinations: std::cell::Cell<Vec<Destination>>,
+    /// The pointer is away from every scroll edge while the geometry is that
+    /// of `resolved_at`.
+    no_edge: std::cell::Cell<bool>,
+    /// Each destination asked.
+    answers: FxHashMap<NodeId, Asked>,
     /// Askings so far: an answer to one asked again since is dropped.
     asked: u32,
     /// The scroll views and lists of the tree, and how many nodes the tree
@@ -347,6 +367,9 @@ impl<M: TextEngine> Core<M> {
             value: value.clone(),
             pointer: at,
             over: None,
+            resolved_at: 0,
+            destinations: Default::default(),
+            no_edge: Default::default(),
             answers: FxHashMap::default(),
             asked: 0,
             scrollers: Vec::new(),
@@ -371,6 +394,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         drag.pointer = at;
+        drag.no_edge.set(false);
         let source = drag.source;
         self.show_drag_preview(source, Some(at));
         self.resolve_drag();
@@ -380,27 +404,17 @@ impl<M: TextEngine> Core<M> {
     fn drop_at(&mut self, at: Point<Points>) {
         self.drag_move(at);
         // Looked at again from the last layout, whatever the last move found.
-        self.resolve_drag();
-        let Some(drag) = self.drag.active.as_ref() else {
-            return;
-        };
-        let value = drag.value.clone();
-        let over = drag.over.map(|(id, _)| id);
-        let hit = over.and_then(|id| Some((id, self.destination(id, drag.root)?)));
-        match hit {
-            Some((target, on)) => {
-                let event = DragEvent::new(value).at(on.position(at), on.size);
-                if let Some(drag) = self.drag.active.as_mut() {
-                    drag.over = None;
-                }
-                if let Ok(key) = self.key(target) {
-                    self.set_drag_flag(key, DRAG_OVER, false);
-                }
-                self.raise_drag(target, EventKind::Drop, event);
-                self.end_drag();
+        if let Some((target, position, size)) = self.resolve_drag()
+            && let Some(drag) = self.drag.active.as_mut()
+        {
+            let event = DragEvent::new(drag.value.clone()).at(position, size);
+            drag.over = None;
+            if let Ok(key) = self.key(target) {
+                self.set_drag_flag(key, DRAG_OVER, false);
             }
-            None => self.end_drag(),
+            self.raise_drag(target, EventKind::Drop, event);
         }
+        self.end_drag();
     }
 
     /// Ends the drag going on: dropped, or not (released where nothing
@@ -449,33 +463,50 @@ impl<M: TextEngine> Core<M> {
     /// Finds the destination under the pointer that takes the value (asking
     /// the destinations not asked yet), and tells the destinations it left
     /// and came to, and where the pointer is in it.
-    fn resolve_drag(&mut self) {
-        let Some(drag) = self.drag.active.as_deref() else {
-            return;
-        };
-        let unasked: Vec<NodeId> = self
-            .drag
-            .targets
-            .iter()
-            .copied()
-            .filter(|id| !drag.answers.contains_key(id))
-            .collect();
-        for id in unasked {
-            self.ask_can_drop(id);
+    fn resolve_drag(&mut self) -> Option<(NodeId, Point<Points>, Size<Points>)> {
+        let drag = self.drag.active.as_deref()?;
+        // Every answer, even a pending one, belongs to a current target.
+        // Only a new or rebound target can still need asking.
+        if drag.answers.len() != self.drag.targets.len() {
+            let unasked: Vec<NodeId> = self
+                .drag
+                .targets
+                .iter()
+                .copied()
+                .filter(|id| !drag.answers.contains_key(id))
+                .collect();
+            for id in unasked {
+                self.ask_can_drop(id);
+            }
+            if let Some(drag) = self.drag.active.as_deref() {
+                let keys = drag.answers.keys().filter_map(|&id| self.key(id).ok());
+                self.nodes.reserve_pages(keys);
+            }
         }
-        let Some(drag) = self.drag.active.as_deref() else {
-            return;
-        };
+        let drag = self.drag.active.as_deref()?;
         let (at, root) = (drag.pointer, drag.root);
         let area = |b: &Bounds<Points>| b.size.width.0 * b.size.height.0;
-        let mut best: Option<(NodeId, Destination)> = None;
-        for (&id, &(_, takes)) in &drag.answers {
-            if takes != Some(true) {
+        let resolved_at = self.drag_geometry_epoch();
+        let mut destinations = drag.destinations.take();
+        if drag.resolved_at != resolved_at {
+            drag.no_edge.set(false);
+            destinations.clear();
+            destinations.reserve_exact(drag.answers.len());
+            let mut mover = Mover::default();
+            for (&id, answer) in &drag.answers {
+                if answer.takes()
+                    && let Some(on) = self.destination(id, &mut mover)
+                {
+                    destinations.push(on);
+                }
+            }
+        }
+        let mut best: Option<(NodeId, &Destination)> = None;
+        for on in &destinations {
+            if !on.shown.contains(&at) {
                 continue;
             }
-            let Some(on) = self.drop_hit(id, root, at) else {
-                continue;
-            };
+            let id = self.nodes[on.key as usize].id;
             let wins = match &best {
                 // The innermost wins: one inside the best so far, else the
                 // best so far when this one is around it.
@@ -486,11 +517,15 @@ impl<M: TextEngine> Core<M> {
             };
             // Asked last, as it walks up the tree: the best so far always
             // shows, so one that loses to it need not be asked.
-            if wins && self.shows_at(on.key, at) {
+            if wins && self.shows_at(on.key, at, root) {
                 best = Some((id, on));
             }
         }
-        let now = best.map(|(id, on)| (id, on.position(at), on.size));
+        let now = best.map(|(id, on)| {
+            let position = in_own_points(at, &on.shown, self.shown_scale(on.key));
+            (id, position, self.nodes[on.key as usize].frame.size)
+        });
+        drag.destinations.set(destinations);
         let value = drag.value.clone();
         let before = drag.over;
         if now.map(|n| n.0) != before.map(|b| b.0) {
@@ -520,43 +555,22 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(drag) = self.drag.active.as_mut() {
             drag.over = now.map(|(id, position, _)| (id, position));
+            drag.resolved_at = resolved_at;
         }
+        now
     }
 
-    /// [`Self::destination`] `id`, when `at` is in the box it shows as.
-    /// Whether the views around it show it there is not looked at
-    /// ([`Self::shows_at`]).
-    fn drop_hit(&self, id: NodeId, root: Key, at: Point<Points>) -> Option<Destination> {
-        self.destination_where(id, root, |shown| shown.contains(&at))
-    }
-
-    /// Destination `id` of root view `root`, wherever the pointer is, while
-    /// it still is one: it listens to `onDrop`, is enabled and laid out in
-    /// that root view.
-    fn destination(&self, id: NodeId, root: Key) -> Option<Destination> {
-        self.destination_where(id, root, |_| true)
-    }
-
-    /// [`Self::destination`], when the box it shows as is `wanted`: asked
-    /// before its root view is, which takes a walk up the tree.
-    fn destination_where(
-        &self,
-        id: NodeId,
-        root: Key,
-        wanted: impl FnOnce(&Bounds<Points>) -> bool,
-    ) -> Option<Destination> {
-        let key = self.enabled_view(id)?;
+    /// Root and clip checks can wait until the pointer is inside this box.
+    fn destination(&self, id: NodeId, mover: &mut Mover) -> Option<Destination> {
+        let key = self.key(id).ok()?;
         let node = &self.nodes[key as usize];
-        if !node.events.contains(EventKind::Drop) {
+        if node.states & crate::tailwind::state::DISABLED != 0
+            || !node.events.contains(EventKind::Drop)
+        {
             return None;
         }
-        let (shown, scale) = self.shown(key)?;
-        (wanted(&shown) && self.root_view_of(key) == root).then_some(Destination {
-            key,
-            shown,
-            scale,
-            size: node.frame.size,
-        })
+        let (shown, _) = self.drag_bounds(key, node, mover)?;
+        Some(Destination { key, shown })
     }
 
     /// Asks destination `id` whether it takes the drag's value, once per
@@ -602,7 +616,8 @@ impl<M: TextEngine> Core<M> {
             }
         };
         if let Some(drag) = self.drag.active.as_mut() {
-            drag.answers.insert(id, (ask, answer));
+            drag.answers.insert(id, Asked::new(ask, answer));
+            drag.resolved_at = 0;
         }
     }
 
@@ -617,9 +632,11 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         match drag.answers.get_mut(&target) {
-            Some(answer) if answer.0 == ask => answer.1 = Some(takes),
+            Some(answer) if answer.is(ask) => *answer = Asked::new(ask, Some(takes)),
             _ => return,
         }
+        // An asynchronous answer can change eligibility without a layout.
+        drag.resolved_at = 0;
         self.resolve_drag();
     }
 
@@ -678,7 +695,14 @@ impl<M: TextEngine> Core<M> {
         if let Some((id, command)) = self.auto_scroll() {
             let _ = self.apply_op(Op::Command { id, command });
         }
-        self.resolve_drag();
+        // Moves and answers resolve immediately. A tick needs another scan
+        // only if a view could have moved or a recycled row needs asking.
+        if let Some(drag) = self.drag.active.as_deref()
+            && (drag.resolved_at != self.drag_geometry_epoch()
+                || drag.answers.len() != self.drag.targets.len())
+        {
+            self.resolve_drag();
+        }
         self.schedule_drag_tick(session);
     }
 
@@ -708,20 +732,23 @@ impl<M: TextEngine> Core<M> {
         // The scroll views under the pointer that it is near an edge of. Most
         // ticks find none.
         let mut near = Vec::new();
+        if drag.no_edge.get() && drag.resolved_at == self.drag_geometry_epoch() {
+            return None;
+        }
+        let mut mover = Mover::default();
         for &id in &drag.scrollers {
             let Ok(key) = self.key(id) else {
                 continue;
             };
             let n = &self.nodes[key as usize];
-            if !valid(&n.frame) || n.list.as_ref().is_some_and(|l| l.inverted) {
+            if n.list.as_ref().is_some_and(|l| l.inverted) {
                 continue;
             }
-            let Some((shown, scale)) = self.shown(key) else {
+            let Some((shown, scale)) = self.drag_bounds(key, n, &mut mover) else {
                 continue;
             };
             if !(inside(at.x, shown.origin.x, shown.size.width)
-                && inside(at.y, shown.origin.y, shown.size.height)
-                && self.root_view_of(key) == root)
+                && inside(at.y, shown.origin.y, shown.size.height))
             {
                 continue;
             }
@@ -732,16 +759,22 @@ impl<M: TextEngine> Core<M> {
             if near.capacity() == 0 {
                 near = drag.near.take();
             }
-            near.push((key, id, step, self.tree_depth(key)));
+            near.push((key, id, step, 0));
         }
         if near.is_empty() {
+            drag.no_edge.set(true);
             return None;
         }
         // The deepest first.
         // Sorting by tree depth gives a total order where every descendant
         // strictly precedes its ancestors (unlike comparing `is_ancestor`,
         // which is only a partial order when unrelated containers overlap).
-        near.sort_unstable_by_key(|&(_, id, _, depth)| (std::cmp::Reverse(depth), id));
+        if near.len() > 1 {
+            for (key, _, _, depth) in &mut near {
+                *depth = self.tree_depth(*key);
+            }
+            near.sort_unstable_by_key(|&(_, id, _, depth)| (std::cmp::Reverse(depth), id));
+        }
         let found = near.iter().find_map(|&(key, id, step, _)| {
             let n = &self.nodes[key as usize];
             let scroll = n.scroll.as_deref()?;
@@ -783,7 +816,7 @@ impl<M: TextEngine> Core<M> {
             // Only the way of the edge: a view past the range the core knows
             // (under a navigation bar on iOS) is not taken back into it.
             let moves = (to - now) * step.signum() >= 0.5;
-            if !moves || !self.shows_at(key, at) {
+            if !moves || !self.shows_at(key, at, root) {
                 return None;
             }
             let (x, y) = if scroll.horizontal {
@@ -929,6 +962,7 @@ impl<M: TextEngine> Core<M> {
             self.drag.targets.remove(&id);
             if let Some(drag) = self.drag.active.as_mut() {
                 drag.answers.remove(&id);
+                drag.resolved_at = 0;
             }
         }
         if self.drag.active.is_some() {
@@ -951,10 +985,14 @@ impl<M: TextEngine> Core<M> {
         let Some(drag) = self.drag.active.as_mut() else {
             return;
         };
+        // Even a plain view can be replaced by a scroll view before the
+        // next tick, leaving the node count unchanged.
+        drag.listed_at = usize::MAX;
         if drag.source == id {
             self.end_drag();
         } else if target {
             drag.answers.remove(&id);
+            drag.resolved_at = 0;
             if drag.over.is_some_and(|(o, _)| o == id) {
                 drag.over = None;
             }

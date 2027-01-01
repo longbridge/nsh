@@ -649,7 +649,8 @@ impl MenuRole {
     }
 
     /// The shortcut of an item with this role and no shortcut of its own,
-    /// on a Mac (`mac`) or elsewhere.
+    /// on a Mac (`mac`) or elsewhere. Quit has none elsewhere, as Windows'
+    /// own apps; on Linux its item gets Ctrl+Q when the menu is set.
     pub fn shortcut(self, mac: bool) -> Option<Shortcut> {
         let primary = |key: char| Shortcut {
             ctrl: !mac,
@@ -665,10 +666,7 @@ impl MenuRole {
             },
             MenuRole::Hide | MenuRole::HideOthers => return None,
             MenuRole::Quit if mac => primary('q'),
-            MenuRole::Quit => Shortcut {
-                alt: true,
-                ..Shortcut::key(Key::F(4))
-            },
+            MenuRole::Quit => return None,
             MenuRole::Undo => primary('z'),
             MenuRole::Redo if mac => Shortcut {
                 shift: true,
@@ -688,6 +686,24 @@ impl MenuRole {
             MenuRole::ToggleFullScreen => Shortcut::key(Key::F(11)),
             MenuRole::Close => primary('w'),
         })
+    }
+
+    /// Quit's shortcut off a Mac, where `os` decides it: Ctrl+Q on Linux,
+    /// none on Windows, whose Alt+F4 closes the window it is pressed in. In a
+    /// terminal, the app's only window, Alt+F4 quits.
+    pub(crate) fn quit_shortcut(os: Os, terminal: bool) -> Option<Shortcut> {
+        match os {
+            Os::MacOs | Os::Ios => None,
+            _ if terminal => Some(Shortcut {
+                alt: true,
+                ..Shortcut::key(Key::F(4))
+            }),
+            Os::Linux => Some(Shortcut {
+                ctrl: true,
+                ..Shortcut::key(Key::Char('q'))
+            }),
+            _ => None,
+        }
     }
 
     /// The role edits the focused text field (its shortcut is the field's
@@ -1079,6 +1095,31 @@ impl MenuItem {
         }
     }
 
+    /// Whether a Quit item of `items` has no shortcut and may get `shortcut`
+    /// ([`MenuRole::quit_shortcut`]): a key the app gave an item stays its.
+    pub(crate) fn lacks_quit(items: &[MenuItem], shortcut: &Shortcut) -> bool {
+        let (mut lacks, mut taken) = (false, false);
+        MenuItem::each_action(items, &mut |a| {
+            lacks |= a.role == Some(MenuRole::Quit) && a.shortcut.is_none();
+            taken |= a.shortcut.as_ref() == Some(shortcut);
+        });
+        lacks && !taken
+    }
+
+    /// Gives every Quit item of `items` without a shortcut `shortcut`,
+    /// submenus' too ([`MenuItem::lacks_quit`]).
+    pub(crate) fn give_quit(items: &mut [MenuItem], shortcut: Shortcut) {
+        for item in items {
+            match item {
+                MenuItem::Action(action) if action.role == Some(MenuRole::Quit) => {
+                    action.shortcut.get_or_insert(shortcut);
+                }
+                MenuItem::Submenu { items, .. } => MenuItem::give_quit(items, shortcut),
+                MenuItem::Action(_) | MenuItem::Separator => {}
+            }
+        }
+    }
+
     /// Calls `f` with every action of `items`, submenus' too.
     pub fn each_action<'a>(items: &'a [MenuItem], f: &mut impl FnMut(&'a MenuAction)) {
         for item in items {
@@ -1373,7 +1414,7 @@ pub enum DesktopCommand {
     /// the mode quits there.
     SetQuitMode(QuitMode),
     /// Whether the user's quit requests quit the app: its Quit item and
-    /// the platform's quit key (Command-Q, Ctrl+Q). `false` while the app
+    /// the platform's quit key (Command-Q, Ctrl+Q on Linux). `false` while the app
     /// listens to them ([`crate::element::desktop::on_quit_request`]): the
     /// platform reports them on the root ([`WindowEvent::QuitRequest`])
     /// instead, and the app sends [`DesktopCommand::Quit`] when it is
