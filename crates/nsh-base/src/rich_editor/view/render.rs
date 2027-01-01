@@ -3160,6 +3160,13 @@ fn selection_rects(rv: Rv, id: u64) -> impl IntoElement {
     })
 }
 
+/// Where a cursor `size` thick starts that stands at `at`: half of it to each
+/// side, but inside the content box, `room` wide or high. The viewport cuts
+/// what is past it, and without padding a line or a block begins right there.
+fn cursor_start(at: Points, size: Points, room: Points) -> Points {
+    (at - size * 0.5).min(room - size).max(px(0.0))
+}
+
 /// The gap cursor: a horizontal caret at the gap, blinking as the caret.
 fn gap_cursor(rv: Rv) -> impl IntoElement {
     let (blink, focused) = (rv.blink, rv.focused);
@@ -3173,9 +3180,10 @@ fn gap_cursor(rv: Rv) -> impl IntoElement {
         rv.layout_rev.get();
         rv.doc_rev.get();
         let line = rv.block_edge_rect(pos)?;
+        let top = cursor_start(line.origin.y, px(CARET_WIDTH), rv.content_height.get());
         Some(part(
             rect(Bounds::new(
-                Point::new(line.origin.x, line.origin.y - px(CARET_WIDTH / 2.0)),
+                Point::new(line.origin.x, top),
                 Size::new(px(GAP_WIDTH), px(CARET_WIDTH)),
             ))
             .bg(move || theme().foreground)
@@ -3207,14 +3215,16 @@ fn drop_cursor(rv: Rv) -> impl IntoElement {
         };
         let b = if in_text {
             let c = rv.geo.borrow().caret_rect(pos, Default::default())?;
+            let left = cursor_start(c.origin.x, px(CARET_WIDTH), rv.viewport.get().width);
             Bounds::new(
-                Point::new(c.origin.x - px(CARET_WIDTH / 2.0), c.origin.y),
+                Point::new(left, c.origin.y),
                 Size::new(px(CARET_WIDTH), c.size.height),
             )
         } else {
             let line = rv.block_edge_rect(pos)?;
+            let top = cursor_start(line.origin.y, px(CARET_WIDTH), rv.content_height.get());
             Bounds::new(
-                Point::new(line.origin.x, line.origin.y - px(CARET_WIDTH / 2.0)),
+                Point::new(line.origin.x, top),
                 Size::new(line.size.width, px(CARET_WIDTH)),
             )
         };
@@ -3283,9 +3293,10 @@ fn caret(rv: Rv) -> impl IntoElement {
         // over two, wider or narrower as it moves (gpui-kit's fix).
         let snap = nsh_core::element::round_to_nearest_pixel;
         let width = snap(px(CARET_WIDTH)).max(px(1.0 / nsh_core::element::pixel_ratio().max(1.0)));
+        let left = cursor_start(b.origin.x, width, rv.viewport.get().width);
         Some(part(
             rect(Bounds::new(
-                Point::new(snap(b.origin.x - width * 0.5), snap(b.origin.y)),
+                Point::new(snap(left), snap(b.origin.y)),
                 Size::new(width, snap(b.size.height)),
             ))
             .test_id("rich-editor-caret")
