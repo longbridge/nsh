@@ -4777,10 +4777,12 @@ mod tests {
             let name = format!("{TRYING_PREFIX}{}.nshpkg", "0".repeat(64));
             updates.join(EXTENSIONS).join(EXT).join(name)
         };
-        let shortest = trial(&dir.join("")).as_os_str().len() + 1;
+        // Two directories: a name has 255 characters at most.
+        let half = dir.join("u".repeat(20));
+        let shortest = trial(&half).as_os_str().len() + 1;
         // The last two: the extension's directory is long too, then all are.
         for length in [259, 260, 320, 360, 420] {
-            let updates = dir.join("u".repeat(length - shortest));
+            let updates = half.join("u".repeat(length - shortest));
             assert_eq!(trial(&updates).as_os_str().len(), length);
             let installed = install_extension_runtime(
                 nsh_core::runtime::extension_requests::Source::Bytes(package.clone()),
