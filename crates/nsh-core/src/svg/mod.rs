@@ -37,7 +37,7 @@
 //! else its `viewBox`) is one point. Icons and logos carry a `viewBox`; one
 //! without a size and a `viewBox` reaches as far as what it draws.
 
-use std::{borrow::Cow, fmt, io::Read, panic};
+use std::{borrow::Cow, cell::OnceCell, fmt, io::Read, panic};
 
 use resvg::{tiny_skia, usvg};
 
@@ -1127,6 +1127,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 && most(rounds, total.again.into(), added.again).saturating_add(added.layouts)
                     <= exact::MAX_REPEATED
         };
+        let texts = OnceCell::new();
+        let read_texts = || sheets.styles.iter().map(|&it| style_text(it)).collect();
+        let mut rules = None;
         // The radii take a while to read, and most do not matter.
         let mut rounds = self.references.rounds(false);
         for is_told in [false, true] {
@@ -1137,19 +1140,33 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 }
                 rounds = told;
             }
-            let added = self.added(&total, count, rounds);
+            let (added, once) = self.added(&total, count, rounds);
             // All that is made counts as made again too.
             let made = most(rounds, total.again.into(), added.again);
             if is_little(rounds, added, made) {
                 return Some(Ok(has_text));
             }
+            let made = most(rounds, total.again.into(), once.again);
+            if count > 0
+                && !inherits
+                && rules.is_none()
+                && has_text == (total.layout > 0)
+                && is_little(rounds, once, made)
+                && self.references.is_outside(sheets)
+            {
+                let texts: &Vec<_> = texts.get_or_init(read_texts);
+                let rules = rules.insert(self.references.rules(texts));
+                if rules.are_for_classes() {
+                    return Some(Ok(has_text));
+                }
+            }
         }
         let mut added = Added::default();
         if count > 0 && !inherits {
-            let texts: Vec<_> = sheets.styles.iter().map(|&it| style_text(it)).collect();
-            let rules = self.references.rules(&texts);
+            let rules =
+                rules.unwrap_or_else(|| self.references.rules(texts.get_or_init(read_texts)));
             if rules.left < count {
-                let added = self.added(&total, rules.left, rounds);
+                let (added, _) = self.added(&total, rules.left, rounds);
                 let made = most(rounds, total.again.into(), added.again);
                 if is_little(rounds, added, made) {
                     // It needs fonts only if what is left has text.
@@ -1181,20 +1198,22 @@ impl<'a, 'input> TextScan<'a, 'input> {
     }
 
     /// What the rules of the stylesheets add at most if each is for all elements and
-    /// they name so many resources.
-    fn added(&mut self, total: &Expansion, count: u64, rounds: Rounds) -> Added {
+    /// they name so many resources, and what they add if none is for what a resource
+    /// draws.
+    fn added(&mut self, total: &Expansion, count: u64, rounds: Rounds) -> (Added, Added) {
         let mut added = Added::default();
         if count == 0 {
-            return added;
+            return (added, added);
         }
-        // Each leads into a resource, and usvg may draw one in itself again, but not
-        // a third time.
+        // Each leads into a resource. usvg leaves out a reference that would draw one in
+        // itself, so there are no more levels than resources.
         let loads = self.loads(rounds);
         let drawn = self.drawn(total, None, rounds);
         let drawn = Drawn::default().with(drawn, rounds.all);
         let next = added.add(drawn, &loads);
         let limit = layers::MAX_VISITS.into();
-        Self::spread(next, added, &loads, 2 * count - 1, limit)
+        let all = Self::spread(next, added, &loads, count - 1, limit);
+        (all, added)
     }
 
     /// What the `rules` of the stylesheets add, going by the elements that each may be
@@ -1208,8 +1227,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
     ) -> (Added, bool) {
         let (names, nested) = self.references.reach(rules, sheets, total.nodes);
         let is_own = names.iter().any(|name| name.reach == Reach::Resource);
-        // The most elements that have one of these where each is drawn once: in a
-        // resource that holds no other, without a copy.
+        // The most elements that have one of these in what holds no resource: the
+        // document, or a resource that draws each once.
         let mut few = [0u64; 5];
         for name in names.iter().filter(|name| name.reach >= Reach::Drawn) {
             let kind = self.references.resources[name.resource as usize].kind;
@@ -1218,7 +1237,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
         let few = few.into_iter().max().unwrap_or_default();
         let has_copies = !sheets.uses.is_empty() || self.references.has_images;
-        let few = if has_copies { u64::MAX } else { few };
+        let few_inside = if has_copies { u64::MAX } else { few };
         // The most that rules for what resources draw name, and what those for
         // others add, by kind.
         let mut has_text = total.layout > 0;
@@ -1244,7 +1263,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
             let index = name.resource as usize;
             let kind = self.references.resources[index].kind;
             if last.0 != name.resource {
-                let (load, may_have_text) = self.load(index, kind, is_own, Some(few), rounds);
+                let (load, may_have_text) =
+                    self.load(index, kind, is_own, Some(few_inside), rounds);
                 last = (name.resource, load, may_have_text);
             }
             let (_, load, may_have_text) = last;
@@ -1290,8 +1310,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
             drawn.elements = drawn.elements.min(few);
         }
         let drawn = Drawn::default().with(drawn, rounds.all);
-        draws = draws.with(added.add(drawn, &loads), 1);
-        let added = Self::spread(draws, added, &loads, 2 * nested, exact::MAX_REPEATED);
+        // That is the first level of these, and comes after what is drawn outside.
+        let next = added.add(drawn, &loads);
+        let limit = exact::MAX_REPEATED;
+        added = Self::spread(next, added, &loads, nested - 1, limit);
+        added = Self::spread(draws, added, &loads, nested, limit);
         (added, has_text)
     }
 

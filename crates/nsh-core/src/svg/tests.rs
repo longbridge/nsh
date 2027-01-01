@@ -3522,7 +3522,7 @@ fn svg_text_of_nested_resources_by_class_is_counted_once() {
     assert_eq!(count(nested(one)), (Ok(false), 0));
     // With a copy, an element is drawn more often than it is written.
     let copied = format!(r##"<g id="u">{one}</g><use href="#u"/>"##);
-    assert_eq!(count(nested(&copied)), (Ok(false), 1));
+    assert_eq!(count(nested(&copied)), (Ok(false), 0));
     // The text in the resource inside is laid out for each element that has it.
     let text = format!(r#"<text class="c">{}</text>"#, "a".repeat(40));
     let clip =
@@ -3559,6 +3559,96 @@ fn svg_safety_text_that_paints_a_long_text_is_counted() {
         painted(1)
     );
     assert_eq!(check(&two), Err(Error::TooMuchText));
+}
+
+/// The bound of what rules add takes as many levels as they name resources, which only
+/// holds as long as usvg does this.
+#[test]
+fn svg_usvg_draws_no_resource_in_itself() {
+    fn shapes(group: &usvg::Group) -> usize {
+        let of = |node: &usvg::Node| {
+            let mut all = usize::from(matches!(node, usvg::Node::Path(_)));
+            node.subroots(|root| all += shapes(root));
+            if let usvg::Node::Group(group) = node {
+                all += shapes(group);
+            }
+            all
+        };
+        group.children().iter().map(of).sum()
+    }
+    let count = |body: String| {
+        let text = format!("{OPEN}{body}</svg>");
+        let options = usvg::Options::default();
+        let resolvers = usvg::Resolvers::default();
+        shapes(
+            usvg::Tree::from_str(&text, &options, &resolvers)
+                .unwrap()
+                .root(),
+        )
+    };
+    let path = r#"<path stroke="red" d="M1 1h9v9z"/>"#;
+    for (rule, kind, units) in [
+        ("mask", "mask", ""),
+        ("clip-path", "clipPath", ""),
+        // Else usvg adds the shape that clips it.
+        ("marker-start", "marker", r#"overflow="visible""#),
+        ("fill", "pattern", r#"width="9" height="9""#),
+    ] {
+        let resource =
+            |id: &str, inside: &str| format!(r#"<{kind} id="{id}" {units}>{inside}</{kind}>"#);
+        let inside = path.repeat(3);
+        let (first, second) = (resource("m", &inside), resource("n", &inside));
+        let all = format!("<style>path{{{rule}:url(#m)}}</style>{first}");
+        assert_eq!(count(format!("{all}{path}")), 1 + 3, "{kind}");
+        // A copy in it is no other resource.
+        let uses = r##"<use href="#p"/>"##.repeat(3);
+        let all = format!(
+            "<style>path{{{rule}:url(#m)}}</style>{}",
+            resource("m", &uses)
+        );
+        let one = path.replace("<path", r#"<path id="p""#);
+        assert_eq!(count(format!("{all}{one}")), 1 + 3, "{kind}");
+        // Of two that lead to each other, one is in the other.
+        let inner = format!(r#"<g class="n">{path}</g>"#);
+        let both = format!(
+            r#"<style>.m path{{{rule}:url(#m)}}.n path{{{rule}:url(#n)}}</style>{}{}<g class="m">{path}</g>"#,
+            first.replace(path, &inner),
+            second.replace(path, &inner.replace(r#""n""#, r#""m""#))
+        );
+        assert!(count(both) <= 1 + 3 + 3 * 3, "{kind}");
+    }
+    // The path in the image has no filter then, here and where it is written.
+    let image = r##"<style>path{filter:url(#m)}</style><filter id="m"><feImage href="#p"/></filter><path id="p" d="M1 1h9v9z"/>"##;
+    assert_eq!(count(format!("{image}{path}")), 2 + 1);
+}
+
+#[test]
+fn svg_rules_that_lead_into_their_own_resource_are_counted_once() {
+    let path = r#"<path d="M0 0h9v9z"/>"#;
+    let count = |sheet: &str, inside: &str, body: &str| {
+        let text = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}</style>{inside}{body}</svg>"#
+        );
+        let runs = exact::RUNS.get();
+        let result = check_text(&xml(&text).unwrap(), None);
+        (result, exact::RUNS.get() - runs)
+    };
+    let uses = r##"<use href="#t"/>"##.repeat(12);
+    let clip = format!(r#"<clipPath id="m">{uses}</clipPath>"#);
+    let group = |shapes: usize| {
+        let paths = path.repeat(shapes);
+        let ours = path.replace("<path", r#"<path class="k""#);
+        format!(r#"<g id="t">{paths}{ours}</g>"#)
+    };
+    let sheet = "path{clip-path:url(#m)}";
+    assert_eq!(count(sheet, &clip, &group(200)), (Ok(false), 0));
+    // One element has it, whatever else is in the copies.
+    let sheet = ".k{clip-path:url(#m)}";
+    assert_eq!(count(sheet, &clip, &group(2000)), (Ok(false), 0));
+    // The arrow is a shape that has one for each vertex too.
+    let arrow = r#"<marker id="m"><path d="M0 0L4 2L0 4z"/></marker>"#;
+    let sheet = "path{marker-mid:url(#m)}";
+    assert_eq!(count(sheet, arrow, &path.repeat(8000)), (Ok(false), 0));
 }
 
 #[test]
