@@ -231,6 +231,16 @@
     }
   },
   "regions": {
-    "PT": {"numbers": {"group": " ", "minGrouping": 2, "currencyBefore": false, "currencySpace": " "}}
+    "PT": {
+      "numbers": {
+        "group": " ",
+        "minGrouping": 2,
+        "currencyBefore": false,
+        "currencySpace": " ",
+        "compactShort": [[3, " mil"], [6, " M"], [9, " mM"], [12, " Bi"]],
+        "compactLong": [[3, " mil"], [6, " milhões"], [9, " mil milhões"], [12, " biliões"]],
+        "compactLongOne": [[6, " milhão"], [12, " bilião"]]
+      }
+    }
   }
 }

@@ -2611,8 +2611,8 @@ fn native_hit(view: &NshView, sub: &objc2_app_kit::NSView, p: (f32, f32)) -> Opt
 
 fn native_contains(n: &crate::view::Native, p: (f32, f32)) -> bool {
     let (x, y) = p;
-    let r = n.rect;
     let sub = &n.view;
+    let r = crate::text_input::visual_rect(sub).unwrap_or(n.rect);
     !sub.isHidden()
         && x >= r.origin.x.0
         && y >= r.origin.y.0
@@ -5734,6 +5734,9 @@ pub(crate) fn native_at(root: &NshView, x: f32, y: f32) -> Option<Retained<objc2
 pub(crate) fn hit_target(root: &NshView, x: f32, y: f32) -> Option<HitTarget> {
     let hit = pick(root, x, y)?;
     if let Some(native) = hit.native {
+        // AppKit converts the event using NSView geometry, in both the
+        // main window and an overlay's panel.
+        crate::text_input::commit_pad(&native);
         Some(HitTarget::Native(native))
     } else {
         hit.interactive_glass.map(HitTarget::InteractiveGlass)

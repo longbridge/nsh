@@ -236,7 +236,8 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   imports such as `GetWindowSubclass` by name before any code runs.
   The standalone development host links the manifest as a `.res` (`build.rs`, MSVC).
   Cargo limits `rustc-link-arg-bins` to that package's binaries, so the generated `windows-host`
-  links its fallback as `RT_MANIFEST` named `NSH_WINDOWS_DEVELOPMENT_HOST_DEFAULT` on MSVC.
+  and the debug build of `rust-windows`, the program `nsh run` starts for a Rust app, each
+  link a fallback as `RT_MANIFEST` named `NSH_WINDOWS_DEVELOPMENT_HOST_DEFAULT` on MSVC.
   This leaves numeric IDs free for the app. If the app supplies ID 1 in any language, the CLI
   leaves the file untouched. Otherwise it checks the name, neutral language and exact manifest
   bytes before promoting the fallback to ID 1 in the PE resource directory. The usual edit
