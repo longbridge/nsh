@@ -2841,15 +2841,20 @@ impl TextEngine for ApproxTextEngine {
         // Both empty (no allocation) in most texts: the characters of two
         // UTF-16 units, and the word joiners.
         let (mut astral, mut joiners) = (Vec::new(), Vec::new());
-        let mut views = text.attachments.iter().map(|a| a.index as usize).peekable();
+        // The first attachment not passed yet. An index: an iterator here
+        // costs every character of three bytes an instruction.
+        let mut next = 0;
         for c in text.text.chars() {
             if c.len_utf16() == 2 {
                 astral.extend(u32::try_from(chars).ok());
             } else if c == PADDING_GLUE {
                 // One an attachment stands on is as wide as that.
                 let unit = chars + astral.len();
-                while views.next_if(|&at| at < unit).is_some() {}
-                if views.peek() != Some(&unit) {
+                let at = |i: usize| text.attachments.get(i).map(|a| a.index as usize);
+                while at(next).is_some_and(|at| at < unit) {
+                    next += 1;
+                }
+                if at(next) != Some(unit) {
                     joiners.extend(u32::try_from(chars).ok());
                 }
             }
