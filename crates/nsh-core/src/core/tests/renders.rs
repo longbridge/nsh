@@ -1570,7 +1570,12 @@ fn bound_paint_beside_a_part_styles_paint_is_patched_in_place() {
     let parts = c.nodes[c.key(top).unwrap() as usize].children.to_vec();
     let classes = |c: &Core<FakeEngine>| {
         (parts.iter())
-            .map(|&p| c.nodes[p as usize].classes.clone().map(|l| std::rc::Rc::as_ptr(&l)))
+            .map(|&p| {
+                c.nodes[p as usize]
+                    .classes
+                    .clone()
+                    .map(|l| std::rc::Rc::as_ptr(&l))
+            })
             .collect::<Vec<_>>()
     };
     let lowered = classes(&c);
@@ -1582,7 +1587,10 @@ fn bound_paint_beside_a_part_styles_paint_is_patched_in_place() {
         // The part's background stays over the element's own: nothing to
         // send.
         assert!(view_style_of(&batch, id(0)).is_none(), "{:?}", batch.items);
-        assert_eq!(c.nodes[parts[0] as usize].view_style.background_color, green);
+        assert_eq!(
+            c.nodes[parts[0] as usize].view_style.background_color,
+            green
+        );
         // Beside a part's opacity, the element's own background.
         let style = view_style_of(&batch, id(1)).unwrap();
         let color = [rgb(0x336699), rgb(0x993366)][step as usize % 2];
@@ -1897,7 +1905,18 @@ fn the_elements_own_bound_paint_after_its_part_style_is_replaced_or_taken_away_d
  {
     // The part style's (a background, an opacity, none, another background
     // and a translation) and the element's own value, one change a commit.
-    let steps = [(1, 0), (1, 1), (2, 1), (2, 2), (3, 2), (3, 3), (0, 3), (0, 0), (2, 0), (2, 1)];
+    let steps = [
+        (1, 0),
+        (1, 1),
+        (2, 1),
+        (2, 2),
+        (3, 2),
+        (3, 3),
+        (0, 3),
+        (0, 0),
+        (2, 0),
+        (2, 1),
+    ];
     for own_kind in [0, 1, 2, 14] {
         for (own_first, dark) in (0..4).map(|i| (i & 1 != 0, i & 2 != 0)) {
             REPLACED.with(|c| c.set((own_kind, own_first, 0, 0)));
@@ -1965,5 +1984,331 @@ fn token_values_restyle_classes_given_to_nested_components() {
         Some(4.0),
         "{:?}",
         batch.items
+    );
+}
+
+/// Bound paint of the element's own before a part style's static
+/// declarations in the list: beside the part's height and background, beside
+/// its height alone, and under a part background whose bound one comes and
+/// goes.
+#[component]
+fn OwnBeforeStaticPartStyles() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let step = signal(0u32);
+    let part = StyleRefinement::default;
+    let color = move || match step.get() % 2 {
+        0 => rgb(0x336699),
+        _ => rgb(0x993366),
+    };
+    view()
+        .on_press(move || step.update(|s| *s += 1))
+        .child(
+            view()
+                .w(px(10.0))
+                .inline_style(Style::from(part().h(px(20.0)).bg(rgb(0x00ff00))))
+                .bg(color),
+        )
+        .child(
+            view()
+                .w(px(10.0))
+                .inline_style(Style::from(part().h(px(20.0))))
+                .bg(color),
+        )
+        .child(
+            view()
+                .w(px(10.0))
+                .inline_style(Style::from(part().bg(rgb(0x00ff00))))
+                .state_inline_style(move || match step.get() % 3 {
+                    1 => Style::from(part().bg(rgb(0x0000ff))),
+                    _ => Style::default(),
+                })
+                .bg(color),
+        )
+}
+
+#[test]
+fn a_part_styles_static_declarations_after_the_elements_bound_paint_keep_the_direct_path() {
+    let mut c = core();
+    c.mount_root(&Root::new::<OwnBeforeStaticPartStyles>(|| ()));
+    let batch = c.commit().unwrap();
+    let top = views::root_host(&batch);
+    let parts = c.nodes[c.key(top).unwrap() as usize].children.to_vec();
+    let lowered = |c: &Core<FakeEngine>, i: usize| {
+        (c.nodes[parts[i] as usize].classes.clone()).map(|l| std::rc::Rc::as_ptr(&l))
+    };
+    let (first, second) = (lowered(&c, 0), lowered(&c, 1));
+    let (green, blue) = (Color::from(rgb(0x00ff00)), Color::from(rgb(0x0000ff)));
+    for step in 1..7u32 {
+        assert!(c.component_event(top, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        let id = |i: usize| c.nodes[parts[i] as usize].id;
+        // Under the part's background, beside its height: nothing to send,
+        // nothing lowered again.
+        assert!(view_style_of(&batch, id(0)).is_none(), "{:?}", batch.items);
+        assert_eq!(
+            c.nodes[parts[0] as usize].view_style.background_color,
+            green
+        );
+        assert_eq!(lowered(&c, 0), first);
+        // Beside the part's height: the element's own background, patched.
+        let color = Color::from([rgb(0x336699), rgb(0x993366)][step as usize % 2]);
+        assert_eq!(
+            view_style_of(&batch, id(1)).unwrap().background_color,
+            color
+        );
+        assert_eq!(lowered(&c, 1), second);
+        // The part's bound background over its static one, and the static
+        // one back when it goes.
+        let color = if step % 3 == 1 { blue } else { green };
+        assert_eq!(
+            c.nodes[parts[2] as usize].view_style.background_color,
+            color
+        );
+    }
+}
+
+/// A part of [`StatefulParts`]: `(how, state, kind, n)` of each declaration
+/// (`how` as in [`PartRecipe`]; `state`: 0 none, 1 hovered, 2 pressed, 3
+/// the group hovered, 4 the group pressed, a part style's in the group's
+/// states alone), its class (0 none, 1 plain, 2 with states) and whether
+/// its colors transition.
+#[derive(Clone, Debug)]
+struct StatefulRecipe {
+    decls: Vec<(u8, u8, usize, usize)>,
+    class: u8,
+    transition: bool,
+}
+
+thread_local! {
+    /// [`StatefulParts`]'s parts and the values their signals start at.
+    static STATEFUL: std::cell::RefCell<(Vec<StatefulRecipe>, Vec<u32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// [`RandomParts`] in a group, with states.
+#[component]
+fn StatefulParts() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let (recipes, values) = STATEFUL.with(|r| r.borrow().clone());
+    let mut signals = Vec::new();
+    let mut parts = view().group();
+    for (recipe, value) in recipes.into_iter().zip(values) {
+        let value = signal(value);
+        signals.push(value);
+        let mut part = view().w(px(5.0));
+        if recipe.transition {
+            part = part.transition_colors();
+        }
+        for (at, &(how, state, kind, n)) in recipe.decls.iter().enumerate() {
+            let given = move |n: usize| {
+                let s = StyleRefinement::default();
+                Style::from(match state {
+                    0 => declared(s, kind, n),
+                    1 | 3 => s.group_hover(|s| declared(s, kind, n)),
+                    _ => s.group_active(|s| declared(s, kind, n)),
+                })
+            };
+            let own = move |s: StyleRefinement| match how {
+                0 => declared(s, kind, n),
+                _ => bound(s, kind, value, at),
+            };
+            part = match (how, state) {
+                (0, 0) => declared(part, kind, n),
+                (1, 0) => bound(part, kind, value, at),
+                (0 | 1, 1) => part.hover(own),
+                (0 | 1, 2) => part.active(own),
+                (0 | 1, 3) => part.group_hover(own),
+                (0 | 1, _) => part.group_active(own),
+                (2, _) => part.inline_style(given(n)),
+                (3, _) => part.inline_style(move || given(value.get() as usize + at)),
+                _ => part.state_inline_style(move || match value.get() % 2 {
+                    1 => given(n),
+                    _ => Style::default(),
+                }),
+            };
+        }
+        let class = match recipe.class {
+            1 => Some("h-[8px] bg-[#abcdef]"),
+            2 => Some("h-[8px] hover:bg-[#abcdef] active:opacity-50 group-hover:h-[12px]"),
+            _ => None,
+        };
+        parts = parts.child(part.app_class(class.map(SharedString::from)));
+    }
+    VALUES.with(|v| *v.borrow_mut() = signals);
+    parts
+}
+
+#[test]
+fn part_styles_beside_states_and_bound_paint_draw_what_a_fresh_mount_draws() {
+    let mut steps = 0;
+    for seed in 0..40u64 {
+        let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = move |n: usize| {
+            random ^= random >> 12;
+            random ^= random << 25;
+            random ^= random >> 27;
+            (random.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
+        };
+        let recipes: Vec<_> = (0..5)
+            .map(|_| StatefulRecipe {
+                decls: (0..1 + below(4))
+                    .map(|_| (below(5) as u8, below(5) as u8, below(17), below(8)))
+                    .collect(),
+                class: below(3) as u8,
+                transition: below(4) == 0,
+            })
+            .collect();
+        STATEFUL.with(|r| *r.borrow_mut() = (recipes.clone(), vec![0; recipes.len()]));
+        let dark = seed % 2 == 1;
+        let (mut c, top) = mount_in::<StatefulParts>(dark);
+        let signals = VALUES.with(|v| v.borrow().clone());
+        let parts = c.nodes[top as usize].children.to_vec();
+        let (mut values, mut states, mut group) = (vec![0u32; 5], vec![0u16; 5], 0u16);
+        for step in 0..20 {
+            // A value, a part's states or the group's change.
+            match below(3) {
+                0 => {
+                    let _entered = c.components.runtime.enter();
+                    let i = below(5);
+                    values[i] += 1 + below(2) as u32;
+                    signals[i].set(values[i]);
+                }
+                1 => {
+                    let i = below(5);
+                    states[i] = below(4) as u16;
+                    c.set_states(c.nodes[parts[i] as usize].id, states[i]);
+                }
+                _ => {
+                    group = below(4) as u16;
+                    c.set_states(c.nodes[top as usize].id, group);
+                }
+            }
+            let _ = c.commit();
+            STATEFUL.with(|r| r.borrow_mut().1 = values.clone());
+            let (mut fresh, fresh_top) = mount_in::<StatefulParts>(dark);
+            let fresh_parts = fresh.nodes[fresh_top as usize].children.to_vec();
+            for (&p, &s) in fresh_parts.iter().zip(&states) {
+                fresh.set_states(fresh.nodes[p as usize].id, s);
+            }
+            fresh.set_states(fresh.nodes[fresh_top as usize].id, group);
+            let _ = fresh.commit();
+            assert_eq!(
+                drawn_parts(&c, top),
+                drawn_parts(&fresh, fresh_top),
+                "seed {seed}, step {step}: {recipes:?} at {values:?}, states {states:?}, group {group}"
+            );
+            steps += 1;
+        }
+    }
+    assert_eq!(steps, 800);
+}
+
+thread_local! {
+    /// The step [`TakenRules`] mounts at.
+    static TAKEN_AT: Cell<u32> = const { Cell::new(0) };
+}
+
+/// A part whose own bound background changes at every step, beside a part
+/// style, classes and a theme color that change at some, and that another
+/// element takes the place of at step 7.
+#[component]
+fn TakenRules() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let step = signal(TAKEN_AT.with(Cell::get));
+    let color = move || match step.get() % 2 {
+        0 => rgb(0x336699),
+        _ => rgb(0x993366),
+    };
+    // The same at steps 0 to 1, 2 to 4 and from 5 (in a state too).
+    let part = move || {
+        let s = StyleRefinement::default();
+        Style::from(match step.get() {
+            0 | 1 => s.h(px(20.0)),
+            2..=4 => s.h(px(24.0)),
+            _ => s.h(px(26.0)).group_hover(|s| s.opacity(0.25)),
+        })
+    };
+    // The same at steps 0 to 2 and from 3, with a theme color (the theme
+    // changes at step 4).
+    let class = move || {
+        Some(SharedString::from(match step.get() {
+            0..=2 => "h-[8px] rounded-[2px]",
+            _ => "h-[9px] border border-brand opacity-50",
+        }))
+    };
+    let other = move || {
+        let s = StyleRefinement::default();
+        Style::from(s.h(px(30.0)).opacity(0.75))
+    };
+    view().on_press(move || step.update(|s| *s += 1)).child(
+        when(
+            move || step.get() >= 7,
+            move || {
+                view()
+                    .w(px(12.0))
+                    .inline_style(other)
+                    .app_class(class)
+                    .bg(color)
+            },
+        )
+        .otherwise(move || {
+            view()
+                .w(px(10.0))
+                .inline_style(part)
+                .app_class(class)
+                .bg(color)
+        }),
+    )
+}
+
+/// What every node under `key` draws, and its frame.
+fn drawn_tree(c: &Core<FakeEngine>, key: Key, out: &mut Vec<String>) {
+    for &k in &c.nodes[key as usize].children {
+        let n = &c.nodes[k as usize];
+        out.push(format!(
+            "{:?} {:?} {:?}",
+            *n.view_style, *n.text_style, n.frame
+        ));
+        drawn_tree(c, k, out);
+    }
+}
+
+#[test]
+fn a_part_styles_rules_are_taken_again_only_where_nothing_of_theirs_changed() {
+    const THEME: &str = r##"{ "colors": { "brand": "#ff0000" } }"##;
+    let mount = |step: u32| {
+        TAKEN_AT.with(|s| s.set(step));
+        let mut c = core();
+        if step >= 4 {
+            c.set_tailwind_theme(THEME);
+        }
+        c.mount_root(&Root::new::<TakenRules>(|| ()));
+        let batch = c.commit().unwrap();
+        let top = views::root_host(&batch);
+        (c, top)
+    };
+    let drawn = |c: &Core<FakeEngine>, top: NodeId| {
+        let mut out = Vec::new();
+        drawn_tree(c, c.key(top).unwrap(), &mut out);
+        out
+    };
+    let (mut c, top) = mount(0);
+    let mut heights = Vec::new();
+    for step in 1..10 {
+        if step == 4 {
+            c.set_tailwind_theme(THEME);
+        }
+        assert!(c.component_event(top, EventKind::Press, &EventPayload::None));
+        let _ = c.commit();
+        let (fresh, fresh_top) = mount(step);
+        let now = drawn(&c, top);
+        assert_eq!(now, drawn(&fresh, fresh_top), "step {step}");
+        let part = c.nodes[c.key(top).unwrap() as usize].children[0];
+        heights.push(c.nodes[part as usize].frame.size.height.0);
+    }
+    // The part style's height, over the classes' at every step.
+    assert_eq!(
+        heights,
+        [20.0, 24.0, 24.0, 24.0, 26.0, 26.0, 30.0, 30.0, 30.0]
     );
 }

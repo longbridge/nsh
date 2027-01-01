@@ -235,6 +235,12 @@ impl Variant {
         self.flags & Self::GIVEN_FLAG != 0
     }
 
+    /// No state, group or appearance: the element's own plain variant or a
+    /// style prop's.
+    fn plain(self) -> bool {
+        self.keeping(!Self::GIVEN_FLAG) == Self::default()
+    }
+
     /// `self` with only the flags of `keep`.
     fn keeping(self, keep: u8) -> Self {
         Self {
@@ -451,13 +457,6 @@ const UNDERLINE: u8 = 1;
 /// `line-through` in [`Declaration::Decoration`].
 const LINE_THROUGH: u8 = 2;
 
-/// The background color in [`Declaration::paint`].
-const PAINT_BACKGROUND: u8 = 1;
-/// The opacity in [`Declaration::paint`].
-const PAINT_OPACITY: u8 = 2;
-/// The transform in [`Declaration::paint`].
-const PAINT_TRANSFORM: u8 = 4;
-
 /// One typed declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Declaration {
@@ -582,22 +581,6 @@ const KEYFRAMES: [Keyframes; 4] = [
 ];
 
 impl Declaration {
-    /// What it sets of what [`StyleRefinement::paint_only_patch`] writes
-    /// (`PAINT_*`): the background color, the opacity or the transform.
-    fn paint(&self) -> u8 {
-        match self {
-            Declaration::Color(StyleKey::BackgroundColor, _)
-            | Declaration::Value(StyleKey::BackgroundColor, _) => PAINT_BACKGROUND,
-            Declaration::Value(StyleKey::Opacity, _) => PAINT_OPACITY,
-            Declaration::Transform(..)
-            | Declaration::TransformNone
-            | Declaration::TranslateNone
-            | Declaration::ScaleNone
-            | Declaration::RotateNone => PAINT_TRANSFORM,
-            _ => 0,
-        }
-    }
-
     fn lower(&self, out: &mut Vec<Decl>) {
         let part = |out: &mut Vec<Decl>, p: Part| out.push(Decl::Part(p));
         match self {
@@ -839,8 +822,22 @@ impl Entries {
         self.vec().reserve(additional);
     }
 
+    /// Adds `entry`, keeping the element's own declarations before a style
+    /// prop's: in list order, as in CSS, the later one wins, and a style
+    /// prop's go over the element's own in whichever order they were given.
+    ///
+    /// Always inline: in [`StyleRefinement::push`], which every builder
+    /// method calls, the variant is known and this costs one look at the last
+    /// entry. Left to the inliner, that one went into its callers and this
+    /// stayed out of line, a call and a copy of the entry more each push.
+    #[inline(always)]
     fn push(&mut self, entry: (Variant, Declaration)) {
-        self.vec().push(entry);
+        let entries = self.vec();
+        if !entry.0.given() && entries.last().is_some_and(|(v, _)| v.given()) {
+            push_before_given(entries, entry);
+        } else {
+            entries.push(entry);
+        }
     }
 
     fn extend_from_slice(&mut self, entries: &[(Variant, Declaration)]) {
@@ -862,6 +859,93 @@ impl Entries {
     fn into_vec(self) -> Vec<(Variant, Declaration)> {
         self.0.map(Rc::unwrap_or_clone).unwrap_or_default()
     }
+}
+
+/// Where the style prop's declarations at the end of `entries` start.
+fn given_from(entries: &[(Variant, Declaration)]) -> usize {
+    entries
+        .iter()
+        .rposition(|(v, _)| !v.given())
+        .map_or(0, |at| at + 1)
+}
+
+/// [`Entries::push`] of one of the element's own declarations after a style
+/// prop's: it goes before them. Out of line: only an element given its own
+/// styles after a style prop's comes here, or one with bound styles of its
+/// own beside a style prop's static ones, once for each as it resolves
+/// ([`StyleRefinement::resolved`]).
+#[cold]
+#[inline(never)]
+fn push_before_given(entries: &mut Vec<(Variant, Declaration)>, entry: (Variant, Declaration)) {
+    let at = given_from(entries);
+    entries.push(entry);
+    // Down past the style prop's, one place at a time: there are a few, and
+    // `Vec::insert` would call `memmove` for them.
+    for i in (at + 1..entries.len()).rev() {
+        entries.swap(i - 1, i);
+    }
+}
+
+/// A declaration of the old style that changed ([`StyleRefinement::paint_only_patch`]).
+/// Inline, as [`changed_new`]: each is called from three places there, and
+/// out of line each call costs more than its work.
+#[inline(always)]
+fn changed_old(
+    (v, d): &(Variant, Declaration),
+    bg: &mut bool,
+    opacity: &mut bool,
+    transform: &mut bool,
+) -> Option<()> {
+    if !v.plain() {
+        return None;
+    }
+    match d {
+        Declaration::Color(StyleKey::BackgroundColor, c) if c.light == c.dark => *bg = true,
+        Declaration::Value(StyleKey::BackgroundColor, PropertyValue::Color(_)) => *bg = true,
+        Declaration::Value(StyleKey::Opacity, PropertyValue::Number(_)) => *opacity = true,
+        Declaration::Transform(kind, _) if *kind != TransformKind::Perspective => {
+            *transform = true;
+        }
+        Declaration::TransformNone
+        | Declaration::TranslateNone
+        | Declaration::ScaleNone
+        | Declaration::RotateNone => *transform = true,
+        _ => return None,
+    }
+    Some(())
+}
+
+/// A declaration of the new style that changed ([`StyleRefinement::paint_only_patch`]).
+#[inline(always)]
+fn changed_new(
+    (v, d): &(Variant, Declaration),
+    bg: &mut Option<Color>,
+    opacity: &mut Option<f32>,
+    transform: &mut bool,
+) -> Option<()> {
+    if !v.plain() {
+        return None;
+    }
+    match d {
+        Declaration::Color(StyleKey::BackgroundColor, c) if c.light == c.dark => {
+            *bg = Some(Color::from(c.light));
+        }
+        Declaration::Value(StyleKey::BackgroundColor, PropertyValue::Color(c)) => {
+            *bg = Some(c.unwrap_or(Color::TRANSPARENT));
+        }
+        Declaration::Value(StyleKey::Opacity, PropertyValue::Number(n)) => {
+            *opacity = Some(n.0.clamp(0.0, 1.0));
+        }
+        Declaration::Transform(kind, _) if *kind != TransformKind::Perspective => {
+            *transform = true;
+        }
+        Declaration::TransformNone
+        | Declaration::TranslateNone
+        | Declaration::ScaleNone
+        | Declaration::RotateNone => *transform = true,
+        _ => return None,
+    }
+    Some(())
 }
 
 impl std::ops::Deref for Entries {
@@ -1098,7 +1182,9 @@ impl StyleRefinement {
     }
 
     /// The style now: the static declarations, then the bound parts' (read
-    /// in the running computation, which subscribes to them).
+    /// in the running computation, which subscribes to them). An element's
+    /// own bound declarations go in before a style prop's static ones
+    /// ([`Entries::push`]).
     pub(crate) fn resolved(&self) -> StyleRefinement {
         // Without bound parts it is the static part, shared. With them, a
         // copy with room for one declaration a part, the usual count: a
@@ -1135,6 +1221,9 @@ impl StyleRefinement {
         self
     }
 
+    /// Out of line, with [`Entries::push`] inlined here: every builder method
+    /// calls it.
+    #[inline(never)]
     pub(crate) fn push(&mut self, decl: Declaration) {
         // Room for a few declarations, what most elements take. A style lives as
         // long as its element, so a larger first reserve is kept unused by
@@ -1272,13 +1361,13 @@ impl StyleRefinement {
     /// directly onto `Node::view_style`, skipping `lower()` / `ClassList` /
     /// Tailwind rule resolution and Taffy layout style diffing.
     ///
-    /// It takes the last declaration of each property in list order. A
-    /// style prop's declarations go over the element's own wherever they
-    /// stand ([`Self::resolved`] puts every static one first): where one of
-    /// the element's own after a prop's sets the same property, the prop's
-    /// value stays (left as drawn when it did not change), and a transform
-    /// is put together from the element's own and then the prop's, as
-    /// [`Self::lower_as`] orders them.
+    /// It takes the last declaration of each property in list order, the
+    /// order they win in: a style prop's declarations follow the element's
+    /// own ([`Entries::push`]), so its static ones follow a bound one of the
+    /// element's own. Equally long lists, as a bound update's are, are
+    /// compared place by place: a declaration the same in both stays drawn,
+    /// over what changed before it. Of lists of other lengths, all after the
+    /// shared prefix changed.
     pub(crate) fn paint_only_patch(&self, old: &Self) -> Option<PaintPatch> {
         if !self.names.is_empty() || !old.names.is_empty() {
             return None;
@@ -1289,69 +1378,60 @@ impl StyleRefinement {
         if prefix == a.len() && prefix == b.len() {
             return Some(PaintPatch::default());
         }
-        let default_variant = Variant::default();
-        // Inspect the differing tail of both `old` and `self`: every differing
-        // declaration must be an unconditional paint-only property.
+        // Every declaration that changed, in `old` and in `self`, must be an
+        // unconditional paint-only property.
         let mut old_bg = false;
         let mut old_opacity = false;
         let mut touched_transform = false;
-        for (v, d) in &b[prefix..] {
-            if *v != default_variant && *v != Variant::GIVEN {
-                return None;
-            }
-            match d {
-                Declaration::Color(StyleKey::BackgroundColor, c) if c.light == c.dark => {
-                    old_bg = true;
-                }
-                Declaration::Value(StyleKey::BackgroundColor, PropertyValue::Color(_)) => {
-                    old_bg = true;
-                }
-                Declaration::Value(StyleKey::Opacity, PropertyValue::Number(_)) => {
-                    old_opacity = true;
-                }
-                Declaration::Transform(kind, _) if *kind != TransformKind::Perspective => {
-                    touched_transform = true;
-                }
-                Declaration::TransformNone
-                | Declaration::TranslateNone
-                | Declaration::ScaleNone
-                | Declaration::RotateNone => {
-                    touched_transform = true;
-                }
-                _ => return None,
-            }
-        }
         let mut new_bg: Option<Color> = None;
         let mut new_opacity: Option<f32> = None;
-        // What a style prop's declarations set (`PAINT_*`).
-        let mut given = 0;
-        for (v, d) in &a[prefix..] {
-            if *v != default_variant {
-                if *v != Variant::GIVEN {
+        // A gradient the same in both after the prefix.
+        let mut gradient = false;
+        if a.len() == b.len() {
+            // They differ at `prefix`, in both.
+            changed_old(
+                &b[prefix],
+                &mut old_bg,
+                &mut old_opacity,
+                &mut touched_transform,
+            )?;
+            changed_new(
+                &a[prefix],
+                &mut new_bg,
+                &mut new_opacity,
+                &mut touched_transform,
+            )?;
+            for (x, y) in a[prefix + 1..].iter().zip(&b[prefix + 1..]) {
+                if x != y {
+                    changed_old(y, &mut old_bg, &mut old_opacity, &mut touched_transform)?;
+                    changed_new(x, &mut new_bg, &mut new_opacity, &mut touched_transform)?;
+                    continue;
+                }
+                // The same in both: checked as the prefix is. A background
+                // or opacity is drawn over one that changed before it.
+                let (v, d) = x;
+                if !v.plain() {
                     return None;
                 }
-                given |= d.paint();
+                match d {
+                    Declaration::Color(StyleKey::BackgroundColor, _)
+                    | Declaration::Value(StyleKey::BackgroundColor, _) => {
+                        (old_bg, new_bg) = (false, None);
+                    }
+                    Declaration::Value(StyleKey::Opacity, _) => {
+                        (old_opacity, new_opacity) = (false, None);
+                    }
+                    Declaration::Transform(TransformKind::Perspective, _) => return None,
+                    Declaration::Gradient(_) | Declaration::GradientNone => gradient = true,
+                    _ => {}
+                }
             }
-            match d {
-                Declaration::Color(StyleKey::BackgroundColor, c) if c.light == c.dark => {
-                    new_bg = Some(Color::from(c.light));
-                }
-                Declaration::Value(StyleKey::BackgroundColor, PropertyValue::Color(c)) => {
-                    new_bg = Some(c.unwrap_or(Color::TRANSPARENT));
-                }
-                Declaration::Value(StyleKey::Opacity, PropertyValue::Number(n)) => {
-                    new_opacity = Some(n.0.clamp(0.0, 1.0));
-                }
-                Declaration::Transform(kind, _) if *kind != TransformKind::Perspective => {
-                    touched_transform = true;
-                }
-                Declaration::TransformNone
-                | Declaration::TranslateNone
-                | Declaration::ScaleNone
-                | Declaration::RotateNone => {
-                    touched_transform = true;
-                }
-                _ => return None,
+        } else {
+            for entry in &b[prefix..] {
+                changed_old(entry, &mut old_bg, &mut old_opacity, &mut touched_transform)?;
+            }
+            for entry in &a[prefix..] {
+                changed_new(entry, &mut new_bg, &mut new_opacity, &mut touched_transform)?;
             }
         }
         // If `old` set background/opacity in the tail and `self` removed it,
@@ -1359,14 +1439,14 @@ impl StyleRefinement {
         if (old_bg && new_bg.is_none()) || (old_opacity && new_opacity.is_none()) {
             return None;
         }
+        if gradient && new_bg.is_some() {
+            return None;
+        }
         // Ensure no entry in the shared prefix uses a state/dark variant or
         // sets `perspective` / `Gradient` (when bg changes).
         for (v, d) in &a[..prefix] {
-            if *v != default_variant {
-                if *v != Variant::GIVEN {
-                    return None;
-                }
-                given |= d.paint();
+            if !v.plain() {
+                return None;
             }
             if matches!(d, Declaration::Transform(TransformKind::Perspective, _)) {
                 return None;
@@ -1376,23 +1456,104 @@ impl StyleRefinement {
                 return None;
             }
         }
-        if given != 0 {
-            // Only what the tail sets can be drawn differently. Where one of
-            // the element's own of it comes after a style prop's, it would
-            // win in list order: the prop's goes over it.
-            let mut set = if touched_transform { PAINT_TRANSFORM } else { 0 };
-            if new_bg.is_some() {
-                set |= PAINT_BACKGROUND;
-            }
-            if new_opacity.is_some() {
-                set |= PAINT_OPACITY;
-            }
-            if given & set != 0 && own_paint_after_given(a, given & set) {
-                return given_over(a, b, prefix, new_bg, new_opacity, touched_transform);
-            }
-        }
         let transform = if touched_transform {
-            Some(transform_of(a.iter().map(|(_, d)| d))?)
+            // Recompute the full CSS-ordered transform from all declarations
+            // (`translate`, `rotate`, `scale`, then `rotateX/Y`, `skewX/Y`),
+            // matching `tailwind::utilities::Finish`.
+            let mut tx: Option<(bool, f32)> = None;
+            let mut ty: Option<(bool, f32)> = None;
+            let mut rotate: Option<f32> = None;
+            let mut sx: Option<f32> = None;
+            let mut sy: Option<f32> = None;
+            let mut rx: Option<f32> = None;
+            let mut ry: Option<f32> = None;
+            let mut skx: Option<f32> = None;
+            let mut sky: Option<f32> = None;
+            for (_, d) in a {
+                match *d {
+                    Declaration::Transform(TransformKind::TranslateX, v) => tx = Some((false, v.0)),
+                    Declaration::Transform(TransformKind::TranslateXFraction, v) => {
+                        tx = Some((true, v.0))
+                    }
+                    Declaration::Transform(TransformKind::TranslateY, v) => ty = Some((false, v.0)),
+                    Declaration::Transform(TransformKind::TranslateYFraction, v) => {
+                        ty = Some((true, v.0))
+                    }
+                    Declaration::Transform(TransformKind::Rotate, v) => rotate = Some(v.0),
+                    Declaration::Transform(TransformKind::Scale, v) => {
+                        sx = Some(v.0);
+                        sy = Some(v.0);
+                    }
+                    Declaration::Transform(TransformKind::ScaleX, v) => sx = Some(v.0),
+                    Declaration::Transform(TransformKind::ScaleY, v) => sy = Some(v.0),
+                    Declaration::Transform(TransformKind::RotateX, v) => rx = Some(v.0),
+                    Declaration::Transform(TransformKind::RotateY, v) => ry = Some(v.0),
+                    Declaration::Transform(TransformKind::SkewX, v) => skx = Some(v.0),
+                    Declaration::Transform(TransformKind::SkewY, v) => sky = Some(v.0),
+                    Declaration::TranslateNone => {
+                        tx = None;
+                        ty = None;
+                    }
+                    Declaration::RotateNone => rotate = None,
+                    Declaration::ScaleNone => {
+                        sx = None;
+                        sy = None;
+                    }
+                    Declaration::TransformNone => {
+                        rx = None;
+                        ry = None;
+                        skx = None;
+                        sky = None;
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = crate::transform::Transform::IDENTITY;
+            if let Some((frac, v)) = tx {
+                let kind = if frac {
+                    TransformKind::TranslateXFraction
+                } else {
+                    TransformKind::TranslateX
+                };
+                out.push(kind, v)?;
+            }
+            if let Some((frac, v)) = ty {
+                let kind = if frac {
+                    TransformKind::TranslateYFraction
+                } else {
+                    TransformKind::TranslateY
+                };
+                out.push(kind, v)?;
+            }
+            if let Some(r) = rotate {
+                out.push(TransformKind::Rotate, r)?;
+            }
+            match (sx, sy) {
+                (Some(x), Some(y)) if x == y => {
+                    out.push(TransformKind::Scale, x)?;
+                }
+                (x, y) => {
+                    if let Some(x) = x {
+                        out.push(TransformKind::ScaleX, x)?;
+                    }
+                    if let Some(y) = y {
+                        out.push(TransformKind::ScaleY, y)?;
+                    }
+                }
+            }
+            if let Some(v) = rx {
+                out.push(TransformKind::RotateX, v)?;
+            }
+            if let Some(v) = ry {
+                out.push(TransformKind::RotateY, v)?;
+            }
+            if let Some(v) = skx {
+                out.push(TransformKind::SkewX, v)?;
+            }
+            if let Some(v) = sky {
+                out.push(TransformKind::SkewY, v)?;
+            }
+            Some(out)
         } else {
             None
         };
@@ -1411,57 +1572,57 @@ impl StyleRefinement {
 
     /// [`Self::lower`]; `alone`: no classes go with the rules. Beside
     /// classes, a style prop's declarations have rules of their own,
-    /// between the classes' and the next variant's; alone, they go last in
-    /// the element's rule of their variant.
+    /// between the classes' and the next variant's; alone, they go in the
+    /// element's rule of their variant, after the element's own as in the
+    /// list ([`Entries::push`]).
     pub(crate) fn lower_as(&self, alone: bool) -> ClassList {
+        self.lower_taking(alone, None)
+    }
+
+    /// [`Self::lower_as`] beside classes, with the style prop's rules
+    /// taken from `old`, lowered beside classes from a style whose style
+    /// prop declarations are this one's ([`Self::same_given`]).
+    pub(crate) fn lower_reusing(&self, old: &ClassList) -> ClassList {
+        self.lower_taking(false, Some(old))
+    }
+
+    /// Whether it holds a style prop's declarations (they come last).
+    pub(crate) fn has_given(&self) -> bool {
+        self.entries.last().is_some_and(|(v, _)| v.given())
+    }
+
+    /// Whether `other`'s style prop declarations are this one's, with the
+    /// same group names: lowered beside classes, they make the same rules.
+    pub(crate) fn same_given(&self, other: &Self) -> bool {
+        let (a, b) = (self.entries.as_slice(), other.entries.as_slice());
+        a[given_from(a)..] == b[given_from(b)..] && self.names == other.names
+    }
+
+    fn lower_taking(&self, alone: bool, given: Option<&ClassList>) -> ClassList {
         // Alone, variants are told apart without the style prop's flag.
         let keep = if alone { !Variant::GIVEN_FLAG } else { !0 };
         let mut variants: Vec<Variant> = Vec::new();
         let mut groups: Vec<Box<str>> = Vec::new();
-        // The rules (by index in `variants`; from the 64th, all on the last
-        // bit) with a style prop's declaration so far, and whether one of
-        // the element's own comes after one in the same rule: alone only,
-        // as beside classes they have rules of their own.
-        let (mut given, mut own_after) = (0u64, false);
         for (v, d) in self.entries.iter() {
             if let Declaration::Group(name) = d {
                 if !groups.iter().any(|g| **g == **name) {
                     groups.push((*name).into());
                 }
-            } else {
-                let rule = v.keeping(keep);
-                let at = variants.iter().position(|w| *w == rule);
-                if at.is_none() {
-                    variants.push(rule);
-                }
-                // Only from a style prop's first declaration on.
-                if v.given() || given != 0 {
-                    let bit = 1 << at.unwrap_or(variants.len() - 1).min(63);
-                    if v.given() {
-                        given |= bit;
-                    } else {
-                        own_after |= given & bit != 0;
-                    }
-                }
+            } else if !variants.contains(&v.keeping(keep)) {
+                variants.push(v.keeping(keep));
             }
         }
-        // The element's own first, then the style prop's, where one of its
-        // own came after one of the prop's in the same rule.
-        let own_first;
-        let entries = if own_after {
-            own_first = self.own_first();
-            &own_first[..]
-        } else {
-            &self.entries[..]
-        };
         let mut rules = Vec::with_capacity(variants.len());
         for variant in variants {
+            if given.is_some() && variant.given() {
+                continue;
+            }
             let mut decls = Vec::new();
             // Decorations add up within a variant (`.underline()
             // .line_through()` draws both), but a style prop's replace the
             // element's own, as its own rule does beside classes.
             let (mut decoration, mut of_given) = (0, false);
-            for (v, d) in entries {
+            for (v, d) in self.entries.iter() {
                 if v.keeping(keep) != variant {
                     continue;
                 }
@@ -1491,208 +1652,13 @@ impl StyleRefinement {
                 ));
             }
         }
+        // After the element's own, as their variants come after theirs
+        // (`Entries::push`), and in their order: sorted, the rules are
+        // those lowered here.
+        if let Some(old) = given {
+            rules.extend(old.given_rules().cloned());
+        }
         ClassList::from_rules(rules, groups)
-    }
-
-    /// Its declarations, the element's own first, then a style prop's:
-    /// the order [`Self::lower_as`] gives them alone. Out of line, as the
-    /// helpers below: only elements with a style prop's declarations run
-    /// it, and [`Self::lower_as`] runs for every element.
-    #[inline(never)]
-    fn own_first(&self) -> Vec<(Variant, Declaration)> {
-        let mut entries = self.entries.to_vec();
-        entries.sort_by_key(|(v, _)| v.given());
-        entries
-    }
-}
-
-/// Whether, in `entries`, one of the element's own declarations sets one of
-/// `paint` (`PAINT_*`) after a style prop's declaration of the same. Out of
-/// line, as [`given_over`]: it runs only beside a style prop's paint
-/// declarations, and [`StyleRefinement::paint_only_patch`] for every bound
-/// paint update.
-#[inline(never)]
-fn own_paint_after_given(entries: &[(Variant, Declaration)], paint: u8) -> bool {
-    let mut given = 0;
-    for (v, d) in entries {
-        let paint = d.paint() & paint;
-        if v.given() {
-            given |= paint;
-        } else if given & paint != 0 {
-            return true;
-        }
-    }
-    false
-}
-
-/// [`StyleRefinement::paint_only_patch`] from `old` to `new` (which share
-/// their first `prefix` entries) where a style prop's paint declaration
-/// has one of the element's own of the same property after it: the
-/// prop's goes over it, as [`StyleRefinement::lower_as`] orders them.
-/// `bg`, `opacity` and `transform`: what the tail sets, in list order.
-#[inline(never)]
-fn given_over(
-    new: &[(Variant, Declaration)],
-    old: &[(Variant, Declaration)],
-    prefix: usize,
-    mut bg: Option<Color>,
-    mut opacity: Option<f32>,
-    transform: bool,
-) -> Option<PaintPatch> {
-    // The style prop's last declaration of `paint`, when there is one:
-    // `None` to leave it as drawn, the same one in `old`.
-    let given = |paint: u8| {
-        let last = |entries: &[(Variant, Declaration)]| {
-            (entries.iter()).rposition(|(v, d)| v.given() && d.paint() & paint != 0)
-        };
-        let at = last(new)?;
-        Some((at >= prefix || last(old) != Some(at)).then(|| &new[at].1))
-    };
-    if bg.is_some()
-        && let Some(d) = given(PAINT_BACKGROUND)
-    {
-        bg = match d {
-            None => None,
-            Some(d) => Some(background_of(d)?),
-        };
-    }
-    if opacity.is_some()
-        && let Some(d) = given(PAINT_OPACITY)
-    {
-        opacity = match d {
-            None => None,
-            Some(d) => Some(opacity_of(d)?),
-        };
-    }
-    let transform = if transform {
-        // The element's own, then the style prop's.
-        let of = |given| new.iter().filter(move |(v, _)| v.given() == given);
-        Some(transform_of(of(false).chain(of(true)).map(|(_, d)| d))?)
-    } else {
-        None
-    };
-    Some(PaintPatch {
-        background_color: bg,
-        opacity,
-        transform,
-    })
-}
-
-/// The transform `decls` put together, in CSS order (`translate`,
-/// `rotate`, `scale`, then `rotateX/Y`, `skewX/Y`), as
-/// `tailwind::utilities::Finish` does. Always inlined: the direct path
-/// runs it for every bound transform update, and a call would return the
-/// transform through memory.
-#[inline(always)]
-fn transform_of<'a>(
-    decls: impl Iterator<Item = &'a Declaration>,
-) -> Option<crate::transform::Transform> {
-    let mut tx: Option<(bool, f32)> = None;
-    let mut ty: Option<(bool, f32)> = None;
-    let mut rotate: Option<f32> = None;
-    let mut sx: Option<f32> = None;
-    let mut sy: Option<f32> = None;
-    let mut rx: Option<f32> = None;
-    let mut ry: Option<f32> = None;
-    let mut skx: Option<f32> = None;
-    let mut sky: Option<f32> = None;
-    for d in decls {
-        match *d {
-            Declaration::Transform(TransformKind::TranslateX, v) => tx = Some((false, v.0)),
-            Declaration::Transform(TransformKind::TranslateXFraction, v) => tx = Some((true, v.0)),
-            Declaration::Transform(TransformKind::TranslateY, v) => ty = Some((false, v.0)),
-            Declaration::Transform(TransformKind::TranslateYFraction, v) => ty = Some((true, v.0)),
-            Declaration::Transform(TransformKind::Rotate, v) => rotate = Some(v.0),
-            Declaration::Transform(TransformKind::Scale, v) => {
-                sx = Some(v.0);
-                sy = Some(v.0);
-            }
-            Declaration::Transform(TransformKind::ScaleX, v) => sx = Some(v.0),
-            Declaration::Transform(TransformKind::ScaleY, v) => sy = Some(v.0),
-            Declaration::Transform(TransformKind::RotateX, v) => rx = Some(v.0),
-            Declaration::Transform(TransformKind::RotateY, v) => ry = Some(v.0),
-            Declaration::Transform(TransformKind::SkewX, v) => skx = Some(v.0),
-            Declaration::Transform(TransformKind::SkewY, v) => sky = Some(v.0),
-            Declaration::TranslateNone => {
-                tx = None;
-                ty = None;
-            }
-            Declaration::RotateNone => rotate = None,
-            Declaration::ScaleNone => {
-                sx = None;
-                sy = None;
-            }
-            Declaration::TransformNone => {
-                rx = None;
-                ry = None;
-                skx = None;
-                sky = None;
-            }
-            _ => {}
-        }
-    }
-    let mut out = crate::transform::Transform::IDENTITY;
-    if let Some((frac, v)) = tx {
-        let kind = if frac {
-            TransformKind::TranslateXFraction
-        } else {
-            TransformKind::TranslateX
-        };
-        out.push(kind, v)?;
-    }
-    if let Some((frac, v)) = ty {
-        let kind = if frac {
-            TransformKind::TranslateYFraction
-        } else {
-            TransformKind::TranslateY
-        };
-        out.push(kind, v)?;
-    }
-    if let Some(r) = rotate {
-        out.push(TransformKind::Rotate, r)?;
-    }
-    match (sx, sy) {
-        (Some(x), Some(y)) if x == y => {
-            out.push(TransformKind::Scale, x)?;
-        }
-        (x, y) => {
-            if let Some(x) = x {
-                out.push(TransformKind::ScaleX, x)?;
-            }
-            if let Some(y) = y {
-                out.push(TransformKind::ScaleY, y)?;
-            }
-        }
-    }
-    if let Some(v) = rx {
-        out.push(TransformKind::RotateX, v)?;
-    }
-    if let Some(v) = ry {
-        out.push(TransformKind::RotateY, v)?;
-    }
-    if let Some(v) = skx {
-        out.push(TransformKind::SkewX, v)?;
-    }
-    if let Some(v) = sky {
-        out.push(TransformKind::SkewY, v)?;
-    }
-    Some(out)
-}
-
-/// The color a background declaration paints in both appearances.
-fn background_of(d: &Declaration) -> Option<Color> {
-    match d {
-        Declaration::Color(_, c) if c.light == c.dark => Some(Color::from(c.light)),
-        Declaration::Value(_, PropertyValue::Color(c)) => Some(c.unwrap_or(Color::TRANSPARENT)),
-        _ => None,
-    }
-}
-
-/// The opacity an opacity declaration sets.
-fn opacity_of(d: &Declaration) -> Option<f32> {
-    match d {
-        Declaration::Value(_, PropertyValue::Number(n)) => Some(n.0.clamp(0.0, 1.0)),
-        _ => None,
     }
 }
 
@@ -6200,6 +6166,15 @@ mod tests {
         let mut hovered = s().w(px(72.0));
         hovered.extend_as(Variant::HOVER, s().opacity(0.5));
         assert!(hovered.paint_only_patch(&s().w(px(72.0))).is_none());
+        // And taken away: the patch writes what is drawn now, the rules for
+        // the state would stay the old ones. In the same place and with
+        // another number of declarations.
+        let mut hovered_bg = s().w(px(72.0));
+        hovered_bg.extend_as(Variant::HOVER, s().bg(rgba(0xff00_00ff)));
+        let plain_bg = s().w(px(72.0)).bg(rgba(0x0000_ffff));
+        assert!(plain_bg.paint_only_patch(&hovered_bg).is_none());
+        let plain_both = s().w(px(72.0)).bg(rgba(0x0000_ffff)).opacity(0.5);
+        assert!(plain_both.paint_only_patch(&hovered).is_none());
     }
 
     /// A seeded xorshift64*: the same seed, the same styles.
@@ -6359,6 +6334,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_style_props_rules_taken_from_the_old_list_are_those_lowered_again() {
+        let group_hover = Variant {
+            group_states: state::HOVERED,
+            ..Variant::default()
+        };
+        let variants = [
+            Variant::default(),
+            Variant::HOVER,
+            Variant::DARK,
+            group_hover,
+        ];
+        let entry = |rng: &mut Rng, given: bool| {
+            let v = variants[rng.below(variants.len())];
+            let v = if given { given_in(v) } else { v };
+            (v, rng.below(12), rng.below(8))
+        };
+        // `given`, with the element's own in among them (they go first).
+        let with_own = |rng: &mut Rng, given: &[(Variant, usize, usize)]| {
+            let mut entries = given.to_vec();
+            for _ in 0..rng.below(6) {
+                let at = rng.below(entries.len() + 1);
+                entries.insert(at, entry(rng, false));
+            }
+            style_of(&entries)
+        };
+        let mut taken = 0;
+        for seed in 0..3000 {
+            let mut rng = Rng::new(seed);
+            let given: Vec<_> = (0..seed % 5).map(|_| entry(&mut rng, true)).collect();
+            let old = with_own(&mut rng, &given);
+            let new = with_own(&mut rng, &given);
+            assert!(new.same_given(&old), "seed {seed}");
+            let lowered = new.lower();
+            assert_eq!(
+                new.lower_reusing(&old.lower()),
+                lowered,
+                "seed {seed}: {new:?}"
+            );
+            taken += usize::from(lowered.given_rules().next().is_some());
+            // Other style prop declarations are not the same (kinds that
+            // take no value make the same ones from other values).
+            let mut other = given.clone();
+            if other.pop().is_none() || rng.below(2) == 0 {
+                other.push(entry(&mut rng, true));
+            }
+            let equal = style_of(&other) == style_of(&given);
+            assert_eq!(
+                with_own(&mut rng, &other).same_given(&old),
+                equal,
+                "seed {seed}"
+            );
+        }
+        assert!(taken > 2000, "{taken}");
+        // The same style prop declarations in a group named otherwise, at
+        // the same index: not the same.
+        let named = |name: &'static str| {
+            let mut style = s().group_hover_named(name, |s| s.h(px(1.0)));
+            style.extend_as(
+                Variant::GIVEN,
+                s().group_hover_named(name, |s| s.opacity(0.5)),
+            );
+            style
+        };
+        let (a, b) = (named("a"), named("b"));
+        assert_eq!(
+            a.entries[given_from(&a.entries)..],
+            b.entries[given_from(&b.entries)..]
+        );
+        assert!(!b.same_given(&a));
+        assert!(b.same_given(&named("b")));
+    }
+
     /// Whether `patch`, written on what `old` draws, is what `new` draws in
     /// full, in both appearances; the whole style, not only what the patch
     /// writes.
@@ -6381,9 +6429,11 @@ mod tests {
         let (mut patched, mut refused) = (0, 0);
         for seed in 0..20_000 {
             let mut rng = Rng::new(seed);
-            let variant = |rng: &mut Rng| match rng.below(12) {
+            let variant = |rng: &mut Rng| match rng.below(14) {
                 0 => Variant::HOVER,
-                n if n < 6 => Variant::GIVEN,
+                1 => Variant::DARK,
+                2 => given_in(Variant::DARK),
+                n if n < 8 => Variant::GIVEN,
                 _ => Variant::default(),
             };
             let old: Vec<_> = (0..1 + rng.below(6))
@@ -6474,15 +6524,17 @@ mod tests {
         // order `resolved` gives).
         for part in [6, 0, 1] {
             for kind in [0, 1, 2] {
-                let p = patch(
-                    &[(given, part, 0), (own, kind, 1)],
-                    &[(given, part, 0), (own, kind, 2)],
-                );
+                let old = style_of(&[(given, part, 0), (own, kind, 1)]);
+                let new = style_of(&[(given, part, 0), (own, kind, 2)]);
+                let p = new.paint_only_patch(&old);
                 let p = p.unwrap_or_else(|| panic!("beside a part style's {part}: {kind}"));
+                assert!(patch_draws_new(&old, &new, p), "{part}: {kind}");
                 // Of the same property, the part's stays as drawn.
-                let left = part == kind;
-                assert_eq!(p.background_color.is_none(), left || kind != 0);
-                assert_eq!(p.opacity.is_none(), left || kind != 1);
+                assert_eq!(
+                    patch_draws_new(&old, &old, p),
+                    part == kind,
+                    "{part}: {kind}"
+                );
                 assert_eq!(p.transform.is_none(), kind != 2);
             }
         }
@@ -6507,7 +6559,10 @@ mod tests {
             &[(given, 0, 1), (given, 0, 3), (own, 0, 0)],
             &[(given, 0, 1), (own, 0, 2)],
         );
-        assert_eq!(p.unwrap().background_color, Some(Color::from(rgba(0x00ff_00ff))));
+        assert_eq!(
+            p.unwrap().background_color,
+            Some(Color::from(rgba(0x00ff_00ff)))
+        );
         // The same with the adaptive one under it: restyled.
         assert!(
             patch(
@@ -6540,6 +6595,19 @@ mod tests {
             )
             .is_none()
         );
+        // A hovered background of the prop's after the element's own bound
+        // one: the state decides which shows, so restyled.
+        let hovered = Variant::HOVER.within(given);
+        assert!(
+            patch(
+                &[(hovered, 0, 1), (own, 0, 0)],
+                &[(hovered, 0, 1), (own, 0, 2)]
+            )
+            .is_none()
+        );
+        // The element's own bound opacity under the prop's: left as drawn.
+        let p = patch(&[(given, 1, 1), (own, 1, 0)], &[(given, 1, 1), (own, 1, 2)]).unwrap();
+        assert_eq!(p, PaintPatch::default());
         // A translation of the prop's before one of the element's own: the
         // prop's, with the element's own scale.
         let p = patch(
@@ -6550,5 +6618,66 @@ mod tests {
         transform.push(TransformKind::TranslateX, 1.0).unwrap();
         transform.push(TransformKind::Scale, 1.2).unwrap();
         assert_eq!(p.unwrap().transform, Some(transform));
+    }
+
+    /// The next order of `order` in lexical order, or `false` after the last.
+    fn next_order(order: &mut [usize]) -> bool {
+        let Some(i) = (1..order.len()).rev().find(|&i| order[i - 1] < order[i]) else {
+            return false;
+        };
+        let j = (i..order.len())
+            .rev()
+            .find(|&j| order[i - 1] < order[j])
+            .unwrap();
+        order.swap(i - 1, j);
+        order[i..].reverse();
+        true
+    }
+
+    #[test]
+    fn a_style_props_declarations_follow_the_elements_own_in_every_order() {
+        // The element's own static, bound and hovered declarations, and a
+        // style prop's static, bound, dark and hovered ones (as
+        // `Style::apply` adds them): each a height of its own.
+        let pieces = [
+            (Variant::default(), false),
+            (Variant::default(), true),
+            (Variant::HOVER, false),
+            (Variant::GIVEN, false),
+            (Variant::GIVEN, true),
+            (Variant::DARK.within(Variant::GIVEN), false),
+            (Variant::HOVER.within(Variant::GIVEN), true),
+        ];
+        let height = |i: usize| s().h(px(i as f32)).entries[0].1.clone();
+        let ids = |style: &StyleRefinement| {
+            (style.entries.iter())
+                .map(|(v, d)| (v.given(), (0..7).find(|&i| *d == height(i)).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let mut order: Vec<usize> = (0..pieces.len()).collect();
+        loop {
+            let mut style = s();
+            for &i in &order {
+                let (variant, bound) = pieces[i];
+                let h = move || px(i as f32);
+                style.extend_as(variant, if bound { s().h(h) } else { s().h(h()) });
+            }
+            // In the order given, of the element's own or the prop's, static
+            // or bound.
+            let of = |given: bool, bound: bool| {
+                (order.iter().copied())
+                    .filter(move |&i| pieces[i].0.given() == given && pieces[i].1 == bound)
+                    .map(move |i| (given, i))
+            };
+            let statics: Vec<_> = of(false, false).chain(of(true, false)).collect();
+            assert_eq!(ids(&style), statics, "{order:?}");
+            let resolved: Vec<_> = (of(false, false).chain(of(false, true)))
+                .chain(of(true, false).chain(of(true, true)))
+                .collect();
+            assert_eq!(ids(&style.resolved()), resolved, "{order:?}");
+            if !next_order(&mut order) {
+                break;
+            }
+        }
     }
 }

@@ -5468,6 +5468,7 @@ impl<M: TextEngine> Core<M> {
             !self.components.paint_patched.is_empty() && self.components.paint_patched.remove(&id);
         // Lowered with no classes beside, a style prop's declarations share
         // the element's rules: classes coming or going lower it again.
+        let mut fresh = false;
         let own = if !stale && style == old_style && user.is_some() == old.1.is_some() {
             old.0.clone()
         } else if style.is_empty() {
@@ -5475,12 +5476,31 @@ impl<M: TextEngine> Core<M> {
         } else if self.restyling_bound && !style.is_bound() {
             // A binding's value: lowered afresh, not cached (see
             // `Core::restyling_bound`).
-            Some(std::rc::Rc::new(style.lower_as(user.is_none())))
+            fresh = true;
+            Some(std::rc::Rc::new(match &old.0 {
+                // Beside classes, as before, with its style prop's
+                // declarations unchanged: their rules are the old ones.
+                Some(list)
+                    if !stale
+                        && user.is_some()
+                        && old.1.is_some()
+                        && style.has_given()
+                        && style.same_given(old_style) =>
+                {
+                    style.lower_reusing(list)
+                }
+                _ => style.lower_as(user.is_none()),
+            }))
         } else {
             Some(self.components.lowered(style))
         };
         if stale || !same(&own, &old.0) || !same(&user, &old.1) {
-            let list = self.merge_user(own.clone(), user.clone());
+            // Nor is its merge: no later restyle merges that list again (the
+            // same styles keep the merged list, above).
+            let list = match (&own, &user) {
+                (Some(own), Some(user)) if fresh => Some(std::rc::Rc::new(own.merged(user))),
+                _ => self.merge_user(own.clone(), user.clone()),
+            };
             if let Ok(key) = self.key(id) {
                 self.set_class_list(key, list);
             }
