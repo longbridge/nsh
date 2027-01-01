@@ -784,7 +784,8 @@ fn a_label_between_auto_margins_sizes_the_text() {
 }
 
 /// A view that changes together with the maximum and the padding of its text is
-/// cut by what these leave it now, also where the one beside it needs more.
+/// cut by what these leave it now, also where the one beside it needs more. And
+/// both take their own widths again once the text has no maximum any longer.
 #[test]
 fn a_view_that_changes_with_its_text_takes_the_room_there_is() {
     struct Step {
@@ -822,15 +823,40 @@ fn a_view_that_changes_with_its_text_takes_the_room_there_is() {
             LABELS[4],
             ("mx-2", "hello world"),
         ),
+        (
+            "items-center w-[110px]",
+            step("", "my-1"),
+            step("max-w-full", "mx-2"),
+            "a label on several lines",
+            ("max-w-[80px]", "hello"),
+        ),
+        // Padding in percent is of the box it is laid out in.
+        (
+            "flex-row w-[200px]",
+            step("max-w-full mx-2", "px-2"),
+            step("max-w-full px-[10%]", "px-3"),
+            LABELS[4],
+            ("mx-2", "hi"),
+        ),
+        // As wide as the box without the maximum too.
+        (
+            "self-start w-[60px]",
+            step("line-clamp-1", "mx-2"),
+            step("truncate max-w-full", "mx-1"),
+            "hello world and more",
+            ("items-end p-1", "a label on several lines"),
+        ),
     ] {
         let (mut c, mut sent) = shown(around, &was, label, beside);
-        let ops = vec![class_op(TEXT, &class(now.text)), class_op(20, now.view)];
-        apply(&mut c, ops);
-        sent.items.extend(settled(&mut c).items);
-        let (_, fresh) = shown(around, &now, label, beside);
-        for id in [TEXT, 20, 22, 30, 32] {
-            let what = format!("{:?} {:?} {id}", now.text, now.view);
-            assert_eq!(frame(&sent, id), frame(&fresh, id), "{what}");
+        for now in [&now, &was, &now, &was] {
+            let ops = vec![class_op(TEXT, &class(now.text)), class_op(20, now.view)];
+            apply(&mut c, ops);
+            sent.items.extend(settled(&mut c).items);
+            let (_, fresh) = shown(around, now, label, beside);
+            for id in [TEXT, 20, 22, 30, 32] {
+                let what = format!("{around:?} {:?} {:?} {id}", now.text, now.view);
+                assert_eq!(frame(&sent, id), frame(&fresh, id), "{what}");
+            }
         }
     }
 }

@@ -10,8 +10,12 @@ const WIDENED_AT_MOST: usize = 3;
 
 /// Whether what `style` leaves a text at most depends on the box around it.
 fn takes_share(style: &taffy::Style) -> bool {
-    style.max_size.width.into_raw().uses_percentage()
-        || style.padding.left.into_raw().uses_percentage()
+    style.max_size.width.into_raw().uses_percentage() || pads_by_share(style)
+}
+
+/// Whether the horizontal padding of `style` is a share of the box around it.
+fn pads_by_share(style: &taffy::Style) -> bool {
+    style.padding.left.into_raw().uses_percentage()
         || style.padding.right.into_raw().uses_percentage()
 }
 
@@ -1011,13 +1015,14 @@ impl<M: TextEngine> Core<M> {
         let (mut width, had_need) = block_layout.map_or((None, f32::INFINITY), |l| {
             let cx = self.text_cx(l);
             let width = Some(cx.attachment_width).filter(|w| !w.is_nan());
-            let fits = cx.cut == Cut::Around;
-            let need = if fits {
-                cx.attachments_need
-            } else {
-                f32::INFINITY
-            };
-            (width, need)
+            let (cut, need) = (cx.cut, cx.attachments_need);
+            match cut {
+                Cut::Around => (width, need),
+                Cut::Own if self.layout.dirty(l) && self.forget_lost_limit(key, l, keys) => {
+                    (None, f32::INFINITY)
+                }
+                _ => (width, f32::INFINITY),
+            }
         });
         let old = self.nodes[key as usize]
             .rare
@@ -1119,10 +1124,13 @@ impl<M: TextEngine> Core<M> {
                     // Those that stay are as they would be in it, if it is no
                     // less than they need. Else all are fitted again.
                     let need = match stay {
-                        true if had_need > room => f32::INFINITY,
+                        true if had_need > room && need.is_finite() => {
+                            self.widest_within(keys, had_need, room)
+                        }
                         true => need.max(had_need),
                         false => need,
                     };
+                    let cx = self.text_cx(l);
                     (cx.cut, cx.attachments_need) = (Cut::Widened, need);
                     // What is around it may get wider in the very next layout.
                     let share = takes_share(self.layout.style(l));
@@ -1170,6 +1178,46 @@ impl<M: TextEngine> Core<M> {
             blocks.push(key);
         }
         unplaced
+    }
+
+    /// Forgets what cut `keys`, the attachments of text block `key`, its own
+    /// width or maximum, if its style has neither any longer: all are laid out
+    /// again at their own widths, as those of a new text. Returns false if it
+    /// has one.
+    #[inline(never)]
+    fn forget_lost_limit(&mut self, key: Key, layout: LayoutId, keys: &[Key]) -> bool {
+        let style = self.layout.style(layout);
+        if !style.max_size.width.is_auto() || !style.size.width.is_auto() {
+            return false;
+        }
+        for &a in keys {
+            let a = self.nodes[a as usize].layout.expect("attachment layout");
+            self.layout.mark_dirty(a);
+        }
+        let cx = self.text_cx(layout);
+        (cx.cut, cx.attachments_need) = (Cut::Around, f32::INFINITY);
+        (cx.attachment_width, cx.attached_width) = (f32::NAN, f32::NAN);
+        // They are to be placed also where the text comes out as it was.
+        cx.laid_out = None;
+        self.mark(key, dirty::TEXT_MOUNT);
+        true
+    }
+
+    /// The width of the widest of `keys`, the attachments of a text whose
+    /// widest one needed `had_need`, more than the `room` it has now: that one
+    /// may be another by now, laid out in that room. Infinite where one does
+    /// not fit in it, or was cut before.
+    #[inline(never)]
+    fn widest_within(&self, keys: &[Key], had_need: f32, room: f32) -> f32 {
+        if had_need.is_infinite() {
+            return f32::INFINITY;
+        }
+        let widest = keys.iter().fold(0.0f32, |widest, &a| {
+            let layout = self.nodes[a as usize].layout.expect("attachment layout");
+            let laid = self.layout.unrounded_layout(layout);
+            widest.max(laid.size.width + laid.margin.horizontal_axis_sum())
+        });
+        if widest > room { f32::INFINITY } else { widest }
     }
 
     /// The width that a maximum of its own leaves the content box of text
@@ -1357,7 +1405,8 @@ impl<M: TextEngine> Core<M> {
     /// [`Self::content_limit`], with the padding and border the text's style
     /// has now if `RESTYLED`: before it is laid out with them. The box around
     /// it is as it was laid out last. Not on a grid, where the layout rounds
-    /// them to Cells.
+    /// them to Cells, nor with padding in percent, which is of that box, nor
+    /// where it is hidden: laid out at nothing, it is fitted once it shows.
     fn content_limit_in<const RESTYLED: bool>(&self, layout: LayoutId) -> f32 {
         use taffy::{MaybeResolve as _, ResolveOrZero as _};
         let style = self.layout.style(layout);
@@ -1372,13 +1421,17 @@ impl<M: TextEngine> Core<M> {
         let max: Option<f32> = style.max_size.width.maybe_resolve(around, |_, _| 0.0);
         let max = max.map_or(f32::INFINITY, |max| match style.box_sizing {
             taffy::BoxSizing::BorderBox => {
-                let (padding, border) = if RESTYLED && self.layout.grid().is_none() {
+                let laid = self.layout.unrounded_layout(layout);
+                let restyled = RESTYLED
+                    && laid.size.width > 0.0
+                    && !pads_by_share(style)
+                    && self.layout.grid().is_none();
+                let (padding, border) = if restyled {
                     (
                         style.padding.resolve_or_zero(around, |_, _| 0.0),
                         style.border.resolve_or_zero(around, |_, _| 0.0),
                     )
                 } else {
-                    let laid = self.layout.unrounded_layout(layout);
                     (laid.padding, laid.border)
                 };
                 let inset = padding.horizontal_axis_sum() + border.horizontal_axis_sum();
