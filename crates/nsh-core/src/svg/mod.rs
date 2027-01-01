@@ -78,6 +78,7 @@ macro_rules! with_avx2 {
 }
 
 mod arcs;
+mod chains;
 mod drawing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod drawings;
@@ -99,8 +100,8 @@ use self::{
     limits::{CssRead, style_text},
     nesting::Nesting,
     references::{
-        Cut, Element, Expanded, Link, ROUND_VERTICES, Reach, References, Resource, ResourceKind,
-        Rounds, Rules, Styled, Target, layout_cost,
+        Cut, Element, Expanded, Link, Matched, ROUND_VERTICES, Reach, References, Resource,
+        ResourceKind, Rounds, Rules, Styled, Target, layout_cost,
     },
     root::root_alone,
     sniff::sniff_text,
@@ -1221,9 +1222,19 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 }
             }
         }
+        let is_enough = |added: Added| is_little(rounds, added, most(rounds, made, added.made));
+        // Chains of resources are gone through if each vertex is counted as one.
+        let has_chains = count > 0 && rounds == Rounds::NONE;
+        if has_chains
+            && let Some(added) = self.added_in_chains(&total, count)
+            && is_enough(added)
+        {
+            self.added = added;
+            return Some(Ok(has_text));
+        }
         let mut added = Added::default();
         if count > 0 && !inherits {
-            let rules =
+            let mut rules =
                 rules.unwrap_or_else(|| self.references.rules(texts.get_or_init(read_texts)));
             if rules.left < count {
                 let (added, _) = self.added(&total, rules.left, rounds);
@@ -1240,15 +1251,31 @@ impl<'a, 'input> TextScan<'a, 'input> {
                     return Some(Ok(has_text && is_left));
                 }
             }
+            // To read what resources hold takes less than to look for each element that a
+            // rule may be for, unless most elements are in resources.
+            let are_outside = 4 * made < 5 * u64::from(total.shapes);
+            if has_chains
+                && are_outside
+                && let Some(added) = self.added_within(&total, &rules, sheets, false)
+                && is_enough(added)
+            {
+                self.added = added;
+                return Some(Ok(has_text));
+            }
             let may_have_text;
-            (added, may_have_text) = self.matched(&total, rules, sheets, rounds);
+            (added, may_have_text) = self.matched(&total, &mut rules, sheets, rounds);
+            if has_chains
+                && !is_enough(added)
+                && let Some(less) = self.added_within(&total, &rules, sheets, true)
+            {
+                added = less;
+            }
             has_text &= may_have_text;
         } else if count > 0 {
             return None;
         }
-        let made = most(rounds, made, added.made);
         self.added = added;
-        is_little(rounds, added, made).then_some(Ok(has_text))
+        is_enough(added).then_some(Ok(has_text))
     }
 
     /// Whether the copies that usvg makes of fills and strokes, for the elements that have
@@ -1372,7 +1399,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return of_gradients && !self.references.may_pattern_be_around(None);
         }
         let texts: Vec<_> = sheets.styles.iter().map(|&it| style_text(it)).collect();
-        let rules = self.references.rules(&texts);
+        let mut rules = self.references.rules(&texts);
         // An element that says `inherit` has what the one around it has.
         let may_have_plain = !self.is_matched && !inherits && !has_copies && are_few(made, plain);
         if may_have_plain && !self.references.may_rules_reach_pattern(&rules)
@@ -1385,7 +1412,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return false;
         }
         // What each rule is for tells more, and takes less than to count exactly.
-        (self.added, _) = self.matched(&total, rules, sheets, rounds);
+        (self.added, _) = self.matched(&total, &mut rules, sheets, rounds);
         self.has_few_copies(sheets, styled, gradient)
     }
 
@@ -1416,11 +1443,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
     }
 
     /// What the `rules` of the stylesheets add, going by the elements that each may be
-    /// for, and whether there is text then.
+    /// for, and whether there is text then. That is told in `rules` too.
     fn matched(
         &mut self,
         total: &Expansion,
-        rules: Rules<'_>,
+        rules: &mut Rules<'_>,
         sheets: &matching::Sheets<'a, 'input>,
         rounds: Rounds,
     ) -> (Added, bool) {
@@ -1428,7 +1455,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let has_copies = !sheets.uses.is_empty() || self.references.has_images;
         // Then what has no class, and is in nothing that has one, draws nothing by a rule.
         let by_class = !has_copies && rules.are_few() && rules.are_for_classes();
-        let (names, nested, is_inside) = self.references.reach(rules, sheets, total.nodes);
+        let (nested, is_inside) = self.references.reach(rules, sheets, total.nodes);
+        let names = &rules.names;
         let is_own = names.iter().any(|name| name.reach == Reach::Resource);
         // The most elements that have one of these in what holds no resource: the
         // document, or a resource that draws each once.
@@ -1490,14 +1518,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             }
             let of = name.matched;
             has_text |= of.elements > 0 && may_have_text;
-            let of = Drawn {
-                elements: of.elements.into(),
-                // A piece of text has more than an element.
-                paints: u64::from(of.around)
-                    .saturating_add(4 * u64::from(total.chars))
-                    .saturating_mul(2),
-                markers: self.markers(of.vertices.into(), of.around.into(), rounds),
-            };
+            let of = self.drawn_for(&of, total, rounds);
             let of = Drawn::default().with(of, rounds.all);
             outside[kind] = outside[kind].with(load.times(of.of(kind).min(all.of(kind))));
             most[kind] = most[kind].most(in_rule);
@@ -1558,6 +1579,18 @@ impl<'a, 'input> TextScan<'a, 'input> {
         added
     }
 
+    /// How often a rule adds a resource for the elements `of` it, of those in `total`.
+    fn drawn_for(&self, of: &Matched, total: &Expansion, rounds: Rounds) -> Drawn {
+        Drawn {
+            elements: of.elements.into(),
+            // A piece of text has more than an element.
+            paints: u64::from(of.around)
+                .saturating_add(4 * u64::from(total.chars))
+                .saturating_mul(2),
+            markers: self.markers(of.vertices.into(), of.around.into(), rounds),
+        }
+    }
+
     /// How often rules may add a resource to what `out` draws, with what its
     /// resources draw. If it is what a `resource` holds, that counts as one of the
     /// elements.
@@ -1586,7 +1619,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         Drawn {
             elements: again,
             // Laying out text counts as more elements than it has paints.
-            paints: 2 * (again + 4 * u64::from(out.chars)),
+            paints: 2 * (again - own + 4 * u64::from(out.chars)),
             markers,
         }
     }
@@ -1601,7 +1634,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         } else {
             0
         };
-        shapes.saturating_mul(2).saturating_add(middle)
+        let ends = shapes.saturating_mul(self.references.ends);
+        ends.saturating_add(middle)
     }
 
     /// The most of each kind that the stylesheets name, all their filters in one

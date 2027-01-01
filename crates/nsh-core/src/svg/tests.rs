@@ -3676,6 +3676,127 @@ fn svg_usvg_draws_no_resource_in_itself() {
 }
 
 #[test]
+fn svg_rules_for_what_resources_draw_are_counted_by_resource() {
+    let count = |body: String| {
+        let text = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#);
+        let runs = exact::RUNS.get();
+        let result = check_text(&xml(&text).unwrap(), None);
+        (result, exact::RUNS.get() - runs)
+    };
+    let marker = |id: &str, body: &str| format!(r#"<marker id="{id}">{body}</marker>"#);
+    let path = r#"<path d="M0 0h1"/>"#;
+    let heads = marker("m", path) + &marker("n", &path.repeat(50));
+    let pattern = |class: &str| {
+        let hatch = format!(r#"<path class="{class}" d="M0 0h9"/>"#).repeat(200);
+        format!(r#"<g class="o"><pattern id="p" class="g">{hatch}</pattern></g>"#)
+    };
+    let hatched = r##"<rect width="9" height="9" fill="url(#p)"/>"##;
+    let lines = |count: usize| r#"<path class="l" d="M0 0h9"/>"#.repeat(count);
+    let all = |sheet: &str, more: &str, count: usize| {
+        let sheet = format!("<style>.l{{marker-end:url(#m)}}{sheet}</style>");
+        let pattern = pattern("h");
+        format!("{sheet}{heads}{pattern}{more}{}{hatched}", lines(count))
+    };
+    // What the lines have draws none of what the second rule is for.
+    for selector in [
+        "pattern path",
+        "#p path",
+        ".g path",
+        ".o .h",
+        ".g&gt;.h",
+        ".h",
+    ] {
+        let sheet = format!("{selector}{{marker-end:url(#n)}}");
+        for lines in [40, 4000, 12_000] {
+            let body = all(&sheet, "", lines);
+            assert_eq!(count(body), (Ok(false), 0), "{selector} {lines}");
+        }
+        // Too many lines have that here.
+        let sheet = format!("{selector},.l{{marker-end:url(#n)}}");
+        assert!(count(all(&sheet, "", 24_000)).0.is_err(), "{selector}");
+    }
+    let sheet = ".h{marker-end:url(#n)}";
+    let copied = r##"<path id="u" d="M0 0h1"/><use href="#u"/>"##;
+    assert_eq!(count(all(sheet, copied, 12_000)), (Ok(false), 0));
+    // Each arrow head has the other marker, and that a pattern by class.
+    let heads = |inside: &str| {
+        let head = r#"<path class="h" d="M0 0h1"/>"#;
+        marker("m", head) + &marker("n", &inside.repeat(50))
+    };
+    let sheet = "<style>.l{marker-end:url(#m)}.h{marker-end:url(#n)}.k{fill:url(#q)}</style>";
+    // One that is not made for each shape.
+    let units = r#"patternUnits="userSpaceOnUse""#;
+    let small = format!(r#"<pattern id="q" {units}>{}</pattern>"#, path.repeat(9));
+    let body = |inside: &str, count: usize| {
+        let (heads, pattern) = (heads(inside), pattern("h"));
+        format!("{sheet}{heads}{small}{pattern}{}{hatched}", lines(count))
+    };
+    let filled = r#"<path class="k" d="M0 0h1"/>"#;
+    assert_eq!(count(body(path, 12_000)), (Ok(false), 0));
+    assert_eq!(count(body(filled, 4000)), (Ok(false), 0));
+    assert!(count(body(path, 24_000)).0.is_err());
+}
+
+#[test]
+fn svg_safety_chains_of_resources_are_counted() {
+    let path = r#"<path d="M0 0h1"/>"#;
+    let many =
+        |id: &str, count: usize| format!(r#"<marker id="{id}">{}</marker>"#, path.repeat(count));
+    let inside = r#"<path class="h" d="M0 0h1"/>"#.repeat(200);
+    // usvg converts such a clip path for each element.
+    let clip = format!(r#"<clipPath id="c" clipPathUnits="objectBoundingBox">{inside}</clipPath>"#);
+    let clipped = |count: usize| r##"<path clip-path="url(#c)" d="M0 0h1"/>"##.repeat(count);
+    let mask = format!(r#"<mask id="c">{inside}</mask>"#);
+    let masked = |count: usize| clipped(count).replace("clip-path", "mask");
+    // An element names the resource itself, and the rule is for what is in that.
+    for (selectors, body) in [
+        (".h", mask.clone() + &masked(500)),
+        ("mask path", mask.clone() + &masked(500)),
+        // Around it, or the resource itself: what it draws inherits the marker.
+        ("#c", mask.clone() + &masked(500)),
+        (".o", format!(r#"<g class="o">{mask}</g>{}"#, masked(500))),
+        (
+            ".o .h",
+            format!(r#"<g class="o">{mask}</g>{}"#, masked(500)),
+        ),
+    ] {
+        let of = |heads: usize| {
+            let sheet = format!("<style>{selectors}{{marker-end:url(#m)}}</style>");
+            format!("{OPEN}{sheet}{}{body}</svg>", many("m", heads))
+        };
+        assert_eq!(check(&of(5)), Ok(false), "{selectors}");
+        assert_eq!(check(&of(20)), Err(Error::TooManyNodes), "{selectors}");
+    }
+    let of = |heads: usize| {
+        let sheet = "<style>.h{clip-path:url(#d)}</style>";
+        let inner = format!(
+            r#"<clipPath id="d" clipPathUnits="objectBoundingBox">{}</clipPath>"#,
+            path.repeat(heads)
+        );
+        format!("{OPEN}{sheet}{inner}{clip}{}</svg>", clipped(500))
+    };
+    assert_eq!(check(&of(5)), Ok(false));
+    assert_eq!(check(&of(20)), Err(Error::TooManyNodes));
+    // A shape has one at each end that rules name.
+    let lines = r#"<path class="l" d="M0 0h9"/>"#.repeat(6000);
+    let of = |sheet: &str| {
+        let heads = many("m", 100) + &many("n", 100);
+        check(&format!("{OPEN}<style>{sheet}</style>{heads}{lines}</svg>"))
+    };
+    let (start, end) = ("marker-start:url(#m)", "marker-end:url(#n)");
+    assert_eq!(of(&format!(".l{{{start}}}")), Ok(false));
+    assert_eq!(of(&format!(".l{{{end}}}")), Ok(false));
+    for both in [
+        format!(".l{{{start};{end}}}"),
+        format!(".l{{{start}}}path{{{end}}}"),
+        ".l{marker:url(#m)}".to_string(),
+        ".l{marker-start:url('#m');marker-end:url(#m)}".to_string(),
+    ] {
+        assert_eq!(of(&both), Err(Error::TooManyNodes), "{both}");
+    }
+}
+
+#[test]
 fn svg_rules_that_lead_into_their_own_resource_are_counted_once() {
     let path = r#"<path d="M0 0h9v9z"/>"#;
     let count = |sheet: &str, inside: &str, body: &str| {

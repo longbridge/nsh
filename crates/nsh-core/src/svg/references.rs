@@ -195,7 +195,7 @@ pub(super) struct SheetName {
 
 /// The rules of the stylesheets that name a resource.
 pub(super) struct Rules<'t> {
-    names: Vec<SheetName>,
+    pub(super) names: Vec<SheetName>,
     /// By the number of a rule, its selectors if they are looked at.
     selectors: Vec<Option<&'t str>>,
     /// How many resources those name that no later rule takes the place of.
@@ -535,6 +535,8 @@ pub(super) struct References<'a, 'input> {
     /// Whether a marker is drawn at middle vertices, as far as that is known. Only
     /// then the radii matter.
     pub(super) has_middle: bool,
+    /// At how many of the two ends of a shape rules may name a marker.
+    pub(super) ends: u64,
     /// The most [`whole_digits`] of a radius, 0 if there is none. [`UNKNOWN`] if one is
     /// no plain number, or was read before there was such a marker.
     digits: u32,
@@ -607,6 +609,7 @@ impl<'a, 'input> References<'a, 'input> {
             marks_round: false,
             svgs: 0,
             has_middle: false,
+            ends: 2,
             digits: 0,
             inherits: false,
             inherits_group: false,
@@ -793,12 +796,18 @@ impl<'a, 'input> References<'a, 'input> {
     pub(super) fn styled(&mut self, styles: &[Node<'_, '_>]) -> Styled {
         let mut count = 0;
         let mut inherits = false;
+        let (mut at_start, mut at_end) = (false, false);
         for &style in styles {
             let text = style_text(style);
             let is_read = self.sheet_names(&text, |of, at| {
                 count += u64::from(of.named == 0);
                 of.named += 1;
-                of.is_middle |= of.kind == ResourceKind::Marker && !is_at_end(&text, at);
+                if of.kind == ResourceKind::Marker {
+                    let end = marker_end(&text, at);
+                    of.is_middle |= end.is_none();
+                    at_start |= end != Some(MarkerEnd::End);
+                    at_end |= end != Some(MarkerEnd::Start);
+                }
             });
             if !is_read {
                 return Styled::Unknown;
@@ -808,7 +817,9 @@ impl<'a, 'input> References<'a, 'input> {
         if self.unsure {
             return Styled::Unknown;
         }
+        self.ends = u64::from(at_start) + u64::from(at_end);
         if inherits {
+            self.ends = 2;
             // What an element inherits may be named anywhere, one that a resource
             // holds too. A value can name several filters.
             if (self.resources.iter()).any(|of| of.kind == ResourceKind::Filter) {
@@ -1134,20 +1145,20 @@ impl<'a, 'input> References<'a, 'input> {
             && !sheets.uses.iter().any(|node| is_inside(&node.id()))
     }
 
-    /// The names of `rules`, with what these may be for. It is told by the names in
+    /// Tells what the names of `rules` may be for. It is told by the names in
     /// the selectors, not where these are combined, so it may be more than is so. This
     /// is for resources whose content is counted already: others are not drawn.
     /// `sheets` are those of the document, and `drawn` is how many elements it draws.
-    /// Returns also how many resources are named for what a resource draws, or for
+    /// Returns how many resources are named for what a resource draws, or for
     /// one, and whether these rules are for nothing outside of a resource.
     pub(super) fn reach(
         &mut self,
-        rules: Rules<'_>,
+        rules: &mut Rules<'_>,
         sheets: &Sheets<'a, 'input>,
         drawn: u32,
-    ) -> (Vec<SheetName>, u64, bool) {
+    ) -> (u64, bool) {
         let Rules {
-            mut names,
+            names,
             selectors: rules,
             ..
         } = rules;
@@ -1207,7 +1218,7 @@ impl<'a, 'input> References<'a, 'input> {
         // Of the rule that was looked at last.
         let mut last = (0, None);
         let mut told = (Reached::ALL, Matched::ANY);
-        for name in &mut names {
+        for name in names {
             if name.reach == Reach::None {
                 continue;
             }
@@ -1227,7 +1238,70 @@ impl<'a, 'input> References<'a, 'input> {
                 is_inside &= told.0.0 & Place::Outside.bit() == 0;
             }
         }
-        (names, nested, is_inside)
+        (nested, is_inside)
+    }
+
+    /// Whether [`Self::takes`] tells all that rules name for what resources draw: each
+    /// draws only what is written in it, and no element takes what the one around it has
+    /// for its clip path, mask or filters.
+    pub(super) fn may_tell_within(&self, sheets: &Sheets<'_, '_>) -> bool {
+        if self.inherits_group || self.has_images {
+            return false;
+        }
+        if sheets.uses.is_empty() {
+            return true;
+        }
+        let is_inside = |node: Node<'_, '_>| {
+            let mut around = node.ancestors();
+            around.any(|node| ResourceKind::of(node.tag_name().name()).is_some())
+        };
+        // A resource may draw a copy of what is written elsewhere, or an element a copy of
+        // what is written in one.
+        let is_drawn = |id: &&Id<'_>| {
+            let known = [Expanded::Drawn, Expanded::InText];
+            known.iter().any(|&how| id.known[how as usize] > 0)
+        };
+        let mut targets = self.ids.iter().filter(is_drawn);
+        !sheets.uses.iter().any(|&node| is_inside(node))
+            && !targets.any(|id| self.doc.get_node(id.node).is_none_or(is_inside))
+    }
+
+    /// The `bits` of the resources that `rules` may name for the one at `index` or for what
+    /// it draws, told as [`Self::reach`] does for all of them, but by the names in this one
+    /// and around it. `None` if it has too many to look at, for all with the same `within`.
+    pub(super) fn takes(
+        &self,
+        index: usize,
+        rules: &Rules<'_>,
+        bits: &[u64],
+        within: &mut Within<'a>,
+    ) -> Option<u64> {
+        let node = self.resources[index].node;
+        within.names.clear();
+        for around in node.ancestors().skip(1) {
+            within.add(around, Place::Around)?;
+        }
+        within.add(node, Place::Resource)?;
+        for inside in node.descendants().skip(1) {
+            within.add(inside, Place::Drawn)?;
+        }
+        let mut takes = 0;
+        // Of the rule before: one may name many.
+        let mut last = (u32::MAX, Reached::default());
+        for name in rules.names.iter().filter(|it| it.reach != Reach::None) {
+            if last.0 != name.rule {
+                let selectors = rules.selectors[name.rule as usize];
+                within.left = within.left.checked_sub(selectors.map_or(0, str::len))?;
+                let told =
+                    selectors.and_then(|it| reach_of(it.as_bytes(), |s, n| within.key(s, n)));
+                last = (name.rule, told.map_or(Reached::ALL, |told| told.0));
+            }
+            let kind = self.resources[name.resource as usize].kind;
+            if last.1.of(kind) >= Reach::Drawn {
+                takes |= bits[name.resource as usize];
+            }
+        }
+        Some(takes)
     }
 
     /// The [`class_bit`] of each class that [`Self::find`] looks at: of what was read,
@@ -2660,13 +2734,24 @@ fn mention(text: &str, at: usize) -> Mention<'_> {
     }
 }
 
-/// Whether the `#` before `at` is in the value of `marker-start` or `marker-end`,
-/// written as most are: any other may be for `marker-mid`.
-fn is_at_end(text: &str, at: usize) -> bool {
-    let value = text.as_bytes()[..at - 1].strip_suffix(b"url(");
-    value.map(<[u8]>::trim_ascii_end).is_some_and(|before| {
-        before.ends_with(b"marker-end:") || before.ends_with(b"marker-start:")
-    })
+/// An end of a shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerEnd {
+    Start,
+    End,
+}
+
+/// Which marker the `#` before `at` names, in the value of `marker-start` or
+/// `marker-end` written as most are: any other may be for all vertices.
+fn marker_end(text: &str, at: usize) -> Option<MarkerEnd> {
+    let value = text.as_bytes()[..at - 1].strip_suffix(b"url(")?;
+    let before = value.trim_ascii_end();
+    if before.ends_with(b"marker-end:") {
+        Some(MarkerEnd::End)
+    } else {
+        let is_start = before.ends_with(b"marker-start:");
+        is_start.then_some(MarkerEnd::Start)
+    }
 }
 
 /// Calls `f` with where the selectors and the declarations of each rule are in a
@@ -3081,6 +3166,83 @@ fn all_have_class(selectors: &[u8]) -> bool {
         }
         true
     })
+}
+
+/// The tags, classes and ids in a resource and around it.
+pub(super) struct Within<'a> {
+    /// Each with its sign, as for [`sign_bit`], and a bit for each [`Place`] it is in.
+    names: Vec<(u8, &'a str, u8)>,
+    /// The tag and the classes of the last element, which most have as the next one.
+    last: (&'a str, &'a str, u8),
+    /// How much more is looked at.
+    left: usize,
+}
+
+impl Default for Within<'_> {
+    fn default() -> Self {
+        Self {
+            names: Vec::new(),
+            last: ("", "", 0),
+            left: 1 << 14,
+        }
+    }
+}
+
+impl<'a> Within<'a> {
+    /// Adds what `node` has. `None` if there is too much.
+    fn add(&mut self, node: Node<'a, '_>, place: Place) -> Option<()> {
+        if !node.is_element() {
+            return Some(());
+        }
+        let attributes = node.attributes();
+        self.left = self.left.checked_sub(1 + attributes.len())?;
+        let place = place.bit();
+        let tag = node.tag_name().name();
+        let is_same = self.last.2 == place;
+        if !is_same || self.last.0 != tag {
+            self.add_name(0, tag, place)?;
+        }
+        let mut classes = "";
+        for attribute in attributes {
+            match attribute.name() {
+                "id" => self.add_name(b'#', attribute.value(), place)?,
+                "class" => {
+                    classes = attribute.value();
+                    if is_same && self.last.1 == classes {
+                        continue;
+                    }
+                    for class in classes.split_ascii_whitespace() {
+                        self.add_name(b'.', class, place)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.last = (tag, classes, place);
+        Some(())
+    }
+
+    fn add_name(&mut self, sign: u8, name: &'a str, place: u8) -> Option<()> {
+        self.left = self.left.checked_sub(self.names.len())?;
+        let mut names = self.names.iter_mut();
+        match names.find(|it| (it.0, it.1) == (sign, name)) {
+            Some(it) => it.2 |= place,
+            None => self.names.push((sign, name, place)),
+        }
+        Some(())
+    }
+
+    fn key(&self, sign: u8, name: &[u8]) -> Key {
+        if !matches!(sign, 0 | b'.' | b'#') {
+            return Key::ANY;
+        }
+        let mut names = self.names.iter();
+        let found = names.find(|it| it.0 == sign && it.1.as_bytes() == name);
+        Key {
+            places: found.map_or(0, |it| it.2),
+            ..Key::default()
+        }
+    }
 }
 
 /// Calls `ask` with each of the `selectors` and returns how many there are, if all
@@ -3544,17 +3706,17 @@ mod tests {
     #[test]
     fn svg_references_tell_a_marker_at_an_end() {
         for (sheet, expected) in [
-            ("a{marker-end:url(#a)}", true),
-            ("a{marker-start: url(#a)}", true),
-            ("a{marker-mid:url(#a)}", false),
-            ("a{marker:url(#a)}", false),
-            ("a{marker-mid:/*marker-end:*/url(#a)}", false),
+            ("a{marker-end:url(#a)}", Some(MarkerEnd::End)),
+            ("a{marker-start: url(#a)}", Some(MarkerEnd::Start)),
+            ("a{marker-mid:url(#a)}", None),
+            ("a{marker:url(#a)}", None),
+            ("a{marker-mid:/*marker-end:*/url(#a)}", None),
             // Any that is not read counts for each vertex.
-            ("a{marker-end:url('#a')}", false),
-            ("a{marker-end :url(#a)}", false),
+            ("a{marker-end:url('#a')}", None),
+            ("a{marker-end :url(#a)}", None),
         ] {
             let at = sheet.find('#').unwrap() + 1;
-            assert_eq!(is_at_end(sheet, at), expected, "{sheet}");
+            assert_eq!(marker_end(sheet, at), expected, "{sheet}");
         }
     }
 
@@ -3601,12 +3763,12 @@ mod tests {
                 return None;
             }
             let texts: Vec<_> = styles.iter().map(|&style| style_text(style)).collect();
-            let rules = references.rules(&texts);
+            let mut rules = references.rules(&texts);
             let mut sheets = Sheets::default();
             let elements = references.doc.descendants().filter(Node::is_element);
             elements.for_each(|node| sheets.add(node));
-            let names = references.reach(rules, &sheets, 1).0;
-            let named = names.iter().filter(|name| name.reach != Reach::None);
+            references.reach(&mut rules, &sheets, 1);
+            let named = rules.names.iter().filter(|name| name.reach != Reach::None);
             let names = named.map(|name| {
                 let node = references.resources[name.resource as usize].node;
                 format!("{} {:?}", node.attribute("id").unwrap(), name.reach)
