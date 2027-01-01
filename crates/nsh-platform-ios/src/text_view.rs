@@ -699,17 +699,25 @@ impl TextView {
     /// `UIViewContentMode::Redraw` would stretch that over the box, with the
     /// letters out of shape on the way.
     pub(crate) fn pin(&self) {
-        let text = self.ivars().text.borrow();
         // The mounter comes back here when the batch brought the first one.
-        let Some(text) = text.as_ref() else { return };
-        let rtl = paragraph_is_rtl(text.writing_direction, &text.text, 0);
-        self.setContentMode(match flush_factor(text.align, text.rtl, rtl) {
+        if self.ivars().text.borrow().is_none() {
+            return;
+        }
+        self.setContentMode(match self.flush_side() {
             0.0 => UIViewContentMode::TopLeft,
             1.0 => UIViewContentMode::TopRight,
             _ => UIViewContentMode::Top,
         });
         // Setting a content mode turns this off.
         self.layer().setNeedsDisplayOnBoundsChange(true);
+    }
+
+    /// The side of its box its lines are flush with: 0 left, 1 right.
+    pub(crate) fn flush_side(&self) -> f64 {
+        self.ivars().text.borrow().as_ref().map_or(0.0, |text| {
+            let rtl = paragraph_is_rtl(text.writing_direction, &text.text, 0);
+            flush_factor(text.align, text.rtl, rtl)
+        })
     }
 
     /// Draws the whole text in `color` (an animated `color`), or in its

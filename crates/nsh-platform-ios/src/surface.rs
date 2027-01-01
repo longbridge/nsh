@@ -296,9 +296,10 @@ define_class!(
             {
                 mounter.root_shader_layout(self);
                 // Inside UIKit's animation when it resizes the surface in one.
-                let duration = UIView::inheritedAnimationDuration(self.mtm());
-                if duration > 0.0 && self.bounds().size != self.ivars().size.get() {
-                    mounter.resizes(duration);
+                let animated = UIView::inheritedAnimationDuration(self.mtm()) > 0.0;
+                let from = self.ivars().size.get();
+                if animated && self.bounds().size != from {
+                    mounter.resizes(from);
                 }
             }
             let size = self.bounds().size;

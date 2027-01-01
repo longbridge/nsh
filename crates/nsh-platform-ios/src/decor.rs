@@ -202,6 +202,29 @@ impl Decor {
         self.sized || self.radius > size.width.0.min(size.height.0) / 2.0
     }
 
+    /// Whether the view holds nothing of UIKit's that is resized with it:
+    /// neither the children in a view of their own nor a backdrop.
+    pub(crate) fn holds_nothing(&self) -> bool {
+        self.content.is_none()
+            && self.effect.is_none()
+            && self.glass.is_none()
+            && self.visual.backdrop_view().is_none()
+    }
+
+    /// Whether nothing shows where the box of `view`, one that
+    /// [`Decor::holds_nothing`], ends: no paint, no clip, and no transform,
+    /// which goes around its middle.
+    pub(crate) fn is_bare(&self, view: &UIView) -> bool {
+        let layer = view.layer();
+        !self.sized
+            && self.radius == 0.0
+            && layer.backgroundColor().is_none()
+            && layer.borderWidth() == 0.0
+            && layer.shadowOpacity() == 0.0
+            && !layer.masksToBounds()
+            && layer.transform().is_identity()
+    }
+
     /// Shows `image` with its natural size in points (fading in over `fade`
     /// seconds); an animated image plays its frames, forever.
     pub(crate) fn set_image(&mut self, image: Option<(&UIImage, (f32, f32))>, fade: f64) {
@@ -1211,6 +1234,81 @@ fn shown(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
 /// when they were added ([`dated_back`]) or else begin: one just added has no
 /// begin time until it is committed.
 fn frame_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
+    newest_animation(layer, |key| {
+        key.hasPrefix(ns_string!("bounds")) || key.hasPrefix(ns_string!("position"))
+    })
+}
+
+/// The animation UIKit just gave the size of `layer`. Its bounds also scroll.
+pub(crate) fn size_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
+    newest_animation(layer, |key| key.hasPrefix(ns_string!("bounds.size")))
+}
+
+/// How many seconds later than its begin time says `surface`, the animation of
+/// the size of `layer`, runs at `now`, by the size it shows. `None`: that
+/// does not tell, as at its very start, with another one beside it or of a
+/// spring.
+pub(crate) fn runs_late_by(layer: &CALayer, surface: &CABasicAnimation, now: f64) -> Option<f64> {
+    let keys = layer.animationKeys()?.to_vec();
+    let sizes = |key: &Retained<NSString>| key.hasPrefix(ns_string!("bounds.size"));
+    if !surface.isAdditive()
+        || surface.downcast_ref::<CASpringAnimation>().is_some()
+        || keys.iter().filter(|key| sizes(key)).count() != 1
+    {
+        return None;
+    }
+    let from = surface.fromValue()?.downcast::<NSValue>().ok()?;
+    let from = from.get_size()?;
+    // SAFETY: the presentation copy is only read.
+    let shown = unsafe { layer.presentationLayer() }?.bounds().size;
+    let to = layer.bounds().size;
+    let (from, left) = if from.width.abs() > from.height.abs() {
+        (from.width, shown.width - to.width)
+    } else {
+        (from.height, shown.height - to.height)
+    };
+    let done = 1.0 - left / from;
+    if from.abs() < 1.0 || !(0.0005..0.9995).contains(&done) {
+        return None;
+    }
+    // SAFETY: plain getters; a control point is two floats.
+    let [p1, p2] = unsafe {
+        let curve: Option<Retained<AnyObject>> = msg_send![surface, timingFunction];
+        let curve = curve?;
+        [1usize, 2].map(|i| {
+            let mut point = [0f32; 2];
+            let () = msg_send![&*curve, getControlPointAtIndex: i, values: point.as_mut_ptr()];
+            point.map(f64::from)
+        })
+    };
+    Some((now - surface.beginTime() - time_of(done, p1, p2) * surface.duration()).clamp(0.0, 0.1))
+}
+
+/// When, from 0 to 1, the timing curve with these control points has come as
+/// far as `done`.
+fn time_of(done: f64, p1: [f64; 2], p2: [f64; 2]) -> f64 {
+    let at = |s: f64, i: usize| {
+        let t = 1.0 - s;
+        3.0 * t * t * s * p1[i] + 3.0 * t * s * s * p2[i] + s * s * s
+    };
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..30 {
+        let s = (low + high) / 2.0;
+        if at(s, 1) < done {
+            low = s;
+        } else {
+            high = s;
+        }
+    }
+    at(low, 0)
+}
+
+/// The one of the animations of `layer` under the keys `of` that was added
+/// last.
+fn newest_animation(
+    layer: &CALayer,
+    of: impl Fn(&NSString) -> bool,
+) -> Option<Retained<CABasicAnimation>> {
     let since = |a: &CABasicAnimation| {
         // SAFETY: an animation answers `nil` for a key it does not know.
         let added: Option<Retained<AnyObject>> = unsafe { msg_send![a, valueForKey: added_key()] };
@@ -1223,7 +1321,7 @@ fn frame_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
     };
     let keys = layer.animationKeys()?.to_vec();
     let frames = keys.iter().filter_map(|key| {
-        if !(key.hasPrefix(ns_string!("bounds")) || key.hasPrefix(ns_string!("position"))) {
+        if !of(key) {
             return None;
         }
         // SAFETY: a plain getter.
@@ -1521,6 +1619,18 @@ mod tests {
 
     use super::*;
     use crate::test_tree::TestTree;
+
+    #[test]
+    fn time_of_undoes_the_curve() {
+        // UIKit's ease in and out.
+        let time = |done| super::time_of(done, [0.42, 0.0], [0.58, 1.0]);
+        assert!((time(0.5) - 0.5).abs() < 1e-6);
+        assert!((time(0.25) + time(0.75) - 1.0).abs() < 1e-6);
+        // A tenth of the time in, about a fiftieth of the way.
+        assert!((time(0.019_7) - 0.1).abs() < 1e-3, "{}", time(0.019_7));
+        let linear = super::time_of(0.3, [1.0 / 3.0; 2], [2.0 / 3.0; 2]);
+        assert!((linear - 0.3).abs() < 1e-6);
+    }
 
     #[test]
     fn scroll_masks_stay_in_the_viewport() {

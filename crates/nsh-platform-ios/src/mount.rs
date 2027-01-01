@@ -434,11 +434,6 @@ impl KeyboardMotion {
         }
     }
 
-    /// Whether its time is over.
-    fn ended(&self) -> bool {
-        objc2_quartz_core::CACurrentMediaTime() - self.start >= self.duration
-    }
-
     /// The keyboard's own animation, while it runs. Its begin time is 0
     /// until the transaction the keyboard starts in is committed.
     fn running(&self) -> Option<Retained<CASpringAnimation>> {
@@ -518,6 +513,184 @@ impl KeyboardMotion {
             layer.addAnimation_forKey(&copy, Some(&key));
         }
         crate::native_view::sync_scroll_mask(view);
+    }
+}
+
+/// UIKit resizes the surface in an animation ([`Mounter::resizes`]).
+struct SurfaceResize {
+    /// As far as the surface reaches on the way.
+    reach: CGSize,
+    /// Numbers the batches that came since, for the keys of their moves.
+    batches: u32,
+    /// The moves of the current batch: of a position, and of a size.
+    moves: Option<[SurfaceMove; 2]>,
+    /// How much later than it says the surface's animation runs
+    /// ([`crate::decor::runs_late_by`]).
+    late_by: f64,
+    /// The layers and keys of the moves added since the animation was
+    /// committed and before `late_by` is certain.
+    unsettled: RefCell<Vec<(Retained<CALayer>, Retained<NSString>)>>,
+    /// Set once `late_by` is certain.
+    certain: bool,
+    /// Runs from the first batch after the commit until then.
+    link: Option<crate::animation::Link>,
+}
+
+/// A move along with the surface, which each layer gets a copy of.
+struct SurfaceMove {
+    animation: Retained<CABasicAnimation>,
+    key: Retained<NSString>,
+}
+
+impl SurfaceResize {
+    /// Makes the moves of a new batch after `surface`, the animation of the
+    /// surface's own size: they have its curve, its time and its start (none
+    /// until it is committed, which then is with this batch).
+    ///
+    /// What is left of the way is added to the place a view goes to, as
+    /// UIKit does. The moves of all batches start with the surface, so
+    /// together they keep a view on its way from the first place to the last.
+    fn next_batch(&mut self, surface: &CABasicAnimation, now: f64) {
+        self.batches += 1;
+        let begin = match surface.beginTime() {
+            0.0 => 0.0,
+            begin => begin + self.late_by,
+        };
+        let ends = [
+            ("position", NSValue::new(CGPoint::ZERO)),
+            ("bounds.size", NSValue::new(CGSize::ZERO)),
+        ];
+        self.moves = Some(ends.map(|(path, zero)| {
+            // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+            let animation: Retained<CABasicAnimation> = unsafe { objc2::msg_send![surface, copy] };
+            animation.setKeyPath(Some(&NSString::from_str(path)));
+            animation.setAdditive(true);
+            animation.setRemovedOnCompletion(true);
+            // SAFETY: a point for a position, a size for a size; an immutable
+            // Core Animation constant; UIKit's delegate is told of its own.
+            unsafe {
+                animation.setToValue(Some(&zero));
+                animation.setFillMode(objc2_quartz_core::kCAFillModeBackwards);
+                animation.setDelegate(None);
+            }
+            crate::decor::dated_back(&animation, begin, now);
+            SurfaceMove {
+                animation,
+                key: NSString::from_str(&format!("{path}.surface{}", self.batches)),
+            }
+        }));
+    }
+
+    /// Core Animation may start an animation some milliseconds after the begin
+    /// time it keeps, and decides that in the first frames. What is committed
+    /// together starts together; the moves of a later batch are told here.
+    fn settle(&mut self, root: &CALayer, surface: &CABasicAnimation, now: f64) {
+        let begin = surface.beginTime();
+        if let Some(late_by) = crate::decor::runs_late_by(root, surface, now)
+            && (late_by - self.late_by).abs() > 0.001
+        {
+            self.late_by = late_by;
+            for (layer, key) in self.unsettled.borrow().iter() {
+                // SAFETY: a plain getter.
+                let Some(running) = (unsafe { layer.animationForKey(key) }) else {
+                    continue;
+                };
+                // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+                let moved: Retained<CAAnimation> = unsafe { objc2::msg_send![&running, copy] };
+                crate::decor::dated_back(&moved, begin + late_by, now);
+                layer.addAnimation_forKey(&moved, Some(key));
+            }
+        }
+    }
+
+    fn settled(&mut self) {
+        self.certain = true;
+        self.link = None;
+        self.unsettled.take();
+    }
+
+    /// How long a move runs, in seconds.
+    fn duration(&self) -> f64 {
+        self.moves
+            .as_ref()
+            .map_or(0.0, |[m, _]| m.animation.duration())
+    }
+
+    /// Whether `view` can show on its way to `frame`, by where it is laid out
+    /// before and after in the surface, `root`.
+    fn reaches(&self, view: &UIView, root: &UIView, frame: Bounds<Points>) -> bool {
+        // A covered page is laid out without being in the surface.
+        let Some(parent) = view.superview().filter(|p| p.isDescendantOfView(root)) else {
+            return false;
+        };
+        let to = CGRect::new(
+            CGPoint::new(frame.origin.x.0 as CGFloat, frame.origin.y.0 as CGFloat),
+            CGSize::new(
+                frame.size.width.0 as CGFloat,
+                frame.size.height.0 as CGFloat,
+            ),
+        );
+        // One rectangle around both: it passes what is between them.
+        let from = view.frame();
+        let (x, y) = (
+            from.origin.x.min(to.origin.x),
+            from.origin.y.min(to.origin.y),
+        );
+        let end = |r: CGRect| (r.origin.x + r.size.width, r.origin.y + r.size.height);
+        let ((x1, y1), (x2, y2)) = (end(from), end(to));
+        let way = CGRect::new(
+            CGPoint::new(x, y),
+            CGSize::new(x1.max(x2) - x, y1.max(y2) - y),
+        );
+        let r = parent.convertRect_toView(way, Some(root));
+        // What only touches it counts: an empty box may have content beside.
+        r.origin.x <= self.reach.width
+            && r.origin.y <= self.reach.height
+            && r.origin.x + r.size.width >= 0.0
+            && r.origin.y + r.size.height >= 0.0
+    }
+
+    /// Sets the frame of `view` and moves it there. `held`: its size changes
+    /// at once, and this side of it (0 left, 1 right) moves.
+    ///
+    /// The layer gets its animations directly: an animation block of UIKit's
+    /// for each view costs several times that.
+    fn carry(&self, view: &UIView, frame: Bounds<Points>, held: Option<CGFloat>) {
+        let layer = view.layer();
+        let at = || (layer.position(), layer.bounds().size);
+        let (from, from_size) = at();
+        set_frame(view, frame);
+        let (to, to_size) = at();
+        let Some([position, size]) = &self.moves else {
+            return;
+        };
+        let (width, height) = (
+            from_size.width - to_size.width,
+            from_size.height - to_size.height,
+        );
+        let mut off = CGPoint::new(from.x - to.x, from.y - to.y);
+        if let Some(side) = held {
+            // From the center to that side, and to the top.
+            off.x += width * (side - 0.5);
+            off.y -= height / 2.0;
+        }
+        let add = |m: &SurfaceMove, off: &NSValue| {
+            // SAFETY: a point for a position, a size for a size.
+            unsafe { m.animation.setFromValue(Some(off)) };
+            layer.addAnimation_forKey(&m.animation, Some(&m.key));
+            if self.link.is_some() {
+                let added = (layer.clone(), m.key.clone());
+                self.unsettled.borrow_mut().push(added);
+            }
+        };
+        // Frames are whole pixels: less is rounding.
+        let far = |v: CGFloat| v.abs() > 0.01;
+        if far(off.x) || far(off.y) {
+            add(position, &NSValue::new(off));
+        }
+        if held.is_none() && (far(width) || far(height)) {
+            add(size, &NSValue::new(CGSize::new(width, height)));
+        }
     }
 }
 
@@ -968,7 +1141,8 @@ pub(crate) struct Mounter {
     web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
-    /// The texts it resizes ([`TextView::pin`](crate::text_view::TextView::pin)).
+    /// The texts it, or the surface's resize, resizes
+    /// ([`TextView::pin`](crate::text_view::TextView::pin)).
     pinned: RefCell<Vec<NodeId>>,
     /// How the content of a view follows its next frame
     /// (`MountItem::FrameContent`): the view, the mode and the size its
@@ -982,7 +1156,7 @@ pub(crate) struct Mounter {
     follow_runs: Cell<u64>,
     /// How UIKit resizes the surface, while that runs ([`Mounter::resizes`]).
     /// Boxed: it is rare.
-    resizing: Option<Box<KeyboardMotion>>,
+    resizing: Option<Box<SurfaceResize>>,
     /// The longest of the current batch's layout animations, in seconds
     /// with its delay: a shared-element page change lasts as long as the
     /// moves the core sent with it ([`StackHost::reconcile`]).
@@ -1398,16 +1572,16 @@ impl Mounter {
         }
         if let Some(animation) = self.layout_animation.take() {
             self.animate_appearing(&animation, previews.as_ref());
-            // A batch brings a text's new size before its new lines, which
-            // may be flush with the other side.
-            for id in self.pinned.take() {
-                if let Some(Slot {
-                    native: Native::Text(text),
-                    ..
-                }) = self.slot(id)
-                {
-                    text.pin();
-                }
+        }
+        // A batch brings a text's new size before its new lines, which may be
+        // flush with the other side.
+        for id in self.pinned.take() {
+            if let Some(Slot {
+                native: Native::Text(text),
+                ..
+            }) = self.slot(id)
+            {
+                text.pin();
             }
         }
         self.frame_content = None;
@@ -1638,50 +1812,139 @@ impl Mounter {
         self.backdrop_waiting = candidate;
     }
 
-    /// UIKit resizes the surface in an animation of `duration` seconds that
-    /// starts now (the device turns, an embedding app animates the surface's
-    /// frame). The engine lays the app out for the new size on its own
-    /// thread, so the frames come a little later, outside that animation:
-    /// until it ends, they move along with it.
-    pub(crate) fn resizes(&mut self, duration: f64) {
-        self.resizing = Some(Box::new(KeyboardMotion::now(duration)));
+    /// UIKit resizes the surface from size `from` in an animation (the device
+    /// turns, an embedding app animates the surface's frame). The engine lays
+    /// the app out for the new size on its own thread, so the frames come a
+    /// little later, outside that animation: until it ends, they move along
+    /// with it.
+    pub(crate) fn resizes(&mut self, from: CGSize) {
+        let to = self
+            .ui_view(nsh_core::ROOT_ID)
+            .map_or(from, |root| root.bounds().size);
+        self.resizing = Some(Box::new(SurfaceResize {
+            reach: CGSize::new(from.width.max(to.width), from.height.max(to.height)),
+            // The moves of a turn before this one may still run.
+            batches: self.resizing.as_ref().map_or(0, |resize| resize.batches),
+            moves: None,
+            late_by: 0.0,
+            unsettled: RefCell::default(),
+            certain: false,
+            link: None,
+        }));
     }
 
-    /// Has this batch keep pace with the surface's own animation, which
-    /// starts when UIKit commits it: that can be frames after the layout
-    /// that [`Mounter::resizes`] tells of. Its begin time is 0 until then.
+    /// Has this batch keep pace with the surface's own animation, and forgets
+    /// that once it is over.
     fn follow_surface(&mut self) {
-        if self.resizing.is_none() {
-            return;
-        }
-        let surface = self.ui_view(nsh_core::ROOT_ID).and_then(|root| {
-            // SAFETY: a plain getter.
-            unsafe { root.layer().animationForKey(ns_string!("bounds.size")) }
-        });
-        let Some(motion) = &mut self.resizing else {
+        let Some(mut resize) = self.resizing.take() else {
             return;
         };
-        let waits = surface.is_some_and(|animation| {
-            motion.start = animation.beginTime();
-            motion.start == 0.0
-        });
-        if !waits && motion.ended() {
-            self.resizing = None;
+        let Some(layer) = self.ui_view(nsh_core::ROOT_ID).map(|root| root.layer()) else {
+            return;
+        };
+        // The newest, when one turn follows another.
+        let Some(surface) = crate::decor::size_animation(&layer) else {
+            return;
+        };
+        let now = layer.convertTime_fromLayer(objc2_quartz_core::CACurrentMediaTime(), None);
+        let begin = surface.beginTime();
+        if begin != 0.0 && !resize.certain {
+            resize.settle(&layer, &surface, now);
+            if resize.link.is_none() {
+                // SAFETY: the target answers it, taking the link.
+                let link =
+                    unsafe { crate::animation::Link::new(&self.target, sel!(surfaceFrame:)) };
+                link.set_running(true);
+                resize.link = Some(link);
+            }
         }
+        if begin == 0.0 || now - begin - resize.late_by < surface.duration() {
+            resize.next_batch(&surface, now);
+            self.resizing = Some(resize);
+        }
+    }
+
+    /// The display link of moves whose start is not certain yet. What the
+    /// surface shows is up to date here; within a batch it is as old as the
+    /// turn of the run loop.
+    pub(crate) fn surface_frame(&mut self) {
+        /// More than the first frames take, in seconds.
+        const CERTAIN: f64 = 0.05;
+        let root = self.ui_view(nsh_core::ROOT_ID).map(|root| root.layer());
+        let Some(resize) = self.resizing.as_deref_mut() else {
+            return;
+        };
+        if let Some(root) = root
+            && let Some(surface) = crate::decor::size_animation(&root)
+        {
+            let now = root.convertTime_fromLayer(objc2_quartz_core::CACurrentMediaTime(), None);
+            resize.settle(&root, &surface, now);
+            if now - surface.beginTime() <= CERTAIN {
+                return;
+            }
+        }
+        resize.settled();
     }
 
     /// Whether a new frame of view `id` moves along with the surface's
     /// resize. A batch with layout animations of its own says that for each
-    /// frame itself. What is laid out in a scroll view is in place at once:
-    /// a list moves its cells and its offset together, and UIKit would
-    /// animate only the cells.
+    /// frame itself. What is in a scroll view is in place at once: a list
+    /// moves its cells and its offset together, and UIKit would animate only
+    /// the cells.
     fn follows_resize(&self, id: NodeId) -> bool {
-        self.resizing.is_some()
-            && self.layout_animation.is_none()
-            && !self
-                .slot(id)
-                .and_then(|s| self.slot(s.parent?))
-                .is_some_and(|parent| matches!(parent.native, Native::Scroll(_)))
+        if self.resizing.is_none() || self.layout_animation.is_some() {
+            return false;
+        }
+        let mut parent = self.slot(id).and_then(|s| s.parent);
+        while let Some(s) = parent.and_then(|p| self.slot(p)) {
+            if matches!(s.native, Native::Scroll(_)) {
+                return false;
+            }
+            parent = s.parent;
+        }
+        true
+    }
+
+    /// Sets the frame of view `id` and moves it there along with the
+    /// surface's resize. False when nobody would see that: nothing is set.
+    ///
+    /// Only the size of a box with plain paint moves. Any other is there at
+    /// once, with what UIKit or the decoration lays out in it, and its left
+    /// side moves: to animate all that took more time than the layout.
+    fn move_with_surface(&self, id: NodeId, frame: Bounds<Points>) -> bool {
+        let (Some(resize), Some(s), Some(root)) = (
+            self.resizing.as_deref(),
+            self.slot(id),
+            self.ui_view(nsh_core::ROOT_ID),
+        ) else {
+            return false;
+        };
+        let view = s.native.view();
+        if !resize.reaches(view, &root, frame) {
+            return false;
+        }
+        let side = match &s.native {
+            Native::Text(text) => text.flush_side(),
+            _ => 0.0,
+        };
+        // Views in a line of text move from its left side themselves.
+        let inline = side != 0.0 && !view.subviews().is_empty();
+        let plain = !s.decor.sized(frame.size)
+            && s.decor.holds_nothing()
+            && !self.shaders.has(id)
+            && !self.gpu.has(id);
+        let grows = plain
+            && match &s.native {
+                Native::View(_) | Native::Text(_) => inline || !s.decor.is_bare(view),
+                _ => false,
+            };
+        if grows && let Native::Text(text) = &s.native {
+            text.pin();
+            self.pinned.borrow_mut().push(id);
+        }
+        let held = (!grows).then_some(if inline { 0.0 } else { side });
+        resize.carry(view, frame, held);
+        true
     }
 
     pub(crate) fn resized(&mut self, viewport: Size<Points>) {
@@ -2344,14 +2607,9 @@ impl Mounter {
                 }
                 // A shared element's move clips its children, and may scale
                 // them, until it ends; any other frame ends that.
-                let mut update = self.layout_animation.and_then(|a| a.update);
-                let resizing = self.follows_resize(id);
-                if resizing && let Some(motion) = &self.resizing {
-                    // `LayoutCurve::Keyboard` follows the motion it is given,
-                    // from its start.
-                    let ms = (motion.duration * 1000.0) as f32;
-                    update = Some(LayoutTransition::new(LayoutCurve::Keyboard, ms));
-                }
+                let update = self.layout_animation.and_then(|a| a.update);
+                // A new view appears in its place.
+                let along = self.follows_resize(id) && !self.created.contains(&id);
                 if update.is_none() && self.created.contains(&id) {
                     self.placed.push(id);
                 }
@@ -2389,10 +2647,7 @@ impl Mounter {
                             });
                             let run_ms = animate(
                                 &t,
-                                self.resizing
-                                    .as_deref()
-                                    .filter(|_| resizing)
-                                    .unwrap_or(&self.keyboard_motion),
+                                &self.keyboard_motion,
                                 view,
                                 self.mtm,
                                 move || set_frame(&target, frame),
@@ -2410,11 +2665,32 @@ impl Mounter {
                             true
                         }
                         _ => {
+                            let place = || {
+                                let moved = along
+                                    && from != CGSize::ZERO
+                                    && self.move_with_surface(id, frame);
+                                if !moved {
+                                    set_frame(view, frame);
+                                }
+                                moved
+                            };
+                            let mut moved = false;
                             if matches!(s.native, Native::Scroll(_)) {
-                                self.target.with_discrete_scroll(|| set_frame(view, frame));
+                                self.target.with_discrete_scroll(|| moved = place());
                             } else {
-                                set_frame(view, frame);
+                                moved = place();
                             }
+                            if moved
+                                && let (Some(previews), Some(resize)) = (previews, &self.resizing)
+                                && let Some(settle) =
+                                    crate::system_context_menu::animation_settle_delay(
+                                        0.0,
+                                        (resize.duration() * 1000.0) as f32,
+                                    )
+                            {
+                                previews.mark_view_settled_after(view, settle);
+                            }
+                            // What it is decorated with has its size at once.
                             false
                         }
                     };
@@ -11402,8 +11678,7 @@ mod tests {
     }
 
     /// Frames follow the surface's resize until its time is over, not after,
-    /// and are in place either way. That UIKit animates them shows only in a
-    /// window: it adds no animation to the views here.
+    /// and are in place either way. Only what shows has a move.
     #[test]
     fn frames_follow_the_surfaces_resize_until_it_ends() {
         use dispatch2::MainThreadBound;
@@ -11442,6 +11717,7 @@ mod tests {
             crate::component::Components::default(),
         );
         let (old, new, list, cell) = (10, 12, 14, 16);
+        let (inner, painted, far) = (18, 20, 22);
         let made = |id, kind, parent| {
             [
                 MountItem::Create { id, kind },
@@ -11457,22 +11733,72 @@ mod tests {
             frame: Bounds::new(point(px(x), px(0.0)), size(px(100.0), px(50.0))),
         };
         let x = |mounter: &Mounter, id| mounter.ui_view(id).expect("mounted").frame().origin.x;
-        let mut items = made(old, ViewKind::View, nsh_core::ROOT_ID).to_vec();
+        // The keys of the moves its layer has, and forgets them.
+        let moves = |mounter: &Mounter, id| {
+            let layer = mounter.ui_view(id).expect("mounted").layer();
+            let keys = layer.animationKeys();
+            let mut keys: Vec<String> = keys.iter().flatten().map(|key| key.to_string()).collect();
+            keys.sort();
+            layer.removeAllAnimations();
+            keys
+        };
+        let wide = |id, x: f32| MountItem::Frame {
+            id,
+            frame: Bounds::new(point(px(x), px(0.0)), size(px(200.0), px(50.0))),
+        };
+        let paint = |mounter: &Mounter, id| {
+            let color = crate::decor::cg_color(nsh_core::color::rgb(0xFF0000).into());
+            let view = mounter.ui_view(id).expect("mounted");
+            view.layer().setBackgroundColor(color.as_deref());
+        };
+        let mut items = Vec::new();
+        for id in [old, painted, far] {
+            items.extend(made(id, ViewKind::View, nsh_core::ROOT_ID));
+        }
         items.extend(made(list, ViewKind::Scroll, nsh_core::ROOT_ID));
         items.extend(made(cell, ViewKind::View, list));
-        items.extend([frame(old, 0.0), frame(list, 0.0), frame(cell, 0.0)]);
+        items.extend(made(inner, ViewKind::View, cell));
+        items.extend([old, painted, list, cell, inner].map(|id| frame(id, 0.0)));
+        items.push(frame(far, 900.0));
         mounter.apply(MountBatch { items });
+        paint(&mounter, painted);
         let before = mounter.follows_resize(old);
 
-        // Longer than any busy machine takes to get here.
-        mounter.resizes(100.0);
+        // As UIKit's own, longer than any busy machine takes to get here.
+        let surface = mounter.ui_view(nsh_core::ROOT_ID).expect("root").layer();
+        let turn = |key: &str, duration: f64, begin: f64| {
+            let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
+            animation.setDuration(duration);
+            animation.setBeginTime(begin);
+            surface.addAnimation_forKey(&animation, Some(&NSString::from_str(key)));
+        };
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        turn("bounds.size", 100.0, now - 1.0);
+        mounter.resizes(CGSize::new(400.0, 800.0));
         let mut items = made(new, ViewKind::View, nsh_core::ROOT_ID).to_vec();
-        items.extend([frame(old, 300.0), frame(new, 300.0)]);
+        items.extend([old, new, painted].map(|id| frame(id, 300.0)));
+        items.extend([frame(cell, 300.0), frame(inner, 300.0), frame(far, 1200.0)]);
         mounter.apply(MountBatch { items });
-        let follows = [old, list, cell].map(|id| mounter.follows_resize(id));
+        let follows = [old, list, cell, inner].map(|id| mounter.follows_resize(id));
+        let moved = [old, new, painted, cell, inner, far].map(|id| moves(&mounter, id));
+        // Turned back before that ended: the newer one counts.
+        turn("bounds.size-2", 200.0, now);
+        mounter.resizes(CGSize::new(400.0, 800.0));
+        // The keyboard pans the surface meanwhile, which is no resize.
+        turn("bounds.origin", 300.0, now + 1.0);
+        // The left edge of both stays.
+        let items = vec![wide(old, 300.0), wide(painted, 300.0)];
+        mounter.apply(MountBatch { items });
+        let timing = {
+            let layer = mounter.ui_view(painted).expect("mounted").layer();
+            // SAFETY: a plain getter.
+            unsafe { layer.animationForKey(ns_string!("bounds.size.surface2")) }
+                .map(|a| (a.duration(), a.beginTime()))
+        };
+        let resized = [old, painted].map(|id| moves(&mounter, id));
         let during = (x(&mounter, old), x(&mounter, new));
 
-        mounter.resizes(0.0);
+        surface.removeAllAnimations();
         mounter.apply(MountBatch {
             items: vec![frame(old, 0.0)],
         });
@@ -11488,7 +11814,16 @@ mod tests {
         }
 
         assert!(!before, "nothing resizes the surface yet");
-        assert_eq!(follows, [true, true, false], "a list's cells do not");
+        assert_eq!(follows, [true, true, false, false], "a list's cells do not");
+        let position = vec!["position.surface1".to_string()];
+        assert_eq!(moved[0], position, "a view that shows");
+        assert_eq!(moved[2], position, "a view that shows");
+        assert!(moved[1].is_empty(), "a new view is in its place");
+        assert!(moved[3].is_empty() && moved[4].is_empty(), "in a list");
+        assert!(moved[5].is_empty(), "nobody sees it");
+        assert!(resized[0].is_empty(), "nothing shows its size");
+        assert_eq!(resized[1], ["bounds.size.surface2", "position.surface2"]);
+        assert_eq!(timing, Some((200.0, now)), "as the surface's newest");
         assert_eq!(during, (300.0, 300.0));
         assert!(ended, "the first batch after its time does");
         assert_eq!(after, 0.0);
