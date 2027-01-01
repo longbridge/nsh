@@ -4,6 +4,31 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+`TextView` tables with a grid per row (`nsh-base` `text_view/view.rs`, 2027-01-01, against `04b94662e`). Each row
+became a grid of its own, for its element in the accessibility tree, in place of the view that drew its background.
+Three things pay for the rows' grids: their row track is `min-content` (`auto` lays each cell out twice), a cell is
+placed by grid lines only where it is not its row's next one, and the cells of a table being written share one `Cx`
+(5,848 bytes, which each cell had a copy of). Tables of 3 or 4 columns, text measured by `ApproxTextEngine`, Linux
+x86-64, release without LTO, 16 codegen units, one pinned CPU, medians of five runs of each build by turns; the
+instructions are callgrind's, for 300 rows (200 while written):
+
+| Case | Time, ms | Instructions, millions | Peak allocated, MB |
+|---|---:|---:|---:|
+| Open, 1,000 rows | 208.0 → 165.4 | 251.8 → 225.7 | 63.5 → 49.7 |
+| Open, 1,000 rows of HTML | 170.1 → 134.8 | 190.1 → 163.1 | 57.4 → 43.7 |
+| 60 widths, 1,000 rows | 756.9 → 560.0 | 1,528 → 1,157 | 54.4 → 36.6 |
+| 60 widths, 300 rows of HTML, each cell's width changes | 462.9 → 397.6 | 3,186 → 2,838 | 16.7 → 10.5 |
+| Written 24 bytes at a time, 400 rows, the columns change | 459.2 → 408.3 | 915 → 707 | 23.2 → 16.8 |
+| The same, the columns stay | 268.2 → 228.5 | 527 → 397 | 21.4 → 14.9 |
+| The same, with a caret | 282.3 → 235.1 | 562 → 416 | 21.6 → 15.0 |
+
+The roles are props, so a row sends one more mount item than before for itself and one for each cell (36,062 → 41,068
+for the first case). In a window on macOS (arm64, release, CPU time of the process, medians of nine runs by turns),
+opening 1,000 rows took 670 → 211 ms and 134.4 → 124.4 MB at its peak; 40 window widths with 300 rows 385 → 389 ms
+(HTML 481 → 481 ms); writing 400 rows 2,202 → 2,158 ms and 67.0 → 59.3 MB. Where the app styles `tableRow`, a row
+keeps a view behind its cells, one more than before: 674 → 234 ms to open 1,000 rows, 2,179 → 2,201 ms and 67.3 → 62.5
+MB to write 400.
+
 In-place `each` placeholder replacement (`nsh-core` `core/{classes,style,tree}.rs`, 2027-01-01, Linux x86-64,
 release without LTO, 16 codegen units, one pinned CPU). Medians of 12 runs per build, rotating the order
 of `799e35712`, `7d57ad1ee` and the revision sharing the row's restyle. Replacing 40 of 200 settled rows

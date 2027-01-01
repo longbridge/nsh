@@ -343,6 +343,149 @@ fn a_tables_grid_takes_the_apps_frame() {
     );
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct RowsProps {
+    source: SharedString,
+    streaming: bool,
+    row: Option<SharedString>,
+}
+
+/// A table in a view 400 points wide, its rows with the app's classes or
+/// without.
+#[component]
+fn RowsTable(props: RowsProps) -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    view().w(px(400.0)).child(
+        text_view()
+            .markdown(props.source)
+            .options(MarkdownOptions {
+                streaming: props.streaming,
+                ..Default::default()
+            })
+            .classes(TextViewClasses {
+                table_row: props.row,
+                ..Default::default()
+            }),
+    )
+}
+
+const MARKDOWN_ROWS: &str = "| Name | Size |\n|---|---:|\n| Alpha | 12 |\n| Bravo | 7 |";
+const HTML_ROWS: &str = "<table><tr><th colspan=2>Group</th><th>Last</th></tr>\
+    <tr><td>Alpha</td><td>12</td><td>a much longer cell than the others</td></tr>\
+    <tr><td>Bravo</td><td colspan=2>Both</td></tr></table>";
+
+/// The tables of both renderers: the last one is the general renderer's
+/// with cells that span columns.
+const ROWS: [(&str, bool); 3] = [
+    (MARKDOWN_ROWS, false),
+    (MARKDOWN_ROWS, true),
+    (HTML_ROWS, false),
+];
+
+fn rows(source: &'static str, streaming: bool, row: Option<&'static str>) -> Headless {
+    let root = nsh_testing::windowed_root_with::<RowsTable>(move || RowsProps {
+        source: source.into(),
+        streaming,
+        row: row.map(Into::into),
+    });
+    let mut app = Headless::start(EngineConfig::new(root)).unwrap();
+    app.wait_for("Bravo").unwrap();
+    app
+}
+
+/// Screen readers go through a table by its rows, and read a cell with its
+/// column's header: none in a table with a cell that spans columns, past
+/// which they would name the wrong one.
+#[test]
+fn a_tables_rows_hold_their_cells() {
+    for (source, streaming) in ROWS {
+        let (head, cells) = match source {
+            HTML_ROWS => ("cell", [2, 3, 2]),
+            _ => ("columnheader", [2; 3]),
+        };
+        for row in [None, Some("border-b")] {
+            let app = rows(source, streaming, row);
+            let screen = app.screen();
+            let count = |selector: &str| screen.count(selector).unwrap();
+            assert_eq!(count("role:table"), 1);
+            assert_eq!(count("role:table >> role:row"), 3);
+            for (r, n) in cells.into_iter().enumerate() {
+                let role = if r == 0 { head } else { "cell" };
+                let selector = format!("role:table >> role:row >> nth={r} >> role:{role}");
+                assert_eq!(count(&selector), n, "{selector} of {source}");
+            }
+            let all = count("role:cell") + count("role:columnheader");
+            assert_eq!(all, cells.iter().sum::<usize>());
+        }
+    }
+}
+
+#[component]
+fn TableWithActions() -> impl IntoElement {
+    text_view()
+        .markdown(MARKDOWN_ROWS)
+        .render_table_actions(|_| text("Export").on_press(|| ()))
+}
+
+/// A table holds rows only, for a screen reader: the app's actions above
+/// it are beside it.
+#[test]
+fn a_tables_actions_are_not_in_the_table() {
+    let root = nsh_testing::windowed_root::<TableWithActions>();
+    let mut app = Headless::start(EngineConfig::new(root)).unwrap();
+    app.wait_for("Bravo").unwrap();
+    let screen = app.screen();
+    assert_eq!(screen.count("text:Export").unwrap(), 1);
+    assert_eq!(screen.count("role:table >> role:row").unwrap(), 3);
+    assert_eq!(screen.count("role:table >> text:Export").unwrap(), 0);
+}
+
+/// Each row is a grid of its own: its columns are where the other rows'
+/// are, also beside a cell that spans some, and the app's room and lines
+/// around a row do not move its cells.
+#[test]
+fn a_tables_columns_line_up_across_rows() {
+    for (source, streaming) in ROWS {
+        let cells = |row: Option<&'static str>| {
+            let app = rows(source, streaming, row);
+            let screen = app.screen();
+            let nodes = screen.layout_nodes();
+            let mut bounds = Vec::new();
+            for role in ["role:columnheader", "role:cell"] {
+                for i in 0..screen.count(role).unwrap() {
+                    let id = screen.id(&format!("{role} >> nth={i}")).unwrap();
+                    bounds.push(nodes.iter().find(|n| n.id == id).unwrap().bounds);
+                }
+            }
+            bounds
+        };
+        let plain = cells(None);
+        assert_eq!(cells(Some("p-3 border-4 border-[#ff0000]")), plain);
+        let (head, body) = plain.split_at(2);
+        let (left, right) = (
+            |b: &Bounds<Points>| b.origin.x,
+            |b: &Bounds<Points>| b.origin.x + b.size.width,
+        );
+        if source == HTML_ROWS {
+            // Group spans the columns of Alpha and 12, Both those of 12 and
+            // the long cell.
+            assert_eq!(right(&head[0]), right(&body[1]));
+            assert_eq!(left(&head[1]), left(&body[2]));
+            assert_eq!(left(&body[4]), left(&body[1]));
+            assert_eq!(right(&body[4]), right(&body[2]));
+        } else {
+            for c in 0..2 {
+                for other in [&body[c], &body[c + 2]] {
+                    assert_eq!(
+                        (left(other), right(other)),
+                        (left(&head[c]), right(&head[c]))
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn GrowingTable() -> impl IntoElement {
     use nsh_base::text_view::MarkdownOptions;
@@ -1832,7 +1975,7 @@ mod streaming {
         // the image count proves settled rows are not rendered again.
         let (short, _, short_images) = run_steps_measured_with_caret(snapshots(40), true);
         let (long, _, long_images) = run_steps_measured_with_caret(snapshots(200), true);
-        assert_eq!(short, vec![2, 2, 2, 34, 13, 24]);
+        assert_eq!(short, vec![2, 2, 2, 37, 13, 24]);
         assert_eq!(short, long);
         assert_eq!(short_images, 0);
         assert_eq!(short_images, long_images);

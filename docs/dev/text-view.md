@@ -72,17 +72,18 @@ colored with the theme's tokens; the app restyles each part over it.
   the ordinary list. Terminal and streaming views use the ordinary list too.
 - **Tables** (`Cx::table`) lay out as gpui-kit's: columns fit their content when there is room, shrink (their cells
   wrapping) down to a floor per column when the view is narrower, and below the floors the table scrolls horizontally
-  (`tableScroll`; `tableScrollbar` hides its indicator, as `codeBlockScrollbar` a code block's). The cells are one CSS grid, so columns line up across rows: each column is a `minmax(<floor>,
-  auto)` track (the spare width is shared out as CSS shares it among `auto` tracks), and the grid is `w-full` with
-  the floors' sum as its `min-width`, so past the floors it is wider than the scroll view. The grid is the part
-  `tableGrid`: it draws the table's top and left lines, each cell its right and bottom ones, so no line is drawn
-  twice and an app's frame goes on the grid. Taffy has no
+  (`tableScroll`; `tableScrollbar` hides its indicator, as `codeBlockScrollbar` a code block's). Each row is a CSS grid
+  of its own (`Cx::grid_row`), all on the same tracks, so that screen readers have an element for it. A column is a
+  `minmax(<floor>, <share>fr)` track: its width depends on the estimates and the table's width, not on a row's cells, so
+  the columns line up across rows, also past a cell that spans some. The rows are in the part `tableGrid`, `w-full` with
+  the floors' sum as its `min-width`, so past the floors it is wider than the scroll view. It draws the table's top and
+  left lines, each cell its right and bottom ones, so no line is drawn twice and an app's frame goes on it. Taffy has no
   `display: contents` and text has no min-content (longest word) measure, so the floor is computed in the component
   (`column_floor`): about half the column's widest line, estimated from the cells' text (wide characters an em, the
-  rest about half), clamped to 10–30 rem, or the whole line plus 2 rem for padding when that is narrower. A row is a
-  view behind its cells (`row_start`, `col_span_full`, before them in the grid), so `tableRow` / `tableHead` draw
-  backgrounds and borders; their text styles do not reach the cells, which are siblings (`tableCell` /
-  `tableHeaderCell` take them).
+  rest about half), clamped to 10–30 rem, or the whole line plus 2 rem for padding when that is narrower. What an app
+  gives `tableRow` / `tableHead` goes on a view behind the row's cells (`row_start`, `col_span_full`, before them in the
+  grid; only a row with such styles has it), so they draw backgrounds and borders and their padding moves no cell; their
+  text styles do not reach the cells, which are siblings (`tableCell` / `tableHeaderCell` take them).
 - **The caret slot** (`streamingCaret`, `streaming_caret`, `Option<Slot>`) is placed inline at the end of the last text of the last block
   (descending into quotes, lists and custom nodes' content; after the code of a code block; a table's last cell), else
   on a line of its own after the last block (a rule, a render function's content, an image-only list item or table
@@ -430,7 +431,13 @@ borrowing its column widths through `Memo::with`), their cells wrapping with the
 
 Headings have role `header` and their level, links (and footnote references) role `link` with their title as the hint, task markers
 role `checkbox` with their checked state, a disclosure's summary role `button` with its `expanded` state, images role
-`image` with their alt text as the label. The texts are real texts, so screen readers read the document in order.
+`image` with their alt text as the label. A table's scroll view is in a view with role `table` (the part `table`, or one
+around the scroll view alone when the app's actions are above it), its rows have role `row`, its cells `columnheader` in
+the header row and `cell` below. With a cell that spans columns in the table, those of the header row are `cell` too:
+backends find a cell's header by counting the cells before it, and would name the wrong one. The role `table` is not on
+the part `tableGrid`, in the scroll view: VoiceOver on macOS leaves a table that is the only thing in a scroll view after
+its first cell. A terminal's tables have no roles. The texts are real texts, so screen readers read the document in
+order.
 
 ## Formulas on the web
 
