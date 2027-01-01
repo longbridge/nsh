@@ -4906,6 +4906,13 @@ impl TextGeometry {
         t
     }
 
+    /// The characters laid out, which [`Self::lines`] finds the lines of;
+    /// `None` with placeholders of padding among them, which those leave out.
+    #[doc(hidden)]
+    pub fn text(&self) -> Option<&str> {
+        self.spacers.is_empty().then_some(self.text.text.as_str())
+    }
+
     /// Its lines, in order, with their characters.
     pub fn lines(&self) -> Vec<TextLine> {
         let units: Vec<u16> = self.text.text.encode_utf16().collect();

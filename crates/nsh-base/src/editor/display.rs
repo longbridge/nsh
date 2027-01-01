@@ -157,8 +157,6 @@ struct PlacedRow {
     slot: usize,
     row: usize,
     geometry: TextGeometry,
-    /// The text the layout is of, once asked.
-    drawn: OnceCell<String>,
     /// The row's text as drawn, once the layout was compared with it; the
     /// inner `None` when the layout is of another text. Empty until asked,
     /// and again when the rows change.
@@ -1595,7 +1593,6 @@ impl DisplayMap {
             slot,
             row,
             geometry,
-            drawn: OnceCell::new(),
             text: OnceCell::new(),
         });
     }
@@ -1670,15 +1667,20 @@ impl DisplayMap {
         let placed = placed.iter().find(|p| p.row == index)?;
         let text = placed.text.get_or_init(|| {
             let text = self.row_text_of(rope, index);
-            let drawn = placed.drawn.get_or_init(|| {
-                let first = placed.geometry.lines().into_iter().next();
-                first.map(|line| line.text).unwrap_or_default()
-            });
+            let padded;
+            let drawn = match placed.geometry.text() {
+                Some(drawn) => drawn,
+                None => {
+                    let first = placed.geometry.lines().into_iter().next();
+                    padded = first.map(|line| line.text).unwrap_or_default();
+                    &padded
+                }
+            };
             // A fold's placeholder, the mark of a cut row and what an input
             // method composes at the end follow the row's own text.
             let same = text.labels.is_empty()
                 && drawn.starts_with(text.text.as_str())
-                && !text.text.chars().any(is_rtl);
+                && !text.text.chars().any(|c| is_rtl(c) || breaks_line(c));
             same.then_some(text)
         });
         read(placed, text.as_ref()?)
@@ -1897,6 +1899,12 @@ fn has_spaced(text: &str) -> bool {
         };
     }
     false
+}
+
+/// Whether what follows `c` is drawn on a line of its own, though the buffer
+/// has it in the same one.
+fn breaks_line(c: char) -> bool {
+    matches!(c, '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
 /// Whether `c` is of a right-to-left script.

@@ -292,6 +292,22 @@ fn a_tab_and_a_wrap_keep_carets_on_the_drawn_row() {
 }
 
 #[test]
+fn a_line_separator_inside_a_row_does_not_send_the_caret_back() {
+    // CoreText draws what follows it on a line of its own: no x there is one
+    // in the row.
+    let text = "用户写入，配置。\u{2028}「保存」";
+    let mut app = open_in_chinese(text, false);
+    app.press_key("cmd+left").unwrap();
+    let mut last = caret_x(&app);
+    for at in 1..=text.chars().count() {
+        app.press_key("right").unwrap();
+        let x = caret_x(&app);
+        assert!(x >= last, "{at}: {x} after {last}");
+        last = x;
+    }
+}
+
+#[test]
 fn a_row_wider_than_measured_keeps_its_last_word() {
     // The widths place rows to a fraction of a point, and leave out the
     // space CoreText puts between Chinese and Latin: at some widths a row is
