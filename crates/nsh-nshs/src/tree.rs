@@ -308,11 +308,20 @@ pub(crate) fn decode_host_prop<V: HostInput>(
     }
     match decoded {
         Some(Some(mut prop)) => {
+            if name == "captureKeys" {
+                s.key_captures.insert(id);
+            }
             // A `blob:` URL's bytes are here: they go with the source.
             s.web.resolve_image_source(&mut prop);
             if tag == Some(Tag::Video) {
                 s.web.resolve_video_source(&mut prop);
             }
+            s.ops.push(Op::SetProp { id, prop });
+        }
+        // Keys that are named no longer are given back. (A view starts with
+        // none captured.)
+        Some(None) if name == "captureKeys" && s.key_captures.remove(&id) => {
+            let prop = Prop::KeyCapture(nsh_core::KeyCapture::None);
             s.ops.push(Op::SetProp { id, prop });
         }
         Some(None) => {}
