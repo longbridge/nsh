@@ -194,15 +194,25 @@ fn civil(ms: f64) -> Civil {
     }
 }
 
-fn pad2(n: impl Into<i64>) -> String {
-    format!("{:02}", n.into())
+fn pad2(n: u32) -> String {
+    num(n, Num::TwoDigit)
 }
 
+#[inline(never)]
 fn num(n: impl Into<i64>, style: Num) -> String {
-    match style {
-        Num::Numeric => n.into().to_string(),
-        Num::TwoDigit => pad2(n.into().rem_euclid(100)),
+    let n = n.into();
+    let n = match style {
+        Num::Numeric if !(0..100).contains(&n) => return n.to_string(),
+        Num::Numeric => n,
+        Num::TwoDigit => n.rem_euclid(100),
+    } as u8;
+    // A date is up to six of these: without the formatter.
+    let mut text = String::with_capacity(2);
+    if n >= 10 || style == Num::TwoDigit {
+        text.push(char::from(b'0' + n / 10));
     }
+    text.push(char::from(b'0' + n % 10));
+    text
 }
 
 /// A zone's offset as browsers write it: `GMT+8` / `GMT-5:30`, and with
@@ -414,8 +424,14 @@ fn date_parts(
                         Some(narrow) => narrow[c.month as usize - 1].clone(),
                         None => narrow(&names.months_short[c.month as usize - 1]).to_uppercase(),
                     },
-                    Some(Month::Num(_)) if f.pads_month(dates) => numbers.in_digits(pad2(c.month)),
-                    Some(Month::Num(style)) => numbers.in_digits(num(c.month, style)),
+                    Some(Month::Num(style)) => {
+                        let style = if f.pads_month(dates) {
+                            Num::TwoDigit
+                        } else {
+                            style
+                        };
+                        numbers.in_digits(num(c.month, style))
+                    }
                     None => String::new(),
                 };
                 field(&mut parts, "month", value);
@@ -649,6 +665,15 @@ mod tests {
         );
         let leap = civil(951_782_400_000.0);
         assert_eq!((leap.year, leap.month, leap.day), (2000, 2, 29));
+    }
+
+    #[test]
+    fn numbers_with_and_without_zeros() {
+        for n in (-101..=101).chain([2026, 275_760, -271_821]) {
+            assert_eq!(num(n, Num::Numeric), n.to_string());
+            let last = i64::from(n).rem_euclid(100);
+            assert_eq!(num(n, Num::TwoDigit), format!("{last:02}"));
+        }
     }
 
     #[test]

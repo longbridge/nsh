@@ -557,6 +557,19 @@ impl Languages {
                 .chain(regions)
                 .find_map(|at| {
                     let region = value.get("regions").and_then(|r| r.get(at.as_str()));
+                    // A region with nothing but dates of its own: the rest was
+                    // read with the language.
+                    let fields = region.and_then(Value::as_object);
+                    if !at.is_empty()
+                        && fields.is_some_and(|r| r.len() == 1 && r.contains_key("dates"))
+                        && ["unitRegions", "currencyRegions"]
+                            .iter()
+                            .all(|k| value.get(k).is_none_or(|r| r.get(at.as_str()).is_none()))
+                    {
+                        let mut dates = value.get("dates").cloned().unwrap_or(Value::Null);
+                        overlay(&mut dates, region.and_then(|r| r.get("dates")));
+                        return Dates::deserialize(dates).err().map(|e| (at, e));
+                    }
                     let listed = [systems(Some(&value)), systems(region)]
                         .into_iter()
                         .collect::<Result<Vec<_>, _>>();
@@ -1344,6 +1357,31 @@ mod tests {
         );
         languages.add(map);
         assert!(!languages.supported("xx"));
+    }
+
+    #[test]
+    fn a_region_with_only_dates_is_read_when_the_language_is_added() {
+        let supported = |fields: Value| {
+            let mut languages = Languages::default();
+            let mut data = english().clone();
+            overlay(&mut data, Some(&fields));
+            languages.add(serde_json::Map::from_iter([("xx".to_owned(), data)]));
+            languages.supported("xx")
+        };
+        let dates = serde_json::json!({ "dates": { "padDay": true } });
+        assert!(supported(serde_json::json!({ "regions": { "YY": dates } })));
+        for fields in [
+            serde_json::json!({ "regions": { "YY": { "dates": { "padDay": "yes" } } } }),
+            serde_json::json!({ "regions": { "YY": { "dates": {}, "numbers": { "group": 1 } } } }),
+            serde_json::json!({ "regions": { "YY": dates }, "currencyRegions": { "YY": { "USD": 1 } } }),
+            serde_json::json!({ "regions": { "YY": dates }, "unitRegions": { "YY": { "long": { "day": 1 } } } }),
+            // The language itself, whose region is empty.
+            serde_json::json!({
+                "regions": { "": dates }, "currencyRegions": {}, "unitRegions": {}, "numbers": {}
+            }),
+        ] {
+            assert!(!supported(fields.clone()), "{fields}");
+        }
     }
 
     #[test]
