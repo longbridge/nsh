@@ -16270,24 +16270,61 @@ class Player {
   }
 
   /**
+   * `onMouseDown` of the views under the mouse and the views they are in
+   * (inside out), with the button pressed. They hear its release wherever
+   * it happens (`mouseUp`).
+   */
+  buttonDown(e) {
+    const button = MOUSE_BUTTON_NAMES[e.button];
+    // Pressed again: the browser kept its last release, and no move told.
+    this.buttonsLost(e, button);
+    const target = button && e.target && this.root.contains(e.target) ? this.viewOf(e.target) : null;
+    if (!target) return;
+    const heard = this.ancestors(target).filter((el) => el._events?.has("onMouseDown"));
+    if (!heard.length) return;
+    (this.buttonsDown ??= new Map()).set(button, heard);
+    for (const el of heard) this.tellButton(el, "onMouseDown", button, e);
+  }
+
+  /**
    * `onMouseUp` of the views under the mouse and the views they are in
-   * (inside out), with the button released. A `pointercancel` releases
-   * nothing.
+   * (inside out), and of those that heard the button go down, with the
+   * button released. A `pointercancel` releases only the latter.
    */
   mouseUp(e) {
     // A `button` this build cannot name is no release to report: the engine
     // drops such a payload too, and a real mouse only reports 0-4.
     const button = MOUSE_BUTTON_NAMES[e.button];
     if (!button) return;
+    const held = this.buttonsDown?.get(button);
+    if (held) this.buttonsDown.delete(button);
     const target = document.elementFromPoint(e.clientX, e.clientY);
-    if (!target || !this.root.contains(target)) return;
-    for (const el of this.ancestors(this.viewOf(target))) {
-      if (!el._events?.has("onMouseUp")) continue;
-      const payload = this.mouseEvent(el, e);
-      if (!payload) continue;
-      payload.button = button;
-      this.event(el._id, "onMouseUp", payload);
+    const over = target && this.root.contains(target) ? this.ancestors(this.viewOf(target)) : [];
+    if (held) for (const el of held) {
+      if (!over.includes(el) && this.isLiveAuxView(el)) this.tellButton(el, "onMouseUp", button, e);
     }
+    for (const el of over) this.tellButton(el, "onMouseUp", button, e);
+  }
+
+  /** The buttons that `e` says are no longer held, and the one it says is
+   * `pressed` anew, go up for the views that heard them go down: all of
+   * them on a `pointercancel`. */
+  buttonsLost(e, pressed) {
+    if (!this.buttonsDown?.size) return;
+    for (const [button, views] of [...this.buttonsDown]) {
+      if (button !== pressed && MOUSE_BUTTONS.some(([bit, name]) => name === button && e.buttons & bit)) continue;
+      this.buttonsDown.delete(button);
+      for (const el of views) if (this.isLiveAuxView(el)) this.tellButton(el, "onMouseUp", button, e);
+    }
+  }
+
+  /** `kind` (`onMouseDown`, `onMouseUp`) of `el`, if it listens. */
+  tellButton(el, kind, button, e) {
+    if (!el._events?.has(kind)) return;
+    const payload = this.mouseEvent(el, e);
+    if (!payload) return;
+    payload.button = button;
+    this.event(el._id, kind, payload);
   }
 
   /** The `onAuxClick` button descriptor for DOM `button`, or null for the
@@ -16573,8 +16610,9 @@ class Player {
         if (!this.isMouseButtonHeld(e)) {
           this.mouseUp(e);
           if (e.button > 0) this.auxUp(e);
-        } else if (e.button > 0) {
-          this.auxDown(e);
+        } else {
+          this.buttonDown(e);
+          if (e.button > 0) this.auxDown(e);
         }
       }
       this.hover = [e.clientX, e.clientY];
@@ -18943,6 +18981,7 @@ class Player {
     // fires no hover move (`modifiersChanged`).
     if (e.pointerType === "mouse") this.hoverButtons = e.buttons;
     Player.active = this;
+    if (e.pointerType === "mouse") this.buttonDown(e);
     if (e.button > 0) {
       if (e.pointerType === "mouse") this.auxDown(e);
       return;
@@ -19217,6 +19256,10 @@ class Player {
       this.auxMove(e);
       if (e.button > 0 && !this.isMouseButtonHeld(e)) this.cancelAuxButton(e.pointerId, e.button);
     }
+    // One of several buttons released outside the app is a move too, which
+    // the root does not hear; a release the browser kept (its own menu was
+    // open, another window had the mouse) shows in the next move.
+    if (this.buttonsDown?.size && e.pointerType === "mouse") this.buttonsLost(e);
     const p = this.pointers.get(e.pointerId);
     if (!p) return;
     if (p.mode === "bar") {
@@ -19504,6 +19547,7 @@ class Player {
         if (e.button > 0) this.auxUp(e);
       } else {
         this.cancelAuxPointer(e.pointerId);
+        this.buttonsLost(e);
       }
     } else if (cancelled) {
       this.cancelAuxPointer(e.pointerId);

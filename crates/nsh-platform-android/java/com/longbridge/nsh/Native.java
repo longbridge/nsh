@@ -121,6 +121,7 @@ final class Native {
     static final int MEDIA_SESSION = 108;
     static final int TEXT_INPUT = 109;
     static final int FILE_DRAG_OVER = 110;
+    static final int MOUSE_DOWN = 111;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
