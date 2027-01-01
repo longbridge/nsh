@@ -13,6 +13,12 @@ use nsh_testing::Headless;
 fn MessageBox() -> impl IntoElement {
     let draft = signal(String::new());
     let sent = signal(Vec::<String>::new());
+    let send = move || {
+        let message = draft.get_untracked();
+        draft.set(String::new());
+        sent.update(|all| all.push(message));
+    };
+    on_key("mod+enter", move |_| send());
     window().id("main").content(move || {
         view()
             .child(text(move || {
@@ -29,11 +35,7 @@ fn MessageBox() -> impl IntoElement {
                         }
                         draft.set(value.to_owned());
                     })
-                    .on_submit(move |_: &str| {
-                        let message = draft.get_untracked();
-                        draft.set(String::new());
-                        sent.update(|all| all.push(message));
-                    })
+                    .on_submit(move |_: &str| send())
                     .test_id("box"),
             )
     })
@@ -74,4 +76,15 @@ fn a_busy_app_hears_return_and_the_next_keys_at_once() {
     assert_eq!(after(&["one~\ntwo\n"]), one_then_two);
     // The second Return finds an empty box.
     assert_eq!(after(&["one~\n\n"]), sent(r#"sent: ["one~", ""]"#));
+}
+
+#[test]
+fn a_key_typed_right_after_a_shortcut_that_sends_goes_into_the_next_message() {
+    let mut app = Headless::start(EngineConfig::new(Root::of::<MessageBox>())).expect("the app");
+    app.wait_for("id:box").expect("the box");
+    app.type_text("id:box", "one").expect("typed");
+    app.press_keys(&["mod+enter", "t"]).expect("pressed");
+    assert_eq!(app.screen().texts()[0], r#"sent: ["one"]"#);
+    let held = app.screen().input_field_text("id:box").unwrap();
+    assert_eq!(held.as_deref(), Some("t"));
 }

@@ -14,8 +14,17 @@ pub(super) struct Typed {
     /// the value the platform took last while it shows that text: the next
     /// edit may still be one of them ([`Core::input_changed`]).
     replaced: Vec<(u32, String)>,
-    /// The last texts reported, by length and last bytes: an app that writes
-    /// one of them back late echoes the user's typing.
+    /// The text the platform shows, while the app's value in its place waits
+    /// for the commit: the app may set several in a turn, and only the last
+    /// one is sent.
+    shown: Option<String>,
+    /// The platform was not sent the value yet.
+    unsent: bool,
+    /// The value is an echo of older typing, or answers a composition.
+    answer: bool,
+    /// The last texts reported, as the platform had them and as the app heard
+    /// of them, by length and last bytes: an app that writes one of them back
+    /// late echoes the user's typing.
     recent: [u64; 8],
     next: usize,
 }
@@ -32,54 +41,84 @@ impl Typed {
         !text.is_empty() && self.recent.contains(&Self::mark(text))
     }
 
+    fn reported(&mut self, text: &str) {
+        self.recent[self.next] = Self::mark(text);
+        self.next = (self.next + 1) % self.recent.len();
+    }
+
+    /// Which replaced text a platform shows that took the value of `serial`.
+    /// Not the one before an echo or an answer: that value is dropped when the
+    /// user typed since.
+    fn held(&self, serial: u32) -> Option<usize> {
+        let at = self.replaced.iter().position(|(s, _)| *s == serial)?;
+        (!self.answer || at + 1 < self.replaced.len()).then_some(at)
+    }
+
     /// An edit left `text` in a platform that had taken the value of
     /// `serial`: the app's `value` with that edit, when it replaced the text
     /// edited.
     fn edit(&mut self, serial: u32, text: &str, value: &str) -> Option<String> {
-        self.recent[self.next] = Self::mark(text);
-        self.next = (self.next + 1) % self.recent.len();
+        self.unsent = false;
+        self.reported(text);
         if self.replaced.is_empty() {
             return None;
         }
-        let at = self.replaced.iter().position(|(s, _)| *s == serial);
+        let at = self.held(serial);
         let base = at.map(|at| self.replaced.swap_remove(at).1);
         self.replaced.clear();
         let moved = rebase(&base?, text, value);
         if moved == text {
             return None;
         }
+        self.reported(&moved);
+        self.unsent = true;
+        self.answer = false;
         self.replaced.push((serial, text.to_owned()));
         Some(moved)
     }
 }
 
 impl InputState {
-    /// The app's `value` takes the text's place; `unsent`: of a value the
-    /// platform was not sent. What a platform that has the view (`shown`) may
-    /// still show is kept, for an edit made before it hears of `value`; not
-    /// when `value` is an echo of older typing or answers a composition: those
-    /// are dropped when the user typed since. Nor in a field that hides its
-    /// caret, only a keyboard to a component that draws the text itself
+    /// The app's `value` takes the text's place, in an input whose view the
+    /// platform has (`shown`). What the platform shows is kept until the value
+    /// is sent ([`Self::value_sent`]); not in a field that hides its caret,
+    /// only a keyboard to a component that draws the text itself
     /// (`RichEditor`): it reads what the platform holds.
-    pub(super) fn replace_value(&mut self, value: String, shown: bool, unsent: bool) {
+    pub(super) fn replace_value(&mut self, value: String, shown: bool) {
         let old = std::mem::replace(&mut self.value, value);
-        let c = &self.config;
-        if !shown || unsent {
+        if !shown {
             return;
         }
+        let c = &self.config;
         if !c.editable || c.caret_hidden {
             // Serials come round: none of an older text is left to match.
             if let Some(typed) = &mut self.typed {
+                typed.shown = None;
                 typed.replaced.clear();
             }
             return;
         }
         let typed = self.typed.get_or_insert_default();
-        let answer = self.composing.is_some() || typed.echoes(&self.value);
-        if answer || old.len() > REPLACED_LEN {
+        if !typed.unsent {
+            typed.shown = Some(old);
+            typed.unsent = true;
+        }
+    }
+
+    /// The value goes to the platform, or an edit comes before it does: what
+    /// the platform shows is kept, for an edit made before it hears of the
+    /// value.
+    pub(super) fn value_sent(&mut self) {
+        let Some(typed) = &mut self.typed else { return };
+        typed.unsent = false;
+        let Some(old) = typed.shown.take() else {
+            return;
+        };
+        if old.len() > REPLACED_LEN {
             typed.replaced.clear();
             return;
         }
+        typed.answer = self.composing.is_some() || typed.echoes(&self.value);
         if typed.replaced.len() == REPLACED {
             typed.replaced.remove(0);
         }
@@ -92,9 +131,10 @@ impl InputState {
     /// goes anyway.
     pub(super) fn value_selected(&mut self, start: u32, end: u32) {
         if let Some(typed) = &mut self.typed
-            && !typed.replaced.is_empty()
+            && (typed.shown.is_some() || !typed.replaced.is_empty())
             && (start.min(end) as usize) < self.value.encode_utf16().count()
         {
+            typed.shown = None;
             typed.replaced.clear();
         }
     }
@@ -172,6 +212,7 @@ impl<M: TextEngine> Core<M> {
     pub fn input_changed(&mut self, id: NodeId, text: &str, count: u32) -> Option<String> {
         let key = self.key(id).ok()?;
         let input = self.nodes[key as usize].input.as_mut()?;
+        input.value_sent();
         input.count = count;
         let serial = crate::input_count::serial(count);
         input.serial = serial;
@@ -196,9 +237,11 @@ impl<M: TextEngine> Core<M> {
         let key = self.key(id).ok()?;
         let input = self.nodes[key as usize].input.as_ref()?;
         let serial = crate::input_count::serial(count);
-        let replaced = &input.typed.as_ref()?.replaced;
-        let held = replaced.iter().any(|(s, t)| *s == serial && t == text);
-        (held && crate::input_count::same_edits(input.count, count) && input.value != text)
+        let typed = input.typed.as_ref()?;
+        let held = typed.held(serial).map(|at| &typed.replaced[at].1);
+        (held.is_some_and(|t| t == text)
+            && crate::input_count::same_edits(input.count, count)
+            && input.value != text)
             .then(|| input.value.clone())
     }
 

@@ -5123,9 +5123,9 @@ impl<M: TextEngine + 'static> Driver<M> {
                 payload,
                 lifetime,
             ) if self.state.may_send => {
-                // A Return or a press in the same turn may have sent a draft
-                // and emptied its input: the core has to know the app's text
-                // before it hears of an edit of the old one.
+                // A Return, a shortcut or a press in the same turn may have
+                // sent a draft and emptied its input: the core has to know the
+                // app's text before it hears of an edit of the old one.
                 let script = self.script.as_ref();
                 self.state.deliver_queued_events(script);
                 self.state.dispatch_mouse_moves(script);
@@ -6062,8 +6062,8 @@ struct State<M: TextEngine> {
     /// latest per view, in the order they came; sent once per [`MOUSE_MOVE_INTERVAL`] at most, and before
     /// any other event.
     mouse_moves: Vec<(NodeId, EventKind, EventPayload)>,
-    /// A Return or a press was handled since the last commit: what apps send
-    /// a draft on.
+    /// A Return, a shortcut, a menu item or a press was handled since the last
+    /// commit: what apps send a draft on.
     may_send: bool,
     /// When `mouse_moves` were last delivered.
     mouse_moved: Option<Instant>,
@@ -7821,7 +7821,14 @@ fn handle_in_app_points<M: TextEngine>(
                 scroll.dispatch(script, &mut state.core, id, nsh_core::time::now());
             }
             state.may_send |= match (event, &payload) {
-                (EventKind::SubmitEditing | EventKind::Press, _) => true,
+                (
+                    EventKind::SubmitEditing
+                    | EventKind::Press
+                    | EventKind::KeyCommand
+                    | EventKind::Menu,
+                    _,
+                ) => true,
+                (EventKind::KeyDown, EventPayload::Key(key)) => key.key == "Enter",
                 (EventKind::KeyPress, EventPayload::Map(map)) => map.iter().any(|(name, value)| {
                     *name == "key" && matches!(value, PayloadValue::Str(key) if key == "Enter")
                 }),

@@ -942,6 +942,7 @@ impl<M: TextEngine> Core<M> {
                     let count = crate::input_count::with_serial(count, serial);
                     self.mount.push(MountItem::InputValue { id, text, count });
                     if let Some(input) = self.nodes[key as usize].input.as_mut() {
+                        input.value_sent();
                         input.serial = serial;
                     }
                 }

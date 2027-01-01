@@ -662,6 +662,64 @@ fn a_late_echo_takes_no_key_back() {
 }
 
 #[test]
+fn a_late_echo_of_a_text_the_app_heard_of_takes_no_key_back() {
+    // The app heard "t" for the platform's "onet".
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("").unwrap();
+    assert_eq!(app.edit("onet"), "t");
+    let (_, count) = app.sent().unwrap();
+    app.take(count);
+    assert_eq!(app.edit("tw"), "tw");
+    app.set("t").unwrap();
+    assert_eq!(app.edit("two"), "two");
+    assert_eq!(app.sent(), None);
+}
+
+#[test]
+fn a_late_echo_brings_nothing_sent_back() {
+    // The platform has not taken the moved text when the echo comes.
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("").unwrap();
+    app.edit("onet");
+    app.sent().unwrap();
+    assert_eq!(app.edit("onetw"), "tw");
+    app.sent().unwrap();
+    app.set("t").unwrap();
+    assert!(!app.edit("onetwo").contains("one"));
+}
+
+#[test]
+fn a_key_typed_before_an_echo_and_the_empty_value_goes_alone() {
+    let mut app = Apart::new();
+    app.edit("o");
+    app.edit("one");
+    // Sent as it was: the platform is a value behind when it is emptied.
+    for text in ["o", "one"] {
+        let prop = Prop::Value(text.into());
+        app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    }
+    assert_eq!(app.sent().unwrap().0, "one");
+    app.set("").unwrap();
+    assert_eq!(app.edit("onet"), "t");
+}
+
+#[test]
+fn a_filtered_edit_sent_in_one_turn_goes_too() {
+    // "1x" filtered to "1", an echo, then sent and emptied in one commit.
+    let mut app = Apart::new();
+    app.edit("1");
+    app.edit("1x");
+    for text in ["1", ""] {
+        let prop = Prop::Value(text.into());
+        app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    }
+    assert_eq!(app.sent().unwrap().0, "");
+    assert_eq!(app.edit("1x2"), "2");
+}
+
+#[test]
 fn a_composition_begun_before_the_input_was_emptied_loses_the_old_text() {
     let mut app = Apart::new();
     app.edit("one");
@@ -718,9 +776,9 @@ fn a_bound_value_hears_the_edit_on_what_the_app_wrote() {
 }
 
 #[test]
-fn a_draft_typed_and_sent_before_the_apps_first_value_goes_too() {
-    // Keys and Return in one turn: the first value the input is given is the
-    // one that empties it.
+fn a_draft_typed_and_sent_in_one_turn_goes_too() {
+    // Its binding gives every text of the turn, echoes first, the empty one
+    // last: only that is sent.
     let mut field = Field::of::<Kept>();
     for (text, count) in [("o", 1), ("on", 2), ("one", 3)] {
         assert_eq!(field.core.input_changed(field.input, text, count), None);
