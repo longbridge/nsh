@@ -1368,7 +1368,8 @@ fn text_color(node: &Handle) -> Option<String> {
 }
 
 /// The alignment an element asks for (`align`, or `text-align` in its
-/// style): a table cell's, a block's.
+/// style, the style first, as a browser ranks them): a table cell's, a
+/// block's.
 fn element_align(node: &Handle) -> ColumnAlign {
     let parse = |value: &str| match value.trim().to_ascii_lowercase().as_str() {
         "left" | "start" => Some(ColumnAlign::Left),
@@ -1376,11 +1377,9 @@ fn element_align(node: &Handle) -> ColumnAlign {
         "right" | "end" => Some(ColumnAlign::Right),
         _ => None,
     };
-    match attr(node, "align") {
-        Some(value) => parse(&value),
-        None => style(node, "text-align", parse),
-    }
-    .unwrap_or_default()
+    style(node, "text-align", parse)
+        .or_else(|| attr(node, "align").as_deref().and_then(parse))
+        .unwrap_or_default()
 }
 
 /// The checkbox of task item `li`: an `<input type=checkbox>` before its

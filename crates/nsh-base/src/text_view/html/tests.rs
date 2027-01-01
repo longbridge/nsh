@@ -1045,6 +1045,30 @@ fn blocks_align_as_their_align_attribute_says() {
     );
 }
 
+/// A browser takes the `align` attribute as a hint any style overrides.
+#[test]
+fn a_style_aligns_over_the_align_attribute() {
+    let blocks = doc(concat!(
+        "<p align=\"left\" style=\"text-align: right\">Right</p>",
+        "<div align=\"justify\" style=\"text-align: center\">Center</div>",
+        "<p align=\"center\" style=\"color: red\">Attribute</p>",
+        "<table><tr><td align=\"left\" style=\"text-align: right\">9.50</td>",
+        "<td align=\"center\">1</td></tr></table>",
+    ));
+    assert_eq!(
+        aligns(&blocks),
+        [
+            ("Right".to_owned(), ColumnAlign::Right),
+            ("Center".to_owned(), ColumnAlign::Center),
+            ("Attribute".to_owned(), ColumnAlign::Center),
+        ]
+    );
+    let Some(Block::Table(table)) = blocks.last() else {
+        panic!("no table: {blocks:?}");
+    };
+    assert_eq!(table.align, [ColumnAlign::Right, ColumnAlign::Center]);
+}
+
 #[test]
 fn an_aligned_paragraph_serializes_its_alignment() {
     let json = serde_json::to_value(doc("<p align=\"center\">A</p><p>B</p>")).unwrap();
