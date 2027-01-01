@@ -1610,6 +1610,9 @@ pub(super) struct Components {
     /// One of [`Self::left_each`] or [`Core::left_too`] may be away
     /// ([`LeftEach::is_away`]).
     pub(super) child_away: bool,
+    /// One of [`Self::left_each`] may wait for its region
+    /// ([`LeftEach::waits_for_region`]).
+    pub(super) child_waits: bool,
     /// JS children put back in the host they left ([`Self::left_each`]) in
     /// the same commit: that host and the child. Their elements stay, so
     /// nothing in the views would put them in again
@@ -1983,6 +1986,7 @@ impl Default for Components {
             js_child_hosts: FxHashMap::default(),
             left_each: FxHashMap::default(),
             child_away: false,
+            child_waits: false,
             back_each: Vec::new(),
             #[cfg(test)]
             cleanup_work: Default::default(),
@@ -3288,6 +3292,7 @@ impl<M: TextEngine> Core<M> {
                         let nested = matches!(place, Placement::Each { nested: true, .. });
                         left.away = false;
                         left.bare = was_in != NO_KEY && (nested || rows == was_in);
+                        self.components.child_waits |= left.bare;
                         if !left.bare || nested && !self.is_bare_in(place, child, was_in) {
                             self.back_in_view(parent, child);
                         }
@@ -4196,13 +4201,13 @@ impl<M: TextEngine> Core<M> {
     /// wait to be placed and read the context of the host's view as a
     /// direct child does. A component's own content joins it in turn.
     fn join_content(&mut self, id: NodeId) {
-        let mut stack = vec![id];
-        while let Some(id) = stack.pop() {
+        // (No list for a node that holds nothing, as most are.)
+        let mut stack = Vec::new();
+        let mut next = Some(id);
+        while let Some(id) = next {
             if let Some(inst) = self.components.instances.get_mut(&id) {
                 inst.joined = true;
-                continue;
-            }
-            if let Ok(k) = self.key(id) {
+            } else if let Ok(k) = self.key(id) {
                 stack.extend(
                     self.nodes[k as usize]
                         .children
@@ -4210,6 +4215,7 @@ impl<M: TextEngine> Core<M> {
                         .map(|&c| self.nodes[c as usize].id),
                 );
             }
+            next = stack.pop();
         }
     }
 
@@ -4327,6 +4333,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn forget_all_left(&mut self) {
         self.components.left_each.clear();
         self.components.child_away = false;
+        self.components.child_waits = false;
         self.left_too = None;
     }
 
@@ -6766,7 +6773,7 @@ impl<M: TextEngine> Core<M> {
         }
         // One that left its host and came back in this commit is still among
         // `parent`'s, and out of the tree: placed as a new one, it is put in.
-        if !self.components.left_each.is_empty() {
+        if self.components.child_waits {
             let mut left = nodes.len();
             for (at, &child) in nodes.iter().enumerate().rev() {
                 if self.waits_for_region(child) {
