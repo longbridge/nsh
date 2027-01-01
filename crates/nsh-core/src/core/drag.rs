@@ -497,8 +497,9 @@ impl<M: TextEngine> Core<M> {
             .copied()
             .filter(|id| !drag.answers.contains_key(id))
             .collect();
+        let mut apart = (NO_KEY, None);
         for id in unasked {
-            self.ask_can_drop(id);
+            self.ask_can_drop(id, &mut apart);
         }
         let Some(drag) = self.drag.active.as_deref() else {
             return;
@@ -599,7 +600,35 @@ impl<M: TextEngine> Core<M> {
     /// The root view `key` is in as the tree is now, [`Self::root_view_of`]
     /// once what is in the tree is laid out; `None` when it is out of the
     /// tree, whether what is around it is released or not.
-    fn root_view_in_tree(&self, key: Key) -> Option<Key> {
+    ///
+    /// `apart` is the last dialog, popup or such it came to and the root view
+    /// there, for the next view in the same one while the tree does not change.
+    fn root_view_in_tree(&self, key: Key, apart: &mut (Key, Option<Key>)) -> Option<Key> {
+        let mut k = key;
+        loop {
+            let n = &self.nodes[k as usize];
+            let shows_apart = matches!(
+                n.kind,
+                Kind::Overlay | Kind::Modal | Kind::InputAccessory | Kind::HeaderItem
+            ) || n.fixed_view;
+            if shows_apart {
+                if apart.0 != k {
+                    *apart = (k, self.root_view_around(k));
+                }
+                return apart.1;
+            }
+            // Only the top of a tree has no parent: this one's, or another's.
+            if n.parent == NO_KEY {
+                return (k == self.root).then_some(k);
+            }
+            k = n.parent;
+        }
+    }
+
+    /// [`Self::root_view_in_tree`] of `key`, which may be a root view or an
+    /// overlay itself.
+    #[cold]
+    fn root_view_around(&self, key: Key) -> Option<Key> {
         let (mut k, mut root, mut in_overlay) = (key, None, false);
         while k != NO_KEY {
             if k == self.root {
@@ -624,9 +653,9 @@ impl<M: TextEngine> Core<M> {
     /// Asks destination `id` whether it takes the drag's value, once per
     /// drag: one in another root view takes nothing. One out of the tree is
     /// asked once it is in it (JS listens before it inserts a view).
-    fn ask_can_drop(&mut self, id: NodeId) {
+    fn ask_can_drop(&mut self, id: NodeId, apart: &mut (Key, Option<Key>)) {
         let key = self.key(id).ok();
-        let root_view = key.and_then(|key| self.root_view_in_tree(key));
+        let root_view = key.and_then(|key| self.root_view_in_tree(key, apart));
         let Some(drag) = self.drag.active.as_deref_mut() else {
             return;
         };

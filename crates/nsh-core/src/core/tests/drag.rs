@@ -576,6 +576,43 @@ fn a_drag_of_a_closed_dialog_asks_nothing_in_the_next_one() {
 }
 
 #[test]
+fn destinations_asked_together_are_each_asked_in_their_own_window_or_dialog() {
+    use PointerType::Mouse;
+    let mut c = core();
+    for dialog in [30, 60] {
+        add(&mut c, dialog, Tag::Modal, ROOT_ID, &[]);
+    }
+    // A popup of the first dialog, and a view of the window.
+    add(&mut c, 40, Tag::Overlay, 30, &[]);
+    add(&mut c, 80, Tag::View, ROOT_ID, &[]);
+    let source = [("height", StyleValue::Number(40.0))];
+    add(&mut c, 2, Tag::View, 30, &source);
+    let drag_value = Prop::DragValue(Some(DragValue::new("bot")));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: drag_value,
+        }],
+    );
+    // Two in each, so that one follows another of its own and of others'.
+    let mut destinations = Vec::new();
+    for (parent, takes) in [(30, true), (60, false), (40, true), (80, false)] {
+        for id in [parent + 2, parent + 4] {
+            add(&mut c, id, Tag::View, parent, &[]);
+            apply(&mut c, listen(id, &DESTINATION));
+            destinations.push((id, takes));
+        }
+    }
+    c.commit();
+    send(&mut c, TouchPhase::Start, Mouse, 10.0);
+    send(&mut c, TouchPhase::Move, Mouse, 60.0);
+    for (id, takes) in destinations {
+        assert_eq!(c.drag.takes(id), Some(takes), "{id}");
+    }
+}
+
+#[test]
 fn a_destination_that_listens_by_another_name_is_asked_as_it_comes_in() {
     use PointerType::Mouse;
     let mut c = board();
