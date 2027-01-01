@@ -47,6 +47,10 @@ export class Source {
   lastObserver: Link | null = null;
   /** The computation that sets it (a memo's). */
   from: Computation | null = null;
+  /** Whether it has no value yet. */
+  empty(): boolean {
+    return false;
+  }
 }
 
 /** That `target` read `source` when it last ran. */
@@ -105,6 +109,9 @@ export class Cell<T> extends Source {
     this.value = value;
     this.equals = equals;
     this.always = always;
+  }
+  empty(): boolean {
+    return this.value === undefined;
   }
   changes(next: T): boolean {
     if (this.always) return true;
@@ -527,6 +534,17 @@ export function dispose(o: Owner): void {
   o.disposed = true;
 }
 
+/** `c` threw before it had a value: what read `out` meanwhile is told of the
+ * first one, which a first run does not do. */
+function tellsNext(c: Computation, out: Source): void {
+  const fn = c.fn;
+  c.fn = (): void => {
+    c.fn = fn;
+    fn();
+    notify(out);
+  };
+}
+
 export function run(c: Computation): void {
   // (It may run inside its own run: a memo that reads itself.)
   const nested = c.reads !== ALL;
@@ -543,6 +561,8 @@ export function run(c: Computation): void {
     c.fn();
   } catch (e) {
     if (!caughtFor(c, e) && uncaught === null) uncaught = e;
+    const out = c.output;
+    if (out !== null && out.empty()) tellsNext(c, out);
   } finally {
     const last = c.lastRead;
     if ((last === null ? c.sources : last.nextSource) !== null) unlink(c, last);
@@ -619,8 +639,6 @@ export function memo<T>(
     if (first) {
       first = false;
       cell.value = next;
-      // (Read already when the runs before this one threw.)
-      if (cell.observers !== null) notify(cell);
       return;
     }
     const prev = cell.value as T;
