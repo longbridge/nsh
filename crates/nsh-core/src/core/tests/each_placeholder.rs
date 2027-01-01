@@ -1016,3 +1016,453 @@ fn bench_50k_row_growth_translate_placeholders() {
         "bench_50k_row_growth_translate_placeholders: grow_50k={grow_us:.1}us/frame placeholders_5k={ph_us:.1}us/commit"
     );
 }
+
+fn placeholder(c: &mut Core<FakeEngine>, id: NodeId, class: &str) {
+    c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+    c.apply(Op::Placeholder { id }).unwrap();
+    if !class.is_empty() {
+        c.apply(class_op(id, class)).unwrap();
+    }
+}
+
+fn make_row(c: &mut Core<FakeEngine>, id: NodeId, class: &str) {
+    c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+    if !class.is_empty() {
+        c.apply(class_op(id, class)).unwrap();
+    }
+    c.apply(style_op(id, &[("height", StyleValue::Number(44.0))]))
+        .unwrap();
+}
+
+fn swap_row(c: &mut Core<FakeEngine>, slot: usize, old: NodeId, new: NodeId) {
+    assert!(c.replace_placeholder_node_in_place(2, old, new, slot, &mut 0));
+}
+
+#[test]
+fn settled_swaps_apply_position_and_spacing_without_scanning_siblings() {
+    for (parent, class, width) in [
+        ("space-y-2", "odd:opacity-50", 640.0),
+        (
+            "@container w-full space-y-2",
+            "odd:opacity-50 @md:w-16",
+            64.0,
+        ),
+    ] {
+        let mut c = core();
+        c.set_viewport(size_pt(640.0, 480.0));
+        view_with_classes(&mut c, 2, parent);
+        apply(&mut c, add_root_node(3, Tag::Overlay));
+        for id in 10..210 {
+            placeholder(&mut c, id, "odd:opacity-50");
+            c.insert(2, id, None).unwrap();
+        }
+        while c.commit().is_some() {}
+        c.components.position_work.set(0);
+        for i in 0..40 {
+            make_row(&mut c, 300 + i, class);
+            swap_row(&mut c, i as usize, 10 + i, 300 + i);
+        }
+        assert!(!c.overlay_state.hosts_dirty && !c.overlay_state.listeners_dirty);
+        while c.commit().is_some() {}
+        assert_eq!(c.components.position_work.get(), 0);
+        for i in 0..40 {
+            let row = &c.nodes[c.key(300 + i).unwrap() as usize];
+            assert_eq!(
+                row.position_used,
+                Core::<FakeEngine>::position_at(i as usize, 200)
+            );
+            assert_eq!(row.view_style.opacity, if i % 2 == 0 { 0.5 } else { 1.0 });
+            assert_eq!(row.frame.origin.y, px(i as f32 * 52.0));
+            assert_eq!(row.frame.size.width, px(width));
+        }
+    }
+}
+
+fn replacement_parent(c: &mut Core<FakeEngine>, parent: &str, rtl: bool) {
+    view_with_classes(c, 2, parent);
+    if parent.contains("group") {
+        c.set_prop(2, crate::ops::Prop::ProjectedData((&["open"][..]).into()))
+            .unwrap();
+    }
+    if rtl {
+        c.apply(style_op(2, &[("direction", StyleValue::Str("rtl"))]))
+            .unwrap();
+    }
+}
+
+const COMBINED: &str = "odd:opacity-50 group-data-open:w-16 @xs:p-2 rtl:pb-4";
+
+/// Count class resolutions after creation, including cache hits. The position
+/// should be available to any restyle caused by joining the parent.
+#[test]
+fn settled_swaps_share_the_arrival_restyle() {
+    for (parent, class, rtl, rows, slot, expected) in [
+        (
+            "@container w-full",
+            "odd:opacity-50 @xs:w-16",
+            false,
+            50,
+            1,
+            1,
+        ),
+        (
+            "group",
+            "odd:opacity-50 group-data-open:w-16",
+            false,
+            50,
+            1,
+            1,
+        ),
+        ("", "odd:opacity-50 rtl:w-16", true, 50, 1, 1),
+        ("@container group w-full", COMBINED, true, 50, 1, 1),
+        ("@container group w-full", COMBINED, false, 50, 1, 1),
+        ("", "odd:opacity-50", false, 1, 0, 0),
+        ("", "last:opacity-50", false, 1, 0, 0),
+        ("", "odd:opacity-50", false, 50, 1, 1),
+        ("", "odd:opacity-50", true, 50, 1, 1),
+        // Out of the tree it was styled as an only child: odd, first and
+        // last. What its classes read of that still holds here.
+        ("", "odd:opacity-50", false, 50, 2, 0),
+        ("", "last:opacity-50", false, 50, 49, 0),
+    ] {
+        let mut c = core();
+        c.set_viewport(size_pt(640.0, 480.0));
+        replacement_parent(&mut c, parent, rtl);
+        for id in 10..10 + rows {
+            placeholder(&mut c, id, "odd:opacity-50");
+            c.insert(2, id, None).unwrap();
+        }
+        while c.commit().is_some() {}
+        make_row(&mut c, 100, class);
+        c.components.position_work.set(0);
+        let before = c.work_counts();
+        swap_row(&mut c, slot, 10 + slot as u32, 100);
+        while c.commit().is_some() {}
+        let work = c.work_counts().since(before);
+        let row = &c.nodes[c.key(100).unwrap() as usize];
+        let count = work.style_cache_hits + work.style_cache_misses;
+        assert_eq!(
+            count, expected,
+            "{parent} {class} rtl={rtl} rows={rows} slot={slot}"
+        );
+        assert_eq!(
+            row.position_used,
+            Core::<FakeEngine>::position_at(slot, rows as usize)
+        );
+        assert_eq!(row.view_style.opacity, if slot == 1 { 1.0 } else { 0.5 });
+        assert_eq!(c.components.position_work.get(), 0);
+        if class.contains("w-16") {
+            assert_eq!(row.frame.size.width, px(64.0));
+        }
+        if class == COMBINED {
+            let padding = c.layout.unrounded_layout(row.layout.unwrap()).padding;
+            assert_eq!(padding.top, 8.0);
+            assert_eq!(padding.bottom, if rtl { 16.0 } else { 8.0 });
+        }
+    }
+}
+
+#[test]
+fn restyled_replacement_still_updates_its_descendants() {
+    let mut c = core();
+    c.set_viewport(size_pt(640.0, 480.0));
+    replacement_parent(&mut c, "@container group w-full", true);
+    for id in [10, 11] {
+        placeholder(&mut c, id, "odd:opacity-50");
+        c.insert(2, id, None).unwrap();
+    }
+    while c.commit().is_some() {}
+    make_row(&mut c, 20, COMBINED);
+    c.set_prop(20, crate::ops::Prop::PassPosition(true))
+        .unwrap();
+    views_in(
+        &mut c,
+        &[
+            (21, 20, "odd:opacity-50"),
+            (22, 20, "group-data-open:w-8"),
+            (23, 20, "@xs:w-12"),
+        ],
+    );
+    swap_row(&mut c, 1, 11, 20);
+    while c.commit().is_some() {}
+    let node = |id| &c.nodes[c.key(id).unwrap() as usize];
+    assert_eq!(node(21).view_style.opacity, 1.0);
+    assert_eq!(
+        node(21).position_used,
+        Core::<FakeEngine>::position_at(1, 2)
+    );
+    assert_eq!(node(22).frame.size.width, px(32.0));
+    assert_eq!(node(23).frame.size.width, px(48.0));
+}
+
+/// A menu's component draws nothing and is no sibling to space from: once it
+/// takes the last place, the row before it is the last.
+#[test]
+fn a_menu_replacing_the_last_row_takes_the_margin_before_it() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "space-y-2");
+    make_row(&mut c, 10, "");
+    placeholder(&mut c, 11, "");
+    for id in [10, 11] {
+        c.insert(2, id, None).unwrap();
+    }
+    while c.commit().is_some() {}
+    let spaced = |c: &Core<FakeEngine>| c.nodes[c.key(10).unwrap() as usize].spaced();
+    assert!(spaced(&c));
+    c.create(12, Tag::Native).unwrap();
+    c.set_prop(
+        12,
+        crate::ops::Prop::Component(crate::platform::CONTEXT_MENU_COMPONENT.into()),
+    )
+    .unwrap();
+    assert!(!c.is_element_child(c.key(12).unwrap()));
+    swap_row(&mut c, 1, 11, 12);
+    while c.commit().is_some() {}
+    assert!(!spaced(&c));
+}
+
+#[test]
+fn replaced_tail_and_appended_row_settle_together() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "");
+    placeholder(&mut c, 10, "");
+    c.insert(2, 10, None).unwrap();
+    c.commit();
+    // The first positional row must establish the parent's position cache.
+    make_row(&mut c, 11, "only:opacity-50");
+    swap_row(&mut c, 0, 10, 11);
+    c.commit();
+    let opacity =
+        |c: &Core<FakeEngine>, id| c.nodes[c.key(id).unwrap() as usize].view_style.opacity;
+    assert_eq!(opacity(&c, 11), 0.5);
+    placeholder(&mut c, 12, "");
+    c.insert(2, 12, None).unwrap();
+    c.commit();
+    assert_eq!(opacity(&c, 11), 1.0);
+    placeholder(&mut c, 13, "");
+    c.insert(2, 13, None).unwrap();
+    for (slot, old) in [(1, 12), (2, 13)] {
+        make_row(&mut c, old + 10, "last:opacity-50");
+        swap_row(&mut c, slot, old, old + 10);
+    }
+    c.commit();
+    assert_eq!(opacity(&c, 22), 1.0);
+    assert_eq!(opacity(&c, 23), 0.5);
+}
+
+#[test]
+fn replacement_registers_its_subtree_and_releases_an_explicit_anchor() {
+    let mut c = core();
+    c.create(2, Tag::View).unwrap();
+    placeholder(&mut c, 3, "");
+    c.insert(2, 3, None).unwrap();
+    make_row(&mut c, 4, "");
+    for (id, tag) in [(5, Tag::Input), (6, Tag::Overlay)] {
+        c.apply(Op::Create { id, tag }).unwrap();
+        c.insert(4, id, None).unwrap();
+    }
+    apply(&mut c, add_root_node(7, Tag::Overlay));
+    c.apply(overlay_prop(
+        7,
+        crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(3)),
+    ))
+    .unwrap();
+    // Drain creation work. Keep the parent detached so ensure_created cannot
+    // queue the overlay on the replacement's behalf.
+    while c.commit().is_some() {}
+    let overlay = c.key(6).unwrap();
+    assert!(c.overlay_state.queued.is_empty());
+    assert!(!c.overlay_state.listeners_dirty);
+    swap_row(&mut c, 0, 3, 4);
+    assert!(c.overlay_state.listeners_dirty);
+    assert!(c.overlay_state.queued.contains(&overlay));
+    let parent = &c.nodes[c.key(2).unwrap() as usize];
+    assert_eq!(parent.subtree_overlays, 1);
+    assert_eq!(parent.unreclaimable_count, 1);
+    assert_eq!(parent.reclaim_nodes, 3); // The uncreated overlay is opaque.
+    c.insert(ROOT_ID, 2, None).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(c.overlay(overlay).unwrap().host, Some(ROOT_ID));
+    assert!(inserts(&batch).contains(&(ROOT_ID, 6, None)));
+}
+
+#[test]
+fn placeholder_edits_match_fresh_mounts() {
+    use crate::ops::Prop;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Row {
+        Text,
+        Pending,
+        Plain,
+        Styled,
+        Wrapper,
+    }
+    use Row::*;
+    const STYLE: &str = "first:mt-4 last:mb-4 odd:opacity-50 even:p-1 only:opacity-25";
+
+    fn create(c: &mut Core<FakeEngine>, id: NodeId, row: Row, fixed: bool) {
+        match row {
+            Text => c
+                .apply(Op::CreateText {
+                    id,
+                    text: String::new(),
+                })
+                .unwrap(),
+            Pending => placeholder(c, id, if fixed { "h-11" } else { "" }),
+            Plain => make_row(c, id, ""),
+            Styled => make_row(c, id, STYLE),
+            Wrapper => {
+                make_row(c, id, "");
+                c.set_prop(id, Prop::PassPosition(true)).unwrap();
+                views_in(c, &[(id + 1, id, STYLE)]);
+            }
+        }
+    }
+
+    let mut seed = 0x9461_5eed_u64;
+    let mut pick = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for list in 0..300 {
+        // Offscreen placeholders keep a stable estimate for frame comparisons.
+        // Visible placeholders can be requested at different stages of an edit.
+        let fixed = list % 2 == 0;
+        let mount = |space: &str| {
+            let mut c = core();
+            if fixed {
+                apply(&mut c, add_root_node(4, Tag::Scroll));
+                views_in(&mut c, &[(5, 4, "h-[2000px]"), (2, 4, space)]);
+            } else {
+                view_with_classes(&mut c, 2, space);
+            }
+            c
+        };
+        let mut space = "";
+        let mut c = mount(space);
+        let mut rows: Vec<(NodeId, Row)> = Vec::new();
+        let mut id = 10;
+        for step in 0..16 {
+            for _ in 0..=pick(5) {
+                id += 2;
+                let index = pick(rows.len() + 1);
+                match (pick(8), rows.get(index).copied()) {
+                    (0, _) => {
+                        space = ["", "space-y-2", "space-y-4"][pick(3)];
+                        c.apply(class_op(2, space)).unwrap();
+                    }
+                    (1, Some((old, row))) => {
+                        rows.remove(index);
+                        c.release(old).unwrap();
+                        if matches!(row, Wrapper) {
+                            c.release(old + 1).unwrap();
+                        }
+                    }
+                    (_, Some((old, Pending))) => {
+                        let row = [Plain, Styled, Wrapper][pick(3)];
+                        create(&mut c, id, row, fixed);
+                        swap_row(&mut c, index, old, id);
+                        rows[index] = (id, row);
+                    }
+                    _ => {
+                        let row = [Text, Styled, Pending, Pending, Pending][pick(5)];
+                        create(&mut c, id, row, fixed);
+                        c.insert(2, id, rows.get(index).map(|r| r.0)).unwrap();
+                        rows.insert(index, (id, row));
+                    }
+                }
+            }
+            while c.commit().is_some() {}
+            let mut fresh = mount(space);
+            for &(id, row) in &rows {
+                create(&mut fresh, id, row, fixed);
+                fresh.insert(2, id, None).unwrap();
+            }
+            while fresh.commit().is_some() {}
+            for &(id, row) in &rows {
+                if matches!(row, Text) {
+                    continue;
+                }
+                for key in id..=id + u32::from(matches!(row, Wrapper)) {
+                    let snapshot = |c: &Core<FakeEngine>| {
+                        let n = &c.nodes[c.key(key).unwrap() as usize];
+                        let style = c.layout.style(n.layout.unwrap());
+                        let position = n.classes.as_ref().map(|_| n.position_used);
+                        (
+                            style.margin,
+                            style.padding,
+                            n.spaced(),
+                            n.view_style.opacity,
+                            position,
+                            fixed.then_some(n.frame),
+                        )
+                    };
+                    assert_eq!(
+                        snapshot(&c),
+                        snapshot(&fresh),
+                        "list {list} step {step} node {key}: {rows:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Run with `cargo test --release -p nsh-core --lib bench_each_placeholder_replace -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_each_placeholder_replace() {
+    let odd = "odd:opacity-50";
+    let responsive = "odd:opacity-50 @md:p-2";
+    for (rows, parent, class, batch, overlays) in [
+        (1, "", odd, 1, 0),
+        (50, "@container w-full", "odd:opacity-50 @xs:w-16", 1, 0),
+        (50, "@container w-full", "odd:opacity-50 @xs:w-16", 10, 0),
+        (50, "group", "odd:opacity-50 group-data-open:w-16", 10, 0),
+        (50, "", "odd:opacity-50 rtl:w-16", 10, 0),
+        (50, "@container group w-full", COMBINED, 10, 0),
+        (50, "", odd, 1, 0),
+        (2000, "", odd, 1, 0),
+        (2000, "", "last:opacity-50", 1, 0),
+        (2000, "space-y-2", odd, 1, 0),
+        (2000, "space-y-2", odd, 10, 0),
+        (2000, "", "", 1, 0),
+        (2000, "@container space-y-2", responsive, 10, 0),
+        (5000, "space-y-2", odd, 40, 200),
+    ] {
+        let mut samples = Vec::new();
+        for round in 0..7 {
+            let mut c = core();
+            replacement_parent(&mut c, parent, class.contains("rtl:"));
+            for id in 10..10 + overlays {
+                apply(&mut c, add_root_node(id, Tag::Overlay));
+            }
+            for id in 1000..1000 + rows {
+                placeholder(&mut c, id, class);
+                c.insert(2, id, None).unwrap();
+            }
+            while c.commit().is_some() {}
+
+            let start = Instant::now();
+            for i in 0..rows.min(40) {
+                make_row(&mut c, 10000 + i, class);
+                swap_row(&mut c, i as usize, 1000 + i, 10000 + i);
+                if (i + 1) % batch == 0 {
+                    while c.commit().is_some() {}
+                }
+            }
+            let elapsed = start.elapsed();
+            if round >= 2 {
+                samples.push(elapsed / (rows.min(40) / batch));
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "{rows} rows, {parent} {class}, {batch}/commit, {overlays} overlays: {:?}/commit",
+            samples[2]
+        );
+    }
+}

@@ -37,27 +37,51 @@ pub fn installed_dir() -> Option<PathBuf> {
 /// lock; an error for a lock this NSH cannot read or an export whose file
 /// is not installed (`nsh` installs what the lock names before it builds).
 pub fn exports(app: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    exports_of(app, &packages(app)?)
+}
+
+/// The packages the lock in `app` holds, as it writes them.
+pub(crate) fn packages(app: &Path) -> Result<Vec<serde_json::Value>, String> {
     let Ok(text) = std::fs::read_to_string(app.join(LOCK)) else {
         return Ok(Vec::new());
     };
-    let lock: serde_json::Value =
+    let mut lock: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{LOCK} is not JSON: {e}"))?;
-    let Some(packages) = lock.get("packages").and_then(|p| p.as_array()) else {
-        return Ok(Vec::new());
-    };
+    Ok(
+        match lock.get_mut("packages").map(serde_json::Value::take) {
+            Some(serde_json::Value::Array(packages)) => packages,
+            _ => Vec::new(),
+        },
+    )
+}
+
+/// Where `package` of the lock in `app` is: its own directory (`"path"`), or
+/// the installed one.
+fn package_dir(app: &Path, package: &serde_json::Value) -> Result<PathBuf, String> {
+    match (package["path"].as_str(), package["dir"].as_str()) {
+        (Some(path), _) => Ok(app.join(path)),
+        (None, Some(dir)) => Ok(installed_dir()
+            .ok_or("no home directory to find nshm in: set NSH_HOME")?
+            .join(dir)),
+        (None, None) => Err(format!(
+            "{LOCK}: {} has no \"dir\"",
+            package["name"].as_str().unwrap_or_default()
+        )),
+    }
+}
+
+/// [`exports`] of `packages`.
+pub(crate) fn exports_of(
+    app: &Path,
+    packages: &[serde_json::Value],
+) -> Result<Vec<(String, PathBuf)>, String> {
     let mut out = Vec::new();
     for package in packages {
         let Some(exports) = package.get("exports").and_then(|e| e.as_object()) else {
             continue;
         };
         let name = package["name"].as_str().unwrap_or_default();
-        let dir = match (package["path"].as_str(), package["dir"].as_str()) {
-            (Some(path), _) => app.join(path),
-            (None, Some(dir)) => installed_dir()
-                .ok_or("no home directory to find nshm in: set NSH_HOME")?
-                .join(dir),
-            (None, None) => return Err(format!("{LOCK}: {name} has no \"dir\"")),
-        };
+        let dir = package_dir(app, package)?;
         for (specifier, file) in exports {
             let Some(file) = file.as_str() else {
                 return Err(format!(
@@ -82,21 +106,37 @@ pub fn exports(app: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 /// the app links them; a build whose UI sets lack one is for a target the
 /// app leaves it out of (its `"dependencies"` entry's `"targets"`).
 pub fn modules(app: &Path) -> Result<Vec<(String, String)>, String> {
-    let Ok(text) = std::fs::read_to_string(app.join(LOCK)) else {
-        return Ok(Vec::new());
-    };
-    let lock: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{LOCK} is not JSON: {e}"))?;
-    let Some(packages) = lock.get("packages").and_then(|p| p.as_array()) else {
-        return Ok(Vec::new());
-    };
-    Ok(packages
+    Ok(modules_of(&packages(app)?))
+}
+
+/// [`modules`] of `packages`.
+pub(crate) fn modules_of(packages: &[serde_json::Value]) -> Vec<(String, String)> {
+    packages
         .iter()
         .filter_map(|p| {
             let module = p.get("module")?.as_str()?;
             Some((p["name"].as_str()?.to_owned(), module.to_owned()))
         })
-        .collect())
+        .collect()
+}
+
+/// Where the nshm outside the app's directory are, by package name: each
+/// one that exports TSX, whose files ship under `@<name>/`
+/// (`NshPlugin::ship`). The files of one inside it (`ext/`) are the app's.
+#[cfg(feature = "bundle")]
+pub(crate) fn dirs_of(app: &Path, packages: &[serde_json::Value]) -> Vec<(String, PathBuf)> {
+    let mut dirs: Vec<(String, PathBuf)> = packages
+        .iter()
+        .filter(|p| p.get("exports").is_some_and(|e| e.is_object()))
+        .filter_map(|p| {
+            let dir = dunce::canonicalize(package_dir(app, p).ok()?).ok()?;
+            Some((p["name"].as_str()?.to_owned(), dir))
+        })
+        .filter(|(_, dir)| !dir.starts_with(app))
+        .collect();
+    // One inside another's directory is found first.
+    dirs.sort_by_key(|(_, dir)| std::cmp::Reverse(dir.components().count()));
+    dirs
 }
 
 #[cfg(test)]

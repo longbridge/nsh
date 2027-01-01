@@ -1,0 +1,5 @@
+{
+  "name": "fetch-file-parts",
+  "id": "com.longbridge.nsh.fetchfileparts",
+  "capabilities": { "fs": { "read": ["${dataDir}"] }, "network": { "hosts": ["127.0.0.1"] } }
+}

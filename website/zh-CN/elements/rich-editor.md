@@ -140,7 +140,7 @@ import { InputAccessoryView } from "nsh/mobile";
 <RichEditor editor={editor} autoCorrect autoCapitalize="sentences" />
 ```
 
-打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。被更正的单词保留原有格式：粗体单词仍是粗体。代码块中的文本总是按原样输入。
+打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。被更正的单词保留原有格式：粗体单词仍是粗体。代码块中的文本总是按原样输入。在 iOS 上，如果键盘对正在输入的单词有更正，用户触碰别处时会先更正，与 `Input` 一样，所以发送按钮或菜单项读到的是更正后的文本。[建议](#链接字数统计与建议)列表打开时，单词保持原样，按下哪一行就选中哪一行。
 
 ### 气泡菜单
 

@@ -9,7 +9,7 @@
 //! the task reads as its `HTTPBodyStream` (sent chunked).
 
 use std::{
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -18,16 +18,18 @@ use std::{
     time::Duration,
 };
 
+use nsh_core::pieces::Pieces;
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
 use nsh_platform_apple::{
+    body_stream::body_stream,
     head_deadline::{self, HeadDeadline, TIMED_OUT},
     http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly},
     shared_data::shared_data,
 };
 use objc2::{
-    AnyThread, DefinedClass, define_class, msg_send,
+    AnyThread, DefinedClass, Message, define_class, msg_send,
     rc::Retained,
     runtime::{NSObject, ProtocolObject},
 };
@@ -83,6 +85,8 @@ struct Reporting {
     events: FetchEvents,
     keep: Keep,
     head: Option<HeadDeadline>,
+    /// The body when it is still in a file: a task may ask for it again.
+    pieces: Option<Pieces>,
 }
 
 type Tasks = Mutex<FxHashMap<TaskKey, Reporting>>;
@@ -108,7 +112,10 @@ fn cache_policy(cache: HttpCache) -> NSURLRequestCachePolicy {
 /// Reports `event` for the task (dropped when the task is not known: it
 /// was cancelled or already completed).
 fn report(session: u32, task: &NSURLSessionTask, event: FetchEvent) {
-    let key = (session, task.taskIdentifier());
+    report_of((session, task.taskIdentifier()), event);
+}
+
+fn report_of(key: TaskKey, event: FetchEvent) {
     let mut tasks = tasks().lock().expect("tasks");
     let done = matches!(event, FetchEvent::End | FetchEvent::Failed(_));
     if let Some(task) = tasks.get_mut(&key) {
@@ -326,11 +333,19 @@ impl UrlSessionNetwork {
                 &NSString::from_str("Content-Type"),
             );
         }
-        let mut writer = None;
+        let (mut writer, mut pieces) = (None, None);
         match &request.body {
             HttpBody::Empty => {}
             HttpBody::Bytes(bytes) => ns.setHTTPBody(Some(&NSData::with_bytes(bytes))),
             HttpBody::Shared(bytes) => ns.setHTTPBody(Some(&shared_data(bytes.clone()))),
+            // The delegate gives the stream they are sent from.
+            HttpBody::Pieces(parts) => {
+                ns.setValue_forHTTPHeaderField(
+                    Some(&NSString::from_str(&parts.len().to_string())),
+                    &NSString::from_str("Content-Length"),
+                );
+                pieces = Some(parts.clone());
+            }
             HttpBody::Stream => {
                 let (mut input, mut output) = (None, None);
                 NSStream::getBoundStreamsWithBufferSize_inputStream_outputStream(
@@ -351,7 +366,10 @@ impl UrlSessionNetwork {
             true => &sessions.follow,
             false => &sessions.manual,
         };
-        let task = session.session.dataTaskWithRequest(&ns);
+        let task = match &pieces {
+            Some(_) => Retained::into_super(session.session.uploadTaskWithStreamedRequest(&ns)),
+            None => session.session.dataTaskWithRequest(&ns),
+        };
         let key = (session.number, task.taskIdentifier());
         let store = request.cache != HttpCache::NoStore;
         let keep = (sessions.memory_only).keep(&request.method, &request.headers, store, cookies);
@@ -367,7 +385,15 @@ impl UrlSessionNetwork {
             HEAD_LIMIT,
         ));
         // Registered before the task starts: the delegate may report at once.
-        (tasks().lock().expect("tasks")).insert(key, Reporting { events, keep, head });
+        (tasks().lock().expect("tasks")).insert(
+            key,
+            Reporting {
+                events,
+                keep,
+                head,
+                pieces,
+            },
+        );
         let body = writer.map(|(output, events)| {
             let (tx, rx) = channel::<Option<Vec<u8>>>();
             let output = Output(output);
@@ -523,12 +549,20 @@ define_class!(
         fn need_new_body_stream(
             &self,
             _session: &NSURLSession,
-            _task: &NSURLSessionTask,
+            task: &NSURLSessionTask,
             completion: &block2::DynBlock<dyn Fn(*mut NSInputStream)>,
         ) {
-            // A streamed body cannot be sent again (after an authentication
-            // challenge or a 307 / 308): the task fails.
-            completion.call((std::ptr::null_mut(),));
+            let key = (self.ivars().session, task.taskIdentifier());
+            let pieces = (tasks().lock().expect("tasks").get(&key)).and_then(|t| t.pieces.clone());
+            let stream = pieces.and_then(|pieces| {
+                let failed = move |why| report_of(key, FetchEvent::Failed(why));
+                body_stream(task.retain(), pieces, failed)
+            });
+            // Another streamed body cannot be sent again (after an
+            // authentication challenge or a 307 / 308): the task fails.
+            completion.call((stream
+                .as_deref()
+                .map_or(std::ptr::null_mut(), |s| ptr::from_ref(s).cast_mut()),));
         }
 
         #[unsafe(method(URLSession:task:didCompleteWithError:))]
