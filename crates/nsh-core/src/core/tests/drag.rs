@@ -576,6 +576,41 @@ fn a_drag_of_a_closed_dialog_asks_nothing_in_the_next_one() {
 }
 
 #[test]
+fn a_destination_that_listens_by_another_name_is_asked_as_it_comes_in() {
+    use PointerType::Mouse;
+    let mut c = board();
+    // As a Rust component whose view's root is another component: the
+    // listeners given to that one are its alias's.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 12,
+                tag: Tag::View,
+            },
+            style_op(12, &[("height", StyleValue::Number(100.0))]),
+        ],
+    );
+    c.alias(90, 12).unwrap();
+    apply(&mut c, listen(90, &DESTINATION));
+    send(&mut c, TouchPhase::Start, Mouse, 10.0);
+    send(&mut c, TouchPhase::Move, Mouse, 60.0);
+    assert_eq!(c.drag.takes(90), None);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 12,
+            before: None,
+        }],
+    );
+    c.commit();
+    let session = c.drag.session().unwrap();
+    c.drag_tick(session);
+    assert_eq!(c.drag.takes(90), Some(true));
+}
+
+#[test]
 fn a_popup_of_the_dialog_a_drag_is_in_is_asked_before_it_shows() {
     use PointerType::Mouse;
     // The dialog the popup goes in, or the surface beside it.

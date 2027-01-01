@@ -229,8 +229,9 @@ struct Drag {
     /// takes the value (`None`: its JS function has not answered yet).
     answers: FxHashMap<NodeId, (u32, Option<bool>)>,
     /// The destinations that were out of the tree when it was their turn to
-    /// be asked: asked once they are put in it ([`Core::drag_inserted`]).
-    out: FxHashSet<NodeId>,
+    /// be asked: asked once they are put in it ([`Core::drag_inserted`]). By
+    /// node, as the id that listens may be another name of it.
+    out: FxHashMap<Key, NodeId>,
     /// Askings so far: an answer to one asked again since is dropped.
     asked: u32,
     /// The scroll views and lists of the tree, and how many nodes the tree
@@ -368,7 +369,7 @@ impl<M: TextEngine> Core<M> {
             pointer: at,
             over: None,
             answers: FxHashMap::default(),
-            out: FxHashSet::default(),
+            out: FxHashMap::default(),
             asked: 0,
             scrollers: Vec::new(),
             listed_at: Cell::new(usize::MAX),
@@ -630,7 +631,9 @@ impl<M: TextEngine> Core<M> {
         };
         drag.asked += 1;
         let Some(root_view) = root_view else {
-            drag.out.insert(id);
+            if let Some(key) = key {
+                drag.out.insert(key, id);
+            }
             drag.answers.insert(id, (drag.asked, None));
             return;
         };
@@ -746,8 +749,10 @@ impl<M: TextEngine> Core<M> {
         let mut left = vec![child];
         while let Some(key) = left.pop() {
             let n = &self.nodes[key as usize];
-            if n.events.contains(EventKind::Drop) && drag.out.remove(&n.id) {
-                drag.answers.remove(&n.id);
+            if n.events.contains(EventKind::Drop)
+                && let Some(id) = drag.out.remove(&key)
+            {
+                drag.answers.remove(&id);
             }
             left.extend_from_slice(&n.children);
         }
@@ -1030,9 +1035,12 @@ impl<M: TextEngine> Core<M> {
             self.drag.targets.insert(id);
         } else {
             self.drag.targets.remove(&id);
+            let key = self.key(id);
             if let Some(drag) = self.drag.active.as_mut() {
                 drag.answers.remove(&id);
-                drag.out.remove(&id);
+                if let Ok(key) = key {
+                    drag.out.remove(&key);
+                }
             }
         }
         // JS makes a page before it puts it in the tree: its destinations are
@@ -1056,12 +1064,15 @@ impl<M: TextEngine> Core<M> {
         if self.drag.pending.as_ref().is_some_and(|p| p.source == id) {
             self.drag.pending = None;
         }
+        let key = self.key(id);
         let Some(drag) = self.drag.active.as_mut() else {
             return;
         };
+        if let Ok(key) = key {
+            drag.out.remove(&key);
+        }
         if target {
             drag.answers.remove(&id);
-            drag.out.remove(&id);
             if drag.over.is_some_and(|(o, _)| o == id) {
                 drag.over = None;
             }
