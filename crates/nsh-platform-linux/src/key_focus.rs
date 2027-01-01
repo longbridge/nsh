@@ -653,20 +653,29 @@ fn keeps_focus(view: &NshView) -> bool {
     })
 }
 
-/// Whether neither `view` nor a view around it is disabled or hidden: the
-/// focus a press gives it would be taken back as the batch ends.
+/// Whether a press may give `view` the focus: it has an area and neither it
+/// nor a view around it is disabled or hidden, or the focus would be taken
+/// back as the batch ends ([`keeps_focus`]).
 pub(crate) fn may_focus(view: &NshView) -> bool {
-    std::iter::successors(Some(view.clone()), NshView::parent_view)
-        .all(|view| !skips_subtree(&view))
+    has_area(view)
+        && std::iter::successors(Some(view.clone()), NshView::parent_view)
+            .all(|view| !skips_subtree(&view))
 }
 
-/// Whether the focus of `view`'s window is a text selection's, not a stop's
-/// or a field's: it ends as the focus leaves it.
-pub(crate) fn in_selection(view: &NshView) -> bool {
-    view.root()
+/// A press starts on the text to select `hit`, in no stop: the stop that has
+/// the focus gives it up, as to a selectable `GtkLabel`, and the selection
+/// takes it once there is one. A field keeps it.
+pub(crate) fn leave_for_text(hit: &NshView) {
+    let Some(focus) = hit
+        .root()
         .and_then(|root| root.focus())
         .and_downcast::<NshView>()
-        .is_some_and(|focus| focus.state().states & state::FOCUSED == 0)
+    else {
+        return;
+    };
+    if focus.state().states & state::FOCUSED != 0 {
+        blur(&focus);
+    }
 }
 
 /// `focus()` on a view that is not an input: the focus moves to it as Tab
@@ -3086,6 +3095,156 @@ mod tests {
             assert!(first.is_focus());
             blur(&first);
             assert!(!first.is_focus());
+            window.destroy();
+        });
+    }
+
+    /// A press gives the focus to the stop it is on, as GTK's buttons and
+    /// scales take it, and one on no stop leaves it where it is, as a press
+    /// on a window's blank space, a label or an insensitive widget does.
+    #[test]
+    #[cfg(feature = "dev")]
+    fn a_press_focuses_the_stop_it_is_on_and_leaves_the_focus_otherwise() {
+        use crate::input::{Simulated, simulate};
+        run(|| {
+            let surface = surface();
+            // Stops (2, 4), a plain view (3), a disabled control (5), and a
+            // control (7) in a disabled region (6); blank space beside them.
+            views(&surface);
+            let mut press = EventMask::default();
+            press.set(EventKind::Press, true);
+            let mut items = Vec::new();
+            for (id, parent, y) in [(5, ROOT_ID, 120.0), (6, ROOT_ID, 160.0), (7, 6, 0.0)] {
+                items.extend([
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, y, 100.0, 30.0),
+                    },
+                ]);
+                if id != 6 {
+                    items.push(MountItem::Events { id, events: press });
+                }
+            }
+            apply(&surface, &items);
+            for id in [5, 6] {
+                props(&surface, id, |props| {
+                    props.accessibility.state.disabled = true;
+                });
+            }
+            let window = show(&surface);
+            let (first, last) = (view(&surface, 2), view(&surface, 4));
+            // The press picks by what GTK has allocated.
+            assert!(wait_until(|| first.is_mapped() && last.width() > 0));
+            let click = |x: f32, y: f32| {
+                simulate(&surface, Simulated::Down(x, y));
+                simulate(&surface, Simulated::Up(x, y));
+            };
+            click(10.0, 10.0);
+            assert!(first.is_focus(), "a button takes the focus");
+            click(10.0, 90.0);
+            assert!(last.is_focus(), "and so does the next one");
+            for (x, y, on) in [
+                (10.0, 50.0, "a plain view"),
+                (10.0, 130.0, "a disabled control"),
+                (10.0, 170.0, "a control in a disabled region"),
+                (150.0, 90.0, "blank space"),
+            ] {
+                click(x, y);
+                assert!(last.is_focus(), "a press on {on} moved the focus");
+                assert_ne!(last.state().states & state::FOCUSED, 0, "{on}");
+            }
+            window.destroy();
+        });
+    }
+
+    /// A press on no stop leaves a field editing, and one on a stop takes the
+    /// focus from it. A field in an overlay stops editing when the press is
+    /// beside the overlay, which usually closes with it.
+    #[test]
+    #[cfg(feature = "dev")]
+    fn a_press_ends_the_editing_of_a_field_only_on_a_stop_or_beside_its_overlay() {
+        use crate::input::{Simulated, simulate};
+        run(|| {
+            let surface = surface();
+            let mut press = EventMask::default();
+            press.set(EventKind::Press, true);
+            // A field (2), a button (3), a disabled one (4), and an overlay
+            // (5) with a field (6) in it; blank space beside them.
+            let mut items = Vec::new();
+            for (id, parent, kind, y, height) in [
+                (2, ROOT_ID, ViewKind::Input, 0.0, 30.0),
+                (3, ROOT_ID, ViewKind::View, 40.0, 30.0),
+                (4, ROOT_ID, ViewKind::View, 80.0, 30.0),
+                (5, ROOT_ID, ViewKind::View, 120.0, 80.0),
+                (6, 5, ViewKind::Input, 0.0, 30.0),
+            ] {
+                items.extend([
+                    MountItem::Create { id, kind },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, y, 100.0, height),
+                    },
+                ]);
+                if kind == ViewKind::Input {
+                    items.push(MountItem::Input {
+                        id,
+                        config: Box::default(),
+                    });
+                }
+            }
+            items.extend([3, 4].map(|id| MountItem::Events { id, events: press }));
+            apply(&surface, &items);
+            props(&surface, 4, |props| {
+                props.accessibility.state.disabled = true;
+            });
+            props(&surface, 5, |props| {
+                props.tab_after = Some(nsh_core::TabAfter::View(3));
+            });
+            let window = show(&surface);
+            let (field, button) = (view(&surface, 2), view(&surface, 3));
+            let inner = view(&surface, 6);
+            // The press picks by what GTK has allocated.
+            assert!(wait_until(|| field.is_mapped()
+                && inner.is_mapped()
+                && button.width() > 0));
+            let click = |x: f32, y: f32| {
+                simulate(&surface, Simulated::Down(x, y));
+                simulate(&surface, Simulated::Up(x, y));
+            };
+            let editing = |field: &NshView| {
+                GtkWindowExt::focus(&window).is_some_and(|f| f.is_ancestor(field))
+            };
+            crate::text_input::focus(&field);
+            assert!(editing(&field));
+            for (x, y, on) in [
+                (10.0, 90.0, "a disabled control"),
+                (150.0, 90.0, "blank space"),
+            ] {
+                click(x, y);
+                assert!(editing(&field), "a press on {on} ended the editing");
+            }
+            click(10.0, 50.0);
+            assert!(button.is_focus(), "a button takes the focus");
+
+            crate::text_input::focus(&inner);
+            click(10.0, 180.0);
+            assert!(editing(&inner), "a press in the overlay ended the editing");
+            click(150.0, 90.0);
+            assert!(!editing(&inner), "a press beside the overlay");
             window.destroy();
         });
     }
