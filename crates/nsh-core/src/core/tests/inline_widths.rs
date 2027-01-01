@@ -783,7 +783,6 @@ fn a_label_between_auto_margins_sizes_the_text() {
     }
 }
 
-/// A label that grows while the box around its text does is cut by what a view
 /// A view that changes together with the maximum and the padding of its text is
 /// cut by what these leave it now, also where the one beside it needs more.
 #[test]
@@ -836,6 +835,7 @@ fn a_view_that_changes_with_its_text_takes_the_room_there_is() {
     }
 }
 
+/// A label that grows while the box around its text does is cut by what a view
 /// beside the text leaves it, not by all of that box.
 #[test]
 fn a_label_that_grows_with_its_box_leaves_room_beside_it() {

@@ -1189,7 +1189,7 @@ impl<M: TextEngine> Core<M> {
         {
             return None;
         }
-        let max = self.content_limit(layout);
+        let max = self.content_limit_in::<true>(layout);
         // Up to the pixel its box may end on.
         max.is_finite()
             .then(|| ceil_to_pixel(Points(max), self.measure_cache.pixel_ratio()).0)
@@ -1351,7 +1351,13 @@ impl<M: TextEngine> Core<M> {
     /// the box it is laid out in: a width in points or its maximum, infinite
     /// without either.
     fn content_limit(&self, layout: LayoutId) -> f32 {
-        use taffy::MaybeResolve as _;
+        self.content_limit_in::<false>(layout)
+    }
+
+    /// [`Self::content_limit`], with the padding and border the style has now
+    /// if `RESTYLED`: before the text is laid out with them.
+    fn content_limit_in<const RESTYLED: bool>(&self, layout: LayoutId) -> f32 {
+        use taffy::{MaybeResolve as _, ResolveOrZero as _};
         let style = self.layout.style(layout);
         let around = self.layout.parent(layout).map(|parent| {
             let laid = self.layout.unrounded_layout(parent);
@@ -1364,8 +1370,16 @@ impl<M: TextEngine> Core<M> {
         let max: Option<f32> = style.max_size.width.maybe_resolve(around, |_, _| 0.0);
         let max = max.map_or(f32::INFINITY, |max| match style.box_sizing {
             taffy::BoxSizing::BorderBox => {
-                let laid = self.layout.unrounded_layout(layout);
-                let inset = laid.padding.horizontal_axis_sum() + laid.border.horizontal_axis_sum();
+                let (padding, border) = if RESTYLED {
+                    (
+                        style.padding.resolve_or_zero(around, |_, _| 0.0),
+                        style.border.resolve_or_zero(around, |_, _| 0.0),
+                    )
+                } else {
+                    let laid = self.layout.unrounded_layout(layout);
+                    (laid.padding, laid.border)
+                };
+                let inset = padding.horizontal_axis_sum() + border.horizontal_axis_sum();
                 (max - inset).max(0.0)
             }
             taffy::BoxSizing::ContentBox => max,
