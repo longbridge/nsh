@@ -1714,13 +1714,15 @@ impl<'a, 'input> References<'a, 'input> {
     #[inline(always)]
     fn read_own(&mut self, node: Node<'a, 'input>, tag: &str, mut element: Element) -> Element {
         let start = self.value_links.len();
-        let length = self.read_values(node, None);
         if self.has_markers {
+            let length = self.read_values::<true>(node, None);
             element.vertices = vertex_bound(tag, length);
             self.most_vertices = self.most_vertices.max(element.vertices);
             if element.vertices == 0 {
                 self.svgs += u32::from(tag == "svg");
             }
+        } else {
+            self.read_values::<false>(node, None);
         }
         element.values = Span::since(start, &self.value_links);
         element
@@ -1754,15 +1756,23 @@ impl<'a, 'input> References<'a, 'input> {
     /// value counts, but a child inherits the one usvg keeps, which goes into
     /// `kept`: the first attribute, then the declarations of the
     /// first `style`, each in place of the one before unless that is important.
-    /// Returns the length of its path data or points.
+    /// If it is `MARKED`, as there are markers, this reads its radii too and returns the
+    /// length of its path data or points.
     #[inline(always)]
-    fn read_values(&mut self, node: Node<'a, 'input>, mut kept: Option<&mut Kept>) -> usize {
+    fn read_values<const MARKED: bool>(
+        &mut self,
+        node: Node<'a, 'input>,
+        mut kept: Option<&mut Kept>,
+    ) -> usize {
         let mut styled = false;
         let mut length = 0;
         for attribute in node.attributes() {
             let name = attribute.name();
             // No property has so short a name, and the first byte tells these.
             if let [first] | [first, _] = *name.as_bytes() {
+                if !MARKED {
+                    continue;
+                }
                 if first == b'r' {
                     if self.has_middle {
                         self.read_radius(attribute.value());
@@ -1774,23 +1784,26 @@ impl<'a, 'input> References<'a, 'input> {
                 }
                 continue;
             }
-            // As bytes, what a name is is found by its length.
-            let property = match name.as_bytes() {
-                b"points" => {
-                    length = length.max(attribute.value().len());
-                    continue;
-                }
-                b"style" => {
-                    styled = true;
-                    continue;
-                }
-                b"class" => {
+            // The first byte tells most others, as `width` and `transform`.
+            let property = match name.as_bytes().first() {
+                Some(b'c') if name == "class" => {
                     if self.has_styles {
                         self.read_class(node.id(), attribute.value());
                     }
                     continue;
                 }
-                _ => Property::of(name),
+                Some(b's') if name == "style" => {
+                    styled = true;
+                    continue;
+                }
+                Some(b'p') if MARKED && name == "points" => {
+                    length = length.max(attribute.value().len());
+                    continue;
+                }
+                Some(b'f') if name == "fill" => Some(Property::Fill),
+                Some(b's') if name == "stroke" => Some(Property::Stroke),
+                Some(b'c' | b'f' | b'm') => Property::of(name),
+                _ => None,
             };
             if let Some(property) = property {
                 // Most are a color, which names nothing.
@@ -1930,7 +1943,7 @@ impl<'a, 'input> References<'a, 'input> {
             let mut kept = Kept::default();
             // The values are of an ancestor, not of the element being read.
             let values = self.value_links.len();
-            self.read_values(top, Some(&mut kept));
+            self.read_values::<true>(top, Some(&mut kept));
             self.value_links.truncate(values);
             let place = if kept.iter().flatten().all(Value::is_none) {
                 1
