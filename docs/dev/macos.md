@@ -57,6 +57,8 @@ NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test nat
 NSH_USER_PRESSES_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # An overlay opening leaves the keyboard focus where it is (tests/native/overlay_open_focus.rs):
 NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# A panel attached to a hidden window shows only when the window does (tests/hidden_overlay.rs):
+cargo test -p nsh-platform-macos --test hidden_overlay
 # Tab goes through the links in a text, whose texts stay layers (tests/native/link_tab_stops.rs):
 NSH_LINK_TAB_STOPS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Popup focus, nested state reports, shared host windows and loss before gain (needs an active desktop):
@@ -646,9 +648,9 @@ Inputs draw their text, the text being edited and their placeholders in the inhe
 does: under `antialiased`, without the font smoothing AppKit's text drawing otherwise applies. A masked input's dots
 keep AppKit's smoothing while it is edited: AppKit edits it with a secure field editor of its own.
 
-A single-line password shown as plain text uses the shared field editor. While it edits that password,
-automatic spelling correction, smart quotes, smart dashes and text replacement are off. The next ordinary
-field gets the editor's previous settings back, even if that field has `autoCorrect` off.
+The single-line fields of a window share its field editor. While it edits a field with `autoCorrect` off, or a
+password shown as plain text, automatic spelling correction, smart quotes, smart dashes and text replacement are
+off. The next field with `autoCorrect` on gets the editor's previous settings back.
 
 The first input configuration selects the field, secure field or multiline view. If a command
 or a value needs an editor earlier, it gets a regular field. Changing kind transfers the text as
@@ -1174,6 +1176,12 @@ the old owner's loss first. If no observed window takes it, the next turn
 of the main queue settles the loss. Every `AppView` in a shared host window
 sees the same result (`tests/native/popup_focus_blur.rs`).
 
+When a panel takes focus while another window has the keyboard, it waits
+for its owner to become key. `popup::sync` gives the panel the keyboard
+once, so a later handoff back to the owner stays there. If the press
+that brought the owner forward reaches an input there after the handoff,
+`focus_enters` returns the keyboard to the owner.
+
 A mounted non-input view that is a focus stop participates in AppKit's key
 view loop alongside native text inputs (`input::is_key_stop`, from
 `ViewProps::focus_stop`): one listening to `onPress`, or any
@@ -1247,15 +1255,18 @@ closing it later returns to the view that opened the stack.
 
 A left press moves the keyboard focus to the innermost `focusable={true}` view
 under it (`input::down`, `explicitly_focusable`), as the other desktops'
-widgets are focused on a press. A press on a view that is not `focusable` leaves
-the focus where it is, except that a press outside a field that edits ends the
-editing (the root takes the focus) unless it starts a text selection, as on
-Windows and in browsers: a list's keys then reach the app, not the field. A
-press on a text to select takes the focus from a view (the root takes it), so
-the copy shortcut and the arrows act on the selection, and one outside a
-`ShortcutInput` ends its recording unless it is on a control. The root refuses
-AppKit's own first-responder move during any other press
-(`input::press_keeps_focus`), so `input::down` alone decides.
+widgets are focused on a press. A press on
+anything else (the page, a plain text, a disabled control, a control) leaves the
+focus on the view or link that has it: an `NSWindow` moves its first responder
+only to a view under the press that accepts it. A press on a text to select takes
+the focus from a view (the root takes it), as a selectable `NSTextField` does, so
+the copy shortcut and the arrows act on the selection. Where NSH differs from
+AppKit: a press outside a field that edits ends the editing (the root takes the
+focus) unless it starts a text selection, so a list's keys reach the app and Cmd+C
+copies around a chat's composer; one outside a `ShortcutInput` ends its recording
+unless it is on a control; and one in the strip of a hidden title bar takes the
+focus from a view. The root refuses AppKit's own first-responder move during any
+other press (`input::press_keeps_focus`), so `input::down` alone decides.
 
 Focused stops update the existing `focus:` interaction state and report
 `onFocus` / `onBlur`. On a stop that takes presses (`input::is_key_control`),

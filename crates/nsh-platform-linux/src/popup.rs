@@ -189,7 +189,12 @@ impl Popups {
 
     /// No longer waits for `root`'s window: the menus that did.
     fn forget(&self, root: &NshView) -> Vec<gtk::Popover> {
-        REFUSED.with_borrow_mut(|r| r.retain(|r| r.root.upgrade().is_some_and(|r| &r != root)));
+        // `try_with`: unmapping a window as the thread ends may run after
+        // `REFUSED` has been destroyed.
+        let _ = REFUSED.try_with(|r| {
+            r.borrow_mut()
+                .retain(|r| r.root.upgrade().is_some_and(|r| &r != root))
+        });
         let gone = self
             .waiting
             .borrow_mut()
@@ -306,12 +311,16 @@ pub(crate) fn mark_frame(root: &NshView, snapshot: &gtk::Snapshot) {
 
 /// The open popups of `root`'s overlays.
 fn popups_of(root: &NshView) -> Vec<Rc<Popup>> {
-    OPEN.with_borrow(|o| {
-        o.iter()
+    // `try_with`: `watch`'s unmap handler runs when a window is destroyed as
+    // the thread ends, after `OPEN` may already be gone.
+    OPEN.try_with(|o| {
+        o.borrow()
+            .iter()
             .filter(|p| p.root.upgrade().as_ref() == Some(root))
             .cloned()
             .collect()
     })
+    .unwrap_or_default()
 }
 
 /// Shows the popups of `root`'s overlays that do not show, its window hidden
@@ -1299,8 +1308,10 @@ fn press_beyond(surface: &Surface, window: &gtk::Window) {
 
 /// The root view in `window` of each open popup of `surface`, with its node.
 fn open_roots(surface: &Surface, window: &gtk::Window) -> Vec<(NodeId, NshView)> {
-    OPEN.with_borrow(|o| {
-        o.iter()
+    // The window loses the focus as it is destroyed, also while the thread ends.
+    OPEN.try_with(|o| {
+        o.borrow()
+            .iter()
             .filter(|p| p.surface == surface.key())
             .filter_map(|p| Some((p.root_id, p.root.upgrade()?)))
             .filter(|(_, root)| {
@@ -1310,6 +1321,7 @@ fn open_roots(surface: &Surface, window: &gtk::Window) -> Vec<(NodeId, NshView)>
             })
             .collect()
     })
+    .unwrap_or_default()
 }
 
 /// Watches the toplevel of `root` while popups are open: losing the focus is
