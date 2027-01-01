@@ -11808,6 +11808,14 @@ mod selection_layer_tests {
                 }
             }
             let root = self.surface.root.shown_layer().expect("the root's layer");
+            // AppKit puts a subview's layer in its superview's once they are
+            // in a window, which these are not. Until then each is flipped
+            // on its own, as the top of its tree.
+            let layer = self.view().shown_layer().expect("the text's layer");
+            if layer.superlayer().is_none() {
+                layer.setGeometryFlipped(false);
+                root.addSublayer(&layer);
+            }
             display(&root);
             let (w, _, bgra) = render_bgra_at(&root, Self::SCALE.into());
             let mut rows: Vec<&[[u8; 4]]> = bgra.as_chunks::<4>().0.chunks(w).collect();
@@ -11922,6 +11930,8 @@ mod selection_layer_tests {
                 };
                 let outside = (0..clipped.len()).find(|&i| !inside(i) && clipped[i][3] > 0);
                 assert_eq!(outside, None, "{shadow:?}, leaf {leaf}, clipped");
+                let glyphs = clipped.iter().any(|px| px[2] > 128);
+                assert!(glyphs, "{shadow:?}, leaf {leaf}, clipped");
                 tight.submit(vec![clip(false)]);
                 let wrong = difference(&tight.pixels(), &redrawn);
                 assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, clips no more");

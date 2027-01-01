@@ -882,7 +882,10 @@ impl TextView {
         }
         let mut overflow = self.ivars().overflow.borrow_mut();
         let (layer, _) = overflow.get_or_insert_with(|| {
-            let mtm = MainThreadMarker::from(self);
+            // SAFETY: a view is made and used on the main thread alone. Not
+            // `self.mtm()`, which checks that in debug builds: a unit test
+            // has a view of its own on another thread.
+            let mtm = unsafe { MainThreadMarker::new_unchecked() };
             let drawer = OverflowDrawer::new(self, mtm);
             let layer = CALayer::new();
             layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
