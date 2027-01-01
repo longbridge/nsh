@@ -231,6 +231,11 @@ export function newIds(count: number): number {
   return id;
 }
 
+/** The id the next node gets. */
+export function nextNode(): number {
+  return nextId;
+}
+
 function newId(): number {
   return newIds(1);
 }

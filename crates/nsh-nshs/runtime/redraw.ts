@@ -12,10 +12,10 @@
 // Only views and texts that hold no state are used again: no handler, `ref`,
 // transition or animated value, nor one whose props or children changed since
 // it was drawn, which is not what the host compares with.
-import { draw, queued } from "native:nsh";
+import { draw } from "native:nsh";
 import { Computation, collect, currentOwner } from "nsh-reactive";
 import type { Owner } from "nsh-reactive";
-import { Shown, ViewNode, link, refsGiven, unlink } from "nsh:dom";
+import { Shown, ViewNode, link, nextNode, refsGiven, unlink } from "nsh:dom";
 import { touchesFollowed } from "nsh:touch";
 
 /** What `draw` of the host did: the nodes cannot be used again. */
@@ -41,6 +41,18 @@ export function mayRedraw(place: Shown): boolean {
   return (root.tag === "view" || root.tag === "text") && root.handlers === null && root.kept === null;
 }
 
+/** What a component's render function gets: the function, the value, and
+ * whether the value (an array) is its arguments. */
+export interface RenderCall {
+  f: any;
+  value: any;
+  spread: boolean;
+}
+
+export function rendered({ f, value, spread }: RenderCall): any {
+  return spread ? f(value[0], value[1]) : f(value);
+}
+
 /** The nodes drawn for a value. */
 class Drawn {
   root: ViewNode;
@@ -61,22 +73,28 @@ export class Redraw {
     this.place = place;
   }
 
-  /** What `render` gives, in the views it gave before if they do. */
-  draw(render: () => any): any {
+  /** What `call` gives, in the views of the one before if they do. */
+  draw(call: RenderCall): any {
     const before = this.drawn;
     this.drawn = null;
     // (A touch on the views before ends when they go.)
-    if (this.chances <= 0 || touchesFollowed()) return render();
-    const from = queued();
+    if (this.chances <= 0 || touchesFollowed()) return rendered(call);
+    const first = nextNode();
     const refs = refsGiven();
     const made: Computation[] = [];
-    const root: any = collect<any>(made, render);
-    if (!(root instanceof ViewNode) || refs !== refsGiven() || !isOwn(made, currentOwner()) || !isPlain(root)) {
+    const outer = collect(made);
+    let root: any;
+    try {
+      root = rendered(call);
+    } finally {
+      collect(outer);
+    }
+    if (!(root instanceof ViewNode) || root.id < first || refs !== refsGiven() || !isOwn(made, currentOwner()) || !isPlain(root)) {
       this.chances -= HELD_TAKES;
       return root;
     }
     const old = before !== null && this.shows(before) && isAlike(root, before.root, before.root.id - root.id) ? before.root : null;
-    const done = draw(from, root.id, old === null ? 0 : old.id);
+    const done = draw(first, root.id, old === null ? 0 : old.id);
     if (done === HELD) {
       this.chances -= HELD_TAKES;
       return root;

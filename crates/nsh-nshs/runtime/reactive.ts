@@ -551,15 +551,12 @@ export function run(c: Computation): void {
 /** The computations made, while [`collect`] has them kept. */
 let collected: Computation[] | null = null;
 
-/** Runs `fn`, adding the computations made meanwhile to `into`. */
-export function collect<T>(into: Computation[], fn: () => T): T {
-  const outer = collected;
+/** Adds the computations made from now on to `into` (`null`: to none), in
+ * place of the list returned. */
+export function collect(into: Computation[] | null): Computation[] | null {
+  const before = collected;
   collected = into;
-  try {
-    return fn();
-  } finally {
-    collected = outer;
-  }
+  return before;
 }
 
 /** A computation owned by the current owner. */

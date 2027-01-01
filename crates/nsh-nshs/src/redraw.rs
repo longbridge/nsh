@@ -28,6 +28,9 @@ use crate::Shared;
 /// differ in many places are not worth comparing (as on nsh-js).
 const MAX_NODES: usize = 64;
 
+/// The most ops looked through for the first of a run.
+const MAX_OPS: usize = 16 * MAX_NODES;
+
 /// What [`Drawings::draw`] did, as the runtime reads it: the nodes cannot be
 /// used again.
 const HELD: f64 = 0.0;
@@ -275,10 +278,9 @@ impl Drawings {
         })
     }
 
-    /// What `ops` make, when that is one tree of nodes, `root` being its
-    /// root, that can be used again; and the first of their ids.
-    fn read(&mut self, ops: &[Op], root: NodeId) -> Option<(NodeId, Drawing)> {
-        let base = ops.iter().find_map(made_by)?.0;
+    /// What `ops` make, whose nodes begin at `base`, when that is one tree of
+    /// nodes, `root` being its root, that can be used again.
+    fn read(&mut self, ops: &[Op], base: NodeId, root: NodeId) -> Option<Drawing> {
         let mut steps = Vec::with_capacity(ops.len());
         let mut count = 0;
         // (A bit for each node that is in another one.)
@@ -339,13 +341,12 @@ impl Drawings {
         if all & !placed != 1 << place(root, base, count)? {
             return None;
         }
-        let drawing = Drawing {
+        Some(Drawing {
             steps: steps.into(),
             count: count as u32,
             left: count as u32,
             made: true,
-        };
-        Some((base, drawing))
+        })
     }
 
     /// The first id of the drawing node `id` is of.
@@ -354,25 +355,30 @@ impl Drawings {
         (id < base + 2 * drawing.count).then_some(*base)
     }
 
-    /// The ops from `from` on made node `root` and what is in it, for what
-    /// shows node `old` now (0: nothing that can be used again). See
+    /// The ops from the one that made node `first` on made node `root` and
+    /// what is in it, for what shows node `old` now (0: nothing that can be used again). See
     /// [`HELD`] and those after it.
-    fn draw(&mut self, ops: &mut Vec<Op>, from: usize, root: NodeId, old: NodeId) -> f64 {
+    fn draw(&mut self, ops: &mut Vec<Op>, first: NodeId, root: NodeId, old: NodeId) -> f64 {
         if self.layout_animated {
             return ANIMATED;
         }
-        if let Some(shown) = self.base_of(old)
-            && let Some(base) = ops[from..].iter().find_map(made_by).map(|(id, _)| id)
-            && root.wrapping_sub(base) == old - shown
+        let made = |op: &Op| made_by(op).is_some_and(|(id, _)| id == first);
+        let Some(back) = ops.iter().rev().take(MAX_OPS).position(made) else {
+            return HELD;
+        };
+        let from = ops.len() - 1 - back;
+        if old != 0
+            && let Some(shown) = self.base_of(old)
+            && root.wrapping_sub(first) == old - shown
             && self.drawn[&shown].made
-            && self.drawn[&shown].is_like(&ops[from..], base)
+            && self.drawn[&shown].is_like(&ops[from..], first)
         {
-            self.replace(ops, from, shown, base);
+            self.replace(ops, from, shown, first);
             return REUSED;
         }
-        match self.read(&ops[from..], root) {
-            Some((base, drawing)) => {
-                self.drawn.insert(base, drawing);
+        match self.read(&ops[from..], first, root) {
+            Some(drawing) => {
+                self.drawn.insert(first, drawing);
                 MADE
             }
             None => HELD,
@@ -493,12 +499,10 @@ impl Drawings {
 /// The functions of `native:nsh` that draw again.
 pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostModule {
     let s = shared.clone();
-    let module = module.func("queued", move || s.borrow().ops.len() as f64);
-    let s = shared.clone();
-    let module = module.func("draw", move |from: f64, root: f64, old: f64| {
+    let module = module.func("draw", move |first: f64, root: f64, old: f64| {
         let s = &mut *s.borrow_mut();
         let (root, old) = (root as NodeId, old as NodeId);
-        let done = s.drawings.draw(&mut s.ops, from as usize, root, old);
+        let done = s.drawings.draw(&mut s.ops, first as NodeId, root, old);
         if done == REUSED {
             // (Its objects are to be collected, as views taken out are.)
             s.removed += 1;

@@ -25,7 +25,8 @@ import {
 } from "native:nsh";
 import { AnimatedValue } from "nsh:animated";
 import { list } from "nsh:list";
-import { Redraw, mayRedraw } from "nsh:redraw";
+import { Redraw, mayRedraw, rendered } from "nsh:redraw";
+import type { RenderCall } from "nsh:redraw";
 import { Elements, Text, ViewNode, awaitReply, blobOf, crossed, element, followProps, inEventOf, insert, insertBefore, named, nodeOf, prop, remove, renderRows, replies, setTextsOf, spread, takesElement } from "nsh:dom";
 import {
   Cell,
@@ -99,14 +100,6 @@ export function componentAsync<R>(name: string, method: string, node: ViewNode, 
  * made each read). */
 export function hasProp(props: any, key: string): boolean {
   return Object.keys(props).includes(key);
-}
-
-/** What a component's render function gets: the function, the value, and
- * whether the value (an array) is its arguments. */
-interface RenderCall {
-  f: any;
-  value: any;
-  spread: boolean;
 }
 
 /** What was rendered for a prop and key, in a holder the core places. */
@@ -334,26 +327,30 @@ class ComponentHost {
   }
 }
 
+/** The call whose result a holder shows, and what shows the next one's
+ * (made for the second, if at all). */
+class Shows extends Cell<RenderCall> {
+  redraw: Redraw | null = null;
+}
+
 /** Shows `f(value)` in `holder`; the function returned shows another. */
 function renderedEach(holder: ViewNode, f: any, value: any, spread: boolean): (f: any, value: any, spread: boolean) => void {
-  const shown = new Cell<RenderCall>({ f, value, spread }, null, true);
-  // (Made for the second value, if at all.)
-  let redraw: Redraw | null = null;
+  const shown = new Shows({ f, value, spread }, null, true);
   const place = insert(
     holder,
     memo<any>(
       (): any => {
         track(shown);
-        const { f, value, spread } = shown.value;
-        const draw = (): any => (spread ? f(value[0], value[1]) : f(value));
-        return untracked<any>(redraw === null ? draw : (): any => redraw!.draw(draw));
+        const call = shown.value;
+        const redraw = shown.redraw;
+        return untracked<any>((): any => (redraw === null ? rendered(call) : redraw.draw(call)));
       },
       null,
       true,
     ),
   );
   return (f: any, value: any, spread: boolean): void => {
-    if (redraw === null && mayRedraw(place)) redraw = new Redraw(place);
+    if (shown.redraw === null && mayRedraw(place)) shown.redraw = new Redraw(place);
     write<RenderCall>(shown, { f, value, spread });
   };
 }
