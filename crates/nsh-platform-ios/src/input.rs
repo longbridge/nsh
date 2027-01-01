@@ -4088,13 +4088,13 @@ define_class!(
         #[unsafe(method(touchesEnded:withEvent:))]
         fn touches_ended(&self, _touches: &NSSet<UITouch>, _event: &UIEvent) {
             self.make();
+            self.fail();
         }
 
         /// A held finger that opens a menu, say: the next touch makes it.
         #[unsafe(method(touchesCancelled:withEvent:))]
         fn touches_cancelled(&self, _touches: &NSSet<UITouch>, _event: &UIEvent) {
-            // SAFETY: `setState:` is the subclass API of UIGestureRecognizer.
-            let _: () = unsafe { msg_send![self, setState: UIGestureRecognizerState::Failed] };
+            self.fail();
         }
 
         #[unsafe(method(canBePreventedByGestureRecognizer:))]
@@ -4113,7 +4113,11 @@ impl PendingCorrection {
         if let Some(last) = Self::of(&window) {
             window.removeGestureRecognizer(&last);
         }
-        let this = Self::alloc(sink.mtm()).set_ivars(PendingCorrectionIvars {
+        window.addGestureRecognizer(&Self::new(sink, sink.mtm()));
+    }
+
+    fn new(sink: &UIView, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PendingCorrectionIvars {
             sink: Weak::new(sink),
             text: text_of(sink),
         });
@@ -4122,7 +4126,7 @@ impl PendingCorrection {
             msg_send![super(this), initWithTarget: Option::<&NSObject>::None, action: Option::<Sel>::None]
         };
         this.setDelaysTouchesEnded(false);
-        window.addGestureRecognizer(&this);
+        this
     }
 
     /// The one that waits in `window`.
@@ -4135,24 +4139,36 @@ impl PendingCorrection {
     /// that the caret moves. It hears so only for a correction it still has: it
     /// takes milliseconds, and a Korean keyboard, which corrects nothing, would
     /// end the syllable being typed.
+    ///
+    /// A press while the sink's editor has a list open is the list's: the
+    /// correction waits for the next one.
     fn make(&self) {
         let ivars = self.ivars();
-        if let Some(sink) = ivars.sink.load()
-            && still_corrects(&sink, ivars.text.as_deref())
-        {
-            // SAFETY: UITextField and UITextView adopt UITextInput, whose
-            // `inputDelegate` is the keyboard's (nil without the focus).
-            unsafe {
-                let keyboard: Option<Retained<AnyObject>> = msg_send![&sink, inputDelegate];
-                if let Some(keyboard) = keyboard {
-                    let _: () = msg_send![&keyboard, selectionWillChange: &*sink];
-                    let _: () = msg_send![&keyboard, selectionDidChange: &*sink];
+        if let Some(sink) = ivars.sink.load() {
+            if ivars_of(&sink).is_some_and(|sink| !sink.correct_on_press.get()) {
+                return;
+            }
+            if still_corrects(&sink, ivars.text.as_deref()) {
+                // SAFETY: UITextField and UITextView adopt UITextInput, whose
+                // `inputDelegate` is the keyboard's (nil without the focus).
+                unsafe {
+                    let keyboard: Option<Retained<AnyObject>> = msg_send![&sink, inputDelegate];
+                    if let Some(keyboard) = keyboard {
+                        let _: () = msg_send![&keyboard, selectionWillChange: &*sink];
+                        let _: () = msg_send![&keyboard, selectionDidChange: &*sink];
+                    }
                 }
             }
         }
         if let Some(window) = self.view() {
             window.removeGestureRecognizer(self);
         }
+    }
+
+    /// Is done with this touch, and ready for the next one.
+    fn fail(&self) {
+        // SAFETY: `setState:` is the subclass API of UIGestureRecognizer.
+        let _: () = unsafe { msg_send![self, setState: UIGestureRecognizerState::Failed] };
     }
 }
 
@@ -4167,13 +4183,11 @@ pub(crate) fn correct_before_press(view: &UIView) {
     }
 }
 
-/// Whether a touch may make the correction the keyboard had for `text` in
-/// `sink`: the text is still the same, no input method composes in it (one may
-/// convert a word that stands there), and its editor lets it.
+/// Whether the keyboard may still have the correction it had for `text` in
+/// `sink`: the text is the same, and no input method composes in it (one may
+/// convert a word that stands there).
 fn still_corrects(sink: &UIView, text: Option<&NSString>) -> bool {
-    ivars_of(sink).is_some_and(|ivars| ivars.correct_on_press.get())
-        && marked_text(sink).is_none()
-        && text_of(sink).as_deref() == text
+    marked_text(sink).is_none() && text_of(sink).as_deref() == text
 }
 
 /// Whether an input gives no rect for its text: a sink, unless an input
@@ -4314,7 +4328,7 @@ mod tests {
 
     /// A touch makes only the correction of the text a sink still holds: a
     /// Korean syllable typed since, for which UIKit has none, is left to be
-    /// typed on. It makes none while the sink's editor has a list open.
+    /// typed on.
     #[test]
     fn a_touch_makes_only_the_correction_of_the_text_a_sink_holds() {
         // SAFETY: the views are made, used and dropped on this thread alone,
@@ -4330,9 +4344,22 @@ mod tests {
             };
             assert!(corrects("recieve"));
             assert!(!corrects("receive 하"));
-            let ivars = ivars_of(view).expect("an input view");
-            ivars.correct_on_press.set(false);
-            assert!(!corrects("recieve"));
+        }
+    }
+
+    /// A press while the sink's editor has a list open makes no correction and
+    /// leaves it to the next one.
+    #[test]
+    fn a_correction_waits_for_an_open_list() {
+        // SAFETY: as in the test above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (sink, window) = (Area::new(mtm), UIView::new(mtm));
+        let correction = PendingCorrection::new(&sink, mtm);
+        window.addGestureRecognizer(&correction);
+        for (list, waits) in [(true, true), (true, true), (false, false)] {
+            sink.ivars().correct_on_press.set(!list);
+            correction.make();
+            assert_eq!(correction.view().is_some(), waits, "a list is open: {list}");
         }
     }
 
