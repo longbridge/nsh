@@ -221,6 +221,10 @@ With `autoCorrect` the keyboard corrects what is typed as it does in an `Input`,
 suggestions; a word it replaces is replaced in the document. `autoCapitalize` takes `"none"`, `"sentences"`, `"words"`
 or `"characters"`; with `"sentences"` a soft keyboard starts each sentence and each new block with a capital. A word
 the keyboard corrects keeps its formatting: a bold word stays bold. Text in a code block is always typed as it is.
+On iOS a touch elsewhere first corrects the word the keyboard has a correction for, as it does beside an `Input`, so a
+Send button or an item of a menu reads the corrected text. While the list of a
+[suggestion](#links-character-counts-and-suggestions) is open the word stays as typed, so a press on a row picks that
+row.
 
 ### Bubble menu
 

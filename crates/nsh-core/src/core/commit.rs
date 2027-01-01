@@ -752,6 +752,7 @@ impl<M: TextEngine> Core<M> {
             // (`Access::media_url`), as an `<Image>` does.
             if let Command::Desktop(desktop) = &mut command {
                 self.check_menu_icons(desktop);
+                self.give_quit_shortcut(desktop);
                 if id == crate::ROOT_ID {
                     self.remember_app_menu(desktop);
                 }

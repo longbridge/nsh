@@ -8971,9 +8971,13 @@ mount(() => (
     /// one turn takes, as the app is busy when they come.
     fn act(&mut self, steps: &str) {
         let (sent, busy) = std::sync::mpsc::channel::<()>();
-        self.engine.control().flush(move |_| {
+        let control = self.engine.control();
+        control.advance_clock(Duration::ZERO, move || {
             let _ = busy.recv();
         });
+        // Takes all the steps in one turn. The engine's own loop ends a turn
+        // after a frame, and on a busy machine one step takes longer.
+        control.flush(|_| {});
         for step in steps.split('+') {
             match step {
                 "answer" => self.event(self.button("Answer"), EventKind::Press),
