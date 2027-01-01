@@ -1853,7 +1853,7 @@ opt-level = \"s\"
     /// [`Self::app_sets`] of a Rust app's native runner: whole for
     /// development, and [`app_part_fns`] with the feature
     /// [`APP_PARTS_FEATURE`], which a release build turns on
-    /// ([`Self::leaves_components_out`]).
+    /// ([`Self::app_parts_args`]).
     fn rust_app_sets(&self, cfg: &str, crates: &PartedCrates<'_>) -> String {
         let feature = format!("feature = {APP_PARTS_FEATURE:?}");
         self.app_sets(&format!("{cfg}#[cfg(not({feature}))]\n"))

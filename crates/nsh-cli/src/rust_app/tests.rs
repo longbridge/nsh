@@ -4043,6 +4043,7 @@ fn a_rust_app_s_release_runners_leave_out_the_components_of_its_crates() {
         assert!(manifest.contains("\napp-parts = []\n"), "{manifest}");
         assert_eq!(manifest.matches("[features]").count(), 1, "{manifest}");
         let main = format!("{}{}", read("main.rs"), read("lib.rs"));
+        assert!(app.has_app_parts(runner), "{runner}");
         let item = |cfg: &str, item: &str| {
             main.split_once(&format!("#[cfg({cfg})]\n{item}"))
                 .unwrap_or_else(|| panic!("no {item:?} under {cfg:?} in\n{main}"))
@@ -4257,85 +4258,104 @@ fn the_registry_s_methods_are_those_the_macro_splits_at() {
 fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-parts-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let app = app(&dir, &[("app-native", dir.join("native"))], None);
-    let write = |file: &str, text: &str| {
-        let file = app.workspace.join(file);
+    let app = app(&dir, &[("app-native", dir.clone())], None);
+    let write = |file: std::path::PathBuf, text: &str| {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
     };
-    std::fs::create_dir_all(dir.join("native/src")).unwrap();
-    std::fs::write(
-        dir.join("native/src/lib.rs"),
-        "#[native_module(\"app\")]\nfn native(registry: &mut Registry) {\n    registry.register::<App>();\n}\n",
-    )
-    .unwrap();
-    std::fs::write(dir.join("native/Cargo.toml"), "[package]\n").unwrap();
-    // A workspace of a runner and an engine, with no other package.
+    // A workspace of a runner, the app's crate and an engine, with no other
+    // package. The app's crate is the app's directory, which holds the
+    // workspace too, as `nsh init` makes it.
+    let ws = app.workspace.clone();
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n{rest}")
+    };
     write(
-        "Cargo.toml",
+        ws.join("Cargo.toml"),
         "[workspace]\nresolver = \"3\"\nmembers = [\"rust-macos\", \"engine\"]\n",
     );
     write(
-        "engine/Cargo.toml",
-        "[package]\nname = \"nsh-engine\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\njs-core = []\n",
+        ws.join("engine/Cargo.toml"),
+        &package("nsh-engine", "[features]\njs-core = []\nnshs = []\n"),
     );
-    write("engine/src/lib.rs", "");
-    write(
-        "rust-macos/src/main.rs",
-        "fn main() { print!(\"{}\", cfg!(feature = \"app-parts\")) }\n",
-    );
-    let runner = |features: &str| {
+    write(ws.join("engine/src/lib.rs"), "");
+    write(dir.join("src/lib.rs"), "");
+    let features = |features: &str| {
+        let engine = ws.join("engine");
         write(
-            "rust-macos/Cargo.toml",
-            &format!(
-                "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
-                 [features]\napp-parts = []\n\n[dependencies]\nnsh-engine = {{ path = \"../engine\", features = [{features}] }}\n",
-                app.bin("rust-macos")
+            dir.join("Cargo.toml"),
+            &package(
+                "app-native",
+                &format!(
+                    "[workspace]\n\n[dependencies]\n\
+                     nsh-engine = {{ path = {engine:?}, features = [{features}] }}\n"
+                ),
             ),
         );
     };
-    // How often it ran Cargo or looked for a build, and what it built.
-    let build_with = |extra: &[&str]| {
-        // Each as by a new `nsh`.
-        super::clear_session_builds();
-        let asked = std::cell::Cell::new(0);
-        let package = app.bin("rust-macos");
-        let build = super::Build {
-            workspace: &app.workspace,
-            package: &package,
-            triple: None,
-            release: true,
-            profile: None,
-            extra,
-            artifact: &format!("{package}{}", std::env::consts::EXE_SUFFIX),
-            what: "the runner",
-        };
-        let path = app
-            .build_release_runner("rust-macos", None, &build, || {
-                asked.set(asked.get() + 1);
-                Ok(super::cargo_command())
-            })
-            .unwrap();
-        let printed = std::process::Command::new(path).output().unwrap().stdout;
-        (asked.get(), String::from_utf8(printed).unwrap())
+    write(
+        ws.join("rust-macos/Cargo.toml"),
+        &package(
+            &app.bin("rust-macos"),
+            &format!(
+                "[features]\napp-parts = []\n\n[[bin]]\nname = \"runner\"\npath = \"main.rs\"\n\n\
+                 [dependencies]\napp-native = {{ path = '{}' }}\n",
+                dir.display()
+            ),
+        ),
+    );
+    let main = ws.join("rust-macos/main.rs");
+    write(main.clone(), "// __nsh_native_module_split\nfn main() {}\n");
+    let record = ws.join(".built/rust-macos-parts");
+    let args = || app.app_parts_args("rust-macos", &[] as &[&str], None);
+    let (without, whole): (&[&str], &[&str]) = (&["--features", "app-parts"], &[]);
+    // The next answer is the one kept, not Cargo's: the other one, put in
+    // its place, comes back.
+    let assert_kept = |other: &[&str]| {
+        let kept = std::fs::read_to_string(&record).unwrap();
+        let (_, from) = kept.split_once(' ').unwrap();
+        let planted = format!("{} {from}", !other.is_empty());
+        std::fs::write(&record, planted).unwrap();
+        assert_eq!(args(), other);
+        std::fs::write(&record, &kept).unwrap();
     };
-    let build = || build_with(&[]);
-    let (without, whole) = ("true".to_owned(), "false".to_owned());
-    runner("");
-    assert_eq!(build(), (1, without.clone()));
-    // Again: the build there is.
-    assert_eq!(build(), (1, without.clone()));
-    // The app's crates turn TSX on, and off again.
-    runner("\"js-core\"");
-    assert_eq!(build(), (2, whole.clone()));
-    assert_eq!(build(), (1, whole));
-    runner("");
-    assert_eq!(build(), (2, without.clone()));
-    // `cargo tree` has no `--bins`: whole when it cannot say, which is not
-    // kept as its answer.
-    assert_eq!(build_with(&["--bins"]).1, "false");
-    assert!(!app.workspace.join(".built/rust-macos-parts").exists());
-    assert_eq!(build(), (1, without));
+    features("");
+    assert_eq!(args(), without);
+    assert_kept(whole);
+    // Nor does a change to the app's code, or what a build writes in the
+    // app's directory.
+    write(dir.join("src/lib.rs"), "pub fn changed() {}\n");
+    write(dir.join("out/app"), "built");
+    assert_kept(whole);
+    // The app's crate turns TSX on, and off again.
+    for engine in ["\"js-core\"", "\"nshs\""] {
+        features(engine);
+        assert_eq!(args(), whole);
+        assert_kept(without);
+        features("");
+        assert_eq!(args(), without);
+    }
+    // Another version of a dependency may turn it on.
+    let lock = std::fs::read_to_string(ws.join("Cargo.lock")).unwrap();
+    std::fs::write(
+        &record,
+        std::fs::read_to_string(&record)
+            .unwrap()
+            .replace("true", "false"),
+    )
+    .unwrap();
+    write(ws.join("Cargo.lock"), &format!("{lock}\n"));
+    assert_eq!(args(), without);
+    // A manifest Cargo cannot read: whole, which is not kept as its answer.
+    let _ = std::fs::remove_file(&record);
+    features("no feature");
+    assert_eq!(args(), whole);
+    assert!(!record.exists());
+    // No set of the runner can go without.
+    features("");
+    write(main, "fn main() {}\n");
+    assert_eq!(args(), whole);
+    assert!(!record.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

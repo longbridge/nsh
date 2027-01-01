@@ -161,4 +161,4 @@ nothing looks one up by name. With the generated feature `app-parts`, `app_part_
 tokens). The list is a constant, so fat LTO drops the other parts with the components only they name. A set stays whole
 when it is not split, or when its function may read what it registered (`only_registers`: it names its registry other
 than in chains of the methods that register). So does every set of a runner that `cargo tree` says runs TSX
-(`nsh-engine` with `js-core` or `nshs`, `leaves_components_out`).
+(`nsh-engine` with `js-core` or `nshs`, `app_parts_args`).
