@@ -1540,6 +1540,14 @@ mod tests {
         assert_eq!(fmt("de-DE", 1.5e6, &compact), "1,5\u{a0}Mio.");
         assert_eq!(fmt("zh-CN", 12345.0, &compact), "1.2万");
         assert_eq!(fmt("ja-JP", 1.5e8, &compact), "1.5億");
+        assert_eq!(fmt("en-IN", 99999.0, &compact), "1L");
+        assert_eq!(fmt("en-IN", 2e6, &compact), "20L");
+        assert_eq!(fmt("en-IN", 1.5e7, &compact), "1.5Cr");
+        assert_eq!(fmt("en-IN", 2e12, &compact), "2LCr");
+        // Brazil's `2 bi` is a thousandth of Portugal's `2 Bi`.
+        assert_eq!(fmt("pt-BR", 2e9, &compact), "2\u{a0}bi");
+        assert_eq!(fmt("pt-PT", 2e9, &compact), "2\u{a0}mM");
+        assert_eq!(fmt("pt-PT", 2e12, &compact), "2\u{a0}Bi");
         let long = with(|f| {
             *f = compact.clone();
             f.notation = Notation::Compact { long: true };
@@ -1597,6 +1605,15 @@ mod tests {
             ("pt", 1e12, "1 trilhão"),
             ("pt-PT", 1e6, "1 milhão"),
             ("pt-PT", 1.2e6, "1,2 milhões"),
+            ("pt-PT", 1e9, "1 mil milhões"),
+            ("pt-PT", 1e12, "1 bilião"),
+            ("pt-PT", 2e12, "2 biliões"),
+            ("en-IN", 1.2e6, "12\u{202f}lakh"),
+            ("en-IN", 2e10, "2000\u{202f}crore"),
+            ("en-IN", 2e12, "2\u{202f}lakh\u{202f}crore"),
+            ("th", 1.5e3, "1.5 พัน"),
+            ("th", 2e4, "2 หมื่น"),
+            ("th", 2e6, "2 ล้าน"),
             ("en", 1e6, "1 million"),
         ] {
             assert_eq!(fmt(tag, x, &long), expected, "{tag} {x}");

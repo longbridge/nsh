@@ -3475,7 +3475,8 @@ fn direct_bytes<'a>(env: &JNIEnv<'_>, buffer: &'a JObject<'_>) -> &'a [u8] {
 
 /// Shader view `id`'s picture of `input` (0 content, 1 backdrop, 2 from,
 /// 3 to): `height` rows of `width` premultiplied RGBA pixels in `pixels`,
-/// `stride` bytes apart (null: none). Whether frames should come.
+/// `stride` bytes apart (null: not taken, too large for the GPU). Whether
+/// frames should come.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_shaderInput(
@@ -3500,8 +3501,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_shaderInput(
         height.max(0) as u32,
         stride.max(0) as u32,
     );
-    let picture =
-        crate::shader::picture_fits(bytes.len(), w, h, stride).then_some((bytes, w, h, stride));
+    // One not taken goes on with its size: the renderer refuses it and says why.
+    let picture = (pixels.is_null() || crate::shader::picture_fits(bytes.len(), w, h, stride))
+        .then_some((bytes, w, h, stride));
     let mut ui = host.ui.lock().expect("ui");
     ui.shaders.input(id as u32, input, picture);
     ui.shaders.wants_frame().into()
