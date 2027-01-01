@@ -5736,6 +5736,14 @@ pub(crate) enum DropTarget {
     Text(NshView),
 }
 
+impl DropTarget {
+    pub(crate) fn view(&self) -> &NshView {
+        match self {
+            DropTarget::Files(view) | DropTarget::Text(view) => view,
+        }
+    }
+}
+
 /// What takes a drag let go at `(x, y)` that has `files` (or links) or
 /// `text`, asked only where a view takes text: the closest listener to file
 /// drops under the pointer, else the closest one to text drops, within its

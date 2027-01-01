@@ -58,7 +58,7 @@ const WEB_URL: &str = "public.url";
 
 #[derive(Default)]
 pub(crate) struct State {
-    target: RefCell<Option<NshView>>,
+    target: RefCell<Option<DropTarget>>,
     metadata: RefCell<DragMetadata>,
     /// Where `target` last heard the drag is (`onFileDragOver`): AppKit
     /// repeats its updates while a drag rests.
@@ -142,9 +142,7 @@ fn destination_changed(surface: &Surface, id: nsh_core::NodeId, takes: Takes) {
             register_types(root.ns(), before, after);
         }
     }
-    if !takes.files {
-        invalidate(surface, id);
-    }
+    invalidate(surface, id, takes);
 }
 
 pub(crate) fn reset(surface: &Surface) {
@@ -354,6 +352,7 @@ fn over(surface: &Surface, x: f32, y: f32, mouse: impl FnOnce() -> Mouse) {
     let target = surface.file_drop.target.borrow();
     let Some(view) = target
         .as_ref()
+        .map(DropTarget::view)
         .filter(|view| view.state().events.contains(EventKind::FileDragOver))
     else {
         return;
@@ -368,18 +367,27 @@ fn over(surface: &Surface, x: f32, y: f32, mouse: impl FnOnce() -> Mouse) {
     }
 }
 
-fn set_target(surface: &Surface, target: Option<NshView>) {
+/// The drag is over `target` from now on. A view that takes its text hears
+/// where the drag is, if it listens to that, and then that it left, as a
+/// `RichEditor` shows where the text would go; not that files entered.
+fn set_target(surface: &Surface, target: Option<DropTarget>) {
     let mut current = surface.file_drop.target.borrow_mut();
-    if current.as_ref().map(NshView::id) == target.as_ref().map(NshView::id) {
+    let id = |target: &DropTarget| target.view().id();
+    if current.as_ref().map(id) == target.as_ref().map(id) {
         return;
     }
-    surface.file_drop.over.set(None);
+    let over = surface.file_drop.over.take().is_some();
     if let Some(previous) = current.take()
-        && previous.state().events.contains(EventKind::FileDragLeave)
+        && previous
+            .view()
+            .state()
+            .events
+            .contains(EventKind::FileDragLeave)
+        && (over || matches!(previous, DropTarget::Files(_)))
     {
-        surface.event(previous.id(), EventKind::FileDragLeave, EventPayload::None);
+        surface.event(id(&previous), EventKind::FileDragLeave, EventPayload::None);
     }
-    if let Some(next) = &target
+    if let Some(DropTarget::Files(next)) = &target
         && next.state().events.contains(EventKind::FileDragEnter)
     {
         let payload = surface.file_drop.metadata.borrow().entered_payload();
@@ -393,14 +401,18 @@ pub(crate) fn clear(surface: &Surface) {
     set_target(surface, None);
 }
 
-pub(crate) fn invalidate(surface: &Surface, id: nsh_core::NodeId) {
-    let matches = surface
+/// Ends the drag's stay on view `id` if it does not take it any more.
+fn invalidate(surface: &Surface, id: nsh_core::NodeId, takes: Takes) {
+    let lost = surface
         .file_drop
         .target
         .borrow()
         .as_ref()
-        .is_some_and(|view| view.id() == id);
-    if matches {
+        .is_some_and(|target| match target {
+            DropTarget::Files(view) => view.id() == id && !takes.files,
+            DropTarget::Text(view) => view.id() == id && !takes.text,
+        });
+    if lost {
         set_target(surface, None);
     }
 }
@@ -428,11 +440,6 @@ pub(crate) fn update(
         operation(sender)
     } else {
         NSDragOperation::None
-    };
-    let next = match next {
-        Some(DropTarget::Files(view)) => Some(view),
-        // It hears of the drop alone.
-        Some(DropTarget::Text(_)) | None => None,
     };
     set_target(surface, next);
     if let Some((x, y)) = at {
@@ -1188,7 +1195,7 @@ fn drop_urls(surface: &Surface, destination: NshView, at: DropAt, urls: DropUrls
         ..DragMetadata::default()
     };
     let id = destination.id();
-    set_target(surface, Some(destination));
+    set_target(surface, Some(DropTarget::Files(destination)));
     surface.event(id, EventKind::FileDrop, urls.drop_payload(at));
     clear(surface);
 }

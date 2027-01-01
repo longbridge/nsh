@@ -153,11 +153,9 @@ fn row(name: &'static str) -> impl IntoElement {
 }
 
 fn text_row(name: &'static str) -> nsh_core::element::View {
-    view()
-        .relative()
-        .w(px(200.0))
-        .h(px(40.0))
-        .on(EventKind::TextDrop, move |p: &EventPayload| {
+    let row = view().relative().w(px(200.0)).h(px(40.0)).on(
+        EventKind::TextDrop,
+        move |p: &EventPayload| {
             if let EventPayload::TextDrop(drop) = p {
                 let at = drop.page_position;
                 note(format!(
@@ -165,7 +163,17 @@ fn text_row(name: &'static str) -> nsh_core::element::View {
                     drop.text, drop.html, at.x.0, at.y.0
                 ));
             }
+        },
+    );
+    if name != "text" {
+        return row;
+    }
+    // Where the drag is, as an editor shows where the text would go.
+    row.on_file_drag_enter(move |_: &FileDragEvent| note(format!("{name} enter")))
+        .on_file_drag_over(move |e: &MouseEvent| {
+            note(format!("{name} over {},{}", e.position.x.0, e.position.y.0));
         })
+        .on_file_drag_leave(move || note(format!("{name} leave")))
 }
 
 fn session() -> EditorSession {
@@ -376,15 +384,19 @@ fn check_text() {
 
     assert_eq!(
         drop_at(text, 30.0, TEXT_ROW).unwrap(),
-        [r#"text text "a b" html "" at 30,100"#]
+        [
+            "text over 30,20",
+            "text leave",
+            r#"text text "a b" html "" at 30,100"#
+        ]
     );
     assert_eq!(
-        drop_at(rich, 30.0, TEXT_ROW).unwrap(),
+        drop_at(rich, 30.0, TEXT_ROW).unwrap()[2..],
         [r#"text text "a b" html "a <b>b</b>" at 30,100"#]
     );
     // A link no view takes as a link, as its text; a file never.
     assert_eq!(
-        drop_at(link, 30.0, TEXT_ROW).unwrap(),
+        drop_at(link, 30.0, TEXT_ROW).unwrap()[2..],
         [format!(r#"text text "{LINK}" html "" at 30,100"#)]
     );
     assert_eq!(drop_at(file, 30.0, TEXT_ROW), None);
@@ -393,8 +405,8 @@ fn check_text() {
     assert_eq!(drop_at(text, 30.0, DISABLED_ROW), None);
     assert_eq!(drop_at(text, 30.0, 20.0), None, "a view of files alone");
 
-    // A view that takes both hears of files and links as before, and of a
-    // text drag only the drop.
+    // A view that takes both hears of files and links as before, and no
+    // enter and leave of a text drag whose place it does not listen to.
     assert_eq!(
         drop_at(text, 30.0, BOTH_ROW).unwrap(),
         [r#"both text "a b" html "" at 30,180"#]
