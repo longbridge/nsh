@@ -182,7 +182,7 @@ impl TextScan<'_, '_> {
         is_matched: bool,
     ) -> Option<Added> {
         let mut chains = self.chains(rules, sheets)?;
-        let drawn = self.drawn(total, None, Rounds::NONE);
+        let drawn = self.drawn_outside(total, Rounds::NONE);
         if !is_matched {
             let all = chains.add(drawn, ALL, ALL)?;
             return Some(chains.added(all, total));
@@ -205,8 +205,11 @@ impl TextScan<'_, '_> {
     /// more than what is written in it or holds text.
     fn chains(&mut self, rules: &Rules<'_>, sheets: &Sheets<'_, '_>) -> Option<Chains> {
         const MAX_NAMED: u64 = 16;
+        // More have too much in them for `Within`.
+        const MAX_RESOURCES: usize = 1024;
 
-        if rules.left > MAX_NAMED || !self.references.may_tell_within(sheets) {
+        let is_much = rules.left > MAX_NAMED || self.references.resources.len() > MAX_RESOURCES;
+        if is_much || !self.references.may_tell_within(sheets) {
             return None;
         }
         let mut times = vec![0; self.references.resources.len()];
@@ -237,7 +240,7 @@ impl TextScan<'_, '_> {
         for (at, of) in named.iter().enumerate() {
             bits[of.index as usize] = 1 << at;
         }
-        let mut within = Within::default();
+        let mut within = Within::of(rules);
         for of in named.iter_mut().chain(&mut others) {
             let index = of.index as usize;
             of.takes = self.references.takes(index, rules, &bits, &mut within)?;

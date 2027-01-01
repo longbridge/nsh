@@ -3680,7 +3680,7 @@ fn svg_rules_for_what_resources_draw_are_counted_by_resource() {
     let count = |body: String| {
         let text = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#);
         let runs = exact::RUNS.get();
-        let result = check_text(&xml(&text).unwrap(), None);
+        let result = check_text(&xml(&text).unwrap(), None, false);
         (result, exact::RUNS.get() - runs)
     };
     let marker = |id: &str, body: &str| format!(r#"<marker id="{id}">{body}</marker>"#);

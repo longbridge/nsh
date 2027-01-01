@@ -1277,6 +1277,9 @@ impl<'a, 'input> References<'a, 'input> {
         within: &mut Within<'a>,
     ) -> Option<u64> {
         let node = self.resources[index].node;
+        // What is gone through without being looked at, each of which takes less.
+        let others = rules.names.len() + node.descendants().len();
+        within.left = within.left.checked_sub(others / 8)?;
         within.names.clear();
         for around in node.ancestors().skip(1) {
             within.add(around, Place::Around)?;
@@ -1444,6 +1447,39 @@ impl<'a, 'input> References<'a, 'input> {
         };
         // Most are shapes, which are alike but for how long they are.
         let is_plain = is_passed_on && !self.has_uses && !has_entities;
+        // Whether all there is to tell of `node` is that it is one more shape: see `add_shapes`.
+        let is_one = |node: Node<'_, '_>, near: &(Range<usize>, bool)| {
+            let is_shape = || {
+                let may_be_resource = near.1 || has_empty;
+                !may_be_resource || ResourceKind::of(node.tag_name().name()).is_none()
+            };
+            let is_near = near.0.contains(&node.id().get_usize());
+            (is_plain || !is_passed_on) && is_near && !node.has_children() && is_shape()
+        };
+        // What `look` tells of so many shapes, which are written in so many bytes.
+        let add_shapes = |all: &mut Key, count: u32, bytes: usize| {
+            if count == 0 {
+                return;
+            }
+            all.matched.add(match is_passed_on {
+                true => Matched {
+                    elements: count,
+                    around: count,
+                    vertices: u32::try_from(2 * bytes).unwrap_or(u32::MAX),
+                },
+                false => Matched {
+                    elements: count,
+                    ..Matched::ANY
+                },
+            });
+        };
+        let places_near = |near: &(Range<usize>, bool)| match near.1 {
+            true => Place::Drawn.bit(),
+            false => Place::Outside.bit(),
+        } | match is_passed_on {
+            true => 0,
+            false => Place::Around.bit(),
+        };
         // This tells most others before `add` is called.
         let lasts = found.lasts;
         let class_end = found.class_end;
@@ -1473,28 +1509,15 @@ impl<'a, 'input> References<'a, 'input> {
                 let Some(node) = self.doc.get_node(id) else {
                     continue;
                 };
-                let is_shape = || {
-                    let may_be_resource = near.1 || has_empty;
-                    !may_be_resource || ResourceKind::of(node.tag_name().name()).is_none()
-                };
-                let is_near = near.0.contains(&id.get_usize());
-                if is_plain && is_near && !node.has_children() && is_shape() {
-                    all.places |= match near.1 {
-                        true => Place::Drawn.bit(),
-                        false => Place::Outside.bit(),
-                    };
+                if is_one(node, &near) {
+                    all.places |= places_near(&near);
                     shapes += 1;
                     bytes += node.range().len();
                 } else {
                     all.add(look(node, &mut near));
                 }
             }
-            // As `drawn_with` has it for each.
-            all.matched.add(Matched {
-                elements: shapes,
-                around: shapes,
-                vertices: u32::try_from(2 * bytes).unwrap_or(u32::MAX),
-            });
+            add_shapes(&mut all, shapes, bytes);
             if asked == 1 {
                 found.keys[key].add(all);
                 continue;
@@ -1504,6 +1527,39 @@ impl<'a, 'input> References<'a, 'input> {
                     found.keys[place].add(all);
                 }
             });
+        }
+        if signs & sign_bit(0) != 0 {
+            // Most have the tag of the last one that is asked for.
+            let mut row: (&str, Option<usize>) = ("", None);
+            let (mut all, mut shapes, mut bytes) = (Key::default(), 0, 0);
+            for node in self.doc.descendants().filter(Node::is_element) {
+                let tag = node.tag_name().name();
+                if lasts & class_bit(tag.as_bytes()) == 0 {
+                    continue;
+                }
+                if row.0 != tag {
+                    if let Some(place) = row.1 {
+                        add_shapes(&mut all, shapes, bytes);
+                        found.keys[place].add(all);
+                    }
+                    row = (tag, found.place(0, tag.as_bytes()));
+                    (all, shapes, bytes) = Default::default();
+                }
+                if row.1.is_none() {
+                    continue;
+                }
+                if is_one(node, &near) {
+                    all.places |= places_near(&near);
+                    shapes += 1;
+                    bytes += node.range().len();
+                } else {
+                    all.add(look(node, &mut near));
+                }
+            }
+            if let Some(place) = row.1 {
+                add_shapes(&mut all, shapes, bytes);
+                found.keys[place].add(all);
+            }
         }
         // What was found of the last element: most that have one name asked for
         // have the others too.
@@ -1545,14 +1601,6 @@ impl<'a, 'input> References<'a, 'input> {
             for id in &self.ids {
                 if let Some(node) = self.doc.get_node(id.node) {
                     add(node, b'#', id.id.as_bytes());
-                }
-            }
-        }
-        if signs & sign_bit(0) != 0 {
-            for node in self.doc.descendants().filter(Node::is_element) {
-                let name = node.tag_name().name().as_bytes();
-                if lasts & class_bit(name) != 0 {
-                    add(node, 0, name);
                 }
             }
         }
@@ -3172,23 +3220,33 @@ fn all_have_class(selectors: &[u8]) -> bool {
 pub(super) struct Within<'a> {
     /// Each with its sign, as for [`sign_bit`], and a bit for each [`Place`] it is in.
     names: Vec<(u8, &'a str, u8)>,
+    /// The [`class_bit`] of each that the selectors ask for. Others are left out.
+    asked: u64,
     /// The tag and the classes of the last element, which most have as the next one.
     last: (&'a str, &'a str, u8),
     /// How much more is looked at.
     left: usize,
 }
 
-impl Default for Within<'_> {
-    fn default() -> Self {
+impl<'a> Within<'a> {
+    pub(super) fn of(rules: &Rules<'_>) -> Self {
+        let is_sign = |byte: &u8| !matches!(SELECTOR[usize::from(*byte)], Sign::Name);
+        let mut asked = 0;
+        let mut last = "";
+        for selectors in rules.selectors.iter().flatten() {
+            if std::mem::replace(&mut last, selectors) != *selectors {
+                let names = selectors.as_bytes().split(is_sign);
+                asked |= names.fold(0, |all, name| all | class_bit(name));
+            }
+        }
         Self {
             names: Vec::new(),
+            asked,
             last: ("", "", 0),
             left: 1 << 14,
         }
     }
-}
 
-impl<'a> Within<'a> {
     /// Adds what `node` has. `None` if there is too much.
     fn add(&mut self, node: Node<'a, '_>, place: Place) -> Option<()> {
         if !node.is_element() {
@@ -3211,6 +3269,7 @@ impl<'a> Within<'a> {
                     if is_same && self.last.1 == classes {
                         continue;
                     }
+                    self.left = self.left.checked_sub(classes.len() / 8)?;
                     for class in classes.split_ascii_whitespace() {
                         self.add_name(b'.', class, place)?;
                     }
@@ -3223,6 +3282,9 @@ impl<'a> Within<'a> {
     }
 
     fn add_name(&mut self, sign: u8, name: &'a str, place: u8) -> Option<()> {
+        if self.asked & class_bit(name.as_bytes()) == 0 {
+            return Some(());
+        }
         self.left = self.left.checked_sub(self.names.len())?;
         let mut names = self.names.iter_mut();
         match names.find(|it| (it.0, it.1) == (sign, name)) {

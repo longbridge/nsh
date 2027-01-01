@@ -1474,13 +1474,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let mut loads = Loads::default();
         let mut outside = Loads::default();
         let mut most = Loads::default();
-        let target = total.marker_target();
         // Only what is drawn in no resource has one of these.
-        let all = Drawn {
-            elements: total.nodes.into(),
-            paints: 2 * target.paints,
-            markers: self.markers(target.vertices, target.shapes, rounds),
-        };
+        let all = self.drawn_outside(total, rounds);
         let all = Drawn::default().with(all, rounds.all);
         let mut last = (u32::MAX, Load::default(), false);
         // How much is looked at for classes: an arrow head has a few nodes.
@@ -1577,6 +1572,16 @@ impl<'a, 'input> TextScan<'a, 'input> {
             drawn = added.add(drawn, loads);
         }
         added
+    }
+
+    /// How often rules may add a resource to what of `total` no resource draws.
+    fn drawn_outside(&self, total: &Expansion, rounds: Rounds) -> Drawn {
+        let target = total.marker_target();
+        Drawn {
+            elements: total.nodes.into(),
+            paints: 2 * target.paints,
+            markers: self.markers(target.vertices, target.shapes, rounds),
+        }
     }
 
     /// How often a rule adds a resource for the elements `of` it, of those in `total`.
