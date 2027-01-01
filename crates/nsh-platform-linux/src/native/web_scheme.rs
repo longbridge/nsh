@@ -82,7 +82,8 @@ impl Drop for SchemeServer {
         if let Some(id) = self.committed.take() {
             web.disconnect(id);
         }
-        SERVED.with(|served| {
+        // `try_with`: the web view may drop as the thread ends.
+        let _ = SERVED.try_with(|served| {
             served
                 .borrow_mut()
                 .retain(|s| s.web.upgrade().is_some_and(|w| &w != web));
@@ -94,13 +95,15 @@ impl Drop for SchemeServer {
 /// Cancels and fails the requests `web`'s pages (and those of web views
 /// already gone) have under way.
 fn cancel_pending(web: &WebView) {
-    let gone: Vec<Pending> = PENDING.with(|pending| {
-        pending
-            .borrow_mut()
-            .extract_if(|_, p| p.web.upgrade().is_none_or(|w| &w == web))
-            .map(|(_, p)| p)
-            .collect()
-    });
+    let gone: Vec<Pending> = PENDING
+        .try_with(|pending| {
+            pending
+                .borrow_mut()
+                .extract_if(|_, p| p.web.upgrade().is_none_or(|w| &w == web))
+                .map(|(_, p)| p)
+                .collect()
+        })
+        .unwrap_or_default();
     for p in gone {
         p.cancel.cancel();
         fail(&p.request);
@@ -206,7 +209,9 @@ fn start(request: &URISchemeRequest) {
 
 /// Answers the request `id`, if it is still under way.
 fn finish(id: u64, answer: Option<WebResource>) {
-    let Some(pending) = PENDING.with(|pending| pending.borrow_mut().remove(&id)) else {
+    // `try_with`: the app may let a request go as its thread ends, once
+    // `PENDING` is gone.
+    let Ok(Some(pending)) = PENDING.try_with(|pending| pending.borrow_mut().remove(&id)) else {
         return;
     };
     let Some(resource) = answer else {
@@ -325,5 +330,27 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn letting_a_request_go_as_its_thread_ends_does_not_panic() {
+        struct DropRequest(u64);
+        impl Drop for DropRequest {
+            fn drop(&mut self) {
+                finish(self.0, None);
+            }
+        }
+        std::thread::spawn(|| {
+            thread_local! {
+                static LATE: RefCell<Option<DropRequest>> = const { RefCell::new(None) };
+            }
+            // Registered before `SERVED` and `PENDING` on this thread, so destroyed after them.
+            LATE.with_borrow(|late| assert!(late.is_none()));
+            SERVED.with_borrow(|served| assert!(served.is_empty()));
+            PENDING.with_borrow(|pending| assert!(pending.is_empty()));
+            LATE.set(Some(DropRequest(NEXT_ID.fetch_add(1, Ordering::Relaxed))));
+        })
+        .join()
+        .expect("thread exited cleanly without TLS drop panic");
     }
 }

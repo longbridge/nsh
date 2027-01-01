@@ -22,6 +22,7 @@ pub(crate) fn registry() -> Registry {
         .register::<Field>()
         .register::<Group>()
         .register::<ListView>()
+        .register::<Measured>()
         .register::<Pair>()
         .register::<Pick>()
         .register::<Stepper>()
@@ -515,6 +516,30 @@ pub(crate) fn Pair(props: PairProps, cx: Scope<PairEvent>) -> impl IntoElement {
     });
     cx.methods(PairApi { seen });
     text(move || format!("pair {}", seen.get()))
+}
+
+// --- Measured: its layout, reported to the app -----------------------------
+
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct MeasuredProps {}
+
+/// The events of a [`Measured`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub(crate) enum MeasuredEvent {
+    /// Its width was laid out (the width).
+    Size(f64),
+}
+
+/// A box that tells the app the width it was laid out with.
+#[component]
+pub(crate) fn Measured(_props: MeasuredProps, cx: Scope<MeasuredEvent>) -> impl IntoElement {
+    view()
+        .test_id("emitting-box")
+        .w(px(100.3))
+        .h(px(20.0))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            cx.emit(MeasuredEvent::Size(f64::from(bounds.size.width.0)));
+        })
 }
 
 // --- Pick: a value of its own until the app answers ------------------------
