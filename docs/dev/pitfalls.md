@@ -401,7 +401,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Many iOS keyboards change letters they have typed, and mark nothing** (iOS 27.3): Korean, Vietnamese and Tamil Anjal
   with the next key, a transliteration keyboard (Hindi, Bangla) the whole Latin word when it ends. They can do so only
   while the word is in the field. So the hidden field above keeps the word until it ends, a key that types nothing goes
-  down or the app hears a touch, and reports what the keyboard takes away as Backspace.
+  down or the app hears a touch, and reports what the keyboard takes away as Backspace. A `Terminal`'s field keeps the
+  line, and the program gets a Backspace for each letter that changed (`SinkText` in `nsh-base/src/term`).
 - **An input method's marked range and caret are drawn in the input's tint whatever its colors**: an editor's sink
   (transparent text, `caret={false}`, whose `caretRectForPosition:` is empty) showed UIKit's blue marked range and
   caret at the editor's caret while composing pinyin. An input that draws no caret and no text is tinted clear
