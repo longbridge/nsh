@@ -132,6 +132,9 @@ pub(super) struct DragState {
     active: Option<Box<Drag>>,
     /// Drags started, to tell their answers and ticks apart.
     sessions: u64,
+    /// Whether a node was put in another since [`Core::ask_come_in`] looked
+    /// last: nothing else brings one into the tree.
+    pub(super) inserted: bool,
 }
 
 impl DragState {
@@ -223,7 +226,7 @@ struct Drag {
     /// takes the value (`None`: its JS function has not answered yet).
     answers: FxHashMap<NodeId, (u32, Option<bool>)>,
     /// The destinations that were out of the tree when it was their turn to
-    /// be asked: looked at again in each tick.
+    /// be asked: looked at again in the tick after a node is inserted.
     out: Vec<NodeId>,
     /// Askings so far: an answer to one asked again since is dropped.
     asked: u32,
@@ -720,7 +723,7 @@ impl<M: TextEngine> Core<M> {
         let Some(drag) = self.drag.active.as_deref_mut() else {
             return;
         };
-        if drag.out.is_empty() {
+        if drag.out.is_empty() || !std::mem::take(&mut self.drag.inserted) {
             return;
         }
         let mut out = std::mem::take(&mut drag.out);

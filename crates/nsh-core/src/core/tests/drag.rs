@@ -387,52 +387,65 @@ fn a_destination_that_left_hears_no_leave() {
 
 #[test]
 fn a_destination_is_asked_once_it_is_in_the_tree() {
-    use StyleValue::Number;
-    let mut c = board();
     use PointerType::Mouse;
-    send(&mut c, TouchPhase::Start, Mouse, 10.0);
-    send(&mut c, TouchPhase::Move, Mouse, 60.0);
-    let asked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let count = {
-        let asked = asked.clone();
-        move || asked.load(std::sync::atomic::Ordering::Relaxed)
+    use StyleValue::Number;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
     };
-    // As JS mounts one: it listens before it is put in the tree.
-    let mut ops = vec![
-        Op::Create {
-            id: 12,
-            tag: Tag::View,
-        },
-        style_op(12, &[("height", Number(100.0))]),
-        Op::SetProp {
-            id: 12,
-            prop: Prop::CanDrop(Some(CanDrop::new(move |_: &DragValue| {
-                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                true
-            }))),
-        },
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    // Put in the tree itself, with the page it is in, or out of a page that
+    // stays out of it.
+    let ways = [
+        (None, insert(ROOT_ID, 12)),
+        (Some(insert(14, 12)), insert(ROOT_ID, 14)),
+        (Some(insert(14, 12)), insert(ROOT_ID, 12)),
     ];
-    ops.extend(listen(12, &DESTINATION));
-    apply(&mut c, ops);
-    c.commit();
-    let session = c.drag.session().unwrap();
-    c.drag_tick(session);
-    assert_eq!(count(), 0, "not while it is out of it");
-    apply(
-        &mut c,
-        vec![Op::Insert {
-            parent: ROOT_ID,
-            child: 12,
-            before: None,
-        }],
-    );
-    c.commit();
-    c.drag_tick(session);
-    drag_events(&mut c);
-    send(&mut c, TouchPhase::Move, Mouse, 250.0);
-    send(&mut c, TouchPhase::End, Mouse, 251.0);
-    assert_eq!(count(), 1);
-    assert!(drag_events(&mut c).contains(&(12, EventKind::Drop, 11.0)));
+    for (before, comes_in) in ways {
+        let case = format!("{before:?}, {comes_in:?}");
+        let mut c = board();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = asked.clone();
+        // As JS mounts one: it listens before it is put in the tree.
+        let create = |id| Op::Create { id, tag: Tag::View };
+        let mut ops = vec![
+            create(12),
+            create(14),
+            style_op(12, &[("height", Number(100.0))]),
+            Op::SetProp {
+                id: 12,
+                prop: Prop::CanDrop(Some(CanDrop::new(move |_: &DragValue| {
+                    asked.fetch_add(1, Relaxed);
+                    true
+                }))),
+            },
+        ];
+        ops.extend(listen(12, &DESTINATION));
+        apply(&mut c, ops);
+        c.commit();
+        let session = c.drag.session().unwrap();
+        c.drag_tick(session);
+        apply(&mut c, before.into_iter().collect());
+        c.commit();
+        c.drag_tick(session);
+        c.drag_tick(session);
+        assert_eq!(count.load(Relaxed), 0, "not while it is out of it: {case}");
+        apply(&mut c, vec![comes_in]);
+        c.commit();
+        c.drag_tick(session);
+        drag_events(&mut c);
+        send(&mut c, TouchPhase::Move, Mouse, 250.0);
+        send(&mut c, TouchPhase::End, Mouse, 251.0);
+        assert_eq!(count.load(Relaxed), 1, "{case}");
+        let drop = (12, EventKind::Drop, 11.0);
+        assert!(drag_events(&mut c).contains(&drop), "{case}");
+    }
 }
 
 #[test]
