@@ -54,6 +54,72 @@ fn aligned(
     }
 }
 
+/// What views cover, by its edges, in the points of the view around them.
+#[derive(Clone, Copy)]
+struct Covered {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl Covered {
+    /// `node`'s own box, in its points.
+    #[inline]
+    fn own(node: &Node) -> Self {
+        let size = node.frame.size;
+        let (right, bottom) = (size.width.0, size.height.0);
+        Self {
+            left: 0.0,
+            top: 0.0,
+            right,
+            bottom,
+        }
+    }
+
+    /// Takes in what `child` covers with its box at `at`: that with its hit
+    /// slop, and the area of its descendants. Nothing for one that is not
+    /// laid out: no comparison with NaN holds.
+    #[inline(always)]
+    fn take(&mut self, child: &Node, at: Point<Points>) {
+        let (x, y, size, slop) = (at.x.0, at.y.0, child.frame.size, child.hit_slop());
+        let (left, top) = (x - slop.left.0, y - slop.top.0);
+        let right = x + size.width.0 + slop.right.0;
+        let bottom = y + size.height.0 + slop.bottom.0;
+        if right > left && bottom > top {
+            self.left = self.left.min(left);
+            self.top = self.top.min(top);
+            self.right = self.right.max(right);
+            self.bottom = self.bottom.max(bottom);
+        }
+        if let Some(e) = child.rare.as_ref().and_then(|r| r.overflow) {
+            self.left = self.left.min(x + e.origin.x.0);
+            self.top = self.top.min(y + e.origin.y.0);
+            self.right = self.right.max(x + e.origin.x.0 + e.size.width.0);
+            self.bottom = self.bottom.max(y + e.origin.y.0 + e.size.height.0);
+        }
+    }
+
+    /// Whether it reaches out of `of`.
+    #[inline]
+    fn exceeds(&self, of: &Self) -> bool {
+        self.left < of.left - OVERFLOW_EPSILON
+            || self.top < of.top - OVERFLOW_EPSILON
+            || self.right > of.right + OVERFLOW_EPSILON
+            || self.bottom > of.bottom + OVERFLOW_EPSILON
+    }
+
+    #[inline]
+    fn bounds(&self) -> Bounds<Points> {
+        rect(
+            self.left,
+            self.top,
+            self.right - self.left,
+            self.bottom - self.top,
+        )
+    }
+}
+
 /// Whether `node` was laid out: its frame is a place in its parent.
 #[inline]
 fn has_frame(node: &super::Node) -> bool {
@@ -2133,10 +2199,32 @@ impl<M: TextEngine> Core<M> {
         self.settle(call, Ok(Box::new(value)));
     }
 
+    /// Where `node` shows in the view around it: at its frame, moved by its
+    /// transform. `None` when that is not a known translation.
+    #[inline]
+    fn shown_at(&self, node: &Node) -> Option<Point<Points>> {
+        let (dx, dy) = self.translation_of(node)?;
+        let at = node.frame.origin + point(Points(dx), Points(dy));
+        (dx.is_finite() && dy.is_finite()).then_some(at)
+    }
+
+    /// [`Covered::take`] where the transform of `child` shows it: few views
+    /// have one, so the loop over a view's children keeps its registers.
+    #[cold]
+    #[inline(never)]
+    fn take_moved(&self, mut area: Covered, child: &Node) -> Covered {
+        if let Some(at) = self.shown_at(child) {
+            area.take(child, at);
+        }
+        area
+    }
+
     /// Updates the area `key`'s descendants cover outside its bounds (its
     /// children's frames and areas are current), and mounts it when it
     /// changed; whether it did. The area takes in the descendants' hit
-    /// slop, so a touch there reaches them through every view around.
+    /// slop, so a touch there reaches them through every view around, and
+    /// where a translation shows them besides where they are laid out (a
+    /// badge centered on a corner).
     /// Clipping views have none: what is outside is not drawn, and takes
     /// no touches.
     pub(super) fn update_overflow(&mut self, key: Key) -> bool {
@@ -2147,36 +2235,19 @@ impl<M: TextEngine> Core<M> {
         let extent = if node.clips_hits() || !valid(&node.frame) || node.children.is_empty() {
             None
         } else {
-            let (w, h) = (node.frame.size.width.0, node.frame.size.height.0);
-            let (mut x0, mut y0, mut x1, mut y1) = (0.0f32, 0.0f32, w, h);
+            let own = Covered::own(node);
+            let mut area = own;
             for &child in &node.children {
                 let c = &self.nodes[child as usize];
-                if c.is_layout_root() || c.layout.is_none() || !c.created || !valid(&c.frame) {
+                if c.is_layout_root() || c.layout.is_none() || !c.created {
                     continue;
                 }
-                let f = c.frame;
-                let slop = c.hit_slop();
-                let (sx0, sy0) = (f.origin.x.0 - slop.left.0, f.origin.y.0 - slop.top.0);
-                let sx1 = f.origin.x.0 + f.size.width.0 + slop.right.0;
-                let sy1 = f.origin.y.0 + f.size.height.0 + slop.bottom.0;
-                if sx1 > sx0 && sy1 > sy0 {
-                    x0 = x0.min(sx0);
-                    y0 = y0.min(sy0);
-                    x1 = x1.max(sx1);
-                    y1 = y1.max(sy1);
-                }
-                if let Some(e) = c.rare.as_ref().and_then(|r| r.overflow) {
-                    x0 = x0.min(f.origin.x.0 + e.origin.x.0);
-                    y0 = y0.min(f.origin.y.0 + e.origin.y.0);
-                    x1 = x1.max(f.origin.x.0 + e.origin.x.0 + e.size.width.0);
-                    y1 = y1.max(f.origin.y.0 + e.origin.y.0 + e.size.height.0);
+                area.take(c, c.frame.origin);
+                if c.has_transform() {
+                    area = self.take_moved(area, c);
                 }
             }
-            let out = x0 < -OVERFLOW_EPSILON
-                || y0 < -OVERFLOW_EPSILON
-                || x1 > w + OVERFLOW_EPSILON
-                || y1 > h + OVERFLOW_EPSILON;
-            out.then_some(rect(x0, y0, x1 - x0, y1 - y0))
+            area.exceeds(&own).then(|| area.bounds())
         };
         let node = &mut self.nodes[key as usize];
         if node.rare().overflow == extent {
@@ -2202,21 +2273,59 @@ impl<M: TextEngine> Core<M> {
         }
         // An existing area may need to shrink even if the child fits now.
         if node.rare().overflow.is_none() {
-            let bounds = Bounds::new(Point::default(), node.frame.size);
-            if child
-                .frame
-                .extend(child.hit_slop())
-                .is_contained_within(&bounds)
-                && child.rare().overflow.is_none_or(|area| {
-                    Bounds::new(child.frame.origin + area.origin, area.size)
-                        .is_contained_within(&bounds)
-                })
-            {
+            let own = Covered::own(node);
+            let mut area = own;
+            area.take(child, child.frame.origin);
+            if child.has_transform() {
+                area = self.take_moved(area, child);
+            }
+            if !area.exceeds(&own) {
                 return;
             }
         }
         self.pending_overflow
             .push(Reverse((node.height, parent, node.id)));
+    }
+
+    /// `key` has another transform: whether it keeps its native view, and the
+    /// areas around it, which take in where it shows now. They only grow
+    /// here, so a view that moves costs no look at the others around it: the
+    /// next layout works them out anew.
+    pub(super) fn transform_changed(&mut self, mut key: Key) {
+        let node = &self.nodes[key as usize];
+        let shown = self.shown_at(node);
+        // Nothing else that makes a view keep its native one has changed.
+        if shown.is_some() == node.reclaim_self {
+            self.sync_reclaim_self(key);
+        }
+        let Some(mut at) = shown else { return };
+        loop {
+            let child = &self.nodes[key as usize];
+            let parent = child.parent;
+            if !child.created || parent == NO_KEY || parent == self.root || child.is_layout_root() {
+                return;
+            }
+            let node = &self.nodes[parent as usize];
+            let now = match node.rare.as_ref().and_then(|r| r.overflow) {
+                Some(area) => Covered {
+                    left: area.left().0,
+                    top: area.top().0,
+                    right: area.right().0,
+                    bottom: area.bottom().0,
+                },
+                None => Covered::own(node),
+            };
+            let mut area = now;
+            area.take(child, at);
+            if !area.exceeds(&now) || !node.created || node.clips_hits() {
+                return;
+            }
+            let (id, extent) = (node.id, Some(area.bounds()));
+            at = self.shown_at(node).unwrap_or(node.frame.origin);
+            self.nodes[parent as usize].set_rare(extent, |r| &mut r.overflow);
+            self.mount.push(MountItem::Overflow { id, extent });
+            key = parent;
+        }
     }
 
     /// Children before parents (each parent's height exceeds its children's).

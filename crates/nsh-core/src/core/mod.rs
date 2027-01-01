@@ -1396,6 +1396,14 @@ impl Node {
         self.positional.has(Positional::LEFT_CONTAINER)
     }
 
+    /// Whether its style has a transform. Most nodes have no view style of
+    /// their own, and are asked no more.
+    #[inline]
+    fn has_transform(&self) -> bool {
+        let style = self.view_style.0.as_ref();
+        style.is_some_and(|style| !style.transform.ops().is_empty())
+    }
+
     /// Its rare parts, the defaults while it has set none.
     fn rare(&self) -> &Rare {
         match &self.rare {

@@ -11133,6 +11133,57 @@ fn a_span_takes_its_hover_and_press_styles_where_the_pointer_is() {
     assert!(!style_at(&t, 17).decoration.underline);
 }
 
+/// A knob higher than its track, which a press lifts.
+#[component]
+fn LiftedKnob(_props: FormProps) -> impl IntoElement {
+    let y = signal(0.0);
+    view().h(px(10.0)).child(
+        view()
+            .absolute()
+            .size(px(40.0))
+            .translate_y(move || px(y.get()))
+            .on_press(move |_: &()| y.set(-20.0)),
+    )
+}
+
+#[test]
+fn a_bound_translation_takes_the_areas_around_along() {
+    let mut c = core();
+    let mut registry = Registry::new();
+    registry.register::<LiftedKnob>();
+    c.set_components(registry);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Component(std::any::type_name::<LiftedKnob>().into()),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 2), Some(Some(rect(0.0, 0.0, 320.0, 40.0))));
+    let knob = batch.items.iter().find_map(|i| match i {
+        MountItem::Frame { id, frame } if frame.size.height == px(40.0) => Some(*id),
+        _ => None,
+    });
+    c.component_event(knob.unwrap(), EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        overflow(&batch, 2),
+        Some(Some(rect(0.0, -20.0, 320.0, 60.0)))
+    );
+}
+
 /// The ids never wrap onto the root's and live nodes' (#7460).
 #[test]
 fn running_out_of_node_ids_panics_and_hands_out_no_more() {

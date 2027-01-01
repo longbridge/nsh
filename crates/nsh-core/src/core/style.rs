@@ -406,7 +406,8 @@ impl<M: TextEngine> Core<M> {
         let color_transition_changed = !view_same
             && text.get().color.is_some()
             && color_transition(&node.view_style) != color_transition(new_view);
-        let transform_plain_changed = !view_same
+        let transform_changed = !view_same && node.view_style.transform != new_view.transform;
+        let transform_plain_changed = transform_changed
             && node.view_style.transform.ops().is_empty() != new_view.transform.ops().is_empty();
         let hidden_changed = !view_same && node.view_style.hidden != new_view.hidden;
         view.install(&mut node.view_style);
@@ -423,8 +424,11 @@ impl<M: TextEngine> Core<M> {
         if transform_plain_changed {
             self.invalidate_parent_column(key);
         }
-        if !view_same || animation_changed {
+        if animation_changed {
             self.sync_reclaim_self(key);
+        }
+        if transform_changed || animation_changed {
+            self.transform_changed(key);
         }
         // Its fill, border and corners (`terminal_layout::Role`).
         self.sync_grid_role(key);
