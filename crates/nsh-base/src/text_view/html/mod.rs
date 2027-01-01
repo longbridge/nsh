@@ -559,7 +559,21 @@ impl<'p> Reader<'p> {
                 self.checkbox = saved;
                 items.push(ListItem { checked, children });
             } else if depth < MAX_DEPTH {
-                self.block_node(&child, &mut stray, depth + 1);
+                // A list there belongs to the item before it: how Chrome's
+                // indent command, Gmail and Google Docs write a nested list.
+                let nested = matches!(element_name(&child), Some("ul" | "ol" | "menu" | "dir"));
+                if nested {
+                    self.flush(&mut stray);
+                }
+                match items.last_mut() {
+                    Some(item) if nested && stray.blocks.is_empty() => {
+                        let mut list = Flow::default();
+                        self.block_node(&child, &mut list, depth + 1);
+                        self.flush(&mut list);
+                        item.children.append(&mut list.blocks);
+                    }
+                    _ => self.block_node(&child, &mut stray, depth + 1),
+                }
             }
         }
         self.flush(&mut stray);
