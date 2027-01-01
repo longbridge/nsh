@@ -384,8 +384,10 @@ impl<M: TextEngine> Core<M> {
         // Record spacing before the position restyle applies it. Direction,
         // group and container changes can themselves ask for the row's position.
         self.queue_spacing(parent, new_key, None);
-        self.child_replaced_in_place(parent, old_key, new_key, pos);
-        self.update_direction(new_key);
+        let position = self.child_replaced_in_place(parent, old_key, new_key, pos);
+        // Once linked, any class resolution sees the new direction, groups
+        // and containers together. Descendants still need their own updates.
+        let mut styled = self.update_direction(new_key);
         self.window_scheme_moved(new_key, styled_dark);
         if self.nodes[parent as usize]
             .rare()
@@ -395,9 +397,12 @@ impl<M: TextEngine> Core<M> {
             self.mark(new_key, dirty::VIEW | dirty::ANIMATION);
         }
         self.take_from(new_key, parent);
-        self.groups_changed(new_key, parent);
+        styled |= self.groups_changed(new_key, parent, styled);
         if !self.containers.is_empty() || self.left_containers > 0 {
-            self.container_moved(new_key, NO_KEY);
+            styled |= self.container_moved(new_key, NO_KEY, styled);
+        }
+        if let Some(bits) = position {
+            self.apply_position(new_key, bits, styled);
         }
         if self.pointer_none_classes > 0 {
             self.pointer_events_moved(parent);
@@ -681,9 +686,9 @@ impl<M: TextEngine> Core<M> {
         // It takes what the views here pass on, as CSS styles a node where
         // it is: what differs from what it took where it was is made again.
         self.take_from(child, parent);
-        self.groups_changed(child, parent);
+        self.groups_changed(child, parent, false);
         if !self.containers.is_empty() || self.left_containers > 0 {
-            self.container_moved(child, old_parent);
+            self.container_moved(child, old_parent, false);
         }
         let child_node = &self.nodes[child as usize];
         if child_node
@@ -966,7 +971,7 @@ impl<M: TextEngine> Core<M> {
         if self.pointer_none_classes > 0 {
             self.pointer_events_left(parent, key);
         }
-        self.groups_changed(key, parent);
+        self.groups_changed(key, parent, false);
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(key);
         self.sticky_changed |= !self.sticky_nodes.is_empty();

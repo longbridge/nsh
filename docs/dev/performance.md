@@ -4,16 +4,17 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
-In-place `each` placeholder replacement (`nsh-core` `core/{classes,tree}.rs`, 2027-01-01, Linux x86-64,
-release without LTO, one codegen unit, 11 alternating pairs against `799e35712`). Settled element slots
-give rows their positional styles before container queries can rescan siblings. Replacing 40 of 200 rows
+In-place `each` placeholder replacement (`nsh-core` `core/{classes,style,tree}.rs`, 2027-01-01, Linux x86-64,
+release without LTO, 16 codegen units, one pinned CPU). Medians of 12 runs per build, rotating the order
+of `799e35712`, `7d57ad1ee` and the revision sharing the row's restyle. Replacing 40 of 200 settled rows
 with `odd:` and `space-y-2` takes `position_work` from 8,000 to 0. In `bench_each_placeholder_replace`,
-median time per commit for 2,000 such rows went from 402 to 392 µs for one replacement, 462 to 412 µs
-for ten, and 504 to 423 µs for ten with container queries. With 5,000 rows and 200 unrelated root
-overlays, 40 replacements took 3.42 → 2.94 ms. One plain row of 2,000 took 324 µs both ways. A single
-`odd:` row without spacing now gets its missing restyle (about 4,600 extra user-space instructions at
-both 50 and 2,000 rows). Debug counter trace, one run each, 730 → 763 µs per commit, both 50 ops,
-50 mount items and 15 nodes.
+replacing ten of 50 rows with `odd:`, `rtl:`, `group-data-open:` and `@xs:` takes 59.96 → 62.99 → 43.61 µs
+per commit (842,335 → 816,682 → 638,230 user-space instructions). The last two builds resolve the row's
+classes four times and once respectively after creation. For ten of 2,000 rows with `odd:` and spacing,
+the times are 430 → 387 → 389 µs, or 481 → 398 → 393 µs with a container query. One plain row among
+2,000 takes 300 → 301 → 302 µs. One `odd:` row without spacing needs the restyle the baseline skipped,
+about 4,900 additional instructions (2.03% at 50 rows, 0.06% at 2,000). Debug counter trace, one run
+each on `7d57ad1ee` and this revision, 872 → 701 µs per commit, both 50 ops, 50 mount items and 15 nodes.
 
 Reuse plain views in render props and `DataTable` custom cells (`nsh-js` `{animated,components,dom,host,reactive,touch}.rs`,
 2026-12-31, Mac mini arm64, a real window, release build, against `1800740c2`). A cell that returns a string writes into the

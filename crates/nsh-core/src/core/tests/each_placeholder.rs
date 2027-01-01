@@ -821,6 +821,103 @@ fn settled_swaps_apply_position_and_spacing_without_scanning_siblings() {
     }
 }
 
+fn replacement_parent(c: &mut Core<FakeEngine>, parent: &str, rtl: bool) {
+    view_with_classes(c, 2, parent);
+    if parent.contains("group") {
+        c.set_prop(2, crate::ops::Prop::ProjectedData((&["open"][..]).into()))
+            .unwrap();
+    }
+    if rtl {
+        c.apply(style_op(2, &[("direction", StyleValue::Str("rtl"))]))
+            .unwrap();
+    }
+}
+
+const COMBINED: &str = "odd:opacity-50 group-data-open:w-16 @xs:p-2 rtl:pb-4";
+
+/// Count class resolutions after creation, including cache hits. The position
+/// should be available to any restyle caused by joining the parent.
+#[test]
+fn settled_swaps_share_the_arrival_restyle() {
+    for (parent, class, rtl, rows, expected) in [
+        ("@container w-full", "odd:opacity-50 @xs:w-16", false, 50, 1),
+        ("group", "odd:opacity-50 group-data-open:w-16", false, 50, 1),
+        ("", "odd:opacity-50 rtl:w-16", true, 50, 1),
+        ("@container group w-full", COMBINED, true, 50, 1),
+        ("@container group w-full", COMBINED, false, 50, 1),
+        ("", "odd:opacity-50", false, 1, 0),
+        ("", "last:opacity-50", false, 1, 0),
+        ("", "odd:opacity-50", false, 50, 1),
+        ("", "odd:opacity-50", true, 50, 1),
+    ] {
+        let mut c = core();
+        c.set_viewport(size_pt(640.0, 480.0));
+        replacement_parent(&mut c, parent, rtl);
+        for id in 10..10 + rows {
+            placeholder(&mut c, id, "odd:opacity-50");
+            c.insert(2, id, None).unwrap();
+        }
+        while c.commit().is_some() {}
+        let slot = usize::from(rows > 1);
+        make_row(&mut c, 100, class);
+        c.components.position_work.set(0);
+        let before = c.work_counts();
+        swap_row(&mut c, slot, 10 + slot as u32, 100);
+        while c.commit().is_some() {}
+        let work = c.work_counts().since(before);
+        let row = &c.nodes[c.key(100).unwrap() as usize];
+        let count = work.style_cache_hits + work.style_cache_misses;
+        assert_eq!(count, expected, "{parent} {class} rtl={rtl} rows={rows}");
+        assert_eq!(
+            row.position_used,
+            Core::<FakeEngine>::position_at(slot, rows as usize)
+        );
+        assert_eq!(row.view_style.opacity, if rows == 1 { 0.5 } else { 1.0 });
+        assert_eq!(c.components.position_work.get(), 0);
+        if class.contains("w-16") {
+            assert_eq!(row.frame.size.width, px(64.0));
+        }
+        if class == COMBINED {
+            let padding = c.layout.unrounded_layout(row.layout.unwrap()).padding;
+            assert_eq!(padding.top, 8.0);
+            assert_eq!(padding.bottom, if rtl { 16.0 } else { 8.0 });
+        }
+    }
+}
+
+#[test]
+fn restyled_replacement_still_updates_its_descendants() {
+    let mut c = core();
+    c.set_viewport(size_pt(640.0, 480.0));
+    replacement_parent(&mut c, "@container group w-full", true);
+    for id in [10, 11] {
+        placeholder(&mut c, id, "odd:opacity-50");
+        c.insert(2, id, None).unwrap();
+    }
+    while c.commit().is_some() {}
+    make_row(&mut c, 20, COMBINED);
+    c.set_prop(20, crate::ops::Prop::PassPosition(true))
+        .unwrap();
+    views_in(
+        &mut c,
+        &[
+            (21, 20, "odd:opacity-50"),
+            (22, 20, "group-data-open:w-8"),
+            (23, 20, "@xs:w-12"),
+        ],
+    );
+    swap_row(&mut c, 1, 11, 20);
+    while c.commit().is_some() {}
+    let node = |id| &c.nodes[c.key(id).unwrap() as usize];
+    assert_eq!(node(21).view_style.opacity, 1.0);
+    assert_eq!(
+        node(21).position_used,
+        Core::<FakeEngine>::position_at(1, 2)
+    );
+    assert_eq!(node(22).frame.size.width, px(32.0));
+    assert_eq!(node(23).frame.size.width, px(48.0));
+}
+
 #[test]
 fn replaced_tail_and_appended_row_settle_together() {
     let mut c = core();
@@ -1018,6 +1115,12 @@ fn bench_each_placeholder_replace() {
     let odd = "odd:opacity-50";
     let responsive = "odd:opacity-50 @md:p-2";
     for (rows, parent, class, batch, overlays) in [
+        (1, "", odd, 1, 0),
+        (50, "@container w-full", "odd:opacity-50 @xs:w-16", 1, 0),
+        (50, "@container w-full", "odd:opacity-50 @xs:w-16", 10, 0),
+        (50, "group", "odd:opacity-50 group-data-open:w-16", 10, 0),
+        (50, "", "odd:opacity-50 rtl:w-16", 10, 0),
+        (50, "@container group w-full", COMBINED, 10, 0),
         (50, "", odd, 1, 0),
         (2000, "", odd, 1, 0),
         (2000, "", "last:opacity-50", 1, 0),
@@ -1030,7 +1133,7 @@ fn bench_each_placeholder_replace() {
         let mut samples = Vec::new();
         for round in 0..7 {
             let mut c = core();
-            view_with_classes(&mut c, 2, parent);
+            replacement_parent(&mut c, parent, class.contains("rtl:"));
             for id in 10..10 + overlays {
                 apply(&mut c, add_root_node(id, Tag::Overlay));
             }
@@ -1041,7 +1144,7 @@ fn bench_each_placeholder_replace() {
             while c.commit().is_some() {}
 
             let start = Instant::now();
-            for i in 0..40 {
+            for i in 0..rows.min(40) {
                 make_row(&mut c, 10000 + i, class);
                 swap_row(&mut c, i as usize, 1000 + i, 10000 + i);
                 if (i + 1) % batch == 0 {
@@ -1050,7 +1153,7 @@ fn bench_each_placeholder_replace() {
             }
             let elapsed = start.elapsed();
             if round >= 2 {
-                samples.push(elapsed / (40 / batch));
+                samples.push(elapsed / (rows.min(40) / batch));
             }
         }
         samples.sort_unstable();
