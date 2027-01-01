@@ -197,6 +197,8 @@ mod right_to_left_tab;
 #[cfg(target_os = "macos")]
 mod scaled_input;
 #[cfg(target_os = "macos")]
+mod scaled_input_bench;
+#[cfg(target_os = "macos")]
 mod screen_density;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod screenshot_images;
@@ -539,6 +541,8 @@ fn main() {
                 fitting_input::run();
             } else if std::env::var_os("NSH_FPS_COLLAPSE_CHECK_ONLY").is_some() {
                 fps_collapse::run();
+            } else if std::env::var_os("NSH_SCALED_INPUT_BENCH").is_some() {
+                scaled_input_bench::run();
             } else if std::env::var_os("NSH_SCALED_INPUT_CHECK_ONLY").is_some() {
                 scaled_input::run();
             } else if std::env::var_os("NSH_SHAKE_INPUT_CHECK_ONLY").is_some() {

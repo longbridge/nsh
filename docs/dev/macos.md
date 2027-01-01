@@ -650,6 +650,41 @@ A single-line password shown as plain text uses the shared field editor. While i
 automatic spelling correction, smart quotes, smart dashes and text replacement are off. The next ordinary
 field gets the editor's previous settings back, even if that field has `autoCorrect` off.
 
+The first input configuration selects the field, secure field or multiline view. If a command
+or a value needs an editor earlier, it gets a regular field. Changing kind transfers the text as
+before. Only a multiline view creates a separate placeholder label.
+
+In a visible key window, `autoFocus` consumes the request on the main run loop right after the mount
+batch finishes without registering a frame callback. AppKit can synchronously activate the input
+method when the field takes focus. It falls back to a frame callback only when the window is not
+ready yet (not mounted, hidden, not key, waiting for its first frame, or inside an active batch) or
+during `nsh test`. Both paths consume the same request before entering AppKit, so a later callback
+cannot reclaim focus or reset an active selection.
+
+An input under a scale or translation keeps its native editor in a pad above the transformed ancestor.
+During a scale animation an idle pad can move its contents and rounded mask on the layer without
+resizing the pad's AppKit view on each frame. When the scale starts at 1, the pad can keep its natural size even as it
+moves out of its parent in the same window. Picking uses the drawn box. A native hit, focus or accessibility frame request
+synchronizes the pad before AppKit handles it. Otherwise the final scale takes effect in native geometry
+on the display frame following the last sample, including when the scale settles away from 1. An empty, non-secure single-line field
+that takes automatic focus can also follow on its layer, with the field editor and caret active.
+A key, edit, composition, selection command or request for input method geometry ends that option
+synchronously. The editor then uses native geometry for the rest of the session.
+When the pad returns to its input in the same window, the previous host drops its tracking entry
+and the new parent takes the pad directly. An explicit removal would end the field editor's session
+and reactivate the input method on focus restoration. The `scaled_input` check observes AppKit's
+end-of-editing notification across zoom changes, including the return to 1.
+
+For multiline inputs, a fractional scale can round the document and viewport to different backing
+pixels. Even at equal heights, a fractional clip origin can make an autohiding scrollbar flash.
+After layout the text view checks TextKit 2's usage bounds and enables the requested scrollbar
+only while the text overflows. The `scaled_input` native check exercises both in one
+animated dialog, along with clicking and typing during the animation. Run it in a macOS desktop session.
+
+```sh
+NSH_SCALED_INPUT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
+```
+
 The shared single-line field editor starts left-aligned text at the idle cell's origin. On focus,
 `text_input.rs` restores its clip origin after applying a pending selection, preserving a visible caret.
 Styling and alignment share the active editor; selection notifications resolve it once for selection
