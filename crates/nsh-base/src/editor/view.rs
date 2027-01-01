@@ -704,33 +704,53 @@ fn visible_rows(ed: Ed) -> Memo<Vec<(usize, usize)>> {
     computed(move || {
         ed.text_rev.get();
         let rows = ed.visible_rows();
-        let count = ed.st.borrow().display.row_count();
+        let st = ed.st.borrow();
+        let count = st.display.row_count();
+        // A row asks the platform where its text is or not for as long as
+        // its slot is there: odd slots do.
+        let placing = st.display.places(rows.clone());
+        let places =
+            |row: usize| usize::from(placing.get(row - rows.start).copied().unwrap_or(false));
         let mut last = last.borrow_mut();
-        let mut free: Vec<(usize, usize)> = Vec::new();
+        let mut free: [Vec<(usize, usize)>; 2] = Default::default();
         let mut kept = std::collections::HashMap::with_capacity(last.len());
         for &(slot, row) in last.iter() {
-            if rows.contains(&row) {
+            if rows.contains(&row) && slot % 2 == places(row) {
                 kept.insert(row, slot);
             } else {
-                free.push((slot, row));
+                free[slot % 2].push((slot, row));
             }
         }
         // Freed slots in order, the lowest taken first.
-        free.sort_unstable_by(|a, b| b.cmp(a));
-        let mut next = last.iter().map(|s| s.0 + 1).max().unwrap_or(0);
+        for free in &mut free {
+            free.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        let mut next = last.iter().map(|s| s.0 / 2 + 1).max().unwrap_or(0);
         let mut slots: Vec<(usize, usize)> = rows
+            .clone()
             .map(|row| {
-                let slot = kept.get(&row).copied().or_else(|| free.pop().map(|f| f.0));
-                let slot = slot.unwrap_or_else(|| {
-                    next += 1;
-                    next - 1
+                let slot = kept.get(&row).copied().unwrap_or_else(|| {
+                    let places = places(row);
+                    free[places].pop().map_or_else(
+                        || {
+                            next += 1;
+                            (next - 1) * 2 + places
+                        },
+                        |f| f.0,
+                    )
                 });
                 (slot, row)
             })
             .collect();
-        // Spare slots: their rows, while the text still has them.
-        slots.extend(free.into_iter().filter(|&(_, row)| row < count));
+        // Spare slots: their rows, while the text still has them. Not a row
+        // in view that changed to the other kind of slot, which would show
+        // twice, nor more of them than before, as both kinds have some.
+        let room = last.len().saturating_sub(slots.len());
+        let spare = free.into_iter().flatten();
+        let spare = spare.filter(|&(_, row)| row < count && !rows.contains(&row));
+        slots.extend(spare.take(room));
         slots.sort_unstable();
+        st.display.set_slots(&slots);
         last.clone_from(&slots);
         slots
     })
@@ -1190,6 +1210,7 @@ fn match_rects(ed: Ed) -> impl IntoElement {
         ed.marks_rev.get();
         ed.current_match_rev.get();
         ed.sel_rev.get();
+        ed.placed_rev.get();
         ed.composing.with(|_| ());
         let rows = ed.visible_rows();
         let rects = ed.st.borrow().match_rects(rows);
@@ -1217,6 +1238,7 @@ fn selection_rects(ed: Ed) -> impl IntoElement {
     dynamic(move || {
         ed.text_rev.get();
         ed.sel_rev.get();
+        ed.placed_rev.get();
         ed.composing.with(|_| ());
         let rows = ed.visible_rows();
         let rects = ed.st.borrow().selection_rects(rows);
@@ -1239,6 +1261,7 @@ fn bracket_rects(ed: Ed) -> impl IntoElement {
     dynamic(move || {
         ed.text_rev.get();
         ed.sel_rev.get();
+        ed.placed_rev.get();
         ed.composing.with(|_| ());
         if !ed.focused.get() {
             return Vec::new();
@@ -1369,8 +1392,15 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
         }
     });
     let span_ed = ed.clone();
+    let mut row_text = text("");
+    let own = slot.get_untracked().0;
+    if own % 2 == 1 {
+        row_text = row_text.on_text_layout(move |geometry: &nsh_core::TextGeometry| {
+            ed.place_row(own, slot.get_untracked().1, geometry.clone());
+        });
+    }
     line.child(
-        text("")
+        row_text
             .absolute()
             .top_0()
             .left(move || Length::from(indent()))
@@ -1650,6 +1680,7 @@ fn carets(ed: Ed) -> impl IntoElement {
     dynamic(move || {
         ed.text_rev.get();
         ed.sel_rev.get();
+        ed.placed_rev.get();
         // A terminal's caret is the terminal's cursor, at the sink the
         // editor keeps at the caret (`nsh-platform-tui`'s
         // `Keyboard::cursor`): a 2-point bar has no Cells.
@@ -1715,6 +1746,7 @@ fn sink(ed: Ed) -> impl IntoElement {
         scrolling.hold(held, move || {
             ed.text_rev.get();
             ed.sel_rev.get();
+            ed.placed_rev.get();
             let (caret, height) = {
                 let st = ed.st.borrow();
                 st.caret_box(st.primary_head())
@@ -1758,6 +1790,7 @@ fn sink(ed: Ed) -> impl IntoElement {
         computed(move || {
             ed.text_rev.get();
             ed.sel_rev.get();
+            ed.placed_rev.get();
             let rows = accessible_rows.get();
             let origin = sink_origin.get();
             let st = ed.st.borrow();
@@ -1929,6 +1962,7 @@ fn whitespace_marks(ed: Ed) -> impl IntoElement {
             return Vec::new();
         }
         ed.text_rev.get();
+        ed.placed_rev.get();
         ed.composing.with(|_| ());
         let rows = ed.visible_rows();
         let marks = ed.st.borrow().whitespace_marks(rows);

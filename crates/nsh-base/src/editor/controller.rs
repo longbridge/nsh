@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_core::{element::Os, keymap::When, platform::FontScaling, prelude::*};
+use nsh_core::{TextGeometry, element::Os, keymap::When, platform::FontScaling, prelude::*};
 
 use super::{
     EditorChange, EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange,
@@ -135,6 +135,11 @@ pub(crate) struct Ed {
     pub(crate) text_rev: Signal<u64>,
     /// Highlighting progressed (tokens of rows changed).
     pub(crate) hl_rev: Signal<u64>,
+    /// The platform laid out rows in view: where their characters are.
+    pub(crate) placed_rev: Signal<u64>,
+    /// [`Self::placed_rev`] changes once every row of this update is laid
+    /// out.
+    placing: Rc<Cell<bool>>,
     /// The selections changed.
     pub(crate) sel_rev: Signal<u64>,
     /// Diagnostics, decorations or search matches changed.
@@ -267,6 +272,8 @@ impl Ed {
             cx,
             text_rev: signal(0),
             hl_rev: signal(0),
+            placed_rev: signal(0),
+            placing: Rc::default(),
             sel_rev: signal(0),
             marks_rev: signal(0),
             current_match_rev: signal(0),
@@ -2183,6 +2190,37 @@ impl Ed {
         self.reveal_offset(offset, false);
     }
 
+    /// The platform laid out the text of display row `row`, in `slot`: the
+    /// carets and the selections on it go where its characters are.
+    pub(crate) fn place_row(&self, slot: usize, row: usize, geometry: TextGeometry) {
+        let st = self.st.borrow();
+        st.display.place_row(slot, row, geometry);
+        // Most rows that come into view have nothing at their characters.
+        let range = &st.display.row(row).range;
+        let used = st.search.is_some()
+            || st.selections.all().iter().any(|s| {
+                let s = s.range();
+                s.start <= range.end && range.start <= s.end
+            })
+            || !st.bracket_rects(row..row + 1).is_empty();
+        drop(st);
+        let used = used
+            || untracked(|| {
+                self.props.show_whitespaces.get() || self.definition.link.with(Option::is_some)
+            });
+        if !used || self.placing.replace(true) {
+            return;
+        }
+        // The editor's: the row may go before it runs.
+        let ed = self.clone();
+        self.owner.run(|| {
+            after_answer(move || {
+                ed.placing.set(false);
+                ed.placed_rev.update(|r| *r += 1);
+            });
+        });
+    }
+
     /// The display rows to make: those in view and a few around them.
     pub(crate) fn visible_rows(&self) -> std::ops::Range<usize> {
         let st = self.st.borrow();
@@ -2502,7 +2540,22 @@ pub(crate) fn text_width(css: &str, text: &str) -> Points {
     if text.is_empty() || text.len() > 8 {
         return measure(text);
     }
+    // Copies of a mark side by side are drawn closer than one in a text, and
+    // a row measured narrower than it draws is cut off at its end: a mark is
+    // measured between ideographs.
+    if text.chars().all(is_wide_mark) {
+        const HAN: &str = "中";
+        let apart = measure(&format!("{HAN}{text}").repeat(COPIES));
+        return (apart - measure(&HAN.repeat(COPIES))) / COPIES as f32;
+    }
     measure(&text.repeat(COPIES)) / COPIES as f32
+}
+
+/// Whether `c` is a full-width mark (`，`, `。`, `「`).
+fn is_wide_mark(c: char) -> bool {
+    matches!(c, '\u{3001}'..='\u{3003}' | '\u{3008}'..='\u{301f}'
+        | '\u{ff01}'..='\u{ff0f}' | '\u{ff1a}'..='\u{ff20}'
+        | '\u{ff3b}'..='\u{ff40}' | '\u{ff5b}'..='\u{ff60}')
 }
 
 /// The app's fold range as the editor's lines.

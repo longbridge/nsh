@@ -25,12 +25,12 @@
 //! again only the rows around it, so neither costs what the line is long.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     ops::Range,
     rc::Rc,
 };
 
-use nsh_core::geometry::Points;
+use nsh_core::{Affinity, TextGeometry, TextPosition, geometry::Points};
 use ropey::Rope;
 use rustc_hash::FxHashMap;
 use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
@@ -111,6 +111,10 @@ pub(crate) struct Row {
 /// row of a long text takes tens of milliseconds.
 const EAGER_ROWS: usize = 20_000;
 
+/// The most text, in bytes, read at once to learn whether the rows in view
+/// are ASCII ([`DisplayMap::places`]).
+const MAX_SCAN: usize = 1 << 16;
+
 /// How many characters of a row are laid out and drawn (Monaco's
 /// `stopRenderingLineAfter`). The rest stays in the text: it is selected,
 /// copied, searched and edited as any other, and everything placed past the
@@ -136,6 +140,38 @@ const LONG_LINE: usize = 10_000;
 struct LongRow {
     row: usize,
     starts: Vec<(usize, f32)>,
+}
+
+/// A row in view as the platform laid it out (`Text::on_text_layout`): its
+/// text engine knows where each character it draws is, which the widths of
+/// characters measured one by one cannot tell where the font spaces a
+/// character by its neighbors.
+struct PlacedRow {
+    /// The view's slot for the row, and the display row now in it.
+    slot: usize,
+    row: usize,
+    geometry: TextGeometry,
+    /// The row's text as drawn, once the layout was compared with it; the
+    /// inner `None` when the layout is of another text. Empty until asked,
+    /// and again when the rows change.
+    text: OnceCell<Option<RowText>>,
+}
+
+impl PlacedRow {
+    /// The x of buffer offset `offset`, the row's indent left out.
+    fn x(&self, text: &RowText, offset: usize) -> Option<f32> {
+        let at = text.display_offset(offset);
+        let units = text.text[..at].encode_utf16().count() as u32;
+        // With the character before it: at the end of the text as well.
+        let affinity = match units {
+            0 => Affinity::Downstream,
+            _ => Affinity::Upstream,
+        };
+        let caret = self
+            .geometry
+            .caret_rect(TextPosition::new(units, affinity))?;
+        Some(caret.origin.x.0)
+    }
 }
 
 /// The text laid out in display rows.
@@ -167,6 +203,8 @@ pub(crate) struct DisplayMap {
     /// The x of each unit of the last row longer than [`LONG_ROW`] that was
     /// asked for one, until the rows change ([`Self::x_in_row`]).
     long_row: RefCell<LongRow>,
+    /// The rows in view the platform has laid out ([`Self::place_row`]).
+    placed: RefCell<Vec<PlacedRow>>,
     /// A line's text while it is wrapped, reused.
     scratch: String,
     /// A setting changed since the last rebuild: an edit lays everything
@@ -209,6 +247,7 @@ impl DisplayMap {
             widest: Cell::new(Some(0.0)),
             rope: Rope::new(),
             long_row: RefCell::default(),
+            placed: RefCell::default(),
             scratch: String::new(),
             dirty: false,
             cells: false,
@@ -632,6 +671,7 @@ impl DisplayMap {
         self.line_rows = laid.line_rows;
         self.widest.set(None);
         self.long_row.get_mut().starts.clear();
+        self.recheck_placed();
         self.rope = rope.clone();
         self.dirty = false;
         self.build_tops();
@@ -843,6 +883,7 @@ impl DisplayMap {
         new_widths: Vec<f32>,
     ) {
         self.long_row.get_mut().starts.clear();
+        self.recheck_placed();
         let new_rows = new_widths.len();
         let prev_widest = self.widest.get();
         let old_eager = old_rows <= EAGER_ROWS;
@@ -1203,8 +1244,12 @@ impl DisplayMap {
     /// decorations, matches) into ranges of this string and puts the
     /// labels in.
     pub(crate) fn row_text(&self, buffer: &Buffer, row: usize) -> RowText {
-        let range = self.drawn(buffer, row);
-        let source = slice_text(buffer.rope(), range.clone());
+        self.row_text_of(buffer.rope(), row)
+    }
+
+    fn row_text_of(&self, rope: &Rope, row: usize) -> RowText {
+        let range = drawn_range(&self.fonts, rope, &self.row(row).range);
+        let source = slice_text(rope, range.clone());
         let mut text = String::with_capacity(source.len());
         let mut swaps = Vec::new();
         let mut labels = Vec::new();
@@ -1299,6 +1344,11 @@ impl DisplayMap {
         let drawn = self.drawn(buffer, index);
         let text = slice_text(buffer.rope(), drawn.clone());
         let target = x.0 - row.indent.0;
+        if let Some(offset) = self.placed(buffer.rope(), index, |placed, shown| {
+            self.offset_at_placed(placed, shown, index, &text, target)
+        }) {
+            return offset;
+        }
         let mut faced = self.fonts.from(row.range.start);
         let mut cx = 0.0;
         let mut last = None;
@@ -1471,6 +1521,11 @@ impl DisplayMap {
         }
         let end = end.min(rope.len_bytes());
         let start = row.range.start.min(end);
+        if end > start
+            && let Some(x) = self.placed(rope, index, |placed, shown| placed.x(shown, end))
+        {
+            return Points(row.indent.0 + x);
+        }
         if end - start > LONG_ROW
             && let Some(x) = self.x_in_long_row(rope, index, drawn, end)
         {
@@ -1478,6 +1533,147 @@ impl DisplayMap {
         }
         let text = slice_text(rope, start..end);
         Points(row.indent.0 + self.fonts.run_width(start, &text))
+    }
+
+    /// The rows `slots` of the view show now (slot and display row): the
+    /// layouts of the others are dropped.
+    pub(crate) fn set_slots(&self, slots: &[(usize, usize)]) {
+        self.placed.borrow_mut().retain_mut(|placed| {
+            let Ok(at) = slots.binary_search_by_key(&placed.slot, |s| s.0) else {
+                return false;
+            };
+            if placed.row != slots[at].1 {
+                placed.row = slots[at].1;
+                placed.text.take();
+            }
+            true
+        });
+    }
+
+    /// The platform laid out the text of display row `row`, in the view's
+    /// slot `slot`.
+    pub(crate) fn place_row(&self, slot: usize, row: usize, geometry: TextGeometry) {
+        let mut placed = self.placed.borrow_mut();
+        placed.retain(|p| p.slot != slot);
+        placed.push(PlacedRow {
+            slot,
+            row,
+            geometry,
+            text: OnceCell::new(),
+        });
+    }
+
+    /// The rows or their text changed: each layout has to be compared with
+    /// its row's text again.
+    fn recheck_placed(&mut self) {
+        for placed in self.placed.get_mut() {
+            placed.text.take();
+        }
+    }
+
+    /// Which of the display rows `rows` ask the platform where their text
+    /// is ([`Self::place_row`]), from the first on; empty when none does. A
+    /// row of ASCII and ideographs alone does not: its characters are where
+    /// their widths put them.
+    pub(crate) fn places(&self, rows: Range<usize>) -> Vec<bool> {
+        let Some(shown) = self.rows.get(rows.start..rows.end.min(self.rows.len())) else {
+            return Vec::new();
+        };
+        let (Some(first), Some(last)) = (shown.first(), shown.last()) else {
+            return Vec::new();
+        };
+        // The rows' text in one go: most are code. Folded lines are between
+        // the rows, and may be many.
+        let all = first.range.start..last.range.end;
+        let ascii = || {
+            let mut chunks = self.rope.byte_slice(all.clone()).chunks();
+            chunks.all(|chunk| chunk.is_ascii())
+        };
+        if self.cells || (all.len() <= MAX_SCAN && ascii()) {
+            return Vec::new();
+        }
+        let places = |row: &Row| {
+            let text = self
+                .rope
+                .byte_slice(drawn_range(&self.fonts, &self.rope, &row.range));
+            text.chunks()
+                .any(|chunk| !chunk.is_ascii() && chunk.chars().any(is_spaced))
+        };
+        shown.iter().map(places).collect()
+    }
+
+    /// What `read` finds in the platform's layout of row `index`; `None`
+    /// when there is none of the text it shows now (the row is out of
+    /// view, or changed and not laid out yet), or it holds labels or
+    /// right-to-left text.
+    fn placed<T>(
+        &self,
+        rope: &Rope,
+        index: usize,
+        read: impl FnOnce(&PlacedRow, &RowText) -> Option<T>,
+    ) -> Option<T> {
+        let placed = self.placed.borrow();
+        let placed = placed.iter().find(|p| p.row == index)?;
+        let text = placed.text.get_or_init(|| {
+            let text = self.row_text_of(rope, index);
+            let lines = placed.geometry.lines();
+            let drawn = lines.first()?;
+            // A fold's placeholder, the mark of a cut row and what an input
+            // method composes at the end follow the row's own text.
+            let same = text.labels.is_empty()
+                && drawn.text.starts_with(&text.text)
+                && !text.text.chars().any(is_rtl);
+            same.then_some(text)
+        });
+        read(placed, text.as_ref()?)
+    }
+
+    /// [`Self::offset_at`] in the platform's layout of the row: the edges
+    /// of its characters rise from left to right.
+    fn offset_at_placed(
+        &self,
+        placed: &PlacedRow,
+        shown: &RowText,
+        index: usize,
+        text: &str,
+        target: f32,
+    ) -> Option<usize> {
+        let row = &self.rows[index];
+        let start = row.range.start;
+        let mut starts: Vec<usize> = units(text, start, &[], false)
+            .map(|(at, ..)| start + at)
+            .collect();
+        let wraps = self
+            .rows
+            .get(index + 1)
+            .is_some_and(|next| next.line == row.line && !next.first);
+        starts.push(start + text.len());
+        let mut lost = false;
+        let mut x = |at: usize| {
+            placed.x(shown, at).unwrap_or_else(|| {
+                lost = true;
+                0.0
+            })
+        };
+        // The first character whose middle is right of `target`.
+        let units = starts.len() - 1;
+        let (mut low, mut high) = (0, units);
+        while low < high {
+            let middle = usize::midpoint(low, high);
+            if target < f32::midpoint(x(starts[middle]), x(starts[middle + 1])) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        if lost {
+            return None;
+        }
+        // The end of a soft-wrapped row is where the next row starts.
+        Some(match low == units && wraps && units > 0 {
+            true => starts[units - 1],
+            false => starts[low],
+        })
     }
 
     /// The x of `offset` in row `row` (its indent left out), whose `drawn`
@@ -1564,6 +1760,20 @@ impl DisplayMap {
             after_space = grapheme == " ";
             x += width;
         }
+        // Where the platform draws them, once it has laid the row out.
+        let index = row.min(self.rows.len() - 1);
+        let moved = self.placed(buffer.rope(), index, |placed, shown| {
+            out.iter()
+                .map(|w| {
+                    let left = placed.x(shown, w.start)?;
+                    Some((left, placed.x(shown, w.start + w.count)?))
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        for (w, (left, right)) in out.iter_mut().zip(moved.unwrap_or_default()) {
+            w.x = Points(info.indent.0 + left);
+            w.width = Points(right - left);
+        }
         out
     }
 }
@@ -1581,6 +1791,21 @@ pub(crate) struct Whitespace {
     pub(crate) count: usize,
     /// It is a tab.
     pub(crate) tab: bool,
+}
+
+/// Whether the platform may draw `c` closer to its neighbors, or apart from
+/// them, than its own width says: every character but ASCII, kana and
+/// ideographs.
+fn is_spaced(c: char) -> bool {
+    !(c.is_ascii()
+        || matches!(c, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}'
+            | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{3134f}'))
+}
+
+/// Whether `c` is of a right-to-left script.
+fn is_rtl(c: char) -> bool {
+    matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefe}'
+        | '\u{200f}' | '\u{202b}' | '\u{202e}' | '\u{2067}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
 }
 
 /// A row's text as shown, and how its offsets map to the buffer's.

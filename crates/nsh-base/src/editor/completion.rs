@@ -2146,6 +2146,7 @@ pub(crate) fn marks(ed: Ed) -> impl IntoElement {
             ed.completion.rev.get();
             ed.text_rev.get();
             ed.sel_rev.get();
+            ed.placed_rev.get();
             let st = ed.st.borrow();
             let (caret, height) = st.caret_box(st.primary_head());
             let inner = ed.completion.inner.borrow();
@@ -2192,6 +2193,7 @@ fn ghost(ed: Ed) -> impl IntoElement {
         }
         ed.text_rev.get();
         ed.sel_rev.get();
+        ed.placed_rev.get();
         let (text_, at, lh, mid_line) = {
             let st = ed.st.borrow();
             let inner = ed.completion.inner.borrow();

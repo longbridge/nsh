@@ -6,9 +6,12 @@
 
 #![cfg(all(target_os = "macos", feature = "dev"))]
 
+use std::sync::{Arc, Mutex};
+
 use nsh_base::editor::editor;
 use nsh_core::{
-    AttributedText, FontFamily, Points, ResolvedTextStyle, Size, TextEngine,
+    Affinity, AttributedText, FontFamily, MountItem, Points, ResolvedTextStyle, Size, TextEngine,
+    TextPosition,
     platform::{Idiom, Locale, Os},
     prelude::*,
 };
@@ -21,6 +24,7 @@ struct EditorCaretProps {
     text: String,
     font_family: Option<String>,
     font_size: f32,
+    soft_wrap: bool,
 }
 
 #[component]
@@ -28,6 +32,7 @@ fn EditorCaretHarness(props: EditorCaretProps) -> impl IntoElement {
     let mut ed = editor()
         .default_value(props.text)
         .line_numbers(false)
+        .soft_wrap(props.soft_wrap)
         .font_size(px(props.font_size))
         .size_full();
     if let Some(fam) = props.font_family {
@@ -86,6 +91,7 @@ fn editor_end_caret(
                 text: sample_owned.clone(),
                 font_family: fam_owned.clone(),
                 font_size,
+                soft_wrap: false,
             },
         ))
     };
@@ -99,6 +105,174 @@ fn editor_end_caret(
     let start_x = caret_x(&app);
     app.press_key("cmd+right").unwrap();
     caret_x(&app) - start_x
+}
+
+/// An editor of `text` in an app in Chinese, 1200 pt wide.
+fn open_in_chinese(text: &str, soft_wrap: bool) -> Headless {
+    let text = text.to_owned();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(160.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<EditorCaretHarness>(
+            move || EditorCaretProps {
+                text: text.clone(),
+                font_family: None,
+                font_size: 13.0,
+                soft_wrap,
+            },
+        ))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.locale = Locale::parse("zh-Hans").unwrap();
+    let mut app = Headless::start_with_text_engine(config, CoreTextEngine::default).unwrap();
+    app.first_render().unwrap();
+    app.type_text("id:editor", "").unwrap();
+    app
+}
+
+/// The x of every character's start, and of the end, where CoreText draws
+/// the whole line `text`.
+fn drawn_xs(text: &str) -> Vec<f32> {
+    let engine = CoreTextEngine::default();
+    let mut line = AttributedText {
+        no_wrap: true,
+        max_lines: 1,
+        locale: Some(Locale::parse("zh-Hans").unwrap()),
+        ..Default::default()
+    };
+    line.push(
+        text,
+        ResolvedTextStyle {
+            font_family: Some(FontFamily::new("monospace")),
+            font_size: Points(13.0),
+            font_weight: 400,
+            ..Default::default()
+        },
+    );
+    let prepared = engine.prepare(&line);
+    let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+    let mut at = 0;
+    let mut xs = vec![0.0];
+    for c in text.chars() {
+        at += c.len_utf16() as u32;
+        let position = TextPosition::new(at, Affinity::Upstream);
+        xs.push(engine.caret_rect(&layout, position).unwrap().origin.x.0);
+    }
+    xs
+}
+
+/// Lines whose marks CoreText spaces by what is around them, in Chinese.
+const SPACED: [&str; 8] = [
+    "// 调用 API，返回 JSON（见文档）。",
+    "中文，API 中文，再来 API，结束。",
+    "打开文件，3 个参数：path、mode、flag。",
+    "“你好”，他说：“世界！”",
+    "这是一段长测试：逗号，句号。问号？感叹号！括号（一）、（二），书名号《测试》。",
+    "let s = \"你好，world！\"; // 打招呼，再见。",
+    "a，b？c。d",
+    "（（测试））。ID",
+];
+
+#[test]
+fn editor_carets_are_where_coretext_draws_the_row() {
+    for text in SPACED {
+        let mut app = open_in_chinese(text, false);
+        app.press_key("cmd+left").unwrap();
+        let start = caret_x(&app);
+        for (i, x) in drawn_xs(text).into_iter().enumerate() {
+            if i > 0 {
+                app.press_key("right").unwrap();
+            }
+            let caret = caret_x(&app) - start;
+            assert!(
+                (caret - x).abs() <= 1.0,
+                "{text:?} at {i}: the caret is at {caret:.1}, the text at {x:.1}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_press_lands_beside_the_character_coretext_draws_there() {
+    let text = "这是：逗号，API 中文。问号？（一）、（二），path、mode、flag。";
+    let xs = drawn_xs(text);
+    let mut app = open_in_chinese(text, false);
+    app.press_key("cmd+left").unwrap();
+    let start = caret_x(&app);
+    let count = xs.len() - 1;
+    for (part, after) in [(0.2, 0), (0.8, 1)] {
+        for i in 0..count {
+            // Far from the one before: two near each other are a double press.
+            let i = i * 11 % count;
+            let at = xs[i] + (xs[i + 1] - xs[i]) * part;
+            let at = nsh_core::Point::new(px(at), px(8.0));
+            app.press_at(&format!("text:{text}"), at).unwrap();
+            let caret = caret_x(&app) - start;
+            let x = xs[i + after];
+            assert!(
+                (caret - x).abs() <= 1.0,
+                "a press at {at:?}: the caret is at {caret:.1}, the text at {x:.1}"
+            );
+        }
+    }
+}
+
+#[test]
+fn typing_beside_a_mark_moves_the_caret_once() {
+    let text = "问号？感叹号！括号（一）、（二），书名号《测试》";
+    let mut app = open_in_chinese(text, false);
+    app.press_key("cmd+left").unwrap();
+    let start = caret_x(&app);
+    app.press_key("cmd+right").unwrap();
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let seen = frames.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Frame { frame, .. } = item
+                && (frame.size.width.0 - 2.0).abs() < 0.01
+            {
+                seen.lock().unwrap().push(frame.origin.x.0);
+            }
+        }
+    });
+    app.type_text("id:editor", "。").unwrap();
+    // The platform's layout is known before the frame goes out: no frame
+    // has the caret where the widths alone put it.
+    assert_eq!(frames.lock().unwrap().len(), 1);
+    let x = *drawn_xs(&format!("{text}。")).last().unwrap();
+    let caret = caret_x(&app) - start;
+    assert!((caret - x).abs() <= 1.0, "caret {caret:.1}, text {x:.1}");
+}
+
+#[test]
+fn a_tab_and_a_wrap_keep_carets_on_the_drawn_row() {
+    // A tab is drawn as spaces, and each row of a wrapped line is a text.
+    let line = "\t读取配置，失败时返回默认值（见文档）；不要重试，否则会丢失数据。".repeat(4);
+    let mut app = open_in_chinese(&line, true);
+    app.press_key("cmd+left").unwrap();
+    app.press_key("cmd+left").unwrap();
+    let rows: Vec<(String, f32)> = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter_map(|n| n.text)
+        .map(|t| (t.text.text.to_string(), t.content.size.width.0))
+        .filter(|(text, _)| text.contains("，"))
+        .collect();
+    assert!(rows.len() > 1, "{rows:?}");
+    for (text, width) in &rows {
+        // The row's end is not cut off.
+        let drawn = *drawn_xs(text).last().unwrap();
+        assert!(drawn <= width + 1.0, "{text:?} is {drawn} in {width}");
+    }
+    let start = caret_x(&app);
+    // Before the last character of the first row: its end is where the
+    // second starts.
+    app.press_key("cmd+right").unwrap();
+    app.press_key("left").unwrap();
+    let xs = drawn_xs(&rows[0].0);
+    let (x, caret) = (xs[xs.len() - 2], caret_x(&app) - start);
+    assert!((caret - x).abs() <= 1.0, "caret {caret:.1}, text {x:.1}");
 }
 
 #[test]
@@ -147,6 +321,7 @@ fn editor_caret_updates_when_app_locale_changes_at_runtime() {
                 text: sample.to_owned(),
                 font_family: None,
                 font_size: 13.0,
+                soft_wrap: false,
             },
         ))
     };
