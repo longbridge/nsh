@@ -92,7 +92,6 @@ const FILE_DROP_LIMIT = 100;
 const FILE_DROP_MAX_BYTES = 512 * 1024 * 1024;
 /** The press listeners other than `onLongPress`, which alone leaves the taps to the views around. */
 const TAP_EVENTS = ["onPress", "onPressIn", "onPressOut"];
-const MOUSE_EVENTS = ["onMouseEnter", "onMouseLeave", "onMouseMove", "mouseValues"];
 /** The DOM's `buttons` bits, in the order a held button is named by. */
 const MOUSE_BUTTONS = [[1, "left"], [2, "right"], [4, "middle"], [8, "back"], [16, "forward"]];
 /** The DOM's `button` numbers, in the order a released button is named by. */
@@ -6292,7 +6291,8 @@ class Player {
       if (el === this.root && !listened) this.backLetGo = false;
       this.syncHistorySoon();
     }
-    if (el._events.has("onMouseMove") || el._events.has("mouseValues")) this.mouseTracked.add(id);
+    const moves = el._events.has("onMouseMove") || el._events.has("mouseValues");
+    if (moves) this.mouseTracked.add(id);
     else this.mouseTracked.delete(id);
     if (el._events.has("onWheel")) this.wheelTracked.add(id);
     else this.wheelTracked.delete(id);
@@ -6306,7 +6306,9 @@ class Player {
     this.updateFocusable(el);
     this.updateTouchAction(el);
     if (el._kind === "scroll" && el._events.has("onRefresh")) this.installPull(el);
-    if (!el._mouseEvents && MOUSE_EVENTS.some((e) => el._events.has(e))) this.installMouse(el);
+    if (!el._mouseEvents && (moves || el._events.has("onMouseEnter") || el._events.has("onMouseLeave"))) {
+      this.installMouse(el);
+    }
   }
 
   /**
