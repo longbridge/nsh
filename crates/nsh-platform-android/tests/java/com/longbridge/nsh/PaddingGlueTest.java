@@ -3,7 +3,8 @@ package com.longbridge.nsh;
 /**
  * Copies and screen readers leave out the synthetic U+2060 that glues a padded inline span to its zero-height
  * padding attachments, while a U+2060 the text itself carries stays. Ranges are still UTF-16 offsets in the whole
- * laid-out text: one can start or end between the glue and the attachment beside it.
+ * laid-out text: one can start or end between the glue and the attachment beside it. Padding inside a word stands on
+ * U+2060 itself, and no line breaks there.
  *
  * <p>An instrumentation on a device or emulator, built and run as {@link SelectionGeometryTest} (package
  * {@code com.longbridge.nsh.paddinggluetest}). It prints {@code PASS} or {@code FAIL} per check and {@code ok} when
@@ -32,6 +33,7 @@ public final class PaddingGlueTest extends android.app.Instrumentation {
         failed += run("ranges ending between glue and attachments stay unglued", PaddingGlueTest::partialRanges);
         failed += run("a user's own word joiner stays", PaddingGlueTest::userJoiner);
         failed += run("word joiners beside nonempty attachments stay", PaddingGlueTest::nonemptyAttachments);
+        failed += run("padding inside a word keeps the word whole", PaddingGlueTest::wholeWords);
         report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
         android.os.Bundle result = new android.os.Bundle();
         result.putString(android.app.Instrumentation.REPORT_KEY_STREAMRESULT, report.toString());
@@ -58,6 +60,10 @@ public final class PaddingGlueTest extends android.app.Instrumentation {
      * {@code height} dp at {@code at}.
      */
     private static CharSequence attachments(String text, int height, int... at) {
+        return prepared(text, height, TextLayouts.ALIGN_LEFT, at).text;
+    }
+
+    private static TextLayouts.Prepared prepared(String text, int height, int align, int... at) {
         float[] encoded = new float[at.length * 6];
         for (int i = 0; i < at.length; i++) {
             int o = i * 6;
@@ -70,9 +76,8 @@ public final class PaddingGlueTest extends android.app.Instrumentation {
         }
         int[] ints = {0, text.length(), 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0, -1};
         float[] floats = {16, 0, 0, 0, 0, 0, 0, 0, 0};
-        TextLayouts.Prepared prepared = (TextLayouts.Prepared) TextLayouts.prepare(text, ints, floats, new String[0],
-                TextLayouts.ALIGN_LEFT, 0, 0, 2.5f, 0, 0, 0, 0, 0, encoded, null, 400, false, 16, 0);
-        return prepared.text;
+        return (TextLayouts.Prepared) TextLayouts.prepare(text, ints, floats, new String[0],
+                align, 0, 0, 2.5f, 0, 0, 0, 0, 0, encoded, null, 400, false, 16, 0);
     }
 
     /** Both extraction paths give {@code expected} for {@code start..end}. */
@@ -138,5 +143,36 @@ public final class PaddingGlueTest extends android.app.Instrumentation {
     private static String nonemptyAttachments() {
         return check("an inline image's neighboring word joiners", attachments(IMAGE, 8, 1, 9), 0, IMAGE.length(),
                 "x\u2060image\u2060y");
+    }
+
+    /**
+     * At every width a word fits in, its padding breaks no line, and takes the room it takes on U+FFFC. Justified text
+     * answers carets from a layout of its own, which has to have the same lines.
+     */
+    private static String wholeWords() {
+        // No PrecomputedText: lines break around the padding there.
+        if (android.os.Build.VERSION.SDK_INT < 28) return null;
+        String joined = "some non\u2060\u2060bc\u2060\u2060s words, a \uFFFC\u2060Vec\u2060\u2060s";
+        int[] at = {8, 13, 25, 31};
+        String apart = joined.replace("n\u2060", "n\uFFFC").replace("\u2060\u2060s", "\u2060\uFFFCs");
+        for (int align : new int[] {TextLayouts.ALIGN_LEFT, TextLayouts.ALIGN_JUSTIFY}) {
+            TextLayouts.Prepared words = prepared(joined, 0, align, at);
+            int natural = prepared(apart, 0, align, at).desired();
+            if (words.desired() != natural) return "natural width " + words.desired() + " px, on U+FFFC " + natural;
+            int word = 0;
+            for (String one : new String[] {"non\u2060\u2060bc\u2060\u2060s", "\uFFFC\u2060Vec\u2060\u2060s"}) {
+                int[] ends = one.startsWith("n") ? new int[] {3, 8} : new int[] {0, 6};
+                word = Math.max(word, prepared(one, 0, align, ends).desired());
+            }
+            for (int width = word; width <= natural; width++) {
+                android.text.Layout layout = words.layout(width);
+                for (int line = 1; line < layout.getLineCount(); line++) {
+                    int start = layout.getLineStart(line);
+                    if (joined.charAt(start - 1) != ' ') return "align " + align + ", " + width + " px: a line starts at " + start;
+                }
+                if (TextLayouts.geometry(layout) == layout) return "align " + align + ", " + width + " px: carets have other lines";
+            }
+        }
+        return null;
     }
 }

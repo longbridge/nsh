@@ -372,8 +372,9 @@
   join across the padding, and takes the bidi level of what precedes it, so the padding could stand on the wrong side
   of a number or a word. `joiner_hides` therefore keeps U+FFFC between cursive letters, and where the
   nearest letter on either side may run right to left (or is over 32 characters away).
-  Android still breaks there: `StaticLayout` writes U+FFFC over every `ReplacementSpan` before it looks for breaks
-  (`MeasuredParagraph`), so the padding acts as it does elsewhere in a line.
+  Android writes U+FFFC over every `ReplacementSpan` before it looks for breaks (`MeasuredParagraph`), so the text is
+  measured through `TextLayouts.JoinedText`, which leaves these attachments out when asked for that class. Android 8
+  has no `PrecomputedText` to measure so, and still breaks there.
   (Some engines use U+034F COMBINING GRAPHEME JOINER for this; a combining mark would join the grapheme cluster
   before it, the space before a padded span, so an engine that breaks only between clusters could not break after
   that space). The joiner is default ignorable: no engine draws it or gives it an advance. Both are synthetic:

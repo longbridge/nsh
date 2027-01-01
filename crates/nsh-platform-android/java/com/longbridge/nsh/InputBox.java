@@ -635,7 +635,7 @@ final class InputBox extends FrameLayout implements Node {
         this.multiline = multiline;
         this.editable = editable;
         this.submit = submit;
-        // Round to whole pixels like TextLayouts (`AbsoluteSizeSpan(Math.round(size))`), so EditText's natural
+        // Round to whole pixels like TextLayouts (its `FontSpan`), so EditText's natural
         // FontMetricsInt and pixel letter-spacing match the core's measurement on densities such as 2.625
         // (15 * 2.625 = 39.375 -> 39 px).
         float textSizePx = fontSizeDp > 0f ? Math.max(1f, Math.round(fontSizeDp * mounter.density)) : 0f;
