@@ -2097,6 +2097,8 @@ final class Mounter {
             a.addListener(new AnimatorListenerAdapter() {
                 @Override
                 public void onAnimationEnd(Animator animation) {
+                    // Left there, it would keep the view after its delete, and `finishMotion` would move it back.
+                    if (layoutAnimators.get(id) == animation) layoutAnimators.remove(id);
                     if (f.mover == animation) f.mover = null;
                     if (v instanceof Box) ((Box) v).followEnded(animation);
                 }

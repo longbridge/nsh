@@ -121,6 +121,7 @@ final class Native {
     static final int MEDIA_SESSION = 108;
     static final int TEXT_INPUT = 109;
     static final int FILE_DRAG_OVER = 110;
+    static final int MOUSE_DOWN = 111;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -485,11 +486,12 @@ final class Native {
 
     /**
      * Web view {@code id}'s page started download {@code download} ({@code DownloadOffer}): its URL, the file name
-     * the page suggests, its type (null: unknown), and where its bytes come from ({@code "request"}: a request NSH
-     * makes; {@code "none"}: the page holds them).
+     * the page suggests, its type (null: unknown), its size (-1: unknown; the core holds the file to a known one), and
+     * where its bytes come from ({@code "request"}: a request NSH makes; {@code "page"}: the page, which NSH reads;
+     * {@code "none"}: nowhere NSH can read).
      */
     static native void downloadOffer(long handle, int id, String download, String url, String filename, String mimeType,
-            String source);
+            long bytes, String source);
 
     /** Download {@code download} of web view {@code id} received {@code received} bytes ({@code DownloadProgress}). */
     static native void downloadProgress(long handle, int id, String download, long received);

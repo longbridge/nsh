@@ -286,6 +286,72 @@ test('mouse up names the released button, and a number no button has reports not
   delete globalThis.getComputedStyle;
 });
 
+test('a view that heard a button go down hears it released anywhere, once', () => {
+  const root = { parentNode: null, contains: (el) => [outer, child, other].includes(el) };
+  const mkView = (_id, parentNode, events) => ({ _id, parentNode, _events: new Set(events), getBoundingClientRect: () => ({ left: 0, top: 0 }) });
+  const outer = mkView(2, root, ['onMouseUp']);
+  const child = mkView(3, outer, ['onMouseDown', 'onMouseUp']);
+  const other = mkView(4, root, ['onMouseUp']);
+  globalThis.getComputedStyle = () => ({ transform: 'none', width: '100px', height: '100px' });
+  const player = Object.create(Player.prototype);
+  player.root = root;
+  let sent = [];
+  player.event = (id, kind, e) => sent.push([id, kind, e.button, e.pressedButton]);
+  player.point = (e) => [e.clientX, e.clientY];
+  const over = (el) => (globalThis.document = { elementFromPoint: () => el });
+  const event = (button, buttons, target) => ({ pointerType: 'mouse', pointerId: 1, clientX: 5, clientY: 5, button, buttons, target });
+  const take = () => { const all = sent; sent = []; return all; };
+
+  over(child);
+  player.buttonDown(event(1, 4, child));
+  assert.deepEqual(take(), [[3, 'onMouseDown', 'middle', 'middle']]);
+  // Over the view: once, as without the press.
+  player.mouseUp(event(1, 0, child));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'middle', null], [2, 'onMouseUp', 'middle', null]]);
+
+  // Two buttons, one released over another view, one outside the app.
+  player.buttonDown(event(0, 1, child));
+  player.buttonDown(event(2, 3, child));
+  take();
+  over(other);
+  player.mouseUp(event(2, 1, child));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'right', 'left'], [4, 'onMouseUp', 'right', 'left']]);
+  over(null);
+  player.mouseUp(event(0, 0, null));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'left', null]]);
+  player.mouseUp(event(0, 0, null));
+  assert.deepEqual(take(), []);
+
+  // Two held, one let go where no event came: the next move tells.
+  player.buttonDown(event(1, 4, child));
+  player.buttonDown(event(2, 6, child));
+  take();
+  player.buttonsLost(event(-1, 4, null));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'right', 'middle']]);
+  player.buttonsLost(event(-1, 4, null));
+  assert.deepEqual(take(), []);
+
+  // The browser takes the mouse; a removed view hears nothing.
+  player.buttonDown(event(1, 4, child));
+  take();
+  player.buttonsLost(event(-1, 0, null));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'middle', null]]);
+  // The browser kept a release, and the next press comes before any move.
+  player.buttonDown(event(2, 2, child));
+  take();
+  over(other);
+  player.buttonDown(event(2, 2, other));
+  assert.deepEqual(take(), [[3, 'onMouseUp', 'right', 'right']]);
+  over(null);
+  player.buttonDown(event(1, 4, child));
+  take();
+  child._removing = true;
+  player.mouseUp(event(1, 0, null));
+  assert.deepEqual(take(), []);
+  delete globalThis.document;
+  delete globalThis.getComputedStyle;
+});
+
 test('auxClick tracks non-primary buttons, chorded transitions, slop, consumption, removal and common ancestors', () => {
   const mkView = (id, parentNode, events, left = 0, top = 0, extra = {}) => ({
     _id: id,

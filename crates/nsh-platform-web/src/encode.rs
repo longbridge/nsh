@@ -2566,6 +2566,8 @@ pub(crate) fn encode_media_session(
                 .bool(actions.play)
                 .bool(actions.pause)
                 .bool(actions.stop)
+                .bool(actions.next_track)
+                .bool(actions.previous_track)
                 .end();
         }
         _ => {}

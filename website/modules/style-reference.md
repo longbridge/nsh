@@ -432,8 +432,9 @@ For animations driven by values, gestures or springs, use [`nsh`'s animation API
 pointer's appearance. Set [`canDrop`](../elements/drag-and-drop.md#candrop) to decide what a target accepts.
 
 The web, Linux and Android use their own shapes for these keywords. macOS and GPUI have context menu, copy
-and shortcut cursors. The exact shapes depend on the system. For example, Windows shows the arrow for
-`context-menu`, `alias`, `copy` and `cell`.
+and shortcut cursors. Windows adds a small menu (`context-menu`), shortcut arrow (`alias`) or plus sign
+(`copy`) to your pointer. For `cell` it shows a thick white plus with a black outline. The center of the plus
+points to the cell.
 
 ### System controls
 

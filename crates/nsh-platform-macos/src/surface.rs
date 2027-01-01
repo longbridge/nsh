@@ -22,7 +22,7 @@
 //! size, do not make later batches wait, nor do endless animations that
 //! asked for a lower frame rate ([`Surface::defers_batches`]).
 //!
-//! The one exception to "the main thread never waits for JS": when the
+//! There are two exceptions to "the main thread never waits for JS". When the
 //! window resizes the root ([`Surface::resized`]) or a window of the
 //! app's own resizes its root ([`crate::window::resized`]), the main
 //! thread waits for the engine's layout at the new size, at most
@@ -36,7 +36,9 @@
 //! again until it catches up, so a slow app resizes as before, a frame or
 //! more behind; meanwhile each step applies, without waiting, what the
 //! engine finished since the last one, or an animated resize would show
-//! the size of the step that missed until it ended (#4353).
+//! the size of the step that missed until it ended (#4353). The other is an
+//! input method that asks where an editor's caret is right after a scroll
+//! ([`Surface::catch_up`]), with the same limit.
 
 use std::{
     cell::{Cell, RefCell},
@@ -89,6 +91,9 @@ enum Message {
     Run(MainThreadTask),
     /// A multiline edit's layout has arrived, even if the box stayed the same size.
     RevealCaret(NodeId, u32),
+    /// The engine handled what was sent before this ([`Surface::catch_up`]),
+    /// the count of such questions.
+    CaughtUp(u64),
     /// Texts painted again out of sparse atlases once the batches kept
     /// quiet ([`crate::text::compact_rasters`]).
     Moved(crate::text::Rasters),
@@ -520,9 +525,15 @@ pub(crate) struct Surface {
     /// The deadline the timer scheduled waits for
     /// ([`Surface::keep_deadline`]).
     keeper: Cell<Option<f64>>,
-    /// The engine missed the deadline of a resize ([`RESIZE_WAIT`]): later
-    /// resizes do not wait until it reports one done.
-    resize_late: Cell<bool>,
+    /// The engine missed the deadline of a resize or of
+    /// [`Surface::catch_up`] ([`RESIZE_WAIT`]): later ones do not wait until
+    /// it reports one done.
+    engine_late: Cell<bool>,
+    /// The questions of [`Surface::catch_up`] so far.
+    caught_up: Cell<u64>,
+    /// When a scroll view last reported another offset
+    /// ([`crate::scroll::real_now`]).
+    pub(crate) scrolled_at: Cell<f64>,
     /// The move count ([`crate::sight::moves`]) the last revisit started
     /// at: frames revisit only when it moved ([`Surface::tick`]).
     revisited: Cell<u64>,
@@ -709,7 +720,9 @@ impl Surface {
             applying: Cell::new(false),
             drain_after_apply: Cell::new(false),
             keeper: Cell::new(None),
-            resize_late: Cell::new(false),
+            engine_late: Cell::new(false),
+            caught_up: Cell::new(0),
+            scrolled_at: Cell::new(f64::NEG_INFINITY),
             revisited: Cell::new(0),
             inputs_lifted: Cell::new(true),
             inputs: RefCell::default(),
@@ -939,7 +952,7 @@ impl Surface {
         self.chrome.remove_menu(self.mtm);
         self.js_frame.set(false);
         self.queued.borrow_mut().clear();
-        self.resize_late.set(false);
+        self.engine_late.set(false);
         self.frame_callbacks.borrow_mut().clear();
         self.removals.clear();
         self.background_frames.set(0);
@@ -1078,6 +1091,26 @@ impl Surface {
     /// batches are being applied or the windows are borrowed: a resize
     /// from there would apply batches inside them.
     pub(crate) fn await_layout(self: &Rc<Self>, id: NodeId, size: Size<Points>) {
+        self.await_message(|m| matches!(m, Message::Resized(i, s) if *i == id && *s == size));
+    }
+
+    /// Waits for the engine to handle what was sent to it so far and applies
+    /// what came of it, as [`Surface::await_layout`] does for a size: for an
+    /// input method, which asks just once where an input is
+    /// (`text_input::catch_up`).
+    pub(crate) fn catch_up(self: &Rc<Self>) {
+        let Some(outbox) = self.outbox.borrow().clone() else {
+            return;
+        };
+        let count = self.caught_up.get() + 1;
+        self.caught_up.set(count);
+        self.control(|c| c.flush(move |_| outbox.send(Message::CaughtUp(count))));
+        self.await_message(|m| matches!(m, Message::CaughtUp(c) if *c == count));
+    }
+
+    /// Applies what the engine sends until `is_last` holds of a message, at
+    /// most [`RESIZE_WAIT`].
+    fn await_message(self: &Rc<Self>, is_last: impl Fn(&Message) -> bool) {
         if self.mounter.try_borrow_mut().is_err() || self.windows.try_borrow_mut().is_err() {
             return;
         }
@@ -1091,7 +1124,7 @@ impl Surface {
         // the last step is applied now: in AppKit's animated resizes the
         // main queue does not drain, and a missed deadline left the content
         // at that step's size until the animation ended (#4353).
-        let late = self.resize_late.get();
+        let late = self.engine_late.get();
         let deadline = Instant::now() + RESIZE_WAIT;
         let monitor = self.perf.borrow().clone();
         let mut applied = false;
@@ -1116,13 +1149,13 @@ impl Surface {
                     let Some(message) = message else {
                         break;
                     };
-                    done = matches!(message, Message::Resized(i, s) if i == id && s == size);
+                    done = is_last(&message);
                     applied |= self.handle(message, monitor.as_deref());
                 }
-                // Only the layout at this size catches the engine up: one
-                // of an earlier step, applied above, does not.
+                // Only the message waited for catches the engine up: the
+                // layout of an earlier step, applied above, does not.
                 if !done {
-                    self.resize_late.set(true);
+                    self.engine_late.set(true);
                 }
                 // The new size changes what can be seen even when the
                 // layout at it sends nothing (a static tree in a root that
@@ -1263,9 +1296,10 @@ impl Surface {
                 }
             }
             Message::Resized(id, size) => {
-                self.resize_late.set(false);
+                self.engine_late.set(false);
                 crate::window::laid_out(self, id, size);
             }
+            Message::CaughtUp(_) => self.engine_late.set(false),
             // A module's main-thread function: this surface is current
             // while it runs (`crate::native_view`, `crate::presenting_view`).
             Message::Run(task) => crate::presenting::run_for(Rc::downgrade(self), || task.run()),
@@ -1347,6 +1381,7 @@ impl Surface {
             *at = Some(now);
         }
         crate::access::prepare(batch);
+        let outer = crate::image::begin_batch();
         self.mounter.borrow_mut().begin_batch(&batch.items);
         for item in &batch.items {
             self.anim.borrow_mut().apply(item);
@@ -1360,6 +1395,7 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        crate::image::batch_applied(outer);
         crate::scroll::pin_moved_bars(self);
         self.anim.borrow().invalidate_visibility();
         if was_suppressed && self.anim_wants_frames() {

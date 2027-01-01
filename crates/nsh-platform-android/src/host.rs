@@ -2781,6 +2781,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
     url: JString<'_>,
     filename: JString<'_>,
     mime_type: JString<'_>,
+    bytes: jlong,
     source: JString<'_>,
 ) {
     use nsh_core::webview::{self, DownloadOffer, WebDownloadSource};
@@ -2794,6 +2795,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
     };
     let source = match java_string(&mut env, &source).as_deref() {
         Some("request") => WebDownloadSource::Request,
+        Some("page") => WebDownloadSource::Page,
         _ => WebDownloadSource::None,
     };
     let offer = DownloadOffer {
@@ -2801,9 +2803,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
         url,
         filename: java_string(&mut env, &filename).unwrap_or_default(),
         mime_type: java_string(&mut env, &mime_type),
-        // Not the WebView's length: maybe a compressed one, and the core
-        // holds the file to a declared size.
-        bytes: None,
+        // -1 when nothing says.
+        bytes: u64::try_from(bytes).ok(),
         // The listener does not say how the page asked.
         method: None,
         source,
