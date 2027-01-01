@@ -410,7 +410,12 @@ pub(crate) fn key_event(
         // Key equivalents (menus) and key monitors (`nsh/keymap` and the
         // raw keys of focused views, `nsh/keyboard`) are the
         // application's, which hands the key to its key window.
-        if window.isKeyWindow() {
+        let key = window.isKeyWindow();
+        if !key && kind == NSEventType::KeyDown {
+            // As the key monitor does, which does not see this one.
+            crate::input::forget_pressed_control(surface);
+        }
+        if key {
             app.sendEvent(&event);
         } else if kind == NSEventType::KeyDown && crate::keymap::fires(surface, &event) {
             // The app's key monitor never sees a window's own events: it

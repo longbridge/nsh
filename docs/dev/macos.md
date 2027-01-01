@@ -1197,7 +1197,11 @@ clips.
 A modal remembers the input or Tab stop that had the focus when it was
 presented (`ModalNav::focus_before`, held weakly) and gives it back when it
 closes, if the focus fell to the root or the window meanwhile: Escape on a
-popover returns to its trigger. A field edits in the window's shared field
+popover returns to its trigger. A control takes no focus from the mouse, so
+with nothing focused the modal remembers the control just pressed
+(`input::take_pressed_control`; a key going down forgets it, as does a press
+elsewhere): the dialog a button opens gives that button the focus, as on
+Windows, where the press had focused it. A field edits in the window's shared field
 editor, which leaves the tree when editing ends, so the input that owns the
 editor is what is remembered; it comes back through `focus()`, with the caret
 at the end and its text not selected. A web view whose page has the keyboard

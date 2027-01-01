@@ -150,6 +150,10 @@ pub(crate) struct Input {
     window_control: RefCell<Option<(NshView, WindowControl)>>,
     /// The mouse, while its left button is down.
     pointer: RefCell<Option<Pointer>>,
+    /// The control under the last left press, until a key goes down or a
+    /// modal opens. It took no focus ([`down`]), but a modal it opens gives
+    /// it the focus when it closes ([`take_pressed_control`]).
+    pressed_control: RefCell<Option<objc2::rc::Weak<ViewObj>>>,
     /// Non-primary mouse button presses tracked for `onAuxClick`.
     aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, u32>>,
     /// The views that heard `onMouseDown` of a button still down.
@@ -1975,6 +1979,18 @@ pub(crate) fn is_key_control(view: &NshView) -> bool {
     is_key_stop(view) && view.state().events.contains(EventKind::Press)
 }
 
+/// The control the user just pressed with the mouse, which a modal opening
+/// now gives the focus back to. It is taken: a later modal, which the press
+/// did not open, does not return to it.
+pub(crate) fn take_pressed_control(surface: &Surface) -> Option<objc2::rc::Weak<ViewObj>> {
+    surface.input.pressed_control.take()
+}
+
+/// Forgets the control last pressed: what opens next, a key opens.
+pub(crate) fn forget_pressed_control(surface: &Surface) {
+    surface.input.pressed_control.take();
+}
+
 /// `focus()` on a view that is not an input: the keyboard focus moves to
 /// it as Tab moves it there (its `becomeFirstResponder` sets `focus:` and
 /// reports `onFocus`), if it is a stop of Tab ([`is_key_stop`]).
@@ -2850,6 +2866,7 @@ fn down(
     flags: NSEventModifierFlags,
 ) {
     let shift = flags.contains(NSEventModifierFlags::Shift);
+    forget_pressed_control(surface);
     // A release we never saw.
     if let Some(stale) = take(surface) {
         finish(surface, stale, true);
@@ -2912,6 +2929,10 @@ fn down(
     input.js_block.set(false);
     let native = hit.native.is_some();
     let views = chain(&hit.view);
+    if !native && let Some(control) = views.iter().find(|view| is_key_control(view)) {
+        let obj: &ViewObj = control;
+        *input.pressed_control.borrow_mut() = Some(objc2::rc::Weak::from(obj));
+    }
     // Stop momentum snaps, smooth wheel glides, or remaining coasting in
     // ancestor scroll views so the target does not slide away before release
     // (programmatic and keyboard scroll animations keep running).

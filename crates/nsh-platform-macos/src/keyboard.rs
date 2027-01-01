@@ -156,6 +156,7 @@ pub(crate) fn install(surface: &Rc<Surface>) {
 fn press(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     match event.r#type() {
         NSEventType::KeyDown => {
+            crate::input::forget_pressed_control(surface);
             // The app's shortcuts keep their precedence: a binding that
             // fires consumes the key before any view or menu sees it.
             if crate::keymap::pressed(surface, event) {

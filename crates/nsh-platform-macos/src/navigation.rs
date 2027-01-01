@@ -217,8 +217,8 @@ struct ModalNav {
     closed: bool,
     reported: Reported,
     /// What had the keyboard focus when it was presented (a popover's
-    /// trigger, a field): it gets the focus back when the modal closes, as
-    /// on the other desktops.
+    /// trigger, a field), or with none the control the mouse had just
+    /// pressed: it gets the focus when the modal closes.
     focus_before: Option<FocusBefore>,
 }
 
@@ -1918,7 +1918,17 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     m.host = Some(host.clone());
     m.closed = false;
     m.reported = Reported::default();
-    m.focus_before = focused(&host);
+    // A control takes no focus from the mouse, so nothing may have it: the
+    // one just pressed opened the modal, and gets the focus as it would on
+    // Windows, where the press focuses it.
+    let pressed = crate::input::take_pressed_control(surface);
+    m.focus_before = focused(&host).or_else(|| {
+        Some(FocusBefore {
+            view: pressed?,
+            stop: Stop::View,
+            page: false,
+        })
+    });
     if view.has_parent() {
         view.unparent();
     }
