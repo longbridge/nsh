@@ -618,6 +618,14 @@ export class Shown {
   }
   show(value: any): void {
     const current = this.nodes;
+    // One node in the place of another, as most are.
+    if (value instanceof ViewNode && current.length === 1 && value.tag !== "#placeholder" && !touchesFollowed()) {
+      if (current[0] === value) return;
+      remove(this.parent, current[0]);
+      insertBefore(this.parent, value, this.marker);
+      this.nodes = [value];
+      return;
+    }
     const next: ViewNode[] = [];
     if (!isText(value)) {
       collect(value, next);
