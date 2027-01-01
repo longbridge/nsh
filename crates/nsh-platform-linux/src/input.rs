@@ -1444,7 +1444,8 @@ pub(crate) fn open_edit_menu(
     )));
     popover.connect_closed(|menu| {
         let menu = menu.clone();
-        INPUT_EDIT_MENU.with(|m| {
+        // Gone already if the thread ends with the menu open.
+        let _ = INPUT_EDIT_MENU.try_with(|m| {
             let mut m = m.borrow_mut();
             if m.as_ref() == Some(&menu) {
                 *m = None;
@@ -1460,11 +1461,13 @@ pub(crate) fn open_edit_menu(
 /// opened: GTK makes the menu's item the window's focus widget, which is
 /// not the input losing the focus (a `GtkText` treats its own menu so too).
 pub(crate) fn in_edit_menu(focus: &gtk::Widget) -> bool {
-    INPUT_EDIT_MENU.with(|m| {
-        m.borrow()
-            .as_ref()
-            .is_some_and(|menu| focus.is_ancestor(menu))
-    })
+    INPUT_EDIT_MENU
+        .try_with(|m| {
+            m.borrow()
+                .as_ref()
+                .is_some_and(|menu| focus.is_ancestor(menu))
+        })
+        .unwrap_or(false)
 }
 
 /// Closes the edit menu an input opened (`Command::CloseEditMenu`).
