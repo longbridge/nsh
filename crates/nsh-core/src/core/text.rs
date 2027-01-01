@@ -664,15 +664,7 @@ impl<M: TextEngine> Core<M> {
                             return;
                         }
                         parts.padding.push((out.text.len(), out.len_utf16()));
-                        let mut buf = [0; 4];
-                        let glue = crate::text::PADDING_GLUE.encode_utf8(&mut buf);
-                        if !start {
-                            out.push(glue, inner);
-                        }
-                        out.push_attachment(crate::geometry::size_pt(w, 0.0), inner);
-                        if start {
-                            out.push(glue, inner);
-                        }
+                        out.push_padding(w, start, inner);
                     };
                     pad(out, parts, first, true);
                     self.collect_text(c, inner, out, parts, in_press || press);

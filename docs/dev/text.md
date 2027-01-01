@@ -353,14 +353,17 @@
   the runs.
 - **Span padding**: horizontal padding on a nested `<Text>` takes room in the line as a zero-height attachment at each
   end of the span (`span_padding`; `TextContext::spacers` marks them, so they place no view), in the span's style so
-  its background covers them. Each is glued to the span's characters by a U+2060 WORD JOINER on its inner side
-  (`text::PADDING_GLUE`): `[U+FFFC][U+2060]text[U+2060][U+FFFC]`. UAX #14 keeps the characters on both sides of a
+  its background covers them. `AttributedText::push_padding` appends each attachment and its inner U+2060 WORD JOINER
+  (`text::PADDING_GLUE`) as one run: `[U+FFFC][U+2060]text[U+2060][U+FFFC]`. UAX #14 keeps the characters on both sides of a
   word joiner together, and every engine breaks lines by UAX #14 (CoreText, ICU in `StaticLayout`, Pango,
   DirectWrite, the web's `wrap::glue`). After `collect_text`, `AttributedText::join_padding` checks each outer
-  edge separately. It skips spaces and nonwrapping text. Where the two line break classes suffice (letters
-  and digits together, ideographs beside them, or punctuation that already holds the attachment on the outside),
-  there is no scan. Otherwise compare breaks with and without the padding from that edge's safe split through
-  the next character.
+  edge separately. It skips spaces, nonwrapping text and edges held by a neighboring spacer's inner joiner.
+  For nested, touching or empty spans, find each group of consecutive spacers once and look at the characters
+  on either side. At the start or end of the paragraph there is no word to split. Punctuation on the outside
+  can already hold the attachment, including quotation marks on either side. `padding_break_by_class` answers
+  common pairs without a scan, including letters and digits, ideographs and Hangul syllables, and a Latin letter
+  before a hyphen or a percent sign. Otherwise compare breaks with and without the padding from that edge's
+  safe split through the next character.
   Leave two characters of line break class SA to the platform's dictionary (Thai, Lao, Khmer, Burmese).
   Where padding adds a break (between a padded `Vec` and the `s` after it), insert a joiner on that outer edge
   too and shift the UTF-16 offsets, without collecting the paragraph again.

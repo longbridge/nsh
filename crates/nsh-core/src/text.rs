@@ -847,6 +847,42 @@ impl AttachmentCopyText {
 
 const PADDING_PAIR: usize = ATTACHMENT_CHAR.len_utf8() + PADDING_GLUE.len_utf8();
 
+/// Whether padding between two neighbors adds a break, where their line break
+/// classes alone decide. `None`: the characters before them matter too.
+fn padding_break_by_class(
+    before: unicode_linebreak::BreakClass,
+    after: unicode_linebreak::BreakClass,
+) -> Option<bool> {
+    use unicode_linebreak::BreakClass::{
+        Alphabetic, BeforeAndAfter, ClosePunctuation, ComplexContext, ConditionalJapaneseStarter,
+        Exclamation, HangulLvSyllable, HangulLvtSyllable, HebrewLetter, Hyphen, Ideographic,
+        NonStarter, Numeric, Postfix, Symbol,
+    };
+    let letter = |c| matches!(c, Alphabetic | HebrewLetter | Numeric | ComplexContext);
+    let ideograph = |c| matches!(c, Ideographic | HangulLvSyllable | HangulLvtSyllable);
+    if letter(before) {
+        if letter(after) {
+            return Some(before != ComplexContext || after != ComplexContext);
+        }
+        if ideograph(after) || after == BeforeAndAfter {
+            return Some(false);
+        }
+        if matches!(after, Hyphen | NonStarter | ConditionalJapaneseStarter)
+            || (after == Postfix && before != ComplexContext)
+        {
+            return Some(true);
+        }
+    } else if (ideograph(before) && (letter(after) || ideograph(after) || after == BeforeAndAfter))
+        || (matches!(
+            before,
+            ClosePunctuation | Exclamation | NonStarter | BeforeAndAfter | Symbol
+        ) && (matches!(after, Alphabetic | ComplexContext) || ideograph(after)))
+    {
+        return Some(false);
+    }
+    None
+}
+
 /// Whether the outer edge of this padding adds a break. Look back only
 /// to a safe split, skipping the other spacers of nested or adjacent spans.
 fn padding_break(
@@ -854,41 +890,66 @@ fn padding_break(
     pads: &[(usize, u32)],
     i: usize,
     edge: usize,
+    run: &mut std::ops::Range<usize>,
     plain: &mut String,
 ) -> bool {
     use unicode_linebreak::{
         BreakClass::{
-            Alphabetic, CloseParenthesis, ClosePunctuation, ComplexContext, Exclamation,
-            HebrewLetter, Ideographic, InfixSeparator, Numeric, OpenPunctuation, Symbol,
+            CloseParenthesis, ClosePunctuation, Exclamation, InfixSeparator, OpenPunctuation,
+            Quotation, Symbol,
         },
         break_property, linebreaks, split_at_safe,
     };
     let byte = pads[i].0;
-    let mut right = byte + PADDING_PAIR;
+    let right = byte + PADDING_PAIR;
     let class = |c: char| break_property(c as u32);
-    if let (Some(a), Some(b)) = (s[..byte].chars().next_back(), s[right..].chars().next()) {
-        let (a, b) = (class(a), class(b));
-        // Only punctuation outside the padding already holds the attachment (LB13, LB14).
-        if (edge == byte && a == OpenPunctuation)
-            || (edge == right
-                && matches!(
-                    b,
-                    ClosePunctuation | CloseParenthesis | Exclamation | InfixSeparator | Symbol
-                ))
+    // The inner joiner of a pair right beside this edge holds it.
+    let glue = PADDING_GLUE.len_utf8();
+    let prev = i.checked_sub(1).map(|j| pads[j].0);
+    if edge == byte
+        && prev == Some(byte.wrapping_sub(PADDING_PAIR))
+        && s[byte - glue..].starts_with(PADDING_GLUE)
+        || edge == right
+            && pads.get(i + 1).is_some_and(|p| p.0 == right)
+            && s[right..].starts_with(PADDING_GLUE)
+    {
+        return false;
+    }
+    // The spacers right beside each other around this one.
+    if !run.contains(&i) {
+        *run = i..i + 1;
+        while run.start > 0 && pads[run.start - 1].0 + PADDING_PAIR == pads[run.start].0 {
+            run.start -= 1;
+        }
+        while pads
+            .get(run.end)
+            .is_some_and(|p| p.0 == pads[run.end - 1].0 + PADDING_PAIR)
         {
-            return false;
+            run.end += 1;
         }
-        let simple = |c| {
-            matches!(
-                c,
-                Alphabetic | HebrewLetter | Numeric | ComplexContext | Ideographic
-            )
-        };
-        if simple(a) && simple(b) {
-            return a != Ideographic
-                && b != Ideographic
-                && !(a == ComplexContext && b == ComplexContext);
-        }
+    }
+    let (start, end) = (pads[run.start].0, pads[run.end - 1].0 + PADDING_PAIR);
+    let (Some(a), Some(after)) = (s[..start].chars().next_back(), s[end..].chars().next()) else {
+        return false;
+    };
+    let (a, b) = (class(a), class(after));
+    // Punctuation outside the padding already holds the attachment (LB13, LB14, LB19).
+    if (edge == start && matches!(a, OpenPunctuation | Quotation))
+        || (edge == end
+            && matches!(
+                b,
+                ClosePunctuation
+                    | CloseParenthesis
+                    | Exclamation
+                    | InfixSeparator
+                    | Symbol
+                    | Quotation
+            ))
+    {
+        return false;
+    }
+    if let Some(adds) = padding_break_by_class(a, b) {
+        return adds;
     }
     let (_, left) = split_at_safe(&s[..edge]);
     let next = s[edge..].chars().next().expect("inside the paragraph");
@@ -896,17 +957,8 @@ fn padding_break(
     if !linebreaks(padded).any(|(at, _)| at == left.len()) {
         return false;
     }
-    for &(byte, _) in &pads[i + 1..] {
-        if byte != right {
-            break;
-        }
-        right += PADDING_PAIR;
-    }
-    let Some(after) = s[right..].chars().next() else {
-        return false;
-    };
     plain.clear();
-    for j in (0..=i).rev() {
+    for j in (0..=run.start).rev() {
         let start = if j == 0 {
             0
         } else {
@@ -917,13 +969,6 @@ fn padding_break(
         if j == 0 || !rest.is_empty() || !split_at_safe(plain).0.is_empty() {
             break;
         }
-    }
-    let Some(before) = plain.chars().next_back() else {
-        return false;
-    };
-    // Dictionary breaks (Thai, Lao, Khmer, Burmese) belong to the platform.
-    if class(before) == ComplexContext && class(after) == ComplexContext {
-        return false;
     }
     let at = plain.len();
     plain.push(after);
@@ -942,7 +987,7 @@ impl AttributedText {
         spacers.clear();
         spacers.reserve(pads.len() * 2);
         let mut joins = Vec::new();
-        let mut plain = String::new();
+        let (mut run, mut plain) = (0..0, String::new());
         for (i, &(byte, unit)) in pads.iter().enumerate() {
             let opens = self.text[byte..].starts_with(ATTACHMENT_CHAR);
             let edge = if opens { byte } else { byte + PADDING_PAIR };
@@ -955,7 +1000,7 @@ impl AttributedText {
                 && self.text.as_bytes()[edge] != b' '
                 && !self.no_wrap
                 && joins.last().is_none_or(|&(at, _, _)| at != edge)
-                && padding_break(&self.text, pads, i, edge, &mut plain)
+                && padding_break(&self.text, pads, i, edge, &mut run, &mut plain)
             {
                 joins.push((edge, unit + u32::from(!opens), opens));
                 spacers.push(start + 2);
@@ -1509,6 +1554,24 @@ impl AttributedText {
             index,
             width: size.width,
             height: size.height,
+        });
+    }
+
+    /// The attachment of a span's padding, with its joiner on the inner side.
+    pub(crate) fn push_padding(&mut self, width: f32, start: bool, style: ResolvedTextStyle) {
+        let index = self.len_utf16() + u32::from(!start);
+        self.push_run(
+            if start {
+                "\u{fffc}\u{2060}"
+            } else {
+                "\u{2060}\u{fffc}"
+            },
+            style,
+        );
+        self.attachments.push(TextAttachment {
+            index,
+            width: Points(width),
+            height: Points::ZERO,
         });
     }
 
