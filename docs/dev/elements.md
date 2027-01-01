@@ -1174,7 +1174,7 @@ the host runs it again on `DOMContentLoaded` and once the page has loaded.
 
 The script holds the page in two ways, since the page can undo either. The rules are in a constructed
 style sheet, which works while the page loads and which no content security policy refuses, as it can
-a `<style>` element. They weigh two ids, so they go before the `!important` ones in the page's own
+a `<style>` element. They weigh nine ids, so they go before the `!important` ones in the page's own
 sheets; a WebView on Android can be too old for cascade layers. Chromium goes through the whole page
 when a sheet comes, goes or changes. So this one is there before the page, with the rules that fit
 most pages, and a look takes them off the two elements by an attribute (`nsh-look`). Once the document

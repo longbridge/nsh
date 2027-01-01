@@ -125,7 +125,7 @@ pub fn reply(id: u64, result: Result<JsonValue, String>) -> EventPayload {
 ///
 /// Two things hold the page, as it can undo either. A constructed sheet works
 /// while the page loads, whatever its content security policy. Its rules weigh
-/// two ids, so their `!important` comes before those in the page's sheets; it
+/// nine ids, so their `!important` comes before those in the page's sheets; it
 /// is an id with a space, which no element may have. The `style` attributes of
 /// both elements come before a layer of the page's own as well, and stay when
 /// the page sets `adoptedStyleSheets` anew. They get `overflow-inline` and
@@ -155,12 +155,13 @@ const SCROLL_SCRIPT: &str = r"function (scrolls) {
     sides: [],
   };
   hold.scrolls = scrolls;
+  const most = ':not(#no\\ id)'.repeat(9) + ':not([nsh-look])';
   // The rules for a page whose body is to have these two.
   const sheet = (x, y) => {
     const { sheet } = hold;
     const rules = hold.scrolls ? '' : `
-      html:not(#no\\ id):not(#no\\ id):not([nsh-look]) { overflow: hidden !important; }
-      body:not(#no\\ id):not(#no\\ id):not([nsh-look]) { overflow-x: ${x} !important; overflow-y: ${y} !important; }`;
+      html${most} { overflow: hidden !important; }
+      body${most} { overflow-x: ${x} !important; overflow-y: ${y} !important; }`;
     if (sheet.replaceSync) {
       if (rules !== hold.rules) sheet.replaceSync(rules);
       const sheets = document.adoptedStyleSheets;
