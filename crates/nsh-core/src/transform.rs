@@ -499,8 +499,6 @@ pub struct Decomposed {
 pub(crate) struct Parsed {
     pub(crate) ops: Vec<TransformOp>,
     rems: u32,
-    /// An entry past the 32nd is in `rem`.
-    past: bool,
 }
 
 impl Parsed {
@@ -510,28 +508,21 @@ impl Parsed {
 
     /// An entry that is in `rem` when `rem`.
     fn push_length(&mut self, (op, rem): (TransformOp, bool)) {
-        if rem {
-            match 1_u32.checked_shl(self.ops.len() as u32) {
-                Some(bit) => self.rems |= bit,
-                None => self.past = true,
-            }
-        }
+        let bit = u32::from(rem).checked_shl(self.ops.len() as u32);
+        self.rems |= bit.unwrap_or(0);
         self.ops.push(op);
     }
 
     /// Which entries are in `rem`, the first at bit 0; none where the text
     /// has to tell, for more entries than there are bits.
     pub(crate) fn rems(&self) -> u32 {
-        if self.past { 0 } else { self.rems }
+        if self.ops.len() > 32 { 0 } else { self.rems }
     }
 }
 
 impl From<Vec<TransformOp>> for Parsed {
     fn from(ops: Vec<TransformOp>) -> Self {
-        Parsed {
-            ops,
-            ..Self::default()
-        }
+        Parsed { ops, rems: 0 }
     }
 }
 
@@ -744,7 +735,7 @@ mod tests {
             r.map(|ops| ops.iter().map(|o| (o.kind, o.value)).collect::<Vec<_>>())
         };
         assert_eq!(
-            one(parse_translate("10px 50%")),
+            one(parse_translate("10px 50%").map(|parsed| parsed.ops)),
             Some(vec![(TranslateX, 10.0), (TranslateYFraction, 0.5)])
         );
         assert_eq!(one(parse_rotate("x 90deg")), Some(vec![(RotateX, 90.0)]));

@@ -5245,7 +5245,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        let css = |text: &str| crate::css::clip_path(text);
+        let css = |text: &str| crate::css::clip_path(text).map(|(clip, _)| clip);
         let bevel = "polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)";
         let inset = ClipInset::new().top(px(8.0)).rounded(px(12.0));
         assert_eq!(clip(bevel), css(bevel));

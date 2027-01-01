@@ -2832,8 +2832,8 @@ mod tests {
                 Filter::Sepia(1.0),
             ])
         );
-        assert_eq!(filter_list(""), Some(Vec::new()));
-        assert_eq!(filter_list("none"), Some(Vec::new()));
+        assert_eq!(filter_list(""), Some((Vec::new(), 0)));
+        assert_eq!(filter_list("none"), Some((Vec::new(), 0)));
     }
 
     #[test]
@@ -2852,7 +2852,7 @@ mod tests {
             assert_eq!(filters(bad), None, "{bad}");
         }
         assert_eq!(
-            filter_list("drop-shadow(-2px -3px 4px red)"),
+            filter_list("drop-shadow(-2px -3px 4px red)").map(|(list, _)| list),
             Some(vec![(
                 Filter::DropShadow {
                     offset_x: px(-2.0),
@@ -2864,7 +2864,7 @@ mod tests {
             )])
         );
         assert_eq!(
-            filter_list("drop-shadow(2px 2px 0px)"),
+            filter_list("drop-shadow(2px 2px 0px)").map(|(list, _)| list),
             Some(vec![(
                 Filter::DropShadow {
                     offset_x: px(2.0),
