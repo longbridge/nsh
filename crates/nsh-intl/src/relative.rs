@@ -317,6 +317,37 @@ mod tests {
         );
     }
 
+    /// Traditional Chinese as ICU 79 (CLDR 49) writes it, in Taiwan and in
+    /// Hong Kong, whose words Macau shares.
+    #[test]
+    fn traditional_chinese_has_words_of_its_own() {
+        use Numeric::{Always, Auto};
+        use Style::{Long, Narrow, Short};
+        for (tag, value, unit, style, numeric, expected) in [
+            ("zh-TW", -5.0, Unit::Minute, Long, Always, "5 分鐘前"),
+            ("zh-Hant", 2.0, Unit::Hour, Short, Always, "2 小時後"),
+            ("zh-TW", -3.0, Unit::Week, Narrow, Always, "3 週前"),
+            ("zh-TW", 0.0, Unit::Second, Long, Auto, "現在"),
+            ("zh-TW", 2.0, Unit::Day, Long, Auto, "後天"),
+            ("zh-HK", -5.0, Unit::Minute, Long, Always, "5 分鐘前"),
+            ("zh-HK", -5.0, Unit::Minute, Narrow, Always, "5分前"),
+            ("zh-HK", -1.0, Unit::Day, Long, Auto, "昨日"),
+            ("zh-MO", 1.0, Unit::Week, Short, Auto, "下星期"),
+            ("zh-CN", -5.0, Unit::Minute, Long, Always, "5分钟前"),
+            ("zh-SG", 2.0, Unit::Day, Long, Auto, "后天"),
+            // The script a tag states comes before its region's.
+            ("zh-Hans-TW", 1.0, Unit::Second, Long, Always, "1秒钟后"),
+            ("zh-Hans-HK", -1.0, Unit::Day, Long, Auto, "昨天"),
+            ("zh-Hant-HK", -1.0, Unit::Day, Long, Auto, "昨日"),
+        ] {
+            assert_eq!(
+                text(tag, value, unit, style, numeric),
+                expected,
+                "{tag} {value} {unit:?} {style:?}"
+            );
+        }
+    }
+
     /// CLDR's French and Portuguese `one` covers every number whose integer
     /// part is 0 or 1, fractions included (`i = 0,1`); English's has none.
     #[test]

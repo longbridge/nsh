@@ -10,7 +10,8 @@
 //! `Intl.ListFormat` joins with) and `relative` time patterns, and
 //! `regions`: by region (`"CH"`; `""` for a tag without one) the fields
 //! of `numbers` and `dates` that differ there, each replacing the
-//! language's. Every field is present but `plus`, `nan`, `exponential`,
+//! language's, and its `relative`, which replaces the language's whole.
+//! Every field is present but `plus`, `nan`, `exponential`,
 //! `percentBefore`, `currencyGroup`, `currencyDecimal`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits; and in `dates` the `calendar` (Gregorian),
@@ -644,9 +645,19 @@ impl Languages {
         let value = self.data.get(&lang).unwrap_or_else(|| english());
         // Registered data was read once when added; English is the
         // runtime's own.
-        let (numbers, dates, lists, relative) = read(value, &lang, &region, system)
+        let (numbers, dates, lists, mut relative) = read(value, &lang, &region, system)
             .or_else(|_| read(english(), "en", &region, None))
             .expect("English data");
+        // A region's patterns are in the script it writes: a tag that asks for
+        // Simplified Chinese there (`zh-Hans-HK`) has the language's.
+        let simplified = |part: &str| part.eq_ignore_ascii_case("hans");
+        if !region.is_empty()
+            && tag.as_str().split('-').any(simplified)
+            && let Some(own) = value.get("relative")
+            && let Ok(own) = Relative::deserialize(own)
+        {
+            relative = own;
+        }
         let name: Rc<str> = match system {
             Some((name, _)) => format!("{}-u-nu-{name}", tag.as_str()).into(),
             None => tag.as_str().into(),
@@ -793,7 +804,8 @@ fn root((system, _): numbering::System, numbers: &Value) -> Option<Value> {
 }
 
 /// `data`'s numbers, dates, lists and relative time patterns in `region`:
-/// the language's, with the region's fields over the numbers and dates.
+/// the language's, with the region's fields over the numbers and dates, and
+/// its relative time patterns, all of them, where it states them.
 /// With `system`, a numbering system the tag asks for other than the
 /// language's own, numbers are written with its digits and symbols in the
 /// order browsers resolve them: the language's Latin ones (a language whose
@@ -846,7 +858,10 @@ fn read(
     let dates = Dates::deserialize(merged("dates"))?;
     let mut lists = Lists::deserialize(data.get("lists").unwrap_or(&Value::Null))?;
     lists.spanish = lang == "es";
-    let relative = Relative::deserialize(data.get("relative").unwrap_or(&Value::Null))?;
+    let relative = over
+        .and_then(|o| o.get("relative"))
+        .or_else(|| data.get("relative"));
+    let relative = Relative::deserialize(relative.unwrap_or(&Value::Null))?;
     Ok((numbers, dates, lists, relative))
 }
 
