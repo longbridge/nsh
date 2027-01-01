@@ -366,13 +366,19 @@ impl Live {
     }
 
     /// Starts what [`restyle`] found, from the style a running transition
-    /// shows.
+    /// shows. One whose values still go where they were going runs on, as
+    /// in CSS: only other values changed.
     pub fn restyle(&mut self, mut restyle: Restyle) {
-        if let (Some(old), Some(new)) = (&self.style, &mut restyle.track) {
-            new.timing.take_over(&old.timing, |mix| {
-                mix_style(&mut old.to.clone(), &old.from, &old.to, old.props, mix);
-            });
-            new.realign_speeds();
+        if let (Some(old), Some(new)) = (&mut self.style, &mut restyle.track) {
+            if old.same_end(new) {
+                std::mem::swap(&mut old.to, &mut new.to);
+                std::mem::swap(old, new);
+            } else {
+                new.timing.take_over(&old.timing, |mix| {
+                    mix_style(&mut old.to.clone(), &old.from, &old.to, old.props, mix);
+                });
+                new.realign_speeds();
+            }
         }
         self.style = restyle.track;
         if let Some(animation) = restyle.keyframes {
@@ -1220,6 +1226,19 @@ struct StyleTrack {
 }
 
 impl StyleTrack {
+    /// Whether it moves the values `new` does, to the same end.
+    fn same_end(&self, new: &StyleTrack) -> bool {
+        // `restyle` leaves the filters out once they are at their end.
+        let props = TransitionProps(self.props.0 | new.props.0);
+        let (a, b) = (&*self.to, &*new.to);
+        (self.props.0 | TransitionProps::FILTER) == (new.props.0 | TransitionProps::FILTER)
+            && !differs(a, b, props)
+            // What `differs` takes as the same where it changes at once.
+            && (!props.has(TransitionProps::FILTER) || filters(a) == filters(b))
+            && (!props.has(TransitionProps::CLIP_PATH) || a.clip_path() == b.clip_path())
+            && (!props.has(TransitionProps::MASK) || mask_images(a) == mask_images(b))
+    }
+
     /// The speeds it took over ([`Timing::take_over`]) are those of the
     /// numbers of the list it starts from: a transform list with other
     /// entries around them moves them to their new places.
