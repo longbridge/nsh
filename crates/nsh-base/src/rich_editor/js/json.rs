@@ -156,6 +156,26 @@ json_type!(
     /// TS: `Record<string, unknown>`: a node's or mark's attributes.
     AttrsJson => "Record<string, unknown>"
 );
+json_type!(
+    /// The attributes a lookup finds, read by name without a cast.
+    FoundAttrsJson => "Record<string, any>"
+);
+json_type!(
+    /// A box, in points.
+    RectJson => "{ x: number; y: number; width: number; height: number }"
+);
+json_type!(
+    /// A range of the document.
+    RangeJson => "{ from: number; to: number }"
+);
+json_type!(
+    /// A node around a position.
+    ParentNodeJson => "{ pos: number; start: number; depth: number; node: RichNodeJSON }"
+);
+json_type!(
+    /// A resolved position.
+    ResolvedPosJson => "{ pos: number; depth: number; parentOffset: number; parent: string; index: number; start: number; end: number; marks: RichMarkJSON[] }"
+);
 
 /// TS: `RichSchemaSpec`. Read in the JS object's key order (serde_json's
 /// maps sort their keys, and the first block type is the default one):
