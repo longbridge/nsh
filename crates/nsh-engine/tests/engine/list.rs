@@ -1643,6 +1643,8 @@ mount(App);
 /// `itemType` keeps the cells of each kind of row apart: rows scrolled in
 /// go to cells that showed their kind, whose views stay, where a list
 /// without it makes them anew. A kind is a string, a number or none.
+/// (Views made are counted, not those deleted: nshs deletes them once its
+/// garbage collector finds them.)
 #[test]
 fn item_type_gives_rows_the_cells_of_their_kind() {
     let app = |item_type: &str| {
@@ -1664,7 +1666,7 @@ mount(() => (
 "#
         .replace("ITEM_TYPE", item_type)
     };
-    // The views deleted as the list scrolls by a row at a time, once each
+    // The views made as the list scrolls by a row at a time, once each
     // kind has its cells, and the last rows it showed.
     let scrolled = |item_type: &str| {
         let (engine, rx, dir) = start(&app(item_type));
@@ -1682,7 +1684,7 @@ mount(() => (
                 _ => None,
             })
             .unwrap();
-        let mut deleted = 0;
+        let mut made = 0;
         let mut shown = Vec::new();
         for step in 1..=40u32 {
             engine.control().scroll(
@@ -1693,14 +1695,14 @@ mount(() => (
             let batches = drain();
             if step > 15 {
                 let items = batches.iter().flat_map(|b| &b.items);
-                deleted += items
-                    .filter(|i| matches!(i, MountItem::Delete { .. }))
+                made += items
+                    .filter(|i| matches!(i, MountItem::Create { .. }))
                     .count();
                 shown.extend(batches.iter().flat_map(texts));
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
-        (deleted, shown)
+        (made, shown)
     };
     let ((untyped, _), (typed, shown)) = std::thread::scope(|s| {
         let untyped = s.spawn(|| scrolled(""));
