@@ -63,7 +63,7 @@ function App() {
         onLoad={(e) => add(web, `load ${nav(e)}`)}
         onNavigationStateChange={(e) => add(web, `nav ${nav(e)}`)}
         onMessage={(e) => add(web, `message ${e.data}`)}
-        onError={(e) => add(web, `error ${e.message}`)}
+        onError={(e) => add(web, `error ${e.message}${e.url ? ` of ${e.url}` : ""}`)}
         onDownload={(e) => add(web, `download ${e.state} ${e.filename} ${e.bytes ?? "-"} ${e.message ?? "-"} source=${e.source ?? "transfer"} reason=${e.reason ?? "-"} code=${e.code ?? "-"}`)}
       />
       <Text>Web: {web().join(" | ")}</Text>

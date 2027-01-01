@@ -355,9 +355,10 @@ pub(crate) struct AppConfig {
     pub(crate) handoff: bool,
     /// Native features a package always includes (`"features": ["plot"]`),
     /// which nothing in the bundle shows it uses: what its Rust code or a
-    /// computed import needs (`native_features`).
+    /// computed import needs (`native_features`). An object also leaves
+    /// `highlight` and `math` out (`{ "plot": true, "math": false }`).
     #[serde(default)]
-    pub(crate) features: Vec<String>,
+    pub(crate) features: crate::native_features::AppFeatures,
     /// The file types the app opens (`"fileTypes"`: `[{ "name": "Video",
     /// "extensions": ["mp4"] }]`), which packages declare to the system;
     /// the app hears the files through `Application.on("openFiles", ...)`
@@ -1865,6 +1866,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         ignored.push(format!("tui.pointsPerCell: {e}"));
         config.tui.points_per_cell = None;
     }
+    config.features.check(&mut ignored);
     let (schemes, schemes_ignored) =
         nsh_core::url_scheme::schemes_from_json_lenient(&serde_json::json!(config.schemes));
     config.schemes = schemes;
@@ -2913,8 +2915,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // root (`rust_app::RustApp::runtime`).
     let mut built = if crate::rust_app::is_root(&entry) {
         // Its runner keeps what its code spells and what `nsh.json` keeps
-        // (`rust_app::rust_runner_features`).
-        crate::rust_app::set_rust_kept_features(config.features.clone());
+        // (`rust_app::rust_runner_features`), set before its workspace was
+        // written (`rust_app::set_rust_app_features`).
         crate::build::rust_root()
     } else {
         let split = matches!(options.target, PackageTarget::Web);
@@ -3289,11 +3291,21 @@ struct App<'a> {
 /// The ABIs of an APK: `requested`, else [`android::DEFAULT_ABIS`] and the
 /// preferred ABI of the device it is installed on (`device`: its ABIs,
 /// preferred first), when the runtime is built for it: an emulator's
-/// `x86_64`.
+/// `x86_64`. For an app on nshs (`nshs`) those it runs on
+/// ([`android::has_nshs`]).
 ///
 /// [`android::DEFAULT_ABIS`]: crate::android::DEFAULT_ABIS
-fn apk_abis(requested: &[String], device: Option<&[String]>) -> anyhow::Result<Vec<String>> {
-    use crate::android::{ABIS, DEFAULT_ABIS};
+/// [`android::has_nshs`]: crate::android::has_nshs
+fn apk_abis(
+    requested: &[String],
+    device: Option<&[String]>,
+    nshs: bool,
+) -> anyhow::Result<Vec<String>> {
+    use crate::android::{ABIS, DEFAULT_ABIS, has_nshs};
+    let runs = |abi: &str| !nshs || has_nshs(abi);
+    if let Some(abi) = requested.iter().find(|abi| !runs(abi)) {
+        bail!("--nshs does not support {abi}: leave it out of --abi, or package without --nshs");
+    }
     if !requested.is_empty() {
         let mut abis = Vec::new();
         for abi in requested {
@@ -3311,14 +3323,25 @@ fn apk_abis(requested: &[String], device: Option<&[String]>) -> anyhow::Result<V
         }
         return Ok(abis);
     }
-    let mut abis: Vec<String> = DEFAULT_ABIS.iter().map(|abi| abi.to_string()).collect();
+    let mut abis: Vec<String> = (DEFAULT_ABIS.iter().filter(|abi| runs(abi)))
+        .map(|abi| abi.to_string())
+        .collect();
     if let Some(abi) = device
         .unwrap_or_default()
         .iter()
-        .find(|abi| ABIS.contains(&abi.as_str()))
+        .find(|abi| ABIS.contains(&abi.as_str()) && runs(abi))
         && !abis.contains(abi)
     {
         abis.push(abi.clone());
+    }
+    if let Some(device) = device
+        && nshs
+        && !device.iter().any(|abi| abis.contains(abi))
+    {
+        bail!(
+            "the device runs {}, which --nshs does not support",
+            device.join(", ")
+        );
     }
     Ok(abis)
 }
@@ -3343,7 +3366,11 @@ fn package_android(
         Some(serial) => Some(android::device_abis(&sdk, serial)?),
         None => None,
     };
-    let abis = apk_abis(options.abis, device.as_deref())?;
+    let abis = apk_abis(
+        options.abis,
+        device.as_deref(),
+        crate::nshs::packages_apps(),
+    )?;
     // A TSX app's own library is a saving, never a requirement
     // (`trimmed_runner`): a failure (no NDK, a Rust target, crates.io)
     // leaves it the prebuilt library, with every native feature.
@@ -3661,7 +3688,7 @@ fn link_android_libraries(
                 "linked the library without {} parts",
                 left_out.len()
             ));
-            ui::debug(format!("left out: {}", left_out.join(", ")));
+            config.features.note_left_out(&left_out);
             Some(dir)
         }
         Err(e) => {
@@ -3719,7 +3746,7 @@ fn package_linux(
                     "linked the runner without {} parts",
                     left_out.len()
                 ));
-                ui::debug(format!("left out: {}", left_out.join(", ")));
+                config.features.note_left_out(&left_out);
                 runner = linked;
             }
             Err(e) => {
@@ -4603,7 +4630,7 @@ fn link_macos_runner(
                 "linked the runner without {} parts",
                 left_out.len()
             ));
-            ui::debug(format!("left out: {}", left_out.join(", ")));
+            config.features.note_left_out(&left_out);
             runner.path = linked.clone();
             Ok(Some(linked))
         }
@@ -4661,7 +4688,7 @@ fn link_ios_runner(
                 "linked the runner without {} parts",
                 left_out.len()
             ));
-            ui::debug(format!("left out: {}", left_out.join(", ")));
+            config.features.note_left_out(&left_out);
             *runner = linked.clone();
             Ok(Some(linked))
         }
@@ -5682,7 +5709,7 @@ pub(crate) mod tests {
         assert!(!needs(|_, _| {}));
         assert!(needs(|b, _| b.native_use.as_mut().unwrap().web_view = true));
         assert!(needs(|b, _| b.native_use = None));
-        assert!(needs(|_, c| c.features = vec!["webview".into()]));
+        assert!(needs(|_, c| c.features = ["webview"].into()));
         assert!(needs(|b, _| {
             let mut granted = nsh_core::access::Capabilities::default();
             granted.webview = Some(Vec::new());
@@ -6297,24 +6324,45 @@ pub(crate) mod tests {
     fn an_apk_takes_the_phones_abis_and_the_devices() {
         let abis = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         let phones = abis(&["arm64-v8a", "armeabi-v7a"]);
-        assert_eq!(apk_abis(&[], None).unwrap(), phones);
+        assert_eq!(apk_abis(&[], None, false).unwrap(), phones);
         // A phone: nothing more.
         assert_eq!(
-            apk_abis(&[], Some(&abis(&["arm64-v8a", "armeabi-v7a", "armeabi"]))).unwrap(),
+            apk_abis(
+                &[],
+                Some(&abis(&["arm64-v8a", "armeabi-v7a", "armeabi"])),
+                false
+            )
+            .unwrap(),
             phones
         );
         // An emulator: its own, first of those the runtime has.
         assert_eq!(
-            apk_abis(&[], Some(&abis(&["x86_64", "arm64-v8a"]))).unwrap(),
+            apk_abis(&[], Some(&abis(&["x86_64", "arm64-v8a"])), false).unwrap(),
             abis(&["arm64-v8a", "armeabi-v7a", "x86_64"])
         );
         // --abi, once each.
         let only = abis(&["arm64-v8a", "arm64-v8a"]);
-        assert_eq!(apk_abis(&only, None).unwrap(), abis(&["arm64-v8a"]));
-        let error = apk_abis(&only, Some(&abis(&["x86_64"])))
+        assert_eq!(apk_abis(&only, None, false).unwrap(), abis(&["arm64-v8a"]));
+        let error = apk_abis(&only, Some(&abis(&["x86_64"])), false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("x86_64"), "{error}");
+    }
+
+    /// nshs has no 32-bit ARM support, which a package asks for by default.
+    #[test]
+    fn an_apk_on_nshs_has_no_32_bit_abi() {
+        let abis = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(apk_abis(&[], None, true).unwrap(), abis(&["arm64-v8a"]));
+        // A device with nothing else, and --abi.
+        let error = apk_abis(&[], Some(&abis(&["armeabi-v7a", "armeabi"])), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("armeabi-v7a"), "{error}");
+        let error = apk_abis(&abis(&["arm64-v8a", "armeabi-v7a"]), None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("armeabi-v7a"), "{error}");
     }
 
     #[test]
@@ -7220,6 +7268,45 @@ pub(crate) mod tests {
                 AndroidPermission::new("android.permission.BLUETOOTH_CONNECT"),
             ]
         );
+    }
+
+    /// `"features"` is a list of those kept, or an object that also leaves
+    /// some out; an entry that does not read is dropped alone (#9476).
+    #[test]
+    fn features_are_a_list_or_an_object() {
+        let read = |features: &str| {
+            let text = format!(r#"{{ "features": {features} }}"#);
+            let (mut config, mut ignored) = super::parse_config(&text).unwrap();
+            config.features.check(&mut ignored);
+            let of = config.features;
+            (of.keep.join(","), of.leave_out.join(","), ignored)
+        };
+        let ok = |keep: &str, out: &str| (keep.to_owned(), out.to_owned(), Vec::new());
+        assert_eq!(read(r#"["plot", "shader"]"#), ok("plot,shader", ""));
+        assert_eq!(read("[]"), ok("", ""));
+        assert_eq!(read("{}"), ok("", ""));
+        assert_eq!(
+            read(r#"{ "plot": true, "highlight": false, "math": false }"#),
+            ok("plot", "highlight,math")
+        );
+        // Options of a newer NSH: the others still count.
+        let (keep, out, ignored) =
+            read(r#"{ "highlight": { "languages": ["rust"] }, "math": false }"#);
+        assert_eq!((keep.as_str(), out.as_str()), ("", "math"));
+        assert_eq!(ignored.len(), 1, "{ignored:?}");
+        assert!(
+            ignored[0].starts_with("features.highlight: "),
+            "{ignored:?}"
+        );
+        // Without any other part the app would fail.
+        let (_, out, ignored) = read(r#"{ "editor": false, "math": false }"#);
+        assert_eq!(out, "math");
+        assert_eq!(
+            ignored,
+            ["features.editor: only `highlight` and `math` can be left out"]
+        );
+        let (keep, _, ignored) = read(r#"["plot", 1]"#);
+        assert_eq!((keep.as_str(), ignored.len()), ("plot", 1));
     }
 
     #[test]

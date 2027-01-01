@@ -752,10 +752,7 @@ impl<M: TextEngine> Core<M> {
             // (`sync_overlays`).
             if parent_created
                 && !self.nodes[child as usize].is_overlay()
-                && !{
-                    let scope = self.cull_scope(parent);
-                    self.hold_back(scope, child)
-                }
+                && !self.hold_back_in(parent, child)
             {
                 // By the nodes' own ids (the ops may name an alias).
                 let id = self.nodes[child as usize].id;
@@ -1317,8 +1314,11 @@ impl<M: TextEngine> Core<M> {
         if node.kind == Kind::Text {
             self.attachment_blocks.retain(|&k| k != key);
         }
-        if let Some(slot) = node.root.as_ref().and_then(|r| r.root_slot) {
-            self.remove_root_slot(slot, node.kind == Kind::Modal);
+        if let Some(root) = node.root.as_ref() {
+            self.resized_roots.retain(|&k| k != key);
+            if let Some(slot) = root.root_slot {
+                self.remove_root_slot(slot, node.kind == Kind::Modal);
+            }
         }
         if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_deref()) {
             self.overlay_released(key, state);

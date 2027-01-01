@@ -725,8 +725,7 @@ impl DevSession {
         let kept = || {
             // The build has already read the manifest; this only keeps the
             // host's earlier webview decision in step with it when it can.
-            crate::package::read_config(&self.entry)
-                .is_ok_and(|c| c.features.iter().any(|f| f == "webview"))
+            crate::package::read_config(&self.entry).is_ok_and(|c| c.features.keeps("webview"))
         };
         crate::rust_app::set_dev_bundle_web_view(bundle || kept());
     }
