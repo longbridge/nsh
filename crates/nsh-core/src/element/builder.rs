@@ -575,6 +575,8 @@ pub(crate) struct ComponentEl {
     pub(crate) props: Box<dyn AnyProps>,
     /// The handlers of its events in the view that has it, in order.
     pub(crate) on_event: Vec<Listener<dyn Any>>,
+    /// The events they hear, a bit each ([`super::component::event_bit`]).
+    pub(crate) heard: u16,
     /// Made by its registered type, not by `make` and `spec`
     /// ([`ComponentElement::by_name`]): the code of the component is only
     /// what registers it (a web runtime's side module). Its type
@@ -594,6 +596,7 @@ impl Clone for ComponentEl {
             spec: self.spec,
             props: self.props.clone_box(),
             on_event: self.on_event.clone(),
+            heard: self.heard,
             by_name: self.by_name,
             caller: self.caller,
         }
@@ -3763,6 +3766,7 @@ impl<C: Component> ComponentElement<C> {
             spec: || ComponentSpec::of::<C>(super::TsTypes::left_out()),
             props: Box::new(props),
             on_event: Vec::new(),
+            heard: 0,
             by_name: None,
             caller: super::Owner::current_or_detached(),
         });
@@ -3796,6 +3800,7 @@ impl<C: Component> ComponentElement<C> {
             spec: super::component::missing_spec,
             props: Box::new(props),
             on_event: Vec::new(),
+            heard: 0,
             by_name: Some(super::component::component_type_id::<C>),
             caller: super::Owner::current_or_detached(),
         });
@@ -3903,9 +3908,14 @@ impl<C: Component> ComponentElement<C> {
     /// `#[component]`'s constructor makes has a listener method per event
     /// instead (`.on_press(..)`: [`ComponentBuilder`]); this stays for
     /// components implemented by hand.
-    pub fn on_event<M>(mut self, listener: impl IntoListener<C::Event, M>) -> Self {
-        let listener = listener.into_listener();
+    pub fn on_event<M>(self, listener: impl IntoListener<C::Event, M>) -> Self {
+        self.hear(u16::MAX, listener.into_listener())
+    }
+
+    /// Adds `listener`, which hears `events` (a bit each).
+    fn hear(mut self, events: u16, listener: Listener<C::Event>) -> Self {
         if let ElKind::Component(c) = &mut self.node.kind {
+            c.heard |= events;
             c.on_event.push(listener.wrap(|inner, event: &dyn Any| {
                 if let Some(event) = event.downcast_ref::<C::Event>() {
                     inner(event);
@@ -3915,21 +3925,23 @@ impl<C: Component> ComponentElement<C> {
         self
     }
 
-    /// Handles the events `pick` picks, with the data it gives: the listener
-    /// method of one event (`on_press`) that `#[derive(Event)]` generates
-    /// calls it.
+    /// Handles the events `pick` picks, the variant at `index` of the event
+    /// type's spec, with the data it gives: the listener method of one event
+    /// (`on_press`) that `#[derive(Event)]` generates calls it.
     #[doc(hidden)]
     pub fn __on_variant<T: ?Sized + 'static, M>(
         self,
+        index: usize,
         pick: fn(&C::Event) -> Option<&T>,
         listener: impl IntoListener<T, M>,
     ) -> Self {
         let listener = listener.into_listener();
-        self.on_event(listener.wrap(move |inner, event: &C::Event| {
+        let picked = listener.wrap(move |inner, event: &C::Event| {
             if let Some(data) = pick(event) {
                 inner(data);
             }
-        }))
+        });
+        self.hear(super::component::event_bit(index), picked)
     }
 }
 

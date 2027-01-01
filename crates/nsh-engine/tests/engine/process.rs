@@ -278,6 +278,33 @@ child.write("x".repeat(900000));"#,
     assert_stopped(pid);
 }
 
+/// The child lives on without its stdin while the queue is full: a retry
+/// after `ERR_NSH_QUOTA_EXCEEDED` ends with `EPIPE`, not with the child.
+#[test]
+fn a_full_queue_reports_a_stdin_the_child_closed() {
+    let app = App::start(
+        r#"const child = process.spawn("/bin/sh", ["-c", "while [ ! -e full ]; do sleep 0.01; done; exec 0<&-; sleep 30"], { stdin: "pipe" });
+let exited = false, told = false;
+child.on("exit", () => { exited = true; });
+const codes = [];
+const fill = () => {
+  try {
+    for (;;) child.write("x".repeat(65536));
+  } catch (e) {
+    if (codes.at(-1) !== e.code) codes.push(e.code);
+    // The child closes its stdin once the queue is full.
+    if (codes.length === 1 && !told) { told = true; process.run("/bin/sh", ["-c", ": > full"]); }
+    if (e.code === "ERR_NSH_QUOTA_EXCEEDED" && !exited) return void setTimeout(fill, 5);
+    report(`${codes.join(" ")} ${exited}`);
+    child.kill();
+  }
+};
+fill();"#,
+        shell(),
+    );
+    assert_eq!(app.shown("done"), "done ERR_NSH_QUOTA_EXCEEDED EPIPE false");
+}
+
 #[test]
 fn dropping_the_engine_kills_every_child_at_once_even_when_they_ignore_sigterm() {
     let mut app = App::start(

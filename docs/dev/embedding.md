@@ -620,7 +620,7 @@ NSH draws (`src/layers.rs`).
   one from `http_store::shared_session`. In a host's process that cache is
   the host's and stays as it is, so a redirect an embedded Rust root gets with credentials may be in its files. NSH's
   own image cache follows the server's caching headers alone. Hosts that want one
-  login pass a token over `nsh/host`.
+  login pass a token over `host`.
 - **Caches.** An app's caches (the images it downloads, `nsh_core::image::DiskCache`, and the above) live in
   `<root>/<app id>/<kind>`, which the engine opens from `EngineConfig::cache` (`nsh_engine::CacheOptions`: a
   `CacheLocation` (`System`, `Dir`, `Off`) and a `CachePolicy` per kind (`Default`, `MaxSize(ByteSize)`, `Off`),

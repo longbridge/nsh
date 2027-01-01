@@ -474,7 +474,7 @@ impl Headless {
                 if stroke.key == keymap::Key::Escape
                     && plain
                     && !m.shift
-                    && self.screen.back_target() != crate::screen::Back::Nothing
+                    && self.back_target() != crate::screen::Back::Nothing
                 {
                     go_back = true;
                 }

@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 
 use super::{
     Children, IntoElement, PropError, Slot, TsType, TsTypes,
-    builder::{ComponentElement, ElNode},
+    builder::{AnyEvent, ComponentElement, ElNode},
     call::{AnyValue, JsResult, MethodCall},
     class::{Class, ClassDef, ClassSpec, MemberKind, Thrown},
     js::{JsHost, JsIn, JsOwned},
@@ -351,6 +351,73 @@ pub trait Event: 'static {
 
     /// Its data as a JS value of `host` (converted when JS hears it).
     fn data_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError>;
+
+    /// Where its variant is in [`Self::spec`] (`#[derive(Event)]` gives it);
+    /// `None` when that is not known.
+    #[doc(hidden)]
+    fn __index(&self) -> Option<usize> {
+        None
+    }
+
+    /// It as the core queues it: `#[derive(Event)]` gives a variant without
+    /// data as a [`Queued::constant`], which allocates nothing.
+    #[doc(hidden)]
+    fn __queued(self) -> Queued
+    where
+        Self: Sized,
+    {
+        Queued::new(self)
+    }
+}
+
+/// An event on its way to its listeners.
+#[doc(hidden)]
+pub struct Queued(pub(crate) Box<dyn AnyEvent>);
+
+impl Queued {
+    /// `event`, moved to the heap.
+    pub fn new(event: impl Event) -> Self {
+        Self(Box::new(event))
+    }
+
+    /// The event `get` returns. Nothing is allocated for a function that
+    /// captures nothing: it has no size.
+    pub fn constant<E: Event>(get: impl Fn() -> &'static E + 'static) -> Self {
+        Self(Box::new(Constant(get)))
+    }
+}
+
+impl fmt::Debug for Queued {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Queued").field(&self.0.name()).finish()
+    }
+}
+
+/// See [`Queued::constant`].
+struct Constant<F>(F);
+
+impl<E: Event, F: Fn() -> &'static E> super::EventToJs for Constant<F> {
+    fn name(&self) -> &'static str {
+        (self.0)().name()
+    }
+
+    fn data_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        (self.0)().data_js(host)
+    }
+}
+
+impl<E: Event, F: Fn() -> &'static E> AnyEvent for Constant<F> {
+    fn as_any(&self) -> &dyn Any {
+        (self.0)()
+    }
+}
+
+/// The bit of the event at `index` of a component's spec in the record of
+/// which of its events have a handler ([`super::Scope::__hears`]). The
+/// events past the last bit share it: each counts as heard while one is.
+#[doc(hidden)]
+pub fn event_bit(index: usize) -> u16 {
+    1 << index.min(u16::BITS as usize - 1)
 }
 
 /// The events of a component that has none.

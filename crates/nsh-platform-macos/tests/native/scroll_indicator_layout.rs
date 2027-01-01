@@ -4,7 +4,8 @@
 //! `EaseInEaseOut` over 240 ms, with the indicator shown by a wheel step.
 //! On every in-between frame the indicator's overlay is the list's
 //! size and the indicator sits on the list's right edge, not where the old
-//! frame had it.
+//! frame had it. An indicator that was gone while the list got wider shows
+//! again on the new edge at once, with no animation from the old one (#9436).
 //!
 //! The window is ordered in without activating the app, see-through and
 //! ignoring the mouse, so the check takes nothing from the person at the
@@ -29,12 +30,12 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSScreen, NSView, NSWindow,
-        NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags,
+        NSEventType, NSScreen, NSView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{
-        NSArgumentDomain, NSDate, NSDictionary, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
-        NSUserDefaults,
+        NSArgumentDomain, NSDate, NSDictionary, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize,
+        NSString, NSUserDefaults,
     },
 };
 use objc2_core_foundation::CGPoint;
@@ -246,6 +247,26 @@ fn render(layer: &CALayer, w: usize, h: usize, scale: f64, out: &mut impl Write)
     }
 }
 
+/// Moves the pointer over the list, as AppKit tells the root. A window that
+/// ignores the mouse shows nothing for it: it takes this one event.
+fn hover(root: &NSView, window: &NSWindow) {
+    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::MouseMoved,
+        root.convertPoint_toView(NSPoint::new(60.0, 120.0), None),
+        NSEventModifierFlags::empty(),
+        NSProcessInfo::processInfo().systemUptime(),
+        window.windowNumber(),
+        None,
+        0,
+        0,
+        0.0,
+    )
+    .expect("a mouse event");
+    window.setIgnoresMouseEvents(false);
+    root.mouseMoved(&event);
+    window.setIgnoresMouseEvents(true);
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -360,6 +381,25 @@ pub(super) fn run() {
             "widening, at {at:?} the indicator must be on the list's right edge: {s:?}"
         );
     }
+
+    // Gone while the list gets wider: the pointer over the list shows it on
+    // the new edge at once, with nothing for Core Animation to move it from
+    // the old one.
+    animate(&list, &root, &window, true, || {});
+    until("the indicator going away", || sample(&list).right.is_none());
+    let narrow = indicator(&list).expect("the indicator").position().x;
+    NARROW.store(0, Ordering::SeqCst);
+    until("the list getting wider", || list.frame().size.width == wide);
+    pump(0.05);
+    assert_eq!(sample(&list).right, None, "the indicator stays away");
+    hover(&root, &window);
+    let layer = indicator(&list).expect("the indicator");
+    assert!(
+        !layer.isHidden() && layer.position().x > narrow + 1.0,
+        "the pointer shows the indicator on the new edge"
+    );
+    let moving = layer.animationKeys().map_or(0, |keys| keys.count());
+    assert_eq!(moving, 0, "the indicator must not glide to its new edge");
 
     surface.stop();
     window.close();
