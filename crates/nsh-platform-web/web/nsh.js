@@ -14489,7 +14489,7 @@ class Player {
         break;
       case "mediaSessionMetadata": this.setMediaSessionMetadata(args[0], args[1], args[2]); break;
       case "mediaSessionPlaybackState": this.setMediaSessionPlaybackState(args[0]); break;
-      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2]); break;
+      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2], args[3], args[4]); break;
       case "audioLoad": this.audioLoad(args[0], () => this.audioBytesFromBase64(args[1]), args[3]); break;
       case "audioLoadUrl": this.audioLoad(args[0], () => this.audioFetch(args[1], args[2]), args[3]); break;
       case "audioPlay": this.audioPlay(args[0], args[1], args[2]); break;
@@ -15156,7 +15156,7 @@ class Player {
   }
 
   // `MediaSession` (`navigator.mediaSession`): metadata, playbackState and
-  // transport action handlers (`play`, `pause`, `stop`).
+  // transport action handlers.
   setMediaSessionMetadata(title, artist, album) {
     if (!this.mediaSession || !navigator?.mediaSession) return;
     this.mediaSessionDirty = true;
@@ -15186,11 +15186,14 @@ class Player {
     }
   }
 
-  setMediaSessionActions(play, pause, stop) {
+  setMediaSessionActions(play, pause, stop, nextTrack, previousTrack) {
     if (!this.mediaSession || !navigator?.mediaSession) return;
     this.mediaSessionDirty = true;
     const app = this.app;
-    for (const [action, enabled] of [["play", play], ["pause", pause], ["stop", stop]]) {
+    for (const [action, enabled] of [
+      ["play", play], ["pause", pause], ["stop", stop],
+      ["nexttrack", nextTrack], ["previoustrack", previousTrack],
+    ]) {
       try {
         navigator.mediaSession.setActionHandler(
           action,
@@ -15208,7 +15211,7 @@ class Player {
     if (typeof navigator === "undefined" || !navigator?.mediaSession) return;
     try { navigator.mediaSession.metadata = null; } catch {}
     try { navigator.mediaSession.playbackState = "none"; } catch {}
-    for (const action of ["play", "pause", "stop"]) {
+    for (const action of ["play", "pause", "stop", "nexttrack", "previoustrack"]) {
       try { navigator.mediaSession.setActionHandler(action, null); } catch {}
     }
   }

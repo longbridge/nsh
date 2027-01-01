@@ -75,7 +75,11 @@ impl<M: TextEngine> Core<M> {
         if node.created || node.layout.is_none() {
             // Put back, or moved: maybe to another window.
             self.smooth_stale |= self.smooth_windows;
-            return node.created;
+            let created = node.created;
+            if node.prop_bits & prop_bit::WAITS_APART != 0 {
+                self.rejoin_paced(key);
+            }
+            return created;
         }
         let has_attachments = self.attachment_blocks.contains(&key);
         let was_opaque_overlay = node.is_overlay();

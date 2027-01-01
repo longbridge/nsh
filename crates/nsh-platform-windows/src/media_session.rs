@@ -61,6 +61,8 @@ fn reset_controls(smtc: &SystemMediaTransportControls) {
     let _ = smtc.SetIsPlayEnabled(false);
     let _ = smtc.SetIsPauseEnabled(false);
     let _ = smtc.SetIsStopEnabled(false);
+    let _ = smtc.SetIsNextEnabled(false);
+    let _ = smtc.SetIsPreviousEnabled(false);
     let _ = smtc.SetIsEnabled(false);
 }
 
@@ -113,6 +115,10 @@ fn map_button(button: SystemMediaTransportControlsButton) -> Option<MediaSession
         Some(MediaSessionAction::Pause)
     } else if button == SystemMediaTransportControlsButton::Stop {
         Some(MediaSessionAction::Stop)
+    } else if button == SystemMediaTransportControlsButton::Next {
+        Some(MediaSessionAction::NextTrack)
+    } else if button == SystemMediaTransportControlsButton::Previous {
+        Some(MediaSessionAction::PreviousTrack)
     } else {
         None
     }
@@ -185,6 +191,8 @@ fn sync(surface: &Surface, state: &mut State) -> Result<()> {
     smtc.SetIsPlayEnabled(state.actions.play)?;
     smtc.SetIsPauseEnabled(state.actions.pause)?;
     smtc.SetIsStopEnabled(state.actions.stop)?;
+    smtc.SetIsNextEnabled(state.actions.next_track)?;
+    smtc.SetIsPreviousEnabled(state.actions.previous_track)?;
     smtc.SetPlaybackStatus(map_status(state.playback, state.metadata.is_some()))?;
 
     let updater = smtc.DisplayUpdater()?;
@@ -226,7 +234,18 @@ mod tests {
             map_button(SystemMediaTransportControlsButton::Stop),
             Some(MediaSessionAction::Stop)
         );
-        assert_eq!(map_button(SystemMediaTransportControlsButton::Next), None);
+        assert_eq!(
+            map_button(SystemMediaTransportControlsButton::Next),
+            Some(MediaSessionAction::NextTrack)
+        );
+        assert_eq!(
+            map_button(SystemMediaTransportControlsButton::Previous),
+            Some(MediaSessionAction::PreviousTrack)
+        );
+        assert_eq!(
+            map_button(SystemMediaTransportControlsButton::FastForward),
+            None
+        );
 
         assert_eq!(
             map_status(MediaSessionPlaybackState::Playing, false),
@@ -288,10 +307,9 @@ mod tests {
             surface,
             &MediaSessionCommand::SetPlaybackState(MediaSessionPlaybackState::Playing),
         );
-        command(
-            surface,
-            &MediaSessionCommand::SetActions(MediaSessionActions::new(true, true, false)),
-        );
+        let mut actions = MediaSessionActions::new(true, true, false);
+        actions.set(MediaSessionAction::NextTrack, true);
+        command(surface, &MediaSessionCommand::SetActions(actions));
 
         {
             let state = surface.media_session.0.borrow();
@@ -300,6 +318,8 @@ mod tests {
             assert!(smtc.IsPlayEnabled().unwrap());
             assert!(smtc.IsPauseEnabled().unwrap());
             assert!(!smtc.IsStopEnabled().unwrap());
+            assert!(smtc.IsNextEnabled().unwrap());
+            assert!(!smtc.IsPreviousEnabled().unwrap());
             assert_eq!(smtc.PlaybackStatus().unwrap(), MediaPlaybackStatus::Playing);
             let music = smtc.DisplayUpdater().unwrap().MusicProperties().unwrap();
             assert_eq!(music.Title().unwrap(), "Nightfall");

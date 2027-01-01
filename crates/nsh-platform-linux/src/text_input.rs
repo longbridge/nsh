@@ -1377,10 +1377,11 @@ pub(crate) fn text_box(view: &NshView) -> Option<gtk::Widget> {
     Some(input.editor.borrow().text_box())
 }
 
-/// `Input`.
-pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) {
+/// `Input`. True when a new input asks for the focus (`autoFocus`), which
+/// it takes once its batch is applied ([`auto_focus_now`]).
+pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) -> bool {
     let Some(input) = view.state().input.clone() else {
-        return;
+        return false;
     };
     let fits = match &*input.editor.borrow() {
         Editor::Area { .. } => config.multiline,
@@ -1525,10 +1526,17 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     report_scroll(surface, view, &input);
     input.update_placeholder();
     let first = !input.configured.replace(true);
-    if first && config.auto_focus {
-        auto_focus(&input, &editor);
-    }
     place(view, &input);
+    first && config.auto_focus
+}
+
+/// Gives a new input the focus its `autoFocus` asks for ([`config`]).
+pub(crate) fn auto_focus_now(view: &NshView) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let editor = input.editor.borrow().clone();
+    auto_focus(&input, &editor);
 }
 
 /// Reports how far a multiline input's text scrolled while a bar of the
@@ -4291,7 +4299,9 @@ mod tests {
                         input(false, false),
                     ],
                 );
+                surface.mounter.borrow_mut().end_batch(&surface);
                 apply(&surface, &[input(multiline, secure)]);
+                surface.mounter.borrow_mut().end_batch(&surface);
                 let state = view(&surface, 2)
                     .state()
                     .input
@@ -4302,6 +4312,113 @@ mod tests {
                     wait_until(|| state.focused.get()),
                     "multiline={multiline}, secure={secure}"
                 );
+                window.destroy();
+            }
+        });
+    }
+
+    /// `autoFocus` waits for the batch: the value comes after the
+    /// configuration, and is what `selectTextOnFocus` selects.
+    #[test]
+    fn auto_focus_selects_the_value_its_batch_brings() {
+        use nsh_core::{Command, MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            for multiline in [false, true] {
+                let field = |id, select_text_on_focus| {
+                    vec![
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id,
+                            frame: frame(0.0, 0.0, 160.0, 40.0),
+                        },
+                        MountItem::Input {
+                            id,
+                            config: Box::new(InputConfig {
+                                auto_focus: true,
+                                select_text_on_focus,
+                                multiline,
+                                ..Default::default()
+                            }),
+                        },
+                        MountItem::InputValue {
+                            id,
+                            text: "PRESET".into(),
+                            count: 0,
+                        },
+                    ]
+                };
+                let surface = surface();
+                let apply = |surface: &Rc<Surface>, items: &[MountItem]| {
+                    apply(surface, items);
+                    surface.mounter.borrow_mut().end_batch(surface);
+                };
+                // Mounted before the window shows, then into a shown one.
+                apply(&surface, &field(2, true));
+                let window = show(&surface);
+                let state = |id| view(&surface, id).state().input.clone().expect("input");
+                let selection = |id| state(id).editor.borrow().selection();
+                assert!(wait_until(|| state(2).focused.get()));
+                assert_eq!(selection(2), (0, 6), "multiline={multiline}");
+
+                apply(&surface, &field(3, true));
+                assert!(wait_until(|| state(3).focused.get()));
+                assert_eq!(selection(3), (0, 6), "multiline={multiline}");
+
+                apply(&surface, &field(4, false));
+                assert!(wait_until(|| state(4).focused.get()));
+                assert_eq!(selection(4), (6, 6), "multiline={multiline}");
+
+                // What the app asks for in the same batch wins.
+                let mut items = field(5, true);
+                items.push(MountItem::Command {
+                    id: 5,
+                    command: Command::SetSelection { start: 1, end: 2 },
+                });
+                apply(&surface, &items);
+                assert!(wait_until(|| state(5).focused.get()));
+                assert_eq!(selection(5), (1, 2), "multiline={multiline}");
+                let mut items = field(6, true);
+                items.push(MountItem::Command {
+                    id: 2,
+                    command: Command::Focus,
+                });
+                apply(&surface, &items);
+                assert!(wait_until(|| state(2).focused.get()));
+                assert!(!state(6).focused.get());
+
+                // A modal the batch presents after it takes the focus, and
+                // gives it back.
+                let mut items = field(7, true);
+                items.extend([
+                    MountItem::Create {
+                        id: 10,
+                        kind: ViewKind::Modal,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 10,
+                        before: None,
+                    },
+                ]);
+                apply(&surface, &items);
+                assert!(wait_until(|| !state(2).focused.get()));
+                assert!(!state(7).focused.get());
+                apply(
+                    &surface,
+                    &[MountItem::Remove { id: 10 }, MountItem::Delete { id: 10 }],
+                );
+                assert!(wait_until(|| state(7).focused.get()));
                 window.destroy();
             }
         });
