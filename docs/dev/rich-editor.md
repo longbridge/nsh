@@ -45,8 +45,9 @@ At the start of a paragraph line, the writer encodes the first space or tab as `
 The reference prevents Markdown from consuming the indentation or starting a new block. At the end of a
 paragraph or before a soft break, it encodes the last space or tab so Markdown keeps the whitespace and
 does not turn the soft break into a hard break. These rules also apply to copied inline content.
-At the start of a line, the writer encodes a soft break as a character reference. This keeps
-blank lines inside the paragraph and preserves its marks. A CRLF pair counts as one break.
+The writer encodes a soft break at the start of a line or the end of a paragraph as a character
+reference. This keeps Markdown from treating it as a paragraph boundary. A CRLF pair counts as
+one break and uses two references.
 Explicit hard breaks and code keep their usual Markdown forms.
 
 Markdown trims both ends of a heading. After closing the inline marks, the writer encodes the outermost
@@ -849,10 +850,11 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
   `RichTableCell` (`nsh/base`'s `Table*` names are the `Table` component's) and the command helpers of
   `js/tables.rs`.
 - Formats: Markdown reads GFM pipe tables (the first row as header cells, short rows filled) and HTML blocks
-  starting with `<table` (through `DomParser`); it writes a pipe table when the table has a header row of header
-  cells only, no merged cells and one paragraph of text per cell, and the table's HTML on one line otherwise, which
-  reads back as it was (tables are not among `MarkdownFormat::losses`). As in a details summary, character
-  references preserve line breaks in the HTML, including blank lines in code blocks. Plain text writes a row as a line of
+  starting with `<table` (through `DomParser`); it writes a pipe table when the table has a header row of header cells
+  only, no merged cells and one paragraph of text per cell (with no line feed before its end and no carriage return in
+  code), and the table's HTML on one line otherwise, which reads back as it was (tables are not among
+  `MarkdownFormat::losses`). As in a details summary, character references preserve line breaks in the HTML, including
+  blank lines in code blocks. Plain text writes a row as a line of
   tab-separated cells.
 
 Not ported yet: pasting cells into tables (prosemirror-tables' `clipCells` / `insertCells`; pasting into a cell
