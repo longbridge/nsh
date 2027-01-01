@@ -232,7 +232,9 @@ fn draws_by(language: Locale, font: &IDWriteFont) -> bool {
 /// Whether the table `gsub` of a font has Han characters of `language`'s own
 /// (`locl`), if it can be read.
 fn has_han_of(language: Locale, gsub: &[u8]) -> Option<bool> {
-    // Chinese is `ZHS `, `ZHT `, `ZHH ` or `ZHTM`.
+    // Chinese is `ZHS `, `ZHT `, `ZHH ` or `ZHTM`, and a font with any of them
+    // counts: which one DirectWrite takes for a locale is not documented, and a
+    // yes too many only ends a run at what the font has. No character changes.
     let tag: &[u8] = match language.language() {
         "ja" => b"JAN",
         "ko" => b"KOR",
@@ -325,6 +327,7 @@ mod tests {
             has_han_of(Locale::parse(user).unwrap(), &gsub.concat())
         };
         assert_eq!(has(b"ZHS ", "zh-CN"), Some(true));
+        assert_eq!(has(b"ZHT ", "zh-CN"), Some(true));
         assert_eq!(has(b"KOR ", "ko"), Some(true));
         assert_eq!(has(b"JAN ", "zh-CN"), Some(false));
     }
