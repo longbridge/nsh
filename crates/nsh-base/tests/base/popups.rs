@@ -1011,16 +1011,14 @@ fn a_popover_the_app_closes_after_keeping_it_open_gives_the_trigger_the_keyboard
     app.app.press_key("enter").unwrap();
     app.app.run_for(Duration::from_millis(50)).unwrap();
     app.app.wait_for("Apply").unwrap();
-    // A press outside asks to close it (the focus leaves the popup); the
-    // app keeps it open.
+    // A press outside asks to close it; the app keeps it open.
     app.app.press("id:elsewhere").unwrap();
     app.app.run_for(Duration::from_millis(50)).unwrap();
     app.app
         .wait_for("text:changes:true:TriggerPress false:PressOutside")
         .unwrap();
     assert!(app.app.shows("Apply"), "kept open");
-    // Tab comes back to the trigger, then to Apply in the popup.
-    app.app.press_key("tab").unwrap();
+    // The press left the focus on the trigger: Tab goes to Apply in the popup.
     app.app.press_key("tab").unwrap();
     // Return on Apply: the app closes it, and the keyboard goes back to
     // the trigger, where Return opens it again.
@@ -1034,6 +1032,73 @@ fn a_popover_the_app_closes_after_keeping_it_open_gives_the_trigger_the_keyboard
         "opened again from the trigger: {:?}",
         app.app.screen().texts()
     );
+}
+
+/// A popover with a field in it, a plain view `blank` and a button
+/// `control` beside it, and what the field heard.
+#[component]
+fn FieldPopoverScreen() -> impl IntoElement {
+    let heard = signal(String::new());
+    let note = move |what: &str| heard.update(|h| h.push_str(what));
+    let beside = |id: &'static str, top: f32| {
+        view()
+            .test_id(id)
+            .absolute()
+            .top(px(top))
+            .right(px(0.0))
+            .w(px(40.0))
+            .h(px(40.0))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            popover()
+                .trigger(
+                    view()
+                        .test_id("trigger")
+                        .w(px(100.0))
+                        .h(px(30.0))
+                        .child(text("Rename")),
+                )
+                .child(
+                    input()
+                        .test_id("name")
+                        .w(px(100.0))
+                        .h(px(30.0))
+                        .on_focus(move || note(" focus"))
+                        .on_blur(move || note(" blur")),
+                ),
+        )
+        .child(beside("blank", 0.0))
+        .child(beside("control", 50.0).on_press(|| {}))
+        .child(text(move || format!("heard:{}", heard.get())))
+}
+
+/// A press outside that gives the focus to nothing leaves it in the field of
+/// the popup it closes: the field hears its blur, and the focus goes back to
+/// the trigger. One on a control leaves it there where controls take it.
+#[test]
+fn a_press_outside_a_popover_ends_the_editing_of_its_field() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        for (on, moves) in [("blank", false), ("control", os != Os::MacOs)] {
+            let root = nsh_testing::windowed_root::<FieldPopoverScreen>();
+            let mut app = start_on(root, false, os, Idiom::Desktop).app;
+            app.press_key("tab").unwrap();
+            app.press_key("enter").unwrap();
+            app.run_for(Duration::from_millis(50)).unwrap();
+            app.type_text("id:name", "a").unwrap();
+            app.wait_for("text:heard: focus").unwrap();
+            app.press(&format!("id:{on}")).unwrap();
+            app.run_for(Duration::from_millis(50)).unwrap();
+            assert!(!app.shows("id:name"), "{os:?} {on}: closed");
+            assert!(app.shows("heard: focus blur"), "{os:?} {on}");
+            // Return opens it again from the trigger.
+            app.press_key("enter").unwrap();
+            app.run_for(Duration::from_millis(50)).unwrap();
+            assert_eq!(app.shows("id:name"), !moves, "{os:?} {on}");
+        }
+    }
 }
 
 /// A desktop menu whose `open` the app controls and keeps when a press

@@ -15,10 +15,10 @@ function pressRow() {
 mount(() => (
   <View class="flex-1 p-4 gap-3 bg-black">
     <Input testID="field" autoCapitalize="none" class="h-10 text-white" />
-    <View testID="blank" class="h-10" />
     <View testID="row" class="h-10 bg-gray-800" onPress={pressRow}>
       <Text class="text-white">Row</Text>
     </View>
     <Text class="text-white">{`shortcut: ${count()} rows: ${rows()}`}</Text>
+    <View testID="blank" class="h-10" />
   </View>
 ));

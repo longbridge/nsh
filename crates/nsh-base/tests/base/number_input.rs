@@ -391,6 +391,24 @@ fn leaving_the_field_holds_a_typed_value_to_the_range() {
 }
 
 #[test]
+fn a_field_disabled_with_a_text_out_of_range_shows_the_value_the_app_has() {
+    for uncontrolled in [false, true] {
+        let mut props = controlled(None);
+        props.max = Some(100.0);
+        props.uncontrolled = uncontrolled;
+        let mut app = start(props);
+        app.type_text("label:Quantity", "1000").unwrap();
+        app.wait_for("text:Changes 1, 10, 100").unwrap();
+        assert_eq!(field(&app), "1000");
+        // A Save button that leaves the field editing and disables it.
+        app.press_key("f10").unwrap();
+        app.idle(std::time::Duration::from_millis(50)).unwrap();
+        assert_eq!(field(&app), "100", "uncontrolled {uncontrolled}");
+        assert!(app.shows("Changes 1, 10, 100"));
+    }
+}
+
+#[test]
 fn a_step_from_a_text_out_of_range_shows_the_bound_the_app_holds() {
     let mut props = controlled(None);
     props.min = Some(10.0);

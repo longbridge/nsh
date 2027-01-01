@@ -2784,19 +2784,24 @@ fn down(
             .iter()
             .take_while(|view| !view.state().events.contains(EventKind::Press))
             .find(|view| explicitly_focusable(view));
+        let leaves_field = crate::text_input::editing(surface)
+            && selecting.is_none()
+            && !views.iter().any(|view| {
+                let state = view.state();
+                state.kind == ViewKind::Input || state.props().focusable == Some(false)
+            });
         if let Some(target) = target {
-            let leaves_field = crate::text_input::editing(surface)
-                && selecting.is_none()
-                && !views.iter().any(|view| {
-                    let state = view.state();
-                    state.kind == ViewKind::Input || state.props().focusable == Some(false)
-                });
             if leaves_field {
                 // The window first: a focusable view under an editing field
                 // would refuse it (`NshView::acceptsFirstResponder`).
                 crate::popup::make_first_responder(&window, None);
             }
             crate::links::move_to(&window, target.ns(), crate::links::Stop::View);
+        } else if leaves_field && *crate::popup::focus_window(&window) != *window {
+            // A field in an overlay's panel, pressed beside it: the press makes
+            // this window the key one, so the field would show its caret and
+            // get no keys.
+            crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
         }
     }
     let input = &surface.input;

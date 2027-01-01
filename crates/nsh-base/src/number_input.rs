@@ -103,10 +103,8 @@ pub struct NumberInputProps {
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum NumberInputEvent {
     /// The number changed (typing, a step, a screen reader's increment or
-    /// decrement, the field left with a value out of range): the number
-    /// the field reads as, `null` while it reads as none (empty, `-`).
-    /// While the user types it may be outside `min` / `max`; leaving the
-    /// field or Enter holds it to them and reports that.
+    /// decrement): the number the field reads as, held to `min` and `max`,
+    /// `null` while it reads as none (empty, `-`).
     #[args(value)]
     Change(Option<f64>),
     /// Return / Enter in the field: its value, held to `min` and `max`.
@@ -333,8 +331,9 @@ impl Ctl {
         let text = self.text.get_untracked();
         let typed = numeric::parse_number(&numeric::normalize_number_text(&text));
         if self.disabled.get_untracked() || self.readonly.get_untracked() {
-            // Disabled and read-only fields must not clamp, rewrite text, or
-            // emit `Change` on blur or submit.
+            // Disabled and read-only fields must not clamp a value or emit
+            // `Change` on blur or submit.
+            self.settle();
             return typed;
         }
         let (min, max) = untracked(|| self.bounds());
@@ -362,6 +361,18 @@ impl Ctl {
             ));
         }
         held
+    }
+
+    /// Shows the number the field holds where the text typed is out of its
+    /// range, without a report: no more edits come that would.
+    fn settle(self) {
+        let text = self.text.get_untracked();
+        if numeric::parse_number(&numeric::normalize_number_text(&text)) == self.held.get() {
+            return;
+        }
+        let shown = self.held.get().map(numeric::number_text);
+        self.text
+            .set(numeric::with_separator_of(shown.unwrap_or_default(), &text));
     }
 
     /// The app set `value`: the field shows it, unless it is the number
@@ -460,6 +471,13 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
                     cx.emit(NumberInputEvent::Blur);
                 }
             });
+        }
+    });
+    // No edit, and maybe no blur, comes after: a Save button may disable the
+    // field it left editing.
+    effect(move || {
+        if props.disabled.get() || props.readonly.get() {
+            untracked(|| ctl.settle());
         }
     });
     cx.methods(NumberInputApi {
