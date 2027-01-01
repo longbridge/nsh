@@ -209,11 +209,11 @@ struct PointerHit<'a> {
     inner: Point<Points>,
 }
 
+#[inline]
 pub(super) fn valid(r: &Bounds<Points>) -> bool {
-    !(r.origin.x.0.is_nan()
-        || r.origin.y.0.is_nan()
-        || r.size.width.0.is_nan()
-        || r.size.height.0.is_nan())
+    // False when either is NaN: one comparison looks at both.
+    let ordered = |a: Points, b: Points| a.0 <= b.0 || a.0 > b.0;
+    ordered(r.origin.x, r.origin.y) && ordered(r.size.width, r.size.height)
 }
 
 /// Where node `n` is in its parent, zero before it has a frame.
@@ -224,6 +224,12 @@ fn own_origin(n: &Node) -> (f32, f32) {
     } else {
         unplaced_origin()
     }
+}
+
+/// Whether `node` is a list that puts its rows from its other end: the core
+/// does not know where on screen they are.
+fn mirrored_list(node: &Node) -> bool {
+    (node.list.as_ref()).is_some_and(|l| l.horizontal && l.mirrored)
 }
 
 /// Out of the way of the nodes that have a frame.
@@ -256,8 +262,15 @@ pub(super) struct Nodes {
     epoch: u64,
     /// Indexed by key; grown when a node is measured.
     pages: RefCell<Vec<PageOrigin>>,
-    /// The walk's keys, kept for the next measurement.
-    walk: RefCell<Vec<Key>>,
+}
+
+/// How far what has `place` was drawn from where it is laid out, for the views
+/// measured next: most are moved by the same view, or by none.
+#[derive(Default)]
+pub(super) struct Mover {
+    place: Place,
+    /// Zero too where the core does not know it.
+    shift: (f32, f32),
 }
 
 /// How a node's position becomes a page position, as of `epoch`: a point
@@ -269,93 +282,88 @@ struct PageOrigin {
     epoch: u64,
     scale: f32,
     offset: (f32, f32),
-    /// Whether the node hangs from the main tree's root ([`Core::in_tree`]).
-    in_tree: bool,
+    place: Place,
 }
 
-/// Origins shared by the destinations and scroll views of one drag.
-/// A wrapper with a single child is on just one path. Remember branch
-/// points, scroll views that clip and the parents needed again by the
-/// hit test after scrolling.
-#[derive(Default)]
-pub(super) struct DragOrigins {
-    at: (u64, u64),
-    parents: rustc_hash::FxHashMap<Key, DragOrigin>,
-    /// Most drags share just a few ancestors. Index them directly, spilling
-    /// collisions into `parents` so interleaved branches stay cheap too.
-    recent: [Option<(Key, DragOrigin)>; 8],
-    walk: Vec<DragStep>,
-    /// A pointer away from every scroll edge stays so until it or a
-    /// view moves.
-    pub(super) no_edge_at: Option<Point<Points>>,
-}
-
-impl DragOrigins {
-    pub(super) fn begin(&mut self, at: (u64, u64)) {
-        if self.at != at {
-            self.at = at;
-            self.parents.clear();
-            self.recent.fill(None);
-            self.no_edge_at = None;
-        }
-    }
-
-    #[inline]
-    fn recent(&self, key: Key) -> Option<DragOrigin> {
-        if let Some((last, origin)) = self.recent[key as usize % self.recent.len()]
-            && key == last
-        {
-            return Some(origin);
-        }
-        None
-    }
-
-    #[inline]
-    fn get(&self, key: Key) -> Option<DragOrigin> {
-        self.recent(key).or_else(|| self.parents.get(&key).copied())
-    }
-
-    #[inline]
-    fn remember(&mut self, key: Key, origin: DragOrigin) {
-        let slot = key as usize % self.recent.len();
-        if let Some((last, previous)) = self.recent[slot].replace((key, origin)) {
-            self.parents.insert(last, previous);
-        }
-    }
-}
-
-/// Keep just the offset of a plain wrapper, so going back down needs no
-/// second lookup of the view. Apply them in tree order even under zoom.
-enum DragStep {
-    Offset((f32, f32)),
-    View { key: Key, shared: bool },
-}
-
-/// Keep the unshifted origin too: an unknown transform anywhere on the
-/// path leaves the whole hit box at its layout position.
-#[derive(Clone, Copy)]
-struct DragOrigin {
-    offset: (f32, f32),
-    scale: f32,
-    in_tree: bool,
-    shift: Option<(f32, f32)>,
-}
-
-impl DragOrigin {
-    fn page(self) -> PageOrigin {
-        PageOrigin {
+impl PageOrigin {
+    /// A copy, read field by field as it was written: one wide read of what
+    /// was just written in parts waits for all of them.
+    #[inline(always)]
+    fn read(&self) -> Self {
+        Self {
             epoch: 0,
-            offset: self.offset,
             scale: self.scale,
-            in_tree: self.in_tree,
+            offset: self.offset,
+            place: self.place,
         }
     }
 
+    #[inline(always)]
+    fn write(&mut self, page: Self, epoch: u64) {
+        self.epoch = epoch;
+        self.scale = page.scale;
+        self.offset = page.offset;
+        self.place = page.place;
+    }
+}
+
+/// What a [`PageOrigin`] says about the views from a node up to its page, in
+/// the room one flag takes, so that a page where nothing moves need not be
+/// walked to know that:
+///
+/// - bit 0: the node hangs from the main tree's root ([`Core::in_tree`]);
+/// - bit 1: it is in a row of a mirrored list, whose place on screen the
+///   core does not know;
+/// - bits 3 and up: one more than the key of the innermost view that may be
+///   drawn away from where it is laid out ([`Core::may_move`]), 0 for none
+///   (no tree has the 2^29 nodes that would not fit);
+/// - bit 2: another view around that one may be too.
+#[derive(Clone, Copy, Default)]
+struct Place(u32);
+
+impl Place {
     #[inline]
-    fn moved(mut self, (x, y): (f32, f32)) -> Self {
-        self.offset.0 += self.scale * x;
-        self.offset.1 += self.scale * y;
-        self
+    fn in_tree(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    /// Nothing around it moves it.
+    #[inline]
+    fn still(self) -> bool {
+        self.0 <= 1
+    }
+
+    #[inline]
+    fn mirrored(self) -> bool {
+        self.0 & 2 != 0
+    }
+
+    #[inline]
+    fn in_mirrored_row(self) -> Self {
+        Self(self.0 | 2)
+    }
+
+    /// The same, in view `key` that may move.
+    #[inline]
+    fn moved_by(self, key: Key) -> Self {
+        Self((key + 1) << 3 | ((self.0 > 3) as u32) << 2 | self.0 & 3)
+    }
+
+    #[inline]
+    fn mover(self) -> Option<Key> {
+        (self.0 >> 3).checked_sub(1)
+    }
+
+    /// The one view that may move it, its place being known.
+    #[inline]
+    fn only_mover(self) -> Option<Key> {
+        if self.0 & 6 == 0 { self.mover() } else { None }
+    }
+
+    /// Whether only [`Self::mover`] may move it.
+    #[inline]
+    fn moved_once(self) -> bool {
+        self.0 & 4 == 0
     }
 }
 
@@ -365,7 +373,6 @@ impl Nodes {
             slab,
             epoch: 1,
             pages: RefCell::new(Vec::new()),
-            walk: RefCell::new(Vec::new()),
         }
     }
 
@@ -386,6 +393,29 @@ impl Nodes {
     pub(super) fn overlay_mut(&mut self, key: Key) -> Option<&mut super::overlay::OverlayState> {
         (self.slab.get_mut(key as usize)?.root.as_mut())
             .and_then(|root| root.overlay.as_deref_mut())
+    }
+
+    /// Makes room at once for the pages of `keys` and of what is right in
+    /// them, which are measured next.
+    pub(super) fn reserve_pages(&self, keys: impl Iterator<Item = Key>) {
+        let Some(last) = keys.max() else {
+            return;
+        };
+        let pages = &mut *self.pages.borrow_mut();
+        let len = (last as usize + 1 + last as usize / 64).min(self.slab.len());
+        pages.reserve_exact(len.saturating_sub(pages.len()));
+    }
+
+    /// Makes room for `len` pages. It doubles, but not past the nodes there
+    /// are: that room would stay empty.
+    #[cold]
+    fn grow_pages(&self, pages: &mut Vec<PageOrigin>, len: usize) {
+        let most = self.slab.len();
+        if pages.capacity() < len && len <= most {
+            let room = (pages.capacity() * 2).clamp(len, most);
+            pages.reserve_exact(room - pages.len());
+        }
+        pages.resize(len, PageOrigin::default());
     }
 
     /// Sets the frame of node `key` to another; the one before. Its page
@@ -602,13 +632,7 @@ impl<M: TextEngine> Core<M> {
     /// A view clips where it is drawn: one whose place on screen the core
     /// does not know ([`Self::drawn_shift`]) is taken to cut nothing off,
     /// rather than to refuse a pointer over what the user sees.
-    pub(super) fn shows_at(
-        &self,
-        key: Key,
-        page: Point<Points>,
-        root: Key,
-        origins: &DragOrigins,
-    ) -> bool {
+    pub(super) fn shows_at(&self, key: Key, page: Point<Points>, root: Key) -> bool {
         let mut k = key;
         loop {
             let node = &self.nodes[k as usize];
@@ -617,11 +641,7 @@ impl<M: TextEngine> Core<M> {
                 && valid(&node.frame)
                 && let Some((dx, dy)) = self.drawn_shift(k)
             {
-                // The drag has usually just measured the enclosing scroll view.
-                let PageOrigin { scale, offset, .. } = origins
-                    .get(k)
-                    .map(DragOrigin::page)
-                    .unwrap_or_else(|| self.page_origin(k));
+                let PageOrigin { scale, offset, .. } = self.page_origin(k);
                 let p = point(
                     Points((page.x.0 - dx - offset.0) / scale),
                     Points((page.y.0 - dy - offset.1) / scale),
@@ -645,53 +665,70 @@ impl<M: TextEngine> Core<M> {
     /// the scroll views that pin them (`position: sticky`, a list's sticky
     /// rows). `None` when that is no known translation: a scale, a rotation,
     /// an animated value, a row of a mirrored list.
+    #[inline]
     fn drawn_shift(&self, key: Key) -> Option<(f32, f32)> {
-        let (mut x, mut y) = (0.0, 0.0);
-        let mut k = key;
-        loop {
-            let node = &self.nodes[k as usize];
-            (x, y) = self.add_drawn_shift(k, node, (x, y), || self.page_origin(k).scale)?;
-            if node.parent == NO_KEY || node.is_overlay() || self.is_own_root_view(node) {
-                return Some((x, y));
-            }
-            k = node.parent;
-            if (self.nodes[k as usize].list.as_ref()).is_some_and(|l| l.horizontal && l.mirrored) {
-                return None;
-            }
+        let place = self.page_origin(key).place;
+        if place.still() {
+            return Some((0.0, 0.0));
         }
+        self.place_shift(place)
     }
 
-    /// A plain view contributes no shift. In particular we can skip
-    /// looking up its page scale when testing a clip.
-    #[inline]
-    fn add_drawn_shift(
-        &self,
-        key: Key,
-        node: &Node,
-        (x, y): (f32, f32),
-        scale: impl FnOnce() -> f32,
-    ) -> Option<(f32, f32)> {
-        let pin = self.pinning_scrolls != 0
-            && (node.kind == Kind::Cell || node.rare.as_ref().is_some_and(|r| r.sticky.is_some()));
-        if !pin && node.view_style.transform.ops().is_empty() {
-            return Some((x, y));
+    /// [`Self::drawn_shift`] of a view with `place`: each view from it up
+    /// that may move.
+    fn place_shift(&self, mut place: Place) -> Option<(f32, f32)> {
+        if place.mirrored() {
+            return None;
         }
-        let (dx, dy) = self.translation_of(node)?;
-        let (px, py) = if pin {
-            self.pin_shift(key)?
-        } else {
-            (0.0, 0.0)
-        };
-        let scale = scale();
-        Some((x + (dx + px) * scale, y + (dy + py) * scale))
+        let (mut x, mut y) = (0.0, 0.0);
+        while let Some(mover) = place.mover() {
+            let node = &self.nodes[mover as usize];
+            let scale = self.page_origin(mover).scale;
+            let (dx, dy) = self.own_shift(mover, node, scale)?;
+            x += dx;
+            y += dy;
+            if place.moved_once() {
+                break;
+            }
+            place = self.page_origin(node.parent).place;
+        }
+        Some((x, y))
+    }
+
+    /// How far view `key` that may move (`node`, shown at `scale`) is moved
+    /// by itself.
+    #[inline]
+    fn own_shift(&self, key: Key, node: &Node, scale: f32) -> Option<(f32, f32)> {
+        let (mut x, mut y) = self.translation_of(node)?;
+        if self.pinning_scrolls != 0 {
+            let (px, py) = self.pin_shift(key)?;
+            x += px;
+            y += py;
+        }
+        Some((x * scale, y * scale))
+    }
+
+    /// Whether node `n` may be drawn away from where it is laid out: it has
+    /// a transform, or a scroll view may pin it. `pinning_scrolls` changes
+    /// only with a scroll view's ranges, so the nodes' epoch covers it.
+    #[inline(always)]
+    fn may_move(&self, n: &Node) -> bool {
+        (n.view_style.0.as_ref()).is_some_and(|style| !style.transform.ops().is_empty())
+            || (self.pinning_scrolls != 0
+                && (n.kind == Kind::Cell || n.rare.as_ref().is_some_and(|r| r.sticky.is_some())))
     }
 
     /// What `node`'s transform moves it by, when it only does that.
     fn translation_of(&self, node: &super::Node) -> Option<(f32, f32)> {
         use crate::{animation::AnimationProp, transform::TransformKind as T};
-        let ops = node.view_style.transform.ops();
+        let Some(style) = node.view_style.0.as_ref() else {
+            return Some((0.0, 0.0));
+        };
+        let ops = style.transform.ops();
         let animated = |(prop, _): &(AnimationProp, _)| matches!(prop, AnimationProp::Transform(_));
-        if !ops.is_empty() && node.rare().animated.iter().any(animated) {
+        if !ops.is_empty()
+            && (node.rare.as_ref()).is_some_and(|rare| rare.animated.iter().any(animated))
+        {
             return None;
         }
         let size = node.frame.size;
@@ -733,6 +770,7 @@ impl<M: TextEngine> Core<M> {
     /// How far the scroll view around sticky view or list row `key` holds it
     /// from where it is laid out. An animated inset or a mirrored horizontal
     /// list makes this shift unknown.
+    #[inline(never)]
     fn pin_shift(&self, key: Key) -> Option<(f32, f32)> {
         match self.pin_range(key) {
             Some((view, scroll, range)) => self.range_shift(view, scroll, range),
@@ -1524,170 +1562,110 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// A drag also measures boxes outside the page cache. A frame change
-    /// there advances the cull epoch but can leave the page epoch alone.
-    pub(super) fn drag_geometry_epoch(&self) -> (u64, u64) {
-        (self.nodes.epoch, self.cull_epoch)
+    /// there advances the cull epoch but can leave the page epoch alone. Both
+    /// only go up, so their sum changes with either; it is never 0.
+    pub(super) fn drag_geometry_epoch(&self) -> u64 {
+        self.nodes.epoch + self.cull_epoch
     }
 
     /// The box the pointer hits and the scale to get back to local points.
     /// Unlike a measurement, this follows translations and sticky pinning.
-    #[inline]
+    /// `last` is handed from one to the next while nothing changes.
+    #[inline(always)]
     pub(super) fn drag_bounds(
         &self,
         key: Key,
-        origins: &mut DragOrigins,
+        node: &Node,
+        last: &mut Mover,
     ) -> Option<(Bounds<Points>, f32)> {
-        let node = &self.nodes[key as usize];
-        if !has_frame(node) {
-            return None;
-        }
-        let up = (node.parent != NO_KEY).then(|| {
-            let k = node.parent;
-            let parent = &self.nodes[k as usize];
-            let origin = if let Some(origin) = origins.recent(k) {
-                origin
-            } else if parent.children.len() == 1
-                && let Some(origin) = origins.recent(parent.parent)
-            {
-                // A single wrapper under the shared parent needs no
-                // walk or table entry (e.g. a scroll view in each row).
-                let up = (&self.nodes[parent.parent as usize], origin);
-                self.drag_origin_in(k, parent, Some(up))
-            } else if !node.children.is_empty()
-                && let Some(origin) = origins.parents.get(&k)
-            {
-                *origin
-            } else {
-                self.find_drag_origin(k, origins)
-            };
-            (parent, origin)
-        });
-        let origin = self.drag_origin_in(key, node, up);
-        if !origin.in_tree {
-            return None;
-        }
-        let (dx, dy) = origin.shift.unwrap_or_default();
-        let (x, y) = origin.offset;
-        Some((
-            Bounds {
-                origin: point(Points(x + dx), Points(y + dy)),
-                size: node.frame.size * origin.scale,
-            },
-            origin.scale,
-        ))
-    }
-
-    /// Walk only as far as the first shared ancestor, in any target order.
-    /// Compute the page origin and the shift together on the way back down.
-    fn find_drag_origin(&self, mut key: Key, origins: &mut DragOrigins) -> DragOrigin {
-        let mut node = &self.nodes[key as usize];
-        let mut parent_of_target = false;
-        let mut origin = loop {
-            let shared = parent_of_target || node.children.len() > 1 || node.scroll.is_some();
-            if shared && let Some(origin) = origins.get(key) {
-                break origin;
+        let (mut bounds, scale, place) = self.shown_in(key, node)?;
+        if !place.still() {
+            if last.place.0 != place.0 {
+                last.place = place;
+                last.shift = if place.only_mover() == Some(key) && self.pinning_scrolls == 0 {
+                    self.transform_shift(node, scale)
+                } else {
+                    self.box_shift(place, node.parent, scale)
+                };
             }
-            if node.parent == NO_KEY {
-                let origin = self.drag_origin_in(key, node, None);
-                if shared {
-                    origins.remember(key, origin);
-                }
-                break origin;
-            }
-            let parent = &self.nodes[node.parent as usize];
-            let step = if !shared && Self::inherits_page(parent, node) && Self::inherits_shift(node)
-            {
-                DragStep::Offset(own_origin(node))
-            } else {
-                DragStep::View { key, shared }
-            };
-            origins.walk.push(step);
-            // A scroll view inside a drop target and the target itself
-            // share the path up from the target's parent, even with no siblings.
-            parent_of_target = node.events.contains(crate::EventKind::Drop);
-            key = node.parent;
-            node = parent;
-        };
-        while let Some(step) = origins.walk.pop() {
-            match step {
-                DragStep::Offset(by) => origin = origin.moved(by),
-                DragStep::View { key, shared } => {
-                    let node = &self.nodes[key as usize];
-                    let parent = &self.nodes[node.parent as usize];
-                    origin = self.drag_origin_in(key, node, Some((parent, origin)));
-                    if shared {
-                        origins.remember(key, origin);
-                    }
-                }
-            }
+            bounds.origin.x.0 += last.shift.0;
+            bounds.origin.y.0 += last.shift.1;
         }
-        origin
+        Some((bounds, scale))
     }
 
-    #[inline]
-    fn inherits_page(parent: &Node, node: &Node) -> bool {
-        parent.scroll.is_none()
-            && !node.fixed_view
-            && !matches!(
-                node.kind,
-                Kind::Modal | Kind::InputAccessory | Kind::HeaderItem | Kind::Overlay
-            )
+    /// The scale view `key` shows at in its root view.
+    pub(super) fn shown_scale(&self, key: Key) -> f32 {
+        self.page_origin(key).scale
     }
 
-    #[inline]
-    fn inherits_shift(node: &Node) -> bool {
-        node.view_style.transform.ops().is_empty()
-            && node.kind != Kind::Cell
-            && node.rare.as_ref().is_none_or(|r| r.sticky.is_none())
-    }
-
-    /// One step of [`Self::page_origin_in`] and [`Self::drawn_shift`].
-    #[inline(always)]
-    fn drag_origin_in(&self, key: Key, node: &Node, up: Option<(&Node, DragOrigin)>) -> DragOrigin {
-        // A view in another view inherits scale and shift. Apply any
-        // translation or sticky pinning of its own below.
-        let mut origin = if let Some((parent, origin)) = up
-            && Self::inherits_page(parent, node)
+    /// The [`Self::drawn_shift`] of a view with `place` in `parent`, shown at
+    /// `scale`, none where the core does not know it.
+    #[inline(never)]
+    fn box_shift(&self, place: Place, parent: Key, scale: f32) -> (f32, f32) {
+        // Most often it is in one view with a transform.
+        if self.pinning_scrolls == 0
+            && let Some(mover) = place.only_mover()
         {
-            origin.moved(own_origin(node))
-        } else {
-            let page = self.page_origin_in(key, node, up.map(|(parent, o)| (parent, o.page())));
-            let shift = match up {
-                Some((parent, up)) if !node.is_overlay() && !self.is_own_root_view(node) => {
-                    if parent
-                        .list
-                        .as_ref()
-                        .is_some_and(|l| l.horizontal && l.mirrored)
-                    {
-                        None
-                    } else {
-                        up.shift
-                    }
-                }
-                _ => Some((0.0, 0.0)),
+            let node = &self.nodes[mover as usize];
+            let scale = if mover == parent && node.scroll.is_none() {
+                scale
+            } else {
+                // Remembered with that of what is in it.
+                self.nodes.pages.borrow()[mover as usize].scale
             };
-            DragOrigin {
-                offset: page.offset,
-                scale: page.scale,
-                in_tree: page.in_tree,
-                shift,
-            }
-        };
-        origin.shift = origin
-            .shift
-            .and_then(|by| self.add_drawn_shift(key, node, by, || origin.scale));
-        origin
+            return self.transform_shift(node, scale);
+        }
+        self.place_shift_or_none(place)
+    }
+
+    #[inline(never)]
+    fn place_shift_or_none(&self, place: Place) -> (f32, f32) {
+        self.place_shift(place).unwrap_or_default()
+    }
+
+    /// How far its transform alone moves `node`, shown at `scale`; none when
+    /// it does more than that.
+    #[inline]
+    fn transform_shift(&self, node: &Node, scale: f32) -> (f32, f32) {
+        use crate::transform::TransformKind as T;
+        // Most have one entry, which needs no sum.
+        if let Some(style) = node.view_style.0.as_ref()
+            && let [op] = style.transform.ops()
+            && (node.rare.as_ref()).is_none_or(|rare| rare.animated.is_empty())
+        {
+            return match op.kind {
+                T::TranslateX => (op.value * scale, 0.0),
+                T::TranslateY => (0.0, op.value * scale),
+                T::TranslateXFraction => (op.value * node.frame.size.width.0 * scale, 0.0),
+                T::TranslateYFraction => (0.0, op.value * node.frame.size.height.0 * scale),
+                _ => (0.0, 0.0),
+            };
+        }
+        self.transform_sum(node, scale)
+    }
+
+    /// [`Self::transform_shift`] of any transform.
+    #[inline(never)]
+    fn transform_sum(&self, node: &Node, scale: f32) -> (f32, f32) {
+        let (x, y) = self.translation_of(node).unwrap_or_default();
+        (x * scale, y * scale)
     }
 
     /// [`Self::shown_bounds`] of node `key`, with the scale it shows at.
     pub(super) fn shown(&self, key: Key) -> Option<(Bounds<Points>, f32)> {
-        let node = &self.nodes[key as usize];
+        let (bounds, scale, _) = self.shown_in(key, &self.nodes[key as usize])?;
+        Some((bounds, scale))
+    }
+
+    #[inline(always)]
+    fn shown_in(&self, key: Key, node: &Node) -> Option<(Bounds<Points>, f32, Place)> {
         if !has_frame(node) {
             return None;
         }
         let origin = self.page_origin(key);
         // Detached (not in the tree): no position.
-        if !origin.in_tree {
+        if !origin.place.in_tree() {
             return None;
         }
         let scale = origin.scale;
@@ -1701,6 +1679,7 @@ impl<M: TextEngine> Core<M> {
                 },
             },
             scale,
+            origin.place,
         ))
     }
 
@@ -1716,7 +1695,7 @@ impl<M: TextEngine> Core<M> {
         }
         let origin = self.page_origin(key);
         // Detached (not in the tree): no position.
-        if !origin.in_tree {
+        if !origin.place.in_tree() {
             return None;
         }
         let k = self.root_view_of(key);
@@ -1744,47 +1723,69 @@ impl<M: TextEngine> Core<M> {
     /// `key`'s [`PageOrigin`] for the nodes' current epoch.
     #[inline]
     fn page_origin(&self, key: Key) -> PageOrigin {
-        let kept = self.nodes.pages.borrow().get(key as usize).copied();
-        match kept {
-            Some(page) if page.epoch == self.nodes.epoch => page,
-            _ => self.find_page_origin(key),
+        if let Some(page) = self.nodes.pages.borrow().get(key as usize)
+            && page.epoch == self.nodes.epoch
+        {
+            return page.read();
+        }
+        self.find_page_origin(key);
+        self.nodes.pages.borrow()[key as usize].read()
+    }
+
+    /// Remembers the [`Self::page_origin`] of a node it is not remembered for.
+    #[inline(never)]
+    fn find_page_origin(&self, key: Key) {
+        let pages = &mut *self.nodes.pages.borrow_mut();
+        let node = &self.nodes[key as usize];
+        if pages.len() <= key as usize {
+            self.nodes.grow_pages(pages, key as usize + 1);
+        }
+        // Most often its parent's is, as that of the views beside it.
+        if let Some(page) = pages.get(node.parent as usize)
+            && page.epoch == self.nodes.epoch
+        {
+            let up = Some((&self.nodes[node.parent as usize], page.read()));
+            let page = self.page_origin_in(key, node, up);
+            pages[key as usize].write(page, self.nodes.epoch);
+        } else {
+            self.walk_page_origin(key, node, pages);
         }
     }
 
-    /// [`Self::page_origin`] of a node it is not remembered for, worked out
-    /// for it and the ancestors not remembered yet, from the outermost down.
+    /// Works the origin of `key` (`node`) out, with those of the ancestors not
+    /// remembered yet, from the outermost down.
     #[inline(never)]
-    fn find_page_origin(&self, key: Key) -> PageOrigin {
+    fn walk_page_origin(&self, key: Key, node: &Node, pages: &mut Vec<PageOrigin>) {
         let epoch = self.nodes.epoch;
-        let (mut pages, mut walk) = (self.nodes.pages.borrow_mut(), self.nodes.walk.borrow_mut());
-        let (pages, walk) = (&mut *pages, &mut *walk);
-        walk.clear();
-        let mut k = key;
-        // Each step hands its node and page origin down to the next.
+        // The nodes on the way up, each the parent of the one before. A
+        // longer way ends at one worked out first.
+        let mut way = [node; 8];
+        let mut last = 0;
         let mut up = loop {
+            let k = way[last].parent;
             if k == NO_KEY {
                 break None;
             }
             let node = &self.nodes[k as usize];
             match pages.get(k as usize) {
-                Some(page) if page.epoch == epoch => break Some((node, *page)),
+                Some(page) if page.epoch == epoch => break Some((node, page.read())),
                 Some(_) => {}
-                None => pages.resize(k as usize + 1, PageOrigin::default()),
+                None => self.nodes.grow_pages(pages, k as usize + 1),
             }
-            walk.push(k);
-            k = node.parent;
+            if last + 1 == way.len() {
+                self.walk_page_origin(k, node, pages);
+                break Some((node, pages[k as usize].read()));
+            }
+            last += 1;
+            way[last] = node;
         };
-        let pages = pages.as_mut_slice();
-        for &k in walk.iter().rev() {
-            let node = &self.nodes[k as usize];
-            let page = PageOrigin {
-                epoch,
-                ..self.page_origin_in(k, node, up)
-            };
-            pages[k as usize] = page;
+        for i in (0..=last).rev() {
+            let node = way[i];
+            let k = if i == 0 { key } else { way[i - 1].parent };
+            let page = self.page_origin_in(k, node, up);
+            pages[k as usize].write(page, epoch);
             up = Some((node, page));
         }
-        up.map(|(_, page)| page).unwrap_or_default()
     }
 
     /// The [`PageOrigin`] of `key`, node `n`, from its parent and that one's
@@ -1802,21 +1803,26 @@ impl<M: TextEngine> Core<M> {
                 n.kind,
                 Kind::Modal | Kind::InputAccessory | Kind::HeaderItem | Kind::Overlay
             );
-        let (parent, up) = match up {
-            Some(up) if !may_start => up,
-            _ => match self.page_start(key, n, up) {
-                Ok(start) => return start,
-                Err(up) => up,
-            },
+        if (may_start || up.is_none())
+            && let Some(start) = self.page_start(key, n, up.map(|(_, up)| up.place))
+        {
+            return start;
+        }
+        let Some((parent, up)) = up else {
+            return PageOrigin::default();
         };
         let (ox, oy) = own_origin(n);
-        let in_tree = up.in_tree || key == self.root;
+        let place = if self.may_move(n) {
+            up.place.moved_by(key)
+        } else {
+            up.place
+        };
         let Some(scroll) = parent.scroll.as_deref() else {
             return PageOrigin {
                 epoch: 0,
                 scale: up.scale,
                 offset: (up.scale * ox + up.offset.0, up.scale * oy + up.offset.1),
-                in_tree,
+                place,
             };
         };
         let (zoom, (sx, sy)) = (scroll.zoom, self.content_offset(parent, scroll));
@@ -1827,29 +1833,37 @@ impl<M: TextEngine> Core<M> {
                 up.scale * (ox * zoom - sx) + up.offset.0,
                 up.scale * (oy * zoom - sy) + up.offset.1,
             ),
-            in_tree,
+            place: if mirrored_list(parent) {
+                place.in_mirrored_row()
+            } else {
+                place
+            },
         }
     }
 
     /// The [`PageOrigin`] of a node that starts its page: a root view of its
-    /// own, an overlay, one without a parent. `up` back for any other.
+    /// own, an overlay, one without a parent (whose [`Place`] is `up`).
+    /// `None` for any other.
     #[inline(never)]
-    fn page_start<'a>(
-        &self,
-        key: Key,
-        n: &Node,
-        up: Option<(&'a Node, PageOrigin)>,
-    ) -> Result<PageOrigin, (&'a Node, PageOrigin)> {
-        let offset = match up {
-            _ if self.is_own_root_view(n) => (0.0, 0.0),
-            Some(up) if !n.is_overlay() => return Err(up),
-            _ => own_origin(n),
+    fn page_start(&self, key: Key, n: &Node, up: Option<Place>) -> Option<PageOrigin> {
+        let offset = if self.is_own_root_view(n) {
+            (0.0, 0.0)
+        } else if up.is_none() || n.is_overlay() {
+            own_origin(n)
+        } else {
+            return None;
         };
-        Ok(PageOrigin {
+        let in_tree = key == self.root || up.is_some_and(Place::in_tree);
+        let place = Place(in_tree as u32);
+        Some(PageOrigin {
             epoch: 0,
             scale: 1.0,
             offset,
-            in_tree: key == self.root || up.is_some_and(|(_, up)| up.in_tree),
+            place: if self.may_move(n) {
+                place.moved_by(key)
+            } else {
+                place
+            },
         })
     }
 
@@ -2328,36 +2342,91 @@ mod tests {
         Some((x, y))
     }
 
+    /// Forty views in each other, more than one way up holds, some of them
+    /// moved, half in a zoomed scroll view: whichever is measured first.
     #[test]
-    fn a_drag_measuring_one_parent_does_not_allocate_for_unrelated_views() {
+    fn a_hit_box_deep_in_the_tree_follows_every_move_around_it() {
+        use StyleValue::Str;
         let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 480.0));
-        // Measure either the low or high key, then a common second branch
-        // so the first one goes into the table.
-        for id in 2..=4103 {
-            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
-            if matches!(id, 7 | 15 | 4103) {
-                for child in [id - 1, id] {
-                    c.apply(Op::Insert {
-                        parent: id - 2,
-                        child,
-                        before: None,
-                    })
-                    .unwrap();
-                }
+        const LAST: NodeId = 41;
+        let moved = |id: NodeId| id % 7 == 0;
+        for id in 2..=LAST {
+            let tag = if id == 20 { Tag::Scroll } else { Tag::View };
+            c.apply(Op::Create { id, tag }).unwrap();
+            let mut style = vec![("height", StyleValue::Number(300.0))];
+            style.push(("marginLeft", StyleValue::Number(1.0)));
+            if moved(id) {
+                style.push(("transform", Str("translateX(3px)")));
             }
+            if id == 12 {
+                style.push(("transform", Str("translateX(2px) translateY(50%)")));
+            }
+            c.apply(style_op(id, &style)).unwrap();
+            c.apply(Op::Insert {
+                parent: if id == 2 { ROOT_ID } else { id - 1 },
+                child: id,
+                before: None,
+            })
+            .unwrap();
         }
-        let capacity = |id| {
-            let mut origins = super::DragOrigins::default();
-            origins.begin(c.drag_geometry_epoch());
-            let key = c.key(id).unwrap();
-            let _ = c.find_drag_origin(key, &mut origins);
-            assert_eq!(origins.parents.capacity(), 0);
-            let _ = c.find_drag_origin(c.key(13).unwrap(), &mut origins);
-            assert_eq!(origins.parents.len(), 1);
-            assert!(origins.parents.contains_key(&key));
-            origins.parents.capacity()
+        c.commit();
+        c.set_zoom(20, 2.0);
+        let boxes = |c: &Core<ApproxTextEngine>, known: bool| {
+            let mut mover = super::Mover::default();
+            for id in (2..=LAST).rev().chain(2..=LAST) {
+                let key = c.key(id).unwrap();
+                let (shown, scale) = c
+                    .drag_bounds(key, &c.nodes[key as usize], &mut mover)
+                    .unwrap();
+                let (mut x, mut y) = walked(c, id).unwrap();
+                if known || id < 12 {
+                    for around in (2..=id).filter(|&id| moved(id)) {
+                        x += if around > 20 { 6.0 } else { 3.0 };
+                    }
+                    if id >= 12 {
+                        (x, y) = (x + 2.0, y + 150.0);
+                    }
+                }
+                assert_eq!((shown.origin.x.0, shown.origin.y.0), (x, y), "{id}");
+                assert_eq!(scale, if id > 20 { 2.0 } else { 1.0 }, "{id}");
+            }
         };
-        assert_eq!(capacity(5), capacity(4101));
+        boxes(&c, true);
+        c.nodes.invalidate_pages();
+        for id in [30, 9, LAST] {
+            c.measure(id).unwrap();
+        }
+        boxes(&c, true);
+        // Where a scaled view is drawn is not known: what is in it is hit
+        // where it is laid out.
+        let style = [
+            ("height", StyleValue::Number(300.0)),
+            ("marginLeft", StyleValue::Number(1.0)),
+            ("transform", Str("scale(1.5)")),
+        ];
+        c.apply(style_op(12, &style)).unwrap();
+        c.commit();
+        boxes(&c, false);
+    }
+
+    #[test]
+    fn remembered_pages_take_no_more_room_than_the_nodes() {
+        let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 480.0));
+        for id in 2..=300 {
+            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+            c.apply(Op::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            })
+            .unwrap();
+        }
+        c.commit();
+        c.nodes.reserve_pages([40].into_iter());
+        for id in 2..=300 {
+            c.measure(id).unwrap();
+            assert!(c.nodes.pages.borrow().capacity() <= c.nodes.len());
+        }
     }
 
     /// Remembered page origins answer as the walk does after every kind of
