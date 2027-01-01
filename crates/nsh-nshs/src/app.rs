@@ -15,6 +15,8 @@ pub struct App {
     pub(crate) started: bool,
     /// Wakes the engine when work in the background ends.
     pub(crate) waker: std::task::Waker,
+    /// Whether render functions ran since [`App::run_microtasks`] did.
+    pub(crate) rendered: bool,
 }
 
 /// The engine's wake ([`Options::wake`](crate::Options::wake)) for work in the background.
@@ -113,6 +115,7 @@ impl App {
             shared,
             started: false,
             waker,
+            rendered: false,
         }
     }
 
@@ -124,11 +127,15 @@ impl App {
     /// [`App::take_ops`], and where in `out` each update of a component's
     /// props begins and ends (to `runs`): the core applies one in one batch.
     pub fn take_ops_in_runs(&mut self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
+        if self.rendered {
+            self.run_microtasks();
+        }
         let bridge = self.shared.borrow().bridge.clone();
         bridge.sweep();
-        let released = {
+        let mut released = {
             let mut s = self.shared.borrow_mut();
             s.runs.take(out.len(), runs);
+            s.drawings.layout_animated = false;
             // (The caller gives a large buffer's memory back.)
             match out.is_empty() {
                 true => std::mem::swap(out, &mut s.ops),
@@ -148,6 +155,7 @@ impl App {
             if !s.bound_props.is_empty() {
                 s.bound_props.retain(|(id, _), _| !released.contains(id));
             }
+            s.drawings.released(&mut released);
             s.forget.take()
         };
         out.extend(released.iter().map(|&id| Op::Release { id }));
@@ -194,6 +202,7 @@ impl App {
 
     /// Runs the microtasks queued.
     pub(crate) fn run_microtasks(&mut self) {
+        self.rendered = false;
         let recover = {
             let mut s = self.shared.borrow_mut();
             std::mem::take(&mut s.stopped)

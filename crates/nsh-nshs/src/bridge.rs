@@ -272,6 +272,15 @@ impl Bridge {
         JsRaw([v.raw(), 0])
     }
 
+    /// An object has `v` now, which keeps it alive: no need to hold it, when
+    /// it was just made, as the fields of a struct are.
+    fn taken(&self, v: AnyValue) {
+        let mut made = self.made.borrow_mut();
+        if made.last().is_some_and(|last| last.is(&v)) && made.len() > self.roots.borrow().len() {
+            made.pop();
+        }
+    }
+
     /// Runs `f`, which runs TypeScript code, with the values the hosts in
     /// use hold kept alive.
     fn running<R>(&self, f: impl FnOnce(&mut HostCx<'_>) -> R) -> R {
@@ -997,6 +1006,29 @@ impl JsHost for ValueHost {
         }))
     }
 
+    fn primitive_entries(&self, v: JsRaw) -> Result<Vec<(String, JsPrimitive)>, PropError> {
+        // In place, unless getters are to run.
+        let read = cx(|cx| {
+            let row = value(v);
+            let row = row.read(cx);
+            (row.view() == ValueView::Object && !row.has_accessors()).then(|| {
+                let mut entries = Vec::new();
+                row.each_field(|name, field| entries.push((name.to_owned(), primitive(&field))));
+                entries
+            })
+        });
+        if let Some(entries) = read {
+            return Ok(entries);
+        }
+        let mut entries = Vec::new();
+        for key in self.keys(v)? {
+            let field = self.field(v, &key)?;
+            let field = cx(|cx| primitive(&value(field).read(cx)));
+            entries.push((key, field));
+        }
+        Ok(entries)
+    }
+
     fn row_fields(
         &self,
         v: JsRaw,
@@ -1178,10 +1210,10 @@ impl JsHost for ValueHost {
         if !self.is_a(v, "ViewNode") {
             return None;
         }
-        let id = self.number_field(v, "id")?;
-        // (To give it back by its id: `node_value`.)
+        // (To give it back by its id: `node_value`. The id of an element the
+        // app kept may be known only then: `restored` of `runtime/dom.ts`.)
         let _ = self.bridge.make("crossed", &[value(v)]);
-        Some(id as NodeId)
+        Some(self.number_field(v, "id")? as NodeId)
     }
 
     fn node_value(&self, id: NodeId) -> JsRaw {
@@ -1285,7 +1317,9 @@ impl JsHost for ValueHost {
     }
 
     fn set_field(&self, obj: JsRaw, key: &str, v: JsRaw) -> Result<(), PropError> {
-        cx(|cx| value(obj).set(cx, key, value(v))).map_err(|e| self.threw(e))
+        cx(|cx| value(obj).set(cx, key, value(v))).map_err(|e| self.threw(e))?;
+        self.bridge.taken(value(v));
+        Ok(())
     }
 
     fn json(&self, v: &JsonValue) -> Result<JsRaw, PropError> {

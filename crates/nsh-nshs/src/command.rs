@@ -139,7 +139,11 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
         move |cx: &mut nshs::HostCx, id: f64, name: String, arg: AnyValue| -> String {
             match decode(&name, &Js(arg.read(cx))) {
                 Ok(Some(command)) => {
-                    s.borrow_mut().ops.push(Op::Command {
+                    let mut s = s.borrow_mut();
+                    if matches!(command, Command::LayoutAnimation(_)) {
+                        s.drawings.layout_animated = true;
+                    }
+                    s.ops.push(Op::Command {
                         id: id as NodeId,
                         command,
                     });

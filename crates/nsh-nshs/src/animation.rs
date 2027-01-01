@@ -629,7 +629,9 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
                 .map(f64::from)
                 .or_else(|| config.get("duration").and_then(Value::as_f64))
                 .unwrap_or(0.0);
-            s.borrow_mut().ops.push(Op::Command {
+            let mut s = s.borrow_mut();
+            s.drawings.layout_animated = true;
+            s.ops.push(Op::Command {
                 id: nsh_core::ROOT_ID,
                 command: Command::LayoutAnimation(layout),
             });

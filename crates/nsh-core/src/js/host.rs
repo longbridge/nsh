@@ -152,6 +152,84 @@ pub fn element_bits(tag: crate::Tag) -> u32 {
         }
 }
 
+/// Whether a Tailwind class string uses interaction states, group/peer
+/// markers, selection, transitions, or keyframe animations that belong to a
+/// single mounted view and must not be recycled across items.
+pub fn class_forbids_recycle(s: &str) -> bool {
+    for token in s.split_ascii_whitespace() {
+        let (variants, last) = token.rsplit_once(':').unwrap_or(("", token));
+        let held = |variant: &str| {
+            matches!(
+                variant,
+                "hover"
+                    | "active"
+                    | "focus"
+                    | "focus-visible"
+                    | "focus-within"
+                    | "selection"
+                    | "data-dragging"
+            ) || variant.starts_with("group-hover")
+                || variant.starts_with("group-active")
+                || variant.starts_with("group-focus")
+                || variant.starts_with("peer-")
+        };
+        if !variants.is_empty() && variants.split(':').any(held) {
+            return true;
+        }
+        let util = last.strip_prefix('!').unwrap_or(last);
+        let held = match util.as_bytes().first() {
+            Some(b'g') => util == "group" || util.starts_with("group/"),
+            Some(b'p') => util == "peer" || util.starts_with("peer/"),
+            Some(b't') => {
+                util == "transition"
+                    || (util.starts_with("transition-") && util != "transition-none")
+            }
+            Some(b's') => matches!(util, "select-text" | "select-all" | "select-auto"),
+            Some(b'd') => util.starts_with("duration-") || util.starts_with("delay-"),
+            Some(b'e') => util.starts_with("ease-"),
+            Some(b'a') => util.starts_with("animate-") && util != "animate-none",
+            _ => false,
+        };
+        if held {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a decoded style uses transitions, animations, interactive glass,
+/// user-select, or animated values that must not be recycled across items.
+pub fn style_forbids_recycle(
+    style: &crate::Style,
+    patch: &crate::StylePatch,
+    has_animated: bool,
+) -> bool {
+    use crate::{StyleDecl, StyleKey};
+    has_animated
+        || style.view.transition.is_some()
+        || style.view.animation.is_some()
+        || style.view.glass_interactive
+        || patch.decls().iter().any(|d| {
+            matches!(
+                d,
+                StyleDecl::Set(
+                    StyleKey::TransitionProperty
+                        | StyleKey::TransitionDuration
+                        | StyleKey::TransitionDelay
+                        | StyleKey::TransitionTimingFunction
+                        | StyleKey::AnimationName
+                        | StyleKey::AnimationDuration
+                        | StyleKey::AnimationDelay
+                        | StyleKey::AnimationTimingFunction
+                        | StyleKey::AnimationIterationCount
+                        | StyleKey::AnimationFrameRate
+                        | StyleKey::UserSelect,
+                    _
+                )
+            )
+        })
+}
+
 /// A prop whose value is a style over the element's own: the style patch
 /// the renderer decodes from it as from a `style` (`None` when empty).
 pub type StylePatchProp = fn(Option<std::rc::Rc<crate::StylePatch>>) -> crate::Prop;

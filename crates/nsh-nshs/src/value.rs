@@ -326,10 +326,15 @@ impl<'a> HostInput for Js<'a> {
         Some(self.to_json())
     }
     fn node(&self) -> Option<nsh_core::NodeId> {
-        (self.0.class_name() == Some("ViewNode"))
-            .then(|| self.number_field("id"))
-            .flatten()
-            .map(|id| id as nsh_core::NodeId)
+        if self.0.class_name() != Some("ViewNode") {
+            return None;
+        }
+        // (The runtime is told, as of an animated value: the core knows the
+        // element by its id from now on, `keep` of `runtime/dom.ts`.)
+        ANIMATED.set(true);
+        // (Negative: it has none of the core's nodes now, `restored` there.)
+        self.number_field("id")
+            .map(|id| id.abs() as nsh_core::NodeId)
     }
 }
 

@@ -239,7 +239,9 @@ design and its reasons: `reactive-components.md`.
     throws from either the render function or `onResponderTerminate` route through `ErrorBoundary`. `recycle_flags: u8`
     packs into existing `NodeData` padding with side-table `recycle_meta` so `NodeData` keeps its size for every view.
     If an adopted node gains a disqualifying prop mid-render, `disqualify_node` swaps it to a fresh `NodeId`, replays
-    skipped props, and disarms the slot. The core places the
+    skipped props, and disarms the slot. On nshs the function makes its nodes as ever, and when their ops are like those
+    of its last run only what differs goes to the views on screen (`nsh-nshs`: `runtime/redraw.ts`, `src/redraw.rs`);
+    the same kinds of views take part, by the same rules (`nsh_core::js::host::class_forbids_recycle`). The core places the
     holder as the only child of the key's placeholder (the last one placed
     when a view places a key twice; a list shows each row in one cell at most, so a row's key is placed once;
     none placed: it waits out of the tree for the `Unrender`). Until its holder
