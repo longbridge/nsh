@@ -72,6 +72,43 @@ fn start() -> Headless {
     app
 }
 
+#[component]
+fn StyledMatches() -> impl IntoElement {
+    use nsh_base::{TextViewStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    let shared = StyleRefinement::default()
+        .text_color(rgb(0xff0000))
+        .bg(rgb(0xffff00));
+    let current = StyleRefinement::default().bg(rgb(0x00ff00));
+    text_view()
+        .markdown("one one")
+        .search_matches(ranges_of("one one", "one"))
+        .current_search_match(Some(0))
+        .styles(TextViewStyles {
+            search_match: Some(PartStyle(shared.into())),
+            current_search_match: Some(PartStyle(current.into())),
+            ..Default::default()
+        })
+}
+
+#[test]
+fn the_current_match_overrides_only_the_styles_it_sets() {
+    use nsh_core::Color;
+
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<StyledMatches>(),
+    ))
+    .unwrap();
+    app.first_render().unwrap();
+    let current = app.screen().span_style("text:one >> nth=0").unwrap();
+    let other = app.screen().span_style("text:one >> nth=1").unwrap();
+    assert_eq!(current.color, Color(0xff00_00ff));
+    assert_eq!(other.color, current.color);
+    assert_eq!(current.background.unwrap().color, Color(0x00ff_00ff));
+    assert_eq!(other.background.unwrap().color, Color(0xffff_00ff));
+}
+
 /// The background behind each place `text` reads, in order: its alpha
 /// (0.25 a match, 0.55 the current one), `None` where no match shows.
 fn backgrounds(screen: &nsh_testing::Screen, text: &str) -> Vec<Option<f32>> {
