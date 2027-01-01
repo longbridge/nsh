@@ -947,7 +947,7 @@ pub(crate) struct Rv {
     sel_rects: Rc<RefCell<SelRects>>,
     /// Per-table layout revisions, of the tables whose controls are drawn
     /// (`Rv::watch_table`), moved only for the tables a layout changes.
-    pub(crate) table_revs: Rc<RefCell<rustc_hash::FxHashMap<u64, Signal<u64>>>>,
+    pub(crate) table_revs: Rc<RefCell<rustc_hash::FxHashMap<u64, Vec<Signal<u64>>>>>,
     /// Memoized per-table data (map, widths, cell rects, placements) keyed
     /// by the table's block id (`Rv::track_table`).
     pub(crate) table_views: Rc<RefCell<FxHashMap<u64, TableMemo>>>,

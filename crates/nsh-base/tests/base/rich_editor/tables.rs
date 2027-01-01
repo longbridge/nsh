@@ -189,10 +189,22 @@ fn column_bands(screen: &Screen) -> Vec<(String, Bounds<Points>)> {
     out
 }
 
-/// The table's right edge: the middle of its last column's band.
+/// The rows' resize bands, top to bottom: their views and bounds.
+fn row_bands(screen: &Screen) -> Vec<(String, Bounds<Points>)> {
+    let mut out: Vec<(String, Bounds<Points>)> = screen
+        .layout_nodes()
+        .iter()
+        .filter(|n| n.bounds.size.height.0 == 6.0 && n.bounds.size.width.0 != 6.0)
+        .map(|n| (format!("view:{}", n.id), n.bounds))
+        .collect();
+    out.sort_by(|a, b| a.1.origin.y.0.partial_cmp(&b.1.origin.y.0).unwrap());
+    out
+}
+
+/// The table's right edge: that of its last column's band.
 fn table_edge(screen: &Screen) -> f32 {
     let (_, b) = column_bands(screen).pop().expect("no column band");
-    b.origin.x.0 + b.size.width.0 * 0.5
+    b.right().0
 }
 
 /// Drags column `col`'s resize band by `dx`.
@@ -435,6 +447,49 @@ fn a_full_width_tables_columns_share_the_editors_width_and_wide_ones_still_scrol
         end >= right,
         "a table wider than the editor still scrolls: {end} {right}"
     );
+}
+
+/// The handles lie over the cells: a wheel over one scrolls the table as
+/// one over a cell does, and a table that fits leaves it to what is around.
+#[test]
+fn a_wheel_over_a_resize_handle_scrolls_the_table() {
+    let (mut app, _) = full_width_app(sized_row(&[Some(300), Some(300), Some(300)]));
+    let start = x_of(app.screen(), "s1");
+    let handles = [
+        column_bands(app.screen()).swap_remove(0),
+        row_bands(app.screen()).swap_remove(0),
+    ];
+    for (handle, at) in handles {
+        for by in [40.0, -40.0] {
+            let from = x_of(app.screen(), "s1");
+            app.wheel(&handle, Point::new(px(by), px(0.0))).unwrap();
+            app.wait(Duration::from_millis(100)).unwrap();
+            assert_eq!(
+                x_of(app.screen(), "s1"),
+                from - by,
+                "a wheel by {by} over the handle at {at:?}"
+            );
+        }
+    }
+    assert_eq!(x_of(app.screen(), "s1"), start);
+}
+
+/// The table's scroll view clips, so the last column's and row's handles
+/// are inside the table, and resize it from all that shows of them.
+#[test]
+fn the_last_columns_and_rows_handles_are_inside_the_table() {
+    let (mut app, held) = full_width_app(sized_row(&[Some(100), Some(100)]));
+    let frame = table_frame(app.screen());
+    let (_, column) = column_bands(app.screen()).pop().unwrap();
+    let (row, row_at) = row_bands(app.screen()).pop().unwrap();
+    assert_eq!(column.right(), frame.right());
+    assert_eq!(row_at.bottom(), frame.bottom());
+    app.drag(&row, Point::new(px(0.0), px(20.0)), DragOptions::default())
+        .unwrap();
+    app.wait_until("the row grows", Duration::from_secs(5), |_| {
+        held.state().doc().to_json()["content"][0]["content"][0]["attrs"]["height"].is_number()
+    })
+    .unwrap();
 }
 
 #[test]

@@ -1157,6 +1157,9 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         let layout_rv = rv.clone();
         let geo = rv.geo.clone();
         let handle = element_ref();
+        let handles = table::handles(rv.clone(), id, item, move || {
+            frame.with_untracked(|parts| parts.1)
+        });
         geo.borrow_mut().table_scroll_handles.insert(id, handle);
         cleanup(move || {
             let mut geo = geo.borrow_mut();
@@ -1183,6 +1186,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
                 rv.cx.emit(super::RichEditorEvent::TableScroll);
             })
             .child(block)
+            .child(handles)
             .into_element();
     }
     block.into_element()
