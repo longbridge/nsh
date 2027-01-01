@@ -4933,7 +4933,8 @@ dependencies = [
 [[package]]
 name = "nshs"
 version = "0.0.3"
-source = "git+https://github.com/longbridge/nshs?rev=d7bc47612d42c28192651250d13c85f14d502423#d7bc47612d42c28192651250d13c85f14d502423"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76b5986d7de8286e678d8249aa27cf32d95f40d3eb5441f9e48f58bd83a21f13"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -5021,7 +5022,8 @@ dependencies = [
 [[package]]
 name = "nshs-macros"
 version = "0.0.3"
-source = "git+https://github.com/longbridge/nshs?rev=d7bc47612d42c28192651250d13c85f14d502423#d7bc47612d42c28192651250d13c85f14d502423"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d787188dc7f5fc666de2a6278f4d3ba70f36ddc666861e71f0f70423f916c19"
 dependencies = [
  "proc-macro2",
  "quote",

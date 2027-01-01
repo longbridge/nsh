@@ -40,8 +40,7 @@ unreachable_pub = "deny"
 private_interfaces = "deny"
 
 [workspace.dependencies]
-# (From its repository until 0.0.3 is on crates.io.)
-nshs = { version = "0.0.3", git = "https://github.com/longbridge/nshs", rev = "d7bc47612d42c28192651250d13c85f14d502423" }
+nshs = "0.0.3"
 ratatui-core = { version = "0.1.2", features = ["std", "layout-cache", "underline-color"] }
 ratatui-widgets = { version = "0.3.2", default-features = false, features = ["std"] }
 ratatui-crossterm = "0.1.2"
