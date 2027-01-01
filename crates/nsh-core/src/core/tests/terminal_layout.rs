@@ -1794,6 +1794,107 @@ fn a_surface_that_moves_nothing_is_not_laid_out_again() {
     }
 }
 
+/// Rows that are surfaces over a clear panel and none over its fill keep the
+/// layouts they had as the one and as the other, in a scroll view too, where
+/// each is measured at more widths.
+#[test]
+fn rows_that_turn_into_surfaces_and_back_keep_their_layouts() {
+    const ROWS: NodeId = 40;
+    let panel = |fill| {
+        [
+            ("padding", V::Number(8.0)),
+            ("borderWidth", V::Number(1.0)),
+            ("borderColor", V::Str("#888888")),
+            ("backgroundColor", V::Str(fill)),
+        ]
+    };
+    for (page, per_row) in [(Tag::View, 4), (Tag::Scroll, 8)] {
+        let mut c = core();
+        terminal(&mut c, true);
+        let mut ops = node(2, page, ROOT_ID, &[("flexGrow", V::Number(1.0))]);
+        ops.extend(view(3, 2, &panel("transparent")));
+        for at in 1..=ROWS {
+            let id = at * 10;
+            ops.extend(view(id, 3, &[("backgroundColor", V::Str("#ffffff20"))]));
+            ops.extend(view(id + 1, id, &[("flexGrow", V::Number(1.0))]));
+            ops.extend(text(id + 2, id + 1, "cell"));
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        for (at, fill) in ["#334455", "transparent"]
+            .iter()
+            .cycle()
+            .take(6)
+            .enumerate()
+        {
+            let before = c.work_counts().layouts;
+            apply(&mut c, vec![style_op(3, &panel(fill))]);
+            c.commit().expect("a new color");
+            let laid_out = c.work_counts().layouts - before;
+            // Each the first time.
+            assert!(
+                at < 2 || laid_out < ROWS as u64 * per_row,
+                "{page:?} {fill}: {laid_out} layouts"
+            );
+        }
+    }
+}
+
+/// Only the first and the last box of a row lie against the line around it:
+/// one moved there, or away, is laid out again, and so is the one whose place
+/// it took.
+#[test]
+fn a_box_moved_to_the_end_of_a_bordered_row_lies_against_its_line() {
+    const BOXES: [NodeId; 3] = [10, 20, 30];
+    let insert = |child, before| Op::Insert {
+        parent: 2,
+        child,
+        before,
+    };
+    for direction in ["row", "row-reverse", "column"] {
+        let made = || {
+            let row = [
+                ("flexDirection", V::Str(direction)),
+                ("borderWidth", V::Number(1.0)),
+                ("borderColor", V::Str("#888888")),
+            ];
+            let mut ops = view(2, ROOT_ID, &row);
+            for id in BOXES {
+                ops.extend(view(id, 2, &[("paddingHorizontal", V::Number(4.0))]));
+                // Two: boxes of one text each are controls, in no border.
+                ops.extend(text(id + 2, id, "cell"));
+                ops.extend(text(id + 4, id, "more"));
+            }
+            let mut c = core();
+            terminal(&mut c, true);
+            apply(&mut c, ops);
+            c
+        };
+        let frames = |c: &Core<FakeEngine>| {
+            BOXES
+                .iter()
+                .flat_map(|&id| [id, id + 2, id + 4])
+                .map(|id| (id, c.nodes[c.key(id).unwrap() as usize].frame))
+                .collect::<Vec<_>>()
+        };
+        let mut c = made();
+        c.commit().unwrap();
+        let mut order = BOXES.to_vec();
+        // Only the one moved: the others are not touched.
+        for (child, before) in [(30, Some(10)), (30, Some(20)), (10, None), (20, None)] {
+            apply(&mut c, vec![insert(child, before)]);
+            c.commit();
+            order.retain(|&id| id != child);
+            let at = before.and_then(|before| order.iter().position(|&id| id == before));
+            order.insert(at.unwrap_or(order.len()), child);
+            let mut new = made();
+            apply(&mut new, order.iter().map(|&id| insert(id, None)).collect());
+            new.commit().unwrap();
+            assert_eq!(frames(&c), frames(&new), "{direction} {order:?}");
+        }
+    }
+}
+
 /// What is as wide in a panel with a line as in one that is a surface is laid
 /// out again all the same where it reads which of the two it is in.
 #[test]

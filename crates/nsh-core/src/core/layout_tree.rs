@@ -84,7 +84,7 @@ use taffy::{
 };
 
 use super::{
-    layout_cache::{LayoutCache, Place, Widths},
+    layout_cache::{CACHE_SIZE, LayoutCache, Place, TERMINAL_CACHE_SIZE, Widths},
     terminal_layout::{self, Around, Grid, Look, Reads, Role},
 };
 use crate::{Color, chunked_slab::Slab};
@@ -175,6 +175,10 @@ mod mark {
     /// need to flex by their largest flex fraction
     /// ([`super::LayoutTree::set_flex_fraction`]).
     pub(super) const FLEX_FRACTION: u8 = 2;
+    /// In a terminal, flipped each time a node only becomes a surface or stops
+    /// being one. Its layouts are cached by it, so those it had before stand
+    /// again once it flips back.
+    pub(super) const OTHER_SURFACE: u8 = 4;
 }
 
 /// What the core knows of a node that its style does not say, for a
@@ -554,7 +558,7 @@ impl<C> LayoutTree<C> {
             return false;
         };
         if !laid_out {
-            self.role_changed(node);
+            self.role_changed(node, false);
             return true;
         }
         let behind = self.backdrop(node).unwrap_or(grid.page);
@@ -567,7 +571,8 @@ impl<C> LayoutTree<C> {
         let (looked, looks) = (look(old), look(role));
         let mut changed = recolored != role || self.moved_by(node, looked, looks);
         if changed {
-            self.role_changed(node);
+            let surface_only = recolored == role && looked.but_for_surface(looks);
+            self.role_changed(node, surface_only);
         }
         // An opaque fill is what the boxes in it are told apart from.
         let under = |fill| match terminal_layout::opaque(fill) {
@@ -601,9 +606,16 @@ impl<C> LayoutTree<C> {
     }
 
     /// `node` is to be laid out again for its role. A role decides its
-    /// parent's borders too (a box of text).
-    fn role_changed(&mut self, node: NodeId) {
+    /// parent's borders too (a box of text). `surface_only`: it only became a
+    /// surface or stopped being one, so it keeps its layouts as the other.
+    fn role_changed(&mut self, node: NodeId, surface_only: bool) {
         let parent = self.nodes[key(node)].parent.get();
+        if surface_only && let Some(parent) = parent {
+            self.nodes[key(node)].marks ^= mark::OTHER_SURFACE;
+            self.mark_stale(node);
+            self.mark_dirty(parent);
+            return;
+        }
         self.mark_dirty(parent.unwrap_or(node));
         self.mark_dirty(node);
     }
@@ -672,7 +684,7 @@ impl<C> LayoutTree<C> {
                     };
                     last = Some((asked, (looked, looks)));
                     if looked != looks && self.moved_by(child, looked, looks) {
-                        changed.push(child);
+                        changed.push((child, looked.but_for_surface(looks)));
                     }
                 }
                 if !terminal_layout::opaque(role.fill) && !n.children.is_empty() {
@@ -680,8 +692,8 @@ impl<C> LayoutTree<C> {
                 }
             }
         }
-        for &node in &changed {
-            self.role_changed(node);
+        for &(node, surface_only) in &changed {
+            self.role_changed(node, surface_only);
         }
         !changed.is_empty()
     }
@@ -3290,7 +3302,10 @@ where
     /// What `node`'s layouts are cached by that its input does not tell.
     fn keyed_place(&self, node: NodeId) -> Place {
         match self.tree.grid() {
-            Some(_) => self.around.key(self.node(node).reads),
+            Some(_) => {
+                let n = self.node(node);
+                (self.around.key(n.reads)).in_other_surface(n.marks & mark::OTHER_SURFACE != 0)
+            }
             None => Place::new(self.keyed_nest(node).into()),
         }
     }
@@ -3777,8 +3792,12 @@ where
 
     fn layout(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput {
         let (around, before) = (self.around, self.reads.take());
-        let held = (self.node(node).parent.get()).is_some_and(|p| self.tree.through(p));
-        if held && let Some(grid) = self.tree.grid() {
+        // With nothing around there is nothing to hand through a holder.
+        let mut held = false;
+        if around != Around::default()
+            && let Some(grid) = self.tree.grid()
+        {
+            held = (self.node(node).parent.get()).is_some_and(|p| self.tree.through(p));
             self.around = terminal_layout::in_holders(self, grid, node, around);
         }
         let output = View::compute_child_layout(self, node, inputs, None);
@@ -4004,8 +4023,12 @@ where
         // Keyed once it is laid out, which tells what it reads.
         let input = self.keyed(node, *input);
         let place = self.keyed_place(node);
+        let most = match self.tree.grid() {
+            Some(_) => TERMINAL_CACHE_SIZE,
+            None => CACHE_SIZE,
+        };
         let cache = &mut self.tree.nodes[key(node)].cache;
-        cache.store(&input, place, output);
+        cache.store(&input, place, output, most);
     }
 
     fn cache_clear(&mut self, node: NodeId) {

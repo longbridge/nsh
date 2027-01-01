@@ -1193,22 +1193,37 @@ fn lined(style: &Style) -> bool {
 
 /// Whether `node` lies against its parent's line on a side with no padding
 /// of the parent's between: in a column every child does, in a row the first
-/// at the left and the last at the right.
+/// at the left and the last at the right ([`at_ends`]).
 fn framing(tree: &impl Tree, node: NodeId, side: Side, seen: &Seen) -> bool {
-    let Some(parent) = tree.parent(node) else {
-        return false;
-    };
-    if tree.style(node).position.is_out_of_flow() {
-        return false;
+    !tree.is_root(node) && !tree.style(node).position.is_out_of_flow() && seen.against(side)
+}
+
+/// `around` for `node` where the box it is in is a row: only the first and the
+/// last in it are against a line. Told here and not as it is read, so that one
+/// that is first or last no more finds something else around it.
+fn at_ends(tree: &impl Tree, node: NodeId, around: Around) -> Around {
+    let lines = u16::from((Reads::LEFT | Reads::RIGHT).0);
+    if around.0 & lines == 0 {
+        return around;
     }
-    let first = match tree.style(parent).flex_direction {
-        FlexDirection::Row => side == Side::Left,
-        FlexDirection::RowReverse => side == Side::Right,
-        _ => return seen.against(side),
+    let Some(parent) = tree.parent(node) else {
+        return around;
+    };
+    let (start, end) = match tree.style(parent).flex_direction {
+        FlexDirection::Row => (Reads::LEFT, Reads::RIGHT),
+        FlexDirection::RowReverse => (Reads::RIGHT, Reads::LEFT),
+        _ => return around,
     };
     let count = tree.child_count(parent);
-    let at = if first { 0 } else { count.wrapping_sub(1) };
-    at < count && tree.child(parent, at) == node && seen.against(side)
+    let is = |at: usize| at < count && tree.child(parent, at) == node;
+    let mut off = 0;
+    if !is(0) {
+        off |= u16::from(start.0);
+    }
+    if !is(count.wrapping_sub(1)) {
+        off |= u16::from(end.0);
+    }
+    Around(around.0 & !off)
 }
 
 /// The columns `node`, a band (a filled box: an inset palette in a card)
@@ -1236,6 +1251,7 @@ fn band_reach(
 /// menu's item) keeps the panel's, so its text starts where the panel's
 /// other content does; a row of bands or controls (a card's buttons, a
 /// group of items) keeps none, its bands reaching the line themselves.
+#[inline(always)]
 fn reach(
     tree: &impl Tree,
     grid: Grid,
@@ -1244,11 +1260,10 @@ fn reach(
     seen: &Seen,
 ) -> ((i32, i32), (i32, i32)) {
     let none = ((0, 0), (0, 0));
-    let role = tree.role(node);
-    let style = tree.style(node);
     let root = tree.is_root(node);
     let mut reads = Reads::ROW;
     if !root {
+        let (role, style) = (tree.role(node), tree.style(node));
         // As far as its own style tells ([`spans`]).
         if role.text || !style.size.width.is_auto() || style.position.is_out_of_flow() {
             return none;
@@ -1264,6 +1279,22 @@ fn reach(
     if !seen.around.has_edges() {
         return none;
     }
+    reach_edges(tree, grid, node, parent_w, seen, reads)
+}
+
+/// [`reach`] where there is something to: it `reads` that. Apart, as most
+/// boxes find nothing.
+#[inline(never)]
+fn reach_edges(
+    tree: &impl Tree,
+    grid: Grid,
+    node: NodeId,
+    parent_w: Option<f32>,
+    seen: &Seen,
+    reads: Reads,
+) -> ((i32, i32), (i32, i32)) {
+    let none = ((0, 0), (0, 0));
+    let (role, root) = (tree.role(node), tree.is_root(node));
     // A list's cell (laid out apart, a root) is a row of its list, which
     // it spans: where the list's box reached a popup's line (a select's
     // options), the row lies there too and keeps what that box reached
@@ -1669,7 +1700,32 @@ impl Given {
 /// What `node`, itself in `seen`, gives its children to read with its border
 /// and padding at `insets`. `frames`: it is framed by a border or a popup's
 /// line of its own.
+#[inline(always)]
 fn given(
+    tree: &impl Tree,
+    grid: Grid,
+    node: NodeId,
+    seen: &Seen,
+    insets: Insets,
+    frames: bool,
+) -> Given {
+    let role = tree.role(node);
+    // Most boxes: nothing around, and nothing of its own to give.
+    if seen.around == Around::default() && insets == Insets::default() && !frames && !role.overlay {
+        return Given {
+            around: seen.around,
+            frames,
+            padded: false,
+            passes: !role.scroll && !tree.is_root(node) && columnar(tree.style(node)),
+            faceless: !role.root,
+        };
+    }
+    given_around(tree, grid, node, seen, insets, frames)
+}
+
+/// [`given`] where there is something to. Apart, as most boxes give nothing.
+#[inline(never)]
+fn given_around(
     tree: &impl Tree,
     grid: Grid,
     node: NodeId,
@@ -1682,16 +1738,6 @@ fn given(
     let root = tree.is_root(node);
     // What is in a row reaches nothing: it spans no column.
     let column = columnar(style);
-    // Most boxes: nothing around, and nothing of its own to give.
-    if seen.around == Around::default() && insets == Insets::default() && !frames && !role.overlay {
-        return Given {
-            around: seen.around,
-            frames,
-            padded: false,
-            passes: column && !root && !role.scroll,
-            faceless: !role.root,
-        };
-    }
     // Its insets read their own part of what is around it already.
     let around = seen.around;
     let popup = around.is(Reads::POPUP);
@@ -1774,17 +1820,24 @@ fn given(
 
 /// What is around `node` in a box that gives its children `around`: through
 /// the holders it is laid out in the place of.
+#[inline(always)]
 pub(crate) fn in_holders(tree: &impl Tree, grid: Grid, node: NodeId, around: Around) -> Around {
     // A holder adds nothing to nothing.
-    if around == Around::default() {
-        return around;
+    match around == Around::default() {
+        true => around,
+        false => in_holders_of(tree, grid, node, around),
     }
+}
+
+/// [`in_holders`] with something around.
+#[inline(never)]
+fn in_holders_of(tree: &impl Tree, grid: Grid, node: NodeId, around: Around) -> Around {
     match tree.parent(node) {
         Some(holder) if tree.through(holder) => {
             let seen = Seen::of(in_holders(tree, grid, holder, around));
             given(tree, grid, holder, &seen, Insets::default(), false).around
         }
-        _ => around,
+        _ => at_ends(tree, node, around),
     }
 }
 
@@ -1804,7 +1857,8 @@ pub(crate) fn around_at(tree: &impl Tree, grid: Grid, node: NodeId) -> Around {
     let seen = Seen::of(around_at(tree, grid, parent));
     let insets = tree.insets(parent);
     let frames = insets.border != Sides::default() || framed_panel(tree, parent, seen.around);
-    given(tree, grid, parent, &seen, insets, frames).around
+    let around = given(tree, grid, parent, &seen, insets, frames).around;
+    at_ends(tree, node, around)
 }
 
 /// Whether `node`, itself in `around`, is a popup's panel framed by the line

@@ -5,8 +5,9 @@
 //! a node, while most nodes are asked one or two: a page of a few thousand
 //! rows carried a megabyte of empty slots. This keeps the final layout
 //! inline and the measuring answers in a list that grows to what is
-//! stored, up to the same nine, with the same keys, lookups and eviction
-//! (an entry used since it was stored gets a second chance).
+//! stored, up to the same nine (more in a terminal), with the same keys,
+//! lookups and eviction (an entry used since it was stored gets a second
+//! chance).
 //!
 //! The final layout is not kept here: its node keeps what its parent's
 //! last full layout gave it and what it gave back (`LayoutNode::last` in
@@ -40,13 +41,25 @@ impl Place {
         Self(NonZeroU16::new(bits | Self::SET).unwrap_or(NonZeroU16::MIN))
     }
 
+    /// The place, in the one bit `Around::key` leaves, told apart from the
+    /// same one where the node was a surface and is none, or the reverse.
+    pub(crate) fn in_other_surface(self, other: bool) -> Self {
+        Self(self.0 | u16::from(other) << 14)
+    }
+
     pub(crate) fn get(self) -> u16 {
         self.0.get() & !Self::SET
     }
 }
 
 /// As many measuring answers as Taffy keeps.
-const CACHE_SIZE: usize = 9;
+pub(crate) const CACHE_SIZE: usize = 9;
+
+/// As many as a node keeps in a terminal, where a color lays boxes out again
+/// around it: a row of a panel in a scroll view is measured at more widths
+/// than nine with the panel's line and without it. They take no more memory: a
+/// list grown to nine has room for 16.
+pub(crate) const TERMINAL_CACHE_SIZE: usize = 16;
 
 const INFINITY_BITS: u32 = f32::INFINITY.to_bits();
 const NEG_INFINITY_BITS: u32 = f32::NEG_INFINITY.to_bits();
@@ -202,10 +215,18 @@ impl LayoutCache {
         }
     }
 
-    /// Caches `output` as the answer to `input`. Of a full layout only the
-    /// fact is kept: the caller keeps the input and output, and passes
-    /// them to [`LayoutCache::get`].
-    pub(crate) fn store(&mut self, input: &LayoutInput, place: Place, output: LayoutOutput) {
+    /// Caches `output` as the answer to `input`, keeping up to `most`
+    /// measuring answers: the same each time until it is cleared. Of a full
+    /// layout only the fact is kept: the caller keeps the input and output,
+    /// and passes them to [`LayoutCache::get`].
+    pub(crate) fn store(
+        &mut self,
+        input: &LayoutInput,
+        place: Place,
+        output: LayoutOutput,
+        most: usize,
+    ) {
+        debug_assert!(most <= u16::BITS as usize);
         if input.run_mode == RunMode::PerformHiddenLayout {
             return;
         }
@@ -231,19 +252,19 @@ impl LayoutCache {
             *used |= 1 << index;
             return;
         }
-        if self.measures.len() < CACHE_SIZE {
+        if self.measures.len() < most {
             *used |= 1 << self.measures.len();
             self.measures.push((key, output.size));
             return;
         }
         while *used & (1 << self.next) != 0 {
             *used &= !(1 << self.next);
-            self.next = (self.next + 1) % CACHE_SIZE as u8;
+            self.next = (self.next + 1) % most as u8;
         }
         let index = self.next as usize;
         self.measures[index] = (key, output.size);
         *used |= 1 << index;
-        self.next = (self.next + 1) % CACHE_SIZE as u8;
+        self.next = (self.next + 1) % most as u8;
     }
 
     pub(crate) fn clear(&mut self) {
@@ -315,7 +336,7 @@ mod tests {
             0., 1., 2., 3., 1., 4., 5., 6., 7., 8., 9., 2., 10., 1., 11., 12., 3.,
         ];
         for (i, &w) in widths.iter().enumerate() {
-            ours.store(&input(w), Place::new(0), output(w));
+            ours.store(&input(w), Place::new(0), output(w), CACHE_SIZE);
             theirs.store(&input(w), output(w));
             for probe in 0..14 {
                 let probe = input(probe as f32);
@@ -326,7 +347,7 @@ mod tests {
         }
         let mut layout = input(3.);
         layout.run_mode = RunMode::PerformLayout;
-        ours.store(&layout, Place::new(0), output(3.));
+        ours.store(&layout, Place::new(0), output(3.), CACHE_SIZE);
         theirs.store(&layout, output(3.));
         // The node keeps the full layout's input and output.
         let last = (layout, output(3.));
