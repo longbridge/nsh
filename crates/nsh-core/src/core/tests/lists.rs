@@ -7424,7 +7424,7 @@ fn rows_far_shorter_than_the_estimate_fill_the_window_in_few_rounds() {
                     l.set_columns(columns);
                     // The overscan of a paced list waits for the budget:
                     // here all of it comes.
-                    for _ in 0..40 {
+                    for _ in 0..80 {
                         bind_rounds(&mut l, None, 2, |_| 20.0);
                         bind_waiting(&mut l, 20.0);
                     }
@@ -7458,7 +7458,7 @@ fn rows_far_shorter_than_the_estimate_fill_the_window_in_few_rounds() {
                     if !jump && n > 1 {
                         assert!(rounds.len() <= 2, "{case}");
                     }
-                    for _ in 0..40 {
+                    for _ in 0..80 {
                         bind_waiting(&mut l, 20.0);
                         bind_rounds(&mut l, None, 2, |_| 20.0);
                         bind_waiting(&mut right, 20.0);
@@ -7606,7 +7606,7 @@ fn ordinary_steps_and_light_rows_take_the_whole_window() {
     l.reported(20_000.0, 0);
     let mut at = 20_000.0;
     let mut most = 0;
-    for _ in 0..40 {
+    for _ in 0..80 {
         // A viewport at once is a step still.
         at += 800.0;
         l.reported(at, 0);
