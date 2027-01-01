@@ -62,10 +62,6 @@ struct DecorationPiece {
 /// does in the colors the line was typeset with.
 fn draw_glyphs(cx: &CGContext, line: &LaidLine, color: &CGColor) {
     CGContext::set_fill_color_with_color(Some(cx), Some(color));
-    // Glyph positions are relative to the line's origin. The text matrix
-    // stays the identity: a font draws its glyphs in its own matrix, which
-    // holds a leaning one's shear (`core_text::oblique`).
-    CGContext::set_text_position(Some(cx), line.origin.x, line.origin.y);
     let (mut glyphs, mut positions) = (Vec::new(), Vec::new());
     let whole = CFRange {
         location: 0,
@@ -94,13 +90,29 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, color: &CGColor) {
             glyphs.resize(count as usize, 0);
             positions.clear();
             positions.resize(count as usize, CGPoint::ZERO);
-            let (glyphs, positions) = (
+            run.glyphs(whole, NonNull::from(&mut glyphs[..]).cast());
+            run.positions(whole, NonNull::from(&mut positions[..]).cast());
+            // The run's own text matrix holds a leaning font's shear
+            // (`core_text::oblique`). Drawn in an upright copy of that
+            // font: in its own matrix each glyph is blended by itself, and
+            // where two overlap to join (Arabic, Devanagari) a see-through
+            // color would show twice.
+            let matrix = run.text_matrix();
+            let font = if matrix.c == 0.0 {
+                font
+            } else {
+                let upright = CGAffineTransform { c: 0.0, ..matrix };
+                font.copy_with_attributes(0.0, &upright, None)
+            };
+            CGContext::set_text_matrix(Some(cx), matrix);
+            // Glyph positions are relative to the line's origin.
+            CGContext::set_text_position(Some(cx), line.origin.x, line.origin.y);
+            font.draw_glyphs(
                 NonNull::from(&mut glyphs[..]).cast(),
                 NonNull::from(&mut positions[..]).cast(),
+                count as usize,
+                cx,
             );
-            run.glyphs(whole, glyphs);
-            run.positions(whole, positions);
-            font.draw_glyphs(glyphs, positions, count as usize, cx);
         }
     }
 }
@@ -1278,6 +1290,14 @@ mod tests {
                 ..style
             };
             text.push("up", raised);
+            // Letters that overlap where they join, with marks off the line.
+            text.push(
+                " مُحَمَّد हिन्दी",
+                ResolvedTextStyle {
+                    italic: true,
+                    ..style
+                },
+            );
             text
         };
         let picture = |own: u32, color: Option<Color>| {

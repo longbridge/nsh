@@ -6750,6 +6750,14 @@ mod tests {
                 ..style
             };
             text.push("up", raised);
+            // Letters that overlap where they join, with marks off the line.
+            text.push(
+                " مُحَمَّد हिन्दी",
+                ResolvedTextStyle {
+                    italic: true,
+                    ..style
+                },
+            );
             text
         };
         let picture = |own: u32, color: Option<Color>| {
