@@ -391,7 +391,9 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   `Core::compile`, the cache `Shader`'s `source` uses too ("Pages and dialogs" below says what the platforms do).
 - **Android** (API 29 and later; Android 9 shows the children as they are). `Pictures.java` records the children
   into a `RenderNode`, renders it with a `HardwareRenderer` into an `ImageReader` and hands the rows to
-  `Native.shaderInput` (rows `stride` apart, the last one without its padding, as the engine takes them). `Box.java`
+  `Native.shaderInput` (rows `stride` apart, the last one without its padding, as the engine takes them).
+  One larger than the GPU's largest texture is not taken (`Pictures.tooLarge`): no shader could read it, and a WebView
+  drawn into it would end the process. The children then show as they are, with a warning. `Box.java`
   takes the role, overflow and inputs from the `SHADER` opcode: an effect pictures its children only after they drew
   anew (`onDescendantInvalidated`) or the core marks them (`SHADER_INPUT`), and draws its frame in `dispatchDraw`
   instead of them (touches and accessibility still reach them); a screen layer pictures the surface only after a view
@@ -411,7 +413,9 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   overlays and screen layer with it (`NshView.endShaders`). A screen layer draws over the surface while its view is in
   the window: detached, deleted or turned off, it gives the surface back and redraws it, unless another screen layer
   took its place. A view leaving the window lets its `Pictures` go (a `HardwareRenderer` and an `ImageReader` each)
-  and takes its pictures again once it is back. Without a GPU device `Native.shaderTransition` starts no run (the children show as they are) and
+  and takes its pictures again once it is back. A picture of a new size gets a new `ImageReader` and keeps its
+  renderer: destroying that drops the display lists of an effect's children, which no window draws, and leaves the
+  picture empty. Without a GPU device `Native.shaderTransition` starts no run (the children show as they are) and
   `Native.navTransition` declines, so a page moves with its own animation (`StackBox`) and a dialog with its
   `animation` (`ModalHost`).
 

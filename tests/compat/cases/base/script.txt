@@ -5749,6 +5749,7 @@ expect Nested emphasis: Note[bold,italic]: save[bold]
 expect Beside CJK text: 注意：[bold]1~3天或5~7天[]
 expect Unicode spaces: true Plan bold
 expect Soft break: true bold true
+expect Trailing soft break: 1 true
 expect Blank line in a paragraph: 1 true bold
 expect Marked punctuation: 点击[]“保存”[bold]继续[]
 expect Link label: https://example.org /guide Guide
