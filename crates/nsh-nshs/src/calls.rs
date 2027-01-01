@@ -160,17 +160,16 @@ pub(crate) fn fakes(
     out
 }
 
-/// Answers a call of `name` with its stand-in `fake`, as [`run`] does; a
-/// value a promise is of comes in an array. `sync`: the function gives its
-/// value at once.
+/// Answers a call with its stand-in `fake`, as [`run`] does; a value a
+/// promise is of comes in an array. Without `wait`, what the test's
+/// function answers comes as its promise: the export gives its value at
+/// once, or nothing.
 fn stand_in(
     shared: &Rc<RefCell<Shared>>,
     cx: &mut HostCx<'_>,
-    name: &str,
     fake: &ModuleFake,
     args: AnyValue,
     wait: bool,
-    sync: bool,
 ) -> Result<AnyValue, HostError> {
     let test = match fake {
         ModuleFake::Value(value) => {
@@ -183,11 +182,6 @@ fn stand_in(
         ModuleFake::Call(test) => test,
         _ => return Ok(AnyValue::UNDEFINED),
     };
-    if sync {
-        return Err(HostError::type_error(format!(
-            "`{name}` gives its value at once: open's `modules` takes a value for it, not a function"
-        )));
-    }
     let (host, bridge, call) = {
         let mut s = shared.borrow_mut();
         (s.host.clone(), s.bridge.clone(), s.next_call())
@@ -201,7 +195,12 @@ fn stand_in(
         host.call_module_fake(u64::from(call), test, data)
             .map_err(HostError::type_error)?;
     }
-    Ok(AnyValue::number(cx, f64::from(call)))
+    let call = AnyValue::number(cx, f64::from(call));
+    if wait {
+        return Ok(call);
+    }
+    cx.as_current(|| bridge.answer_of(call))
+        .map_err(|e| HostError::type_error(e.0))
 }
 
 /// The message of a panic's payload.
@@ -302,10 +301,7 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
                 let key = (module.clone(), name.clone());
                 let fake = s.borrow().fakes.get(&key).cloned();
                 if let Some(fake) = fake {
-                    let sync = (s.borrow().functions.get(&module))
-                        .and_then(|m| m.get(&(name.clone(), false)))
-                        .is_some_and(|f| matches!(f, FunctionCall::Sync(_)));
-                    return stand_in(&s, cx, &name, &fake, args, wait, sync);
+                    return stand_in(&s, cx, &fake, args, wait);
                 }
             }
             let call = s
@@ -361,8 +357,7 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
                 let key = (class.clone(), name.clone());
                 let fake = s.borrow().fakes.get(&key).cloned();
                 if let Some(fake) = fake {
-                    let sync = member.is_some_and(|m| matches!(m.call, MemberCall::Sync(_)));
-                    return stand_in(&s, cx, &name, &fake, args, wait, sync);
+                    return stand_in(&s, cx, &fake, args, wait);
                 }
             }
             run(&s, cx, args, this, wait, |host| {
