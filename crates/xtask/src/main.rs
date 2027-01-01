@@ -179,7 +179,10 @@ fn task(task: Task) -> anyhow::Result<()> {
             link_kits,
         } => {
             let abis = if abi.is_empty() {
-                android::ABIS.iter().map(|a| a.to_string()).collect()
+                (android::ABIS.iter())
+                    .filter(|abi| dev || !nshs || **abi != "armeabi-v7a")
+                    .map(|abi| abi.to_string())
+                    .collect()
             } else {
                 abi
             };

@@ -28,6 +28,7 @@ on:
       - "crates/nsh-linux-app/**"
       - "crates/nsh-linux-host/**"
       - "crates/nsh-macros/**"
+      - "crates/nsh-nshs/**"
       - "crates/nsh-package/**"
       - "crates/nsh-updater/**"
       - "crates/nsh-platform-linux/**"

@@ -149,7 +149,7 @@ impl<M: TextEngine> Core<M> {
             cx.min_content = None;
             cx.min_content_walk = None;
             cx.cache = None;
-            cx.baseline = None;
+            cx.baseline = NO_BASELINE;
             cx.same_lines = None;
             cx.whole = 0.0;
             cx.no_ahead = false;
