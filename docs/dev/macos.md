@@ -57,6 +57,8 @@ NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test nat
 NSH_USER_PRESSES_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # An overlay opening leaves the keyboard focus where it is (tests/native/overlay_open_focus.rs):
 NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# A panel attached to a hidden window shows only when the window does (tests/hidden_overlay.rs):
+cargo test -p nsh-platform-macos --test hidden_overlay
 # Tab goes through the links in a text, whose texts stay layers (tests/native/link_tab_stops.rs):
 NSH_LINK_TAB_STOPS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Popup focus, nested state reports, shared host windows and loss before gain (needs an active desktop):
@@ -646,9 +648,9 @@ Inputs draw their text, the text being edited and their placeholders in the inhe
 does: under `antialiased`, without the font smoothing AppKit's text drawing otherwise applies. A masked input's dots
 keep AppKit's smoothing while it is edited: AppKit edits it with a secure field editor of its own.
 
-A single-line password shown as plain text uses the shared field editor. While it edits that password,
-automatic spelling correction, smart quotes, smart dashes and text replacement are off. The next ordinary
-field gets the editor's previous settings back, even if that field has `autoCorrect` off.
+The single-line fields of a window share its field editor. While it edits a field with `autoCorrect` off, or a
+password shown as plain text, automatic spelling correction, smart quotes, smart dashes and text replacement are
+off. The next field with `autoCorrect` on gets the editor's previous settings back.
 
 The first input configuration selects the field, secure field or multiline view. If a command
 or a value needs an editor earlier, it gets a regular field. Changing kind transfers the text as
@@ -1173,6 +1175,12 @@ focused across this gap. A different window taking the keyboard reports
 the old owner's loss first. If no observed window takes it, the next turn
 of the main queue settles the loss. Every `AppView` in a shared host window
 sees the same result (`tests/native/popup_focus_blur.rs`).
+
+When a panel takes focus while another window has the keyboard, it waits
+for its owner to become key. `popup::sync` gives the panel the keyboard
+once, so a later handoff back to the owner stays there. If the press
+that brought the owner forward reaches an input there after the handoff,
+`focus_enters` returns the keyboard to the owner.
 
 A mounted non-input view that is a focus stop participates in AppKit's key
 view loop alongside native text inputs (`input::is_key_stop`, from

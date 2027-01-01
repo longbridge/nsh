@@ -155,6 +155,8 @@ struct Popup {
     /// Whether its panel holds its window's keyboard focus
     /// ([`make_first_responder`]).
     focused: Cell<bool>,
+    /// A view took focus while another window had the keyboard.
+    waiting_for_key: Cell<bool>,
     /// When its overlay last heard of a press beyond its root view, and of
     /// the keyboard going elsewhere, in seconds since the system started
     /// ([`press_beyond`], [`key_resigned`]).
@@ -210,6 +212,11 @@ pub(crate) fn sync(surface: &Surface) {
             && shows_beyond(&popup.view);
         if keep {
             place(&popup);
+            if popup.waiting_for_key.get() && popup.owner.isKeyWindow() && popup.panel.isVisible() {
+                // Making the panel key reports both windows again.
+                popup.waiting_for_key.set(false);
+                popup.panel.makeKeyWindow();
+            }
             if NSEvent::pressedMouseButtons() == 0 {
                 sync_pointer(&popup, NSEvent::mouseLocation());
             }
@@ -419,6 +426,7 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         host,
         room: Cell::new([0.0; 4]),
         focused: Cell::new(false),
+        waiting_for_key: Cell::new(false),
         pressed: Cell::new(0.0),
         left: Cell::new(0.0),
     });
@@ -466,7 +474,9 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         unsafe {
             owner.addChildWindow_ordered(&popup.panel, NSWindowOrderingMode::Above);
         }
-        popup.panel.orderFront(None);
+        if owner.isVisible() {
+            popup.panel.orderFront(None);
+        }
     }
     if let Some(responder) = focused {
         // A field moved to another window begins editing again there, with
@@ -957,15 +967,19 @@ pub(crate) fn panel_owns_key(window: &NSWindow) -> bool {
 /// The panel `panel` became the key window or stopped being it
 /// (`resigned`): its window's state (`focused`) follows.
 fn key_changed(panel: &NSWindow, resigned: bool) {
+    let is_key = panel.isKeyWindow();
     let found = OPEN.with_borrow(|o| {
-        o.iter()
-            .find(|p| is_panel(&p.panel, panel))
-            .map(|p| (p.surface, p.root_id, p.owner.clone()))
+        o.iter().find(|p| is_panel(&p.panel, panel)).map(|p| {
+            if is_key || resigned {
+                p.waiting_for_key.set(false);
+            }
+            (p.surface, p.root_id, p.owner.clone())
+        })
     });
     if let Some((key, root, owner)) = found
         && let Some(surface) = Surface::with_key(key)
     {
-        if !panel.isKeyWindow() {
+        if !is_key {
             crate::input::cancel_press_on_blur(&surface, root);
             // Not as the panel becomes the key window: pressed in an app
             // that is not active, it is told so before the window server
@@ -1015,7 +1029,16 @@ fn move_first_responder(window: &NSWindow, responder: Option<&NSResponder>) -> b
     if has_key && !into.isKeyWindow() {
         into.makeKeyWindow();
     }
-    into.makeFirstResponder(responder)
+    let moved = into.makeFirstResponder(responder);
+    if !has_key && moved && into != owner {
+        OPEN.with_borrow(|o| {
+            if let Some(p) = o.iter().find(|p| is_panel(&p.panel, &into)) {
+                p.waiting_for_key
+                    .set(responder.is_some() && p.focused.get() && !into.isKeyWindow());
+            }
+        });
+    }
+    moved
 }
 
 /// The keyboard focus of `owner` and its panels moves to `into`, one of
@@ -1029,6 +1052,7 @@ fn move_focus(owner: &NSWindow, into: &NSWindow) {
     OPEN.with_borrow(|o| {
         for p in o.iter().filter(|p| &*p.owner == owner) {
             p.focused.set(is_panel(&p.panel, into));
+            p.waiting_for_key.set(false);
         }
     });
 }
@@ -1040,6 +1064,10 @@ fn move_focus(owner: &NSWindow, into: &NSWindow) {
 pub(crate) fn focus_enters(window: &NSWindow) {
     if any_open() && !refocusing() {
         move_focus(&key_window(window.retain()), window);
+        // The key notification can reach the panel before this press.
+        if panel_is_key(window) {
+            window.makeKeyWindow();
+        }
     }
 }
 

@@ -1559,6 +1559,7 @@ mod region_twice;
 mod scroll_ownership;
 mod scrollbar;
 mod select_all;
+mod stand_ins;
 
 /// #5306: a child JS moves into a new view inside a `Button` leaves the
 /// button's own children.
