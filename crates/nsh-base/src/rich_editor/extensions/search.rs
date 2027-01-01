@@ -1061,7 +1061,8 @@ fn replace_command(wrap: bool, next: bool) -> BoxCommand {
         let (anchor, head) = match after {
             Some(m) => (tr.mapping.map(m.from, 1), tr.mapping.map(m.to, -1)),
             // No next match, or `replaceCurrent`: the replacement selected.
-            None => (found.from, tr.mapping.map(found.to, 1)),
+            // Without text the whole block may be gone, and its end with it.
+            None => (found.from, tr.mapping.map(found.to, 1).max(found.from)),
         };
         let selection = TextSelection::create(tr.doc(), anchor, Some(head));
         tr.set_selection(selection);
@@ -1402,6 +1403,35 @@ mod tests {
                 schema.text(">", vec![]),
             ]
         );
+    }
+
+    #[test]
+    fn replacing_all_text_of_a_block_that_needs_some_leaves_a_caret() {
+        let spec = json!({
+            "nodes": [
+                ["doc", {"content": "block+"}],
+                ["paragraph", {"content": "text*", "group": "block"}],
+                ["title", {"content": "text+", "group": "block"}],
+                ["text", {}],
+            ],
+        });
+        let schema = Schema::new(crate::rich_editor::model::SchemaSpec::from_json(&spec).unwrap());
+        let schema = schema.unwrap();
+        let doc = json!({"type": "doc", "content": [
+            {"type": "title", "content": [{"type": "text", "text": "abc"}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "def"}]},
+        ]});
+        let doc = schema.node_from_json(&doc).unwrap();
+        let config = EditorStateConfig::new(schema).doc(doc);
+        let mut s =
+            EditorState::create(config.plugins(vec![search(SearchOptions::default())])).unwrap();
+        set(&mut s, SearchQuery::new("abc"), None);
+        let mut tr = s.tr();
+        tr.set_selection(TextSelection::create(tr.doc(), 1, Some(4)));
+        s = s.apply(tr).unwrap();
+        assert!(run(&mut s, &*replace_current()));
+        assert_eq!(s.doc().text_content(), "def");
+        assert_eq!((s.selection().from(), s.selection().to()), (1, 1));
     }
 
     #[test]
