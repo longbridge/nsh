@@ -2034,6 +2034,10 @@ fn handle(
             crate::chrome::menu_command(surface, hwnd, (wparam.0 & 0xFFFF) as u16);
             return Some(LRESULT(0));
         }
+        // Room for a drag's next move, whose frame is still to be made.
+        WM_NSH_PAINT if crate::input::room_came(surface, ROOT_ID, surface.paint_pending()) => {
+            return Some(LRESULT(0));
+        }
         WM_NSH_PAINT => {
             // Drawn now: a pending `WM_PAINT` of the window would only draw
             // the same frame again.

@@ -658,7 +658,7 @@ fn curve(gfx: &Gfx, rect: D2D_RECT_F, s: &PerfSnapshot) -> windows::core::Result
 }
 
 /// The compositor's refresh period (zero when it is not known).
-fn refresh_period() -> Duration {
+pub(crate) fn refresh_period() -> Duration {
     thread_local! {
         static PERIOD: Cell<Option<Duration>> = const { Cell::new(None) };
     }

@@ -447,6 +447,8 @@ impl Native for WindowsNative {
             let (x, y) = (at.x.0, at.y.0);
             self.in_target(move |s| synth::pointer(s, PointerKind::Move, x, y, 0, 1));
         }
+        // The drag is where it is held: its last move waits for no frame.
+        self.in_target(|s| crate::input::flush_move(s));
         Ok(())
     }
 
