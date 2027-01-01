@@ -130,6 +130,7 @@ pub const HELPERS: &[&str] = &[
     "append",
     "insert",
     "prop",
+    "handler",
     "bindProp",
     "spread",
     "component",

@@ -18,7 +18,7 @@ import {
   setForget,
   Held,
 } from "native:nsh";
-import { Computation, Owner, answered, currentOwner, edited, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
+import { Computation, Owner, answered, currentOwner, edited, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
 import { platformApplies } from "native:nsh-desktop";
 import { MenuFunctions, forgetMenus, setMenuProp } from "nsh:menus";
 import { forgetTouches, isTouchHandler, setPanGated, touchHandlerChanged, terminateRemoved, touchRemoved, touchesFollowed } from "nsh:touch";
@@ -78,10 +78,8 @@ export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRe
   /** Its event handlers. */
   handlers: Handler | null = null;
   /** The owner they were made under: what they throw goes to its error
-   * boundary. */
+   * boundary. It is disposed once what made the view is gone ([`gone`]). */
   owner: Owner | null = null;
-  /** The run of `owner` it was made in ([`Owner.runs`]), or [`GIVEN`]. */
-  run: number = 0;
   /** The functions of its menus, by prop. */
   menus: Map<string, MenuFunctions[]> | null = null;
   /** The props its platform props (`ios={{ … }}`) set, by platform. */
@@ -716,23 +714,16 @@ setForget((ids: number[]): void => {
   }
 });
 
-/** [`ViewNode.run`] of a node a `ref` was given: the app may hold it after
- * what made it is gone. */
-const GIVEN = -1;
+/** The owner [`hold`] gave last. */
+let holder: Owner | null = null;
 
-/** `node` belongs to the running owner, unless it has one: called by what
- * made it, not by an effect that sets its props (whose next run leaves the
- * node as it is). */
-export function claim(node: ViewNode): void {
-  if (node.owner !== null) return;
-  const owner = currentOwner();
-  node.owner = owner;
-  if (owner !== null && node.run !== GIVEN) node.run = owner.runs;
-}
-
-/** The app may hold `node` from now on: it got it by a `ref`. */
+/** The app may hold `node` from now on, as it got it by a `ref`: also after
+ * what made it is gone, so its owner is one nothing disposes. */
 export function hold(node: any): void {
-  if (node instanceof ViewNode) node.run = GIVEN;
+  if (!(node instanceof ViewNode)) return;
+  const owner = currentOwner();
+  if (holder === null || holder.owner !== owner) holder = new Owner(owner);
+  node.owner = holder;
 }
 
 /** Whether `node` left the tree for good: what made it is gone (disposed, or
@@ -741,8 +732,7 @@ export function hold(node: any): void {
  * removed it); here it is there until it is collected. */
 export function gone(node: ViewNode): boolean {
   const owner = node.owner;
-  if (owner === null || node.run === GIVEN || (node.run === owner.runs && !owner.disposed)) return false;
-  return !isAncestor(rootNode, node);
+  return owner !== null && owner.disposed && !isAncestor(rootNode, node);
 }
 
 function isHandler(name: string): boolean {
@@ -764,6 +754,10 @@ export function handlerOf(node: ViewNode, name: string): any {
 }
 
 export function setHandler(node: ViewNode, name: string, value: any): void {
+  changeHandler(node, name, value, isTouchHandler(name));
+}
+
+function changeHandler(node: ViewNode, name: string, value: any, touch: boolean): void {
   const id = node.id;
   let last: Handler | null = null;
   let at = node.handlers;
@@ -782,12 +776,12 @@ export function setHandler(node: ViewNode, name: string, value: any): void {
   } else {
     if (!has) return;
     if (node.handlers === null) {
-      claim(node);
+      if (node.owner === null) node.owner = currentOwner();
       if (node !== rootNode) crossed(node);
     }
     node.handlers = new Handler(name, value, node.handlers);
   }
-  if (isTouchHandler(name)) {
+  if (touch) {
     // The touch and responder handlers: the view listens to touches
     // (`onTouch`) while it has any.
     if (touchHandlerChanged(id, has)) listen(id, "onTouch", has);
@@ -796,11 +790,20 @@ export function setHandler(node: ViewNode, name: string, value: any): void {
   listen(id, name, has);
 }
 
+/** Handler `name` of `node`, as JSX makes it. (One an effect sets, by
+ * [`prop`], is the effect's: that runs again with the view as it is, and is
+ * disposed with what made the view.) */
+export function handler(node: ViewNode, name: string, value: any): void {
+  if (node.owner === null) node.owner = madeHere();
+  setHandler(node, name, value);
+}
+
 /** What a prop is, by its name. */
 const PLAIN = 0;
-const HANDLER = 1;
-const SPECIAL = 2;
-const HOLDS = 4;
+const SPECIAL = 1;
+const HOLDS = 2;
+const HANDLER = 4;
+const TOUCH_HANDLER = 5;
 
 /** What the props set so far are. */
 const kinds: Map<string, number> = new Map<string, number>();
@@ -809,7 +812,7 @@ function kindOf(name: string): number {
   const known = kinds.get(name);
   if (known !== undefined) return known;
   let kind = PLAIN;
-  if (isHandler(name)) kind = HANDLER;
+  if (isHandler(name)) kind = isTouchHandler(name) ? TOUCH_HANDLER : HANDLER;
   else kind = (special.has(name) ? SPECIAL : 0) | (HELD.has(name) ? HOLDS : 0);
   kinds.set(name, kind);
   return kind;
@@ -817,8 +820,8 @@ function kindOf(name: string): number {
 
 export function prop(node: ViewNode, name: string, value: any): void {
   const kind = kindOf(name);
-  if (kind === HANDLER) {
-    setHandler(node, name, value);
+  if (kind >= HANDLER) {
+    changeHandler(node, name, value, kind === TOUCH_HANDLER);
     return;
   }
   if ((kind & SPECIAL) !== 0 && specialProp(node, name, value)) return;
@@ -999,7 +1002,6 @@ export function bindProp(node: ViewNode, name: string, get: () => any, made?: bo
     new InputText(node).follow(get);
     return;
   }
-  claim(node);
   if (made === true) {
     renderEffect((): void => prop(node, name, get()));
     return;
@@ -1117,7 +1119,6 @@ export function spread(node: ViewNode, source: any, skip?: any): void {
   // unset. (An `undefined` never sent is left out: a props object has every
   // property its type declares, which would reset and warn of each.)
   let sent: Map<string, any> = new Map<string, any>();
-  claim(node);
   renderEffect((): void => {
     const s: any = typeof source === "function" ? source() : source;
     if (followed && s !== undefined && s !== null) followProps(s);

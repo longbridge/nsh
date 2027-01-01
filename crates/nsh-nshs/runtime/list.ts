@@ -18,7 +18,7 @@ import {
   untracked,
   write,
 } from "nsh-reactive";
-import { Elements, ViewNode, claim, element, insert, insertBefore, prop, remove, setHandler, slotContent, takesElement } from "nsh:dom";
+import { Elements, ViewNode, element, insert, insertBefore, prop, remove, setHandler, slotContent, takesElement } from "nsh:dom";
 import type { JSX } from "nsh:types";
 import type { ListProps, ListSlot, ReadonlyListSource, ViewToken } from "nsh:decl.d.ts";
 
@@ -144,7 +144,6 @@ class VirtualList<T> implements BoundList {
       this.items();
       listChanged(this.node.id, this.count);
     });
-    claim(this.node);
     this.forward();
     this.slots();
     if ("onViewableItemsChange" in props) {

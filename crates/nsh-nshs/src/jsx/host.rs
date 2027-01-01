@@ -411,6 +411,10 @@ impl Compiler<'_> {
             let bind = self.use_helper("bindProp");
             let name = quote(name);
             body.push_str(&format!("{bind}({v}, {name}, () => {hole}{made});"));
+        } else if is_event(name) {
+            // (Of this view for good, where `bindProp`'s goes with its effect.)
+            let handler = self.use_helper("handler");
+            body.push_str(&format!("{handler}({v}, {}, {hole});", quote(name)));
         } else {
             body.push_str(&self.prop(v, name, &hole));
         }

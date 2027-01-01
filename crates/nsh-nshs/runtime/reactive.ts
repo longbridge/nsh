@@ -29,13 +29,10 @@ const ALL = 0x7fffffff;
 export class Owner {
   owner: Owner | null;
   /** (Most own nothing and have nothing to clean up: `null` then.) */
-  owned: Computation[] | null = null;
+  owned: Owner[] | null = null;
   cleanups: Cleanup[] | null = null;
   context: Map<object, unknown> | null = null;
   disposed: boolean = false;
-  /** How often it ran (computations only): what an earlier run made is gone
-   * from the app, unless something else holds it. */
-  runs: number = 0;
   /** `CLEAN`, `PENDING` or `STALE` (computations only). */
   state: number = CLEAN;
   constructor(owner: Owner | null) {
@@ -346,6 +343,8 @@ let uncaught: Error | null = null;
 
 /** The error boundary above `from`, itself included, while it is there. */
 function boundaryOf(from: Owner | null): Cell<Failure | null> | null {
+  // (A handler may throw after it removed its own view.)
+  if (from instanceof Made) from = from.owner;
   if (from === null || from.disposed) return null;
   let o: Owner | null = from;
   while (o !== null) {
@@ -528,7 +527,6 @@ export function run(c: Computation): void {
   c.lastRead = null;
   if (c.owned !== null || c.cleanups !== null) clean(c);
   c.state = CLEAN;
-  c.runs++;
   const prevListener = listener;
   const prevOwner = owner;
   listener = c;
@@ -549,6 +547,23 @@ export function run(c: Computation): void {
     listener = prevListener;
     owner = prevOwner;
   }
+}
+
+/** The owner of what one run of another makes ([`madeHere`]). */
+class Made extends Owner {}
+
+/** What [`madeHere`] gave last. */
+let made: Made | null = null;
+
+/** An owner the current one owns, of what this run of it makes: disposed when
+ * that runs again or is, as `disposed` of the current one is not. */
+export function madeHere(): Owner | null {
+  if (owner === null) return null;
+  if (made !== null && made.owner === owner && !made.disposed) return made;
+  made = new Made(owner);
+  if (owner.owned === null) owner.owned = [made];
+  else owner.owned.push(made);
+  return made;
 }
 
 /** A computation owned by the current owner. */

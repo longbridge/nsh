@@ -409,9 +409,27 @@ function Held() {
   );
 }
 
+const turns = signal(0);
+
+/** Made once and shown again and again: an effect sets its `onBlur` again
+ * while it is away. */
+function Kept() {
+  const blurred = () => note("kept blur");
+  const view = (
+    <View
+      testID="kept"
+      focusable
+      onBlur={turns() > 0 ? () => note("kept blur") : blurred}
+      onPress={() => note("kept press")}
+    />
+  );
+  return <View>{shown() ? view : null}</View>;
+}
+
 function App() {
   return (
     <View>
+      <Kept />
       <View>
         {shown() ? <View testID="plain" focusable onBlur={() => note("plain blur")} onPress={() => note("plain press")} onFocusOut={() => note("plain out")} /> : null}
       </View>
@@ -420,7 +438,7 @@ function App() {
       </If>
       <If when={shown()}><Spread {...hears("spread")} /></If>
       <If when={shown()}><Held /></If>
-      <View testID="toggle" onPress={() => shown.set(!shown())} />
+      <View testID="toggle" onPress={() => { shown.set(!shown()); turns.set(turns() + 1); }} />
       <View testID="mark" onPress={() => note("mark")} />
       <Text>{"log " + log().join("|")}</Text>
     </View>
@@ -469,6 +487,49 @@ fn a_removed_view_the_app_holds_by_its_ref_hears_its_blur() {
     until_log(&rx, "log held blur");
     send(view, EventKind::Press);
     until_log(&rx, "log held blur|held press");
+}
+
+/// A handler that throws after it removed its own view is caught by the error
+/// boundary around the view, which is there still.
+#[test]
+fn a_boundary_catches_what_a_removed_views_handler_throws() {
+    let app = r#"import { ErrorBoundary, mount, signal, Text, View } from "nsh";
+const shown = signal(true);
+function close(): void {
+  shown.set(false);
+  throw new Error("after closing");
+}
+mount(() => (
+  <ErrorBoundary fallback={<Text>log caught</Text>}>
+    <Text>log open</Text>
+    <View>{shown() ? <View testID="close" onPress={() => close()} /> : null}</View>
+  </ErrorBoundary>
+));
+"#;
+    let (engine, rx) = start_with(app, "gone-throws");
+    let close = test_id(&until_log(&rx, "log open"), "close");
+    engine
+        .control()
+        .dispatch_event(close, EventKind::Press, EventPayload::None);
+    until_log(&rx, "log caught");
+}
+
+/// Nor is a view the app made once gone while it does not show it.
+#[test]
+fn a_view_made_once_hears_its_blur_while_it_is_away() {
+    let (engine, rx) = start_with(GONE, "gone-kept");
+    let first = until_log(&rx, "log ");
+    let (view, toggle) = (test_id(&first, "kept"), test_id(&first, "toggle"));
+    let control = engine.control();
+    let send = |id, event| control.dispatch_event(id, event, EventPayload::None);
+    control.set_states(view, state::FOCUSED);
+    send(view, EventKind::Focus);
+    send(toggle, EventKind::Press);
+    until_log(&rx, "log kept blur");
+    send(toggle, EventKind::Press);
+    send(toggle, EventKind::Press);
+    send(view, EventKind::Press);
+    until_log(&rx, "log kept blur|kept press");
 }
 
 const FOCUS_ON_LAYOUT: &str = r#"import { type InputRef, mount, signal, Text, View } from "nsh";
