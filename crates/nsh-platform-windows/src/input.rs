@@ -646,7 +646,10 @@ struct Pointer {
     target: NshView,
     /// The views around it that listen to touches, target outwards.
     path: Vec<NodeId>,
-    /// Its touches are reported to JS.
+    /// The window or dialog it went down in, if not the main window.
+    root: Option<NshView>,
+    /// Its touches are reported to JS, until it lifts: its target may leave
+    /// the tree meanwhile.
     reporting: bool,
     press: Option<Press>,
     /// The item that took it, which gets its moves and its release.
@@ -935,8 +938,10 @@ pub(crate) fn text_changed(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// Cancels or reparents active pointer and gesture captures targeting a
-/// removed subtree before its node ids can be reused.
+/// Ends what active pointers and gestures do to views in a removed subtree.
+/// The touches themselves go on until the pointer lifts, as on the other
+/// platforms (a drag may outlive its source), unless the window or dialog they
+/// began in goes: nothing may tell of their release then.
 fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     let input = &surface.input;
     let inside = |candidate: &NshView| holds(view, candidate);
@@ -945,7 +950,6 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     let item_inside = |item: &Item| {
         inside(item.view()) || matches!(item, Item::Area(_, target) if inside(target))
     };
-    let removed_id = view.id();
 
     // Break a two-finger gesture whose owner is being removed once up front,
     // releasing both fingers to `Mode::Free` so each finger's own target/path
@@ -984,7 +988,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
                     || p.candidates.iter().any(|(v, _)| inside(v))
                     || p.pressed.iter().any(&inside)
                     || p.pinch.as_ref().is_some_and(inside)
-                    || (p.reporting && p.path.contains(&removed_id))
+                    || p.root.as_ref().is_some_and(inside)
                     || match &p.mode {
                         Mode::Pan(v) | Mode::Scroll(v, _) | Mode::Thumb(v, _) => inside(v),
                         Mode::TwoFinger | Mode::Idle | Mode::Free => false,
@@ -1001,6 +1005,10 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
                 Mode::Pan(v) | Mode::Scroll(v, _) | Mode::Thumb(v, _) => inside(v),
                 Mode::TwoFinger | Mode::Idle | Mode::Free => false,
             };
+            if p.reporting && p.root.as_ref().is_some_and(inside) {
+                report(surface, TouchPhase::Cancel, &p, None);
+                p.reporting = false;
+            }
             if mode_removed {
                 // `removed` runs while the mounter applies a batch: end Pan
                 // without `write_animations()` (which re-borrows the mounter)
@@ -1014,15 +1022,12 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
                     }
                     Mode::TwoFinger | Mode::Idle | Mode::Free => {}
                 }
-                finish(surface, p, true);
-                continue;
+                if !p.reporting {
+                    finish(surface, p, true);
+                    continue;
+                }
             }
             let target_removed = inside(&p.target);
-            if p.reporting && (target_removed || p.path.contains(&removed_id)) {
-                report(surface, TouchPhase::Cancel, &p, None);
-                p.reporting = false;
-                p.path.clear();
-            }
             if p.press.as_ref().is_some_and(|press| inside(&press.view)) {
                 cancel_press(surface, &mut p);
             } else if let Some(press) = &mut p.press
@@ -1080,9 +1085,10 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
                 .or_else(|| p.item.as_ref().map(|item| item.view().clone()))
                 .or_else(|| p.candidates.first().map(|(v, _)| v.clone()))
                 .or_else(|| p.pressed.first().cloned())
-                .or_else(|| p.pinch.clone())
-                .or_else(|| p.reporting.then(|| p.target.clone()));
-            if let Some(owner) = live_owner {
+                .or_else(|| p.pinch.clone());
+            if p.reporting {
+                put(surface, p);
+            } else if let Some(owner) = live_owner {
                 if target_removed {
                     p.target = owner;
                 }
@@ -2957,6 +2963,7 @@ fn down(
             velocity: VelocityTracker::default(),
             target: view.clone(),
             path: Vec::new(),
+            root: None,
             reporting: false,
             press: None,
             item: None,
@@ -3144,6 +3151,7 @@ fn down(
         target: hit.view,
         reporting: !path.is_empty(),
         path,
+        root: views.into_iter().find(|v| v.kind() == ViewKind::Modal),
         press,
         item,
         modifiers,
@@ -6582,7 +6590,12 @@ mod tests {
             Modifiers::default(),
         );
         assert!(surface.input.pointers.borrow()[0].reporting);
-        surface.input.pointers.borrow_mut()[0].mode = Mode::Scroll(scroll.clone(), (20.0, 20.0));
+        {
+            // As `motion` leaves it once the scroll view took the touches.
+            let mut pointers = surface.input.pointers.borrow_mut();
+            pointers[0].mode = Mode::Scroll(scroll.clone(), (20.0, 20.0));
+            pointers[0].reporting = false;
+        }
 
         removed(&surface, &row);
         let pointers = surface.input.pointers.borrow();
@@ -6826,6 +6839,7 @@ mod tests {
                 velocity: VelocityTracker::default(),
                 target: text_view.clone(),
                 path: Vec::new(),
+                root: None,
                 reporting: false,
                 press: Some(press),
                 item: None,
@@ -7011,6 +7025,7 @@ mod tests {
                 time: 0.0,
                 velocity: VelocityTracker::default(),
                 path: vec![target.id()],
+                root: None,
                 target,
                 reporting: true,
                 press: None,
@@ -7053,13 +7068,93 @@ mod tests {
             removed(&surface, &pinch_view);
             assert!(surface.input.two.borrow().is_none());
             let pointers = surface.input.pointers.borrow();
-            assert_eq!(pointers.len(), 1, "reverse={reverse}");
-            assert_eq!(pointers[0].key, Key::Touch(1), "reverse={reverse}");
-            assert!(
-                pointers[0].reporting,
-                "surviving finger must keep reporting (reverse={reverse})"
+            assert_eq!(pointers.len(), 2, "reverse={reverse}");
+            for p in pointers.iter() {
+                assert!(p.reporting, "{:?} (reverse={reverse})", p.key);
+                assert_eq!(p.mode, Mode::Free, "{:?} (reverse={reverse})", p.key);
+            }
+        }
+    }
+
+    /// The phases of the touches reported since the last call.
+    fn touch_phases(surface: &Surface) -> Vec<TouchPhase> {
+        let events = surface.take_events().into_iter();
+        events
+            .filter_map(|(_, _, payload)| match payload {
+                EventPayload::Touch(touch) => Some(touch.phase),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn touches_go_on_when_their_target_leaves_until_the_release() {
+        for panning in [false, true] {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+            let page = view(
+                &surface.root,
+                2,
+                ViewKind::View,
+                rect(0.0, 0.0, 200.0, 100.0),
             );
-            assert_eq!(pointers[0].mode, Mode::Free, "reverse={reverse}");
+            let source = view(&page, 3, ViewKind::View, rect(0.0, 0.0, 200.0, 40.0));
+            source.state_mut().events.set(EventKind::Touch, true);
+            source.state_mut().events.set(EventKind::Press, true);
+            source.state_mut().tracked = PRESSED;
+            let none = Modifiers::default();
+            down(&surface, Key::Mouse, 0, 20.0, 20.0, 0.0, 1, none);
+            if panning {
+                surface.input.pointers.borrow_mut()[0].mode = Mode::Pan(source.clone());
+            }
+
+            removed(&surface, &page);
+            page.unparent();
+            assert_eq!(source.state().states & PRESSED, 0, "panning={panning}");
+            {
+                let pointers = surface.input.pointers.borrow();
+                assert!(pointers[0].press.is_none(), "panning={panning}");
+                assert!(!matches!(pointers[0].mode, Mode::Pan(_)));
+            }
+            // Its release from the mounter comes in a later batch.
+            removed(&surface, &source);
+            motion(&surface, Key::Mouse, 20.0, 150.0, 10.0);
+            up(&surface, Key::Mouse, Some((20.0, 150.0)), 20.0, false);
+            assert_eq!(
+                touch_phases(&surface),
+                [TouchPhase::Start, TouchPhase::Move, TouchPhase::End],
+                "panning={panning}"
+            );
+            assert!(surface.input.pointers.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn touches_end_with_the_dialog_they_began_in() {
+        // The target may have left the dialog before.
+        for target_first in [false, true] {
+            let surface = Surface::new(Default::default());
+            surface.record_events();
+            surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+            let frame = rect(0.0, 0.0, 200.0, 200.0);
+            let dialog = view(&surface.root, 2, ViewKind::Modal, frame);
+            let source = view(&dialog, 3, ViewKind::View, frame);
+            source.state_mut().events.set(EventKind::Touch, true);
+            let none = Modifiers::default();
+            down(&surface, Key::Mouse, 0, 20.0, 20.0, 0.0, 1, none);
+            if target_first {
+                removed(&surface, &source);
+                source.unparent();
+                assert_eq!(touch_phases(&surface), [TouchPhase::Start]);
+            }
+            removed(&surface, &dialog);
+            assert_eq!(
+                touch_phases(&surface).last(),
+                Some(&TouchPhase::Cancel),
+                "target_first={target_first}"
+            );
+            assert!(surface.input.pointers.borrow().is_empty());
         }
     }
 
