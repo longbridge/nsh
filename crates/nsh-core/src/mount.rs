@@ -713,6 +713,8 @@ pub struct ModalConfig {
     /// iOS sheets: up to this detent what is behind is not dimmed and
     /// takes touches (`largestUndimmedDetent`).
     pub largest_undimmed_detent: Option<crate::SheetDetent>,
+    /// iOS sheets: what is drawn behind the content (`sheetBackground`).
+    pub sheet_background: crate::SheetBackground,
     /// Web: it is on its way out, mounted only for its component's own exit
     /// motion ([`crate::ModalProp::Closing`]), so it is no page to go back
     /// from any more.
@@ -736,6 +738,7 @@ impl Default for ModalConfig {
             default_detent: None,
             grabber: false,
             largest_undimmed_detent: None,
+            sheet_background: crate::SheetBackground::default(),
             closing: false,
         }
     }

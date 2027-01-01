@@ -11,7 +11,7 @@
 //! background (sublayers always draw over a layer's contents) without
 //! covering it, and work with transparent backgrounds.
 
-use std::cell::Cell;
+use std::{cell::Cell, sync::OnceLock};
 
 use nsh_core::{
     BackdropMaterial, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, Filter, GlassEffect,
@@ -27,7 +27,7 @@ use objc2::{
 };
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGMutablePath;
-use objc2_foundation::{NSArray, NSNumber, NSObjectProtocol, NSString, ns_string};
+use objc2_foundation::{NSArray, NSBundle, NSNumber, NSObjectProtocol, NSString, ns_string};
 use objc2_quartz_core::{
     CABasicAnimation, CAGradientLayer, CALayer, CAShapeLayer, CAShapeLayerFillRule,
     kCAFillRuleEvenOdd, kCAFillRuleNonZero, kCAGradientLayerAxial, kCAGradientLayerConic,
@@ -248,6 +248,22 @@ fn glass_effect(style: GlassEffect, interactive: bool) -> Option<Retained<UIVisu
 /// Whether UIKit draws Liquid Glass (iOS 26 and later).
 pub(crate) fn has_glass() -> bool {
     AnyClass::get(c"UIGlassEffect").is_some()
+}
+
+/// Whether UIKit draws its own bars and sheets in Liquid Glass: on iOS 26
+/// and later, unless the app's `Info.plist` sets
+/// `UIDesignRequiresCompatibility`, which keeps the classic ones.
+pub(crate) fn has_glass_design() -> bool {
+    static GLASS: OnceLock<bool> = OnceLock::new();
+    *GLASS.get_or_init(|| {
+        let classic = || {
+            NSBundle::mainBundle()
+                .objectForInfoDictionaryKey(ns_string!("UIDesignRequiresCompatibility"))
+                .and_then(|value| value.downcast::<NSNumber>().ok())
+                .is_some_and(|value| value.boolValue())
+        };
+        has_glass() && !classic()
+    })
 }
 
 /// Whether a view of `style` holds its children in interactive glass: UIKit's

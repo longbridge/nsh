@@ -2618,6 +2618,7 @@ impl<M: TextEngine> Core<M> {
                         ModalProp::DefaultDetent(v) => c.default_detent = v,
                         ModalProp::Grabber(v) => c.grabber = v,
                         ModalProp::LargestUndimmedDetent(v) => c.largest_undimmed_detent = v,
+                        ModalProp::SheetBackground(v) => c.sheet_background = v,
                         ModalProp::Closing(v) => c.closing = v,
                         // The core's alone: no platform reads it.
                         ModalProp::AutoFocus(v) => {

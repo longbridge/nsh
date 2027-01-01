@@ -118,6 +118,7 @@ function App() {
         defaultDetent="large"
         grabber
         largestUndimmedDetent="medium"
+        sheetBackground="glass"
         onDetentChange={({ detent: next }) => {
           note(`sheet detent ${typeof next === "string" ? next : JSON.stringify(next)}`);
           detent.set(next);

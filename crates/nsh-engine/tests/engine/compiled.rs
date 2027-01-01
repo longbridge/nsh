@@ -1591,6 +1591,7 @@ mount(() => (
       defaultDetent="large"
       grabber
       largestUndimmedDetent={{ fraction: 0.4 }}
+      sheetBackground="glass"
       onDetentChange={({ detent }) => log.update((l) => [...l, JSON.stringify(detent)])}
     >
       <Text>in sheet</Text>
@@ -1639,6 +1640,7 @@ fn sheet_detents_reach_the_platform_and_the_users_moves_the_app() {
         config.largest_undimmed_detent,
         Some(SheetDetent::Fraction(Percentage(0.4)))
     );
+    assert_eq!(config.sheet_background, nsh_core::SheetBackground::Glass);
     control.dispatch_event(
         modal,
         EventKind::DetentChange,

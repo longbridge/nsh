@@ -110,6 +110,7 @@ fn example() -> impl IntoElement {
 | `defaultDetent` | `.default_detent(..)` | `SheetDetent` | 最小的一档 | 没有 `detent` 时打开所在的档位。 |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | 在 sheet 顶部显示系统抓手。 |
 | `largestUndimmedDetent` | `.largest_undimmed_detent(..)` | `SheetDetent` | 无 | 在这一档及以下，sheet 后面的内容不变暗，并且可以接收触摸。 |
+| `sheetBackground` | `.sheet_background(SheetBackground::Glass)` | `"default" \| "glass"` | `"default"` | iOS sheet：内容后面画什么，系统背景色，或只用系统的 Liquid Glass（iOS 26 及以上）。见[玻璃 sheet](#玻璃-sheet)。 |
 | `statusBar` | `.status_bar(..)` | `{ foreground?, hidden?, animated? }` | 无 | iOS 和 Android：对话框打开期间的状态栏，位于页面的设置之上（[状态栏](../modules/nsh-base.md#status-bar)）。 |
 | `accessibilityLabel` | `.label(..)` | `string` | 无 | 焦点进入对话框时读屏软件读出的名字：它的标题。 |
 | `accessibilityDescription` | `.accessibility_description(..)` | `string` | 无 | 读屏软件在名字之后读出的内容：它的说明文字。 |
@@ -258,6 +259,37 @@ dialog()
 
 内容按 sheet 所停的高度排版。其他平台忽略 detents，dialog 保持它在那里的形式；需要在所有平台上都按档位停靠的底部 sheet，请用 [`Sheet`](./sheet.md)。
 
+## 玻璃 sheet
+
+设置 `sheetBackground="glass"` 后，iOS sheet 内容后面的背景交给系统绘制，在 iOS 26 及以上是 Liquid Glass。半屏时 sheet
+浮在页面上方，能透出后面的页面；拉到全高时变为不透明。对话框和铺满它的视图不要设置背景，玻璃才能露出来：
+
+```tsx tabs
+<Dialog
+  open={open()}
+  presentation="pageSheet"
+  detents={["medium", "large"]}
+  grabber
+  sheetBackground="glass"
+  onOpenChange={(e) => open.set(e.open)}
+>
+  <Text class="p-8 text-black dark:text-white">正在播放</Text>
+</Dialog>
+```
+
+```rust tabs
+dialog()
+    .presentation(ModalPresentation::PageSheet)
+    .detents(vec![SheetDetent::Medium, SheetDetent::Large])
+    .grabber(true)
+    .sheet_background(SheetBackground::Glass)
+    .on_cancel(move || open.set(false))
+    .child(text("正在播放").p_8().text_color(move || if dark() { white() } else { black() }))
+```
+
+在 iOS 26 之前，以及用 `UIDesignRequiresCompatibility` 保留旧设计的应用里，sheet 使用系统背景色，与 `"default"` 相同。
+[`NavStack`](./nav-stack.md) 的页面有自己的背景，会盖住玻璃。
+
 ## 带背景层的对话框
 
 默认 `fullScreen` 形式的 dialog 显示应用绘制的内容：这里是一层变暗的背景和居中的卡片。按下背景层即关闭：
@@ -385,5 +417,5 @@ when(open, move || {
 - iOS 和 Mac Catalyst：`presentation` 决定形式。`fullScreen` 以透明背景覆盖整个屏幕；`pageSheet` 和 `formSheet` 是带系统背景的系统 sheet，下滑时跟随手指（`closeOnSwipe`）。sheet 停在它的 `detents` 上，设了 `grabber` 时带系统抓手；自定义高度需要 iOS 16，iOS 15 上取 medium 和 large 中较近的一档。
 - Android：dialog 铺满窗口，显示应用的弹出层和背景层。返回键首先交给最上层的 dialog，然后才是导航栈和 `BackHandler` 监听器。dialog 里打开着菜单或弹出框时，先关掉它们。
 - 桌面平台（macOS、Windows、Linux、GPUI）和 Web：dialog 是覆盖整个窗口的透明层，显示应用的弹出层和背景层。Escape 是一次关闭尝试。
-- `detents`、`detent`、`defaultDetent`、`grabber`、`largestUndimmedDetent` 和 `onDetentChange` 属于 iOS：Android、桌面平台和 Web 没有系统 sheet，会忽略它们（请用 [`Sheet`](./sheet.md)）。
+- `detents`、`detent`、`defaultDetent`、`grabber`、`largestUndimmedDetent`、`sheetBackground` 和 `onDetentChange` 属于 iOS：Android、桌面平台和 Web 没有系统 sheet，会忽略它们（请用 [`Sheet`](./sheet.md)）。
 - `supportedOrientations` 属于 iOS，`statusBarTranslucent` 属于 Android。设置 `statusBarTranslucent` 之前，Android dialog 的内容从状态栏下方开始。

@@ -193,6 +193,7 @@ pub use crate::element::{
     ShaderErrorEvent,
     ShaderView,
     SharedString,
+    SheetBackground,
     SheetDetent,
     Size,
     SizeClass,

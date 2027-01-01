@@ -2855,6 +2855,21 @@ pub enum ModalPresentation {
     FormSheet,
 }
 
+/// What an iOS sheet ([`ModalPresentation::PageSheet`] /
+/// [`ModalPresentation::FormSheet`]) draws behind its content
+/// (`sheetBackground`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+pub enum SheetBackground {
+    /// The system's background color, over whatever the system gives the
+    /// sheet (default).
+    #[default]
+    Default,
+    /// Nothing over the system's own material: Liquid Glass on iOS 26 and
+    /// later, which turns opaque as the sheet reaches its full height. The
+    /// same as [`Self::Default`] where sheets have no glass.
+    Glass,
+}
+
 /// A height a bottom sheet rests at (TS `SheetDetent`): `nsh-base`'s
 /// `Sheet` and a dialog presented as an iOS sheet
 /// ([`ModalPresentation::PageSheet`] / [`ModalPresentation::FormSheet`])
@@ -3047,6 +3062,14 @@ pub enum ModalProp {
     /// every detent).
     #[prop(js = "largestUndimmedDetent", on = MODAL)]
     LargestUndimmedDetent(Option<SheetDetent>),
+    /// `sheetBackground`: what an iOS sheet draws behind the content
+    /// (default `"default"`, the system's background color). `"glass"`
+    /// leaves it to the system: Liquid Glass on iOS 26 and later, opaque at
+    /// full height; the background color before. It shows where the dialog
+    /// and its content have no background of their own. Ignored on other
+    /// platforms and presentations.
+    #[prop(js = "sheetBackground", on = MODAL)]
+    SheetBackground(SheetBackground),
     /// Internal (components): it is on its way out, kept mounted while its
     /// component's own exit motion runs (`nsh-base`'s `Sheet`), as
     /// [`OverlayProp::Closing`] is for an overlay. The web player keeps no
