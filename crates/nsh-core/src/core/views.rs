@@ -787,31 +787,29 @@ impl<M: TextEngine> Core<M> {
     /// where something stands for them, or leaves out rows that stayed, the
     /// first `stay` (`None`: they may not be in the tree), as they are where
     /// they were. Whether those left go right after ones that stayed
-    /// ([`Self::keep_added`]). `nested`: in a nested component's content.
+    /// ([`Self::keep_added`]). `parent`: the region's, and whether that is a
+    /// nested component. `fills`: whether its view has placed a slot.
     #[cold]
     #[inline(never)]
     fn list_others(
         &mut self,
         region: u32,
-        nested: bool,
+        (parent, nested): (NodeId, bool),
+        fills: bool,
         stay: Option<usize>,
         before: Option<NodeId>,
         nodes: &mut Vec<NodeId>,
     ) -> bool {
         if let Some(stay) = stay {
-            if !nested
-                && let Some(state) = self.components.regions.get(&region)
-                && let Ok(key) = self.key(state.parent)
-            {
+            if !nested && let Ok(key) = self.key(parent) {
                 self.flush_detached_node(key);
             }
-            if let Some(state) = self.components.regions.get(&region)
-                && (self.components.instances.get(&state.host))
-                    .is_some_and(|inst| inst.fill_placements != 0)
+            if fills
+                && let Some(state) = self.components.regions.get(&region)
                 && !self.keep_filled(
                     &state.children[stay..],
                     nodes,
-                    Some((state.parent, nested, before)),
+                    Some((parent, nested, before)),
                 )
             {
                 return false;
@@ -1532,11 +1530,10 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // (A region that stays has them together, or what fills a slot.)
-        let with_children = (inst.placed_together() || inst.fill_placements != 0)
+        let fills = inst.fill_placements != 0;
+        let with_children = (inst.placed_together() || fills)
             && stands_for_others(&nodes)
-            && (inst.fill_placements == 0
-                || back
-                || self.keep_filled(&out[stay..], &mut nodes, None));
+            && (!fills || back || self.keep_filled(&out[stay..], &mut nodes, None));
         self.children_placed(host, &mut inst, old_place);
         self.components.instances.insert(host, inst);
         self.components.regions.insert(
@@ -1567,7 +1564,14 @@ impl<M: TextEngine> Core<M> {
         // may hold its JS children.)
         let before = self.anchor_node(state.anchor, host);
         let added = with_children
-            && self.list_others(region, nested, (!back).then_some(stay), before, &mut nodes);
+            && self.list_others(
+                region,
+                (parent, nested),
+                fills,
+                (!back).then_some(stay),
+                before,
+                &mut nodes,
+            );
         if nested {
             self.place_in_nested(parent, &nodes, before);
             return;
