@@ -1035,9 +1035,14 @@ impl Ed {
     fn after_typing(&self, outcome: Outcome) {
         if matches!(outcome, Outcome::Moved) {
             // Stepping over an auto-closed character moves the caret without editing the text.
+            self.sel_history
+                .borrow_mut()
+                .record(&self.st.borrow().selections);
             self.bump_selection();
             self.report_selections();
+            self.report_search_position();
             self.show_caret();
+            self.completion_moved();
             self.restart_blink();
             return;
         }
