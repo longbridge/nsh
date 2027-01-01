@@ -4082,30 +4082,57 @@ impl ListState {
     }
 
     /// The waiting cell [`Self::take_paced`] binds next: `(slot, index)`.
+    ///
+    /// Rows lie in the order of their items, so the nearest one past the
+    /// viewport's end is the first of those, and the nearest of the others
+    /// the last: the place of each cell need not be worked out.
     fn nearest_waiting(&self) -> Option<(u32, u32)> {
-        let at = self.natural_offset();
-        let (top, bottom) = (at, at + self.viewport);
-        let forward = self.forward;
-        let mut best: Option<((bool, f32), u32, u32)> = None;
-        for (slot, s) in self.slots.iter().enumerate() {
-            let Some(i) = s.index else { continue };
-            if s.requested == Some(i) {
-                continue;
-            }
-            let start = self.item_at(i);
-            let (distance, below) = if start >= bottom {
-                (start - bottom, true)
-            } else {
-                let end = start + self.row_size(self.row_of(i));
-                ((top - end).max(0.0), false)
-            };
-            // The side behind waits for the side ahead.
-            let key = (below != forward, distance);
-            if best.is_none_or(|(b, ..)| key.0.cmp(&b.0).then(key.1.total_cmp(&b.1)).is_lt()) {
-                best = Some((key, slot as u32, i));
-            }
+        let waiting = || {
+            (self.slots.iter().enumerate()).filter_map(|(slot, s)| {
+                let i = s.index?;
+                (s.requested != Some(i)).then_some((slot as u32, i))
+            })
+        };
+        let mut all = waiting();
+        let first = all.next()?;
+        let (low, high) = all.fold((first, first), |(low, high), cell| {
+            (
+                if cell.1 < low.1 { cell } else { low },
+                if cell.1 > high.1 { cell } else { high },
+            )
+        });
+        if low.1 == high.1 {
+            return Some(low);
         }
-        best.map(|(_, slot, i)| (slot, i))
+        let bottom = self.natural_offset() + self.viewport;
+        if self.item_at(low.1) >= bottom {
+            return Some(low);
+        }
+        if self.item_at(high.1) < bottom {
+            return Some(high);
+        }
+        // On both sides: the side behind waits for the side ahead.
+        let past = self.first_from(bottom);
+        if self.forward {
+            waiting().filter(|c| c.1 >= past).min_by_key(|c| c.1)
+        } else {
+            waiting().filter(|c| c.1 < past).max_by_key(|c| c.1)
+        }
+    }
+
+    /// The first item whose row starts at `y` (natural coordinates) or past
+    /// it.
+    fn first_from(&self, y: f32) -> u32 {
+        let body = self.blocks().body;
+        let starts_from = |row: u32| body + self.row_prefix(row) as f32 >= y;
+        let mut row = self.find_row(f64::from((y - body).max(0.0)));
+        if !starts_from(row) {
+            row += 1;
+        }
+        while row > 0 && starts_from(row - 1) {
+            row -= 1;
+        }
+        row.saturating_mul(self.columns)
     }
 
     fn unbind(&mut self, slot: u32) {
