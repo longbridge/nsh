@@ -1173,6 +1173,13 @@ impl TextView {
             .or_else(|| Some(self.ivars().transition.borrow().value()?.0))
             .map(|color| crate::text::cg_color(nsh_core::Color(color)));
         let attributed = self.ivars().text.borrow();
+        // One layer casts one shadow. Without it each run blurs its own,
+        // which takes longer than the layer once there are many.
+        let layer = color.is_some() && attributed.as_ref().is_some_and(|t| t.shadow.is_some());
+        if layer {
+            // SAFETY: no auxiliary info.
+            unsafe { CGContext::begin_transparency_layer(c, None) };
+        }
         let hidden = attributed.as_ref().filter(|t| t.has_hidden());
         for line in &text.lines {
             // Nothing of a hidden run is drawn.
@@ -1190,6 +1197,9 @@ impl TextView {
             if clipped {
                 CGContext::restore_g_state(c);
             }
+        }
+        if layer {
+            CGContext::end_transparency_layer(c);
         }
         CGContext::restore_g_state(c);
     }

@@ -3624,6 +3624,13 @@ fn paint(
             Some(&cg_color(shadow.color)),
         );
     }
+    // One layer casts one shadow. Without it each run blurs its own, which
+    // takes longer than the layer once there are many.
+    let layer = color.is_some() && attributed.shadow.is_some();
+    if layer {
+        // SAFETY: no auxiliary info.
+        unsafe { CGContext::begin_transparency_layer(c, None) };
+    }
     let mut stretches = Stretches::new(attributed);
     stretches.color = color;
     for line in &text.lines {
@@ -3631,6 +3638,9 @@ fn paint(
         if text.strikethrough {
             draw_decorations(cx, line, &mut stretches);
         }
+    }
+    if layer {
+        CGContext::end_transparency_layer(c);
     }
     CGContext::restore_g_state(c);
 }
