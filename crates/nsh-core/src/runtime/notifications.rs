@@ -152,6 +152,11 @@ pub(crate) struct ShowNotificationOptions {
     id: String,
     /// Its title.
     title: String,
+    /// The line between its title and its text, such as a message's subject.
+    /// macOS and iOS have a place for it, and on Windows it is a line of its
+    /// own; elsewhere it is the first line of the text, in bold up to Android
+    /// 14 and on a Linux desktop that reads markup.
+    subtitle: Option<String>,
     /// Its text.
     body: Option<String>,
     /// Shows it without a sound or vibration (false: with the system's).
@@ -195,6 +200,7 @@ impl ShowNotificationOptions {
         }
         let mut notification =
             Notification::new(self.id, self.title, self.body.unwrap_or_default())
+                .subtitle(self.subtitle.unwrap_or_default())
                 .silent(self.silent.unwrap_or_default());
         if let Some(sound) = self.sound {
             if (sound.contains("://") && !sound.starts_with("asset:"))

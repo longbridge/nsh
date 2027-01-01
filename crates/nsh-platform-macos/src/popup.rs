@@ -20,7 +20,10 @@
 //! and the panel the key window while the keyboard is in the window's
 //! group, as a popover's window is; the window stays the main window and
 //! looks active (the panel shares its parent's key state,
-//! `_sharesParentKeyState`, as a popover's window does).
+//! `_sharesParentKeyState`, as a popover's window does). An overlay that
+//! opens takes no focus, and its panel looks active all the same while its
+//! window is the key or the main one (`_hasActiveAppearance`), so its glass
+//! is the active one.
 //! [`make_first_responder`] moves the focus within a window and its panels,
 //! [`focus_enters`] does as AppKit focuses a pressed input, and
 //! [`focus_window`] tells which of them holds it. The host hands the
@@ -451,23 +454,27 @@ fn panel_appearance(root: &NshView, owner: &NSWindow) -> Option<Retained<NSAppea
 }
 
 /// The app's appearance changed (`setColorScheme`, or the host window's
-/// effective appearance under `"system"`): open popups of `surface` follow,
-/// falling back to their owner window's appearance when cleared.
-pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&NSAppearance>) {
+/// effective appearance under `"system"`), or that of the window whose root
+/// is `root_id` (`None`: every one; its own color scheme): open popups of
+/// `surface` take their root's again, falling back to their owner window's
+/// when it has none.
+pub(crate) fn set_appearance_of(surface: &Surface, root_id: Option<NodeId>) {
     let key = surface.key();
     OPEN.with_borrow(|open| {
-        for popup in open.iter().filter(|p| p.surface == key) {
-            let fallback;
-            let target = match appearance {
-                Some(appearance) => Some(appearance),
-                None => {
-                    fallback = popup.owner.appearance();
-                    fallback.as_deref()
-                }
-            };
-            popup.panel.setAppearance(target);
+        for popup in open
+            .iter()
+            .filter(|p| p.surface == key && root_id.is_none_or(|id| p.root_id == id))
+        {
+            popup
+                .panel
+                .setAppearance(panel_appearance(&popup.root, &popup.owner).as_deref());
         }
     });
+}
+
+/// [`set_appearance_of`] every window.
+pub(crate) fn set_appearance(surface: &Surface) {
+    set_appearance_of(surface, None);
 }
 
 /// The app took the window `owner` out of screen captures or put it back
@@ -1340,6 +1347,26 @@ define_class!(
             true
         }
 
+        /// Whether the panel draws as an active window's: also while the
+        /// window it belongs to is the key or the main window. Glass
+        /// (`NSGlassEffectView`) and materials that follow their window ask
+        /// their own window alone, and an overlay opens without taking the
+        /// keyboard, so a menu was flat grey until the pointer focused an
+        /// item of it. AppKit has the panel's views ask again as its window
+        /// becomes or stops being either, but not as another panel of the
+        /// window does, so that one's key state is no reason here. AppKit
+        /// asks this private method, also before it offers a key equivalent
+        /// to the menus of its own controls in the panel; nothing public
+        /// sets it.
+        #[unsafe(method(_hasActiveAppearance))]
+        fn has_active_appearance(&self) -> bool {
+            // SAFETY: NSWindow's own answer, a BOOL getter.
+            let own: bool = unsafe { msg_send![super(self), _hasActiveAppearance] };
+            own || self
+                .parentWindow()
+                .is_some_and(|window| window.isKeyWindow() || window.isMainWindow())
+        }
+
         // While the panel is its own first responder, no view of the
         // overlay has the focus (one was blurred,
         // [`crate::input::release_focus`]): its keys and the menus' actions
@@ -1741,8 +1768,7 @@ mod tests {
     /// A view `id` at `frame` (`x`, `y`, width, height) in `parent`.
     fn place_in(parent: &NshView, id: NodeId, [x, y, w, h]: [f32; 4]) -> NshView {
         use nsh_core::geometry::{bounds, point, px, size};
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let view = NshView::mounted(mtm, id, nsh_core::ViewKind::View);
         view.state_mut().frame = bounds(point(px(x), px(y)), size(px(w), px(h)));
         view.insert_before(parent, None);
@@ -1751,8 +1777,7 @@ mod tests {
 
     /// An overlay of 200 × 100 with nothing in it.
     fn overlay() -> NshView {
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let root = NshView::mounted(mtm, 1, nsh_core::ViewKind::View);
         place_in(&root, 2, [30.0, 40.0, 200.0, 100.0])
     }
@@ -1761,6 +1786,7 @@ mod tests {
     /// gets room for motion too, and where transforms put them.
     #[test]
     fn a_popups_room_covers_its_shadows_and_what_a_transform_moves() {
+        let _appkit = crate::test_appkit::lock();
         use nsh_core::{Points, TransformKind};
         let overlay = overlay();
         let card = place_in(&overlay, 3, [0.0, 0.0, 200.0, 100.0]);
@@ -1804,8 +1830,7 @@ mod tests {
     /// in a root view, with view 9 beside it: that one, the overlay, the
     /// rows, and the root.
     fn menu(rows: u32) -> (NshView, NshView, Vec<NshView>, NshView) {
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let root = NshView::mounted(mtm, 1, nsh_core::ViewKind::View);
         let beside = place_in(&root, 9, [0.0, 0.0, 20.0, 20.0]);
         let overlay = place_in(&root, 2, [30.0, 40.0, 200.0, 100.0]);
@@ -1824,6 +1849,7 @@ mod tests {
     /// keep theirs.
     #[test]
     fn a_popup_is_measured_again_only_where_it_changed() {
+        let _appkit = crate::test_appkit::lock();
         let (beside, overlay, rows, _root) = menu(10);
         let has = Cell::new([0.0; 4]);
         let looked = || {
@@ -1889,6 +1915,7 @@ mod tests {
     #[test]
     #[ignore = "a benchmark: run in release with --ignored --nocapture"]
     fn bench_batches_beside_and_in_a_long_menu() {
+        let _appkit = crate::test_appkit::lock();
         for count in [20, 200, 1000] {
             let (beside, overlay, rows, _root) = menu(count);
             let row = &rows[rows.len() / 2];

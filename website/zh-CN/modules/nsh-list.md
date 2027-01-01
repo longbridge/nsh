@@ -72,6 +72,7 @@ mount(() => (
 | `empty` | `ListSlot` | | `each` 为空时代替条目显示。 |
 | `separator` | `ListSlot` | | 渲染在条目之间（单列）。 |
 | `keyExtractor` | `(item: T, index: number) => string` | `item.key`、`item.id` 或索引 | 条目在可见性 token 中的 key。 |
+| `itemType` | `(item: T, index: number) => string \| number \| undefined` | | 把条目归入复用池，让结构不同的行在滚动时复用同类型单元格，而不是拆掉重建子树（只对新进入的行调用）。用于少数几种外观不同的行，不要每条一种类型（20 种类型时峰值内存多出 34 到 46 MB）。`undefined` 表示通用类型；返回错了类型只会多花时间，不会显示错内容。 |
 | `initialScrollIndex` | `number` | | 在第一帧之前滚动到该条目。 |
 | `initialScrollAtEnd` | `boolean` | `false` | 首帧前滚动到末尾，测量行高时保持末尾位置；短内容从顶部排列。优先于 `initialScrollIndex`。 |
 | `contentStyle` | `ListContentStyle` | | 内容的内边距和间距：`padding`、`paddingHorizontal`、`paddingVertical`、`paddingTop`、`paddingRight`、`paddingBottom`、`paddingLeft`、`gap`、`rowGap`、`columnGap`（数字）。`alignItems` 在交叉轴上对齐单元格：`stretch`（默认）、`flex-start`、`center` 或 `flex-end`。 |
@@ -232,7 +233,7 @@ const refresh = async () => {
 
 ```ts
 type ListItemsProps<T> = Pick<ListProps<T>,
-  "each" | "children" | "keyExtractor" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd"
+  "each" | "children" | "keyExtractor" | "itemType" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd"
   | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh"
   | "onLoadMore" | "loadMoreThreshold"
   | "header" | "footer" | "empty">;

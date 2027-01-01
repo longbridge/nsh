@@ -1132,7 +1132,7 @@ fn a_released_view_keeps_the_records_of_what_js_placed_in_it() {
             host(INSIDE, std::any::type_name::<Pulse>()),
             Op::SetListened {
                 host: INSIDE,
-                listened: true,
+                events: 1,
             },
             insert(AROUND, INSIDE),
             insert(ROOT_ID, AROUND),
