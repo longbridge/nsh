@@ -7,6 +7,7 @@
 //! native returns `R<V>`, `Err(Throw)` meaning a JS exception is pending.
 
 use std::{
+    borrow::Cow,
     ffi::{CStr, CString, c_int, c_void},
     mem::MaybeUninit,
     ptr::{self, NonNull},
@@ -567,7 +568,7 @@ fn cstr(key: &str) -> CString {
 
 /// The atom of `key` (owned): from the key's bytes, not a C string, so
 /// no allocation, and a key with a NUL in it keeps all of its name.
-fn new_atom(cx: Ctx, key: &str) -> R<qjs::JSAtom> {
+pub(crate) fn new_atom(cx: Ctx, key: &str) -> R<qjs::JSAtom> {
     // SAFETY: QuickJS copies the bytes.
     let atom = unsafe { qjs::JS_NewAtomLen(cx, key.as_ptr().cast(), key.len() as _) };
     if atom == qjs::JS_ATOM_NULL {
@@ -1123,10 +1124,59 @@ pub(crate) unsafe fn bytes_mut<'a>(cx: Ctx, v: Raw) -> Option<&'a mut [u8]> {
     Some(unsafe { std::slice::from_raw_parts_mut(p.as_ptr(), len) })
 }
 
-/// Copies the bytes of a BufferSource (`None`: not one).
-pub(crate) fn buffer_source(cx: Ctx, v: Raw) -> Option<Vec<u8>> {
+/// How many bytes [`buffer_source`] would copy.
+pub(crate) fn byte_length(cx: Ctx, v: Raw) -> Option<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pieces) = super::file_bytes::pieces(cx, v) {
+        return Some(pieces.len() as usize);
+    }
+    raw_bytes(cx, v).map(|(_, len)| len)
+}
+
+/// Copies the bytes of a BufferSource (`None`: not one). Those of a large
+/// file are read from it, which may throw.
+pub(crate) fn buffer_source(cx: Ctx, v: Raw) -> R<Option<Vec<u8>>> {
     // SAFETY: copied before any JS runs.
-    unsafe { bytes_of(cx, v) }.map(<[u8]>::to_vec)
+    if let Some(bytes) = unsafe { bytes_of(cx, v) } {
+        return Ok(Some(bytes.to_vec()));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    return super::file_bytes::read(cx, v);
+    #[cfg(target_arch = "wasm32")]
+    Ok(None)
+}
+
+/// The bytes of `chunk`, which a body's stream gave, or the error for one
+/// that is no `Uint8Array` (`wrong`) or a part of a large file that cannot be
+/// read.
+///
+/// # Safety
+/// As [`bytes_of`]: no JS may run while they are borrowed.
+pub(crate) unsafe fn chunk_bytes<'a>(cx: Ctx, chunk: Raw, wrong: &str) -> Result<Cow<'a, [u8]>, V> {
+    // SAFETY: only the kind is read; the borrow is the caller's.
+    let bytes = unsafe {
+        (qjs::JS_GetTypedArrayType(chunk)
+            == qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as std::ffi::c_int)
+            .then(|| bytes_of(cx, chunk))
+            .flatten()
+    };
+    if let Some(bytes) = bytes {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pieces) = super::file_bytes::pieces(cx, chunk) {
+        let limit = crate::dom::shared(cx).limits.memory_bytes;
+        let read = match limit != 0 && pieces.len() > limit as u64 {
+            // Before it is in memory, not after.
+            true => Err(range_error(
+                cx,
+                &format!("the chunk is over the VM's {limit}-byte limit"),
+            )),
+            false => super::file_bytes::read_pieces(cx, &pieces),
+        };
+        return read.map(Cow::Owned).map_err(|Throw| take_exception(cx));
+    }
+    Err(type_error_value(cx, wrong))
 }
 
 /// An ArrayBufferView's buffer, byte offset and length; its element size
