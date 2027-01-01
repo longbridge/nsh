@@ -132,15 +132,17 @@ impl<M: TextEngine> Core<M> {
             return None;
         }
         let (cell, into) = node.list.as_ref()?.cut_cell()?;
-        let (anchor, _) = self.first_shown(cell, node, into)?;
-        let at = self.laid_out_y(cell, anchor)?;
+        let (anchor, y) = self.first_shown(cell, node, into)?;
         // At the row's start, it stays where that does.
-        (at != 0.0).then(|| RowAnchor {
+        if y == 0.0 {
+            return None;
+        }
+        Some(RowAnchor {
             list: key,
             cell,
             anchor,
             id: self.nodes[anchor as usize].id,
-            at,
+            at: self.laid_out_y(cell, anchor)?,
         })
     }
 
