@@ -214,9 +214,10 @@ struct Drag {
     source: NodeId,
     finger: u32,
     /// The root view the source is in: destinations in another take
-    /// nothing, and the pointer is in its coordinates.
+    /// nothing, and the pointer is in its coordinates. [`NO_KEY`] once it is
+    /// released, as its key may be another view's then.
     root: Key,
-    /// The id of `root`, whose key may be another view's once it is released.
+    /// The id of `root`.
     root_id: NodeId,
     /// The window whose Escape cancels it.
     window: NodeId,
@@ -431,10 +432,10 @@ impl<M: TextEngine> Core<M> {
     /// Whether the root view of the drag going on left the tree (its window
     /// or dialog closed, which may tell of no release).
     fn drag_root_left(&self) -> bool {
-        self.drag.active.as_deref().is_some_and(|drag| {
-            let root = self.key(drag.root_id);
-            !root.is_ok_and(|key| self.in_tree(key))
-        })
+        self.drag
+            .active
+            .as_deref()
+            .is_some_and(|drag| !self.in_tree(drag.root))
     }
 
     /// Ends the drag going on: dropped, or not (released where nothing
@@ -635,10 +636,8 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         drag.asked += 1;
-        let (session, ask, value) = (drag.session, drag.asked, drag.value.clone());
-        // By its id: the key of a dialog that closed may be another's now.
-        let in_root = self.nodes[root_view as usize].id == drag.root_id;
-        let answer = match (in_root, self.drag.can_drop.get(&id).cloned()) {
+        let (session, ask, value, root) = (drag.session, drag.asked, drag.value.clone(), drag.root);
+        let answer = match (root_view == root, self.drag.can_drop.get(&id).cloned()) {
             (false, _) => Some(false),
             (true, None) => Some(true),
             (true, Some(can_drop)) => {
@@ -1059,6 +1058,9 @@ impl<M: TextEngine> Core<M> {
         let Some(drag) = self.drag.active.as_mut() else {
             return;
         };
+        if drag.root_id == id {
+            drag.root = NO_KEY;
+        }
         if target {
             drag.answers.remove(&id);
             if drag.over.is_some_and(|(o, _)| o == id) {
