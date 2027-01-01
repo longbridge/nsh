@@ -1434,7 +1434,8 @@ pub(crate) fn clip_path(s: &str) -> Option<(ClipPath, InsetRems)> {
 /// Which lengths of an `inset()` are in `rem`.
 pub(crate) enum InsetRems {
     /// Those with a bit, the first bit 0, as [`inset_lengths`]. None for a
-    /// `calc()` with one beside radii: the value's text tells.
+    /// `calc()` with one beside radii, or with more than a number holds: the
+    /// value's text tells.
     Marked(u8),
     /// For a `calc()` that adds one to others: how much of each edge's
     /// length is, in points.
@@ -1462,13 +1463,15 @@ fn clip_inset(args: &str) -> Option<(ClipInset, InsetRems)> {
     })?;
     let bits = |rems: [bool; 4]| (0..4).fold(0, |bits, i| bits | u8::from(rems[i]) << i);
     let edges = crate::geometry::Edges::from(edges);
-    if mixed && radii.is_none() {
+    let parts = edges.map(|e| px(e.2.unwrap_or(0.0)));
+    let finite = [parts.top, parts.right, parts.bottom, parts.left].map(|part| part.0.is_finite());
+    if mixed && radii.is_none() && finite == [true; 4] {
         let mut clip = ClipInset::new();
         clip.offsets = edges.map(|e| e.0);
         clip.fractions = edges.map(|e| e.1);
-        return Some((clip, InsetRems::Parts(edges.map(|e| px(e.2)))));
+        return Some((clip, InsetRems::Parts(parts)));
     }
-    let mut rems = bits([edges.top, edges.right, edges.bottom, edges.left].map(|e| e.2 != 0.0));
+    let mut rems = bits([edges.top, edges.right, edges.bottom, edges.left].map(|e| e.2.is_some()));
     let mut clip = ClipInset::new();
     clip.offsets = edges.map(|e| e.0);
     clip.fractions = edges.map(|e| e.1);
@@ -1522,22 +1525,26 @@ fn clip_polygon(args: &str) -> Option<ClipPath> {
 
 /// A length or a percentage, or a `calc()` that adds the two up: the length
 /// and the fraction it comes to, and how much of the length is in `rem` (in
-/// points).
-fn linear_length(s: &str) -> Option<(Points, Percentage, f32)> {
+/// points; `None` for none of it).
+fn linear_length(s: &str) -> Option<(Points, Percentage, Option<f32>)> {
     if s.starts_with("calc(") {
         let mut calc = Calc { rest: s, depth: 0 };
         return match calc.value()? {
             CalcValue::Length(length, fraction, rem)
                 if calc.rest.is_empty() && length.is_finite() && fraction.is_finite() =>
             {
-                Some((px(length), percentage(fraction), rem))
+                Some((
+                    px(length),
+                    percentage(fraction),
+                    (rem != 0.0).then_some(rem),
+                ))
             }
             _ => None,
         };
     }
     match s.trim().strip_suffix('%') {
-        Some(p) => number(p).map(|p| (Points::ZERO, percentage(p / 100.0), 0.0)),
-        None => length_unit(s).map(|(l, rem)| (px(l), percentage(0.0), if rem { l } else { 0.0 })),
+        Some(p) => number(p).map(|p| (Points::ZERO, percentage(p / 100.0), None)),
+        None => length_unit(s).map(|(l, rem)| (px(l), percentage(0.0), rem.then_some(l))),
     }
 }
 
@@ -1633,7 +1640,7 @@ impl Calc<'_> {
             return Some(CalcValue::Number(n));
         }
         let (length, fraction, rem) = linear_length(word)?;
-        Some(CalcValue::Length(length.0, fraction.0, rem))
+        Some(CalcValue::Length(length.0, fraction.0, rem.unwrap_or(0.0)))
     }
 }
 

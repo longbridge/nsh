@@ -369,6 +369,7 @@ fn lengths_marked_as_rem_are_those_written_so() {
         (K::BackdropFilter, "drop-shadow(1rem 16px 2px) blur(2px)"),
         (K::ClipPath, "inset(calc(1px + 50%) 1rem)"),
         (K::ClipPath, "inset(calc(1rem + 4px) 2rem)"),
+        (K::ClipPath, "inset(0rem)"),
         (
             K::ClipPath,
             "inset(1rem calc((50% - 1rem) * 2) 16px calc(8px - 1rem / 2))",
@@ -425,6 +426,13 @@ fn lengths_marked_as_rem_are_those_written_so() {
         again.apply_value(key, &value).unwrap();
         assert_eq!(format!("{plain:?}"), format!("{again:?}"), "{text}");
     }
+    // Its part in `rem` is more than a number holds; the length is not.
+    let text = "inset(calc((1.25e37rem - 2e38px) * 4))";
+    let value = kept(K::ClipPath, text);
+    assert_eq!(
+        value.at_rem(K::ClipPath, px(16.0)).unwrap().unwrap(),
+        K::ClipPath.parse_at(text, px(16.0)).unwrap()
+    );
     for (key, text) in [(K::Transform, "translateX(16px)"), (K::Filter, "blur(2px)")] {
         assert!(!kept(key, text).reads_rem(), "{text}");
     }
