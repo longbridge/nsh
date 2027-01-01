@@ -132,9 +132,6 @@ pub(super) struct DragState {
     active: Option<Box<Drag>>,
     /// Drags started, to tell their answers and ticks apart.
     sessions: u64,
-    /// Whether a node was put in another since [`Core::ask_come_in`] looked
-    /// last: nothing else brings one into the tree.
-    pub(super) inserted: bool,
 }
 
 impl DragState {
@@ -143,10 +140,23 @@ impl DragState {
         self.sources.is_empty() && self.active.is_none()
     }
 
+    /// A node was put in another.
+    pub(super) fn note_inserted(&mut self) {
+        if let Some(drag) = self.active.as_deref_mut() {
+            drag.inserted = true;
+        }
+    }
+
     /// The drag going on, by its session.
     #[cfg(test)]
     pub(super) fn session(&self) -> Option<u64> {
         self.active.as_ref().map(|d| d.session)
+    }
+
+    /// Whether destination `id` takes the drag's value, once it said so.
+    #[cfg(test)]
+    pub(super) fn takes(&self, id: NodeId) -> Option<bool> {
+        self.active.as_ref()?.answers.get(&id)?.1
     }
 
     /// The view the drag going on started from.
@@ -228,6 +238,11 @@ struct Drag {
     /// The destinations that were out of the tree when it was their turn to
     /// be asked: looked at again in the tick after a node is inserted.
     out: Vec<NodeId>,
+    /// Whether a node was put in another since [`Core::ask_come_in`] looked
+    /// last: nothing else brings one into the tree. Kept here, not in
+    /// [`DragState`]: that would move the fields of the core behind it, and
+    /// scrolling runs slower then.
+    inserted: bool,
     /// Askings so far: an answer to one asked again since is dropped.
     asked: u32,
     /// The scroll views and lists of the tree, and how many nodes the tree
@@ -366,6 +381,7 @@ impl<M: TextEngine> Core<M> {
             over: None,
             answers: FxHashMap::default(),
             out: Vec::new(),
+            inserted: false,
             asked: 0,
             scrollers: Vec::new(),
             listed_at: usize::MAX,
@@ -723,16 +739,27 @@ impl<M: TextEngine> Core<M> {
         let Some(drag) = self.drag.active.as_deref_mut() else {
             return;
         };
-        if drag.out.is_empty() || !std::mem::take(&mut self.drag.inserted) {
+        if drag.out.is_empty() || !std::mem::take(&mut drag.inserted) {
             return;
         }
         let mut out = std::mem::take(&mut drag.out);
         let mut came_in = Vec::new();
+        // A page taken out has many under one view, all in the tree or not.
+        let mut asked = (NO_KEY, false);
         out.retain(|&id| {
             let Ok(key) = self.key(id) else {
                 return false;
             };
-            let waits = self.root_view_in_tree(key).is_none();
+            let n = &self.nodes[key as usize];
+            let (parent, top) = (n.parent, n.is_overlay() || self.own_root_view(key));
+            let waits = if !top && parent != NO_KEY && parent == asked.0 {
+                asked.1
+            } else {
+                self.root_view_in_tree(key).is_none()
+            };
+            if !top {
+                asked = (parent, waits);
+            }
             if !waits {
                 came_in.push(id);
             }

@@ -449,6 +449,38 @@ fn a_destination_is_asked_once_it_is_in_the_tree() {
 }
 
 #[test]
+fn every_destination_of_a_page_is_asked_as_the_page_comes_in() {
+    use PointerType::Mouse;
+    let mut c = board();
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    // Two pages out of the tree, the destinations of both by turns.
+    let mut ops = vec![create(20), create(40)];
+    for id in [22, 42, 24, 44, 26] {
+        ops.extend([create(id), insert(if id < 40 { 20 } else { 40 }, id)]);
+        ops.extend(listen(id, &DESTINATION));
+    }
+    apply(&mut c, ops);
+    c.commit();
+    send(&mut c, TouchPhase::Start, Mouse, 10.0);
+    send(&mut c, TouchPhase::Move, Mouse, 60.0);
+    let session = c.drag.session().unwrap();
+    for (page, takes) in [
+        (20, [Some(true), None, Some(true), None, Some(true)]),
+        (40, [Some(true); 5]),
+    ] {
+        apply(&mut c, vec![insert(ROOT_ID, page)]);
+        c.commit();
+        c.drag_tick(session);
+        assert_eq!([22, 42, 24, 44, 26].map(|id| c.drag.takes(id)), takes);
+    }
+}
+
+#[test]
 fn a_drag_ends_as_the_dialog_it_started_in_goes() {
     use StyleValue::Number;
     for next in ["tick", "move", "release"] {
