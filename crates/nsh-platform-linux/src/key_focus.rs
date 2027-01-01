@@ -653,20 +653,29 @@ fn keeps_focus(view: &NshView) -> bool {
     })
 }
 
-/// Whether neither `view` nor a view around it is disabled or hidden: the
-/// focus a press gives it would be taken back as the batch ends.
+/// Whether a press may give `view` the focus: it has an area and neither it
+/// nor a view around it is disabled or hidden, or the focus would be taken
+/// back as the batch ends ([`keeps_focus`]).
 pub(crate) fn may_focus(view: &NshView) -> bool {
-    std::iter::successors(Some(view.clone()), NshView::parent_view)
-        .all(|view| !skips_subtree(&view))
+    has_area(view)
+        && std::iter::successors(Some(view.clone()), NshView::parent_view)
+            .all(|view| !skips_subtree(&view))
 }
 
-/// Whether the focus of `view`'s window is a text selection's, not a stop's
-/// or a field's: it ends as the focus leaves it.
-pub(crate) fn in_selection(view: &NshView) -> bool {
-    view.root()
+/// A press starts on the text to select `hit`: a stop elsewhere that has the
+/// focus gives it up, as to a selectable `GtkLabel`, and the selection takes
+/// it once there is one. A field keeps it.
+pub(crate) fn leave_for_text(hit: &NshView) {
+    let Some(focus) = hit
+        .root()
         .and_then(|root| root.focus())
         .and_downcast::<NshView>()
-        .is_some_and(|focus| focus.state().states & state::FOCUSED == 0)
+    else {
+        return;
+    };
+    if focus.state().states & state::FOCUSED != 0 && focus != *hit && !hit.is_ancestor(&focus) {
+        blur(&focus);
+    }
 }
 
 /// `focus()` on a view that is not an input: the focus moves to it as Tab
@@ -3086,6 +3095,73 @@ mod tests {
             assert!(first.is_focus());
             blur(&first);
             assert!(!first.is_focus());
+            window.destroy();
+        });
+    }
+
+    /// A press gives the focus to the stop it is on, as GTK's buttons and
+    /// scales take it, and one on no stop leaves it where it is, as a press
+    /// on a window's blank space, a label or an insensitive widget does.
+    #[test]
+    #[cfg(feature = "dev")]
+    fn a_press_focuses_the_stop_it_is_on_and_leaves_the_focus_otherwise() {
+        use crate::input::{Simulated, simulate};
+        run(|| {
+            let surface = surface();
+            // Stops (2, 4), a plain view (3), a disabled control (5), and a
+            // control (7) in a disabled region (6); blank space beside them.
+            views(&surface);
+            let mut press = EventMask::default();
+            press.set(EventKind::Press, true);
+            let mut items = Vec::new();
+            for (id, parent, y) in [(5, ROOT_ID, 120.0), (6, ROOT_ID, 160.0), (7, 6, 0.0)] {
+                items.extend([
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, y, 100.0, 30.0),
+                    },
+                ]);
+                if id != 6 {
+                    items.push(MountItem::Events { id, events: press });
+                }
+            }
+            apply(&surface, &items);
+            for id in [5, 6] {
+                props(&surface, id, |props| {
+                    props.accessibility.state.disabled = true;
+                });
+            }
+            let window = show(&surface);
+            let (first, last) = (view(&surface, 2), view(&surface, 4));
+            // The press picks by what GTK has allocated.
+            assert!(wait_until(|| first.is_mapped() && last.width() > 0));
+            let click = |x: f32, y: f32| {
+                simulate(&surface, Simulated::Down(x, y));
+                simulate(&surface, Simulated::Up(x, y));
+            };
+            click(10.0, 10.0);
+            assert!(first.is_focus(), "a button takes the focus");
+            click(10.0, 90.0);
+            assert!(last.is_focus(), "and so does the next one");
+            for (x, y, on) in [
+                (10.0, 50.0, "a plain view"),
+                (10.0, 130.0, "a disabled control"),
+                (10.0, 170.0, "a control in a disabled region"),
+                (150.0, 90.0, "blank space"),
+            ] {
+                click(x, y);
+                assert!(last.is_focus(), "a press on {on} moved the focus");
+                assert_ne!(last.state().states & state::FOCUSED, 0, "{on}");
+            }
             window.destroy();
         });
     }

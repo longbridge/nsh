@@ -857,6 +857,19 @@ pub(crate) fn has_selection(surface: &Surface, area: &NshView) -> bool {
         .is_some_and(|a| !a.model.is_empty() && !a.model.text(&collect(area)).is_empty())
 }
 
+/// Whether a selectable view or text in `view`'s window has a selection,
+/// which the focus going to `view` may end.
+pub(crate) fn selects_in_window(surface: &Surface, view: &NshView) -> bool {
+    let root = view.root();
+    surface
+        .selection
+        .areas
+        .borrow()
+        .values()
+        .any(|a| !a.model.is_empty() && a.view.upgrade().is_some_and(|area| area.root() == root))
+        || crate::text::selects_in(root.as_ref())
+}
+
 /// Copies area `id`'s selection to the clipboard.
 fn copy(surface: &Rc<Surface>, id: NodeId) {
     match selected(surface, id) {
@@ -1317,6 +1330,12 @@ The allow list is saved with one click. The Worker checks every address before i
                     .on_press_down(|| {})
                     .child(text("Editor")),
             )
+            .child(
+                view()
+                    .focusable(true)
+                    .selectable(true)
+                    .child(text("zeta eta theta")),
+            )
             .child(text("Blank"))
     }
 
@@ -1380,6 +1399,25 @@ The allow list is saved with one click. The Worker checks every address before i
             select();
             click("delta epsilon");
             assert!(!has_selection(&surface, &area));
+            // Also where the focus is not in the selection: nowhere (as a
+            // closed menu leaves it), or in an area that is a stop itself.
+            select();
+            GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+            click("Reply");
+            assert!(has_selection(&surface, &area));
+            let quote = area_of(&find("zeta eta theta").unwrap()).unwrap();
+            let ((x, y), (tx, ty)) = (at("zeta eta theta", 1.0), at("zeta eta theta", 40.0));
+            simulate(&surface, Simulated::Down(x, y));
+            simulate(&surface, Simulated::Move(tx, ty));
+            simulate(&surface, Simulated::Up(tx, ty));
+            assert!(quote.is_focus() && has_selection(&surface, &quote));
+            click("Reply");
+            assert!(has_selection(&surface, &quote));
+            // A click that selects nothing takes the focus from a stop too.
+            click("Editor");
+            assert!(GtkWindowExt::focus(&window).is_some());
+            click("alpha beta gamma");
+            assert!(GtkWindowExt::focus(&window).is_none());
         });
     }
 

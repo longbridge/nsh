@@ -2967,7 +2967,11 @@ fn down(
             .iter()
             .any(|v| v.state().props.focusable == Some(false)) => {}
         _ => {
-            if let Some(target) = crate::keyboard::focus_target(surface, &hit.view) {
+            // A stop in a disabled region takes none: the region would give
+            // it back as the batch ends (`keyboard::release_hidden_focus`).
+            let target =
+                crate::keyboard::focus_target(surface, &hit.view).filter(crate::keyboard::seen);
+            if let Some(target) = target {
                 crate::keyboard::focus_pointer(surface, &target);
             } else {
                 // A press on no stop (blank space, a plain text, a disabled

@@ -2430,8 +2430,8 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
     // moves it only for a widget that grabs it, but ends the editing of a
     // field (#3846): the app's keys then reach the app. A press that starts
     // a text selection keeps the field (Ctrl+C copies around a composer).
-    // One that keeps a selection for the control it is on (`keeps`) leaves
-    // the focus in it: a selection ends as the focus leaves.
+    // One that keeps a selection for the control it is on (`keeps`) gives
+    // the control no focus while there is one: it would end the selection.
     if !native
         && !selects
         && !views.iter().any(|v| {
@@ -2444,14 +2444,27 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
             .find(|v| crate::key_focus::is_stop(v))
             .filter(|v| crate::key_focus::may_focus(v));
         match stop {
-            Some(stop) if !(keeps && crate::key_focus::in_selection(stop)) => {
+            Some(stop) if !(keeps && crate::selectable_view::selects_in_window(surface, stop)) => {
+                let focus = || stop.root().and_then(|root| root.focus());
+                let before = focus();
                 crate::text_input::flush_in(event_root(surface).upcast_ref());
                 crate::scroll::in_place(|| crate::key_focus::focus(stop));
+                // GTK may refuse it (a page under a modal).
+                if focus() == before {
+                    crate::text_input::blur_in(event_root(surface).upcast_ref());
+                }
             }
             _ => crate::text_input::blur_in(event_root(surface).upcast_ref()),
         }
     } else if !native {
         crate::text_input::flush_in(event_root(surface).upcast_ref());
+        if selects
+            && !views
+                .iter()
+                .any(|v| v.state().props.focusable == Some(false))
+        {
+            crate::key_focus::leave_for_text(&hit.view);
+        }
         // A press in an input's padding or border misses its hosted GTK
         // editor (`native` is false); focus the editor so clicking anywhere
         // inside the field's box edits it, as on the other desktops.
