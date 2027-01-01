@@ -60,6 +60,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 })
                 .child(
                     color_area()
+                        .test_id("area")
                         .accessibility_label("Area")
                         .w(px(200.0))
                         .h(px(100.0))
@@ -438,22 +439,24 @@ fn color_field_ignores_non_finite_channel_input_and_parses_uppercase_hsb() {
         assert!(app.shows("Unchanged"), "{bad}");
     }
     app.submit("label:Lightness").unwrap();
-    app.wait_for("text:Ends #3b82f6").unwrap();
+    app.settle();
     assert!(app.shows("Unchanged"));
+    assert_eq!(ends(app.screen()), Vec::<String>::new());
 
     // Submitting a non-finite hsb() color leaves the picker unchanged.
     app.clear("label:Color").unwrap();
     app.type_text("label:Color", "hsb(NaN 50% 50%)").unwrap();
     app.submit("label:Color").unwrap();
-    app.wait_for("text:Ends #3b82f6, #3b82f6").unwrap();
+    app.settle();
     assert!(app.shows("Unchanged"));
+    assert_eq!(ends(app.screen()), Vec::<String>::new());
 
     // Submitting uppercase HSB(...) parses and updates the color cleanly.
     app.clear("label:Color").unwrap();
     app.type_text("label:Color", "HSB(120 100% 100%)").unwrap();
     app.submit("label:Color").unwrap();
-    app.wait_for("text:Ends #3b82f6, #3b82f6, #00ff00").unwrap();
-    assert_eq!(ends(app.screen()), vec!["#3b82f6", "#3b82f6", "#00ff00"]);
+    app.wait_for("text:Ends #00ff00").unwrap();
+    assert_eq!(ends(app.screen()), vec!["#00ff00"]);
     assert!(app.shows("Changed"));
 }
 
@@ -1921,68 +1924,72 @@ fn an_eyedropper_disabled_while_picking_ignores_the_answer() {
 
 #[test]
 fn unchanged_interactions_do_not_emit_change_end() {
-    let mut app = start(ColorFormat::Hex, false);
-    app.wait_for("text:Unchanged").unwrap();
+    let mut app = start_in(false);
+    let none = Vec::<String>::new();
 
-    // 1. Submitting invalid text in ColorField reverts without emitting ChangeEnd.
+    // Submitting text that is no color puts the color back: no end.
     app.type_text("label:Color", "not-a-color").unwrap();
     app.press_key("return").unwrap();
     app.settle();
     assert!(app.shows("Unchanged"));
-    assert!(app.shows("Ends "));
-    assert!(!app.shows("Ends #"));
+    assert_eq!(ends(app.screen()), none);
 
-    // 2. Pressing a ColorArea thumb without moving emits no ChangeEnd.
-    app.touch(&[TouchPointer::new(
-        1,
-        vec![
-            TouchAction::Down {
-                target: "label:Area".into(),
-                position: Some(point(px(5.0), px(5.0))),
-            },
-            TouchAction::Up {
-                target: "label:Area".into(),
-                position: Some(point(px(5.0), px(5.0))),
-            },
-        ],
-    )])
-    .unwrap();
+    // Nor does a press on a slider's thumb that lifts where it landed.
+    let press = |target: &str| {
+        [TouchPointer::new(
+            1,
+            vec![
+                TouchAction::Down {
+                    target: target.into(),
+                    position: Some(point(px(5.0), px(5.0))),
+                },
+                TouchAction::Up,
+            ],
+        )]
+    };
+    app.touch(&press("label:Alpha")).unwrap();
     app.settle();
     assert!(app.shows("Unchanged"));
-    assert!(!app.shows("Ends #"));
+    assert_eq!(ends(app.screen()), none);
 
-    // 3. Pressing a ColorSlider thumb without moving emits no ChangeEnd.
-    app.touch(&[TouchPointer::new(
-        1,
-        vec![
-            TouchAction::Down {
-                target: "label:Alpha".into(),
-                position: Some(point(px(5.0), px(5.0))),
-            },
-            TouchAction::Up {
-                target: "label:Alpha".into(),
-                position: Some(point(px(5.0), px(5.0))),
-            },
-        ],
-    )])
-    .unwrap();
+    // The area goes where it is pressed: one end, and none for the same
+    // place again.
+    app.touch(&press("id:area")).unwrap();
+    app.wait_for("text:Changed").unwrap();
     app.settle();
-    assert!(app.shows("Unchanged"));
-    assert!(!app.shows("Ends #"));
+    let once = ends(app.screen());
+    assert_eq!(once.len(), 1);
+    app.touch(&press("id:area")).unwrap();
+    app.settle();
+    assert_eq!(ends(app.screen()), once);
 
-    // 4. Nudging Alpha (already at 100%) upward emits no ChangeEnd.
-    app.focus("label:Alpha").unwrap();
+    // A swatch of another color ends its change once; pressed again, it
+    // changes nothing.
+    app.press("label:Red").unwrap();
+    app.settle();
+    let red = ends(app.screen());
+    assert_eq!(red.len(), 2);
+    assert_eq!(red[1], "#ff0000");
+    app.press("label:Red").unwrap();
+    app.settle();
+    assert_eq!(ends(app.screen()), red);
+}
+
+#[test]
+fn a_key_past_the_end_of_a_color_slider_emits_no_change_end() {
+    let mut app = start_in(false);
+    // The thumbs of the area, the hue and the alpha.
+    for _ in 0..3 {
+        app.press_key("tab").unwrap();
+    }
     app.press_key("right").unwrap();
     app.settle();
-    assert!(app.shows("Unchanged"));
-    assert!(!app.shows("Ends #"));
+    assert!(app.shows("Unchanged"), "the alpha is at its end already");
+    assert_eq!(ends(app.screen()), Vec::<String>::new());
 
-    // 5. Pressing a ColorSwatch once emits one ChangeEnd; pressing the same
-    //    swatch a second time (no color change) emits no additional ChangeEnd.
-    app.press("label:Red").unwrap();
-    app.wait_for("text:Ends #ff0000").unwrap();
-    app.press("label:Red").unwrap();
+    // The alpha has the keyboard: the other way, it changes and ends.
+    app.press_key("left").unwrap();
+    app.wait_for("text:Changed").unwrap();
     app.settle();
-    assert!(app.shows("Ends #ff0000"));
-    assert!(!app.shows("Ends #ff0000, #ff0000"));
+    assert_eq!(ends(app.screen()).len(), 1);
 }
