@@ -6038,6 +6038,21 @@ fn paste_behavior_report_delivers_event_without_inserting_text() {
 }
 
 #[test]
+fn text_the_app_inserts_over_a_selection_stays_as_typing_goes_on() {
+    let (mut app, _) = start_paste(PasteHarnessProps {
+        text: "original".into(),
+        paste_behavior: PasteBehavior::Report,
+        read_only: false,
+    });
+    focus(&mut app);
+    keys(&mut app, &["shift+end"]);
+    app.press("id:insert-custom").unwrap();
+    see(&mut app, r#"Value "CUSTOM""#);
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, r#"Value "CUSTOM!""#);
+}
+
+#[test]
 fn read_only_editor_ignores_pastes() {
     let (mut app, sink) = start_paste(PasteHarnessProps {
         text: "fixed".into(),

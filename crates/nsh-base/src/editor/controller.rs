@@ -1351,13 +1351,7 @@ impl Ed {
     pub(crate) fn insert_plain(&self, text: &str) {
         let outcome = {
             let mut st = self.st.borrow_mut();
-            let ranges: Vec<_> = st
-                .selections
-                .all()
-                .iter()
-                .map(|s| (s.range(), text.to_owned()))
-                .collect();
-            st.editing(1, |e| e.replace(ranges))
+            st.editing(1, |e| e.insert_plain(text))
         };
         self.after(outcome);
     }
