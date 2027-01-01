@@ -32,6 +32,9 @@
 // by default `nsh-<name>.bin` next to this file), `prepareChunk(id)` (a
 // promise for what chunk `id` needs once it
 // runs, such as fonts for `readAsset`; awaited with the chunk's download),
+// `locales` (the translations of a bundle that has none itself, a file per
+// language: `tables`, those the page fetched already, `load(tag)`, a promise
+// of another one, and `chosen(tag)`, told what `setLocale` set),
 // `prefetched(url)` (a response promise the page already requested for a
 // side module's `url`, taken instead of fetching it again, or undefined),
 // `dark`, `idiom` ("phone", "pad" or "desktop" instead of the one the

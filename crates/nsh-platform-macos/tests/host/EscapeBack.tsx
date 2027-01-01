@@ -19,6 +19,7 @@ function App() {
   const composing = signal("");
   const formOpen = signal(false);
   const formFocused = signal(false);
+  const formLocked = signal(false);
   WebView.inputAvailable().then((available) => real.set(`${available}`));
   return (
     <View style={{ flex: 1, padding: 16, gap: 8 }}>
@@ -59,9 +60,12 @@ function App() {
           <Input
             testID="form-input"
             autoFocus
+            readonly={formLocked()}
+            submitBehavior="submit"
+            onSubmit={() => formLocked.set(true)}
             onFocus={() => formFocused.set(true)}
             onBlur={() => formFocused.set(false)}
-            style={{ height: 36 }}
+            style={{ height: 36, textAlign: formLocked() ? "center" : "left" }}
           />
         </View>
       </Dialog>
