@@ -42,6 +42,11 @@ const MAX_WRITTEN: usize = 64 * 1024 * 1024;
 /// The [`Quotas`] kind of [`MAX_WRITTEN`].
 const WRITTEN: &str = "fs.written";
 
+/// The most bytes the iterator goes over. `new Uint8Array(bytes)`, `from` and
+/// `[...bytes]` take it, and QuickJS collects 16 bytes for each byte: a part
+/// of some MiB would end a VM with a heap limit, past every `catch`.
+const MAX_ITERATED: usize = 4 * 1024 * 1024;
+
 /// The methods that work on anything with a length and indices.
 const SHARED: &[&str] = &[
     "at",
@@ -423,7 +428,10 @@ fn proto(cx: Ctx) -> R<V> {
     }
     let symbol = js::get(cx, global.raw(), "Symbol")?;
     for (name, value) in [
-        ("iterator", js::get(cx, array.raw(), "values")?),
+        (
+            "iterator",
+            js::function(cx, c"[Symbol.iterator]", iterator, 0)?,
+        ),
         ("toStringTag", js::string(cx, "Uint8Array")?),
         // What takes bytes and does not know these would take the text of
         // the numbers instead, as a hash does, and be wrong unnoticed.
@@ -560,6 +568,20 @@ fn part(cx: Ctx, len: usize, args: &js::Args<'_>) -> R<Range<usize>> {
     let start = position(args.get(0), 0)?;
     Ok(start..position(args.get(1), len)?.max(start))
 }
+
+native!(
+    /// `values()`, for a part the callers of it may hold in memory.
+    fn iterator(cx, this_, args) {
+        if this(cx, this_)?.len > MAX_ITERATED {
+            return Err(whole_only_error(
+                cx,
+                "iterating over more than 4 MiB (`for of`, `[...bytes]`, `new Uint8Array(bytes)`)",
+            ));
+        }
+        let values = js::get(cx, this_, "values")?;
+        js::call(cx, values.raw(), this_, &[])
+    }
+);
 
 native!(
     fn subarray(cx, this_, args) {

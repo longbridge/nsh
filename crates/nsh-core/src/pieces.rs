@@ -26,8 +26,9 @@ pub struct SourceFile {
 #[cfg(not(target_arch = "wasm32"))]
 impl SourceFile {
     /// `file`, as it is now; `name` is what errors call it. Blocks for a
-    /// moment when the file was written to just now. `place` is dropped when
-    /// the file is closed.
+    /// moment when the file was written to just now (up to 2 seconds on a
+    /// drive that keeps times in whole seconds). `place` is dropped when the
+    /// file is closed.
     ///
     /// On Windows only NTFS shows a write in the time while the writer keeps
     /// the file open. On any other drive no one else can write to the file as
@@ -38,20 +39,20 @@ impl SourceFile {
             true => file,
             false => without_writers(&file)?,
         };
-        /// Longer than two writes can be apart and leave the same time: a
-        /// tick of the kernel's clock on Linux.
-        const TICK: std::time::Duration = std::time::Duration::from_millis(20);
-        let mut tries = 0;
+        /// How long to wait for a file that is written to all the time; the
+        /// wait for a drive with coarse times may end later.
+        const MOST: std::time::Duration = std::time::Duration::from_millis(200);
+        let mut waited = std::time::Duration::ZERO;
         loop {
             let now = file.metadata()?;
             let modified = now.modified().ok();
             // A write right after this one would not show in the time.
-            let fresh = modified
-                .and_then(|at| at.elapsed().ok())
-                .is_some_and(|age| age < TICK);
-            if fresh && tries < 10 {
-                tries += 1;
-                std::thread::sleep(TICK);
+            let wait = modified.and_then(until_a_write_shows);
+            if let Some(wait) = wait
+                && waited < MOST
+            {
+                waited += wait;
+                std::thread::sleep(wait);
                 continue;
             }
             return Ok(Self {
@@ -97,6 +98,23 @@ impl SourceFile {
     fn changed(&self) -> io::Error {
         io::Error::other(Changed(self.name.clone()))
     }
+}
+
+/// How long until a write shows in the time of a file last written at
+/// `modified`: as long as it can be that another one leaves the same time.
+/// `None`: it does already.
+#[cfg(not(target_arch = "wasm32"))]
+fn until_a_write_shows(modified: std::time::SystemTime) -> Option<std::time::Duration> {
+    use std::time::{Duration, UNIX_EPOCH};
+    /// Longer than a tick of the kernel's clock on Linux.
+    const TICK: Duration = Duration::from_millis(20);
+    /// FAT32 keeps the time in steps of 2 seconds, HFS+ and others of one.
+    const COARSE: Duration = Duration::from_secs(2);
+    let whole = (modified.duration_since(UNIX_EPOCH)).is_ok_and(|at| at.subsec_nanos() == 0);
+    // A time to come (another computer's clock) says nothing of the age.
+    let age = modified.elapsed().ok()?;
+    let step = if whole { COARSE } else { TICK };
+    step.checked_sub(age).filter(|rest| !rest.is_zero())
 }
 
 /// Whether a write to `file` is in its modification time at once. FAT32, exFAT
@@ -523,6 +541,24 @@ mod tests {
             assert_eq!(error_code(&error), "ERR_NSH_FILE_CHANGED", "{round}");
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A drive that keeps whole seconds needs more time until a write shows.
+    #[test]
+    fn a_file_just_written_waits_as_long_as_its_time_is_coarse() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now();
+        let second = Duration::from_secs(now.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        let whole = until_a_write_shows(UNIX_EPOCH + second).unwrap();
+        assert!(whole > Duration::from_millis(500), "{whole:?}");
+        let fine = UNIX_EPOCH + second - Duration::from_micros(1);
+        assert_eq!(until_a_write_shows(fine - Duration::from_secs(1)), None);
+        let just = SystemTime::now() - Duration::from_nanos(1_001);
+        assert!(until_a_write_shows(just).is_none_or(|rest| rest < Duration::from_millis(20)));
+        let old = UNIX_EPOCH + second - Duration::from_secs(3);
+        assert_eq!(until_a_write_shows(old), None);
+        let to_come = UNIX_EPOCH + second + Duration::from_secs(60);
+        assert_eq!(until_a_write_shows(to_come), None);
     }
 
     /// What drives get whose times do not show a write.

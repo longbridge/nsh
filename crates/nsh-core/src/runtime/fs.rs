@@ -293,6 +293,15 @@ pub(crate) struct LargeFile {
     quotas: Quotas,
 }
 
+/// Whether the app's JS engine has bytes that are read as they are used. nshs
+/// has not.
+#[cfg(not(target_arch = "wasm32"))]
+fn reads_as_used() -> bool {
+    use crate::runtime::runtime_info::{JsEngine, RuntimeInfo};
+    crate::element::engine_context::<RuntimeInfo>()
+        .is_none_or(|info| info.engine != Some(JsEngine::Nshs))
+}
+
 /// A VM's files open for [`LargeFile`]s: as many clones of it, each dropped
 /// with its file, on whichever thread that is.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1916,11 +1925,15 @@ impl Grant {
         })
         .await?;
         let size = usize::try_from(size).unwrap_or(usize::MAX);
-        let limit = if text { MAX_READ } else { MAX_FILE };
-        if size > limit {
-            return Err(too_big(size, limit));
-        }
         if size > MAX_READ {
+            let limit = if text || !reads_as_used() {
+                MAX_READ
+            } else {
+                MAX_FILE
+            };
+            if size > limit {
+                return Err(too_big(size, limit));
+            }
             let place = sys.locals.get::<OpenFiles>().0.clone();
             // Besides this one and the VM's own.
             if std::sync::Arc::strong_count(&place) - 2 >= MAX_OPEN {
@@ -4216,6 +4229,23 @@ pub(crate) mod tests {
     }
 
     use crate::element::{Registry, declarations};
+
+    /// On nshs a file past 64 MiB stays an error, with the same `code`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn nshs_has_no_bytes_that_are_read_as_they_are_used() {
+        use crate::{
+            element::EngineContext,
+            runtime::{JsEngine, RuntimeInfo},
+        };
+        let on = |engine| {
+            let info = RuntimeInfo::js(engine, None);
+            let _entered = EngineContext::default().with(info).enter();
+            super::reads_as_used()
+        };
+        assert!(on(JsEngine::QuickJs));
+        assert!(!on(JsEngine::Nshs));
+    }
 
     #[test]
     fn the_declarations_keep_node_s_overloads_and_shapes() {

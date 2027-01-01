@@ -1248,6 +1248,9 @@ const thrown = (f) => { try { return String(f()); } catch (e) { return e.constru
   lines.push([text(middle), Object.getOwnPropertyDescriptor(middle, 1).value]);
   const filled = thrown(() => { for (let i = 0; i < bytes.length; i += 65536) bytes[i] = 1; });
   lines.push([filled, new Uint8Array(middle).length]);
+  // Too long to collect byte by byte, which a copy made this way does.
+  const mib5 = bytes.subarray(0, 5 * mib);
+  lines.push([thrown(() => new Uint8Array(bytes)), thrown(() => [...mib5]), typeof mib5.subarray(mib)[Symbol.iterator]().next, [...mib5.subarray(0, 5).values()].length, thrown(() => mib5.values().next().value)]);
   // Gone from the directory, still there for the arrays.
   await fs.unlink("large");
   lines.push([text(other.subarray(0, 5)), await code(fs.readFile("too-large")), await code(fs.readFile("too-large", "utf8")), (await fs.readdir(".")).join()]);
@@ -1273,6 +1276,7 @@ const thrown = (f) => { try { return String(f()); } catch (e) { return e.constru
         "mXdQYZ,8,middle,RangeError,RangeError,undefined".to_owned(),
         "mXdQ!!,88".to_owned(),
         "Error slice,6".to_owned(),
+        "TypeError slice,TypeError slice,function,5,1".to_owned(),
         "first,ERR_FS_FILE_TOO_LARGE 2147483647,ERR_FS_FILE_TOO_LARGE 67108864,too-large"
             .to_owned(),
     ];
@@ -1315,6 +1319,9 @@ const send = async (body) => (await fetch("https://a.example/", { method: "PUT",
   const chunks = [];
   for await (const chunk of blob.stream()) chunks.push(...chunk);
   lines.push(String(chunks.length), await send(blob) === `pieces 18 ${sum(chunks)}` ? "sent" : "not sent");
+  // A part is a chunk of an app's own stream, too.
+  const own = new ReadableStream({ start(c) { c.enqueue(small); c.enqueue(new Uint8Array([1])); c.close(); } });
+  lines.push(String((await new Response(own).bytes()).join() === [...small, 1].join()));
   const form = new FormData();
   form.append("name", "value");
   form.append("file", new File([bytes.subarray(0, 300 * 1024)], "part.bin"));
@@ -1349,7 +1356,7 @@ const send = async (body) => (await fetch("https://a.example/", { method: "PUT",
     let mut expected: Vec<String> = (0..9)
         .map(|n| format!("pieces {} {}", (size - n * 8 * MIB).min(8 * MIB), part(n)))
         .collect();
-    let rest = "true|true|true|true|18|true|18|sent|value|part.bin|true|true|true|true";
+    let rest = "true|true|true|true|18|true|18|sent|true|value|part.bin|true|true|true|true";
     expected.extend(rest.split('|').map(str::to_owned));
     expected.push(size.to_string());
     expected.push(format!("pieces {} {}", 8 * MIB, part(1)));

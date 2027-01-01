@@ -1966,18 +1966,14 @@ fn send_body_chunk(cx: Ctx, id: RequestId) -> R<()> {
             if !web(cx).fetches.contains_key(&id) {
                 return Ok(());
             }
-            // SAFETY: the kind is read inline and the bytes copied before running JS.
-            let bytes = unsafe {
-                let kind = rquickjs::qjs::JS_GetTypedArrayType(chunk);
-                (kind == rquickjs::qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as std::ffi::c_int)
-                    .then(|| js::bytes_of(cx, chunk))
-                    .flatten()
+            // SAFETY: copied before any JS runs.
+            let bytes =
+                unsafe { js::chunk_bytes(cx, chunk, "a request body chunk must be a Uint8Array") };
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(e) => return abort_fetch(cx, id, e.raw()),
             };
-            let Some(bytes) = bytes else {
-                let e = js::type_error_value(cx, "a request body chunk must be a Uint8Array");
-                return abort_fetch(cx, id, e.raw());
-            };
-            push_op(cx, id, FetchOp::Send(bytes.to_vec()));
+            push_op(cx, id, FetchOp::Send(bytes.into_owned()));
             Ok(())
         },
         move |cx, _, _| {

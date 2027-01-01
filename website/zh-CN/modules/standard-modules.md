@@ -133,17 +133,19 @@ async function upload(path: string, put: (part: Uint8Array, index: number) => Pr
 }
 ```
 
-把一段交给 `fetch`、`Request`、`Response`、`Blob`、`FormData` 或 `writeFile` 时，无论多长，都会从文件一点一点送到目的地：不占用应用线程，请求带有 `Content-Length`。`writeFile` 写入这样的一段没有大小限制。
+把一段交给 `fetch`、`Request`、`Response`、`Blob`、`FormData` 或 `writeFile` 时，无论多长，都会从文件一点一点送到目的地：不占用应用线程，请求带有 `Content-Length`。`writeFile` 写入这样的一段没有大小限制。如果把一段作为自己的 `ReadableStream` 的分块，它会在应用线程上整段读入（`type: "bytes"` 的流不接受），因此请直接交给 `fetch`。
 
 这些字节的用法与普通 `Uint8Array` 相同，区别如下：
 
 - `bytes[i]`、循环、`indexOf`、`TextDecoder` 和 `slice` 会在应用线程上读文件，每次读 256 KiB。适合读文件头或索引，不要用来处理整个文件。
+- **复制一段要用 `slice()`，不要用 `new Uint8Array(part)`**，后者会逐个字节处理。`for of`、`[...part]`、`Uint8Array.from(part)` 和 `new Uint8Array(part)` 最多接受 4 MiB 的一段，更长时抛出 `TypeError`；按下标循环没有这个限制。
+- `Buffer`、`crypto` 和 `zlib` 只接受 `slice()` 的结果：`createHash("sha256").update(part.slice())`。
 - `slice(start, end)` 返回内存中的 `Uint8Array`。只有它才有 `buffer`，`ArrayBuffer.isView` 才为真，也才有需要全部字节的方法（`sort`、`reverse`、`map`、`filter` 等）；直接在文件的字节上使用这些会抛出 `TypeError`。需要 `DataView` 时：`new DataView(bytes.slice(0, 64).buffer)`。
 - 改写这些字节不会改动文件。改写的内容保存在内存中，一个 VM 的所有文件合计最多 64 MiB。
 - **使用期间文件不能改动。** 文件改动之后，读取这些字节会抛出错误，使用其中一段的请求、`Blob` 或 `writeFile` 会失败，`code` 为 `ERR_NSH_FILE_CHANGED`（`fetch` 与其他失败的请求一样，以 `TypeError` 拒绝）。请重新读取文件。重命名或删除文件没有影响。
 - **Windows 上，文件不在本地 NTFS 驱动器时**（FAT32、exFAT、ReFS 或网络驱动器），在这些字节使用期间，其他程序和应用自身都不能以写入方式打开它：打开会因共享冲突而失败，`writeFile` 的 `code` 为 `EBUSY`。这些字节及其所有部分被垃圾回收后，文件才会释放。如果已有程序打开它准备写入，`readFile` 会以 `EBUSY` 拒绝。
 
-一个 VM 最多同时使用 64 个这样的文件，超出的读取以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝。更大的文件，以及超过 64 MiB 而按文本读取或在浏览器中读取的文件，以 `ERR_FS_FILE_TOO_LARGE` 拒绝。
+一个 VM 最多同时使用 64 个这样的文件，超出的读取以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝。更大的文件，以及超过 64 MiB 而按文本读取、在浏览器中读取或由以 [`--nshs`](../docs/nshs.md) 运行的应用读取的文件，以 `ERR_FS_FILE_TOO_LARGE` 拒绝。在文件时间只精确到整秒的驱动器上（FAT32、HFS+），读取刚刚写入的文件最多会多等 2 秒，这样之后的改动才能被发现。
 
 浏览器存储按页面来源和应用命名空间隔离，文件授权与大小限制同样由 Rust 检查。OPFS 需要 HTTPS 或 localhost 等安全上下文。文件修改时间来自浏览器元数据；未知的访问时间、创建时间和权限模式为零。`rename` 使用浏览器句柄的原子移动操作，浏览器未提供该操作时返回 `ENOTSUP`。浏览器条目为普通文件或目录，`readlink` 返回 `EINVAL`。
 

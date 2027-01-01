@@ -256,17 +256,19 @@ fn blob_parts(cx: Ctx, parts: Raw, native_endings: bool, mime: String) -> R<Blob
     }
     js::for_each(cx, parts, |part| {
         let out = &mut joined.rest;
-        if let Some(b) = blob_of(cx, part.raw())? {
+        // Most parts are strings, which are none of these.
+        let object = js::is_object(part.raw());
+        if object && let Some(b) = blob_of(cx, part.raw())? {
             match b.bytes() {
                 Ok(bytes) => out.extend_from_slice(bytes),
                 Err(pieces) => joined.push(pieces.clone()),
             }
         // SAFETY: copied before any JS runs.
-        } else if let Some(bytes) = unsafe { js::bytes_of(cx, part.raw()) } {
+        } else if object && let Some(bytes) = unsafe { js::bytes_of(cx, part.raw()) } {
             out.extend_from_slice(bytes);
         } else {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(pieces) = super::file_bytes::pieces(cx, part.raw()) {
+            if object && let Some(pieces) = super::file_bytes::pieces(cx, part.raw()) {
                 joined.push(pieces);
                 return Ok(());
             }
