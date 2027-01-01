@@ -1749,25 +1749,14 @@ impl DisplayMap {
                     text.extend(rope.byte_slice(end..drawn.end).chars().take(2));
                 }
             } else {
-                // Push at most 2 quotes (for `next_cjk_punct` + combining mark),
-                // skip any remaining contiguous quotes without allocating, then
-                // push up to 2 trailing non-quote scalars so `quote_in_cjk_context`
-                // matches `offset_at` in O(1) memory even on `“` × 5000.
-                let mut quotes = 0usize;
-                let mut trailing = 0usize;
-                for c in rope.byte_slice(end..drawn.end).chars() {
-                    if trailing == 0 && is_ambiguous_quote(c) {
-                        if quotes < 2 {
-                            text.push(c);
-                            quotes += 1;
-                        }
-                    } else {
-                        text.push(c);
-                        trailing += 1;
-                        if trailing == 2 {
-                            break;
-                        }
-                    }
+                // From the chunk it is in when that is enough: a slice of a
+                // long text costs more than the rest of this.
+                let (chunk, chunk_start, _, _) = rope.chunk_at_byte(end);
+                let here = &chunk[end - chunk_start..];
+                let here = &here[..here.len().min(drawn.end - end)];
+                if !push_after_quote(here.chars(), &mut text) && end + here.len() < drawn.end {
+                    text.truncate(prefix_len);
+                    push_after_quote(rope.byte_slice(end..drawn.end).chars(), &mut text);
                 }
             }
         }
@@ -3047,6 +3036,29 @@ const IS_OPENING: [bool; CJK_PUNCT_COUNT] = {
     }
     table
 };
+
+/// Appends what decides the width of a curly quote before `after`: at most 2
+/// more quotes (for `next_cjk_punct_idx` and a combining mark) and the 2
+/// scalars after the run, so `“` × 5000 stays O(1) in memory. `false` when
+/// `after` ended first.
+fn push_after_quote(after: impl Iterator<Item = char>, text: &mut String) -> bool {
+    let (mut quotes, mut trailing) = (0, 0);
+    for c in after {
+        if trailing == 0 && is_ambiguous_quote(c) {
+            if quotes < 2 {
+                text.push(c);
+                quotes += 1;
+            }
+        } else {
+            text.push(c);
+            trailing += 1;
+            if trailing == 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// O(1) amortized check for whether a curly quote at `text_offset` sits in
 /// CJK context: caches `(run_end_in_text, has_cjk)` so a long run of quotes
