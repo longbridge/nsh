@@ -2970,20 +2970,24 @@ fn down(
             if let Some(target) = crate::keyboard::focus_target(surface, &hit.view) {
                 crate::keyboard::focus_pointer(surface, &target);
             } else {
+                // A press on no stop (blank space, a plain text, a disabled
+                // control) leaves the focus on the view or link that has it:
+                // a window of Win32's gets the focus only when it asks for
+                // it (`SetFocus`), and a dialog's background or a static
+                // text does not.
                 let window = crate::app_window::window_of(surface, &hit.view);
-                if crate::keyboard::focused_link_in(surface, window).is_some() {
+                if matches!(item, Some(Item::Text(_) | Item::Area(..))) {
+                    // A text to select takes it, as a read-only edit control
+                    // does: the view would keep Ctrl+C and the arrows
+                    // (#6664). A field keeps it, so Ctrl+C copies the
+                    // selection around a chat's composer
+                    // (copy-selection-windows.test.tsx).
                     crate::keyboard::blur_window(surface, window);
-                }
-                if !matches!(item, Some(Item::Text(_) | Item::Area(..)))
-                    && let Some(field) = crate::text_input::focused(surface)
+                } else if let Some(field) = crate::text_input::focused(surface)
                     && crate::app_window::window_of(surface, &field) == window
                 {
-                    // A press on no stop (blank space) leaves the field of its
-                    // window, as one on a stop does: the field is drawn here,
-                    // not a system control that would lose the focus to the
-                    // click itself. A press that starts a text selection keeps
-                    // the field focused, so Ctrl+C copies the selection around
-                    // a chat's composer (copy-selection-windows.test.tsx).
+                    // It ends the editing of the field of its window (#3846):
+                    // the app's keys then reach the app.
                     crate::text_input::blur(&field);
                 }
             }

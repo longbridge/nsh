@@ -25,7 +25,8 @@
 //! Views stay unfocusable until Tab or `focus()` picks them: GTK also
 //! hands the focus around by itself (to the first focusable widget as a
 //! window maps, into a parent's children when a focused widget goes), and
-//! a click or a new window must not land on a button.
+//! a new window must not land on a button. A press focuses the stop it is
+//! on itself (`input.rs`'s `down`).
 
 use std::{
     cell::{Cell, RefCell},
@@ -650,6 +651,22 @@ fn keeps_focus(view: &NshView) -> bool {
             !skips_subtree(&view)
         }
     })
+}
+
+/// Whether neither `view` nor a view around it is disabled or hidden: the
+/// focus a press gives it would be taken back as the batch ends.
+pub(crate) fn may_focus(view: &NshView) -> bool {
+    std::iter::successors(Some(view.clone()), NshView::parent_view)
+        .all(|view| !skips_subtree(&view))
+}
+
+/// Whether the focus of `view`'s window is a text selection's, not a stop's
+/// or a field's: it ends as the focus leaves it.
+pub(crate) fn in_selection(view: &NshView) -> bool {
+    view.root()
+        .and_then(|root| root.focus())
+        .and_downcast::<NshView>()
+        .is_some_and(|focus| focus.state().states & state::FOCUSED == 0)
 }
 
 /// `focus()` on a view that is not an input: the focus moves to it as Tab

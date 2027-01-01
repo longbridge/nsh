@@ -5924,7 +5924,8 @@ mod tests {
             vec![(401, EventKind::Blur), (stop_text.id(), EventKind::Focus)]
         );
 
-        // Clicking plain text (not a stop) or blank space blurs a focused link.
+        // Clicking plain text (not a stop) or blank space leaves the focus on a
+        // link, as a dialog's static text and background do.
         assert!(focus_link(&surface, &plain_text, 403));
         assert_eq!(crate::text::focused_link(&plain_text.state()), Some(403));
         let _ = surface.take_events();
@@ -5944,15 +5945,13 @@ mod tests {
                 clicks: 1,
             },
         );
-        assert!(focused_stop_in(&surface, ROOT_ID).is_none());
-        assert_eq!(crate::text::focused_link(&plain_text.state()), None);
-        let blurs: Vec<_> = surface
-            .take_events()
-            .into_iter()
-            .filter(|(_, k, _)| *k == EventKind::Blur)
-            .map(|(id, k, _)| (id, k))
-            .collect();
-        assert_eq!(blurs, vec![(403, EventKind::Blur)]);
+        assert_eq!(crate::text::focused_link(&plain_text.state()), Some(403));
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .all(|(_, k, _)| *k != EventKind::Blur)
+        );
 
         // Focusing a link near the bottom of a tall Text inside a Scroll view
         // scrolls directly to the link via `scroll::reveal_rect`.

@@ -2423,9 +2423,15 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
     // (`text.rs`) rather than pan.
     let selects =
         area.is_some() || (!touch && !native && crate::text::selectable(&hit.view.state()));
-    // A press outside a field ends its editing, as on the other desktops:
-    // a list's keys then reach the list, not the field. A press that starts
+    // A press gives the focus to the stop it is on (the view or its nearest
+    // focusable ancestor), as GTK's buttons, scales and lists take it
+    // (`focus-on-click`). One on no stop (blank space, a plain text, a
+    // disabled control) leaves it on the view that has it, as a `GtkWindow`
+    // moves it only for a widget that grabs it, but ends the editing of a
+    // field (#3846): the app's keys then reach the app. A press that starts
     // a text selection keeps the field (Ctrl+C copies around a composer).
+    // One that keeps a selection for the control it is on (`keeps`) leaves
+    // the focus in it: a selection ends as the focus leaves.
     if !native
         && !selects
         && !views.iter().any(|v| {
@@ -2433,7 +2439,17 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
             state.kind == ViewKind::Input || state.props.focusable == Some(false)
         })
     {
-        crate::text_input::blur_in(event_root(surface).upcast_ref());
+        let stop = views
+            .iter()
+            .find(|v| crate::key_focus::is_stop(v))
+            .filter(|v| crate::key_focus::may_focus(v));
+        match stop {
+            Some(stop) if !(keeps && crate::key_focus::in_selection(stop)) => {
+                crate::text_input::flush_in(event_root(surface).upcast_ref());
+                crate::scroll::in_place(|| crate::key_focus::focus(stop));
+            }
+            _ => crate::text_input::blur_in(event_root(surface).upcast_ref()),
+        }
     } else if !native {
         crate::text_input::flush_in(event_root(surface).upcast_ref());
         // A press in an input's padding or border misses its hosted GTK
