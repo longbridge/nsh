@@ -917,39 +917,98 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 .line_height(px(SMALL_SIZE * 1.6))
                 .text_color(move || theme().muted_foreground);
             let gap = is_terminal().then(|| view().h(crate::terminal::cell_height()));
-            // Keep the row and its label. Only the contents that gain
-            // or lose matches need a new region. Unlike a lazy Each,
-            // every note has a target even outside a culled viewport.
-            let rows = notes.iter().enumerate().map(|(i, note)| {
+            // Regions of up to 16 notes, each made again when one of its
+            // notes gains or loses matches. A note that holds state of its
+            // own (an open `<details>`) is alone in its region. Unlike a
+            // lazy Each, every note has a target even outside a culled
+            // viewport.
+            let mut runs = Vec::new();
+            let mut from = 0;
+            while from < notes.len() {
+                let mut end = from + 1;
+                if !holds_state(&notes[from].children) {
+                    while end < notes.len()
+                        && end - from < NOTES_PER_REGION
+                        && !holds_state(&notes[end].children)
+                    {
+                        end += 1;
+                    }
+                }
                 let before = tasks_before;
-                tasks_before += note.children.iter().map(Block::tasks).sum::<u32>();
-                let marked = computed(move || marked_notes.with(|n| n.get(i).cloned().flatten()));
-                let notes = notes.clone();
-                let cx = cx.clone();
-                cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
-                    .child(cx.part(
-                        cx.chrome(text(format!("{}.", note.index))),
-                        Part::FootnoteLabel,
-                    ))
-                    .child(dynamic(move || {
-                        let note = &notes[i];
-                        let marked = marked.get();
-                        cx.task.set(before);
-                        cx.with_line(SMALL_SIZE * 1.6, || {
-                            cx.blocks(
-                                view().flex_col().flex_1().gap(px(4.0)),
-                                marked.as_deref().unwrap_or(&note.children),
-                                &format!("f{}", note.index),
-                                false,
-                            )
+                tasks_before += notes[from..end]
+                    .iter()
+                    .flat_map(|note| &note.children)
+                    .map(Block::tasks)
+                    .sum::<u32>();
+                let marked = computed(move || {
+                    marked_notes.with(|n| {
+                        let n = n.get(from..end.min(n.len())).unwrap_or_default();
+                        n.iter().any(Option::is_some).then(|| n.to_vec())
+                    })
+                });
+                let (notes, cx) = (notes.clone(), cx.clone());
+                runs.push(dynamic(move || {
+                    let marked = marked.get().unwrap_or_default();
+                    cx.task.set(before);
+                    notes[from..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, note)| {
+                            let marked = marked.get(i).and_then(Option::as_deref);
+                            cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
+                                .child(cx.part(
+                                    cx.chrome(text(format!("{}.", note.index))),
+                                    Part::FootnoteLabel,
+                                ))
+                                .child(cx.with_line(SMALL_SIZE * 1.6, || {
+                                    cx.blocks(
+                                        view().flex_col().flex_1().gap(px(4.0)),
+                                        marked.unwrap_or(&note.children),
+                                        &format!("f{}", note.index),
+                                        false,
+                                    )
+                                }))
+                                .into_element()
                         })
-                    }))
-            });
+                        .collect::<Vec<_>>()
+                }));
+                from = end;
+            }
             let footnotes = cx
                 .part(footnotes.child(gap), Part::Footnotes)
-                .children(rows);
+                .children(runs);
             Vec::from_iter([Some(footnotes.into_element()), menu].into_iter().flatten())
         }))
+}
+
+/// How many footnotes without state of their own share a region.
+const NOTES_PER_REGION: usize = 16;
+
+/// Whether making `blocks` again could lose what the reader did in them.
+fn holds_state(blocks: &[Block]) -> bool {
+    fn inlines(content: &[Inline]) -> bool {
+        content.iter().any(|inline| match inline {
+            Inline::Strong { content }
+            | Inline::Emphasis { content }
+            | Inline::Strikethrough { content }
+            | Inline::Underline { content }
+            | Inline::Highlight { content, .. }
+            | Inline::TextStyle { content, .. }
+            | Inline::Superscript { content }
+            | Inline::Subscript { content }
+            | Inline::Small { content }
+            | Inline::Link { content, .. } => inlines(content),
+            Inline::Custom(_) | Inline::Image(_) => true,
+            _ => false,
+        })
+    }
+    blocks.iter().any(|block| match block {
+        Block::Paragraph { content, .. } | Block::Heading { content, .. } => inlines(content),
+        Block::Blockquote { children, .. } => holds_state(children),
+        Block::List { items, .. } => items.iter().any(|item| holds_state(&item.children)),
+        Block::Rule | Block::Math { .. } => false,
+        _ => true,
+    })
 }
 
 /// Whether a long press opens a link's menu on `os`, not a right click.
