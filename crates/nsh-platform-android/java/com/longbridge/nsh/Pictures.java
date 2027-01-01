@@ -17,7 +17,8 @@ import android.view.View;
  * into a render node (display lists only), rendered once by a
  * {@link HardwareRenderer} into an {@link ImageReader} the CPU reads, and its
  * premultiplied RGBA rows go to libnsh while the image is held. One per view
- * and input, its reader kept while the size stays.
+ * and input, its reader kept while the size stays and its renderer until
+ * {@link #release}.
  */
 @TargetApi(29)
 final class Pictures {
@@ -53,13 +54,18 @@ final class Pictures {
         }
         try {
             if (reader == null || this.width != width || this.height != height) {
-                release();
+                ImageReader old = reader;
                 reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2,
                         HardwareBuffer.USAGE_CPU_READ_OFTEN | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT);
-                renderer = new HardwareRenderer();
-                renderer.setOpaque(false);
+                // The renderer stays: destroying it here would drop the display lists of the views just recorded
+                // that no window draws (an effect's children), and the picture would be empty.
+                if (renderer == null) {
+                    renderer = new HardwareRenderer();
+                    renderer.setOpaque(false);
+                    renderer.setContentRoot(node);
+                }
                 renderer.setSurface(reader.getSurface());
-                renderer.setContentRoot(node);
+                if (old != null) old.close();
                 this.width = width;
                 this.height = height;
             }
