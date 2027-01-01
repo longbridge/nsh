@@ -98,7 +98,8 @@ download id. Backends hold native objects and streams; the common coordinator
 decides app-facing `DownloadPending` and `Download` events, destinations, publication and terminal outcomes.
 
 `source` records where the bytes come from: `Transfer` is a held browser response, `Request` a request NSH owns,
-`None` metadata after the engine released the response, and `Page` the reserved page-data source. Optional
+`None` metadata after the engine released the response, and `Page` bytes only the page has, which NSH reads from
+it. Optional
 `method`, `mime_type` and expected `bytes` are observations, not guesses. In particular, a URL-to-method cache
 cannot correlate concurrent requests or redirected POSTs to Android's `DownloadListener`.
 NSH does not silently re-request a released response.
@@ -143,9 +144,19 @@ one GET of that URL itself on a thread of its own, with the page's cookies (`Coo
 `Accept-Encoding: identity`, so the file is the bytes as served. It follows redirects only to what the web view may
 show. The listener does not say how the page asked, so the offer has no `method` and a form's POST download is
 fetched with a GET. The offer declares no `bytes`: the listener's length is the WebView's response's, maybe
-compressed, and the core holds a file to a declared size. A `data:` URL is decoded there, and a `blob:` URL, whose
-bytes only the page holds, is offered as `None`. Neither names a file, and the link's `download` attribute does not
-reach the listener: the name is the response's `Content-Disposition` one, else `download` with the type's extension.
+compressed, and the core holds a file to a declared size. A `data:` URL is decoded there. It names no file, and the
+link's `download` attribute does not reach the listener: the name is the response's `Content-Disposition` one, else
+`download` with the type's extension.
+
+Only the page holds the bytes of a `blob:` URL. Once the app listens to downloads, a script that runs before the
+page's own (`WebPageFiles.SCRIPT`, through `WebStartScript`) keeps the `Blob` behind each URL the page makes, and the
+clicked link's `download`. As the page revokes a URL its `Blob` goes, 10 seconds later if a link with it was clicked.
+The offer is `Page`, with that name and the blob's size, and the transfer thread reads the blob in parts of 512 KiB
+through `evaluateJavascript`, so the page gets no bridge to the app. It reads the object, not the URL: a page's `Content-Security-Policy` can refuse to fetch
+`blob:`, and pages revoke the URL right after the click. A download the page leaves before its end fails. A blob made
+in a frame or a worker, or before the app listened, and every blob of a WebView without start scripts (before Android
+9, or an old WebView package) is offered as `None`.
+
 `StartDownload` is answered once the staging file exists; a running download's `CancelDownload` once its writer
 stopped. A transfer still reports its stop after its web view went (the cancel's answer, else `DownloadEnd` failed
 with `ERR_NSH_DOWNLOAD_TEARDOWN`), so the staging is cleaned. Commands reach `WebBox.downloadRequest` as Mounter's
@@ -277,6 +288,15 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   GPUI's `PinchEvent` (`touchpad_pinch`; its Linux deltas change the absolute scale), the web Safari's `gesturestart` /
   `gesturechange` / `gestureend` (`nsh.js` `pinchEvent`). Windows and the other browsers report a touchpad pinch as
   Ctrl + wheel, which `onWheel` hears, so they raise no `onPinch`.
+- **`onMouseDown`** (any element): a mouse button went down over it or a view inside it (the DOM's `mousedown`), with
+  `onMouseUp`'s payload: `button` names the pressed one and `pressedButton` is the same (`MouseEvent::pressed`; Rust
+  `.on_mouse_down`). It comes before the `onPressDown`, `onContextMenu` or back navigation of the same press, inside out,
+  on the platforms that report `onMouseUp`. The views that heard it hear that button's `onMouseUp` wherever it is
+  released, outside them and the window too, and when the system takes the mouse (`WM_CAPTURECHANGED`, `GrabBroken`,
+  `pointercancel`, a menu tracking the mouse), where it was last: `nsh_core::input::MouseDownTracker`, `nsh.js`'s
+  `buttonDown` / `mouseUp`. A view removed meanwhile hears nothing. Until a view listens, a press costs one flag
+  test and no hit test; then the primary button's is told by `down`, of the view it found for the press. A press that
+  moves or resizes the window is the window's and is not reported.
 - **`onMouseUp`** (any element): a mouse button was released over it or a view inside it (the DOM's `mouseup`):
   `button` names it (`"left"`, `"right"`, `"middle"`, `"back"`, `"forward"`), with `position`, `pagePosition` and
   `modifiers` (`EventPayload::Mouse`, `MouseEvent`; Rust `.on_mouse_up`). The primary button's release also
@@ -284,9 +304,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   the view under the pointer, as a move does, and every listener hears it; iOS and Android never report it (an iPad
   or Android mouse included). On macOS a Control-click's release is the secondary button's (`"right"`), as its press
   is; a right click's release
-  is what completes it, so an app that waits for it can open its menu without a timer or a press guess. Only a release
-  over the view (or a view inside it) is reported: the event has no pointer capture, so a release after the pointer
-  leaves the view or the window is not heard. The headless
+  is what completes it, so an app that waits for it can open its menu without a timer or a press guess. A release
+  elsewhere is heard only by a view whose `onMouseDown` heard that button's press. The headless
   driver's `rightClick` and the desktop test agents (Linux's included) release the secondary button too.
 - **`onAuxClick`** (host views; the DOM's `auxclick`): a non-primary mouse button was pressed and released within the
   10-point Euclidean `PRESS_SLOP` without an existing action taking either transition (`EventKind::AuxClick`,
@@ -1170,7 +1189,10 @@ and hides its size from the page's scripts. So it gets `visible`. In every other
 makes it a box in a browser too, and stays, with `hidden` for what the user could scroll. The
 script looks at the page's own styles when its body appears, before that is drawn, again once the
 document is parsed, and when its style sheets have loaded. In a page without scripts on Windows
-the host runs it again on `DOMContentLoaded` and once the page has loaded.
+the host runs it again on `DOMContentLoaded` and once the page has loaded. WebKitGTK shows a page
+from the history as the user left it, without running its document scripts again. So once
+`scrollable` has changed, the Linux host runs the script in each page it commits that has not
+heard of the change.
 
 The script holds the page in two ways, since the page can undo either. The rules are in a constructed
 style sheet, which works while the page loads and which no content security policy refuses, as it can

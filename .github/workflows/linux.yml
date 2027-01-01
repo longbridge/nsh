@@ -185,6 +185,7 @@ jobs:
 
       # Opt-in Action-interface tests use an independent AT client, not GTK signals.
       # dev also executes the hosted editor/wrapper input regression.
+      # dev compiles only with an engine for the app's JS: js is QuickJS.
       - name: Test AT-SPI activation and input
         env:
           GTK_A11Y: atspi
@@ -192,30 +193,33 @@ jobs:
           GSK_RENDERER: cairo
           RUST_TEST_THREADS: "1"
         run: |
-          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib access::tests::activation_ -- --nocapture
-          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib access::tests::atspi_activation_ -- --ignored --nocapture
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev,js --lib access::tests::activation_ -- --nocapture
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev,js --lib access::tests::atspi_activation_ -- --ignored --nocapture
           # A press on a text view under a view with `can-focus` off focuses
           # it (the storage test's note is typed into this way).
-          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib input::tests::a_press_focuses -- --nocapture
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev,js --lib input::tests::a_press_focuses -- --nocapture
           # Two global Alt+Right shortcuts run in order, not round robin as
           # mnemonics (#7329).
-          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib keymap::tests::alt_shortcuts -- --nocapture
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev,js --lib keymap::tests::alt_shortcuts -- --nocapture
           # A window shown with a panel's token asks the compositor for no
           # other (#8015; starts a headless sway of its own), and a newer
           # press drops the token.
-          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib -- --include-ignored --nocapture window::tests::a_token_is_the_only_activation_on_wayland window::tests::a_newer_press_drops_the_activation_token
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev,js --lib -- --include-ignored --nocapture window::tests::a_token_is_the_only_activation_on_wayland window::tests::a_newer_press_drops_the_activation_token
           # A window hidden after it was minimized once shows restored (#8647).
-          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib window::tests::a_window_hidden_after_minimizing -- --ignored --nocapture
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev,js --lib window::tests::a_window_hidden_after_minimizing -- --ignored --nocapture
+          # The agent that takes an `nsh test`'s steps in the app compiles
+          # with dev only: the tests above leave its own out.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev,js --lib agent::tests:: -- --nocapture
           # The host exits at the end of a test, not three seconds later when
           # `nsh test` ends it.
-          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib app::tests::a_tests_quit -- --nocapture
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev,js --lib app::tests::a_tests_quit -- --nocapture
           # An open overlay's popup the compositor took down shows again with
           # the window's focus.
-          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_the_compositor -- --nocapture
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev,js --lib popup::tests::a_popup_the_compositor -- --nocapture
           # An overlay or menu opened while its window is in sway's
           # scratchpad blocks nothing and shows with the window. Ubuntu
           # 24.04's sway 1.9 places these popups; 1.10 and later do not.
-          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_opened -- --ignored --nocapture
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev,js --lib popup::tests::a_popup_opened -- --ignored --nocapture
 
       # The tests above linked it already, for the ones that run it
       # (`crates/nsh-cli/tests`): with other packages or none of the tests'

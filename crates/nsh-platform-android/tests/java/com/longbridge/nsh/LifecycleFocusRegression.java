@@ -15,7 +15,8 @@ import java.util.function.BooleanSupplier;
 /**
  * `lifecycle()` follows the app's window focus on a resumed activity: inactive while the notification shade has the
  * focus, active again once it closes, and active throughout an alert or a menu of the app's own, whose windows take
- * the focus from the activity's.
+ * the focus from the activity's. A view without an activity, in a window that never takes the focus (a custom
+ * keyboard's), follows that window: active while it shows, in the background while it is hidden.
  */
 public final class LifecycleFocusRegression extends Instrumentation {
     private static final int DIALOG = 7;
@@ -82,7 +83,10 @@ public final class LifecycleFocusRegression extends Instrumentation {
             require(host.resumed, "the activity was paused: the shade is to leave it resumed");
             shell("cmd statusbar collapse");
             awaitLifecycle("the notification shade closed", 0);
-            result.putString("stream", "LifecycleFocusRegression: PASS (own alert and menu, notification shade)\n");
+
+            settle();
+            withoutActivity();
+            result.putString("stream", "LifecycleFocusRegression: PASS (own alert and menu, notification shade, no activity)\n");
         } catch (Throwable error) {
             result.putString("stream", "LifecycleFocusRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -97,15 +101,55 @@ public final class LifecycleFocusRegression extends Instrumentation {
         finish(status, result);
     }
 
+    /** A view as a service makes it, its context no activity, in a window that takes no focus. */
+    private void withoutActivity() throws Exception {
+        AtomicReference<NshView> made = new AtomicReference<>();
+        onMain(() -> {
+            NshView view = new NshView(getTargetContext());
+            android.view.WindowManager.LayoutParams params = new android.view.WindowManager.LayoutParams(
+                    200, 200, android.view.WindowManager.LayoutParams.TYPE_APPLICATION,
+                    android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, android.graphics.PixelFormat.OPAQUE);
+            view.setVisibility(android.view.View.GONE);
+            host.getWindowManager().addView(view, params);
+            made.set(view);
+        });
+        NshView view = made.get();
+        try {
+            settle();
+            expect(view, "added hidden", 2);
+            onMain(() -> view.setVisibility(android.view.View.VISIBLE));
+            awaitLifecycle(view, "first shown", 0);
+            // A keyboard is used while another app has the focus, as the shade has here.
+            require(getUiAutomation().performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS),
+                    "the notification shade did not open");
+            awaitLifecycle("the activity's view under the shade", 1);
+            settle();
+            expect(view, "shown without an activity or the focus", 0);
+            onMain(() -> view.setVisibility(android.view.View.GONE));
+            awaitLifecycle(view, "its window hidden", 2);
+            onMain(() -> require(view.stopped(), "its videos went on in a hidden window"));
+            onMain(() -> view.setVisibility(android.view.View.VISIBLE));
+            awaitLifecycle(view, "its window shown again", 0);
+            onMain(() -> require(!view.stopped(), "its videos stayed stopped in a shown window"));
+            shell("cmd statusbar collapse");
+            awaitLifecycle("the shade closed over both", 0);
+        } finally {
+            onMain(() -> {
+                host.getWindowManager().removeViewImmediate(view);
+                view.destroy();
+            });
+        }
+    }
+
     /** The view's `lifecycle()` (0 active, 1 inactive, 2 background), as it publishes it. */
-    private int lifecycle() throws Exception {
+    private int lifecycle(NshView view) throws Exception {
         java.lang.reflect.Field field = NshView.class.getDeclaredField("lifecycle");
         field.setAccessible(true);
         AtomicInteger value = new AtomicInteger();
         AtomicReference<Exception> failure = new AtomicReference<>();
         runOnMainSync(() -> {
             try {
-                value.set(field.getInt(host.view));
+                value.set(field.getInt(view));
             } catch (Exception e) {
                 failure.set(e);
             }
@@ -115,15 +159,23 @@ public final class LifecycleFocusRegression extends Instrumentation {
     }
 
     private void expect(String what, int want) throws Exception {
-        int got = lifecycle();
+        expect(host.view, what, want);
+    }
+
+    private void expect(NshView view, String what, int want) throws Exception {
+        int got = lifecycle(view);
         require(got == want, what + ": lifecycle " + got + ", expected " + want);
     }
 
     private void awaitLifecycle(String what, int want) throws Exception {
+        awaitLifecycle(host.view, what, want);
+    }
+
+    private void awaitLifecycle(NshView view, String what, int want) throws Exception {
         long deadline = SystemClock.uptimeMillis() + 10000;
-        while (lifecycle() != want) {
+        while (lifecycle(view) != want) {
             if (SystemClock.uptimeMillis() > deadline) {
-                throw new AssertionError(what + ": lifecycle " + lifecycle() + ", expected " + want);
+                throw new AssertionError(what + ": lifecycle " + lifecycle(view) + ", expected " + want);
             }
             Thread.sleep(50);
         }
