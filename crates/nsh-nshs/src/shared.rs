@@ -115,7 +115,7 @@ pub(crate) struct Shared {
     pub(crate) animations: animation::Animations,
     /// The native components' props bound to animated values, by element.
     pub(crate) bound_props: HashMap<(NodeId, String), nsh_core::animation::NodeId>,
-    /// The elements whose `captureKeys` names keys.
+    /// The elements whose `captureKeys` named keys.
     pub(crate) key_captures: std::collections::HashSet<NodeId>,
     /// `keymap`'s bindings and action keymap (`runtime/keymap.ts`).
     pub(crate) keymap: keymap::Keymap,

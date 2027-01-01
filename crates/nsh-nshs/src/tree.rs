@@ -320,7 +320,7 @@ pub(crate) fn decode_host_prop<V: HostInput>(
         }
         // Keys that are named no longer are given back. (A view starts with
         // none captured.)
-        Some(None) if name == "captureKeys" && s.key_captures.remove(&id) => {
+        Some(None) if name == "captureKeys" && s.key_captures.contains(&id) => {
             let prop = Prop::KeyCapture(nsh_core::KeyCapture::None);
             s.ops.push(Op::SetProp { id, prop });
         }
