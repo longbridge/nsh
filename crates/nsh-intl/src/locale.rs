@@ -14,7 +14,7 @@
 //! `percentBefore`, `currencyGroup`, `currencyDecimal`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits; and in `dates` the `calendar` (Gregorian),
-//! `buddhistEra`, `dateTimeAt`, `short`, `shortMinute` and the names' `monthsNarrow`,
+//! `buddhistEra`, `dateTimeAt`, `short`, `shortMinute`, `padDay`, `padMonth`, `shortDayMonth`, `noPadYear2digit` and the names' `monthsNarrow`,
 //! `monthsAlone` and `monthsStanding`, which only some languages have,
 //! as is `compactLongOne` in `numbers`.
 //!
@@ -265,6 +265,20 @@ pub struct Dates {
     /// (Persian `۴:۰۵`).
     #[serde(default)]
     pub short_minute: bool,
+    /// A numeric date writes its day in two digits (`05/03/2026`).
+    #[serde(default)]
+    pub pad_day: bool,
+    /// A numeric date writes its month in two digits (Polish `5.03.2026`).
+    #[serde(default)]
+    pub pad_month: bool,
+    /// A day and a month without a year have no such zeros (Australian
+    /// `5/3` beside `05/03/2026`).
+    #[serde(default)]
+    pub short_day_month: bool,
+    /// Nor has a date with a two-digit year and no weekday (Australian
+    /// `5/3/26`).
+    #[serde(default)]
+    pub no_pad_year_2digit: bool,
     pub am: String,
     pub pm: String,
     /// The day period before the time (`오후 3:04`).
@@ -543,6 +557,19 @@ impl Languages {
                 .chain(regions)
                 .find_map(|at| {
                     let region = value.get("regions").and_then(|r| r.get(at.as_str()));
+                    // A region with nothing but dates of its own: the rest was
+                    // read with the language.
+                    let fields = region.and_then(Value::as_object);
+                    if !at.is_empty()
+                        && fields.is_some_and(|r| r.len() == 1 && r.contains_key("dates"))
+                        && ["unitRegions", "currencyRegions"]
+                            .iter()
+                            .all(|k| value.get(k).is_none_or(|r| r.get(at.as_str()).is_none()))
+                    {
+                        let mut dates = value.get("dates").cloned().unwrap_or(Value::Null);
+                        overlay(&mut dates, region.and_then(|r| r.get("dates")));
+                        return Dates::deserialize(dates).err().map(|e| (at, e));
+                    }
                     let listed = [systems(Some(&value)), systems(region)]
                         .into_iter()
                         .collect::<Result<Vec<_>, _>>();
@@ -813,17 +840,32 @@ fn read(
         format!("{lang}-{region}")
     };
     let dates = Dates::deserialize(merged("dates"))?;
-    let lists = Lists::deserialize(data.get("lists").cloned().unwrap_or(Value::Null))?;
-    let relative = Relative::deserialize(data.get("relative").cloned().unwrap_or(Value::Null))?;
+    let lists = Lists::deserialize(data.get("lists").unwrap_or(&Value::Null))?;
+    let relative = Relative::deserialize(data.get("relative").unwrap_or(&Value::Null))?;
     Ok((numbers, dates, lists, relative))
 }
 
 /// The region whose data `region` of `lang` is written with: Spanish in the
-/// regions that write both `1,234.5` and `3:04 p. m.` as `419`, their
-/// parent in CLDR (`parentLocales`); any other as itself.
+/// regions that write both `1,234.5` and `3:04 p. m.` as `419`, and English
+/// in those with zeros in a numeric date (`05/03/2026`) as `001`, both
+/// above them in CLDR (`parentLocales`); any other as itself. CLDR has no
+/// English for Brazil, Korea or Mexico: browsers write `en` there, without
+/// the zeros.
 fn region_data<'a>(lang: &str, region: &'a str) -> &'a str {
     match (lang, region) {
         ("es", "CU" | "DO" | "GT" | "HN" | "NI" | "PA" | "PE" | "PR" | "SV") => "419",
+        (
+            "en",
+            "150" | "AE" | "AG" | "AI" | "AT" | "BB" | "BM" | "BS" | "BW" | "BZ" | "CC" | "CH"
+            | "CK" | "CM" | "CX" | "CY" | "CZ" | "DE" | "DG" | "DK" | "DM" | "EE" | "ER" | "ES"
+            | "FI" | "FJ" | "FK" | "FM" | "FR" | "GB" | "GD" | "GE" | "GG" | "GH" | "GI" | "GM"
+            | "GS" | "GY" | "HU" | "ID" | "IL" | "IM" | "IO" | "IT" | "JE" | "JM" | "KE" | "KI"
+            | "KN" | "KY" | "LC" | "LR" | "LS" | "LT" | "LV" | "MG" | "MO" | "MS" | "MT" | "MU"
+            | "MV" | "MW" | "MY" | "NA" | "NF" | "NG" | "NL" | "NO" | "NR" | "NU" | "PG" | "PK"
+            | "PL" | "PN" | "PT" | "PW" | "RO" | "RW" | "SB" | "SC" | "SD" | "SE" | "SH" | "SI"
+            | "SK" | "SL" | "SS" | "SX" | "SZ" | "TC" | "TK" | "TO" | "TT" | "TV" | "TZ" | "UA"
+            | "UG" | "VC" | "VG" | "VU" | "WS" | "ZM",
+        ) => "001",
         _ => region,
     }
 }
@@ -832,15 +874,14 @@ fn region_data<'a>(lang: &str, region: &'a str) -> &'a str {
 /// `unitRegions` holds for the region, by display and unit. Data without
 /// `units` takes English's.
 fn units(data: &Value, region: &str) -> Result<Units, serde_json::Error> {
-    let mut value = data
-        .get("units")
-        .unwrap_or_else(|| &english()["units"])
-        .clone();
-    if let Some(over) = data.get("unitRegions").and_then(|r| r.get(region)) {
-        for display in ["long", "short", "narrow"] {
-            if let Some(table) = value.get_mut(display) {
-                overlay(table, over.get(display));
-            }
+    let value = data.get("units").unwrap_or_else(|| &english()["units"]);
+    let Some(over) = data.get("unitRegions").and_then(|r| r.get(region)) else {
+        return Units::deserialize(value);
+    };
+    let mut value = value.clone();
+    for display in ["long", "short", "narrow"] {
+        if let Some(table) = value.get_mut(display) {
+            overlay(table, over.get(display));
         }
     }
     Units::deserialize(value)
@@ -1315,6 +1356,31 @@ mod tests {
         );
         languages.add(map);
         assert!(!languages.supported("xx"));
+    }
+
+    #[test]
+    fn a_region_with_only_dates_is_read_when_the_language_is_added() {
+        let supported = |fields: Value| {
+            let mut languages = Languages::default();
+            let mut data = english().clone();
+            overlay(&mut data, Some(&fields));
+            languages.add(serde_json::Map::from_iter([("xx".to_owned(), data)]));
+            languages.supported("xx")
+        };
+        let dates = serde_json::json!({ "dates": { "padDay": true } });
+        assert!(supported(serde_json::json!({ "regions": { "YY": dates } })));
+        for fields in [
+            serde_json::json!({ "regions": { "YY": { "dates": { "padDay": "yes" } } } }),
+            serde_json::json!({ "regions": { "YY": { "dates": {}, "numbers": { "group": 1 } } } }),
+            serde_json::json!({ "regions": { "YY": dates }, "currencyRegions": { "YY": { "USD": 1 } } }),
+            serde_json::json!({ "regions": { "YY": dates }, "unitRegions": { "YY": { "long": { "day": 1 } } } }),
+            // The language itself, whose region is empty.
+            serde_json::json!({
+                "regions": { "": dates }, "currencyRegions": {}, "unitRegions": {}, "numbers": {}
+            }),
+        ] {
+            assert!(!supported(fields.clone()), "{fields}");
+        }
     }
 
     #[test]

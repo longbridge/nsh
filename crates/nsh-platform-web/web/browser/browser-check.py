@@ -289,6 +289,11 @@ spread(input,()=>({testID:name,style:{width:200,height:30},get value(){return va
 onChange:e=>{heard.update(n=>n+1);change(value,e.value);}}));append(root,input);};
 register('code',(value,typed)=>value.set(typed.replace(/[^0-9]/g,'')));
 register('draft',()=>{});
+const chosen=signal(undefined);window.choose=text=>chosen.set(text);
+const initial=(name,bind)=>{const input=element('input');prop(input,'testID',name);prop(input,'style',{width:200,height:30});
+bind(input);append(root,input);};
+initial('initial',input=>{bindProp(input,'value',()=>chosen());prop(input,'defaultValue','first');});
+initial('initial-spread',input=>spread(input,{get value(){return chosen();},defaultValue:'first'}));
 const query=signal('');
 append(root,Command({testID:'search',items:[],searchStyle:{width:200,height:30},get query(){return query();},
 onQueryChange:e=>{heard.update(n=>n+1);query.set(e.query.replace(/[^0-9]/g,''));}}));
@@ -679,6 +684,15 @@ async def check_rejected_typing(page):
     field = lambda name: page.locator(f"[data-testid={name}] input")
     await field("later").wait_for()
     cdp = await page.context.new_cdp_session(page)
+    # Read as undefined, a `value` leaves the input its `defaultValue` until the app first gives one.
+    initial = {"initial": [], "initial-spread": []}
+    for text in [None, "'given'", "undefined"]:
+        if text:
+            await page.evaluate(f"document.querySelector('iframe').contentWindow.choose({text})")
+            await page.evaluate("new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))")
+        for name, values in initial.items():
+            values.append(await field(name).input_value())
+    assert initial == {name: ["first", "given", ""] for name in initial}, initial
     seen, heard = {}, 0
 
     async def shown(name):

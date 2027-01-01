@@ -4,6 +4,10 @@
 //! border), in a view that fills the input's ([`InputPad`]): a click
 //! anywhere in the input, its padding too, edits at the nearest point.
 //!
+//! [`InputEditor`] builds the native control on the first configuration
+//! or on earlier use. A later change of kind transfers the live value
+//! through the usual editor swap in [`config`].
+//!
 //! The view draws the decoration (background, border, corners) from the
 //! core's style like any other view, so the editors draw only text: they
 //! are borderless, without a background or focus ring, with the config's
@@ -20,7 +24,11 @@
 //! layer transform so AppKit's geometry matches the drawn editor. Rounded
 //! clips from intervening ancestors are copied into the pad's coordinates
 //! for drawing and picking. Placement and clips follow scrolling and zoom
-//! without ending the edit ([`sync`]).
+//! without ending the edit ([`sync`]). During a scale animation an idle
+//! lifted editor can follow on its layer. Its native geometry catches up
+//! on the last sample or before AppKit interacts with it. Automatic
+//! focus on a still-empty plain field can use this path until the first
+//! interaction. Typing, composition and native geometry queries end it.
 //!
 //! The fields are subclasses ([`define_field!`]) only to hear what AppKit
 //! tells a field's delegate's delegate: AppKit edits a field with the
@@ -110,6 +118,34 @@ use crate::{
     view::{NshView, ns_rect},
 };
 
+/// The first configuration determines whether AppKit needs a field,
+/// a secure field or a text view. A command that needs the editor first
+/// gets the default field, just as an unconfigured input always has.
+struct InputEditor {
+    mtm: MainThreadMarker,
+    current: OnceCell<RefCell<Editor>>,
+    // The native delegate properties are weak.
+    delegate: Retained<InputDelegate>,
+}
+
+impl InputEditor {
+    fn first(&self, multiline: bool, secure: bool) -> &RefCell<Editor> {
+        self.current.get_or_init(|| {
+            RefCell::new(new_editor(
+                self.mtm,
+                self.delegate.ivars(),
+                &self.delegate,
+                multiline,
+                secure,
+            ))
+        })
+    }
+
+    fn borrow(&self) -> std::cell::Ref<'_, Editor> {
+        self.first(false, false).borrow()
+    }
+}
+
 /// The view that edits.
 #[derive(Clone)]
 enum Editor {
@@ -124,6 +160,9 @@ enum Editor {
         view: Retained<NSTextView>,
         /// Retained because `NSTextView.textStorage` is an assign property.
         storage: Retained<NSTextStorage>,
+        /// A multiline hint sits below the text view. A field uses its
+        /// cell's own placeholder and needs no other view.
+        placeholder: Retained<NSTextField>,
     },
 }
 
@@ -385,7 +424,10 @@ struct Lift {
     host: objc2::rc::Weak<NSView>,
     /// The child the pad is raised above (its transformed ancestor).
     anchor: objc2::rc::Weak<NSView>,
+    /// The last box committed to AppKit.
     rect: Bounds<Points>,
+    /// A native tracking loop needs live geometry until this motion ends.
+    precise: bool,
     alpha: f32,
 }
 
@@ -399,24 +441,28 @@ enum InsertionScroll {
 
 /// The native side of an input view ([`crate::view::ViewState::input`]).
 pub(crate) struct InputState {
-    editor: RefCell<Editor>,
+    editor: InputEditor,
     /// Retains a manager when available for cleanup after editor detachment.
     undo_manager: RefCell<Option<Retained<NSUndoManager>>>,
-    /// Hears the editors (their `delegate` is weak).
-    delegate: Retained<InputDelegate>,
     /// Fills the view and holds the editor ([`InputPad`]).
     pad: Retained<NSView>,
-    /// A text view's placeholder, under it while its text is empty.
-    placeholder: Retained<NSTextField>,
     config: RefCell<InputConfig>,
     /// A configuration was applied (auto focus happens on the first).
     configured: Cell<bool>,
+    /// The run loop and the first frame share one auto focus request.
+    auto_focus_pending: Cell<bool>,
+    /// An empty, non-secure line took automatic focus and has had no
+    /// editing or geometry request since. The field editor stays live.
+    untouched_focus: Cell<bool>,
     /// Content box; the whole view until the core sends one.
     content: Cell<Option<Bounds<Points>>>,
     /// Where the pad is hosted while the transforms above the input cannot
     /// show an AppKit view where it is ([`lifted`]); `None` while it is
     /// hosted on the input's own view.
     lift: RefCell<Option<Lift>>,
+    /// Where the layer shows the lifted pad, while its NSView stays put.
+    visual: Cell<Option<Bounds<Points>>>,
+    placing: Cell<bool>,
     /// Clips copied from the ancestors the lifted pad left behind.
     clips: RefCell<Vec<PadClip>>,
     /// Its view was deleted; it may still animate out ([`sync`]).
@@ -503,7 +549,11 @@ impl Ctx {
     fn get(&self) -> Option<(Rc<Surface>, NshView, Rc<InputState>)> {
         let view: Retained<NSView> = self.view.load()?;
         let view = NshView::from_ns(&view)?;
-        Some((self.surface.upgrade()?, view, self.input.upgrade()?))
+        let input = self.input.upgrade()?;
+        // AppKit can call the delegate from the editor's initializer,
+        // before there is an editor whose contents it can report.
+        input.editor.current.get()?;
+        Some((self.surface.upgrade()?, view, input))
     }
 
     /// The input's text draws without font smoothing
@@ -544,6 +594,12 @@ impl Ctx {
         }
     }
 
+    fn commit_geometry(&self) {
+        if let Some(input) = self.input.upgrade() {
+            input.commit_geometry();
+        }
+    }
+
     /// A text view's text scrolled, or its size or the viewport's changed.
     fn scrolled(&self) {
         self.shows_anew();
@@ -556,14 +612,7 @@ impl Ctx {
     /// text overflows, then reports where it is.
     fn resized(&self) {
         if let Some((surface, view, input)) = self.get() {
-            if let Editor::Area {
-                scroller,
-                view: text,
-                ..
-            } = &*input.editor.borrow()
-            {
-                fit_elasticity(scroller, text);
-            }
+            input.fit_scrolling();
             report_scroll(&surface, &view, &input);
         }
     }
@@ -908,6 +957,7 @@ impl Ctx {
         }
         if !focused {
             // Leaving the input ends its composition.
+            input.untouched_focus.set(false);
             input.editing.set(false);
             self.compose(&input, None);
             // AppKit copies the field editor's text back as a plain string;
@@ -1043,7 +1093,10 @@ impl Ctx {
         if !accepts_submit {
             return false;
         }
-        let Ok(editor) = input.editor.try_borrow() else {
+        let Some(cell) = input.editor.current.get() else {
+            return false;
+        };
+        let Ok(editor) = cell.try_borrow() else {
             return false;
         };
         if !editor.focused() {
@@ -1153,6 +1206,9 @@ impl Ctx {
         let Some(input) = self.user_edit() else {
             return true;
         };
+        if input.untouched_focus.get() {
+            input.commit_geometry();
+        }
         let Some(replacement) = replacement else {
             // Attribute changes only.
             return true;
@@ -1828,6 +1884,17 @@ macro_rules! define_field {
                     }
                 }
 
+                #[unsafe(method(accessibilityFrame))]
+                fn accessibility_frame(&self) -> NSRect {
+                    crate::access::on_main(|| {
+                        if let Some(cx) = self.ivars().get() {
+                            cx.commit_geometry();
+                        }
+                        // SAFETY: Keep AppKit's own field insets.
+                        unsafe { msg_send![super(self), accessibilityFrame] }
+                    })
+                }
+
                 // A combo box's field is the combo box, as WebKit's is: the
                 // element VoiceOver is on while the list is open, named and
                 // expanded as the input, its selected child the input's
@@ -1950,6 +2017,7 @@ macro_rules! define_field {
                     // focus: a step, reported (if it stays) with the focus.
                     let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
                     if let Some(input) = &input {
+                        input.commit_geometry();
                         input.focusing.set(true);
                     }
                     if let Some(window) = self.window() {
@@ -2443,6 +2511,21 @@ define_text_view!(
     unsafe impl NSObjectProtocol for TextArea {}
 
     impl TextArea {
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            // SAFETY: Let TextKit lay out this viewport first. A frame
+            // notification can arrive with the old layout invalidated.
+            let _: () = unsafe { msg_send![super(self), layout] };
+            if let Some(input) = self.ivars().get().and_then(|cx| cx.input.upgrade())
+                && input.fit_scrolling()
+                && input.config.borrow().report_scroll
+            {
+                // A bar following the input may have received the old
+                // document height in that frame notification.
+                input.cx.scrolled();
+            }
+        }
+
         /// Scope the deferral to AppKit's insertion. A scroll requested by
         /// navigation or selection outside this call still takes effect at once.
         #[unsafe(method(insertText:replacementRange:))]
@@ -2556,6 +2639,9 @@ define_text_view!(
 
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
+            if let Some(cx) = self.ivars().get() {
+                cx.commit_geometry();
+            }
             if let Some(window) = self.window() {
                 crate::popup::focus_enters(&window);
             }
@@ -2801,6 +2887,9 @@ define_text_view!(
         #[unsafe(method(accessibilityFrame))]
         fn accessibility_frame(&self) -> NSRect {
             crate::access::on_main(|| {
+                if let Some(cx) = self.ivars().get() {
+                    cx.commit_geometry();
+                }
                 match self.sink_text().and_then(|text| text.frame()) {
                     Some(frame) => frame,
                     // SAFETY: NSTextView's own frame.
@@ -2812,6 +2901,9 @@ define_text_view!(
         #[unsafe(method(accessibilityFrameForRange:))]
         fn accessibility_frame_for_range(&self, range: NSRange) -> NSRect {
             crate::access::on_main(|| {
+                if let Some(cx) = self.ivars().get() {
+                    cx.commit_geometry();
+                }
                 match self.sink_text() {
                     Some(text) => text
                         .frame_for(range.location, range.length)
@@ -3289,8 +3381,31 @@ define_text_view!(
             }
         }
 
+        // Input services may query screen coordinates before sending a key
+        // or marked text. Let AppKit do its conversion on current geometry.
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        fn first_rect(&self, range: NSRange, actual: *mut NSRange) -> NSRect {
+            if let Some(cx) = field_ctx(self) {
+                cx.commit_geometry();
+            }
+            // SAFETY: Forward the range and caller's optional out pointer.
+            unsafe { msg_send![super(self), firstRectForCharacterRange: range, actualRange: actual] }
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index(&self, point: NSPoint) -> usize {
+            if let Some(cx) = field_ctx(self) {
+                cx.commit_geometry();
+            }
+            // SAFETY: NSTextInputClient's method with the original screen point.
+            unsafe { msg_send![super(self), characterIndexForPoint: point] }
+        }
+
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            if let Some(cx) = field_ctx(self) {
+                cx.commit_geometry();
+            }
             crate::navigation::with_key_event(event, || {
                 // SAFETY: NSTextView's own method.
                 let _: () = unsafe { msg_send![super(self), keyDown: event] };
@@ -3316,6 +3431,9 @@ define_text_view!(
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(&self, string: &AnyObject, selected: NSRange, replacement: NSRange) {
             let input = field_ctx(self).and_then(|cx| cx.input.upgrade());
+            if let Some(input) = &input {
+                input.commit_geometry();
+            }
             set_marked(input.as_deref(), || {
                 let marked = marked_for_input(self, string);
                 let string = marked.as_deref().map_or(string, |s| s.as_ref());
@@ -3508,6 +3626,17 @@ macro_rules! define_field_cell {
                         }
                     }
                     text
+                }
+
+                #[unsafe(method(accessibilityFrame))]
+                fn accessibility_frame(&self) -> NSRect {
+                    crate::access::on_main(|| {
+                        if let Some(cx) = cell_ctx(self) {
+                            cx.commit_geometry();
+                        }
+                        // SAFETY: The cell's own accessibility frame.
+                        unsafe { msg_send![super(self), accessibilityFrame] }
+                    })
                 }
 
                 // The field's cell is the element accessibility clients
@@ -4279,6 +4408,9 @@ define_class!(
         /// A text view's clip view scrolled.
         #[unsafe(method(clipBoundsChanged:))]
         fn clip_bounds_changed(&self, _notification: &NSNotification) {
+            if self.ivars().input.upgrade().is_some_and(|i| i.placing.get()) {
+                return;
+            }
             self.ivars().caret_moved();
             self.ivars().scrolled();
         }
@@ -4587,7 +4719,9 @@ impl InputState {
                     editor.setNeedsDisplay(true);
                 }
             }
-            Editor::Area { view, .. } => {
+            Editor::Area {
+                view, placeholder, ..
+            } => {
                 // The fragments' views, which the text view's display
                 // leaves as they are.
                 if let Some(manager) = view.textLayoutManager()
@@ -4595,17 +4729,17 @@ impl InputState {
                 {
                     manager.invalidateRenderingAttributesForTextRange(&content.documentRange());
                 }
-                NSView::setNeedsDisplay(&self.placeholder, true);
+                NSView::setNeedsDisplay(placeholder, true);
             }
         }
     }
 
     fn update_placeholder(&self) {
         let editor = self.editor.borrow();
-        let shown = matches!(&*editor, Editor::Area { .. })
-            && !self.config.borrow().placeholder.is_empty()
-            && editor.is_empty();
-        self.placeholder.setHidden(!shown);
+        if let Editor::Area { placeholder, .. } = &*editor {
+            let shown = !self.config.borrow().placeholder.is_empty() && editor.is_empty();
+            placeholder.setHidden(!shown);
+        }
     }
 
     /// Applies a deferred field placeholder update once the editor is no
@@ -4685,6 +4819,9 @@ impl InputState {
     fn apply_value(&self, text: &str, count: u32) {
         if count < self.count.get() || self.editor.borrow().text() == text {
             return;
+        }
+        if self.untouched_focus.get() {
+            self.commit_geometry();
         }
         self.replace_text(text);
     }
@@ -4800,10 +4937,28 @@ impl InputState {
             .is_some_and(|(surface, view, _)| crate::navigation::is_covered(&surface, &view))
     }
 
+    /// Focus synchronously, including input method activation. Before a
+    /// user interacts, the empty editor and its caret can be composited
+    /// together at a stable backing scale during a lifted scale animation.
+    fn focus_initial(&self) {
+        let newly_focused = !self.focused.get();
+        self.focus_editor(false);
+        let untouched = newly_focused
+            && self.focused.get()
+            && !self.pressing.get()
+            && self.count.get() == 0
+            && matches!(&*self.editor.borrow(), Editor::Line { field, secure: false }
+                if field.currentEditor().is_some_and(|editor| editor.string().length() == 0))
+            && self.composition.borrow().is_none()
+            && !self.marking.get();
+        self.untouched_focus.set(untouched);
+    }
+
     /// Focuses the editor (`focus()`, `autoFocus`, a mounted focus),
     /// keeping a selection that is pending, passed in (`keep`) or made by
     /// `selectTextOnFocus` rather than putting the caret at the end.
     fn focus_editor(&self, keep: bool) {
+        self.commit_geometry();
         let keep = keep
             || self.pending_selection.get().is_some()
             || self.config.borrow().select_text_on_focus;
@@ -4826,6 +4981,9 @@ impl InputState {
     /// tracking ends: a plain click that focused the input selects its text;
     /// a drag, a double click or a Shift-click keeps what the user selected.
     fn track_press<R>(&self, event: &NSEvent, f: impl FnOnce() -> R) -> R {
+        if self.untouched_focus.get() {
+            self.commit_geometry();
+        }
         if self.pressing.replace(true) {
             // An editor passing the press on brings it back here.
             return f();
@@ -4871,25 +5029,22 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         let delegate = InputDelegate::alloc(mtm).set_ivars(cx.clone());
         // SAFETY: NSObject's initializer.
         let delegate: Retained<InputDelegate> = unsafe { msg_send![super(delegate), init] };
-        // SAFETY: NSTextField's label constructor, on a subclass of it.
-        let placeholder: Retained<NSTextField> =
-            unsafe { msg_send![PlaceholderLabel::class(), labelWithString: &*NSString::new()] };
-        placeholder.setHidden(true);
-        placeholder.setSelectable(false);
-        if let Some(cell) = placeholder.cell() {
-            cell.setWraps(true);
-            cell.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-        }
         InputState {
-            editor: RefCell::new(new_editor(mtm, &cx, &delegate, false, false)),
+            editor: InputEditor {
+                mtm,
+                current: OnceCell::new(),
+                delegate,
+            },
             undo_manager: RefCell::new(None),
-            delegate,
             pad: InputPad::create(mtm, view, cx.clone()),
-            placeholder,
             config: RefCell::new(InputConfig::default()),
             configured: Cell::new(false),
+            auto_focus_pending: Cell::new(false),
+            untouched_focus: Cell::new(false),
             content: Cell::new(None),
             lift: RefCell::new(None),
+            visual: Cell::new(None),
+            placing: Cell::new(false),
             clips: RefCell::new(Vec::new()),
             deleted: Cell::new(false),
             count: Cell::new(0),
@@ -5008,14 +5163,8 @@ fn text_scroll_room(text: &NSTextView) -> Option<(CGFloat, CGFloat)> {
 /// silently switching it to TextKit 1. Only a view already without a
 /// TextKit 2 manager takes the TextKit 1 query.
 fn text_layout_height(text: &NSTextView) -> CGFloat {
-    // SAFETY: TextKit 2's manager and usage bounds, when the view uses it
-    // (nil otherwise), on the main thread.
-    let manager2: Option<Retained<AnyObject>> = unsafe { msg_send![text, textLayoutManager] };
-    if let Some(manager) = manager2 {
-        // SAFETY: the manager's own usage bounds.
-        let used: NSRect = unsafe { msg_send![&manager, usageBoundsForTextContainer] };
-        let inset = text.textContainerInset().height;
-        return used.size.height + inset * 2.0;
+    if let Some(height) = usage_height(text) {
+        return height;
     }
     // SAFETY: TextKit 1 objects when the view has them; reaching them here
     // cannot downgrade the view, which already has no TextKit 2 manager.
@@ -5030,6 +5179,12 @@ fn text_layout_height(text: &NSTextView) -> CGFloat {
         }
     }
     text.frame().size.height
+}
+
+/// TextKit 2's current layout estimate, without laying out a document.
+fn usage_height(text: &NSTextView) -> Option<CGFloat> {
+    let used = text.textLayoutManager()?.usageBoundsForTextContainer();
+    Some(used.size.height + 2.0 * text.textContainerInset().height)
 }
 
 fn text_scrolls(text: &NSTextView, dy: CGFloat) -> bool {
@@ -5059,7 +5214,6 @@ fn new_editor(
         let scroller = scroller.into_super();
         scroller.setBorderType(NSBorderType::NoBorder);
         scroller.setDrawsBackground(false);
-        scroller.setHasVerticalScroller(true);
         scroller.setHasHorizontalScroller(false);
         scroller.setAutohidesScrollers(true);
         let size = scroller.contentSize();
@@ -5131,10 +5285,20 @@ fn new_editor(
                     );
             }
         }
+        // SAFETY: NSTextField's label constructor, on a subclass of it.
+        let placeholder: Retained<NSTextField> =
+            unsafe { msg_send![PlaceholderLabel::class(), labelWithString: &*NSString::new()] };
+        placeholder.setHidden(true);
+        placeholder.setSelectable(false);
+        if let Some(cell) = placeholder.cell() {
+            cell.setWraps(true);
+            cell.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+        }
         Editor::Area {
             scroller,
             view,
             storage,
+            placeholder,
         }
     } else {
         let field = if secure {
@@ -5164,7 +5328,9 @@ fn new_editor(
 impl Drop for InputState {
     fn drop(&mut self) {
         let fallback = self.undo_manager.get_mut().clone();
-        self.editor.get_mut().clear_undo(fallback.as_ref());
+        if let Some(cell) = self.editor.current.get_mut() {
+            cell.get_mut().clear_undo(fallback.as_ref());
+        }
         // A pad hosted above the transforms around its input would outlive
         // it there.
         if let Some(lift) = self.lift.get_mut().take()
@@ -5241,11 +5407,23 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         return;
     };
     let smoothing = input.config.borrow().style.font_smoothing != config.style.font_smoothing;
-    let swap = match &*input.editor.borrow() {
+    let first_special = (config.multiline || config.secure) && input.editor.current.get().is_none();
+    let cell = input.editor.first(config.multiline, config.secure);
+    if first_special {
+        // The former default field would transfer an empty string here.
+        // Keep its initial selection and caret notifications without a
+        // redundant TextKit edit or a second layout.
+        input.cx.selection_changed();
+        input.cx.caret_later();
+    }
+    let swap = match &*cell.borrow() {
         Editor::Line { secure, .. } => config.multiline || *secure != config.secure,
         Editor::Area { .. } => !config.multiline,
     };
     if swap {
+        if input.untouched_focus.get() {
+            input.commit_geometry();
+        }
         let old = input.editor.borrow().clone();
         let text = old.text();
         input.clear_undo(&old);
@@ -5254,17 +5432,17 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             input.cx.unfocus();
         }
         old.host().removeFromSuperview();
-        if let Editor::Area { .. } = old {
-            input.placeholder.removeFromSuperview();
+        if let Editor::Area { placeholder, .. } = old {
+            placeholder.removeFromSuperview();
         }
         let editor = new_editor(
             surface.mtm,
             &input.cx,
-            &input.delegate,
+            &input.editor.delegate,
             config.multiline,
             config.secure,
         );
-        *input.editor.borrow_mut() = editor.clone();
+        *cell.borrow_mut() = editor;
         input.replace_text(&text);
         *input.config.borrow_mut() = config.clone();
         place(view, &input);
@@ -5273,7 +5451,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         }
     }
 
-    let editor = input.editor.borrow().clone();
+    let editor = cell.borrow().clone();
     let font = crate::text::ns_font(&config.style);
     let color = ns_color(input.anim_color.get().unwrap_or(config.style.color));
     let align = alignment(config);
@@ -5333,9 +5511,10 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             apply_field_text(field, &color, input_kern(&config.style), config.locale);
         }
         Editor::Area {
-            scroller,
             view: text,
             storage,
+            placeholder: label,
+            ..
         } => {
             let line = LineBox::in_view(text, &font, config.style.line_height.0 as CGFloat);
             let style = paragraph(line, align, direction);
@@ -5344,11 +5523,8 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             if input.undo_manager.borrow().is_some()
                 && text.defaultParagraphStyle().as_deref() != Some(&*style)
             {
-                storage.setDelegate(Some(ProtocolObject::from_ref(&*input.delegate)));
+                storage.setDelegate(Some(ProtocolObject::from_ref(&*input.editor.delegate)));
             }
-            // A built-in bar of the app's takes the indicator's place; the
-            // text still scrolls with the wheel, the keys and the caret.
-            scroller.setHasVerticalScroller(config.scrollbar_visible);
             text.setFont(Some(&font));
             text.setTextColor(Some(&color));
             text.setAlignment(align);
@@ -5362,7 +5538,6 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             input.pending_locale.set(!applied);
             // The space above the first line and below the last.
             text.setTextContainerInset(CGSize::new(0.0, line.inset));
-            let label = &input.placeholder;
             let placeholder_color = placeholder_color(config);
             label.setFont(Some(&font));
             label.setTextColor(Some(&placeholder_color));
@@ -5379,6 +5554,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         }
     }
     *input.config.borrow_mut() = config.clone();
+    input.fit_scrolling();
     if smoothing {
         input.redraw_glyphs();
     }
@@ -5416,23 +5592,80 @@ pub(crate) fn deleted(view: &NshView) {
     if let Some(surface) = input.cx.surface.upgrade() {
         surface.recall_inputs();
     }
-    let editor = input.editor.borrow().clone();
-    input.clear_undo(&editor);
+    input.auto_focus_pending.set(false);
+    if let Some(cell) = input.editor.current.get() {
+        let editor = cell.borrow().clone();
+        input.clear_undo(&editor);
+    }
 }
 
-/// A multiline input's text bounces at its ends only while it is taller than
-/// its viewport. AppKit's vertical scroll views bounce whatever their content,
-/// so a text that fits, as a field growing with its text always does, would
-/// still move with every swipe over it, while a browser's text area that fits
-/// does not move.
-fn fit_elasticity(scroller: &NSScrollView, text: &NSTextView) {
-    let elasticity = if text.frame().size.height > scroller.contentSize().height {
-        NSScrollElasticity::Automatic
-    } else {
-        NSScrollElasticity::None
-    };
-    if scroller.verticalScrollElasticity() != elasticity {
+impl InputState {
+    /// Updates the indicator and bounce, returning whether overflow changed.
+    /// At a fractional scale AppKit can align the document and the clip
+    /// to different backing pixels, even when the lines fit exactly.
+    fn fit_scrolling(&self) -> bool {
+        // TextKit can ask for layout while the first text view is being
+        // built. A query must not initialize a second editor in its place.
+        let Some(editor) = self.editor.current.get() else {
+            return false;
+        };
+        let Editor::Area {
+            scroller,
+            view: text,
+            storage,
+            ..
+        } = &*editor.borrow()
+        else {
+            return false;
+        };
+        let doc_h = text.frame().size.height;
+        let view_h = scroller.contentSize().height;
+        let excess = doc_h - view_h;
+        let mut overflow = excess > 0.0;
+        if overflow {
+            // Only query TextKit 2's usage bounds when the document height is
+            // within backing-pixel rounding slack of the viewport height. A
+            // clearly overflowing document (e.g. scrolling a long multiline
+            // input) avoids calling `usageBoundsForTextContainer` on every layout.
+            let slack = if self.lift.borrow().is_some() {
+                let pad_h = self.pad.frame().size.height;
+                let nat_h = self.pad.bounds().size.height;
+                if pad_h > 0.0 && nat_h > 0.0 {
+                    (2.0 * nat_h / pad_h).max(2.0)
+                } else {
+                    2.0
+                }
+            } else {
+                2.0
+            };
+            if excess <= slack
+                && let Some(height) = usage_height(text)
+            {
+                // While TextKit invalidates its fragments only the insets
+                // remain. Keep the last decision until TextArea::layout.
+                if height <= 2.0 * text.textContainerInset().height && storage.length() > 0 {
+                    return false;
+                }
+                // The borderless scroll view's bounds are the logical page.
+                overflow = height > scroller.bounds().size.height;
+            }
+        }
+        // With a fractional clip origin AppKit can flash even an autohiding
+        // scroller when the document and viewport have equal heights.
+        let show = self.config.borrow().scrollbar_visible && overflow;
+        if scroller.hasVerticalScroller() != show {
+            scroller.setHasVerticalScroller(show);
+        }
+        let elasticity = if overflow {
+            NSScrollElasticity::Automatic
+        } else {
+            NSScrollElasticity::None
+        };
+        if scroller.verticalScrollElasticity() == elasticity {
+            return false;
+        }
         scroller.setVerticalScrollElasticity(elasticity);
+        true
     }
 }
 
@@ -5457,7 +5690,12 @@ fn report_scroll(surface: &Surface, view: &NshView, input: &InputState) {
     let bounds = clip.bounds();
     let width = bounds.size.width as f32;
     let page = bounds.size.height as f32;
-    let height = (text.frame().size.height as f32).max(page);
+    // A built-in bar of the app's follows the same overflow decision.
+    let height = if scroller.verticalScrollElasticity() == NSScrollElasticity::None {
+        page
+    } else {
+        (text.frame().size.height as f32).max(page)
+    };
     let id = view.state().id;
     surface.control(|c| {
         c.input_scroll(
@@ -5938,9 +6176,7 @@ fn placeholder(
     }
 }
 
-/// A new window can contain the input before its first frame is ready
-/// and the window is ordered front (`autoFocus`).
-fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
+fn auto_focus_fallback(surface: &Rc<Surface>, input: &Rc<InputState>) {
     let weak = Rc::downgrade(input);
     let mut frames = 0;
     surface.add_draw_callback(move |surface, _| {
@@ -5948,18 +6184,64 @@ fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
         let Some(input) = weak.upgrade() else {
             return false;
         };
+        if !input.auto_focus_pending.get() {
+            return false;
+        }
         let Some(window) = input.editor.borrow().responder().window() else {
             // Not on screen yet; an input never shown stops trying.
+            input.auto_focus_pending.set(frames < 120);
             return frames < 120;
         };
         if crate::window::awaiting_first_frame(surface, &window) {
             return true;
         }
+        input.auto_focus_pending.set(false);
         if !input.covered() {
-            input.focus_editor(false);
+            input.focus_initial();
         }
         false
     });
+}
+
+fn finish_auto_focus(cx: &Ctx) {
+    let Some((surface, _, input)) = cx.get() else {
+        return;
+    };
+    if !input.auto_focus_pending.get() {
+        return;
+    }
+    let ready = !surface.applying_batch()
+        && input
+            .editor
+            .borrow()
+            .responder()
+            .window()
+            .is_some_and(|window| {
+                window.isKeyWindow()
+                    && window.isVisible()
+                    && !crate::window::awaiting_first_frame(&surface, &window)
+            })
+        && !input.pad.isHiddenOrHasHiddenAncestor()
+        && !input.covered();
+    if ready {
+        input.auto_focus_pending.set(false);
+        surface.measure(true, || input.focus_initial());
+    } else {
+        auto_focus_fallback(&surface, &input);
+    }
+}
+
+/// A key window can start editing as soon as the batch has mounted the
+/// input. AppKit activates the input method synchronously, so waiting for
+/// the next display frame would put that work on the animation's first tick.
+fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
+    input.auto_focus_pending.set(true);
+    if surface.testing() {
+        auto_focus_fallback(surface, input);
+        return;
+    }
+    let cx = input.cx.clone();
+    crate::surface::after_batch(move || finish_auto_focus(&cx));
 }
 
 /// The input view's frame changed (`crate::view::NshView::place`): places
@@ -5977,6 +6259,12 @@ pub(crate) fn resized(view: &NshView) {
 /// inputs, not down the tree to them: what stands beside them and around
 /// them can be thousands of views (#9078).
 pub(crate) fn sync(surface: &Rc<Surface>) {
+    sync_frame(surface, false);
+}
+
+/// `sampling` marks intermediate samples of the bound animation graph.
+/// Style and entrance transitions carry their own per-view state.
+pub(crate) fn sync_frame(surface: &Rc<Surface>, sampling: bool) {
     #[cfg(test)]
     surface.input_syncs.set(surface.input_syncs.get() + 1);
     let forgotten = FORGOTTEN.with(|q| std::mem::take(&mut *q.borrow_mut()));
@@ -6027,7 +6315,7 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
         }
         let bounds = bounds_of(view.state().frame);
         let content = input.content.get().unwrap_or(bounds);
-        let around = surroundings(&view, bounds, content);
+        let around = surroundings(&view, bounds, content, sampling);
         set_hidden(&input, around.hidden);
         if !around.hidden {
             place_pad(&view, &input, bounds, around.lifted);
@@ -6088,7 +6376,12 @@ struct Surroundings {
     lifted: Option<Lifted>,
 }
 
-fn surroundings(view: &NshView, bounds: Bounds<Points>, content: Bounds<Points>) -> Surroundings {
+fn surroundings(
+    view: &NshView,
+    bounds: Bounds<Points>,
+    content: Bounds<Points>,
+    sampling: bool,
+) -> Surroundings {
     let empty = |r: Bounds<Points>| r.size.width.0 <= 0.0 || r.size.height.0 <= 0.0;
     if empty(bounds) || empty(content) {
         return Surroundings {
@@ -6105,22 +6398,31 @@ fn surroundings(view: &NshView, bounds: Bounds<Points>, content: Bounds<Points>)
     let mut hidden = false;
     let mut host = None;
     let mut anchor = None;
+    let mut moving = false;
     let mut at = Some(view.clone());
     while let Some(v) = at {
-        if v.state().style().hidden {
-            hidden = true;
-        }
+        let s = v.state();
+        hidden |= s.style().hidden;
+        let parent = v.parent_view();
         // A transform that is the identity now (an animated one at rest,
         // such as a field's shake) moves nothing: AppKit's geometry is
         // right and the pad stays home, without the per-frame lift.
-        if v.state().transform().is_some_and(|m| m != Matrix::IDENTITY) {
-            host = v.parent_view();
+        if s.transform().is_some_and(|m| m != Matrix::IDENTITY) {
+            moving |= s.live.as_ref().is_some_and(|l| {
+                l.extra().is_some_and(|e| e.scale != 1.0)
+                    || l.style_target()
+                        .is_some_and(|target| target.transform != s.style().transform)
+            }) || (sampling
+                && s.anim
+                    .as_ref()
+                    .is_some_and(|a| a.transform.iter().any(Option::is_some)));
+            host = parent.clone();
             anchor = Some(v.clone());
         }
-        at = v.parent_view();
+        at = parent;
     }
     let lifted = match (host, anchor) {
-        (Some(host), Some(anchor)) => lifted(view, host, anchor),
+        (Some(host), Some(anchor)) => lifted(view, host, anchor, moving),
         _ => None,
     };
     Surroundings { hidden, lifted }
@@ -6180,7 +6482,7 @@ pub(crate) fn left(view: &NshView) {
 fn place(view: &NshView, input: &InputState) {
     let bounds = bounds_of(view.state().frame);
     let content = input.content.get().unwrap_or(bounds);
-    let around = surroundings(view, bounds, content);
+    let around = surroundings(view, bounds, content, false);
     set_hidden(input, around.hidden);
     // Only zero area skips hosting (a `display: none` subtree lays its
     // views out at a zero frame). A view that only hides keeps its editor
@@ -6246,7 +6548,12 @@ fn place(view: &NshView, input: &InputState) {
                 },
             );
         }
-        Editor::Area { scroller, view, .. } => {
+        Editor::Area {
+            scroller,
+            view,
+            placeholder,
+            ..
+        } => {
             // The placeholder goes first: hosted views stack in order. A
             // label insets its text as a field does; it starts where the
             // editor's first line of text does.
@@ -6258,7 +6565,7 @@ fn place(view: &NshView, input: &InputState) {
                     content.size.height - top,
                 ),
             };
-            host(&input.placeholder, label);
+            host(placeholder, label);
             let before = scroller.frame().size;
             host(scroller, content);
             if scroller.frame().size != before && editor.focused() {
@@ -6371,6 +6678,7 @@ fn reveal_caret_later(view: &NSTextView) {
 
 /// A pad's place above the transforms around its input ([`lifted`]).
 struct Lifted {
+    moving: bool,
     host: NshView,
     /// The transformed ancestor the pad is raised directly above.
     anchor: NshView,
@@ -6402,7 +6710,7 @@ struct PadClip {
 /// AppKit geometry that already carries the scale: text rasterizes at the
 /// scale it shows at, the field editor and the caret follow, and presses
 /// land where they show. Siblings stacked over that view stay over the pad.
-fn lifted(view: &NshView, host: NshView, anchor: NshView) -> Option<Lifted> {
+fn lifted(view: &NshView, host: NshView, anchor: NshView, moving: bool) -> Option<Lifted> {
     let mut alpha = 1.0;
     let mut at = Some(view.clone());
     loop {
@@ -6464,16 +6772,19 @@ fn lifted(view: &NshView, host: NshView, anchor: NshView) -> Option<Lifted> {
                 return None;
             }
             let cw = c[2][2];
+            // Cancel the common scale at layout precision. Tiny differences
+            // from dividing out the same scale would rebuild identical masks.
+            let local = |value: f64| f64::from(value as f32);
             clips.push(PadClip {
                 size: s.frame.size,
                 radii: s.style().radii().fit(s.frame.size),
                 transform: CGAffineTransform {
-                    a: c[0][0] / cw / sx,
-                    b: c[0][1] / cw / sy,
-                    c: c[1][0] / cw / sx,
-                    d: c[1][1] / cw / sy,
-                    tx: (c[2][0] / cw - x) / sx,
-                    ty: (c[2][1] / cw - y) / sy,
+                    a: local(c[0][0] / cw / sx),
+                    b: local(c[0][1] / cw / sy),
+                    c: local(c[1][0] / cw / sx),
+                    d: local(c[1][1] / cw / sy),
+                    tx: local((c[2][0] / cw - x) / sx),
+                    ty: local((c[2][1] / cw - y) / sy),
                 },
             });
         }
@@ -6481,6 +6792,7 @@ fn lifted(view: &NshView, host: NshView, anchor: NshView) -> Option<Lifted> {
         at = v.parent_view();
     }
     Some(Lifted {
+        moving,
         host,
         anchor,
         rect: Bounds {
@@ -6570,27 +6882,129 @@ fn map_of(view: &NshView, host: &NshView) -> Option<[[f64; 3]; 3]> {
                 ],
             );
         }
-        let frame = at.view_frame();
-        total = mul(
-            &total,
-            &[
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [frame.origin.x, frame.origin.y, 1.0],
-            ],
-        );
+        let origin = at.view_frame().origin;
         let parent = at.parent_view()?;
-        // A child's frame is in its parent's container; a scroll view's
-        // offset and zoom put the container in the parent's space.
+        // Translate by the frame, then apply the parent container's
+        // zoom and scroll offset. Preserve the projective coordinate.
         let (offset, zoom) = crate::input::container_offset(&parent);
-        let (z, ox, oy) = (zoom as f64, offset.0 as f64, offset.1 as f64);
-        total = mul(
-            &total,
-            &[[z, 0.0, 0.0], [0.0, z, 0.0], [-ox * z, -oy * z, 1.0]],
-        );
+        let z = zoom as f64;
+        let dx = -(offset.0 as f64) * z;
+        let dy = -(offset.1 as f64) * z;
+        for [x, y, w] in &mut total {
+            *x = (*x + *w * origin.x) * z + *w * dx;
+            *y = (*y + *w * origin.y) * z + *w * dy;
+        }
         at = parent;
     }
     Some(total)
+}
+
+/// Pick against the box on screen, even while AppKit still has the last
+/// committed frame. The native host keeps that frame for its own layout.
+pub(crate) fn visual_rect(pad: &NSView) -> Option<Bounds<Points>> {
+    let input = pad.downcast_ref::<InputPad>()?.ivars().cx.input.upgrade()?;
+    input.visual.get()
+}
+
+/// Called after NSH picked the editor but before AppKit converts the event.
+pub(crate) fn commit_pad(pad: &NSView) {
+    if let Some(pad) = pad.downcast_ref::<InputPad>() {
+        pad.ivars().cx.commit_geometry();
+    }
+}
+
+impl InputState {
+    /// Moving the layer's contents also moves the clip copied onto the pad.
+    /// Its outer shape has zero bounds and position, so it takes the same
+    /// map about the origin as the sublayers take about the anchor.
+    fn show_rect(
+        &self,
+        layer: &CALayer,
+        from: Bounds<Points>,
+        to: Bounds<Points>,
+        bounds: Bounds<Points>,
+    ) {
+        let (w, h) = (from.size.width.0 as f64, from.size.height.0 as f64);
+        let mut t = crate::view::IDENTITY;
+        t.m11 = to.size.width.0 as f64 / w;
+        t.m22 = to.size.height.0 as f64 / h;
+        let dx = f64::from(to.origin.x.0 - from.origin.x.0) / w;
+        let dy = f64::from(to.origin.y.0 - from.origin.y.0) / h;
+        t.m41 = dx * bounds.size.width.0 as f64;
+        t.m42 = dy * bounds.size.height.0 as f64;
+        if let Some(mask) = layer.mask() {
+            mask.setTransform(t);
+        }
+        let anchor = layer.anchorPoint();
+        t.m41 += (t.m11 - 1.) * anchor.x * bounds.size.width.0 as f64;
+        t.m42 += (t.m22 - 1.) * anchor.y * bounds.size.height.0 as f64;
+        layer.setSublayerTransform(t);
+        self.visual.set(Some(to));
+    }
+
+    fn clear_visual(&self) {
+        if self.visual.take().is_some()
+            && let Some(layer) = self.pad.layer()
+        {
+            layer.setSublayerTransform(crate::view::IDENTITY);
+            if let Some(mask) = layer.mask() {
+                mask.setTransform(crate::view::IDENTITY);
+            }
+        }
+    }
+
+    fn commit_geometry(&self) {
+        // A key or a query may precede the first changed animation sample.
+        // Do not enter layer-only motion later in that editing session.
+        self.untouched_focus.set(false);
+        let Some(rect) = self.visual.get() else {
+            return;
+        };
+        let host = {
+            let mut lift = self.lift.borrow_mut();
+            let Some(lift) = lift.as_mut() else { return };
+            lift.precise = true;
+            lift.rect = rect;
+            lift.host.load().and_then(|v| NshView::from_ns(&v))
+        };
+        crate::surface::quiet(|| {
+            self.clear_visual();
+            if let Some(host) = host {
+                let bounds = self.pad.bounds();
+                self.keep_scroll(|| {
+                    host.place_raised(&self.pad, rect);
+                    self.pad.setBounds(bounds);
+                });
+            }
+        });
+    }
+
+    /// A scale change can align the clip's origin to a different backing
+    /// pixel. Repeating this with the last aligned origin as input drifts
+    /// by whole lines. Only undo changes synchronous with the placement.
+    fn keep_scroll(&self, place: impl FnOnce()) {
+        let clip = match &*self.editor.borrow() {
+            Editor::Area { scroller, .. }
+                if scroller.verticalScrollElasticity() != NSScrollElasticity::None =>
+            {
+                // SAFETY: The scroll view's content is an NSClipView.
+                let clip: Retained<NSView> = unsafe { msg_send![&**scroller, contentView] };
+                Some(clip)
+            }
+            _ => None,
+        };
+        let Some(clip) = clip else { return place() };
+        let before = clip.bounds();
+        self.placing.set(true);
+        place();
+        let after = clip.bounds();
+        if after.size == before.size && after.origin != before.origin {
+            // SAFETY: The clip belongs to this editor, and its viewport
+            // still has the same size in the text's coordinate system.
+            let _: () = unsafe { msg_send![&clip, scrollToPoint: before.origin] };
+        }
+        self.placing.set(false);
+    }
 }
 
 /// Places the pad itself: over the input's view, or above the transforms
@@ -6631,7 +7045,7 @@ fn place_pad(
             _ => false,
         }
     };
-    // Removing the pad ends the field editor's session, which commits an
+    // Detaching the pad can end the field editor's session and commit an
     // input method's marked text: a composition keeps its host until it
     // ends, and a later sync moves the pad (a shake that starts while
     // composing shows the field moving without its text for its run). The
@@ -6642,6 +7056,7 @@ fn place_pad(
         if editor.focused() && editor.marked_text().is_some() {
             return;
         }
+        input.clear_visual();
     }
     clip_pad(input, clips);
     // The pad's bounds are the input view's space, so its editor and
@@ -6651,34 +7066,79 @@ fn place_pad(
     // placement too.
     let fit_bounds = || {
         let size = input.pad.bounds().size;
-        if size.width != bounds.size.width.0 as CGFloat
-            || size.height != bounds.size.height.0 as CGFloat
-        {
+        // AppKit converts from the scaled frame. Compare at the precision
+        // of the original layout, or roundoff alone keeps retiling a scroll view.
+        if size.width as f32 != bounds.size.width.0 || size.height as f32 != bounds.size.height.0 {
             input
                 .pad
                 .setBounds(ns_rect(0.0, 0.0, bounds.size.width.0, bounds.size.height.0));
         }
     };
+    // Rehosting can change focus synchronously. Apply the same rule
+    // when choosing a backing size and when the layer is in its new home.
+    let can_scale_contents = |focused: bool| {
+        (!focused || input.untouched_focus.get()) && !input.focusing.get() && !input.pressing.get()
+    };
     fit_bounds();
     if same {
         if let Some(lifted) = &target {
-            let mut current = input.lift.borrow_mut();
-            if let Some(current) = current.as_mut() {
-                // Its anchor can move without the pad, within the window.
-                let beside = crate::view::superview(&input.pad).is_some_and(|s| {
-                    crate::view::superview(lifted.anchor.ns())
-                        .is_some_and(|a| std::ptr::eq::<NSView>(&*a, &*s))
-                });
-                if current.rect != rect || !beside {
-                    host.set_raised(&input.pad, rect, lifted.anchor.ns());
-                    current.rect = rect;
-                    input.cx.shows_anew();
-                }
-                if (current.alpha - alpha).abs() > 1e-4 {
-                    input.pad.setAlphaValue(alpha as CGFloat);
+            // Its anchor can move without the pad, within the window.
+            let beside = crate::view::superview(&input.pad).is_some_and(|s| {
+                crate::view::superview(lifted.anchor.ns())
+                    .is_some_and(|a| std::ptr::eq::<NSView>(&*a, &*s))
+            });
+            // Drop the borrow before calling AppKit, which can ask about
+            // focus or accessibility synchronously.
+            let (from, precise, fade) = {
+                let mut lift = input.lift.borrow_mut();
+                let Some(current) = lift.as_mut() else { return };
+                current.precise &= lifted.moving;
+                // A small final step still reaches zero or one. Compare
+                // at the same precision as the inherited opacity.
+                let fade = current.alpha != alpha;
+                if fade {
                     current.alpha = alpha;
-                    input.cx.shows_anew();
                 }
+                (current.rect, current.precise, fade)
+            };
+            // Stay on the layer path while already scaling or when the size
+            // diverges from native `from`; fall back to native `place_raised`
+            // when `lifted.moving` ends, `precise` is true, or for pure
+            // translation that never scaled.
+            let previous = input.visual.get().unwrap_or(from);
+            if lifted.moving
+                && !precise
+                && beside
+                && can_scale_contents(input.focused.get())
+                && (input.visual.get().is_some() || from.size != rect.size)
+                && from.size.width.0 > 0.
+                && from.size.height.0 > 0.
+                && let Some(layer) = input.pad.layer()
+            {
+                if previous != rect {
+                    input.show_rect(&layer, from, rect, bounds);
+                }
+            } else {
+                input.clear_visual();
+                if from != rect || !beside {
+                    if let Some(current) = input.lift.borrow_mut().as_mut() {
+                        current.rect = rect;
+                    }
+                    input.keep_scroll(|| {
+                        if beside {
+                            host.place_raised(&input.pad, rect);
+                        } else {
+                            host.set_raised(&input.pad, rect, lifted.anchor.ns());
+                        }
+                        fit_bounds();
+                    });
+                }
+            }
+            if fade {
+                input.pad.setAlphaValue(alpha as CGFloat);
+            }
+            if fade || previous != rect || !beside {
+                input.cx.shows_anew();
             }
         } else {
             let frame = input.pad.frame();
@@ -6705,22 +7165,66 @@ fn place_pad(
         (editor.focused(), editor.selection())
     };
     input.rehosting.set(true);
-    if let Some(old) = input.lift.borrow_mut().take()
+    let old = input.lift.borrow_mut().take();
+    // A scale that leaves the identity can move the pad above its
+    // anchor without changing the editor's backing size. Use the same
+    // presentation geometry as the following samples, starting here.
+    let mut native = rect;
+    if old.is_none()
+        && let Some(l) = &target
+        && l.moving
+        && bounds.size != rect.size
+        && bounds.size.width.0 > 0.0
+        && bounds.size.height.0 > 0.0
+        && can_scale_contents(focused)
+        && pad_is_home(view, &input.pad)
+        && input
+            .pad
+            .window()
+            .is_some_and(|w| Some(w) == l.anchor.ns().window())
+    {
+        native = Bounds::new(rect.origin, bounds.size);
+    }
+    if let Some(old) = old
         && let Some(old) = old.host.load().and_then(|v| NshView::from_ns(&v))
     {
-        old.remove_native(&input.pad);
+        // Within a window addSubview: can move the pad with the field
+        // editor still attached. Removing it first ends the edit and
+        // makes AppKit activate the input method again on the final frame.
+        let destination = target.as_ref().map_or(view, |l| &l.anchor);
+        if input.pad.window() == destination.ns().window() {
+            old.state_mut().untrack_native(&input.pad);
+        } else {
+            old.remove_native(&input.pad);
+        }
     }
-    match &target {
-        Some(l) => host.set_raised(&input.pad, rect, l.anchor.ns()),
-        None => host.set_native(&input.pad, rect),
-    }
-    fit_bounds();
+    input.keep_scroll(|| {
+        if let Some(l) = &target {
+            host.set_raised(&input.pad, native, l.anchor.ns());
+            if native != rect {
+                if let Some(layer) = input.pad.layer()
+                    && can_scale_contents(input.focused.get())
+                {
+                    input.show_rect(&layer, native, rect, bounds);
+                } else {
+                    // Moving between containers can change focus or
+                    // release a layer. Fall back to actual geometry.
+                    native = rect;
+                    host.place_raised(&input.pad, rect);
+                }
+            }
+        } else {
+            host.set_native(&input.pad, rect);
+        }
+        fit_bounds();
+    });
     input.cx.shows_anew();
     input.pad.setAlphaValue(alpha as CGFloat);
     *input.lift.borrow_mut() = target.map(|l| Lift {
+        precise: false,
         host: objc2::rc::Weak::new(l.host.ns()),
         anchor: objc2::rc::Weak::new(l.anchor.ns()),
-        rect: l.rect,
+        rect: native,
         alpha: l.alpha,
     });
     let editor = input.editor.borrow().clone();
@@ -7256,7 +7760,11 @@ fn catch_up(area: &TextArea) {
         && !input.asked.get()
         && !input.marking.get()
         && !input.applying.get()
-        && input.editor.try_borrow_mut().is_ok()
+        && input
+            .editor
+            .current
+            .get()
+            .is_none_or(|c| c.try_borrow_mut().is_ok())
     {
         input.asked.set(true);
         surface.catch_up();
@@ -7346,6 +7854,9 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
+    if input.untouched_focus.get() {
+        input.commit_geometry();
+    }
     let native = input.editor.borrow().clone();
     let Some(editor) = native.editing() else {
         if let Editor::Line { field, .. } = &native {
@@ -7387,6 +7898,9 @@ pub(crate) fn paste(view: &NshView) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
+    if input.untouched_focus.get() {
+        input.commit_geometry();
+    }
     let Some(editor) = input.editor.borrow().editing() else {
         return;
     };
@@ -7403,6 +7917,9 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
+    if input.untouched_focus.get() {
+        input.commit_geometry();
+    }
     let selected = input.editor.borrow().select(start, end);
     if !selected {
         // A field only has a selection while it is edited.
@@ -7418,6 +7935,9 @@ pub(crate) fn set_selection_at(view: &NshView, at: Point<Points>) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
+    if input.untouched_focus.get() {
+        input.commit_geometry();
+    }
     let Some(editor) = input.editor.borrow().editing() else {
         return;
     };
@@ -8127,6 +8647,69 @@ mod tests {
     }
 
     #[test]
+    fn layout_and_deletion_do_not_create_an_unconfigured_editor() {
+        let _guard = crate::test_appkit::lock();
+        let surface = Surface::detached_for_tests(
+            crate::test_appkit::marker(),
+            nsh_engine::Environment::default(),
+        );
+        let view = {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::Input,
+                },
+            );
+            mounter.views[&10].clone()
+        };
+        let input = view.state().input.clone().unwrap();
+        assert!(input.editor.current.get().is_none());
+        // A layout query during construction must not create a field.
+        assert!(!input.fit_scrolling());
+        assert!(input.editor.current.get().is_none());
+        deleted(&view);
+        assert!(input.editor.current.get().is_none());
+    }
+
+    #[test]
+    fn a_value_before_configuration_survives_the_first_editor_change() {
+        let _guard = crate::test_appkit::lock();
+        let surface = Surface::detached_for_tests(
+            crate::test_appkit::marker(),
+            nsh_engine::Environment::default(),
+        );
+        let view = {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Create {
+                    id: 42,
+                    kind: ViewKind::Input,
+                },
+            );
+            mounter.views[&42].clone()
+        };
+        let input = view.state().input.clone().unwrap();
+        assert!(!value(&view, "Before", 0));
+        assert!(matches!(
+            &*input.editor.borrow(),
+            Editor::Line { secure: false, .. }
+        ));
+        let options = InputConfig {
+            secure: true,
+            ..Default::default()
+        };
+        config(&surface, &view, &options);
+        assert!(matches!(
+            &*input.editor.borrow(),
+            Editor::Line { secure: true, .. }
+        ));
+        assert_eq!(input.editor.borrow().text(), "Before");
+    }
+
+    #[test]
     fn reparenting_input_keeps_in_tree_pad_visible_and_hides_lifted_pad() {
         use nsh_core::MountItem;
         use nsh_engine::Environment;
@@ -8209,6 +8792,7 @@ mod tests {
 
         // Simulate a lifted pad leaving its parent: it must still be hidden.
         *input.lift.borrow_mut() = Some(Lift {
+            precise: false,
             host: objc2::rc::Weak::from(parent_view.ns()),
             anchor: objc2::rc::Weak::from(input_view.ns()),
             rect: frame,
@@ -8223,6 +8807,139 @@ mod tests {
         assert!(
             input.pad.isHidden(),
             "lifted pad must hide when leaving its parent"
+        );
+    }
+
+    #[test]
+    fn auto_focus_defers_fallback_until_after_batch() {
+        let _guard = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
+        let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        let create = |id| {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Create {
+                    id,
+                    kind: ViewKind::Input,
+                },
+            );
+            mounter.views[&id].clone()
+        };
+        let options = InputConfig {
+            auto_focus: true,
+            ..Default::default()
+        };
+
+        let view = create(10);
+        let input = view.state().input.clone().unwrap();
+        config(&surface, &view, &options);
+        assert!(input.auto_focus_pending.get());
+        assert!(!surface.wants_frames());
+
+        deleted(&view);
+        assert!(!input.auto_focus_pending.get());
+        finish_auto_focus(&input.cx);
+        assert!(!surface.wants_frames());
+
+        let detached = create(11);
+        let detached_input = detached.state().input.clone().unwrap();
+        config(&surface, &detached, &options);
+        assert!(detached_input.auto_focus_pending.get());
+        assert!(!surface.wants_frames());
+
+        finish_auto_focus(&detached_input.cx);
+        assert!(detached_input.auto_focus_pending.get());
+        assert!(surface.wants_frames());
+    }
+
+    #[test]
+    fn lifted_returns_none_when_ancestor_cannot_target() {
+        use nsh_core::{MountItem, PointerEvents, TransformKind, ViewProps, ViewStyle};
+
+        let _guard = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
+        let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        let apply = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+        };
+        let frame = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(200.0), Points(40.0)),
+        );
+        let mut scaled_style = Box::<ViewStyle>::default();
+        scaled_style.transform.push(TransformKind::Scale, 0.9);
+        apply(&[
+            MountItem::Create {
+                id: 10,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 11,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 12,
+                kind: ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 11,
+                child: 12,
+                before: None,
+            },
+            MountItem::ViewStyle {
+                id: 11,
+                style: scaled_style.clone(),
+            },
+            MountItem::Frame { id: 10, frame },
+            MountItem::Frame { id: 11, frame },
+            MountItem::Frame { id: 12, frame },
+        ]);
+        let host = surface.mounter.borrow().views[&10].clone();
+        let anchor = surface.mounter.borrow().views[&11].clone();
+        let input_view = surface.mounter.borrow().views[&12].clone();
+        assert!(lifted(&input_view, host.clone(), anchor.clone(), true).is_some());
+
+        apply(&[MountItem::ViewProps {
+            id: 11,
+            props: Box::new(ViewProps {
+                pointer_events: PointerEvents::None,
+                ..Default::default()
+            }),
+        }]);
+        assert!(
+            lifted(&input_view, host.clone(), anchor.clone(), true).is_none(),
+            "pointerEvents: none must not lift"
+        );
+
+        apply(&[MountItem::ViewProps {
+            id: 11,
+            props: Box::default(),
+        }]);
+        assert!(lifted(&input_view, host.clone(), anchor.clone(), true).is_some());
+
+        let mut hidden_style = scaled_style;
+        hidden_style.hidden = true;
+        apply(&[MountItem::ViewStyle {
+            id: 11,
+            style: hidden_style,
+        }]);
+        assert!(
+            lifted(&input_view, host, anchor, true).is_none(),
+            "visibility: hidden must not lift"
         );
     }
 }

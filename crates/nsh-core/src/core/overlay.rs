@@ -795,7 +795,7 @@ impl<M: TextEngine> Core<M> {
         self.overlay_made(key, layout);
         self.sync_reclaim_self(key);
         self.sync_layout_style(key);
-        self.uncull_subtree(key);
+        self.uncull_subtree(key, false);
     }
 
     /// Overlay `key`, a view `position: fixed` made one, is a view again:

@@ -4,6 +4,7 @@
 //! hosts and runners built for it.
 
 mod android;
+mod apk_version;
 mod app_assets;
 mod app_extensions;
 mod apple;
@@ -1629,6 +1630,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
             version: args.version.clone(),
             build: args.build,
         });
+        rust_app::set_rust_app_features(package::read_config(&args.entry)?.features);
     }
     // The target whose hosts or runtime the command builds: an nshm the
     // app lists for other targets only (`"targets"`) is not linked. A
@@ -1996,7 +1998,16 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 asset_url: asset_url.as_deref(),
                 shared_runtime,
                 development: false,
-            })
+            })?;
+            // A web page loads them only when it needs them; a terminal's
+            // runner is no release runner.
+            if !matches!(
+                target,
+                package::PackageTarget::Web | package::PackageTarget::Tui
+            ) {
+                rust_app::rust_app_features().warn_unsettled();
+            }
+            Ok(())
         }
         Command::Run {
             app_args,

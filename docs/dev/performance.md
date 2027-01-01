@@ -18,6 +18,26 @@ its classes read (`odd:` on an odd place, `last:` at the end) is not restyled an
 baseline. Debug counter trace, one run each on `7d57ad1ee` and this revision, 872 → 701 µs per commit,
 both 50 ops, 50 mount items and 15 nodes.
 
+Terminal layout (`nsh-core` `terminal_layout.rs`, Linux x86-64, release without LTO, 16 codegen units,
+against `433395111`). Nine alternating pairs on one CPU. The terminal now walks icon layers and label groups
+once per query and asks each parent once for both edges. Grid placement reuses the track sizes for cumulative
+ends. With 2,000 items, `compute` took 492.6 → 446.8 µs for 20 columns and 560.7 → 440.9 µs for 200 columns.
+At depth 16 the icon case took 1,971 → 1.87 µs and the band reach case took 39,176 → 7.20 µs.
+
+Median `Core::commit` times on an 8×16 pt cell grid, resizing between 320 and 640 pt. Allocation counts
+(including reallocations) stayed the same on both builds.
+
+| Terminal screen | Mount, µs | Resize, µs | Allocations, mount / resize |
+| --- | ---: | ---: | ---: |
+| Four icon buttons and a text button | 37.79 → 34.27 | 8.66 → 6.93 | 101 / 16 |
+| Five fields and a submit button | 72.46 → 66.88 | 17.70 → 15.25 | 297 / 38 |
+| 3×2 cards | 63.27 → 60.28 | 18.81 → 17.05 | 294 / 54 |
+| Eight menu items | 99.08 → 83.89 | 32.17 → 25.69 | 451 / 92 |
+| Eight nested boxes | 89.75 → 61.21 | 29.65 → 19.33 | 188 / 46 |
+
+The debug counter trace (`nsh test examples/counter/App.tsx --trace`) took 622 → 605 µs per commit
+in one run per build, both with 50 ops, 50 mount items and 15 nodes. It uses the regular layout path.
+
 Reuse plain views in render props and `DataTable` custom cells (`nsh-js` `{animated,components,dom,host,reactive,touch}.rs`,
 2026-12-31, Mac mini arm64, a real window, release build, against `1800740c2`). A cell that returns a string writes into the
 text node it has (`dom::update_lone_text`). Slots of up to 64 plain views (`MAX_SLOT_NODES`) are tracked from their second

@@ -787,10 +787,7 @@ impl<M: TextEngine> Core<M> {
             // (`sync_overlays`).
             if parent_created
                 && !self.nodes[child as usize].is_overlay()
-                && !{
-                    let scope = self.cull_scope(parent);
-                    self.hold_back(scope, child)
-                }
+                && !self.hold_back_in(parent, child)
             {
                 // By the nodes' own ids (the ops may name an alias).
                 let id = self.nodes[child as usize].id;

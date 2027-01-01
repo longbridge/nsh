@@ -11,7 +11,9 @@
 // marker's widths move the label after it, which is how its script sees
 // them. The list's indicator (`indicatorClass`, `indicatorStyle`) is a bar
 // at the left of the column of tabs, inside margins of 2 along it, which
-// the core places on the selected tab (the view below the first tab).
+// the core places on the selected tab (the view below the first tab). A
+// press going down and ending (`onPressDown` / `onPressUp`, as the platform
+// reports them) is the app's own press feedback.
 import { Text, View, signal } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 
@@ -20,6 +22,8 @@ const marker = "mr-[8px] h-[20px] w-[20px] group-selected:w-[30px] group-disable
 function App() {
   const current = signal("overview");
   const presses = signal(0);
+  const downs = signal(0);
+  const ups = signal(0);
   const disabled = signal(true);
   const section = (value: string, label: string, locked = false) => (
     <Tab
@@ -34,6 +38,8 @@ function App() {
         presses.set(presses() + 1);
         current.set(value);
       }}
+      onPressDown={() => downs.set(downs() + 1)}
+      onPressUp={() => ups.set(ups() + 1)}
     >
       <View class={marker} />
       <Text>{label}</Text>
@@ -54,6 +60,7 @@ function App() {
       </Tabs>
       <Text>{`Showing: ${current()}`}</Text>
       <Text>{`Presses: ${presses()}`}</Text>
+      <Text>{`Downs: ${downs()}, ups: ${ups()}`}</Text>
       <View testID="enable" onPress={() => disabled.set(!disabled())} style={{ height: 20 }} />
     </View>
   );

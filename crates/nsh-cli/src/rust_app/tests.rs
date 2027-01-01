@@ -465,32 +465,36 @@ fn the_generated_windows_host_never_uses_the_test_harness_as_rustc() {
 /// script can supply the process manifest to the final link (#9283).
 #[cfg(all(windows, target_env = "msvc"))]
 #[test]
-fn the_generated_windows_host_keeps_the_apps_manifest_or_gets_nshs() {
+fn the_generated_windows_programs_keep_the_apps_manifest_or_get_nshs() {
     let default = include_str!("../windows.manifest");
     let custom = default.replace(
         "</windowsSettings>",
         r#"<activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage></windowsSettings>"#,
     );
-    for resource in [
-        Some((1000u16, 0u16)),
-        Some((1000, 1033)),
-        Some((1, 1033)),
-        Some((1, 0)),
-        None,
+    for (program, resource) in [
+        ("windows-host", Some((1000u16, 0u16))),
+        ("windows-host", Some((1000, 1033))),
+        ("windows-host", Some((1, 1033))),
+        ("windows-host", Some((1, 0))),
+        ("windows-host", None),
+        ("rust-windows", Some((1, 0))),
+        ("rust-windows", None),
     ] {
         let case = resource.map_or("default".to_owned(), |(id, lang)| format!("{id}-{lang}"));
+        let case = format!("{program}-{case}");
         let name = format!("manifest-{}-{case}", std::process::id());
         let dir = std::env::temp_dir().join(&name);
         let native = dir.join("native");
-        let app = app(&dir, &[(&name, native.clone())], None);
+        let root = (program == "rust-windows").then(bare_root);
+        let app = app(&dir, &[(&name, native.clone())], root);
         app.write_workspace().unwrap();
-        let host = app.workspace.join("windows-host");
+        let host = app.workspace.join(program);
         let cargo = host.join("Cargo.toml");
         let manifest = fs::read_to_string(&cargo).unwrap();
         let (package, _) = manifest.split_once("[dependencies]").unwrap();
         write(
             &app.workspace.join("Cargo.toml"),
-            "[workspace]\nresolver = \"3\"\nmembers = [\"windows-host\"]\n",
+            &format!("[workspace]\nresolver = \"3\"\nmembers = [{program:?}]\n"),
         )
         .unwrap();
         write(
@@ -542,7 +546,10 @@ pub fn probe() {
             )
             .unwrap();
         }
-        let exe = app.test_host(crate::runtime::Platform::Windows).unwrap();
+        let package = app.bin(program);
+        let exe = app
+            .build_profiled(&app.workspace, &package, None, false, None, &[], program)
+            .unwrap();
         let bytes = fs::read(&exe).unwrap();
         let has = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
         assert!(has("GetWindowSubclass"));
@@ -563,6 +570,73 @@ pub fn probe() {
         }
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// The root of a Rust app that sets nothing in `nsh.json`.
+fn bare_root() -> RootConfig {
+    RootConfig {
+        component: "App".into(),
+        theme: None,
+        appearance: None,
+        app_id: None,
+        status_bar: None,
+        url_schemes: Vec::new(),
+        links: None,
+        window: None,
+        application: None,
+        capabilities: None,
+        translations: None,
+        app_info: "{}".into(),
+    }
+}
+
+/// `nsh run` starts a Rust app's debug runner in place, so that build links
+/// the fallback manifest. A release build does not: `nsh package` embeds it.
+#[test]
+fn a_rust_apps_windows_runner_links_the_manifest_in_debug_builds_only() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-manifest-{}", std::process::id()));
+    let app = app(
+        &dir,
+        &[("app-native", dir.join("native"))],
+        Some(bare_root()),
+    );
+    app.write_workspace().unwrap();
+    let runner = app.workspace.join("rust-windows");
+    let res = runner.join("fallback.res");
+    assert_eq!(fs::read(&res).unwrap(), crate::windows::host_manifest_res());
+    let script = runner.join(format!("script{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition", "2024", "-o"])
+        .arg(&script)
+        .arg(runner.join("build.rs"))
+        .env("CARGO_MANIFEST_DIR", &runner)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for (profile, env, links) in [
+        ("debug", "msvc", true),
+        ("debug", "gnu", false),
+        ("release", "msvc", false),
+    ] {
+        let run = Command::new(&script)
+            .env("CARGO_CFG_WINDOWS", "")
+            .env("CARGO_CFG_TARGET_ENV", env)
+            .env("PROFILE", profile)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{profile} {env}: {run:?}");
+        let out = String::from_utf8(run.stdout).unwrap();
+        assert_eq!(
+            out.contains("cargo:rustc-link-arg-bins="),
+            links,
+            "{profile} {env}: {out}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
@@ -838,7 +912,7 @@ fn rust_runners_keep_used_features_in_development_and_packages() {
         );
     }
     // What `nsh.json` keeps, whatever the code spells (dev and release alike).
-    super::set_rust_kept_features(vec!["math".into(), "js".into()]);
+    super::set_rust_app_features(["math", "js"].into());
     for release in [false, true] {
         assert_eq!(
             super::rust_runner_features(Platform::MacOs, release, || (vec![], false)),
@@ -849,7 +923,7 @@ fn rust_runners_keep_used_features_in_development_and_packages() {
         super::rust_web_features(|| vec!["shader", "websocket", "updater"]),
         ["nsh-platform-web/shader", "nsh-platform-web/math"]
     );
-    super::set_rust_kept_features(Vec::new());
+    super::set_rust_app_features(Default::default());
     assert!(super::rust_web_features(Vec::new).is_empty());
     assert_eq!(
         super::rust_web_features(|| vec!["plot", "net", "highlight"]),
@@ -1171,6 +1245,33 @@ fn rust_code_features_read_the_app_s_crates() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A runner that names every feature, for an app whose crates name none,
+/// goes without those `nsh.json` leaves out (#9476).
+#[test]
+fn a_runner_names_no_feature_nsh_json_leaves_out() {
+    let app = serde_json::from_str(r#"{ "highlight": false, "math": false }"#).unwrap();
+    for platform in ["nsh-platform-macos", "nsh-platform-linux"] {
+        let all = super::rust_app_platform(platform, &Default::default());
+        assert_eq!(
+            super::rust_app_platform(platform, &app),
+            all.replace("\"highlight\", \"math\", ", "")
+        );
+        assert!(all.contains("\"highlight\", \"math\", "), "{all}");
+    }
+    assert_eq!(
+        super::rust_base_defaults(&Default::default()),
+        super::HIGHLIGHT
+    );
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nsh-base/Cargo.toml");
+    let manifest = std::fs::read_to_string(manifest).unwrap();
+    let defaults = manifest.lines().find_map(|l| l.strip_prefix("default = "));
+    let others = defaults.unwrap().replace("\"highlight\", ", "");
+    assert_eq!(
+        super::rust_base_defaults(&app),
+        format!(", default-features = false, features = {others}")
+    );
+}
+
 #[test]
 fn rust_app_platforms_name_only_features_they_have() {
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1187,7 +1288,7 @@ fn rust_app_platforms_name_only_features_they_have() {
             .filter(|(table, line)| *table == "features" && !line.starts_with('#'))
             .filter_map(|(_, line)| Some(line.split_once('=')?.0.trim()))
             .collect();
-        let named = super::rust_app_platform(platform);
+        let named = super::rust_app_platform(platform, &Default::default());
         let (_, list) = named.split_once("features = [").unwrap();
         for feature in list.trim_end_matches(']').split(',') {
             let feature = feature.trim().trim_matches('"');
@@ -1218,7 +1319,7 @@ fn rust_app_platforms_name_only_features_they_have() {
         ("nsh-platform-ios", false),
         ("nsh-platform-android", false),
     ] {
-        let named = super::rust_app_platform(platform);
+        let named = super::rust_app_platform(platform, &Default::default());
         assert_eq!(named.contains("\"net\""), net, "{platform}: {named}");
     }
 }
@@ -3447,7 +3548,7 @@ fn a_rust_app_s_runners_take_the_features_its_crates_turn_on() {
     // A platform crate the app does not name keeps all but `js`.
     assert_eq!(
         app.rust_platform_keys("nsh-platform-linux"),
-        super::rust_app_platform("nsh-platform-linux")
+        super::rust_app_platform("nsh-platform-linux", &Default::default())
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4854,6 +4955,36 @@ fn a_nightly_patches_the_app_crates_crates_io_nsh() {
         )),
         "{manifest}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A nightly has nshs as a checkout does: `nsh package --nshs` finds the
+/// app's compiler in the workspace, from the nightly's commit. A release's
+/// crates have none.
+#[test]
+fn a_nightly_builds_the_apps_compiler_with_nshs() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-nightly-nshs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    for (nsh, has) in [(Nsh::Nightly(rev), true), (Nsh::Registry, false)] {
+        let mut app = app(&dir, &[("app-native", dir.join("native"))], None);
+        app.nsh = nsh;
+        let _ = std::fs::remove_dir_all(&app.workspace);
+        app.write_workspace().unwrap();
+        let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        assert_eq!(manifest.contains("\"compile-nshs\""), has, "{manifest}");
+        let compiler = app.workspace.join("compile-nshs/Cargo.toml");
+        assert_eq!(compiler.is_file(), has);
+        if has {
+            let cargo = std::fs::read_to_string(compiler).unwrap();
+            assert!(
+                cargo
+                    .lines()
+                    .any(|line| line.starts_with("nsh-nshs = ") && line.contains(rev)),
+                "{cargo}"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

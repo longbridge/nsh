@@ -419,7 +419,9 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         unsafe {
             owner.addChildWindow_ordered(&popup.panel, NSWindowOrderingMode::Above);
         }
-        popup.panel.orderFront(None);
+        if owner.isVisible() {
+            popup.panel.orderFront(None);
+        }
     }
     if let Some(responder) = focused {
         // A field moved to another window begins editing again there, with
