@@ -376,10 +376,14 @@ impl Compiler<'_> {
         }
     }
 
+    /// `ref={object[key]}`: each evaluated once. The function that reads the
+    /// field gives `refField` its type, and is not called.
     fn ref_field(&mut self, object: &str, key: &str, node: &str) -> String {
-        let ref_ = self.use_helper("ref");
+        let (ref_, field) = (self.use_helper("ref"), self.use_helper("refField"));
+        let (o, k) = (format!("{HOLE}o"), format!("{HOLE}k"));
         format!(
-            "(({HOLE}o: any, {HOLE}k: any) => {ref_}({HOLE}o[{HOLE}k], {node}) || ({HOLE}o[{HOLE}k] = {node}))({object}, {key});"
+            "{{ const {o} = {object}; const {k} = {key}; \
+             if (!{ref_}(({o} as any)[{k}], {node})) {field}({o}, {k}, {node}, () => {o}![{k}]); }}"
         )
     }
 

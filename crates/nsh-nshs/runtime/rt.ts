@@ -478,6 +478,16 @@ export function ref<T>(target: any, node: T, name?: string): boolean {
   return false;
 }
 
+/** `ref={object[key]}` with no signal or function there: the field is assigned
+ * the node, unless its type (that of what `field` reads) has only functions.
+ * That is a component's `ref={props.ref}` which no one passed: nothing to do. */
+export function refField<T>(object: any, key: any, node: any, field: () => T): void {
+  const held = { field: 0 };
+  // (Known when this is compiled for `T`.)
+  const calls = { [K in keyof held as NonNullable<T> extends never ? never : NonNullable<T> extends Function ? K : never]: true };
+  if (!("field" in calls)) object[key] = node;
+}
+
 /** What JSX has of static parts: an element with its constant props, and the
  * views and texts in it. */
 class Template {
