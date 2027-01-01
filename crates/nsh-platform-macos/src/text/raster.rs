@@ -941,12 +941,11 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
                 return None;
             };
             let size = state.frames.get(&id)?.frame.size;
+            // The weak handle keeps the address from being another layout's.
             let same_layout = state
                 .layouts
-                .get(&id)
-                .and_then(Weak::upgrade)
-                .is_some_and(|prev| Arc::ptr_eq(&prev, &layout.0));
-            state.layouts.insert(id, Arc::downgrade(&layout.0));
+                .insert(id, Arc::downgrade(&layout.0))
+                .is_some_and(|prev| std::ptr::addr_eq(prev.as_ptr(), Arc::as_ptr(&layout.0)));
             if same_layout && !resized.contains(&id) {
                 return None;
             }
@@ -959,7 +958,7 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
             if let Some(out) = &out {
                 // It waits once for each place: a text that changes again and
                 // again before it shows is drawn when it does.
-                if out.moved <= out.waited || !may_wait(layout, scale) {
+                if out.moved <= out.waited {
                     return None;
                 }
                 let motion = match list_of {
@@ -971,6 +970,9 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
                     }
                 };
                 steps = steps_until(motion?, &out.at)?;
+                if !may_wait(layout, scale) {
+                    return None;
+                }
             }
             let clips = state.clips.get(&id).copied().unwrap_or(false);
             let job = Job::new(
