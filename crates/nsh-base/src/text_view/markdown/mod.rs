@@ -211,6 +211,8 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
             if between.is_none_or(|between| between.contains("\n\n")) {
                 end = Some(missed.end);
                 wrong.push(missed);
+            } else {
+                end = Some(missed.start);
             }
         }
         wrong.sort_unstable_by_key(|wrong| wrong.start);

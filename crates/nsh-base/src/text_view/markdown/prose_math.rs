@@ -757,8 +757,10 @@ fn ends_paragraph(line: &[u8]) -> bool {
         }
 }
 
-/// Whether the `]` behind `before` is sure to end the text of a link.
+/// Whether the `]` behind `before` is sure to end the text of a link, one that is
+/// not long: each link may ask.
 fn is_link(before: &[u8]) -> bool {
+    let before = &before[before.len().saturating_sub(256)..];
     let open = before.iter().rposition(|b| b"[`\\<>\"$".contains(b));
     open.is_some_and(|open| before[open] == b'[' && !before[..open].ends_with(b"\\"))
 }
