@@ -1,0 +1,5 @@
+{
+  "name": "audio-focus",
+  "id": "com.longbridge.nsh.audiofocus",
+  "capabilities": { "audio": true }
+}

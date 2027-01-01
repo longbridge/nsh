@@ -459,7 +459,8 @@ define_class!(
                 decide.call((1,));
                 return;
             }
-            log::warn!(target: "js", "web view download redirect to {url} is not granted");
+            let shown = nsh_core::access::shown_url(&url);
+            log::warn!(target: "js", "web view download redirect to {shown} is not granted");
             let offer = {
                 let mut active = state.active.borrow_mut();
                 active
