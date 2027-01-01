@@ -503,6 +503,41 @@ fn right_to_left_left_expands_then_enters_and_right_collapses_then_leaves() {
 }
 
 #[test]
+fn horizontal_keys_follow_the_local_direction_while_focused() {
+    #[component]
+    fn LocalTree() -> impl IntoElement {
+        let direction = signal(LayoutDirection::Inherit);
+        on_key("f2", move |_| direction.set(LayoutDirection::Rtl));
+        on_key("f3", move |_| direction.set(LayoutDirection::Ltr));
+        view()
+            .direction(move || direction.get())
+            .child(tree().items(files()).w(px(300.0)).h(px(400.0)))
+    }
+
+    for surface_rtl in [false, true] {
+        let mut app = launch_in(
+            nsh_testing::windowed_root::<LocalTree>(),
+            false,
+            surface_rtl,
+        );
+        app.wait_for("role:treeitem[src]").unwrap();
+        key(&mut app, "tab");
+        for (change, expand, collapse) in [("f2", "left", "right"), ("f3", "right", "left")] {
+            key(&mut app, change);
+            key(&mut app, expand);
+            app.wait_for("role:treeitem[lib.rs]").unwrap();
+            key(&mut app, expand);
+            assert!(app.screen().selected("role:treeitem[lib.rs]").unwrap());
+            key(&mut app, collapse);
+            assert!(app.screen().selected("role:treeitem[src]").unwrap());
+            key(&mut app, collapse);
+            app.wait_for_gone("role:treeitem[lib.rs]", Duration::from_secs(5))
+                .unwrap();
+        }
+    }
+}
+
+#[test]
 fn return_and_space_expand_and_collapse_the_selected_folder() {
     let mut app = start(props());
     enter(&mut app);

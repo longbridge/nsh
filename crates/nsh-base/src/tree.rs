@@ -948,6 +948,7 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
     };
 
     let active = computed(move || focused.get() && !props.disabled.get());
+    let list_rtl = list.layout_rtl();
     effect(move || {
         if !active.get() {
             return;
@@ -955,7 +956,7 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
         // The rows run from the right in a right-to-left layout: Left and
         // Right trade places (WAI-ARIA's tree view). Read only while
         // bound: a direction change binds the keys again.
-        let rtl = layout_rtl();
+        let rtl = list_rtl.get().unwrap_or_else(layout_rtl);
         let bind = |keys: &str, repeat: bool, f: Rc<dyn Fn()>| {
             on_key_with(
                 keys,
