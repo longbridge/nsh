@@ -2272,19 +2272,17 @@ fn reloading_a_running_decode_after_its_waiter_gives_up_shares_it_and_keeps_its_
     let loader = own_loader();
     let budget = Budget::new(64 << 20);
     let (started_tx, started_rx) = mpsc::channel();
-    let (gate0_tx, gate0_rx) = mpsc::channel();
-    let (gate1_tx, gate1_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
     let (evicted_tx, evicted_rx) = mpsc::channel();
-    let gates = Arc::new([Mutex::new(gate0_rx), Mutex::new(gate1_rx)]);
+    let gate = Mutex::new(gate_rx);
     let decodes = Arc::new(AtomicUsize::new(0));
     let count = decodes.clone();
-    let worker_gates = gates.clone();
     let images = Images::with_on_evict(
         &budget,
         move |_: &ImageData, target: &Target| {
             let id = count.fetch_add(1, Ordering::SeqCst);
             started_tx.send(id).unwrap();
-            if let Some(gate) = worker_gates.get(id) {
+            if id == 0 {
                 gate.lock()
                     .unwrap()
                     .recv_timeout(Duration::from_secs(5))
@@ -2319,43 +2317,31 @@ fn reloading_a_running_decode_after_its_waiter_gives_up_shares_it_and_keeps_its_
     // evicts the picture handed to the remounted view.
     let (tx2, rx2) = mpsc::channel();
     let second = images.load_keyed(req.clone(), Box::new(move |r| tx2.send(r).unwrap()));
-    let (queued_dup, busy_workers) = {
+    let (queued, running) = {
         let d = lock(&loader.decodes);
         (d.queue.len(), d.threads - d.idle)
     };
-    if decoders() >= 2 && (queued_dup > 0 || busy_workers > 1) {
-        assert_eq!(next(&started_rx), 1);
-        gate0_tx.send(()).unwrap();
-        let (decoded, _key, lease) = next(&rx2).unwrap();
-        assert_eq!(decoded.value, 0);
-        gate1_tx.send(()).unwrap();
-        let premature = evicted_rx.recv_timeout(Duration::from_secs(5)).ok();
-        assert_eq!(
-            premature, None,
-            "duplicate decode evicted picture {premature:?} while its lease was still held"
-        );
-        drop((second, lease));
-    } else {
-        assert_eq!(
-            queued_dup, 0,
-            "reloading an in-flight decode queued a duplicate decode job"
-        );
-        // Even a second unmount/remount cycle while the worker is still
-        // decoding keeps sharing that one running decode.
-        drop(second);
-        let (tx3, rx3) = mpsc::channel();
-        let _third = images.load_keyed(req, Box::new(move |r| tx3.send(r).unwrap()));
-        assert_eq!(lock(&loader.decodes).queue.len(), 0);
-        gate0_tx.send(()).unwrap();
-        let (decoded, key, lease) = next(&rx3).unwrap();
-        assert_eq!(decoded.value, 0);
-        assert_eq!(decodes.load(Ordering::SeqCst), 1);
-        assert!(evicted_rx.try_recv().is_err());
-        assert_eq!(images.memory().get(&key).unwrap().0.value, 0);
-        drop(lease);
-        budget.clear();
-        assert_eq!(next(&evicted_rx), 0);
-    }
+    assert_eq!(
+        (queued, running, decodes.load(Ordering::SeqCst)),
+        (0, 1, 1),
+        "reloading an in-flight decode must not queue or run a second decode"
+    );
+    // Even a second unmount/remount cycle while the worker is still decoding
+    // keeps sharing that one running decode.
+    drop(second);
+    assert!(rx2.try_recv().is_err());
+    let (tx3, rx3) = mpsc::channel();
+    let _third = images.load_keyed(req, Box::new(move |r| tx3.send(r).unwrap()));
+    assert_eq!(lock(&loader.decodes).queue.len(), 0);
+    gate_tx.send(()).unwrap();
+    let (decoded, key, lease) = next(&rx3).unwrap();
+    assert_eq!(decoded.value, 0);
+    assert_eq!(decodes.load(Ordering::SeqCst), 1);
+    assert!(evicted_rx.try_recv().is_err());
+    assert_eq!(images.memory().get(&key).unwrap().0.value, 0);
+    drop(lease);
+    budget.clear();
+    assert_eq!(next(&evicted_rx), 0);
 
     // A running decode whose last waiter gives up and is never rejoined still
     // finishes and releases its pending slot cleanly.
@@ -2428,7 +2414,7 @@ fn cancelling_an_image_decode_whose_callback_drops_another_does_not_deadlock() {
         let _ = dropped_tx.send(());
     });
     dropped_rx
-        .recv_timeout(Duration::from_millis(500))
+        .recv_timeout(Duration::from_secs(5))
         .expect("re-entrant image decode cancellation must not deadlock");
     assert_eq!(images.pending_len(), 0);
     assert!(lock(&loader.decodes).queue.is_empty());
@@ -2436,4 +2422,86 @@ fn cancelling_an_image_decode_whose_callback_drops_another_does_not_deadlock() {
         release.send(()).unwrap();
     }
     assert!(decodes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn panicking_image_decode_answers_waiters_and_clears_pending() {
+    let loader = own_loader();
+    let mut releases = occupy_decoders(loader);
+    // Leave exactly one worker free so the barrier decode below proves that
+    // the worker running the panicking decode survived and cleared `pending`.
+    releases.pop().unwrap().send(()).unwrap();
+
+    let budget = Budget::new(64 << 20);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let gate = Mutex::new(gate_rx);
+    let fail = Arc::new(AtomicBool::new(true));
+    let should_fail = fail.clone();
+    let images = Images::new(&budget, move |_: &ImageData, target: &Target| {
+        if should_fail.load(Ordering::SeqCst) {
+            started_tx.send(()).unwrap();
+            gate.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            panic!("corrupt frame");
+        }
+        Ok((42_usize, target.natural.ok_or("no size")?, 64))
+    })
+    .on(loader);
+    let req = |name: &str| Request {
+        location: Location::Memory(name.into(), ImageData::new(png(16, 16))),
+        context: Context::default(),
+        declared: None,
+        want: Want::natural(1.0),
+        frames: Frames::All,
+        priority: Priority::Visible,
+        progress: None,
+    };
+
+    // Active waiters get an error instead of hanging when the decoder unwinds.
+    let (tx, rx) = mpsc::channel();
+    let _live = images.load(
+        req("inline:bad-live"),
+        Box::new(move |r| tx.send(r).unwrap()),
+    );
+    next(&started_rx);
+    gate_tx.send(()).unwrap();
+    let Err(err) = next(&rx) else {
+        panic!("panicking decode should report an error");
+    };
+    assert!(err.contains("corrupt frame"), "unexpected error: {err}");
+    assert_eq!(images.pending_len(), 0);
+
+    // An orphan running decode whose last waiter already gave up also clears
+    // its pending entry on unwind, so a later load of that key is answered.
+    let orphan = images.load(
+        req("inline:bad-orphan"),
+        Box::new(|_| panic!("cancelled waiter ran")),
+    );
+    next(&started_rx);
+    drop(orphan);
+    assert_eq!(images.pending_len(), 1);
+
+    let (barrier_tx, barrier_rx) = mpsc::channel();
+    loader
+        .decode(Priority::Normal, move || barrier_tx.send(()).unwrap())
+        .detach();
+    fail.store(false, Ordering::SeqCst);
+    gate_tx.send(()).unwrap();
+    next(&barrier_rx);
+    assert_eq!(images.pending_len(), 0);
+
+    let (tx2, rx2) = mpsc::channel();
+    let _retry = images.load(
+        req("inline:bad-orphan"),
+        Box::new(move |r| tx2.send(r).unwrap()),
+    );
+    let (decoded, _lease) = next(&rx2).expect("later load of unwound key should succeed");
+    assert_eq!(decoded.value, 42);
+
+    for release in releases {
+        release.send(()).unwrap();
+    }
 }

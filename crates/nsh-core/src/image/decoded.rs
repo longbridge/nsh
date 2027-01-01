@@ -659,7 +659,11 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
                     let queued = self.loader.enqueue_decode(
                         request.priority,
                         Box::new(move || {
-                            let result = (images.shared.decoder)(&bytes, &target);
+                            let result =
+                                crate::element::caught(|| (images.shared.decoder)(&bytes, &target))
+                                    .unwrap_or_else(|m| {
+                                        Err(format!("image decoder panicked: {m}"))
+                                    });
                             images.decoded(job_key, result, transient);
                         }),
                     );
@@ -745,10 +749,13 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             let Some(p) = pending.get_mut(&key) else {
                 return;
             };
-            let Some(pos) = p.waiters.iter().position(|(w, _)| *w == id) else {
-                return;
+            let waiter = if p.waiters.last().is_some_and(|(w, _)| *w == id) {
+                p.waiters.pop()
+            } else {
+                let pos = p.waiters.iter().position(|(w, _)| *w == id);
+                pos.map(|pos| p.waiters.remove(pos))
             };
-            let waiter = p.waiters.remove(pos);
+            let Some(waiter) = waiter else { return };
             if !p.waiters.is_empty() {
                 (waiter, None)
             } else {
