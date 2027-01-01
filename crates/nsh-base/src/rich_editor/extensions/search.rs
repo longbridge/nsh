@@ -887,6 +887,15 @@ impl ReplaceMatch {
             tr.insert_text(text, Some(self.from), Some(self.to));
             return true;
         }
+        let empty = parts.iter().all(|part| match part {
+            Part::Text(literal) => literal.is_empty(),
+            Part::Group(0) => self.text.is_empty(),
+            Part::Group(n) => self.groups[n - 1].is_empty(),
+        });
+        if empty {
+            tr.insert_text("", Some(self.from), Some(self.to));
+            return true;
+        }
         let doc = tr.doc();
         let (Ok(start), Ok(end)) = (doc.resolve(self.from), doc.resolve(self.to)) else {
             return false;
@@ -911,29 +920,41 @@ impl ReplaceMatch {
             // Matches never leave their textblock.
             let from = start.parent_offset + range.start;
             let to = start.parent_offset + range.end;
-            let (mut index, mut offset) = parent.find_index(from, -1);
-            while offset < to {
-                let child = parent.child(index);
-                let end = offset + child.node_size();
-                if from <= offset && end <= to {
-                    pieces.push_node(child);
-                } else if offset <= from && to <= end {
-                    pieces.push(group, child.marks());
-                } else {
-                    let (from, to) = (from.saturating_sub(offset), to.min(end) - offset);
-                    let text = child.text().unwrap_or_default();
-                    pieces.push(utf16_slice(text, from, to), child.marks());
+            let (index, offset) = parent.find_index(from, -1);
+            let mut rest = &parent.children()[index..];
+            let end = offset + rest[0].node_size();
+            if to <= end && (offset < from || to < end) {
+                pieces.push(group, rest[0].marks());
+                continue;
+            }
+            let mut left = to - offset;
+            if offset < from {
+                let text = rest[0].text().unwrap_or_default();
+                let cut = utf16_slice(text, from - offset, end - offset);
+                pieces.push(cut, rest[0].marks());
+                left = to - end;
+                rest = &rest[1..];
+            }
+            let mut whole = 0;
+            for node in rest {
+                let size = node.node_size();
+                if size > left {
+                    break;
                 }
-                index += 1;
-                offset = end;
+                left -= size;
+                whole += 1;
+                if left == 0 {
+                    break;
+                }
+            }
+            pieces.push_nodes(&rest[..whole]);
+            if left > 0 {
+                let node = &rest[whole];
+                let text = node.text().unwrap_or_default();
+                pieces.push(utf16_slice(text, 0, left), node.marks());
             }
         }
-        let content = pieces.finish();
-        if content.size() == 0 {
-            tr.insert_text("", Some(self.from), Some(self.to));
-        } else {
-            tr.insert_inline(&start, &end, content);
-        }
+        tr.insert_inline(&start, &end, pieces.finish());
         true
     }
 }
@@ -947,8 +968,8 @@ struct Pieces<'a> {
     node: Option<&'a Node>,
     text: String,
     marks: &'a [Mark],
-    // Marks came in another order than before: texts made of them are sorted
-    // and may still join.
+    // A text was made of marks that were not sorted: `Schema::text` sorts
+    // them, so it may still join a neighbor.
     reordered: bool,
 }
 
@@ -975,12 +996,22 @@ impl<'a> Pieces<'a> {
         self.text.push_str(text);
     }
 
-    fn push_node(&mut self, node: &'a Node) {
-        self.start(node.marks());
+    /// Adds neighbors of the document, so no two of them join.
+    fn push_nodes(&mut self, nodes: &'a [Node]) {
+        let Some((first, rest)) = nodes.split_first() else {
+            return;
+        };
+        self.start(first.marks());
         if self.node.is_none() && self.text.is_empty() {
-            self.node = Some(node);
+            self.node = Some(first);
         } else {
-            self.push(node.text().unwrap_or_default(), node.marks());
+            self.push(first.text().unwrap_or_default(), first.marks());
+        }
+        if let Some((last, between)) = rest.split_last() {
+            self.end();
+            self.nodes.extend_from_slice(between);
+            self.node = Some(last);
+            self.marks = last.marks();
         }
     }
 
@@ -988,9 +1019,6 @@ impl<'a> Pieces<'a> {
     fn start(&mut self, marks: &'a [Mark]) {
         if self.marks != marks {
             self.end();
-            self.reordered |= marks.len() > 1
-                && marks.len() == self.marks.len()
-                && marks.iter().all(|mark| self.marks.contains(mark));
             self.marks = marks;
         }
     }
@@ -999,6 +1027,7 @@ impl<'a> Pieces<'a> {
         if let Some(node) = self.node.take() {
             self.nodes.push(node.clone());
         } else if !self.text.is_empty() {
+            self.reordered |= !self.marks.is_sorted_by_key(|mark| mark.ty.rank());
             let node = self.schema.text(&self.text, self.marks.to_vec());
             self.nodes.push(node);
             self.text.clear();
@@ -1526,6 +1555,24 @@ mod tests {
                 schema.text("f", vec![italic]),
             ]
         );
+    }
+
+    #[test]
+    fn groups_that_took_no_part_delete_the_match() {
+        let mut s = state(&["foo bar"], SearchOptions::default());
+        let bold = s.schema().mark("bold", None).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(2, 5, bold).unwrap();
+        s = s.apply(tr).unwrap();
+        set(
+            &mut s,
+            SearchQuery::new("(x)?foo ").regexp(true).replace("$1$1"),
+            None,
+        );
+        assert!(run(&mut s, &*replace_all()));
+        assert_eq!(s.doc().text_content(), "bar");
+        assert!(run(&mut s, &undo));
+        assert_eq!(s.doc().text_content(), "foo bar");
     }
 
     #[test]
