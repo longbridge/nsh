@@ -650,8 +650,8 @@ impl ElementRef {
         self.send(Command::InsertText(text.into()));
     }
 
-    /// For an editor's sink: whether a press elsewhere has the keyboard make
-    /// the correction it has pending, before the press acts (iOS; yes until
+    /// For an editor's sink: whether a touch elsewhere has the keyboard make
+    /// the correction it has pending, before a press acts (iOS; yes until
     /// set). Not a prop to bind: what is bound to a sink is read again at
     /// every key, and this changes seldom.
     #[doc(hidden)]

@@ -293,7 +293,7 @@ Neither applies in a code block (a textblock whose spec is `code`): a memo over 
 while the app asks for either, turns them off there, and the iOS input reloads a focused keyboard whose traits changed
 (`reloadInputViews`, once an IME composition ends). The keyboard's prompt over a word it will correct is not
 drawn: the iOS sink gives no rect for its text, which is not where the editor draws it; the keyboard's bar offers
-the correction, and a press elsewhere makes it first, as a tap beside a native field does. Not while the app's list for
+the correction, and a touch elsewhere makes it, as beside a native field (`PendingCorrection`). Not while the app's list for
 a `suggestion` is open: the corrected word is another query, and the row under the finger could go before the press
 reaches it. The editor tells its sink as the list opens and closes (`ElementRef::__correct_on_press`, on iOS only). No
 prop bound to the sink says so, as all of them are read again at every key. A node selection of a block atom has no caret: the sink is at the node's box, where a platform

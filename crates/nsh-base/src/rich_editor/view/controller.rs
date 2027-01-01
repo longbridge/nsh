@@ -1656,9 +1656,9 @@ impl Rv {
     }
 
     /// Tells the sink when the app's list for a suggestion opens or closes.
-    /// On iOS a press has the last word corrected first, and while the list
-    /// shows the press may choose from it: the corrected word is another
-    /// query, and the row under the finger may be gone.
+    /// On iOS a touch has the last word corrected, and while the list shows
+    /// the touch may choose from it: the corrected word is another query,
+    /// and the row under the finger may be gone.
     fn sync_suggesting(&self, state: &EditorState) {
         if os() != Os::Ios {
             return;

@@ -780,8 +780,8 @@ pub struct InputConfig {
     /// suggestions: `None` when the app left `spellCheck` unset
     /// ([`InputConfig::checks_spelling`]).
     pub spell_check: Option<bool>,
-    /// Whether a press elsewhere has the keyboard make the correction it
-    /// has pending in an editor's sink, before the press acts (iOS).
+    /// Whether a touch elsewhere has the keyboard make the correction it
+    /// has pending in an editor's sink, before a press acts (iOS).
     #[doc(hidden)]
     pub correct_on_press: bool,
     /// Several lines (return inserts a line break).

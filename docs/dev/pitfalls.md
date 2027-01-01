@@ -442,13 +442,14 @@ Things that were found the hard way. Read the section of the area you change bef
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
   gives no rect (`CGRectNull`, for which UIKit shows no prompt), unless an input method composes in it, whose
   candidates are placed by its marked text's rect (`sink_text_rect`). Without the prompt UIKit does not make the
-  correction either when the user taps elsewhere, as it does in a field that shows one, and a Send button read the word
-  as it was typed. So a press, a header button's and VoiceOver's too, and a menu's item make it first
-  (`correct_before_press`): the keyboard finishes the word when it hears from the sink that the selection changes. A
-  press on the bar over the keyboard leaves the word alone in both. The keyboard may hear that only when it has a
-  correction (`corrects_on_press`): it takes milliseconds, and a Korean keyboard, which corrects nothing and marks no
-  text, ends the syllable being typed (하 and ㄴ for 한). UIKit says so by asking for the rect, about 250 ms after the
-  last letter, when it would show the prompt.
+  correction either as a touch elsewhere ends, which it does in a field that shows one, and a Send button or a menu's
+  item read the word as it was typed. So NSH makes it: UIKit asks for the rect when it would show the prompt, about
+  250 ms after the last letter, and from then on a gesture recognizer that recognizes nothing waits in the window
+  (`PendingCorrection`). As the next touch there ends, or VoiceOver presses a view, the keyboard hears from the sink that
+  the selection changes, and finishes the word. Any touch counts, as in a field, a scroll's too, but not one that UIKit
+  cancels. A press on the bar over the keyboard leaves the word alone in both: the bar is in another window. Without a
+  correction to make the keyboard must not hear of it: that takes milliseconds, and a Korean keyboard, which corrects
+  nothing and marks no text, ends the syllable being typed (하 and ㄴ for 한).
 - **A `UITextView`'s lines are TextKit's, not the core's**: TextKit lays a line out at the font's unrounded line height
   (19.09 points for the 16-point system font, where CoreText, which measures the input, gives 19) and takes no
   `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an

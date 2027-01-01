@@ -28,7 +28,7 @@ use objc2_ui_kit::{
 
 use crate::{
     input,
-    mount::{SharedMounter, correct_before_press},
+    mount::SharedMounter,
     press::{PressAt, PressRecognizer},
 };
 
@@ -93,7 +93,6 @@ define_class!(
             let id = view.tag() as NodeId;
             let link = recognizer.link();
             let at = recognizer.at();
-            self.correct_before_press(&view);
             // Press out first, then the press, as in React Native.
             if recognizer.release() {
                 match link {
@@ -1224,11 +1223,6 @@ impl EventTarget {
         let id = view.tag() as NodeId;
         let marked = input::marked_text(view);
         self.with_mounter(move |m| m.input_composition(id, text, marked));
-    }
-
-    /// The press of `view` is about to act ([`correct_before_press`]).
-    pub(crate) fn correct_before_press(&self, view: &UIView) {
-        correct_before_press(&self.ivars().mounter, self.mtm(), Some(view));
     }
 
     /// A press event on a pressable text span of text view `view`.

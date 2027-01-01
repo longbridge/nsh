@@ -1258,10 +1258,7 @@ impl NshView {
         if !own && !self.ivars().pressable.get() {
             return false;
         }
-        // VoiceOver presses without a touch.
-        if let Some(target) = self.keyboard_target() {
-            target.correct_before_press(self);
-        }
+        crate::input::correct_before_press(self);
         if own {
             action(&control, id, "activate");
         } else {
