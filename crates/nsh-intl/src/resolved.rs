@@ -179,7 +179,9 @@ pub fn date_time_format(
     zone: String,
 ) -> Resolved {
     use date::{HourCycle, Month, Num, Text};
-    let mut o = vec![
+    // Room for the fields of a date, which has more than four.
+    let mut o = Vec::with_capacity(8);
+    o.extend([
         ("locale", text(&*locale.name)),
         (
             "calendar",
@@ -190,7 +192,7 @@ pub fn date_time_format(
             text(locale.numbers.numbering.system.as_str()),
         ),
         ("timeZone", text(zone)),
-    ];
+    ]);
     if f.hour.is_some() {
         let cycle = f.cycle(&locale.dates);
         o.push(("hourCycle", text(cycle.name())));

@@ -840,8 +840,8 @@ fn read(
         format!("{lang}-{region}")
     };
     let dates = Dates::deserialize(merged("dates"))?;
-    let lists = Lists::deserialize(data.get("lists").cloned().unwrap_or(Value::Null))?;
-    let relative = Relative::deserialize(data.get("relative").cloned().unwrap_or(Value::Null))?;
+    let lists = Lists::deserialize(data.get("lists").unwrap_or(&Value::Null))?;
+    let relative = Relative::deserialize(data.get("relative").unwrap_or(&Value::Null))?;
     Ok((numbers, dates, lists, relative))
 }
 
@@ -874,15 +874,14 @@ fn region_data<'a>(lang: &str, region: &'a str) -> &'a str {
 /// `unitRegions` holds for the region, by display and unit. Data without
 /// `units` takes English's.
 fn units(data: &Value, region: &str) -> Result<Units, serde_json::Error> {
-    let mut value = data
-        .get("units")
-        .unwrap_or_else(|| &english()["units"])
-        .clone();
-    if let Some(over) = data.get("unitRegions").and_then(|r| r.get(region)) {
-        for display in ["long", "short", "narrow"] {
-            if let Some(table) = value.get_mut(display) {
-                overlay(table, over.get(display));
-            }
+    let value = data.get("units").unwrap_or_else(|| &english()["units"]);
+    let Some(over) = data.get("unitRegions").and_then(|r| r.get(region)) else {
+        return Units::deserialize(value);
+    };
+    let mut value = value.clone();
+    for display in ["long", "short", "narrow"] {
+        if let Some(table) = value.get_mut(display) {
+            overlay(table, over.get(display));
         }
     }
     Units::deserialize(value)
