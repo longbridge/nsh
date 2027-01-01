@@ -3155,7 +3155,10 @@ impl Headless {
         // listen to touches (an overlay's `onPressOutside` among them).
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // A desktop moves the focus first: an overlay the press closes takes
+        // the field in it along.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
         }
         // A text field that listens to presses (a combobox's) takes the
@@ -3170,6 +3173,9 @@ impl Headless {
             None => self.screen.press_point(&parsed, id),
         });
         let payload = self.press_payload(id, inside);
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         // The finger lifts before the press ends, as platforms report it:
         // `onResponderRelease` and `onTouchEnd` come before `onPressUp`
@@ -3210,10 +3216,15 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
@@ -3316,10 +3327,15 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
@@ -3346,11 +3362,16 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
         }
         let inside = self.screen.press_point(&parsed, id);
         let payload = self.press_payload(id, inside);
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
