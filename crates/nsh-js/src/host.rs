@@ -1976,8 +1976,8 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                 Some(button) => obj.set("pressedButton", button.name())?,
                 None => obj.set("pressedButton", Value::new_null(cx.clone()))?,
             }
-            // The button that changed here (`onMouseUp`'s), or `null` on a
-            // move.
+            // The button that changed here (`onMouseDown`'s, `onMouseUp`'s), or
+            // `null` on a move.
             match e.button {
                 Some(button) => obj.set("button", button.name())?,
                 None => obj.set("button", Value::new_null(cx.clone()))?,

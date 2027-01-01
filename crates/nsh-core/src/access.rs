@@ -1010,6 +1010,24 @@ pub fn parse_url(url: &str) -> Option<UrlParts<'_>> {
     read_url(url).ok()
 }
 
+/// `url` as a log line names it: its scheme, host and port, or only its
+/// scheme where it has no host (`mailto:`). The rest may be private, as a
+/// sign-in link's one-time token is, and a log ends up in a file that is
+/// sent with a report. What does not parse, as without its scheme, stays as
+/// it is up to a query.
+#[doc(hidden)]
+pub fn shown_url(url: &str) -> String {
+    let Ok(url) = crate::url_host::ParsedUrl::parse(url) else {
+        let before = url.split_once(['?', '#']).map_or(url, |(before, _)| before);
+        return before.to_owned();
+    };
+    if !url.has_host() {
+        return format!("{}:", url.scheme());
+    }
+    let host = &url.as_str()[url.before_host()..url.after_port()];
+    format!("{}://{host}", url.scheme())
+}
+
 /// What a refusal of `url` advises: the host to add to
 /// `capabilities.{capability}`, or, for a URL without parts, how to write
 /// it, since adding the URL itself would never grant it. A host of another
@@ -4457,6 +4475,24 @@ mod tests {
             assert_eq!(parts.host, host);
             assert_eq!(parts.path, path);
             assert_eq!(parts.port, port);
+        }
+    }
+
+    #[test]
+    fn a_log_line_names_only_where_a_url_leads() {
+        for (url, shown) in [
+            ("https://a.com/sign-in?token=1#b", "https://a.com"),
+            ("https://ann:pass@a.com:8443/", "https://a.com:8443"),
+            ("HTTP://[::1]:3000?token=1", "http://[::1]:3000"),
+            ("my-app://sign-in/1", "my-app://sign-in"),
+            ("mailto:ann@a.com", "mailto:"),
+            ("file:///Users/ann/a.html", "file:"),
+            ("data:text/html,<p>1", "data:"),
+            ("docs/page.html", "docs/page.html"),
+            ("a.com/sign-in?token=1", "a.com/sign-in"),
+            ("https://a.com:99999/s#token=1", "https://a.com:99999/s"),
+        ] {
+            assert_eq!(shown_url(url), shown, "{url}");
         }
     }
 

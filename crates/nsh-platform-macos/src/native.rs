@@ -2605,7 +2605,8 @@ define_class!(
                         .as_ref()
                         .is_none_or(|h| h.allows(&url)));
             if !allowed {
-                log::warn!(target: "js", "web view navigation to {url} is not granted");
+                let shown = nsh_core::access::shown_url(&url);
+                log::warn!(target: "js", "web view navigation to {shown} is not granted");
                 let message = format!("navigation to {url} is not granted");
                 self.emit(EventKind::Error, || {
                     EventPayload::Map(vec![
