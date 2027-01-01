@@ -67,6 +67,8 @@ mod glass_overlays;
 #[cfg(all(target_os = "macos", feature = "shader"))]
 mod gpu_view;
 #[cfg(target_os = "macos")]
+mod host_exit;
+#[cfg(target_os = "macos")]
 mod hover_cursor;
 #[cfg(target_os = "macos")]
 mod image_drop_shadow;
@@ -355,6 +357,10 @@ fn main() {
             } else if std::env::var_os("NSH_QUIT_ANSWER_CHECK_ONLY").is_some() {
                 #[cfg(feature = "updater")]
                 quit_answer::run();
+            } else if std::env::var_os("NSH_HOST_EXIT_CASE").is_some() {
+                host_exit::run_case();
+            } else if std::env::var_os("NSH_HOST_EXIT_CHECK_ONLY").is_some() {
+                host_exit::run();
             } else if std::env::var_os("NSH_QUIT_CHECK_CASE").is_some() {
                 quit_requests::run_case();
             } else if std::env::var_os("NSH_QUIT_CHECK_ONLY").is_some() {
@@ -704,6 +710,7 @@ fn main() {
                 #[cfg(feature = "updater")]
                 quit_answer::run();
                 quit_requests::run();
+                host_exit::run();
                 app_appearance::run();
                 #[cfg(feature = "js")]
                 implicit_quit::run();

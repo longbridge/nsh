@@ -2519,7 +2519,12 @@ impl Screen {
     /// [`Screen::back_target`] in one window, by its root.
     pub(crate) fn back_target_in(&self, window: NodeId) -> Back {
         let mut attached = self.attached();
-        attached.retain(|id| self.window_of(*id) == window);
+        // Only the stacks and the modals among them decide it: the window
+        // of each of those is looked up, not of every view on screen.
+        attached.retain(|id| {
+            (self.kind(*id) == Some(ViewKind::Stack) || self.modal_order.contains(id))
+                && self.window_of(*id) == window
+        });
         self.back_target_among(&attached)
     }
 
