@@ -183,14 +183,20 @@ fn difference(old: &str, new: &str) -> (usize, usize, usize) {
 /// the user typed.
 fn rebase(base: &str, edited: &str, value: &str, max: Option<u32>) -> Option<String> {
     let (start, end, typed_end) = difference(base, edited);
-    let (from, to, value_to) = difference(base, value);
+    // A value the text ends with is what was typed after the part taken out,
+    // also when both begin alike.
+    let (from, to, value_to) = if base.ends_with(value) {
+        (0, base.len() - value.len(), 0)
+    } else {
+        difference(base, value)
+    };
     let typed_over = if start == end {
         // The same text typed or pasted over itself.
         start == typed_end && to == base.len()
     } else {
         // A key leaves one cluster, a paste its own text; a deletion leaves
         // more and puts nothing in.
-        start < to && (start < typed_end || next_cluster(edited, 0) == edited.len())
+        start < to && end > from && (start < typed_end || next_cluster(edited, 0) == edited.len())
     };
     if typed_over && from < to && !edited.is_empty() {
         return None;

@@ -636,6 +636,10 @@ fn a_text_typed_over_the_one_just_sent_is_kept_whole() {
         (&["hellot", "hellotw", "hellot"], "t"),
         (&["hellot", "hello"], ""),
         (&["hellot", "helloteh", "hellothe "], "the "),
+        // What was typed since begins as the text sent.
+        (&["helloh", "hello"], ""),
+        (&["helloh", "hellohe", "hello喝"], "喝"),
+        (&["helloh", "helloh"], "h"),
     ] {
         let mut app = Apart::new();
         app.edit("hello");
@@ -643,6 +647,11 @@ fn a_text_typed_over_the_one_just_sent_is_kept_whole() {
         let heard = edits.iter().map(|text| app.edit(text)).last();
         assert_eq!(heard.as_deref(), Some(left), "{edits:?}");
     }
+    // Before the part the app replaced.
+    let mut app = Apart::new();
+    app.edit("teh cat :sm");
+    app.set("teh cat 😄").unwrap();
+    assert_eq!(app.edit("the cat :sm"), "the cat 😄");
 }
 
 #[test]
