@@ -298,9 +298,10 @@ Some nodes are several parts, which apply in order: a level 2 heading is `headin
 
 `searchMatches` draws ranges of the document's plain text as search matches, the way a find bar shows its results:
 a background behind their glyphs (the `searchMatch` part, a translucent amber), and a stronger one behind
-`currentSearchMatch` (the `currentSearchMatch` part). The text keeps its own styling (bold, links, code spans), a
-match that wraps is drawn on each of its lines, and nothing is laid out again: changing the ranges or the current
-match only redraws the matches. Selection, copying and link presses work over them as elsewhere. The ref's
+`currentSearchMatch` (the `currentSearchMatch` part). Bold text and links keep their styles. A match inside inline
+code keeps the code font and changes the background of just the matching characters. A match that wraps shows
+on each line. Changing the ranges or the current match redraws the matches without changing the layout.
+Selection, copying and link presses work over them as elsewhere. The ref's
 `revealRange(range)` scrolls the scroll views around the view so the paragraph holding a range of the plain text
 (pass the current match's) shows in their middle.
 
