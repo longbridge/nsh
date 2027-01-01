@@ -685,10 +685,10 @@ fn font_css(family: &str, size: Points) -> String {
     )
 }
 
-fn foreground(props: TerminalProps) -> AdaptiveColor {
-    props
-        .palette
-        .with(|palette| palette.as_ref().and_then(|p| p.foreground))
+/// The color of text that names none.
+fn foreground(palette: Option<&TerminalPalette>) -> AdaptiveColor {
+    palette
+        .and_then(|p| p.foreground)
         .map_or_else(|| theme().foreground, AdaptiveColor::from)
 }
 
@@ -859,7 +859,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         .overflow_hidden()
         .font_family(family)
         .text_size(move || Length::from(props.font_size.get()))
-        .text_color(move || foreground(props))
+        .text_color(move || props.palette.with(|p| foreground(p.as_ref())))
         .on_press(move |_: &PressEvent| press_term.focus())
         // A press focuses the sink: Tab goes to the sink, not to the box.
         .focusable(false)
@@ -1052,7 +1052,7 @@ fn cursor_view(
             });
         }
     });
-    let color = move || foreground(props).opacity(0.6);
+    let color = move || props.palette.with(|p| foreground(p.as_ref())).opacity(0.6);
     view()
         .test_id("terminal-cursor")
         .absolute()
@@ -1209,16 +1209,12 @@ fn colors(
     if !s.inverse {
         return (fg, bg);
     }
-    let theme = theme();
     (
         Some(
             bg.or_else(|| palette.background.map(Into::into))
-                .unwrap_or(theme.background),
+                .unwrap_or(theme().background),
         ),
-        Some(
-            fg.or_else(|| palette.foreground.map(Into::into))
-                .unwrap_or(theme.foreground),
-        ),
+        Some(fg.unwrap_or_else(|| foreground(Some(palette)))),
     )
 }
 
@@ -1248,12 +1244,10 @@ fn backgrounds(line: &TerminalLine, cell: f32, palette: &TerminalPalette) -> Vec
 }
 
 /// A segment's text: its runs as spans, or a lone run's text and style on
-/// the text itself (a node fewer). A dim or hidden lone run stays a span,
-/// so its opacity is its glyphs' and not a selection's over them.
+/// the text itself (a node fewer).
 fn segment_view(mut runs: Vec<TerminalRun>, palette: &TerminalPalette) -> Text {
-    if runs.len() == 1 && !runs[0].style.dim && !runs[0].style.hidden {
-        let run = runs.pop().expect("one run");
-        return styled(text(run.text), run.style, palette);
+    if runs.len() == 1 {
+        return run_view(runs.pop().expect("one run"), palette);
     }
     text("").children(
         runs.into_iter()
@@ -1262,9 +1256,20 @@ fn segment_view(mut runs: Vec<TerminalRun>, palette: &TerminalPalette) -> Text {
     )
 }
 
-/// `el` in a run's style: its colors, weight, slant and lines.
-fn styled(mut el: Text, s: TerminalStyle, palette: &TerminalPalette) -> Text {
-    if let (Some(fg), _) = colors(s, palette) {
+/// A run's text in its style: its colors, weight, slant and lines.
+fn run_view(run: TerminalRun, palette: &TerminalPalette) -> Text {
+    let s = run.style;
+    let mut el = text(run.text);
+    let (mut fg, _) = colors(s, palette);
+    // In the color: a span has no opacity of its own.
+    if s.dim || s.hidden {
+        let opacity = if s.hidden { 0.0 } else { 0.6 };
+        fg = Some(
+            fg.unwrap_or_else(|| foreground(Some(palette)))
+                .opacity(opacity),
+        );
+    }
+    if let Some(fg) = fg {
         el = el.text_color(fg);
     }
     if s.bold {
@@ -1280,15 +1285,6 @@ fn styled(mut el: Text, s: TerminalStyle, palette: &TerminalPalette) -> Text {
         el = el.line_through();
     }
     el
-}
-
-fn run_view(run: TerminalRun, palette: &TerminalPalette) -> AnyElement {
-    let s = run.style;
-    let mut el = styled(text(run.text), s, palette);
-    if s.dim || s.hidden {
-        el = el.opacity(if s.hidden { 0.0 } else { 0.6 });
-    }
-    el.into_element()
 }
 
 /// The 16 ANSI colors: VS Code's terminal palette, readable on light and
