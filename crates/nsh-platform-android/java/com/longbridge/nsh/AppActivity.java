@@ -33,8 +33,8 @@ public final class AppActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
-        setIntent(OpenActivity.opened(getIntent()));
         super.onCreate(state);
+        if (AppTask.leavesToFirst(this)) return;
         Intent intent = getIntent();
         DevActivity.edgeToEdge(this);
         // Made again for a configuration change it does not take as it runs (an overlay changing its resources, such as
@@ -48,7 +48,6 @@ public final class AppActivity extends Activity {
             view.enterActivity(this);
             return;
         }
-        if (OpenActivity.leavesToFirst(this)) return;
         shares = new ShareReceiver();
         // `nsh run` passes the app's declared environment as extras. Only a
         // development build (debuggable) takes them: the activity is
@@ -92,7 +91,7 @@ public final class AppActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (view != null) handleIntent(OpenActivity.opened(intent), true);
+        if (view != null) handleIntent(intent, true);
     }
 
     private void handleIntent(Intent intent, boolean firstDelivery) {

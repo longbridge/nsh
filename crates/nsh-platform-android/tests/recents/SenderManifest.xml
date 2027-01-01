@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.longbridge.nsh.recentssender">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+  <application android:hasCode="true" android:testOnly="true">
+    <activity android:name="com.longbridge.nsh.RecentsProbe$Sender" android:exported="true" />
+    <provider android:name="com.longbridge.nsh.FilesProvider" android:authorities="com.longbridge.nsh.recentssender.files" android:exported="false" android:grantUriPermissions="true" />
+  </application>
+</manifest>

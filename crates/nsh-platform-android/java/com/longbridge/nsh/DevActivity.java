@@ -44,8 +44,8 @@ public final class DevActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
-        setIntent(OpenActivity.opened(getIntent()));
         super.onCreate(state);
+        if (AppTask.leavesToFirst(this)) return;
         edgeToEdge(this);
         // Made again for a configuration change (as AppActivity): the app keeps running.
         Object last = getLastNonConfigurationInstance();
@@ -56,7 +56,6 @@ public final class DevActivity extends Activity {
             view.enterActivity(this);
             return;
         }
-        if (OpenActivity.leavesToFirst(this)) return;
         // Before the view starts the engine, whose `process.env` reads this
         // process's environment.
         applyEnv(getIntent().getExtras());
@@ -126,9 +125,8 @@ public final class DevActivity extends Activity {
     protected void onNewIntent(android.content.Intent intent) {
         super.onNewIntent(intent);
         if (view != null) {
-            android.content.Intent opened = OpenActivity.opened(intent);
-            view.handleNotificationIntent(opened);
-            view.handleUrlSchemeIntent(opened);
+            view.handleNotificationIntent(intent);
+            view.handleUrlSchemeIntent(intent);
         }
     }
 
