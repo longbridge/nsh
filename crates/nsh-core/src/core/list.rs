@@ -1680,9 +1680,8 @@ impl ListState {
         {
             return None;
         }
-        let mut slots = self.slots.iter();
-        let slot = slots.find(|slot| slot.ready() == Some(index))?;
-        (slot.placed == Some(index)).then_some((slot.cell, into))
+        let slot = &self.slots[*self.by_index.get(&index)? as usize];
+        (slot.ready().is_some() && slot.placed == Some(index)).then_some((slot.cell, into))
     }
 
     /// [`Self::measured`] for the row the viewport's start cut, in which what

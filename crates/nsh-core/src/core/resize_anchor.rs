@@ -85,6 +85,16 @@ impl ResizeAnchor {
 #[inline(never)]
 pub(super) fn free(_: Vec<ResizeAnchor>) {}
 
+/// A command scrolls list `key`: it no longer keeps what it showed. The note
+/// stays, without its cell, so that no later round makes another.
+#[cold]
+#[inline(never)]
+pub(super) fn forget_row_anchor(anchors: &mut [RowAnchor], key: Key) {
+    if let Some(a) = anchors.iter_mut().find(|a| a.list == key) {
+        a.cell = NO_KEY;
+    }
+}
+
 impl<M: TextEngine> Core<M> {
     /// What the scroll views show now, from where the last commit put it.
     pub(super) fn resize_anchors(&self) -> Vec<ResizeAnchor> {
@@ -121,8 +131,9 @@ impl<M: TextEngine> Core<M> {
     #[cold]
     #[inline(never)]
     pub(super) fn note_row_anchors(&mut self) {
-        let lists = self.lists.iter();
-        self.row_anchors = lists.filter_map(|&key| self.note_row_anchor(key)).collect();
+        let mut anchors = std::mem::take(&mut self.row_anchors);
+        anchors.extend((self.lists.iter()).filter_map(|&key| self.note_row_anchor(key)));
+        self.row_anchors = anchors;
     }
 
     fn note_row_anchor(&self, key: Key) -> Option<RowAnchor> {
@@ -147,12 +158,14 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// Measures the row list `key` keeps a view of in place, if it is one of
-    /// those `ready` to be: returns how far to scroll, as `ListState::measured`
-    /// does.
+    /// Measures the row list `key` keeps a view of in place, if it is to be:
+    /// returns how far to scroll, as `ListState::measured` does.
+    ///
+    /// It finds the row itself: handed those `Core::update_list` measures, that
+    /// loop is compiled to more instructions for each of them.
     #[cold]
     #[inline(never)]
-    pub(super) fn keep_in_row(&mut self, key: Key, ready: &[Option<lists::CellGeometry>]) -> f32 {
+    pub(super) fn keep_in_row(&mut self, key: Key) -> f32 {
         let Some(i) = self.row_anchors.iter().position(|a| a.list == key) else {
             return 0.0;
         };
@@ -163,9 +176,16 @@ impl<M: TextEngine> Core<M> {
             at,
             ..
         } = self.row_anchors[i];
-        let Some(row) = ready.iter().flatten().find(|row| row.cell == cell) else {
+        let node = &self.nodes[key as usize];
+        let list = node.list.as_ref().expect("list");
+        let slot = list.slots.iter().find(|slot| slot.cell == cell);
+        let Some(index) = slot.and_then(|slot| list.item_to_measure(slot)) else {
             return 0.0;
         };
+        let Some(layout) = self.nodes.get(cell as usize).and_then(|node| node.layout) else {
+            return 0.0;
+        };
+        let height = self.rounded_layout(layout).size.height;
         // Waiting for its render, the cell is not measured in this round.
         if self.awaiting_renders.binary_search(&cell).is_ok() {
             return 0.0;
@@ -181,17 +201,7 @@ impl<M: TextEngine> Core<M> {
         // A later round of the commit goes on from here.
         self.row_anchors[i].at = y;
         let list = self.nodes[key as usize].list.as_mut().expect("list");
-        list.measured_cut(row.index, row.size.height, y - at)
-    }
-
-    /// The app scrolled list `key`: it no longer keeps what it showed. The
-    /// note stays, without its cell, so that no later round makes another.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn forget_row_anchor(&mut self, key: Key) {
-        if let Some(a) = self.row_anchors.iter_mut().find(|a| a.list == key) {
-            a.cell = NO_KEY;
-        }
+        list.measured_cut(index, height, y - at)
     }
 
     /// Where the last layout put view `key` in `cell`, if it is still inside.
@@ -315,7 +325,7 @@ impl<M: TextEngine> Core<M> {
                         && !node.view_style.hidden
                         && !node.is_layout_root()
                         && !self.is_out_of_flow(node))
-                    .then_some((key, y, node.scroll.is_some() || node.children.is_empty()))
+                    .then(|| (key, y, node.scroll.is_some() || node.children.is_empty()))
                 });
             let Some((key, y, innermost)) = next else {
                 return found;

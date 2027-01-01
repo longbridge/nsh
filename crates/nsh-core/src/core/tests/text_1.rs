@@ -510,6 +510,63 @@ fn text_out_of_the_layout_shows_no_glyphs() {
     assert_eq!(text_of(&c.commit().unwrap()), Some(("–".to_owned(), 0)));
 }
 
+/// Texts queued in one commit look up once whether the view around them is
+/// hidden: not what the view before says, nor what one of them says of itself.
+#[test]
+fn texts_beside_hidden_ones_keep_their_glyphs() {
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let mut ops = Vec::new();
+    for (view, view_hidden) in [(10, false), (20, true), (30, false)] {
+        ops.push(Op::Create {
+            id: view,
+            tag: Tag::View,
+        });
+        for (at, hidden) in [(1, false), (2, true), (3, false)] {
+            let text = view + at;
+            ops.push(Op::Create {
+                id: text,
+                tag: Tag::Text,
+            });
+            ops.push(Op::CreateText {
+                id: text + 100,
+                text: "✓".into(),
+            });
+            ops.push(insert(text, text + 100));
+            ops.push(class_op(text, if hidden { "hidden" } else { "flex" }));
+            ops.push(insert(view, text));
+        }
+        ops.push(class_op(view, if view_hidden { "hidden" } else { "flex" }));
+        ops.push(insert(ROOT_ID, view));
+    }
+    apply(&mut c, ops);
+    let chars: Vec<_> = (c.commit().unwrap().items.iter())
+        .filter_map(|i| match i {
+            MountItem::Text { id, layout, .. } => {
+                Some((*id, layout.downcast::<FakeLayout>().unwrap().chars))
+            }
+            _ => None,
+        })
+        .collect();
+    for (id, n) in [
+        (11, 1),
+        (12, 0),
+        (13, 1),
+        (21, 0),
+        (22, 0),
+        (23, 0),
+        (31, 1),
+        (32, 0),
+        (33, 1),
+    ] {
+        assert!(chars.contains(&(id, n)), "{id}: {n} in {chars:?}");
+    }
+}
+
 #[test]
 fn a_clamped_column_is_as_tall_as_its_wrapped_text() {
     let max = [("maxWidth", StyleValue::Number(200.0))];
