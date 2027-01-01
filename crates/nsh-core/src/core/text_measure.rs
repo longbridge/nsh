@@ -1705,8 +1705,10 @@ pub(super) fn fit_content_width<M: TextEngine>(
     let width = available.max(limit.map_or(longest, |limit| longest.min(limit)));
     if let Some((None, size)) = cx.cache
         && size.width.0 <= width
+        && !cx.deferred
     {
-        // Measured with no limit just now, it is the same in this one.
+        // Measured with no limit just now, it is the same in this one. What
+        // is estimated may have been measured in this width before.
         cx.cache = Some((Some(width), size));
     }
     width
