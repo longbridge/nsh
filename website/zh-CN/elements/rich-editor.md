@@ -144,7 +144,7 @@ import { InputAccessoryView } from "nsh/mobile";
 
 ### 气泡菜单
 
-`bubbleMenu` 即 Tiptap 的气泡菜单：应用的内容显示在选区旁，默认在其上方（`bubbleMenuPlacement`，没有空间时翻到另一侧），相距 `bubbleMenuOffset` 点（8），位于一个随文本滚动的浮层中。应用在希望显示它时传入，依据会话的状态：
+`bubbleMenu` 即 Tiptap 的气泡菜单：应用的内容显示在选区旁，默认在其上方（`bubbleMenuPlacement`，没有空间时翻到另一侧），相距 `bubbleMenuOffset` 点（8），位于一个随文本滚动的浮层中。选区只有一部分可见时，它留在可见的那部分旁边；选区完全滚出视野时，它会隐藏。应用在希望显示它时传入，依据会话的状态：
 
 ```tsx
 const revision = signal(editor.revision);

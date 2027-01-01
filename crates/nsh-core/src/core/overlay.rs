@@ -288,6 +288,13 @@ pub(super) struct OverlayState {
     looked_up: Cell<([NodeId; 2], u64)>,
     /// What may hold those in place.
     anchor_held: AnchorHeld,
+    /// Internal (`OverlayProp::AnchorInView`): it goes by the part of its
+    /// anchor in view.
+    pub(super) anchor_in_view: Option<u64>,
+    /// The one of these for which some of the anchor was in view.
+    anchor_seen: Cell<Option<u64>>,
+    /// It is to hide as its anchor does.
+    anchor_out: Cell<bool>,
     /// What it was last placed for.
     placed_for: PlacedFor,
     /// `placed` is its place while `placed_for` and its anchor stay the same:
@@ -528,6 +535,9 @@ impl<M: TextEngine> Core<M> {
                 pass_secondary_press: false,
                 closing: false,
                 escape_only: false,
+                anchor_in_view: None,
+                anchor_seen: Cell::new(None),
+                anchor_out: Cell::new(false),
                 margin_set: false,
                 hinted: false,
                 waiting: None,
@@ -3506,6 +3516,22 @@ impl<M: TextEngine> Core<M> {
         } else if state.anchor_held.0.take().is_some() {
             state.looked_up.take();
         }
+        if let Some(of) = state.anchor_in_view
+            && let Some(bounds) = &mut anchor
+            && let Ok(anchor) = self.key(around[0])
+        {
+            let (part, shows) = self.part_in_view(anchor, *bounds);
+            *bounds = part;
+            // Once all of it is placed.
+            if !during_layout {
+                let hidden = self.nodes[anchor as usize].view_style.hidden;
+                if shows && !hidden {
+                    state.anchor_seen.set(Some(of));
+                }
+                let left = !shows && state.anchor_seen.get() == Some(of);
+                state.anchor_out.set(hidden || left);
+            }
+        }
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
             _ => anchor.or(last_anchor),
@@ -4284,6 +4310,15 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
+    /// Whether overlay `key`, just placed, hides with its anchor
+    /// (`OverlayProp::AnchorInView`): not one the user types into, whose
+    /// field would lose the keyboard.
+    fn hides_with_anchor(&self, key: Key) -> bool {
+        let out = |state: &OverlayState| state.anchor_in_view.is_some() && state.anchor_out.get();
+        self.overlay(key).is_some_and(out)
+            && !(self.focused_input()).is_some_and(|input| self.is_within(input, key))
+    }
+
     /// Places the shown overlays with an anchor again, at the end of the
     /// commit: their anchors may have moved (the layout, the lists,
     /// scrolling).
@@ -4308,6 +4343,8 @@ impl<M: TextEngine> Core<M> {
             let origin = self.overlay_origin(key, frame, anchor, false);
             #[cfg(all(test, debug_assertions))]
             self.check_anchor_pins(key);
+            let hidden = self.hides_with_anchor(key);
+            self.set_kept_hidden(key, hidden);
             if origin != frame.origin {
                 self.set_frame(
                     key,

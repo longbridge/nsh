@@ -43,7 +43,7 @@ impl<M: TextEngine> TextTree for Nodes<'_, M> {
             .is_none_or(|layout| self.0.layout.displays_none(layout))
             || node.view_style.hidden
             || node.spare
-            || node.hidden_in_text
+            || node.kept_hidden
             || !super::measure::valid(&node.frame)
     }
 

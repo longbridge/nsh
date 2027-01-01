@@ -364,7 +364,7 @@ impl<M: TextEngine> Core<M> {
             || rare.windows_backdrop.is_some()
             || parent_list
             || node.spare
-            || node.hidden_in_text
+            || node.kept_hidden
             || displays_none
             || (kind == Kind::Text && node.inherits.color_transition.is_some())
         {
@@ -415,7 +415,7 @@ impl<M: TextEngine> Core<M> {
         if node.props.is_some()
             || node.class_pointer != crate::props::PointerEvents::Auto
             || node.spare
-            || node.hidden_in_text
+            || node.kept_hidden
             || parent_list
             || node.has_overlay_props()
             || node.content_from_right()

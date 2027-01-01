@@ -1460,6 +1460,14 @@ impl Overlay {
         )
     }
 
+    /// Internal (components): with a number, it goes by the part of its anchor
+    /// in view, and hides as that goes out of view; another number as the
+    /// anchor moves to something else ([`OverlayProp::AnchorInView`]).
+    #[doc(hidden)]
+    pub fn anchor_in_view(self, of: impl IntoReactive<Option<u64>>) -> Self {
+        self.bind_prop(of, |v| Prop::Overlay(OverlayProp::AnchorInView(v)))
+    }
+
     /// Places it beside the element carrying `anchor`, outside the edges
     /// of the one carrying `edges` (the menu around it), as a submenu
     /// beside its row ([`OverlayAnchor::Beside`]).

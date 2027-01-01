@@ -54,6 +54,18 @@ fn aligned(
     }
 }
 
+/// Cuts `side` of a box to `from..to`; whether any of it was inside. One
+/// without a length, as a caret's, is inside at the very edge too, give or
+/// take the rounding of positions.
+fn keep_inside(side: &mut (Points, Points), from: Points, to: Points) -> bool {
+    let (start, end) = *side;
+    *side = (start.max(from).min(to), end.max(from).min(to));
+    match start < end {
+        true => side.0 < side.1,
+        false => (side.0 - start).0.abs() < 0.5,
+    }
+}
+
 /// Whether `node` was laid out: its frame is a place in its parent.
 #[inline]
 fn has_frame(node: &super::Node) -> bool {
@@ -601,7 +613,7 @@ impl<M: TextEngine> Core<M> {
         if node.layout.is_none()
             || !valid(&node.frame)
             || node.view_style.hidden
-            || node.hidden_in_text
+            || node.kept_hidden
         {
             return None;
         }
@@ -1497,6 +1509,37 @@ impl<M: TextEngine> Core<M> {
     /// laid out at). What is placed against the view goes by this.
     pub(super) fn shown_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         self.shown(self.key(id).ok()?).map(|(bounds, _)| bounds)
+    }
+
+    /// What the scroll views and the clipping views around `key` show of
+    /// `bounds`, its box in its root view, and whether that is any of it: of
+    /// one out of view, the edge it is behind.
+    pub(super) fn part_in_view(
+        &self,
+        mut key: Key,
+        bounds: Bounds<Points>,
+    ) -> (Bounds<Points>, bool) {
+        let mut shows = true;
+        let mut x = (bounds.origin.x, bounds.right());
+        let mut y = (bounds.origin.y, bounds.bottom());
+        while !self.nodes[key as usize].is_overlay() && !self.own_root_view(key) {
+            key = self.nodes[key as usize].parent;
+            if key == NO_KEY {
+                break;
+            }
+            if self.nodes[key as usize].clips_hits()
+                && let Some((view, _)) = self.shown(key)
+            {
+                shows &= keep_inside(&mut x, view.origin.x, view.right())
+                    & keep_inside(&mut y, view.origin.y, view.bottom());
+            }
+        }
+        let size = Size {
+            width: x.1 - x.0,
+            height: y.1 - y.0,
+        };
+        let origin = point(x.0, y.0);
+        (Bounds { origin, size }, shows)
     }
 
     /// Calls `f` with `key` and the views around it up to its root view, and

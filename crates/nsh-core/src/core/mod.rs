@@ -1158,10 +1158,12 @@ struct Node {
     /// still shows its last row, so it is hidden from sight, touches and
     /// assistive technology ([`Core::set_spare`]).
     spare: bool,
-    /// An attachment of a text inside a hidden span (`visibility:
-    /// "hidden"`): hidden with the span's characters, from sight, touches
-    /// and assistive technology ([`Core::hide_attachments`]).
-    hidden_in_text: bool,
+    /// Hidden from sight, touches and assistive technology though its own
+    /// style shows it ([`Core::set_kept_hidden`]): an attachment of a text
+    /// inside a hidden span (`visibility: "hidden"`), with the span's
+    /// characters ([`Core::hide_attachments`]); an overlay that hides with
+    /// its anchor ([`crate::OverlayProp::AnchorInView`]).
+    kept_hidden: bool,
     /// A list cell the render window left behind as the list scrolled: it
     /// shows a row out of the window where that row was laid out last, so
     /// it is left in sight (it is out of it, and soon reused) but hidden
@@ -1573,7 +1575,7 @@ impl Node {
         if self.list.as_ref().is_some_and(|l| l.parent) {
             style.overflow_hidden = true;
         }
-        if self.spare || self.hidden_in_text {
+        if self.spare || self.kept_hidden {
             style.hidden = true;
         }
         // A text without a transition of its own eases the color it
@@ -1686,7 +1688,7 @@ impl Node {
         if props.disabled {
             props.accessibility.state.disabled = true;
         }
-        if self.spare || self.hidden_in_text || self.left_behind {
+        if self.spare || self.kept_hidden || self.left_behind {
             props.accessibility.hidden = true;
         }
         if let Some(list) = self.list.as_ref().filter(|l| l.parent) {
@@ -1774,7 +1776,7 @@ impl Node {
             emitted: None,
             escapes: false,
             spare: false,
-            hidden_in_text: false,
+            kept_hidden: false,
             left_behind: false,
         }
     }

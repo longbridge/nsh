@@ -351,7 +351,7 @@ impl<M: TextEngine> Core<M> {
         self.forget_node_extras(old_id, true);
 
         // Apply the new child's attachment bookkeeping (mirroring `insert_with_mode`).
-        self.set_hidden_in_text(new_key, false);
+        self.set_kept_hidden(new_key, false);
         if let Some(retags) = self.retags.as_deref_mut() {
             retags.invalidate_parent(parent);
         }
@@ -605,7 +605,7 @@ impl<M: TextEngine> Core<M> {
         if !inline {
             // An attachment hidden with its span leaves the text: shown
             // where it goes (in a text, its block decides again).
-            self.set_hidden_in_text(child, false);
+            self.set_kept_hidden(child, false);
         }
         let node = &mut self.nodes[child as usize];
         node.parent = parent;

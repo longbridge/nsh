@@ -3096,6 +3096,18 @@ pub enum OverlayProp {
     /// (`nsh-base`'s `Select`: the selected item over the trigger).
     #[prop(reset = OverlayProp::Cover(None))]
     Cover(Option<NodeId>),
+    /// Internal (components): with a number, it goes by the part of its
+    /// anchor that the scroll views and the clipping views around the anchor
+    /// show. It hides once that goes out of view, and while the anchor is
+    /// hidden (`visibility`), as with CSS's `position-visibility:
+    /// anchor-visible`; not while the user types into a field in it. Another
+    /// number: the anchor was moved to something else. Out of view from the
+    /// start, that has the overlay at the edge it is behind, for whoever
+    /// moved it there to see (`nsh-base`'s `RichEditor`: its bubble menu, by
+    /// its selections).
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::AnchorInView(None))]
+    AnchorInView(Option<u64>),
     /// Internal (components): replaces the placement anchor as the view
     /// excluded from `onPressOutside` (`Some(Some(id))` excludes `id`,
     /// `Some(None)` excludes no external view, `None` falls back to the
