@@ -2877,6 +2877,12 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
     })
 }
 
+/// Whether GSK measures hinted glyphs with an unhinted copy of their font: GTK 4.16
+/// does with the font itself.
+fn gsk_measures_with_copies() -> bool {
+    gtk::minor_version() != 16
+}
+
 /// The copies of the hinted fonts used last that GSK measures their glyphs with
 /// (`gsk_reload_font`). Pango hands out a font it has made as long as it lives,
 /// and GSK holds only the last one: a text in several fonts would have it made
@@ -2929,7 +2935,7 @@ impl UnhintedCopies {
             fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
         }
 
-        if gtk::minor_version() == 16 {
+        if !gsk_measures_with_copies() {
             return None;
         }
         static RELOAD: OnceLock<Option<Reload>> = OnceLock::new();
@@ -3480,7 +3486,7 @@ fn build(
     let same = |a: &Run, b: &Run| Arc::ptr_eq(&a.font.desc, &b.font.desc);
     let changes = layout.runs.windows(2).filter(|w| !same(&w[0], &w[1]));
     let changes = changes.take(3).count();
-    let by_font = changes == 3;
+    let by_font = changes == 3 && gsk_measures_with_copies();
     let mut stretches: Vec<Stretch> = Vec::new();
     // The fonts of the text, few.
     let mut fonts: Vec<TextFont> = Vec::with_capacity(1);
