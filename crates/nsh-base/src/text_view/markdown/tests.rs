@@ -2379,6 +2379,12 @@ fn prose_dollars_cost_no_further_parse() {
         "Run sort <in $A >out with \"$FOO\" *or* \"$BAR\" now.",
         "Get https://$HOST/a, http://my_host/$ID or http://$HOST:$PORT/${ID} with \"$FOO\" *or* \"$BAR\" now.",
         "1. Run:\n\n   ~~~sh\n   echo $HOME `$USER\n   ~~~\n\n2. Set \"$FOO\" *or* \"$BAR\" now.",
+        // Nothing to guess about what is next to them.
+        "[$a] and [x][$a] with \"$FOO\" *or* \"$BAR\" now.\n\n[$a]: /u",
+        "See [a [b](/$x) c](/$y) with \"$FOO\" *or* \"$BAR\" now.",
+        "Get https://a.dev/x[$I] with \"$FOO\" *or* \"$BAR\" now.",
+        "Say `a|$b` with \"$FOO\" *or* \"$BAR\" now.\n\n| a |\n| - |",
+        "Say `a\n# b` with \"$FOO\" *or* \"$BAR\" now.",
     ] {
         PARSED_BYTES.with(|b| b.set(0));
         blocks(text);
@@ -2401,6 +2407,34 @@ fn a_wrong_guess_costs_one_parse() {
     let parsed = PARSED_BYTES.with(std::cell::Cell::get);
     assert!(parsed <= 3 * text.len(), "{parsed}, {}", text.len());
     assert_eq!(found.matches("InlineMath").count(), 20, "{found}");
+}
+
+/// A `$` in the label of a definition is the one of its references, whatever is
+/// beside them.
+#[test]
+fn references_with_a_dollar_find_their_definition() {
+    let count = |text: &str| {
+        let shown = format!("{:?}", *tree(&Parser::default(), text, true).root);
+        let count = |name: &str| shown.matches(name).count();
+        (count("Reference {"), count("InlineMath"), count("Link {"))
+    };
+    let set = "\"$FOO\" *or* \"$BAR\"";
+    for (text, expected) in [
+        ("[$a], [x][$a], [$a][] and ![$a]", (4, 0, 0)),
+        ("[x][$a]$x$", (1, 1, 0)),
+        // A formula goes before the text of a link.
+        ("[$a] $b$", (1, 1, 0)),
+        ("[$a$]", (0, 1, 0)),
+        ("[$b]", (0, 0, 0)),
+        ("`[$a]` and [x](/$a)", (0, 0, 1)),
+    ] {
+        let text = format!("{text} {set}\n\n[$a]: /u\n");
+        assert_eq!(count(&text), expected, "{text}");
+    }
+    // No definition, as it is in a paragraph.
+    assert_eq!(count(&format!("a\n[$a]: /u\n{set}")), (0, 0, 0));
+    // The text of an image may have a link.
+    assert_eq!(count("![a [b](/$x) c](/$y)"), (0, 0, 0));
 }
 
 /// What the parser is given for prose `$` is nowhere in the tree.

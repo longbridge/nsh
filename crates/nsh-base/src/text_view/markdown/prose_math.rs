@@ -76,7 +76,7 @@ impl StandIns {
             mdx,
             autolinks: constructs.gfm_autolink_literal,
             guesses,
-            tables: None,
+            table: (0..0, false),
             end: 0,
             last_line: 0,
             no_comment: 0,
@@ -85,6 +85,10 @@ impl StandIns {
             prose: Vec::new(),
             pairs: false,
             taken: Vec::new(),
+            labels: Vec::new(),
+            has_label: None,
+            link: 0,
+            has_image: None,
         };
         let mut all = true;
         // From the start of its paragraph, but a JSX tag may hold blank lines.
@@ -116,7 +120,10 @@ impl StandIns {
             };
         }
         // A definition's label and its references take it, and have to match.
-        if has(text, b']') && defines_dollar(text) {
+        if has(text, b']') && defines_dollar(text, &scan.labels) {
+            return prose_left;
+        }
+        if !all && !scan.labels.is_empty() {
             return prose_left;
         }
         if !scan.pairs {
@@ -150,6 +157,9 @@ impl StandIns {
                     .flatten()
                     .any(|at| matches!(bytes.get(at), Some(b'*' | b'_' | b'~')));
             if beside && mark == STAND_IN {
+                if !scan.labels.is_empty() {
+                    return prose_left;
+                }
                 // It may pair with a `$` after it, so those are not certain.
                 all = false;
                 scan.taken.retain(|taken| taken.end <= at);
@@ -200,6 +210,8 @@ pub(super) fn reads(root: &mut Node, taken: &[Range<usize>]) -> Vec<bool> {
                 | Node::Html(_)
                 | Node::Link(_)
                 | Node::Image(_)
+                | Node::LinkReference(_)
+                | Node::ImageReference(_)
                 | Node::Definition(_)
                 | Node::Math(_)
                 | Node::Code(_)
@@ -240,8 +252,9 @@ struct Scan<'t> {
     /// Whether to go on behind what is not certain, and the guesses that are
     /// wrong, in order.
     guesses: Option<&'t [Range<usize>]>,
-    /// Whether it may have a table, once that is asked.
-    tables: Option<bool>,
+    /// The lines between two blank ones that were last looked at for a table, and
+    /// whether they may have one.
+    table: (Range<usize>, bool),
     /// Where the paragraph ends at the latest, and where its last line starts.
     end: usize,
     last_line: usize,
@@ -258,6 +271,15 @@ struct Scan<'t> {
     pairs: bool,
     /// The guesses, in order.
     taken: Vec<Range<usize>>,
+    /// Where the labels start whose `$` is settled, in order.
+    labels: Vec<usize>,
+    /// Whether the label of a definition may have a `$`, once that is asked.
+    has_label: Option<bool>,
+    /// Where the destination of the last link with a `$` ends, if it is sure to be
+    /// none of an image.
+    link: usize,
+    /// Whether it may have an image, once that is asked.
+    has_image: Option<bool>,
 }
 
 impl Scan<'_> {
@@ -346,6 +368,11 @@ impl Scan<'_> {
         let next = at + 1;
         match bytes[at] {
             b'$' if bytes.get(next) == Some(&b'$') => self.run(at),
+            b'$' if has_close(&bytes[next..])
+                && let Some(next) = self.label(at) =>
+            {
+                Some(next)
+            }
             b'$' => self.dollar(at),
             b'`' => self.run(at),
             b'\\' if bytes.get(next).is_some_and(u8::is_ascii_punctuation) => Some(next + 1),
@@ -379,7 +406,7 @@ impl Scan<'_> {
                 let end = next + 1 + resource.len();
                 // A bare URL in it goes on behind it where it is no link.
                 if takes_dollar(resource) || resource.iter().any(|b| b":wW".contains(b)) {
-                    self.guess(at..end, end, next)
+                    self.link_end(at, end)
                 } else {
                     Some(end)
                 }
@@ -451,12 +478,17 @@ impl Scan<'_> {
         if !part.iter().any(|b| matches!(b, b'|' | b'\n')) {
             return Some(end);
         }
-        if part.contains(&b'|') && self.has_tables() {
+        if part.contains(&b'|') && self.has_table(at) {
             return None;
         }
         if part.contains(&b'\n') {
             // The next line may start another block.
             let text = run_end(self.text.as_bytes(), at);
+            let mut lines = part.split(|&b| b == b'\n').skip(1);
+            let block = text - at > 1 && starts_line(self.text.as_bytes(), at);
+            if !block && lines.any(ends_paragraph) {
+                return Some(text);
+            }
             return self.guess(at..end, end, text);
         }
         Some(end)
@@ -474,6 +506,74 @@ impl Scan<'_> {
             return (!starts_line(bytes, at)).then_some(at + 1);
         };
         self.markup(at..at + 2 + close + 3)
+    }
+
+    /// Takes the destination of the link whose text the `]` at byte `at` ends, up to
+    /// byte `end`, unless it is in the text of another link.
+    #[inline(never)]
+    fn link_end(&mut self, at: usize, end: usize) -> Option<usize> {
+        let (text, next) = (self.text, at + 1);
+        let bytes = text.as_bytes();
+        if self.taken.last().is_some_and(|last| last.end == self.link)
+            && !bytes[self.link..at].iter().any(|b| b"[]".contains(b))
+        {
+            return Some(next);
+        }
+        let goes_on = self.guess(at..end, end, next);
+        if goes_on == Some(end)
+            && is_link(&bytes[..at])
+            && !*self.has_image.get_or_insert_with(|| text.contains("!["))
+        {
+            self.link = end;
+        }
+        goes_on
+    }
+
+    /// Takes the definition whose label has the `$` at byte `at`, if that is all
+    /// there is to tell. A reference to it takes the same stand-in, or its `$` is
+    /// in a formula and it is none.
+    #[inline(never)]
+    fn label(&mut self, at: usize) -> Option<usize> {
+        let bytes = &self.text.as_bytes()[..self.end];
+        let simple = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'-';
+        let start = at - bytes[..at].iter().rev().take_while(simple).count();
+        let start = start.checked_sub(1).filter(|&at| bytes[at] == b'[')?;
+        let close = at + 1 + bytes[at + 1..].iter().take_while(simple).count();
+        // With a link's text before it, a reference goes before a formula.
+        if bytes.get(close) == Some(&b']') && bytes[..start].ends_with(b"]") {
+            let text = self.text;
+            if !*self
+                .has_label
+                .get_or_insert_with(|| defines_dollar(text, &[]))
+            {
+                return None;
+            }
+            let end = close + 1;
+            return self.settle(at, start..end);
+        }
+        if !bytes[close..].starts_with(b"]:") || !starts_line(bytes, start) {
+            return None;
+        }
+        let rest = &bytes[close + 2..];
+        let rest = &rest[..rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len())];
+        let url = rest.trim_ascii();
+        // A title, or the destination on the next line, is not looked at.
+        if url.is_empty() || url.iter().any(u8::is_ascii_whitespace) || takes_dollar(url) {
+            return None;
+        }
+        // Without guesses, it has to be read as on its own.
+        self.guesses?;
+        let end = close + 2 + blanks(rest) + url.len();
+        self.labels.push(start);
+        self.settle(at, start..end)
+    }
+
+    /// Takes the `$` at byte `at` for text that `taken` has, unless that is wrong.
+    fn settle(&mut self, at: usize, taken: Range<usize>) -> Option<usize> {
+        let end = taken.end;
+        let next = self.guess(taken, end, at).filter(|&next| next == end)?;
+        self.prose.push(at);
+        Some(next)
     }
 
     /// Takes the `]` at byte `at` before a `:`, and the destination behind it if
@@ -538,7 +638,7 @@ impl Scan<'_> {
             let end = url.iter().position(u8::is_ascii_whitespace);
             let url = &url[..end.unwrap_or(url.len())];
             if let Some(last) = url.iter().rposition(|b| takes_dollar(&[*b])) {
-                let simple = !url.iter().any(|b| b"[]`<\\".contains(b));
+                let simple = !url.iter().any(|b| b"`<\\".contains(b)) && closes_brackets(url);
                 let end = at + url.len();
                 let taken = at..at + last + 1;
                 return simple.then(|| self.guess(taken, end, next)).flatten();
@@ -550,13 +650,48 @@ impl Scan<'_> {
         Some(end.map_or(self.url, |end| at + end))
     }
 
-    /// Whether a `|` may end a cell, and with it what is in it.
-    fn has_tables(&mut self) -> bool {
-        *self.tables.get_or_insert_with(|| {
-            let mut lines = self.text.lines();
-            lines.any(|line| is_delimiter_row(line.as_bytes()))
-        })
+    /// Whether a `|` near byte `at` may end a cell, and with it what is in it.
+    #[inline(never)]
+    fn has_table(&mut self, at: usize) -> bool {
+        if !self.table.0.contains(&at) {
+            let is_blank = |line: &&str| line.trim_ascii().is_empty();
+            let (before, after) = self.text.split_at(at);
+            let (before, line) = before.split_at(before.rfind('\n').map_or(0, |i| i + 1));
+            let lines = before.split_inclusive('\n').rev();
+            let above: usize = lines.take_while(|l| !is_blank(l)).map(str::len).sum();
+            let mut end = at + after.find('\n').map_or(after.len(), |i| i + 1);
+            let lines = self.text[end..].split_inclusive('\n');
+            end += lines
+                .take_while(|l| !is_blank(l))
+                .map(str::len)
+                .sum::<usize>();
+            let lines = at - line.len() - above..end;
+            let mut rows = self.text[lines.clone()].lines();
+            self.table = (lines, rows.any(|line| is_delimiter_row(line.as_bytes())));
+        }
+        self.table.1
     }
+}
+
+/// Whether `rest` may go on with the end of a label.
+fn has_close(rest: &[u8]) -> bool {
+    let simple = |b: &u8| b.is_ascii_alphanumeric() || *b == b'-';
+    rest.iter().find(|b| !simple(b)) == Some(&b']')
+}
+
+/// Whether all brackets in `url` are pairs side by side, and none the text or the
+/// label of a link.
+fn closes_brackets(url: &[u8]) -> bool {
+    let mut open = false;
+    for (i, b) in url.iter().enumerate() {
+        match b {
+            b'[' if !open => open = true,
+            b']' if open && !matches!(url.get(i + 1), Some(b'(' | b'[' | b':')) => open = false,
+            b'[' | b']' => return false,
+            _ => {}
+        }
+    }
+    !open
 }
 
 /// The runs of `marker` in `bytes` from `end` on.
@@ -608,6 +743,26 @@ fn tag_end(bytes: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
+/// Whether `line` is a heading or the line below one, and so nothing goes on over
+/// it.
+fn ends_paragraph(line: &[u8]) -> bool {
+    let indent = line.iter().take_while(|&&b| b == b' ').count();
+    let line = &line[indent..];
+    let marks = run_end(line, 0);
+    indent < 4
+        && match line.first() {
+            Some(b'#') => marks < 7 && line.get(marks) == Some(&b' '),
+            Some(b'-') => marks > 2 && marks == line.len(),
+            _ => false,
+        }
+}
+
+/// Whether the `]` behind `before` is sure to end the text of a link.
+fn is_link(before: &[u8]) -> bool {
+    let open = before.iter().rposition(|b| b"[`\\<>\"$".contains(b));
+    open.is_some_and(|open| before[open] == b'[' && !before[..open].ends_with(b"\\"))
+}
+
 /// Whether nothing but the markers of quotes and list items is before byte `at`
 /// on its line.
 fn starts_line(bytes: &[u8], at: usize) -> bool {
@@ -621,14 +776,17 @@ fn starts_line(bytes: &[u8], at: usize) -> bool {
     matches!(before, None | Some(b'\n'))
 }
 
-/// Whether a `$` may be in the label of a definition in `text`.
-fn defines_dollar(text: &str) -> bool {
+/// Whether a `$` may be in the label of a definition in `text`, but for those at
+/// `settled`.
+fn defines_dollar(text: &str, settled: &[usize]) -> bool {
     let mut from = 0;
     text.match_indices("]:").any(|(end, colon)| {
         let before = &text[from..end];
         let start = before.rfind('[').map_or(from, |start| from + start);
         from = end + colon.len();
-        text[start..end].contains(['$', '\\']) && starts_line(text.as_bytes(), start)
+        text[start..end].contains(['$', '\\'])
+            && starts_line(text.as_bytes(), start)
+            && settled.binary_search(&start).is_err()
     })
 }
 
