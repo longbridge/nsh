@@ -413,11 +413,11 @@ impl simplecss::Element for Recorder<'_> {
 }
 
 /// A quicker hash than the default one, with a random key as that has.
-struct Random(u64, u64);
+pub(super) struct Random(u64, u64);
 
 impl Random {
     /// For a map that stays empty, as a random key takes a while to make.
-    const NONE: Self = Self(0, 1);
+    pub(super) const NONE: Self = Self(0, 1);
 }
 
 impl Default for Random {
@@ -436,12 +436,47 @@ impl BuildHasher for Random {
 }
 
 /// What was hashed so far, and the factor of a [`Random`].
-struct Mix(u64, u64);
+pub(super) struct Mix(u64, u64);
 
 impl Mix {
     fn add(&mut self, word: u64) {
         let product = u128::from(self.0 ^ word) * u128::from(self.1);
         self.0 = product as u64 ^ (product >> 64) as u64;
+    }
+}
+
+/// The `bytes` as a number, of which there are fewer than 8.
+#[inline]
+pub(super) fn few_bytes(bytes: &[u8]) -> u64 {
+    let length = bytes.len();
+    if let (Some(first), Some(last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        // These meet in the middle, with the same bytes there.
+        let first = u64::from(u32::from_be_bytes(*first));
+        first << (8 * (length - 4)) | u64::from(u32::from_be_bytes(*last))
+    } else if let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) {
+        let middle = u64::from(bytes[length / 2]) << (8 * (length - 1 - length / 2));
+        u64::from(first) << (8 * (length - 1)) | middle | u64::from(last)
+    } else {
+        0
+    }
+}
+
+/// Whether `sought` is in `bytes`, which are fewer than 16.
+#[inline]
+pub(super) fn contains(bytes: &[u8], sought: u8) -> bool {
+    const ONES: u64 = u64::MAX / 255;
+    // A byte that is zero then borrows from its highest bit.
+    let has = |word: u64| {
+        let word = word ^ (ONES * u64::from(sought));
+        word.wrapping_sub(ONES) & !word & (ONES << 7) != 0
+    };
+    match (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+        (Some(first), Some(last)) => {
+            has(u64::from_le_bytes(*first)) || has(u64::from_le_bytes(*last))
+        }
+        _ if bytes.is_empty() => false,
+        // The first byte takes the place of those that are not there.
+        _ => has(few_bytes(bytes) | (ONES * u64::from(bytes[0])) << (8 * bytes.len())),
     }
 }
 
@@ -451,10 +486,7 @@ impl Hasher for Mix {
         for word in words {
             self.add(u64::from_le_bytes(*word));
         }
-        let rest = rest
-            .iter()
-            .fold(rest.len() as u64, |all, &b| all << 8 | u64::from(b));
-        self.add(rest);
+        self.add(few_bytes(rest) | (rest.len() as u64) << (8 * rest.len()));
     }
 
     fn write_u64(&mut self, word: u64) {
@@ -642,13 +674,34 @@ fn is_small<'a>(
     // Most are for a class, an id or a name.
     rules.all = Set::default();
     rules.names = HashMap::default();
-    for (name, set) in sets {
+    // Where there are many, most of them are often for a class that no element has.
+    let is_long = sets.len() as u64 > sheets.elements / 8;
+    let classes = is_long.then(|| sheets.class_bits(doc));
+    let mut has_names = false;
+    let mut rest = &sets[..];
+    while let Some(&(name, _)) = rest.first() {
+        if let Some(("class", class)) = name
+            && classes.is_some_and(|classes| classes & class_bit(class.as_bytes()) == 0)
+        {
+            has_names = true;
+            rest = &rest[1..];
+            continue;
+        }
+        // Many in a row may be for the same.
+        let is_other = |(next, _): &(_, _)| !is_same(&name, next);
+        let same = rest.iter().position(is_other).unwrap_or(rest.len());
+        let mut set = Set::default();
+        for (_, one) in &rest[..same] {
+            set.add(*one);
+        }
+        rest = &rest[same..];
         match name.filter(|(attribute, _)| rules.asks(attribute)) {
             Some(name) => rules.names.entry(name).or_default().add(set),
             None => rules.all.add(set),
         }
     }
-    if rules.names.is_empty() {
+    has_names |= !rules.names.is_empty();
+    if !has_names {
         return Ok(false);
     }
     // That may be enough where each has little, and tells nothing about only
@@ -670,6 +723,45 @@ fn is_small<'a>(
     }
     let look = look.get_or_init(|| Look::of(doc));
     Ok(rules.fit_names(doc, look, sheets, inherits()))
+}
+
+/// Whether both names are the same: most that are not differ in the last byte.
+fn is_same(name: &Option<Name<'_>>, next: &Option<Name<'_>>) -> bool {
+    match (name, next) {
+        (Some(name), Some(next)) => {
+            name.1.len() == next.1.len()
+                && name.1.as_bytes().last() == next.1.as_bytes().last()
+                && name == next
+        }
+        (name, next) => name.is_none() && next.is_none(),
+    }
+}
+
+/// A bit for the length and the last byte of a name, to tell most others.
+#[inline]
+pub(super) fn class_bit(name: &[u8]) -> u64 {
+    let last = name.last().map_or(0, |&last| usize::from(last));
+    1 << ((last + 5 * name.len()) % 64)
+}
+
+/// The [`class_bit`] of each class that an element has.
+fn class_bits(doc: &Document<'_>) -> u64 {
+    let mut bits = 0;
+    let mut last = "";
+    for node in doc.descendants() {
+        for attribute in node.attributes().filter(|it| it.name() == "class") {
+            let value = attribute.value();
+            // Many in a row often have the same.
+            if std::mem::replace(&mut last, value) == value {
+                continue;
+            }
+            // Only a space is between two, but not all that reads them knows that.
+            for class in value.split(' ').chain(value.split_ascii_whitespace()) {
+                bits |= class_bit(class.as_bytes());
+            }
+        }
+    }
+    bits
 }
 
 /// The most that an element of a document may have, which is quicker to tell
@@ -766,7 +858,11 @@ impl<'a, 'input> Look<'a, 'input> {
                 own += 1;
                 length += name.len() + value.len();
                 if name == "class" {
-                    let spaces = value.bytes().filter(|byte| *byte == b' ').count();
+                    let is_one = value.len() < 16 && !contains(value.as_bytes(), b' ');
+                    let spaces = match is_one {
+                        true => 0,
+                        false => limits::count(value, |byte| byte == b' ') as usize,
+                    };
                     list += value.len() + 8 * NAME as usize * (spaces + 1);
                     own_words += spaces + 1;
                 } else if name == "id" {
@@ -1438,7 +1534,7 @@ impl<'a, F: FnMut(&str) -> Option<Node<'a, 'a>>> Copies<F> {
 
 /// Whether the document declares entities, so that it may hold more than its
 /// text.
-fn has_entities(doc: &Document<'_>) -> bool {
+pub(super) fn has_entities(doc: &Document<'_>) -> bool {
     // They are declared before the root.
     let before = &doc.input_text()[..doc.root_element().range().start];
     !before.is_empty() && before.contains("<!ENTITY")
@@ -1586,10 +1682,17 @@ pub(super) struct Sheets<'a, 'input> {
     pub(super) styles: Vec<Node<'a, 'input>>,
     elements: u64,
     /// Every `<use>`, which copies some of the elements.
-    uses: Vec<Node<'a, 'input>>,
+    pub(super) uses: Vec<Node<'a, 'input>>,
+    /// What [`Self::class_bits`] found.
+    classes: OnceCell<u64>,
 }
 
 impl<'a, 'input> Sheets<'a, 'input> {
+    /// The [`class_bit`] of each class that an element of the document has.
+    pub(super) fn class_bits(&self, doc: &Document<'_>) -> u64 {
+        *self.classes.get_or_init(|| class_bits(doc))
+    }
+
     /// Takes the next element of the document, which is neither a `<style>` nor a
     /// `<use>`.
     #[inline(always)]

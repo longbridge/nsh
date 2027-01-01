@@ -14,12 +14,12 @@ test("the quit key asks before quitting", async () => {
   await app.waitFor("role:button[System]");
 });
 
-test("Alt+F4 asks first on Windows", async () => {
+test("Alt+F4 closes the window on Windows, as its close button does", async () => {
   const app = await open("../App.tsx", { platform: "windows", width: 1200, height: 800 });
   await app.waitFor("role:button[System]");
   await app.keyboard.press("alt+f4");
-  const [dialog] = app.dialogs();
-  expect(dialog.title).toBe("Quit NSH Gallery?");
+  expect(app.dialogs()).toEqual([]);
+  expect(app.windowIds()).toEqual([]);
 });
 
 test("phones have no application menu to quit from", async () => {

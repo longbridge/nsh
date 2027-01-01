@@ -123,6 +123,93 @@ fn IconMenus() -> impl IntoElement {
     view()
 }
 
+#[component]
+fn QuitMenu() -> impl IntoElement {
+    set_application_menu(vec![MenuItem::submenu(
+        "File",
+        [
+            MenuItem::role(MenuRole::Quit),
+            MenuItem::role(MenuRole::Quit).shortcut("mod+shift+q"),
+        ],
+    )]);
+    view()
+}
+
+#[component]
+fn QuitMenuWithTheKeyTaken() -> impl IntoElement {
+    set_application_menu(vec![MenuItem::submenu(
+        "File",
+        [
+            MenuItem::role(MenuRole::Quit),
+            MenuItem::new("Close Project").shortcut("ctrl+q"),
+        ],
+    )]);
+    view()
+}
+
+/// A key the app gave another item is not Quit's as well.
+#[test]
+fn quit_leaves_a_key_the_app_gave_another_item() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: Os::Linux,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<QuitMenuWithTheKeyTaken>());
+    let batch = c.commit().unwrap();
+    let menu = batch
+        .items
+        .iter()
+        .filter_map(desktop)
+        .find_map(|c| match c {
+            DesktopCommand::SetMenu(Some(items)) => Some(items.clone()),
+            _ => None,
+        });
+    let mut keys = Vec::new();
+    Item::each_action(&menu.expect("the menu"), &mut |a| {
+        keys.push(a.shortcut.as_ref().map(crate::desktop::Shortcut::label));
+    });
+    assert_eq!(keys, [None, Some("Ctrl+Q".to_owned())]);
+}
+
+/// A Quit item without a shortcut of its own gets the platform's: none on
+/// Windows, where Alt+F4 closes the window it is pressed in.
+#[test]
+fn quit_has_the_key_that_quits_on_each_platform() {
+    use crate::{desktop::Shortcut, platform::Idiom};
+    let keys = |os, idiom| {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os,
+            idiom,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<QuitMenu>());
+        let batch = c.commit().unwrap();
+        let menu = batch
+            .items
+            .iter()
+            .filter_map(desktop)
+            .find_map(|c| match c {
+                DesktopCommand::SetMenu(Some(items)) => Some(items.clone()),
+                _ => None,
+            });
+        let mut keys = Vec::new();
+        Item::each_action(&menu.expect("the menu"), &mut |a| {
+            keys.push(a.shortcut.as_ref().map(Shortcut::label));
+        });
+        assert!(keys[1].is_some(), "its own stays: {keys:?}");
+        keys[0].clone()
+    };
+    let is = |key: &str| Some(key.to_owned());
+    assert_eq!(keys(Os::Windows, Idiom::Desktop), None);
+    assert_eq!(keys(Os::Linux, Idiom::Desktop), is("Ctrl+Q"));
+    assert_eq!(keys(Os::MacOs, Idiom::Desktop), is("Win+Q"));
+    // A terminal app has one window, which Alt+F4 closes.
+    assert_eq!(keys(Os::Windows, Idiom::Terminal), is("Alt+F4"));
+    assert_eq!(keys(Os::Linux, Idiom::Terminal), is("Alt+F4"));
+}
+
 #[test]
 fn menu_labels_follow_the_language_the_app_shows() {
     use crate::platform::{Languages, Locale};
