@@ -27,13 +27,25 @@ use super::*;
 /// A feature missed leaves a component out of the app; one kept by mistake
 /// only makes it larger.
 pub(crate) fn rust_code_features(app: &RustApp) -> Vec<&'static str> {
-    let mut sources = Vec::new();
+    features_of(app, &app_sources(app))
+}
+
+/// [`rust_code_features`] of the app's `sources` ([`app_sources`]).
+pub(super) fn features_of(app: &RustApp, sources: &[String]) -> Vec<&'static str> {
     let mut roots = HashSet::from(["nsh_base".to_owned()]);
     for dir in &app.watched {
-        read_sources(dir, &mut sources);
         renamed_dependencies(dir, &mut roots);
     }
-    code_features(&sources, roots)
+    code_features(sources, roots)
+}
+
+/// The text of the Rust files of the app's crates.
+pub(super) fn app_sources(app: &RustApp) -> Vec<String> {
+    let mut sources = Vec::new();
+    for dir in &app.watched {
+        read_sources(dir, &mut sources);
+    }
+    sources
 }
 
 /// The text of the Rust files under `dir`, except build output.

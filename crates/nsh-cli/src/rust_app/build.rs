@@ -687,7 +687,9 @@ impl RustApp {
     /// The features [`Self::rust_runner`] builds with, as cargo arguments.
     fn rust_runner_args(&self, platform: Platform, release: bool) -> Vec<String> {
         let mut features = rust_runner_features(platform, release, || {
-            (rust_code_features(self), rust_code_use(self).sound)
+            let sources = code_names::app_sources(self);
+            let used = code_names::features_of(self, &sources);
+            (used, code_use(&sources).sound)
         });
         features.extend(
             rust_runner_web_view(platform, || may_make_web_view(self))
