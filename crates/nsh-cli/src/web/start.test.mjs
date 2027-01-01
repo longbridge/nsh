@@ -114,11 +114,11 @@ const startingPlayer = () => ({
 
 /** The files of `app.locales` the page has as it starts, in a browser that
  * prefers `languages`, and those it asked for. */
-async function startIn(languages, { stored = {}, fetch, choose, address, app = {}, createPlayer = startingPlayer } = {}) {
+async function startIn(languages, { stored = {}, fetch, choose, address, language, app = {}, createPlayer = startingPlayer } = {}) {
   const has = ["de", "en", "zh-Hans"];
   const kept = [Object.getOwnPropertyDescriptor(globalThis, "navigator"), Object.getOwnPropertyDescriptor(globalThis, "localStorage")];
   const define = (name, value) => Object.defineProperty(globalThis, name, { configurable: true, value });
-  define("navigator", { languages });
+  define("navigator", { languages, language });
   define("localStorage", { getItem: (key) => stored[key] ?? null, setItem: (key, value) => { stored[key] = value; }, removeItem: (key) => { delete stored[key]; } });
   try {
     const page = await start({
@@ -140,6 +140,7 @@ test("the page has the texts it shows before the app starts, and no others", asy
   assert.deepEqual((await startIn(["fr", "en-US"])).asked, ["en"]);
   assert.deepEqual((await startIn(["fr"])).asked, ["en"]);
   assert.deepEqual((await startIn([])).asked, ["en"]);
+  assert.deepEqual((await startIn([], { language: "de" })).asked, ["de"]);
   // `t` finds English for `zh-CN`; the app may choose `zh-Hans`.
   const { asked, locales } = await startIn(["zh-CN"]);
   assert.deepEqual(asked, ["en", "zh-Hans"]);
@@ -289,6 +290,31 @@ test("an app still waiting for its language shows once it chooses one that is he
   locales.chosen("en");
   assert.equal(root.style.opacity, "");
   await page;
+});
+
+test("the page keeps its loading screen while an app waits for another language it chose", async () => {
+  const files = held();
+  let locales, root;
+  const page = startIn(["en-US"], {
+    ...files,
+    createPlayer: (element, options) => {
+      ({ locales } = options);
+      root = element;
+      return starts(async ({ setLocale }) => setLocale("de"))(element, options);
+    },
+  });
+  let started = false;
+  page.then(() => { started = true; });
+  while (root?.style.opacity !== "0") await turn();
+  await turn();
+  locales.load("zh-Hans").catch(() => {});
+  locales.chosen("zh-Hans");
+  for (let i = 0; i < 5; i++) await turn();
+  assert.equal(root.style.opacity, "0");
+  assert.equal(started, false);
+  files.arrive("zh-Hans");
+  await page;
+  assert.equal(root.style.opacity, "");
 });
 
 test("an app that waits for something else as it starts shows once its language is there", async () => {

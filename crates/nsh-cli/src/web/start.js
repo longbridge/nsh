@@ -104,14 +104,16 @@ function namedLocale() {
 // The language the app starts in, as `t` finds it, and the one it may choose
 // as it starts.
 function firstLocales() {
+  // As the runtime reads them (`localeSettings`).
+  const languages = navigator.languages?.length ? navigator.languages : [navigator.language ?? "en"];
   let chosen = null;
   try {
-    const [tag, languages] = (localStorage.getItem(localeKey) ?? "").split(" ");
-    if (languages === String(navigator.languages)) chosen = tag;
+    const [tag, before] = (localStorage.getItem(localeKey) ?? "").split(" ");
+    if (before === String(navigator.languages)) chosen = tag;
   } catch { /* Storage is off. */ }
-  const shown = navigator.languages.map(fileOf).find(Boolean) ?? fileOf("en");
+  const shown = languages.map(fileOf).find(Boolean) ?? fileOf("en");
   // `zh-CN` is `zh-Hans`, which many an app chooses.
-  const next = namedLocale() ?? fileOf(chosen) ?? navigator.languages.map((tag) => {
+  const next = namedLocale() ?? fileOf(chosen) ?? languages.map((tag) => {
     try { return fileOf(tag) ?? fileOf(new Intl.Locale(tag).maximize().toString()); } catch { /* Not a tag. */ }
   }).find(Boolean);
   return { shown, next };
@@ -237,7 +239,7 @@ try {
   else await player.runModule(app.code, { ...app, capabilities: app.capabilities ?? "", appId: app.id, params });
   // A language chosen from here on leaves the app on screen.
   starting = false;
-  if (awaited) await showing;
+  while (awaited) await showing;
   if (status.className !== "failed") status.hidden = true;
   player.preloadSides(app.sides);
 } catch (err) {

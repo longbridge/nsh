@@ -63,10 +63,11 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
     for (const [key, value] of Object.entries(table ?? {})) if (typeof value === "string") out[key] = value;
     return out;
   };
-  /** `into` and the `[locale, texts]` of `entries`, whose texts win. */
+  /** `into` and the `[locale, texts]` of `entries`, whose texts win. Tables are never changed, so one that is the
+   * first of its locale is taken as it is. */
   const merged = (into, entries) => {
     const next = Object.assign(Object.create(null), into);
-    for (const [locale, table] of entries) next[locale] = Object.assign(Object.create(null), next[locale], table);
+    for (const [locale, table] of entries) next[locale] = next[locale] ? Object.assign(Object.create(null), next[locale], table) : table;
     return next;
   };
   /** Adds the `[locale, texts]` of `entries` to the translations. */
@@ -221,7 +222,7 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
       }
       version.update(value => value + 1);
       // The engine knows every language the app has, those whose file is not here too.
-      write(407, [files.length ? JSON.stringify({ translations: merged(translations, files.map(locale => [locale, {}])) }) : json]);
+      write(407, [files.length ? JSON.stringify({ translations: merged(translations, files.filter(file => !translations[file]).map(file => [file, {}])) }) : json]);
     },
   };
 }
