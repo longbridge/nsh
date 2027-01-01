@@ -547,9 +547,17 @@ export function run(c: Computation): void {
   }
 }
 
+let made = 0;
+
+/** How many computations were made so far. */
+export function computationsMade(): number {
+  return made;
+}
+
 /** A computation owned by the current owner. */
 export function computation(fn: () => void, user: boolean): Computation {
   const c = new Computation(owner, fn, user);
+  made++;
   if (owner !== null) {
     if (owner.owned === null) owner.owned = [c];
     else owner.owned.push(c);

@@ -34,6 +34,7 @@ mod manifest;
 mod native;
 mod package;
 mod payload;
+mod redraw;
 mod resolve;
 mod shared;
 mod sources;

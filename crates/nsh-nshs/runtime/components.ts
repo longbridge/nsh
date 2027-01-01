@@ -25,7 +25,8 @@ import {
 } from "native:nsh";
 import { AnimatedValue } from "nsh:animated";
 import { list } from "nsh:list";
-import { Elements, Text, ViewNode, awaitReply, blobOf, crossed, element, followProps, inEventOf, insert, insertBefore, nodeOf, prop, remove, renderRows, replies, setTextsOf, spread, takesElement } from "nsh:dom";
+import { Redraw, RenderCall, mayRedraw, rendered } from "nsh:redraw";
+import { Elements, Text, ViewNode, awaitReply, blobOf, crossed, element, followProps, inEventOf, insert, insertBefore, named, nodeOf, prop, remove, renderRows, replies, setTextsOf, spread, takesElement } from "nsh:dom";
 import {
   Cell,
   Computation,
@@ -98,14 +99,6 @@ export function componentAsync<R>(name: string, method: string, node: ViewNode, 
  * made each read). */
 export function hasProp(props: any, key: string): boolean {
   return Object.keys(props).includes(key);
-}
-
-/** What a component's render function gets: the function, the value, and
- * whether the value (an array) is its arguments. */
-interface RenderCall {
-  f: any;
-  value: any;
-  spread: boolean;
 }
 
 /** What was rendered for a prop and key, in a holder the core places. */
@@ -296,7 +289,7 @@ class ComponentHost {
 
   /** Renders `value` for `slot` with `given`, a function the component
    * holds (`once`: called once, with props reading the latest value), else
-   * with prop `name`'s: in the slot's holder, made the first time. */
+   * (`undefined`) with prop `name`'s: in the slot's holder, made the first time. */
   render(name: string, slot: string, value: any, spread: boolean, inline: boolean, given: any, once: boolean): void {
     const f: any = given === undefined ? this.props[name] : given;
     if (typeof f !== "function") return;
@@ -333,22 +326,34 @@ class ComponentHost {
   }
 }
 
+/** The call whose result a holder shows, and what shows the next one's
+ * (made for the second, if at all). */
+class Shows extends Cell<RenderCall> {
+  redraw: Redraw | null = null;
+}
+
 /** Shows `f(value)` in `holder`; the function returned shows another. */
 function renderedEach(holder: ViewNode, f: any, value: any, spread: boolean): (f: any, value: any, spread: boolean) => void {
-  const shown = new Cell<RenderCall>({ f, value, spread }, null, true);
-  insert(
+  const shown = new Shows(new RenderCall(f, value, spread), null, true);
+  const draw = (): any => {
+    const redraw = shown.redraw;
+    return redraw === null ? rendered(shown.value) : redraw.draw(shown.value);
+  };
+  const place = insert(
     holder,
     memo<any>(
       (): any => {
         track(shown);
-        const { f, value, spread } = shown.value;
-        return untracked<any>((): any => (spread ? f(value[0], value[1]) : f(value)));
+        return untracked<any>(draw);
       },
       null,
       true,
     ),
   );
-  return (f: any, value: any, spread: boolean): void => write<RenderCall>(shown, { f, value, spread });
+  return (f: any, value: any, spread: boolean): void => {
+    if (shown.redraw === null && mayRedraw(place)) shown.redraw = new Redraw(place);
+    write<RenderCall>(shown, new RenderCall(f, value, spread));
+  };
 }
 
 /** Shows `f(props)` in `holder`, the props reading the latest value; the
@@ -393,17 +398,21 @@ const ONCE = 4;
 /** The Rust components there are. */
 const componentHosts: WeakMap<ViewNode, ComponentHost> = new WeakMap();
 
+/** The component of node `id`, if it is there. */
+function hostOf(id: number): ComponentHost | undefined {
+  const node = nodeOf(id);
+  return node === undefined ? undefined : componentHosts.get(node);
+}
+
 /** Runs `run` with the component of node `id`, if it is there. */
 function onHost(id: number, run: (host: ComponentHost) => void): void {
-  const node = nodeOf(id);
-  const host = node === undefined ? undefined : componentHosts.get(node);
+  const host = hostOf(id);
   if (host !== undefined) guarded(host.owner, (): void => run(host));
 }
 
 setEventListener(
   (id: number, name: string): boolean => {
-    const node = nodeOf(id);
-    const host = node === undefined ? undefined : componentHosts.get(node);
+    const host = hostOf(id);
     return host !== undefined && host.listens(name);
   },
   (id: number, name: string, data: any): void => {
@@ -413,7 +422,10 @@ setEventListener(
 
 setRenderListeners(
   (id: number, name: string, slot: string, value: any, given: any, how: number): void => {
-    onHost(id, (host: ComponentHost): void =>
+    // (Not [`onHost`], with a function more for each cell.)
+    const host = hostOf(id);
+    if (host === undefined) return;
+    guarded(host.owner, (): void =>
       host.render(name, slot, value, (how & SPREAD) !== 0, (how & INLINE) !== 0, given, (how & ONCE) !== 0),
     );
   },
@@ -767,7 +779,10 @@ setMakers({
   },
   blob: (handle: number, type: string, size: number, name: string | null, lastModified: number): any =>
     blobOf(handle, size, type, name, lastModified),
-  crossed: (node: any): void => crossed(node),
+  crossed: (node: any): void => {
+    crossed(node);
+    named(node);
+  },
   node: (id: number): any => nodeOf(id) ?? null,
   animated: (id: number, kept: number): any => AnimatedValue.wrap(id, new HeldValue("kept", kept)),
   cleanup: (f: () => void): void => undoWithOwner(f),

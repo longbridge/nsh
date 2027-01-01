@@ -610,7 +610,7 @@ impl App {
                         },
                         None => AnyValue::UNDEFINED,
                     };
-                    let (prop, slot) = (prop.to_owned(), format!("{prop}\u{1f}{key}"));
+                    let (prop, slot) = (prop.to_owned(), [&*prop, "\u{1f}", &*key].concat());
                     let how = [
                         (value.spread(), SPREAD),
                         (inline, INLINE),
@@ -621,7 +621,7 @@ impl App {
                         listener.call(cx, (f64::from(id), prop, slot, made, held, f64::from(how)))
                     })
                 });
-                self.finish(result);
+                self.finish_render(result);
             }
             JsEvent::Unrender {
                 host: id,
@@ -663,6 +663,20 @@ impl App {
             crate::errors::failed(&self.shared, e.is_interrupt(), &e.to_string());
         }
         self.run_microtasks();
+    }
+
+    /// [`App::finish`] for a render function. They come by the hundred, one
+    /// after the other: the microtasks run now, and what else
+    /// [`App::run_microtasks`] looks for once, after the last of them
+    /// ([`App::take_ops_in_runs`]).
+    fn finish_render(&mut self, result: Option<Result<(), HostError>>) {
+        if !matches!(result, Some(Ok(()))) || self.shared.borrow().stopped {
+            return self.finish(result);
+        }
+        match self.vm.run_jobs() {
+            Ok(()) => self.rendered = true,
+            Err(e) => self.settle(Err(e)),
+        }
     }
 
     /// Runs the calls of TypeScript functions Rust posted, in order: those
