@@ -4,8 +4,9 @@ import { Button, RichEditor, StarterKit, createRichEditor, defineExtension, type
 
 // Node views pressed on their own area and on a button inside them: an
 // inline stock tag (at 5) and a block card (at 11), neither with a press
-// handler of its own around the whole view. The card has two handles that
-// drag something of the app's, one by a responder and one by a pan.
+// handler of its own around the whole view. The card has handles that drag
+// something of the app's: by a responder, by a pan, and by a pan that starts
+// late.
 const pressed = signal("none");
 
 function Tag(props: RichNodeViewProps) {
@@ -35,6 +36,12 @@ function Card(props: RichNodeViewProps) {
         testID="card-pan"
         class="h-5 w-10"
         onPanEnd={({ translation }) => pressed.set(`pan, moved by ${Math.round(translation.y)}`)}
+      />
+      <View
+        testID="card-late"
+        class="h-5 w-10"
+        panActivation={{ activeOffsetY: 115 }}
+        onPanEnd={({ translation }) => pressed.set(`late, moved by ${Math.round(translation.y)}`)}
       />
     </View>
   );

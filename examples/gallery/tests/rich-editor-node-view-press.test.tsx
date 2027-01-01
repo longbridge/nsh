@@ -41,7 +41,8 @@ test("a button inside a view keeps its press", async () => {
   expect(app.shows("text:Tag AAPL selected")).toBe(false);
 });
 
-for (const handle of ["responder", "pan"]) {
+// (The late one takes the drag with the last move before the button goes up.)
+for (const handle of ["responder", "pan", "late"]) {
   test(`a handle inside a view has its drag to itself (${handle})`, async () => {
     const app = await open("./fixtures/rich-editor-node-view-press.tsx", { platform: "macos" });
     await app.waitFor("text:Card 42");

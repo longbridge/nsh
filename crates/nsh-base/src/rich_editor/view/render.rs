@@ -424,9 +424,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .on_responder_move(
         move |e: &ResponderEvent| match desktop || move_mouse.get() {
             true => {
-                if touches_taken_inside() {
-                    mov.leave_press();
-                }
+                mov.leave_press();
                 mov.drag_to(e.page)
             }
             false => mov.sweep_to(e.page),
@@ -434,7 +432,12 @@ fn content(rv: Rv) -> impl IntoElement {
     )
     .on_responder_release(
         move |_: &ResponderEvent| match desktop || up_mouse.replace(false) {
-            true => up.release(),
+            true => {
+                // A pan starts after the move that starts it is heard here,
+                // which can be the last one.
+                up.leave_press();
+                up.release()
+            }
             false => up.end_sweep(),
         },
     )

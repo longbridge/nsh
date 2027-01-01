@@ -18,7 +18,7 @@ use std::{
 
 use nsh_core::{
     EventPayload, PayloadValue,
-    element::KeyBindingHandle,
+    element::{KeyBindingHandle, touches_taken_inside},
     keymap::{Modifiers, When},
     platform::Os,
     prelude::*,
@@ -5210,13 +5210,14 @@ impl Rv {
         }
     }
 
-    /// A view in the content took the touches of the press (a handle in an
-    /// app's node view): the drag is that view's. What the press selected
+    /// Once a view in the content has the touches of the press (a handle in
+    /// an app's node view), the drag is that view's: what the press selected
     /// stays, and the drag it began here ends with nothing changed. A block
     /// the app carries ([`Self::drag_block`]) is its view's drag, and goes on.
+    /// Asked by the responder's listeners.
     pub(crate) fn leave_press(&self) {
         let carried = |drag: &Drag| drag.moving.as_ref().is_some_and(|m| m.source.is_some());
-        if self.drag.borrow().as_ref().is_some_and(carried) {
+        if !touches_taken_inside() || self.drag.borrow().as_ref().is_some_and(carried) {
             return;
         }
         self.drag.borrow_mut().take();
