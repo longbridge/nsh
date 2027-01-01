@@ -410,6 +410,10 @@ pub(crate) struct Rule {
     important: bool,
     /// Names theme tokens ([`deps::THEME`]).
     theme: bool,
+    /// Of a style prop's typed styles (`trackStyle`, Rust's): after the
+    /// rules of the same rank without it, so over them and under every
+    /// rule of one more variant.
+    pub(crate) given: bool,
 }
 
 /// One variant's place in Tailwind's variant order (Tailwind sorts the
@@ -456,19 +460,13 @@ const BREAKPOINT_UNITS: [&str; 4] = ["", "pt", "px", "rem"];
 /// highest, and a rule with one more variant comes later. Plain
 /// utilities have none and come first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Rank {
-    keys: Vec<Key>,
-    /// Of a style prop's typed styles (`trackStyle`, Rust's): compared
-    /// after the keys, so over the rules of the same variants without it
-    /// and under every rule of one more variant.
-    pub(crate) given: bool,
-}
+pub(crate) struct Rank(Vec<Key>);
 
 impl Rank {
     /// Adds `key`, keeping the keys highest first.
     pub(crate) fn add(&mut self, key: Key) {
-        if let Err(i) = self.keys.binary_search_by(|k| key.cmp(k)) {
-            self.keys.insert(i, key);
+        if let Err(i) = self.0.binary_search_by(|k| key.cmp(k)) {
+            self.0.insert(i, key);
         }
     }
 
@@ -485,10 +483,7 @@ impl Rank {
 
 impl From<Key> for Rank {
     fn from(key: Key) -> Self {
-        Rank {
-            keys: vec![key],
-            given: false,
-        }
+        Rank(vec![key])
     }
 }
 
@@ -567,6 +562,7 @@ impl Rule {
             rank: rank.into(),
             important: false,
             theme: false,
+            given: false,
         }
     }
 
@@ -597,17 +593,20 @@ impl Rule {
     }
 
     /// [`Rule::new`], also requiring the nearest ancestor group `group`
-    /// (`""`: unnamed) in its states, and dark appearance when `dark`.
+    /// (`""`: unnamed) in its states, and dark appearance when `dark`;
+    /// `given`: of a style prop ([`Rule::given`]).
     pub(crate) fn with(
         states: u16,
         group: Option<(&str, u16)>,
         dark: bool,
+        given: bool,
         rank: Rank,
         decls: Vec<Decl>,
     ) -> Self {
         let mut rule = Self::new(states, rank, decls);
         rule.cond.group = group.map(|(name, states)| (name.into(), states));
         rule.cond.dark = dark.then_some(true);
+        rule.given = given;
         rule
     }
 }
@@ -1058,7 +1057,7 @@ impl ClassList {
             list.groups = groups;
         }
         list.rules
-            .sort_by(|a, b| (a.important, &a.rank).cmp(&(b.important, &b.rank)));
+            .sort_by(|a, b| (a.important, &a.rank, a.given).cmp(&(b.important, &b.rank, b.given)));
         list
     }
 
@@ -1125,7 +1124,7 @@ impl ClassList {
         list.unknown.extend(over.unknown.iter().cloned());
         list.tracked |= over.tracked;
         list.rules
-            .sort_by(|a, b| (a.important, &a.rank).cmp(&(b.important, &b.rank)));
+            .sort_by(|a, b| (a.important, &a.rank, a.given).cmp(&(b.important, &b.rank, b.given)));
         list
     }
 }
@@ -1290,7 +1289,7 @@ fn parse_tokens(classes: &str, mut parse_token: impl FnMut(&str) -> Option<Token
     }
     // Stable: equal ranks keep the order of the string.
     list.rules
-        .sort_by(|a, b| (a.important, &a.rank).cmp(&(b.important, &b.rank)));
+        .sort_by(|a, b| (a.important, &a.rank, a.given).cmp(&(b.important, &b.rank, b.given)));
     list
 }
 
@@ -1428,6 +1427,7 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
         // `rounded-md` with a `radius-md` token: one rule, since numbers
         // are the same in both appearances, that follows the tokens.
         theme: utilities::reads_token(theme, utility),
+        given: false,
     }))
 }
 
@@ -1487,6 +1487,7 @@ fn themed(
         rank: rank.clone(),
         important,
         theme: true,
+        given: false,
     };
     // `dark:bg-primary` only needs the dark values.
     if dark_only {
@@ -1698,7 +1699,7 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                     }
                     let mut group = Rank::default();
                     group.add_group(&Key::data(data), name);
-                    return group.keys.pop();
+                    return group.0.pop();
                 }
                 let (bit, inner) = match s {
                     "hover" => (HOVERED, rank::HOVER),
@@ -1725,7 +1726,7 @@ fn variant(theme: &Theme, v: &str, cond: &mut Condition) -> Option<Key> {
                 entry.1 |= bit;
                 let mut group = Rank::default();
                 group.add_group(&inner, name);
-                return group.keys.pop();
+                return group.0.pop();
             }
             if let Some(query) = v.strip_prefix('@') {
                 return container_variant(theme, query, cond);

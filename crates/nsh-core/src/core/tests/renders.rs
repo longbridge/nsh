@@ -1528,6 +1528,77 @@ fn a_part_style_lowered_without_classes_is_lowered_again_for_them() {
     assert_eq!(heights, [21.0, 20.0, 20.0, 20.0, 22.0]);
 }
 
+/// Bound paint of the element's own beside a part style's paint: under
+/// the part's background, beside its opacity, and beside its background.
+#[component]
+fn PaintBesidePartStyles() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let step = signal(0u32);
+    let part = || StyleRefinement::default();
+    let color = move || match step.get() % 2 {
+        0 => rgb(0x336699),
+        _ => rgb(0x993366),
+    };
+    view()
+        .on_press(move || step.update(|s| *s += 1))
+        .child(
+            view()
+                .w(px(10.0))
+                .inline_style(Style::from(part().bg(rgb(0x00ff00))))
+                .bg(color),
+        )
+        .child(
+            view()
+                .w(px(10.0))
+                .inline_style(Style::from(part().opacity(0.5)))
+                .bg(color),
+        )
+        .child(
+            view()
+                .w(px(10.0))
+                .inline_style(Style::from(part().bg(rgb(0x00ff00))))
+                .translate_x(move || px(step.get() as f32)),
+        )
+}
+
+#[test]
+fn bound_paint_beside_a_part_styles_paint_is_patched_in_place() {
+    let mut c = core();
+    c.mount_root(&Root::new::<PaintBesidePartStyles>(|| ()));
+    let batch = c.commit().unwrap();
+    let top = views::root_host(&batch);
+    let parts = c.nodes[c.key(top).unwrap() as usize].children.to_vec();
+    let classes = |c: &Core<FakeEngine>| {
+        (parts.iter())
+            .map(|&p| c.nodes[p as usize].classes.clone().map(|l| std::rc::Rc::as_ptr(&l)))
+            .collect::<Vec<_>>()
+    };
+    let lowered = classes(&c);
+    let green = Color::from(rgb(0x00ff00));
+    for step in 1..4u32 {
+        assert!(c.component_event(top, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        let id = |i: usize| c.nodes[parts[i] as usize].id;
+        // The part's background stays over the element's own: nothing to
+        // send.
+        assert!(view_style_of(&batch, id(0)).is_none(), "{:?}", batch.items);
+        assert_eq!(c.nodes[parts[0] as usize].view_style.background_color, green);
+        // Beside a part's opacity, the element's own background.
+        let style = view_style_of(&batch, id(1)).unwrap();
+        let color = [rgb(0x336699), rgb(0x993366)][step as usize % 2];
+        assert_eq!(style.background_color, Color::from(color));
+        assert_eq!(style.opacity, 0.5);
+        // Beside a part's background, the element's own translation.
+        let style = view_style_of(&batch, id(2)).unwrap();
+        assert_eq!(style.background_color, green);
+        let mut moved = crate::transform::Transform::IDENTITY;
+        moved.push(crate::transform::TransformKind::TranslateX, step as f32);
+        assert_eq!(style.transform, moved);
+        // None lowered again.
+        assert_eq!(classes(&c), lowered);
+    }
+}
+
 /// A part of [`RandomParts`]: `(how, kind, n)` of each declaration (`how`:
 /// 0 its own, 1 its own bound, 2 a part style's, 3 a bound part style's, 4
 /// a part style's while the value is odd; `kind`: [`declared`]), and its
@@ -1548,11 +1619,23 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A background of each appearance: `n`'s light, the next one dark.
+fn adaptive(n: usize) -> crate::element::AdaptiveColor {
+    let colors = [rgb(0xff0000), rgb(0x00ff00), rgb(0x0000ff), rgb(0x123456)];
+    crate::element::AdaptiveColor {
+        light: colors[n % 4].into(),
+        dark: colors[(n + 1) % 4].into(),
+    }
+}
+
 /// `s` with declaration `kind` (a background, an opacity, a translation, a
 /// scale, a height, a gradient background, a perspective, an underline, a
-/// line through, no decoration) of value `n`.
+/// line through, no decoration, a rotation, no translation, no scale, no
+/// rotation, a background of each appearance, no 3D transform, an X
+/// rotation) of value `n`.
 fn declared<S: crate::element::Styled>(s: S, kind: usize, n: usize) -> S {
     let colors = [rgb(0xff0000), rgb(0x00ff00), rgb(0x0000ff), rgb(0x123456)];
+    let angle = crate::geometry::Radians(n as f32 / 10.0);
     match kind {
         0 => s.bg(colors[n % 4]),
         1 => s.opacity(0.25 * (n % 4) as f32),
@@ -1566,7 +1649,14 @@ fn declared<S: crate::element::Styled>(s: S, kind: usize, n: usize) -> S {
         6 => s.perspective(px(100.0 + n as f32)),
         7 => s.underline(),
         8 => s.line_through(),
-        _ => s.no_underline(),
+        9 => s.no_underline(),
+        10 => s.rotate(angle),
+        11 => s.translate_none(),
+        12 => s.scale_none(),
+        13 => s.rotate_none(),
+        14 => s.bg(adaptive(n)),
+        15 => s.transform_none(),
+        _ => s.rotate_x(angle),
     }
 }
 
@@ -1584,7 +1674,10 @@ fn bound<S: crate::element::Styled>(s: S, kind: usize, value: Signal<u32>, at: u
             .bg_linear(move || crate::geometry::deg(10.0 * n() as f32))
             .gradient_from(move || colors[n() % 4]),
         6 => s.perspective(move || px(100.0 + n() as f32)),
-        // Decorations take no value.
+        10 => s.rotate(move || crate::geometry::Radians(n() as f32 / 10.0)),
+        14 => s.bg(move || adaptive(n())),
+        16 => s.rotate_x(move || crate::geometry::Radians(n() as f32 / 10.0)),
+        // Decorations and the `none`s take no value.
         kind => declared(s, kind, 0),
     }
 }
@@ -1625,10 +1718,14 @@ fn RandomParts() -> impl IntoElement {
     parts
 }
 
-/// [`RandomParts`] mounted, and the view holding its parts.
-fn mount_random_parts() -> (Core<FakeEngine>, Key) {
+/// `C` mounted, in dark appearance when `dark`, and its root view.
+fn mount_in<C: Component<Props = ()>>(dark: bool) -> (Core<FakeEngine>, Key) {
     let mut c = core();
-    c.mount_root(&Root::new::<RandomParts>(|| ()));
+    c.set_class_environment(crate::tailwind::ClassEnvironment {
+        dark,
+        ..Default::default()
+    });
+    c.mount_root(&Root::new::<C>(|| ()));
     let batch = c.commit().unwrap();
     let top = c.key(views::root_host(&batch)).unwrap();
     (c, top)
@@ -1659,13 +1756,14 @@ fn bound_styles_beside_part_styles_draw_what_a_fresh_mount_draws() {
         let recipes: Vec<_> = (0..6)
             .map(|_| PartRecipe {
                 decls: (0..1 + below(4))
-                    .map(|_| (below(5) as u8, below(10), below(8)))
+                    .map(|_| (below(5) as u8, below(17), below(8)))
                     .collect(),
                 class: [0, 0, 1, 2, 3][below(5)] as u8,
             })
             .collect();
         RECIPES.with(|r| *r.borrow_mut() = (recipes.clone(), vec![0; recipes.len()]));
-        let (mut c, top) = mount_random_parts();
+        let dark = seed % 2 == 1;
+        let (mut c, top) = mount_in::<RandomParts>(dark);
         let signals = VALUES.with(|v| v.borrow().clone());
         let mut values = vec![0u32; recipes.len()];
         for round in 0..8 {
@@ -1680,12 +1778,146 @@ fn bound_styles_beside_part_styles_draw_what_a_fresh_mount_draws() {
             }
             let _ = c.commit();
             RECIPES.with(|r| r.borrow_mut().1 = values.clone());
-            let (fresh, fresh_top) = mount_random_parts();
+            let (fresh, fresh_top) = mount_in::<RandomParts>(dark);
             assert_eq!(
                 drawn_parts(&c, top),
                 drawn_parts(&fresh, fresh_top),
                 "seed {seed}, round {round}: {recipes:?} at {values:?}"
             );
+        }
+    }
+}
+
+thread_local! {
+    /// [`PropAndOwnBound`]: the part style's kind of paint and the
+    /// element's own ([`declared`]), whether the element's own is given
+    /// first, and the values of the part style's signal and the element's.
+    static PROP_AND_OWN: Cell<(usize, usize, bool, u32, u32)> =
+        const { Cell::new((0, 0, false, 0, 0)) };
+}
+
+/// A part whose part style's paint and own paint are each bound to a
+/// signal of their own ([`PROP_AND_OWN`]; the signals go to [`VALUES`]).
+#[component]
+fn PropAndOwnBound() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let (prop_kind, own_kind, own_first, p, o) = PROP_AND_OWN.with(Cell::get);
+    let (prop, own) = (signal(p), signal(o));
+    VALUES.with(|v| *v.borrow_mut() = vec![prop, own]);
+    let given = move || {
+        let value = prop.get() as usize;
+        Style::from(declared(StyleRefinement::default(), prop_kind, value))
+    };
+    let part = view().w(px(5.0));
+    let part = if own_first {
+        bound(part, own_kind, own, 0).inline_style(given)
+    } else {
+        bound(part.inline_style(given), own_kind, own, 0)
+    };
+    view().child(part)
+}
+
+#[test]
+fn a_part_styles_and_the_elements_own_bound_paint_changed_in_one_commit_draw_what_a_fresh_mount_draws()
+ {
+    // A background, an opacity, a translation, a scale, a rotation, a
+    // background of each appearance.
+    let kinds = [0, 1, 2, 3, 10, 14];
+    for prop_kind in kinds {
+        for own_kind in kinds {
+            for (own_first, prop_set_first, dark) in
+                (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0))
+            {
+                PROP_AND_OWN.with(|c| c.set((prop_kind, own_kind, own_first, 0, 0)));
+                let (mut c, top) = mount_in::<PropAndOwnBound>(dark);
+                let [prop, own] = VALUES.with(|v| v.borrow().clone()).try_into().unwrap();
+                for step in 1..4u32 {
+                    let (p, o) = (step, 2 * step + 1);
+                    {
+                        let _entered = c.components.runtime.enter();
+                        if prop_set_first {
+                            prop.set(p);
+                            own.set(o);
+                        } else {
+                            own.set(o);
+                            prop.set(p);
+                        }
+                    }
+                    let _ = c.commit();
+                    PROP_AND_OWN.with(|c| c.set((prop_kind, own_kind, own_first, p, o)));
+                    let (fresh, fresh_top) = mount_in::<PropAndOwnBound>(dark);
+                    assert_eq!(
+                        drawn_parts(&c, top),
+                        drawn_parts(&fresh, fresh_top),
+                        "part style {prop_kind} at {p}, own {own_kind} at {o}, own first \
+                         {own_first}, part style's set first {prop_set_first}, dark {dark}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// [`PartStyleReplaced`]: the element's own kind of paint
+    /// ([`declared`]), whether it is given first, and the values of the
+    /// part style's signal and the element's.
+    static REPLACED: Cell<(usize, bool, u32, u32)> = const { Cell::new((0, false, 0, 0)) };
+}
+
+/// A part whose part style is replaced and taken away
+/// (`state_inline_style`), beside paint of its own bound to a signal of
+/// its own ([`REPLACED`]; the signals go to [`VALUES`]).
+#[component]
+fn PartStyleReplaced() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let (own_kind, own_first, w, o) = REPLACED.with(Cell::get);
+    let (which, own) = (signal(w), signal(o));
+    VALUES.with(|v| *v.borrow_mut() = vec![which, own]);
+    let part_style = move || {
+        let s = StyleRefinement::default();
+        match which.get() % 4 {
+            0 => Style::from(s.bg(rgb(0x00ff00))),
+            1 => Style::from(s.opacity(0.5)),
+            2 => Style::default(),
+            _ => Style::from(s.bg(rgb(0x0000ff)).translate_x(px(3.0))),
+        }
+    };
+    let part = view().w(px(5.0));
+    let part = if own_first {
+        bound(part, own_kind, own, 0).state_inline_style(part_style)
+    } else {
+        bound(part.state_inline_style(part_style), own_kind, own, 0)
+    };
+    view().child(part)
+}
+
+#[test]
+fn the_elements_own_bound_paint_after_its_part_style_is_replaced_or_taken_away_draws_what_a_fresh_mount_draws()
+ {
+    // The part style's (a background, an opacity, none, another background
+    // and a translation) and the element's own value, one change a commit.
+    let steps = [(1, 0), (1, 1), (2, 1), (2, 2), (3, 2), (3, 3), (0, 3), (0, 0), (2, 0), (2, 1)];
+    for own_kind in [0, 1, 2, 14] {
+        for (own_first, dark) in (0..4).map(|i| (i & 1 != 0, i & 2 != 0)) {
+            REPLACED.with(|c| c.set((own_kind, own_first, 0, 0)));
+            let (mut c, top) = mount_in::<PartStyleReplaced>(dark);
+            let [which, own] = VALUES.with(|v| v.borrow().clone()).try_into().unwrap();
+            for (w, o) in steps {
+                {
+                    let _entered = c.components.runtime.enter();
+                    which.set(w);
+                    own.set(o);
+                }
+                let _ = c.commit();
+                REPLACED.with(|c| c.set((own_kind, own_first, w, o)));
+                let (fresh, fresh_top) = mount_in::<PartStyleReplaced>(dark);
+                assert_eq!(
+                    drawn_parts(&c, top),
+                    drawn_parts(&fresh, fresh_top),
+                    "own {own_kind} at {o}, part style {w}, own first {own_first}, dark {dark}"
+                );
+            }
         }
     }
 }
