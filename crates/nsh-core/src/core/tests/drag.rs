@@ -592,10 +592,18 @@ fn a_destination_that_listens_by_another_name_is_asked_as_it_comes_in() {
         ],
     );
     c.alias(90, 12).unwrap();
+    let asked = CanDrop::new(|v: &DragValue| v.downcast_ref::<&str>() == Some(&"bot"));
     apply(&mut c, listen(90, &DESTINATION));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 90,
+            prop: Prop::CanDrop(Some(asked)),
+        }],
+    );
     send(&mut c, TouchPhase::Start, Mouse, 10.0);
     send(&mut c, TouchPhase::Move, Mouse, 60.0);
-    assert_eq!(c.drag.takes(90), None);
+    assert_eq!(c.drag.takes(12), None);
     apply(
         &mut c,
         vec![Op::Insert {
@@ -607,7 +615,7 @@ fn a_destination_that_listens_by_another_name_is_asked_as_it_comes_in() {
     c.commit();
     let session = c.drag.session().unwrap();
     c.drag_tick(session);
-    assert_eq!(c.drag.takes(90), Some(true));
+    assert_eq!(c.drag.takes(12), Some(true));
 }
 
 #[test]

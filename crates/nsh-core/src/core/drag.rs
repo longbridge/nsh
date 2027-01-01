@@ -226,12 +226,12 @@ struct Drag {
     /// the pointer was in it as last told (`onDragOver`).
     over: Option<(NodeId, Point<Points>)>,
     /// Each destination asked: the number of the asking, and whether it
-    /// takes the value (`None`: its JS function has not answered yet).
+    /// takes the value (`None`: its JS function has not answered yet). Number
+    /// 0: out of the tree when it was its turn, asked once it is put in it
+    /// ([`Core::drag_inserted`]).
     answers: FxHashMap<NodeId, (u32, Option<bool>)>,
-    /// The destinations that were out of the tree when it was their turn to
-    /// be asked: asked once they are put in it ([`Core::drag_inserted`]). By
-    /// node, as the id that listens may be another name of it.
-    out: FxHashMap<Key, NodeId>,
+    /// Whether a destination was out of the tree when it was its turn.
+    waits: bool,
     /// Askings so far: an answer to one asked again since is dropped.
     asked: u32,
     /// The scroll views and lists of the tree, and how many nodes the tree
@@ -369,7 +369,7 @@ impl<M: TextEngine> Core<M> {
             pointer: at,
             over: None,
             answers: FxHashMap::default(),
-            out: FxHashMap::default(),
+            waits: false,
             asked: 0,
             scrollers: Vec::new(),
             listed_at: Cell::new(usize::MAX),
@@ -629,14 +629,12 @@ impl<M: TextEngine> Core<M> {
         let Some(drag) = self.drag.active.as_deref_mut() else {
             return;
         };
-        drag.asked += 1;
         let Some(root_view) = root_view else {
-            if let Some(key) = key {
-                drag.out.insert(key, id);
-            }
-            drag.answers.insert(id, (drag.asked, None));
+            drag.waits = true;
+            drag.answers.insert(id, (0, None));
             return;
         };
+        drag.asked += 1;
         let (session, ask, value) = (drag.session, drag.asked, drag.value.clone());
         // By its id: the key of a dialog that closed may be another's now.
         let in_root = self.nodes[root_view as usize].id == drag.root_id;
@@ -729,9 +727,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Node `child` was put in `parent`, from `from` ([`NO_KEY`]: from none).
     pub(super) fn drag_inserted(&mut self, parent: Key, child: Key, from: Key) {
-        if let Some(drag) = self.drag.active.as_deref()
-            && !drag.out.is_empty()
-        {
+        if self.drag.active.as_deref().is_some_and(|drag| drag.waits) {
             self.ask_come_in(parent, child, from);
         }
     }
@@ -750,9 +746,9 @@ impl<M: TextEngine> Core<M> {
         while let Some(key) = left.pop() {
             let n = &self.nodes[key as usize];
             if n.events.contains(EventKind::Drop)
-                && let Some(id) = drag.out.remove(&key)
+                && drag.answers.get(&n.id).is_some_and(|a| a.0 == 0)
             {
-                drag.answers.remove(&id);
+                drag.answers.remove(&n.id);
             }
             left.extend_from_slice(&n.children);
         }
@@ -1029,18 +1025,14 @@ impl<M: TextEngine> Core<M> {
         };
     }
 
-    /// View `id` started or stopped listening to `onDrop`.
+    /// View `id` (its native id) started or stopped listening to `onDrop`.
     pub(super) fn drop_listened(&mut self, id: NodeId, listens: bool) {
         if listens {
             self.drag.targets.insert(id);
         } else {
             self.drag.targets.remove(&id);
-            let key = self.key(id);
             if let Some(drag) = self.drag.active.as_mut() {
                 drag.answers.remove(&id);
-                if let Ok(key) = key {
-                    drag.out.remove(&key);
-                }
             }
         }
         // JS makes a page before it puts it in the tree: its destinations are
@@ -1064,13 +1056,9 @@ impl<M: TextEngine> Core<M> {
         if self.drag.pending.as_ref().is_some_and(|p| p.source == id) {
             self.drag.pending = None;
         }
-        let key = self.key(id);
         let Some(drag) = self.drag.active.as_mut() else {
             return;
         };
-        if let Ok(key) = key {
-            drag.out.remove(&key);
-        }
         if target {
             drag.answers.remove(&id);
             if drag.over.is_some_and(|(o, _)| o == id) {
