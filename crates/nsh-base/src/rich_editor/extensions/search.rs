@@ -26,12 +26,12 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use regex::{Regex, RegexBuilder};
+use regex::{Captures, Regex, RegexBuilder};
 use serde_json::{Value, json};
 
 use crate::rich_editor::{
     commands::{BoxCommand, CommandRegistry, Dispatch, command},
-    model::{Node, utf16_len},
+    model::{Node, utf16_len, utf16_position},
     state::{
         Decoration, DecorationSet, EditorState, EditorStateConfig, Plugin, PluginKey, PluginSpec,
         PluginState, TextSelection, Transaction,
@@ -176,14 +176,36 @@ impl SearchQuery {
     /// The query's matches in `doc` between `from` and `to`, in document
     /// order.
     pub fn find_all(&self, doc: &Node, from: usize, to: usize) -> Vec<SearchResult> {
+        self.collect_matches(doc, from, to, |from, to, captures| SearchResult {
+            from,
+            to,
+            groups: captures
+                .iter()
+                .map(|g| g.map(|g| g.as_str().to_owned()))
+                .collect(),
+        })
+    }
+
+    fn collect_matches<T>(
+        &self,
+        doc: &Node,
+        from: usize,
+        to: usize,
+        collect: impl Fn(usize, usize, &Captures<'_>) -> T,
+    ) -> Vec<T> {
         let Ok(Some(regex)) = self.compile() else {
             return Vec::new();
         };
         let mut found = Vec::new();
         for_each_run(doc, from, to, &mut |run| {
-            run.find(&regex, self, from, &mut found)
+            run.find(&regex, self, from, |start, end, captures| {
+                if end > to {
+                    return false;
+                }
+                found.push(collect(start, end, captures));
+                true
+            })
         });
-        found.retain(|m| m.from >= from && m.to <= to);
         found
     }
 
@@ -303,12 +325,22 @@ impl Run {
 
     /// Its matches starting at or after document position `from`: the scan
     /// starts there, so a match starting before `from` does not hide one
-    /// overlapping it.
-    fn find(&self, regex: &Regex, query: &SearchQuery, from: usize, found: &mut Vec<SearchResult>) {
-        // Round up a starting position inside a surrogate pair.
-        let mut pos = self.start;
-        let mut first = 0;
-        while pos < from {
+    /// overlapping it. Stop when `found` returns false.
+    fn find(
+        &self,
+        regex: &Regex,
+        query: &SearchQuery,
+        from: usize,
+        mut found: impl FnMut(usize, usize, &Captures<'_>) -> bool,
+    ) {
+        let (mut first, offset) = if from > self.start {
+            utf16_position(&self.text, from - self.start)
+        } else {
+            (0, 0)
+        };
+        let mut pos = self.start + offset;
+        if pos < from {
+            // The run ended before `from`, or `from` splits a surrogate pair.
             let Some(c) = self.text[first..].chars().next() else {
                 return;
             };
@@ -333,14 +365,9 @@ impl Run {
                 let start = pos + utf16_len(&self.text[last_end.unwrap_or(first)..range.start]);
                 pos = start + utf16_len(m.as_str());
                 last_end = Some(range.end);
-                found.push(SearchResult {
-                    from: start,
-                    to: pos,
-                    groups: captures
-                        .iter()
-                        .map(|g| g.map(|g| g.as_str().to_owned()))
-                        .collect(),
-                });
+                if !found(start, pos, &captures) {
+                    break;
+                }
                 at = if range.is_empty() {
                     next_char(&self.text, range.end)
                 } else {
@@ -351,6 +378,20 @@ impl Run {
                 at = next_char(&self.text, range.start);
             }
         }
+    }
+
+    /// Only the first match starting at or after `from` can cover the
+    /// selection. Keep the whole run for anchors and word boundaries.
+    fn covers(&self, regex: &Regex, query: &SearchQuery, from: usize, to: usize) -> bool {
+        if from < self.start {
+            return false;
+        }
+        let mut exact = false;
+        self.find(regex, query, from, |start, end, _| {
+            exact = (start, end) == (from, to);
+            false
+        });
+        exact
     }
 }
 
@@ -711,24 +752,18 @@ pub fn set_search_state(tr: &mut Transaction, query: &SearchQuery, range: Option
 
 // --- Commands ----------------------------------------------------------------
 
-/// The query and the range searched, when the plugin has a valid query.
+/// The plugin's query and range. An invalid query has no cached
+/// matches and cannot start a scan.
 fn active(state: &EditorState) -> Option<(Arc<SearchState>, usize, usize)> {
     let search = get_search_state(state)?;
-    if !search.query.valid() {
-        return None;
-    }
     let (from, to) = search.range.unwrap_or((0, state.doc().content().size()));
     Some((search, from, to))
 }
 
-fn select(state: &EditorState, result: &SearchResult, dispatch: Dispatch<'_>) {
+fn select(state: &EditorState, (from, to): (usize, usize), dispatch: Dispatch<'_>) {
     if let Some(dispatch) = dispatch {
         let mut tr = state.tr();
-        tr.set_selection(TextSelection::create(
-            tr.doc(),
-            result.from,
-            Some(result.to),
-        ));
+        tr.set_selection(TextSelection::create(tr.doc(), from, Some(to)));
         tr.scroll_into_view();
         dispatch(tr);
     }
@@ -741,11 +776,12 @@ fn adjacent_match(
     (from, to): (usize, usize),
     forward: bool,
     wrap: bool,
-) -> Option<SearchResult> {
+) -> Option<(usize, usize)> {
     let selection = state.selection();
+    let (left, right) = (selection.from(), selection.to());
     // Continue the plugin's scan. Starting a new one at the match's end
     // could find its empty remainder (as for `x*` after matching `xx`).
-    if let Some(i) = active_index(&search.matches, selection.from(), selection.to()) {
+    if let Some(i) = active_index(&search.matches, left, right) {
         let before = &search.matches[..i];
         let after = &search.matches[i + 1..];
         let found = if forward {
@@ -753,29 +789,37 @@ fn adjacent_match(
         } else {
             before.last().or(after.last().filter(|_| wrap))
         };
-        return found.cloned();
+        return found.map(|m| (m.from, m.to));
     }
 
     // Scanning from the cursor can find an overlapping match the plugin
-    // skipped. Its empty remainder must be skipped too, as must the caret
-    // itself. Keep a real empty match next to an unrelated selection.
-    let before = (from, selection.from().min(to));
-    let after = (selection.to().max(from), to);
+    // skipped. Check its empty remainder in the same run, with the same
+    // expression, without collecting the matches in the selection.
+    let regex = search.query.compile().ok()??;
+    let before = (from, left.min(to));
+    let after = (right.max(from), to);
     let scan = |(start, end)| {
-        let mut matches = search
-            .query
-            .find_all(state.doc(), start, end)
-            .into_iter()
-            .filter(|m| {
-                m.from != m.to
-                    || m.from != selection.to()
-                    || (!selection.empty() && selected_match(state, search).is_none())
+        let mut found = None;
+        for_each_run(state.doc(), start, end, &mut |run| {
+            if forward && found.is_some() {
+                return;
+            }
+            run.find(&regex, &search.query, start, |a, b, _| {
+                if b > end {
+                    return false;
+                }
+                if a == b
+                    && a == right
+                    && (selection.empty()
+                        || (left >= from && run.covers(&regex, &search.query, left, right)))
+                {
+                    return true;
+                }
+                found = Some((a, b));
+                !forward
             });
-        if forward {
-            matches.next()
-        } else {
-            matches.next_back()
-        }
+        });
+        found
     };
     let (first, second) = if forward {
         (after, before)
@@ -792,7 +836,7 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
         };
         let found = adjacent_match(state, &search, (from, to), forward, wrap);
         let Some(found) = found else { return false };
-        select(state, &found, dispatch);
+        select(state, found, dispatch);
         true
     })
 }
@@ -812,8 +856,7 @@ fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchRes
             .filter(|m| m.from == at && m.to == at)
             .cloned();
     }
-    // A match stays in one textblock. Do not scan a multi-block
-    // selection just to check for an empty match at its end.
+    // A selection across textblocks cannot be a single match.
     if !selection
         .resolved_from()
         .same_parent(selection.resolved_to())
@@ -857,7 +900,7 @@ fn replace_command(wrap: bool, next: bool) -> BoxCommand {
         tr.insert_text(&replacement, Some(found.from), Some(found.to));
         let end = found.from + utf16_len(&replacement);
         let (anchor, head) = match after {
-            Some(m) => (tr.mapping.map(m.from, 1), tr.mapping.map(m.to, -1)),
+            Some((start, end)) => (tr.mapping.map(start, 1), tr.mapping.map(end, -1)),
             // No next match, or `replaceCurrent`: the replacement selected.
             None => (found.from, end),
         };
@@ -1380,10 +1423,34 @@ mod tests {
         assert_eq!(selected(&s), (2, 4));
         assert!(!run(&mut s, &*find_next_no_wrap()));
 
-        // The same selection no longer matches, so its end is eligible.
+        // Anchors and word boundaries see the whole run. A selection
+        // outside the search range cannot hide an empty match either.
+        let query = SearchQuery::new("xx|$").regexp(true);
+        for (query, range) in [
+            (SearchQuery::new("$").regexp(true), None),
+            (SearchQuery::new("^xx|$").regexp(true), None),
+            (query.clone().whole_word(true), None),
+            (query, Some((3, 4))),
+        ] {
+            let mut check = s.clone();
+            set(&mut check, query, range);
+            assert!(run(&mut check, &*find_next_no_wrap()));
+            assert_eq!(selected(&check), (4, 4));
+        }
+    }
+
+    #[test]
+    fn a_selection_within_a_run_keeps_the_adjacent_line_ends() {
+        let mut s = state(&["aa\nbb\ncc"], SearchOptions::default());
         set(&mut s, SearchQuery::new("$").regexp(true), None);
+        let mut tr = s.tr();
+        tr.set_selection(TextSelection::create(tr.doc(), 6, Some(4)));
+        s = s.apply(tr).unwrap();
+        let mut prev = s.clone();
         assert!(run(&mut s, &*find_next_no_wrap()));
-        assert_eq!(selected(&s), (4, 4));
+        assert_eq!(selected(&s), (6, 6));
+        assert!(run(&mut prev, &*find_prev_no_wrap()));
+        assert_eq!(selected(&prev), (3, 3));
     }
 
     #[test]
