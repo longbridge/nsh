@@ -2,7 +2,9 @@ package com.longbridge.nsh;
 
 import android.app.Activity;
 import android.app.Application;
+import android.content.ClipData;
 import android.content.Intent;
+import android.net.Uri;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
@@ -45,8 +47,14 @@ public final class RecentsProbe extends Application implements Application.Activ
                     throw new AssertionError(e);
                 }
                 // Only the activity it opens may read it.
-                intent.putExtra(Intent.EXTRA_STREAM, FilesProvider.uriFor(this, picture))
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Uri uri = FilesProvider.uriFor(this, picture);
+                if (intent.hasExtra("clip")) {
+                    // No extras either: the clip is all it brings.
+                    intent.replaceExtras((Bundle) null).setClipData(ClipData.newRawUri(null, uri));
+                } else {
+                    intent.putExtra(Intent.EXTRA_STREAM, uri);
+                }
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             }
             startActivity(intent);
             if (intent.hasExtra("finishes")) finish();

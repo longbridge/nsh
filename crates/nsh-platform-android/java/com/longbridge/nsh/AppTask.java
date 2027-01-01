@@ -42,7 +42,7 @@ final class AppTask {
                 // Another activity of the app's own opened it.
                 if (root || !activity.getComponentName().equals(info.baseActivity)) return false;
                 // The icon brings nothing: what is above the first shows again.
-                handsOn = intent.getData() != null || intent.getExtras() != null;
+                handsOn = intent.getData() != null || intent.getExtras() != null || intent.getClipData() != null;
             }
         }
         // Before the start: the system gives an intent to the activity in front, if that is the one it is for.

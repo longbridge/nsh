@@ -220,11 +220,17 @@ try:
                 check(f"{name}, opened by its icon", start(activity), "apps", 1)
             below_a_page(name, activity)
         if activity == "AppActivity":
-            shell("am", "force-stop", PACKAGE)
             # Its sender lets only the activity it opens read the file.
-            send(activity, PICTURE)
-            wait("the app reads a shared file", lambda: "nsh-recents: link" in said())
-            print("PASS the app reads a shared file")
+            for what, more in {"a shared file": [], "a shared file in the clip alone": ["--ez", "clip", "true"]}.items():
+                for below in [False, True]:
+                    shell("am", "force-stop", PACKAGE)
+                    if below:
+                        start(activity)
+                        start("RecentsProbe$Page")
+                    send(activity, PICTURE, 0, *more)
+                    name = f"the app{' below a page' if below else ''} reads {what}"
+                    wait(name, lambda: "nsh-recents: link" in said())
+                    print(f"PASS {name}")
 finally:
     for package in [PACKAGE, SENDER]:
         run(*adb, "uninstall", package)
