@@ -470,9 +470,10 @@ pub(crate) struct InputState {
     /// The press that focused the field selects all its text when it ends
     /// (`selectTextOnFocus`), unless it made a selection itself.
     select_on_up: Cell<bool>,
-    /// The text's format (the placeholder's and the line's height), made
-    /// from the config's font at the recorded custom-font generation.
-    format: RefCell<Option<(u64, IDWriteTextFormat)>>,
+    /// The text's format (the placeholder's and the line's height) and its
+    /// family, made from the config's font at the recorded custom-font
+    /// generation.
+    format: RefCell<Option<(u64, IDWriteTextFormat, Rc<crate::text::ResolvedFamily>)>>,
     font_line: Cell<Option<(u64, DWRITE_LINE_METRICS)>>,
     native_line: Cell<NativeLine>,
     /// The custom-font generation last applied to RichEdit's character format.
@@ -898,13 +899,13 @@ impl InputState {
         e.scroll_to_left_edge(at);
     }
 
-    /// The text format of the config's font.
-    fn format(&self) -> Option<IDWriteTextFormat> {
+    /// The text format of the config's font, and the family it is in.
+    fn format(&self) -> Option<(IDWriteTextFormat, Rc<crate::text::ResolvedFamily>)> {
         let generation = crate::text::font_generation();
-        if let Some((saved, f)) = &*self.format.borrow()
+        if let Some((saved, f, family)) = &*self.format.borrow()
             && *saved == generation
         {
-            return Some(f.clone());
+            return Some((f.clone(), family.clone()));
         }
         let config = self.config.borrow();
         let s = &config.style;
@@ -955,8 +956,9 @@ impl InputState {
                 )
             };
         }
-        *self.format.borrow_mut() = Some((generation, format.clone()));
-        Some(format)
+        let family = Rc::new(resolved);
+        *self.format.borrow_mut() = Some((generation, format.clone(), family.clone()));
+        Some((format, family))
     }
 
     /// A layout of `text` in the field's width.
@@ -966,7 +968,7 @@ impl InputState {
         align: DWRITE_TEXT_ALIGNMENT,
         multiline: bool,
     ) -> Option<IDWriteTextLayout> {
-        let format = self.format()?;
+        let (format, family) = self.format()?;
         let width = self.size.get().0.max(1.0);
         // SAFETY: COM calls on the new layout.
         unsafe {
@@ -980,7 +982,7 @@ impl InputState {
             });
             let _ = layout.SetTextAlignment(align);
             let locale = self.config.borrow().locale;
-            crate::text::set_han_language(&layout, text, locale, || self.resolve_font().1);
+            crate::text::set_han_language(&layout, text, locale, &family);
             Some(layout)
         }
     }
@@ -7642,7 +7644,7 @@ mod tests {
     }
 
     fn format_family(input: &InputState) -> String {
-        let format = input.format().expect("DirectWrite format");
+        let (format, _) = input.format().expect("DirectWrite format");
         // SAFETY: COM calls on a live format with a buffer sized from its length.
         unsafe {
             let len = format.GetFontFamilyNameLength() as usize;

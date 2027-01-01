@@ -109,7 +109,7 @@ mod font_set;
 mod grown;
 mod language;
 
-use language::{HanFonts, han_runs, is_han, set_language_of};
+use language::{HanFonts, han_runs, set_language_of};
 pub(crate) use language::{has_han_fonts, locale_name, set_han_language};
 
 /// The line pitch DirectWrite lays lines out on, and the baseline in each
@@ -1084,19 +1084,19 @@ fn apply_single_style(
     );
 }
 
-/// The metrics of the font of `collection` named `name` nearest to
-/// `weight` and `italic`, if the collection has the family.
+/// The font of `collection` named `name` nearest to `weight` and `italic`, and
+/// its metrics, if the collection has the family.
 fn find_font(
     collection: &IDWriteFontCollection,
     name: &str,
     weight: u16,
     italic: bool,
-) -> Option<Metrics> {
+) -> Option<(IDWriteFont, Metrics)> {
     let font = find_matching_font(collection, name, weight, italic)?;
     let mut m = DWRITE_FONT_METRICS::default();
     // SAFETY: COM call on a live font with a local out value.
     unsafe { font.GetMetrics(&mut m) };
-    Some(Metrics::of(&m))
+    Some((font, Metrics::of(&m)))
 }
 
 /// The Win32/GDI family name (Name ID 1) of `font`, if present: GDI
@@ -1155,11 +1155,9 @@ pub(crate) struct ResolvedFamily {
     /// Any remaining installed/registered families in the stack as DirectWrite
     /// fallback (`None`: the system's alone).
     pub(crate) fallback: Option<IDWriteFontFallback>,
-    /// Those families, each with whether it is registered.
-    fallback_families: Box<[(HSTRING, bool)]>,
-    /// The weight of the text, and whether it is italic.
-    face: (u16, bool),
-    /// The fonts of all its families, for Han characters.
+    /// The fonts of all its families.
+    fonts: Vec<IDWriteFont>,
+    /// Those fonts for Han characters, made for the first one.
     han: OnceCell<HanFonts>,
     presentation: OnceCell<PresentationStack>,
 }
@@ -1205,18 +1203,7 @@ impl ResolvedFamily {
 
     /// Its fonts, for Han characters.
     fn han(&self) -> &HanFonts {
-        self.han.get_or_init(|| {
-            let mut system = None;
-            // SAFETY: a COM call with a local out value.
-            let _ = unsafe { crate::gfx::dwrite().GetSystemFontCollection(&mut system, false) };
-            HanFonts::new(
-                (&self.name, self.collection.is_some()),
-                &self.fallback_families,
-                self.face,
-                system.as_ref(),
-                custom_collection().as_ref(),
-            )
-        })
+        self.han.get_or_init(|| HanFonts::new(&self.fonts))
     }
 
     pub(crate) fn apply_canvas_presentation(
@@ -1302,21 +1289,24 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
         Some(name) => family_names(name, &ui),
         None => vec![ui.to_string()],
     };
-    let find = |name: &str| -> Option<(String, String, bool)> {
+    let find = |name: &str| -> Option<(String, String, bool, IDWriteFont)> {
         if let Some(c) = &custom
             && let Some(font) = find_matching_font(c, name, weight, italic)
         {
             let gdi = win32_family_name(&font).unwrap_or_else(|| name.to_owned());
-            return Some((name.to_owned(), gdi, true));
+            return Some((name.to_owned(), gdi, true, font));
         }
-        find_matching_font(system.as_ref()?, name, weight, italic)?;
-        Some((name.to_owned(), name.to_owned(), false))
+        let font = find_matching_font(system.as_ref()?, name, weight, italic)?;
+        Some((name.to_owned(), name.to_owned(), false, font))
     };
     let (primary, mut gdi_name, is_custom) = names
         .iter()
         .find_map(|n| find(n))
         .or_else(|| names.iter().find_map(|n| alias(n).and_then(find)))
-        .unwrap_or_else(|| (ui.to_string(), ui.to_string(), false));
+        .map_or_else(
+            || (ui.to_string(), ui.to_string(), false),
+            |(name, gdi, registered, _)| (name, gdi, registered),
+        );
     let mut gdi_custom = is_custom && (has_gdi_family(&gdi_name) || has_gdi_family(&primary));
     // If DirectWrite accepted the custom font but GDI rejected it, keep the
     // custom font for DirectWrite (`CreateTextFormat`) while giving RichEdit
@@ -1335,10 +1325,12 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
     }
     let primary_h = HSTRING::from(&primary);
     let mut others: Vec<(HSTRING, bool)> = Vec::new();
-    for (found, _, registered) in names
+    let mut fonts = Vec::new();
+    for (found, _, registered, font) in names
         .iter()
         .filter_map(|n| find(n).or_else(|| alias(n).and_then(find)))
     {
+        fonts.push(font);
         let h = HSTRING::from(&found);
         if h != primary_h && !others.iter().any(|(n, _)| *n == h) {
             others.push((h, registered));
@@ -1351,8 +1343,7 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
         gdi_custom,
         collection: if is_custom { custom } else { None },
         fallback,
-        fallback_families: others.into_boxed_slice(),
-        face: (weight, italic),
+        fonts,
         han: OnceCell::new(),
         presentation: OnceCell::new(),
     }
@@ -1527,11 +1518,11 @@ pub(crate) fn fallback_faces(
             }
             .into()
         };
-        // Its Han characters in the user's language, the rest in the app's.
-        // A font of the family's own is taken for its characters in any.
+        // The Han characters it lacks in the user's language, the rest in the app's.
         let app = source(locale);
         let mut parts = Vec::new();
-        let runs = han_runs(text, locale, || false, |_, c, _| is_han(c));
+        let all = (text.len() as u32, family.han());
+        let runs = han_runs(text, locale, std::iter::once(all));
         if !runs.is_empty() {
             let user = source(Some(crate::system::han_language()));
             for (start, end) in runs {
@@ -1613,25 +1604,19 @@ struct Face {
     /// The other families alone (without the system fallback), built lazily
     /// when a paragraph applies fallback chains per span.
     span_fallback: OnceCell<Option<IDWriteFontFallback>>,
-    /// The fonts of all its families, looked up for the first Han character.
-    han: OnceCell<HanFonts>,
+    /// The fonts of all its families.
+    fonts: Vec<IDWriteFont>,
+    /// Those fonts for Han characters, made for the first one.
+    han: OnceCell<Rc<HanFonts>>,
     /// Resolve color and coverage only for faces used by presentation clusters.
     presentation: OnceCell<PresentationStack>,
 }
 
 impl Face {
-    /// Its fonts for Han characters in `style`, the one it was resolved for.
-    fn han(
-        &self,
-        style: &ResolvedTextStyle,
-        system: Option<&IDWriteFontCollection>,
-        custom: Option<&IDWriteFontCollection>,
-    ) -> &HanFonts {
-        self.han.get_or_init(|| {
-            let primary = (&self.name, self.custom);
-            let face = (style.font_weight, style.italic);
-            HanFonts::new(primary, &self.fallback_families, face, system, custom)
-        })
+    /// Its fonts, for Han characters.
+    fn han(&self) -> Rc<HanFonts> {
+        let han = self.han.get_or_init(|| HanFonts::new(&self.fonts).into());
+        han.clone()
     }
 }
 
@@ -2956,7 +2941,7 @@ impl DWriteTextEngine {
         let (weight, italic) = (style.font_weight, style.italic);
         let find = |name: &str| -> Option<Face> {
             if let Some(c) = custom
-                && let Some(metrics) = find_font(c, name, weight, italic)
+                && let Some((font, metrics)) = find_font(c, name, weight, italic)
             {
                 return Some(Face {
                     name: name.into(),
@@ -2965,11 +2950,12 @@ impl DWriteTextEngine {
                     fallback_families: Box::new([]),
                     fallback: None,
                     span_fallback: OnceCell::new(),
+                    fonts: vec![font],
                     han: OnceCell::new(),
                     presentation: OnceCell::new(),
                 });
             }
-            let metrics = find_font(self.system.as_ref()?, name, weight, italic)?;
+            let (font, metrics) = find_font(self.system.as_ref()?, name, weight, italic)?;
             Some(Face {
                 name: name.into(),
                 custom: false,
@@ -2977,6 +2963,7 @@ impl DWriteTextEngine {
                 fallback_families: Box::new([]),
                 fallback: None,
                 span_fallback: OnceCell::new(),
+                fonts: vec![font],
                 han: OnceCell::new(),
                 presentation: OnceCell::new(),
             })
@@ -2992,7 +2979,7 @@ impl DWriteTextEngine {
                     .system
                     .as_ref()
                     .and_then(|s| find_font(s, &self.ui_family, weight, italic))
-                    .unwrap_or(DEFAULT_METRICS);
+                    .map_or(DEFAULT_METRICS, |(_, metrics)| metrics);
                 Face {
                     name: names[0].as_str().into(),
                     custom: false,
@@ -3000,46 +2987,29 @@ impl DWriteTextEngine {
                     fallback_families: Box::new([]),
                     fallback: None,
                     span_fallback: OnceCell::new(),
+                    fonts: Vec::new(),
                     han: OnceCell::new(),
                     presentation: OnceCell::new(),
                 }
             });
         // The list's other families the system has, in order.
         let mut others: Vec<(HSTRING, bool)> = Vec::new();
+        let mut fonts = Vec::new();
         for found in names
             .iter()
             .filter_map(|n| find(n).or_else(|| alias(n).and_then(find)))
         {
+            fonts.extend(found.fonts);
             if found.name != face.name && !others.iter().any(|(n, _)| *n == found.name) {
                 others.push((found.name, found.custom));
             }
         }
         face.fallback = self.fallback(&others, custom);
         face.fallback_families = others.into_boxed_slice();
+        face.fonts = fonts;
         let face = Rc::new(face);
         self.faces.borrow_mut().insert(key, face.clone());
         face
-    }
-
-    /// Whether a Han character of `t` is given the user's language, for
-    /// [`han_runs`].
-    fn takes_users_language(
-        &self,
-        t: &AttributedText,
-        custom: Option<&IDWriteFontCollection>,
-    ) -> impl FnMut(u32, char, bool) -> bool {
-        // The last span and its face: the next character is most often there.
-        let mut last: Option<(&TextSpan, Rc<Face>)> = None;
-        move |at, c, goes_on| {
-            if last.as_ref().is_none_or(|(span, _)| span.end <= at) {
-                let span = t.spans.get(span_at(&t.spans, at));
-                last = span.map(|s| (s, self.face_in(&s.style, custom)));
-            }
-            last.as_ref().is_none_or(|(span, face)| {
-                face.han(&span.style, self.system.as_ref(), custom)
-                    .take_users_language(c, goes_on)
-            })
-        }
     }
 
     /// A fallback that takes a character from the first of `families` (a
@@ -3275,16 +3245,6 @@ impl DWriteTextEngine {
                 .factory
                 .CreateTextLayout(block.text, format, UNBOUNDED_WIDTH, UNBOUNDED)
                 .ok()?;
-            set_language_of(
-                &layout,
-                block.pieces.iter().flat_map(|&(s, e, at)| {
-                    let from = block.han.partition_point(|run| run.1 <= s);
-                    block.han[from..]
-                        .iter()
-                        .take_while(move |run| run.0 < e)
-                        .map(move |run| (at + run.0.max(s) - s, at + run.1.min(e) - s))
-                }),
-            );
             let custom = self.custom();
             let locale: Vec<u16> = if per_span_fallback {
                 t.locale
@@ -3420,6 +3380,17 @@ impl DWriteTextEngine {
                     },
                 );
             }
+            // Last: DirectWrite goes through all runs for what is set over them.
+            set_language_of(
+                &layout,
+                block.pieces.iter().flat_map(|&(s, e, at)| {
+                    let from = block.han.partition_point(|run| run.1 <= s);
+                    block.han[from..]
+                        .iter()
+                        .take_while(move |run| run.0 < e)
+                        .map(move |run| (at + run.0.max(s) - s, at + run.1.min(e) - s))
+                }),
+            );
             Some(layout)
         }
     }
@@ -3451,15 +3422,8 @@ impl DWriteTextEngine {
             })
             .collect();
         let indents = p.indented.inline_objects();
-        let kept = || match &t.spans[..] {
-            [TextSpan { style, .. }] => self
-                .face_in(style, custom.as_ref())
-                .han(style, self.system.as_ref(), custom.as_ref())
-                .keep(&p.text),
-            _ => false,
-        };
-        let takes = self.takes_users_language(t, custom.as_ref());
-        let han = han_runs(&p.text, t.locale, kept, takes);
+        let fonts = |s: &TextSpan| (s.end, self.face_in(&s.style, custom.as_ref()).han());
+        let han = han_runs(&p.text, t.locale, t.spans.iter().map(fonts));
         let Some(layout) = self.build(
             t,
             &format,
@@ -8420,10 +8384,7 @@ mod tests {
     #[test]
     fn a_font_the_app_names_keeps_its_characters() {
         let gothic = "Segoe UI, 'MS Gothic'";
-        let lacks = |family, weight, c| {
-            let family = resolve_family(Some(family), weight, false);
-            family.han().take_users_language(c, false)
-        };
+        let lacks = |family, weight, c| resolve_family(Some(family), weight, false).han().lack(c);
         if lacks(gothic, 400, '我') {
             eprintln!("MS Gothic is not installed: skipped");
             return;
@@ -8445,8 +8406,7 @@ mod tests {
             state.as_ref().unwrap().han.clone()
         };
         assert_eq!(han("我"), [(2, 3)]);
-        // One run for the two, as the font has 我 alike in every language.
-        assert_eq!(han("我请我"), [(1, 3), (4, 5)]);
+        assert_eq!(han("我请我"), [(1, 2), (4, 5)]);
     }
 
     /// `Editor` adds up the widths of characters it measures alone.

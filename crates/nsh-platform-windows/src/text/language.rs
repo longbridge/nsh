@@ -4,24 +4,34 @@
 //! language, Japanese and Korean. By any other it takes what it finds from a
 //! Japanese font and the rest from a Taiwanese one, so a line of Chinese in an
 //! English app was set in both. There the Han characters the app's own fonts
-//! lack are given the user's language ([`han_runs`]).
+//! lack are given the user's language ([`han_runs`]). Those a font has keep the
+//! app's: some draw a character in several ways, by the language.
 
-use std::cell::{Cell, LazyCell, OnceCell};
+use std::{
+    cell::{Cell, OnceCell},
+    ops::{Deref, Range},
+};
 
 use nsh_core::platform::Locale;
-use skrifa::{
-    Tag,
-    raw::{FontData, FontRead as _, tables::gsub::Gsub},
-};
 use windows::{
-    Win32::Graphics::DirectWrite::{IDWriteFont, IDWriteFontCollection, IDWriteTextLayout},
-    core::{BOOL, HSTRING},
+    Win32::Graphics::DirectWrite::{
+        DWRITE_FONT_FEATURE_TAG_LOCALIZED_FORMS, DWRITE_FONT_STRETCH_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_SCRIPT_ANALYSIS,
+        DWRITE_SCRIPT_PROPERTIES, IDWriteFont, IDWriteFontFace, IDWriteTextAnalyzer2,
+        IDWriteTextLayout,
+    },
+    core::{HSTRING, Interface},
 };
 
-use super::{ResolvedFamily, find_matching_font, font_has_char, range};
+use super::{ResolvedFamily, font_has_char, range};
 
 /// No Han character comes before it.
 const FIRST: u16 = 0x3000;
+
+/// The most runs a text is given if fewer look the same: DirectWrite goes
+/// through them for each piece of text it sets, so that hundreds cost more than
+/// they save.
+const FEW: usize = 32;
 
 /// DirectWrite's name of `locale`, none being the system's choice.
 pub(crate) fn locale_name(locale: Option<Locale>) -> HSTRING {
@@ -39,51 +49,50 @@ pub(crate) fn has_han_fonts(locale: Locale) -> bool {
 }
 
 /// The Han characters of `text` that are given the user's language
-/// ([`crate::system::han_language`]) in an app of `locale`, in runs: those of
-/// which `takes` says so, by their offset and whether they would go on a run
-/// ([`HanFonts::take_users_language`]). None if `kept` says that all are known
-/// to keep the app's ([`HanFonts::keep`]).
+/// ([`crate::system::han_language`]) in an app of `locale`, in runs: those that
+/// the app's own fonts lack. `spans` has the end of each span of the text, and
+/// its fonts. Many runs of a span are joined over the characters that look the
+/// same in both languages.
 ///
 /// There are none when `locale` has fonts for them, or is not known, as in a
 /// canvas. A paragraph with kana is Japanese and has none either: DirectWrite
 /// sets it in a Japanese font in any app.
-pub(crate) fn han_runs(
+pub(crate) fn han_runs<F: Deref<Target = HanFonts>>(
     text: &[u16],
     locale: Option<Locale>,
-    kept: impl FnOnce() -> bool,
-    mut takes: impl FnMut(u32, char, bool) -> bool,
+    spans: impl Iterator<Item = (u32, F)> + Clone,
 ) -> Vec<(u32, u32)> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     // Most texts have nothing from there on. The compiler vectorizes `max`, not `all`.
-    if locale.is_none_or(has_han_fonts) || text.iter().copied().max() < Some(FIRST) || kept() {
+    if locale.is_none_or(has_han_fonts) || text.iter().copied().max() < Some(FIRST) {
         return runs;
     }
     let mut at = 0;
-    for paragraph in text.split_inclusive(|unit| matches!(unit, 0x0A | 0x0D | 0x2029)) {
-        let end = at + paragraph.len() as u32;
-        if paragraph.iter().map(|&unit| is_kana(unit)).max() != Some(true) {
-            for c in char::decode_utf16(paragraph.iter().copied()) {
-                let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
-                let next = at + c.len_utf16() as u32;
-                let mut takes = |goes_on| c as u32 >= FIRST.into() && takes(at, c, goes_on);
-                match runs.last_mut().filter(|run| run.1 == at) {
-                    // One font has a character with its variation selector.
-                    Some(run) if is_selector(c) || takes(true) => run.1 = next,
-                    None if takes(false) => runs.push((at, next)),
-                    _ => {}
-                }
-                at = next;
+    for (end, fonts) in spans.clone() {
+        at = fonts.add_lacked(text, at..end, &mut runs);
+    }
+    if runs.len() > FEW {
+        let (mut spans, mut span) = (spans, None);
+        runs.dedup_by(|next, last| {
+            if span.as_ref().is_none_or(|(end, _)| *end <= last.1) {
+                span = spans.find(|(end, _)| *end > last.1);
             }
-        }
-        at = end;
+            let joined = span.as_ref().is_some_and(|(end, fonts)| {
+                next.0 <= *end && fonts.alike(&text[last.1 as usize..next.0 as usize])
+            });
+            if joined {
+                last.1 = next.1;
+            }
+            joined
+        });
     }
     runs
 }
 
-/// Whether `unit` is a kana, half-width ones too. Not the marks after them in
+/// Whether `c` is a kana, half-width ones too. Not the marks after them in
 /// Unicode, which Chinese names borrow (`・`).
-fn is_kana(unit: u16) -> bool {
-    matches!(unit, 0x3041..=0x30FA | 0xFF66..=0xFF9F)
+fn is_kana(c: char) -> bool {
+    matches!(c, '\u{3041}'..='\u{30FA}' | '\u{FF66}'..='\u{FF9F}')
 }
 
 /// Whether `c` is a Han character, or a full-width form set among them.
@@ -92,7 +101,7 @@ fn is_kana(unit: u16) -> bool {
 /// Chinese fonts have them in different widths, and a code editor adds up
 /// the widths of characters measured alone. A mark must take the same font
 /// alone as in a line.
-pub(super) fn is_han(c: char) -> bool {
+fn is_han(c: char) -> bool {
     matches!(
         c,
         '々' | '〇'
@@ -108,163 +117,222 @@ fn is_selector(c: char) -> bool {
     matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
-/// The fonts an app names for a text, and what is known of their Han characters.
+/// What is known of 512 characters, in two bits each.
+type Block = [Cell<u64>; 16];
+
+/// The blocks of a plane, each made for the first of its characters in a text.
+type Plane = [OnceCell<Box<Block>>; 128];
+
+/// The fonts an app names for a text, and their Han characters.
 #[derive(Debug)]
 pub(super) struct HanFonts {
     fonts: Vec<IDWriteFont>,
-    /// What each character of the first plane is to them, in two bits, once
-    /// it was looked at. To ask DirectWrite at every layout made that of a long
-    /// text an eighth slower.
-    known: Box<[Cell<u64>]>,
-    /// Whether one of them draws by the user's language.
-    by_language: OnceCell<bool>,
+    /// What each character is to them, by plane: to ask DirectWrite at every
+    /// layout made that of a long text an eighth slower.
+    known: [OnceCell<Box<Plane>>; 4],
+    forms: OnceCell<Option<Forms>>,
 }
 
 impl HanFonts {
     /// A Han character that none of the fonts has.
     const LACKED: u64 = 0b01;
-    /// One that a font has. The upper bit says that a character keeps the
-    /// app's language, at least alone.
-    const OWNED: u64 = 0b10;
-    const NO_HAN: u64 = 0b11;
+    /// Any other character: it keeps the app's language.
+    const KEPT: u64 = 0b10;
+    /// Of those, a Han character that is known to look the same in the user's.
+    const ALIKE: u64 = 0b11;
 
-    /// Of the families `primary`, then `others`, each with whether it is
-    /// registered, for a text of the weight `face` has, italic or not.
-    pub(super) fn new(
-        primary: (&HSTRING, bool),
-        others: &[(HSTRING, bool)],
-        face: (u16, bool),
-        system: Option<&IDWriteFontCollection>,
-        custom: Option<&IDWriteFontCollection>,
-    ) -> Self {
-        // DirectWrite takes what the face lacks from the family's regular one.
-        const REGULAR: (u16, bool) = (400, false);
-        let faces = [Some(face), (face != REGULAR).then_some(REGULAR)];
-        let others = others.iter().map(|(name, registered)| (name, *registered));
-        let mut fonts = Vec::new();
-        for (name, registered) in std::iter::once(primary).chain(others) {
-            if let Some(collection) = if registered { custom } else { system } {
-                let name = name.to_string_lossy();
-                for (weight, italic) in faces.into_iter().flatten() {
-                    fonts.extend(find_matching_font(collection, &name, weight, italic));
+    /// Of the `fonts` of an app's families in the weight and style of a text.
+    pub(super) fn new(fonts: &[IDWriteFont]) -> Self {
+        let mut all = fonts.to_vec();
+        let (weight, style) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL);
+        for font in fonts {
+            // DirectWrite takes what a font lacks from its family's regular one.
+            // SAFETY: COM calls on a live font.
+            unsafe {
+                if (font.GetWeight(), font.GetStyle()) != (weight, style)
+                    && let Ok(family) = font.GetFontFamily()
+                {
+                    let regular =
+                        family.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style);
+                    all.extend(regular);
                 }
             }
         }
         Self {
-            fonts,
-            known: vec![Cell::new(0); 0x1_0000 / 32].into_boxed_slice(),
-            by_language: OnceCell::new(),
+            fonts: all,
+            known: Default::default(),
+            forms: OnceCell::new(),
         }
     }
 
-    /// Whether all characters of `text` are known to keep the app's language.
-    pub(super) fn keep(&self, text: &[u16]) -> bool {
-        // Without a branch, a long text takes a cycle or two a character.
-        text.iter().fold(true, |all, &unit| {
-            let known = self.known[usize::from(unit) / 32].get() >> (unit % 32 * 2);
-            all & (unit < FIRST || known & Self::OWNED != 0)
-        })
-    }
-
-    /// Whether `c` is given the user's language: a Han character that the fonts
-    /// lack, or one that goes on a run of those, for DirectWrite lays each run
-    /// out on its own. Where a font draws by the language, what it has keeps
-    /// the app's.
-    pub(super) fn take_users_language(&self, c: char, goes_on: bool) -> bool {
-        match self.look(c) {
-            Self::LACKED => true,
-            Self::OWNED => goes_on && !self.draw_by_language(),
-            _ => false,
-        }
-    }
-
-    fn look(&self, c: char) -> u64 {
-        let code = u32::from(c);
-        let ask = || match c {
-            _ if !is_han(c) => Self::NO_HAN,
-            _ if self.fonts.iter().any(|font| font_has_char(font, code)) => Self::OWNED,
-            _ => Self::LACKED,
+    /// Adds the Han characters in `span` of `text` that none of the fonts has to
+    /// `runs`. Returns the span's end, or that of a Japanese paragraph after it.
+    fn add_lacked(&self, text: &[u16], span: Range<u32>, runs: &mut Vec<(u32, u32)>) -> u32 {
+        // What is known of a character that is one unit.
+        let known = |at: u32| match text[at as usize] {
+            ..FIRST => Self::KEPT,
+            unit => self.known(unit.into()),
         };
-        let Some(word) = self.known.get(code as usize / 32) else {
-            return ask();
-        };
-        let shift = code % 32 * 2;
-        match word.get() >> shift & 0b11 {
-            0 => {
-                let found = ask();
-                word.set(word.get() | found << shift);
-                found
+        let mut at = span.start;
+        while at < span.end {
+            let (is, mut end) = (known(at), at + 1);
+            let mut lacked = is == Self::LACKED;
+            if is == 0 {
+                let (before, rest) = text.split_at(at as usize);
+                let c = char::decode_utf16(rest.iter().copied()).next();
+                let c = c.and_then(Result::ok).unwrap_or_default();
+                if is_kana(c) {
+                    // The paragraph is Japanese.
+                    let ends = |unit: &u16| matches!(unit, 0x0A | 0x0D | 0x2029);
+                    let start = before.iter().rposition(ends).map_or(0, |end| end + 1);
+                    runs.truncate(runs.partition_point(|run| run.0 < start as u32));
+                    at += rest.iter().position(ends).unwrap_or(rest.len()) as u32;
+                    continue;
+                }
+                lacked = if is_selector(c) {
+                    // One font has a character with its variation selector.
+                    runs.last().is_some_and(|last| last.1 == at)
+                } else {
+                    self.lack(c)
+                };
+                end = at + c.len_utf16() as u32;
             }
-            known => known,
+            // Most characters are as the one before.
+            if lacked {
+                while end < span.end && known(end) == Self::LACKED {
+                    end += 1;
+                }
+                match runs.last_mut() {
+                    Some(last) if last.1 == at => last.1 = end,
+                    _ => runs.push((at, end)),
+                }
+            } else {
+                while end < span.end && known(end) & Self::KEPT != 0 {
+                    end += 1;
+                }
+            }
+            at = end;
+        }
+        at
+    }
+
+    /// Whether `c` is a Han character that none of the fonts has.
+    pub(super) fn lack(&self, c: char) -> bool {
+        match self.known(c.into()) {
+            0 => {
+                let code = c.into();
+                let lacked = is_han(c) && !self.fonts.iter().any(|font| font_has_char(font, code));
+                self.learn(c, if lacked { Self::LACKED } else { Self::KEPT });
+                lacked
+            }
+            known => known == Self::LACKED,
         }
     }
 
-    fn draw_by_language(&self) -> bool {
-        *self.by_language.get_or_init(|| {
-            let user = crate::system::han_language();
-            self.fonts.iter().any(|font| draws_by(user, font))
+    /// Whether `text` has only Han characters that a font has and draws alike in
+    /// the user's language.
+    fn alike(&self, text: &[u16]) -> bool {
+        char::decode_utf16(text.iter().copied()).all(|c| {
+            let c = c.unwrap_or_default();
+            let known = self.known(c.into());
+            if known != Self::KEPT || !is_han(c) {
+                return known == Self::ALIKE;
+            }
+            let forms = self.forms.get_or_init(|| Forms::new(&self.fonts));
+            let alike = forms.as_ref().is_some_and(|forms| forms.alike(c));
+            if alike {
+                self.learn(c, Self::ALIKE);
+            }
+            alike
+        })
+    }
+
+    /// What is known of a character: nothing yet (0), or one of the three.
+    #[inline]
+    fn known(&self, c: u32) -> u64 {
+        let at = c as usize;
+        let plane = self.known.get(at >> 16).and_then(OnceCell::get);
+        let block = plane.and_then(|plane| plane[at / 512 % 128].get());
+        block.map_or(0, |block| block[at / 32 % 16].get() >> (at % 32 * 2) & 0b11)
+    }
+
+    /// Keeps what `c` is, but for emoji: their plane has no Han characters.
+    fn learn(&self, c: char, is: u64) {
+        let at = c as usize;
+        if at > 0xFFFF && !is_han(c) {
+            return;
+        }
+        let plane = self.known[at >> 16].get_or_init(|| Box::new([const { OnceCell::new() }; 128]));
+        let word = &plane[at / 512 % 128].get_or_init(Box::default)[at / 32 % 16];
+        word.set(word.get() | is << (at % 32 * 2));
+    }
+}
+
+/// Which Han characters of some fonts the user's language changes.
+#[derive(Debug)]
+struct Forms {
+    faces: Vec<IDWriteFontFace>,
+    analyzer: IDWriteTextAnalyzer2,
+    /// DirectWrite's number of their script.
+    han: DWRITE_SCRIPT_ANALYSIS,
+    language: HSTRING,
+}
+
+impl Forms {
+    fn new(fonts: &[IDWriteFont]) -> Option<Self> {
+        // SAFETY: COM calls with a local out value.
+        unsafe {
+            let analyzer = crate::gfx::dwrite().CreateTextAnalyzer().ok()?;
+            let analyzer: IDWriteTextAnalyzer2 = analyzer.cast().ok()?;
+            let mut han = DWRITE_SCRIPT_ANALYSIS::default();
+            let mut script = DWRITE_SCRIPT_PROPERTIES::default();
+            while script.isoScriptCode != u32::from_le_bytes(*b"Hani") {
+                han.script += 1;
+                analyzer.GetScriptProperties(han, &mut script).ok()?;
+            }
+            Some(Self {
+                faces: fonts.iter().flat_map(|f| f.CreateFontFace()).collect(),
+                analyzer,
+                han,
+                language: locale_name(Some(crate::system::han_language())),
+            })
+        }
+    }
+
+    fn alike(&self, c: char) -> bool {
+        self.faces.iter().all(|face| {
+            let (mut glyph, mut changes) = (0, 0);
+            // SAFETY: COM calls for one character, with room for its glyph and the answer.
+            unsafe {
+                face.GetGlyphIndices(&c.into(), 1, &mut glyph).is_ok()
+                    && self
+                        .analyzer
+                        .CheckTypographicFeature(
+                            face,
+                            self.han,
+                            &self.language,
+                            DWRITE_FONT_FEATURE_TAG_LOCALIZED_FORMS,
+                            1,
+                            &glyph,
+                            &mut changes,
+                        )
+                        .is_ok()
+                    && changes == 0
+            }
         })
     }
 }
 
-/// Whether `font` has Han characters of `language`'s own.
-fn draws_by(language: Locale, font: &IDWriteFont) -> bool {
-    let (mut data, mut size) = (std::ptr::null_mut(), 0);
-    let (mut context, mut exists) = (std::ptr::null_mut(), BOOL(0));
-    // SAFETY: COM calls on a live font with local out values; the table is
-    // `size` bytes long and read before its release.
-    unsafe {
-        let Ok(face) = font.CreateFontFace() else {
-            return false;
-        };
-        let tag = u32::from_le_bytes(*b"GSUB");
-        let found = face.TryGetFontTable(tag, &mut data, &mut size, &mut context, &mut exists);
-        if found.is_err() || !exists.as_bool() {
-            return false;
-        }
-        let gsub = std::slice::from_raw_parts(data.cast(), size as usize);
-        let own = has_han_of(language, gsub) == Some(true);
-        face.ReleaseFontTable(context);
-        own
-    }
-}
-
-/// Whether the table `gsub` of a font has Han characters of `language`'s own
-/// (`locl`), if it can be read.
-fn has_han_of(language: Locale, gsub: &[u8]) -> Option<bool> {
-    // Chinese is `ZHS `, `ZHT `, `ZHH ` or `ZHTM`, and a font with any of them
-    // counts: which one DirectWrite takes for a locale is not documented, and a
-    // yes too many only ends a run at what the font has. No character changes.
-    let tag: &[u8] = match language.language() {
-        "ja" => b"JAN",
-        "ko" => b"KOR",
-        _ => b"ZH",
-    };
-    let gsub = Gsub::read(FontData::new(gsub)).ok()?;
-    let (scripts, features) = (gsub.script_list().ok()?, gsub.feature_list().ok()?);
-    let script = scripts.select(&[Tag::new(b"hani")])?;
-    let script = scripts.get(script.index).ok()?;
-    Some(script.lang_sys_records().iter().any(|record| {
-        record.lang_sys_tag().as_ref().starts_with(tag)
-            && record.lang_sys(script.offset_data()).is_ok_and(|own| {
-                own.feature_index_for_tag(&features, Tag::new(b"locl"))
-                    .is_some()
-            })
-    }))
-}
-
-/// Gives the Han characters of `layout`'s `text` the user's language
-/// ([`han_runs`]); its format has the app's, `locale`, and the fonts of `family`.
+/// Gives the Han characters of `layout`'s `text` that the fonts of `family` lack
+/// the user's language ([`han_runs`]); its format has the app's, `locale`.
 pub(crate) fn set_han_language(
     layout: &IDWriteTextLayout,
     text: &[u16],
     locale: Option<Locale>,
-    family: impl FnOnce() -> ResolvedFamily,
+    family: &ResolvedFamily,
 ) {
-    let family = LazyCell::new(family);
-    let kept = || family.han().keep(text);
-    let takes = |_, c, goes_on| family.han().take_users_language(c, goes_on);
-    set_language_of(layout, han_runs(text, locale, kept, takes));
+    let all = (text.len() as u32, family.han());
+    set_language_of(layout, han_runs(text, locale, std::iter::once(all)));
 }
 
 /// Gives `runs` of `layout` the user's language.
@@ -286,10 +354,25 @@ mod tests {
 
     fn runs(text: &str, app: &str) -> Vec<String> {
         let units: Vec<u16> = text.encode_utf16().collect();
-        // The app's own fonts have two characters, and draw one by the language.
-        let takes = |_, c, goes_on| is_han(c) && c != '自' && (c != '有' || goes_on);
-        han_runs(&units, Locale::parse(app), || false, takes)
-            .into_iter()
+        let mut fonts = HanFonts::new(&[]);
+        // The app's own fonts have two of the characters, one in several ways.
+        fonts.learn('自', HanFonts::ALIKE);
+        fonts.learn('角', HanFonts::KEPT);
+        fonts.forms = OnceCell::from(None);
+        let all = units.len() as u32;
+        let in_spans = |ends: &[u32]| {
+            let spans = ends.iter().map(|end| (*end, &fonts));
+            han_runs(&units, Locale::parse(app), spans)
+        };
+        let han = in_spans(&[all]);
+        for end in 1..all {
+            assert_eq!(
+                in_spans(&[end, all]),
+                han,
+                "{text} in spans of {end} and the rest"
+            );
+        }
+        han.into_iter()
             .map(|(start, end)| String::from_utf16(&units[start as usize..end as usize]).unwrap())
             .collect()
     }
@@ -297,14 +380,14 @@ mod tests {
     #[test]
     fn han_characters_take_the_users_language_where_the_app_has_none() {
         assert_eq!(runs("A 选，①“直骨”。", "en"), ["选，", "直骨"]);
-        assert_eq!(runs("选自直", "en"), ["选", "直"]);
-        assert_eq!(runs("有选有。有有", "en"), ["选有"]);
+        assert_eq!(runs("选自直角骨", "en"), ["选", "直", "骨"]);
         assert_eq!(
             runs("佐々木 𠮷 葛\u{E0100}城", "tr"),
             ["佐々木", "𠮷", "葛\u{E0100}城"]
         );
         // The paragraph with kana is Japanese.
         assert_eq!(runs("直骨\n東京タワー\r\n直", "en"), ["直骨", "直"]);
+        assert_eq!(runs("自タ直\n自直", "en"), ["直"]);
         assert!(runs("½ é, Привет", "en").is_empty());
         for app in ["zh", "zh-Hant-TW", "ja", "ko-KR"] {
             assert!(runs("选", app).is_empty(), "{app}");
@@ -312,23 +395,9 @@ mod tests {
     }
 
     #[test]
-    fn a_font_can_have_han_characters_of_the_users_language() {
-        let has = |tag: &[u8], user| {
-            let gsub: [&[u8]; 7] = [
-                // Version 1.0, and where its scripts, features and lookups are.
-                b"\0\x01\0\0\0\x0A\0\x24\0\x30",
-                b"\0\x01hani\0\x08",
-                b"\0\0\0\x01",
-                tag,
-                b"\0\x0A\0\0\xFF\xFF\0\x01\0\0",
-                b"\0\x01locl\0\x08\0\0\0\0",
-                b"\0\0",
-            ];
-            has_han_of(Locale::parse(user).unwrap(), &gsub.concat())
-        };
-        assert_eq!(has(b"ZHS ", "zh-CN"), Some(true));
-        assert_eq!(has(b"ZHT ", "zh-CN"), Some(true));
-        assert_eq!(has(b"KOR ", "ko"), Some(true));
-        assert_eq!(has(b"JAN ", "zh-CN"), Some(false));
+    fn many_runs_are_joined_over_what_looks_the_same() {
+        let text = "选自".repeat(40);
+        let joined = text.trim_end_matches('自');
+        assert_eq!(runs(&format!("{text}角选自直"), "en"), [joined, "选自直"]);
     }
 }
