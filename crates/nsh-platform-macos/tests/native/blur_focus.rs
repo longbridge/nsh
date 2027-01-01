@@ -126,7 +126,7 @@ fn mouse_event(
 
 /// Clicks `view` at its local point (`x`, `y`) as the mouse does, through
 /// the application's queue (`currentEvent` is the press, as for a real one).
-fn click(app: &NSApplication, window: &NSWindow, view: &NSView, x: f64, y: f64) {
+pub(super) fn click(app: &NSApplication, window: &NSWindow, view: &NSView, x: f64, y: f64) {
     let point = view.convertPoint_toView(NSPoint::new(x, y), None);
     let number = window.windowNumber();
     let ts = NSProcessInfo::processInfo().systemUptime();
@@ -196,7 +196,7 @@ fn act(app: &NSApplication, action: u8) {
 }
 
 /// Whether the first responder is `view` or inside it (a field's editor).
-fn focused_in(window: &NSWindow, view: &NSView) -> bool {
+pub(super) fn focused_in(window: &NSWindow, view: &NSView) -> bool {
     window.firstResponder().is_some_and(|r| {
         r.downcast_ref::<NSView>()
             .is_some_and(|v| v.isDescendantOf(view))

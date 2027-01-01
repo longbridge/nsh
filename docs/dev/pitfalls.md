@@ -1150,8 +1150,10 @@ Things that were found the hard way. Read the section of the area you change bef
   (`WindowFocus.SETTLE_MS`; a gain at once), so they never make the app inactive. A new focus-taking window of NSH's needs
   `AppFocus.watch`; windows NSH does not make (an embedding app's dialog, a WebView's native picker) count as other
   windows. A view whose context leads to no activity (in a service's window, as a custom keyboard's) follows its window's
-  visibility instead, and needs no focus to be active when the window never takes it (`FLAG_NOT_FOCUSABLE`).
-  `tests/lifecycle-focus/run.py` checks the shade, an alert, a menu and such a view on a device or emulator.
+  visibility instead, and needs no focus to be active when the window never takes it (`FLAG_NOT_FOCUSABLE`). Such a
+  window stays visible while the device sleeps, so the view also asks whether its display is on; `onScreenStateChanged`
+  would miss an always-on display, which dozes and never turns off.
+  `tests/lifecycle-focus/run.py` checks the shade, an alert, a menu, such a view and sleep on a device or emulator.
 - **Android, an alert's first key**: Android focuses an `AlertDialog`'s positive button (NSH's last action) whatever
   its role, so a remote's first OK confirmed a destructive last action. It does so as the alert's window takes focus
   with keys, and on the first key after touches (in touch mode no button has focus until then).
@@ -1433,6 +1435,10 @@ Things that were found the hard way. Read the section of the area you change bef
   with letter spacing from `SameLines` there (`TextLayouts.drawLayout`), except justified text. Boxes are measured alike on every
   level: `TextLayouts.Prepared.desired` adds the largest negative spacing back, or text laid out at its natural width wraps
   (`tracking-tight`).
+- **Pango, negative letter spacing**: Pango puts half the letter spacing on each side of a cluster and leaves it out at the edges
+  of a line, but counts all of it where it breaks lines. A tightened span then starts half a spacing back, over the text before it,
+  and a line is wider than it was broken. CoreText and DirectWrite take all of a cluster's spacing off after it: `text.rs` of
+  `nsh-platform-linux` moves it there (`tighten_after`) and counts it at the edges (`edge_tightening`), for measuring and drawing.
 
 - **Android, a hardware keyboard's keys** go to the input method first, then down the window's views
   (`dispatchKeyEvent`, the parents before the focused view): `NshView`, which holds the focus when no input does,

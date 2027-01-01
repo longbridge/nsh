@@ -308,6 +308,11 @@ impl Bridge {
             .map_err(|e| PropError(cx(|cx| message_of(cx, e))))
     }
 
+    /// The promise of the answer to call `call` (its number).
+    pub(crate) fn answer_of(&self, call: AnyValue) -> Result<AnyValue, PropError> {
+        self.make("answer", &[call])
+    }
+
     // ----- instances -----
 
     /// The id of `instance` (a new one the first time).
