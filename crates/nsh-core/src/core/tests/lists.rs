@@ -5460,6 +5460,226 @@ fn virtual_list_key_at_tracks_large_list_without_hashing_all_rows() {
     );
 }
 
+type RowsChange = fn(&mut Vec<u32>);
+
+/// Where a list of `rows` (40 points each) rests after `change` when it was
+/// scrolled to `from`: its rows known by
+/// [`List::key_at`] (`indexed`) or by [`List::keys`].
+fn place_after(indexed: bool, rows: &[u32], from: f32, change: RowsChange) -> f32 {
+    use std::cell::{Cell, RefCell};
+
+    use crate::prelude::*;
+
+    thread_local! {
+        static ROWS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        static CHANGE: Cell<RowsChange> = const { Cell::new(|_| ()) };
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct RowsProps {
+        indexed: bool,
+    }
+    struct Rows;
+    impl Component for Rows {
+        type Props = RowsProps;
+        type Event = NoEvent;
+
+        fn view(RowsProps { indexed }: RowsProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let change = CHANGE.get();
+            let rows = signal(ROWS.with(|r| r.borrow().clone()));
+            let list = list(
+                move || rows.with(Vec::len),
+                move |at| text(move || rows.with(|r| r[at.index()].to_string())).h(px(40.0)),
+            )
+            .estimated_item_size(px(40.0))
+            .flex_1();
+            view()
+                .flex_1()
+                .on_press(move || rows.update(|r| change(r)))
+                .child(if indexed {
+                    list.key_at(move |i| rows.with(|r| r[i]))
+                } else {
+                    list.keys(move || rows.get())
+                })
+        }
+    }
+
+    ROWS.with(|r| *r.borrow_mut() = rows.to_vec());
+    CHANGE.set(change);
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<Rows>(move || RowsProps {
+        indexed,
+    }));
+    let batch = c.commit().unwrap();
+    let button = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let list = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create { id, .. }
+                if c.key(*id)
+                    .is_ok_and(|key| c.nodes[key as usize].list.is_some()) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let mut y = 0.0;
+    let mut settle = |c: &mut Core<FakeEngine>, to: Option<f32>| {
+        if let Some(to) = to {
+            y = to;
+            c.set_scroll_offset(list, point(px(0.0), px(y)), u32::MAX);
+        }
+        while let Some(batch) = c.commit() {
+            for item in &batch.items {
+                if let MountItem::ScrollBy { id, dy, .. } = item
+                    && *id == list
+                {
+                    y += dy.0;
+                    c.set_scroll_offset(list, point(px(0.0), px(y)), u32::MAX);
+                }
+            }
+        }
+        y
+    };
+    settle(&mut c, None);
+    settle(&mut c, Some(from));
+    assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+    settle(&mut c, None)
+}
+
+/// An order with nothing of `rows`' own left in it.
+fn mixed(rows: &mut [u32]) {
+    rows.sort_by_key(|&k| (u64::from(k) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+}
+
+#[test]
+fn a_long_list_known_by_key_at_stays_when_its_order_changes() {
+    let plain: Vec<u32> = (0..5_000).collect();
+    let mut sorted = plain.clone();
+    mixed(&mut sorted);
+    let mut wrong = Vec::new();
+    // (A few of the rows in view land near where they were: they moved too.)
+    for at in (400..4_600).step_by(700) {
+        let from = at as f32 * 40.0;
+        for (name, rows, change) in [
+            ("sort", &plain, (|r| mixed(r)) as RowsChange),
+            ("restore", &sorted, |r| r.sort_unstable()),
+            ("restore, a row more", &sorted, |r| {
+                r.sort_unstable();
+                r.push(5_000);
+            }),
+            ("reverse", &plain, |r| r.reverse()),
+        ] {
+            let by_index = place_after(true, rows, from, change);
+            let by_keys = place_after(false, rows, from, change);
+            if by_index != from || by_keys != from {
+                wrong.push((name, from, by_index, by_keys));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn a_long_list_known_by_key_at_follows_its_rows_as_one_known_by_keys() {
+    let plain: Vec<u32> = (0..10_000).collect();
+    let from = 1_000.0 * 40.0;
+    let mut wrong = Vec::new();
+    for (name, change, row) in [
+        (
+            "append",
+            (|r| r.extend(10_000..10_300)) as RowsChange,
+            1_000,
+        ),
+        ("prepend", |r| drop(r.splice(0..0, 20_000..20_300)), 1_000),
+        ("insert above", |r| r.insert(500, 20_000), 1_000),
+        ("insert in view", |r| r.insert(1_003, 20_000), 1_000),
+        ("remove above", |r| drop(r.drain(400..700)), 1_000),
+        (
+            "remove in view",
+            |r| {
+                r.remove(1_003);
+            },
+            1_000,
+        ),
+        (
+            "a page above, as many gone at the end",
+            |r| {
+                r.splice(0..0, 20_000..20_100);
+                r.truncate(10_000);
+            },
+            1_000,
+        ),
+        (
+            "a row above, one gone at the end",
+            |r| {
+                r.insert(0, 20_000);
+                r.pop();
+            },
+            1_000,
+        ),
+        // Rows whose neighbors both went.
+        (
+            "one row in view left",
+            |r| r.retain(|&k| !(900..1_100).contains(&k) || k == 1_004),
+            1_004,
+        ),
+        ("a filter", |r| r.retain(|&k| k < 900 || k % 3 == 0), 1_002),
+        (
+            "a filter for another",
+            |r| {
+                for k in r.iter_mut().filter(|k| **k >= 990 && **k % 3 != 0) {
+                    *k += 20_000;
+                }
+                r.splice(0..0, 40_000..40_007);
+            },
+            1_002,
+        ),
+        (
+            "every other row replaced, a page above, as many gone at the end",
+            |r| {
+                for k in r.iter_mut().filter(|k| **k % 2 != 0) {
+                    *k += 20_000;
+                }
+                r.splice(0..0, 40_000..40_007);
+                r.truncate(10_000);
+            },
+            1_000,
+        ),
+        (
+            "all but one replaced, rows above",
+            |r| {
+                for k in r.iter_mut().filter(|k| **k != 1_004) {
+                    *k += 20_000;
+                }
+                r.splice(0..0, 40_000..40_007);
+            },
+            1_004,
+        ),
+    ] {
+        // The row that was at `row - 1_000` in the viewport is there still.
+        let mut rows = plain.clone();
+        change(&mut rows);
+        let now = rows.iter().position(|&k| k == row).unwrap() as f32;
+        let right = (now - (row - 1_000) as f32) * 40.0;
+        let by_index = place_after(true, &plain, from, change);
+        let by_keys = place_after(false, &plain, from, change);
+        if by_index != right || by_keys != right {
+            wrong.push((name, right, by_index, by_keys));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 #[test]
 fn startup_mount_turn_settles_nested_list_overscan_in_one_frame() {
     let build = |startup: bool| {
