@@ -1403,3 +1403,32 @@ fn a_view_put_back_beside_one_that_changed_is_not_cut() {
     assert_eq!(frame(&sent, VIEW), frame(&fresh, VIEW));
     assert_eq!(frame(&sent, TEXT), frame(&fresh, TEXT));
 }
+
+/// A web view that takes the place of a text whose views were fitted keeps
+/// that it was sent a command: the next commit forgets only what was fitted.
+#[test]
+fn a_page_made_in_the_place_of_a_fitted_text_keeps_its_command() {
+    const PAGE: NodeId = 40;
+    let around = "items-start w-[110px]";
+    let (mut c, _) = paragraph(LongestLine, around, "max-w-full", "", "", LABELS[4]);
+    apply(&mut c, vec![class_op(1000, "items-start w-[200px]")]);
+    c.commit().expect("the text got more room");
+    let key = c.key(TEXT).unwrap();
+    assert!(c.attachments_fitted.contains(&key));
+
+    let remove = Op::Remove {
+        parent: 1000,
+        child: TEXT,
+    };
+    apply(&mut c, vec![remove, Op::Release { id: TEXT }]);
+    apply(&mut c, create(PAGE, Tag::WebView, "").into());
+    assert_eq!(c.key(PAGE).unwrap(), key, "the page has the text's key");
+    let command = Command::Reload;
+    apply(
+        &mut c,
+        vec![insert(1000, PAGE), Op::Command { id: PAGE, command }],
+    );
+    assert!(c.item_held(PAGE));
+    c.commit();
+    assert!(c.item_held(PAGE));
+}

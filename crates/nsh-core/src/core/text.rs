@@ -1804,7 +1804,11 @@ impl<M: TextEngine> Core<M> {
     /// Starts a commit: no text's attachments were fitted in it yet.
     pub(super) fn forget_fitted(&mut self) {
         for key in self.attachments_fitted.drain(..) {
-            if let Some(node) = self.nodes.get_mut(key as usize) {
+            // The text may be gone, and its key another node's, for which the
+            // bit is `BEYOND_PROPS`.
+            if let Some(node) = self.nodes.get_mut(key as usize)
+                && node.kind == Kind::Text
+            {
                 node.prop_bits &= !prop_bit::FITTED;
             }
         }

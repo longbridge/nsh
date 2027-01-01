@@ -4256,7 +4256,7 @@ mod tests {
         assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
         assert_ne!(info.hCursor, upright, "vertical text kept the I-beam");
 
-        // The magnifiers and grab hands each replace a system cursor.
+        // The magnifiers, grab hands, badged arrows and cell cursor have distinct handles of their own.
         let system = [IDC_ARROW, IDC_HAND, IDC_CROSS, IDC_SIZEALL].map(|id| {
             // SAFETY: loads a shared system cursor.
             unsafe { LoadCursorW(None, id) }.unwrap()
@@ -4264,6 +4264,7 @@ mod tests {
         let custom = |cursor| {
             apply_cursor(&surface, cursor);
             let info = cursor_info();
+            assert_eq!((info.ptScreenPos.x, info.ptScreenPos.y), (at.x, at.y));
             assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
             assert!(
                 !system.contains(&info.hCursor),
@@ -4276,12 +4277,18 @@ mod tests {
             Cursor::ZoomOut,
             Cursor::Grab,
             Cursor::Grabbing,
+            Cursor::Copy,
+            Cursor::Alias,
+            Cursor::ContextMenu,
+            Cursor::Cell,
         ]
         .map(custom);
         for (i, handle) in made.iter().enumerate() {
             assert!(!made[..i].contains(handle));
         }
         assert_eq!(custom(Cursor::Grab), made[2]);
+        apply_cursor(&surface, Cursor::Default);
+        assert_eq!(cursor_info().hCursor, system[0]);
     }
 
     /// The opacity the animator has written into view `id`.

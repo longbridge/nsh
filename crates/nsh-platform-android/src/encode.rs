@@ -1107,6 +1107,8 @@ pub(crate) fn encode(
                                 e.bool(actions.play);
                                 e.bool(actions.pause);
                                 e.bool(actions.stop);
+                                e.bool(actions.next_track);
+                                e.bool(actions.previous_track);
                             }
                             _ => e.int(-1),
                         }

@@ -257,13 +257,17 @@ mod prop_bit {
     /// a command, or the first two that reported an event: it may show
     /// more than its props ([`super::Core::item_held`]).
     pub(super) const BEYOND_PROPS: u8 = 32;
+    /// Views in it wait to be made while it is out of the tree
+    /// ([`super::Core::wait_apart`]): they wait again once it is put back.
+    pub(super) const WAITS_APART: u8 = 64;
     /// A text whose attachments are cut by a maximum width that is a share of
     /// the box around it ([`super::Cut::Own`]): that box, laid out anew, can
     /// leave them more room though the text comes out as it was.
     pub(super) const CUT_BY_SHARE: u8 = 128;
     /// A text whose attachments were fitted to its width in this commit
-    /// ([`super::Core::was_fitted`]).
-    pub(super) const FITTED: u8 = 64;
+    /// ([`super::Core::was_fitted`]). The bit of [`BEYOND_PROPS`], which no
+    /// text has: a ninth would make every node larger.
+    pub(super) const FITTED: u8 = BEYOND_PROPS;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -2417,6 +2421,11 @@ pub struct Core<M: TextEngine> {
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).
     resize_settling: bool,
+    /// Windows and modals whose reported size changed, until the commit that
+    /// lays them out ends.
+    resized_roots: Vec<Key>,
+    /// What their scroll views showed before that (`resize_anchor`).
+    resized_anchors: Vec<resize_anchor::ResizeAnchor>,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
     /// The time of the commit under way by phase ([`Core::set_phase_timing`]).
@@ -3007,6 +3016,10 @@ pub struct Core<M: TextEngine> {
     /// [`crate::desktop::QuitMode::Explicit`] in a bare core,
     /// [`crate::desktop::QuitMode::Platform`] in an engine host.
     default_quit_mode: crate::desktop::QuitMode,
+    /// The updater asked for the next restart command
+    /// (`Action::UpdaterRestart`), which then leaves without the
+    /// `application` capability; the app's own restarts need it.
+    updater_restart: bool,
     /// nsh.json's `"window"` launch defaults ([`Core::set_main_window`]):
     /// the first app window inherits them, since the host has no visible
     /// window of its own.

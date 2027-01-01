@@ -78,7 +78,11 @@ impl<M: TextEngine> Core<M> {
         if node.created || node.layout.is_none() {
             // Put back, or moved: maybe to another window.
             self.smooth_stale |= self.smooth_windows;
-            return node.created;
+            let created = node.created;
+            if node.prop_bits & prop_bit::WAITS_APART != 0 {
+                self.rejoin_paced(key);
+            }
+            return created;
         }
         // Only a text built with views in it can be among them.
         let has_attachments = node.kind == Kind::Text
