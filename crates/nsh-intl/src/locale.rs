@@ -468,6 +468,10 @@ pub struct Lists {
     pub conjunction: Patterns,
     pub disjunction: Patterns,
     pub unit: Patterns,
+    /// Whether the language is Spanish, whose `y` and `o` change before the
+    /// same sound (`list.rs`); [`read`] sets it.
+    #[serde(skip)]
+    pub(crate) spanish: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -840,7 +844,8 @@ fn read(
         format!("{lang}-{region}")
     };
     let dates = Dates::deserialize(merged("dates"))?;
-    let lists = Lists::deserialize(data.get("lists").unwrap_or(&Value::Null))?;
+    let mut lists = Lists::deserialize(data.get("lists").unwrap_or(&Value::Null))?;
+    lists.spanish = lang == "es";
     let relative = Relative::deserialize(data.get("relative").unwrap_or(&Value::Null))?;
     Ok((numbers, dates, lists, relative))
 }
