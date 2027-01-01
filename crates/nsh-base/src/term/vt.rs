@@ -537,8 +537,8 @@ impl State {
         push_scrollback_row(&mut self.scrollback, self.max_scrollback, row)
     }
 
-    /// A line feed at the lower margin. Only a region starting at the
-    /// top of the primary screen can add a line to history.
+    /// A line feed at the lower margin, or a line of `CSI S`. Only a region
+    /// starting at the top of the primary screen can add a line to history.
     fn scroll_up(&mut self) {
         self.screen[self.top..=self.bottom].rotate_left(1);
         if self.top == 0 {
@@ -969,6 +969,13 @@ impl Perform for State {
                 self.x = 0;
                 self.wrap_pending = false;
             }
+            // From the top of the primary screen the lines are history, as
+            // those line feeds scroll off.
+            ([], 'S') if self.top == 0 && self.primary.is_none() && self.max_scrollback > 0 => {
+                for _ in 0..n.min(self.bottom + 1) {
+                    self.scroll_up();
+                }
+            }
             ([], 'S') => self.scroll_up_no_scrollback(n),
             ([], 'T') => self.scroll_down(n),
             ([], 'r') => {
@@ -1226,6 +1233,26 @@ mod tests {
         let mut t = term(8, 1);
         t.feed(b"\x1b[5b");
         assert_eq!(screen(&t), [""]);
+    }
+
+    #[test]
+    fn lines_scrolled_off_the_top_go_to_the_scrollback() {
+        // How Ratatui puts lines above an inline view: the rows over it
+        // are a region scrolled by `CSI S`.
+        let mut t = term(4, 4);
+        t.feed(b"a\r\nb\r\nc\r\nview\x1b[1;3r\x1b[2S\x1b[r");
+        assert_eq!(screen(&t), ["c", "", "", "view"]);
+        assert_eq!(t.line_count(), 6);
+        assert_eq!([t.line(0).text(), t.line(1).text()], ["a", "b"]);
+        // The region's rows at most, and they are blank in the style of now.
+        t.feed(b"\x1b[44m\x1b[1;2r\x1b[99S\x1b[r\x1b[0m");
+        assert_eq!(screen(&t), ["    ", "    ", "", "view"]);
+        assert_eq!(t.line_count(), 8);
+        assert_eq!(t.line(2).text(), "c");
+        // Not from a region below the top, nor by deleting lines, nor from
+        // the alternate screen.
+        t.feed(b"\x1b[2;4r\x1b[S\x1b[r\x1b[H\x1b[2M\x1b[?1049hx\x1b[S\x1b[?1049l");
+        assert_eq!(t.line_count(), 8);
     }
 
     #[test]
