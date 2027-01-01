@@ -52,8 +52,8 @@ nsh run --nshs
 ## 目前还不支持
 
 - 只提供 JavaScript 的 npm 包，以及应用自己的 `.js`、`.jsx` 模块。nshs 需要 TypeScript 源码。
-- `eval`、`new Function`、`Proxy`、`Reflect` 和装饰器。
-- 在运行时修改原型，例如 `Array.prototype.last = …`。
+- `eval`、`new Function`、`Proxy` 和装饰器。
+- 在运行时修改原型，例如 `Array.prototype.last = …` 或 `Reflect.setPrototypeOf`。
 - 没有写类型的参数和属性（隐式 `any`）。
 
 nshs 编译应用时会报告这些问题，并指出源码位置。如果应用在 QuickJS 上正常，在 nshs 上却因为其他原因失败，欢迎[提交 issue](https://github.com/longbridge/nsh/issues)。

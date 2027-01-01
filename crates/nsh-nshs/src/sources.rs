@@ -137,6 +137,7 @@ pub(crate) fn add(
             None => nshs::Resolver(Some(Arc::new(resolve::OnDisk(imports)))),
         },
         global_files: vec!["nsh:globals".into()],
+        web_modules: WEB_GLOBALS.map(|(module, _)| module.into()).into(),
         ..Default::default()
     });
     if manifest.coverage.is_some() {
