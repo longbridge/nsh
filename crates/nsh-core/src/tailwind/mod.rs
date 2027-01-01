@@ -910,6 +910,7 @@ impl ClassList {
                     rule.important,
                     current,
                     ch,
+                    cx.window,
                     style,
                     props,
                     parts.as_mut(),
@@ -952,7 +953,7 @@ impl ClassList {
         if let Some(p) = parts.as_ref()
             && p.touched != 0
         {
-            p.finish(style, props, theme, cx.window, p.touched);
+            p.finish(style, props, theme, p.touched);
         }
         inline(style);
         if self.deps & deps::CURRENT_COLOR != 0 {
@@ -967,7 +968,6 @@ impl ClassList {
             if let Some(p) = parts.as_mut() {
                 p.touched = 0;
                 p.transform_parts = 0;
-                p.screen.clear();
             }
             for rule in self
                 .rules
@@ -981,6 +981,7 @@ impl ClassList {
                             rule.important,
                             current,
                             ch,
+                            cx.window,
                             style,
                             props,
                             parts.as_mut(),
@@ -991,7 +992,7 @@ impl ClassList {
             if let Some(p) = parts.as_ref()
                 && p.touched != 0
             {
-                p.finish(style, props, theme, cx.window, p.touched);
+                p.finish(style, props, theme, p.touched);
             }
             if self.deps & deps::CURRENT_COLOR != 0 {
                 style.apply_current_color(current);

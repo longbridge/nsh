@@ -210,10 +210,8 @@ impl Decl {
 
     #[inline]
     pub(crate) fn needs_parts(&self) -> bool {
-        matches!(
-            self,
-            Decl::Part(_) | Decl::AdaptivePart(_) | Decl::Screen(..)
-        ) || matches!(self, Decl::CurrentPart(slot, _) if !matches!(slot, ColorSlot::Caret))
+        matches!(self, Decl::Part(_) | Decl::AdaptivePart(_))
+            || matches!(self, Decl::CurrentPart(slot, _) if !matches!(slot, ColorSlot::Caret))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -223,6 +221,7 @@ impl Decl {
         important: bool,
         current: Color,
         ch: f32,
+        window: Size<Points>,
         style: &mut Style,
         props: &mut ClassProps,
         parts: Option<&mut Parts>,
@@ -292,9 +291,8 @@ impl Decl {
                 }
             },
             Decl::Screen(key, fw, fh) => {
-                let parts = parts.expect("parts allocated for screen decl");
-                parts.screen.push((*key, *fw, *fh));
-                parts.touched |= touched::SCREEN;
+                let length = fw * window.width.0 + fh * window.height.0;
+                let _ = style.set_key(*key, StyleValue::Number(length));
             }
             Decl::Ch(key, n) => {
                 let _ = style.set_key(*key, StyleValue::Number(n * ch));
@@ -398,7 +396,6 @@ impl Decl {
 
 /// Groups of properties [`Parts::finish`] writes.
 pub(crate) mod touched {
-    pub(crate) const SCREEN: u16 = 1;
     pub(crate) const TRANSFORM: u16 = 2;
     pub(crate) const SHADOWS: u16 = 4;
     pub(crate) const GRADIENT: u16 = 8;
@@ -475,8 +472,6 @@ pub(crate) struct Parts {
     text_shadow: Option<Arc<[TextShadow]>>,
     text_shadow_color: Option<Color>,
     text_shadow_alpha: Option<f32>,
-    /// `w-screen` and friends, resolved against the window.
-    pub(crate) screen: Vec<(StyleKey, f32, f32)>,
     /// CSS's `currentColor`: the ring's color when no class sets one.
     pub(crate) current: Color,
     /// The advance of the node font's `0`.
@@ -621,22 +616,15 @@ impl Parts {
     }
 
     /// Writes the built properties of the [`touched`] groups in `only`
-    /// into `style`; `window` resolves window-relative lengths.
+    /// into `style`.
     pub(crate) fn finish(
         &self,
         style: &mut Style,
         props: &mut ClassProps,
         theme: &Theme,
-        window: Size<Points>,
         only: u16,
     ) {
         let has = |group: u16| only & group != 0;
-        for &(key, fw, fh) in self.screen.iter().filter(|_| has(touched::SCREEN)) {
-            let _ = style.set_key(
-                key,
-                crate::style::StyleValue::Number(fw * window.width.0 + fh * window.height.0),
-            );
-        }
         if self.transform_set && has(touched::TRANSFORM) {
             // CSS: `translate`, `rotate`, `scale`, then `transform`
             // (`rotateX() rotateY() rotateZ() skewX() skewY()`, as Tailwind
