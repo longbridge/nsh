@@ -16,7 +16,8 @@
 //!
 //! A language with letters of its own sorts them where its alphabet puts
 //! them ([`tailoring`]): Swedish `å ä ö` after `z`, Spanish `ñ` after `n`,
-//! Turkish `ı` before `i`. `numeric` compares runs of digits by value.
+//! Turkish `ı` before `i`, Vietnamese `ă` and `â` after `a` with any tone.
+//! `numeric` compares runs of digits by value.
 //! Not there: the order of a script's letters other than by code point
 //! (Han by pinyin or stroke, Japanese kana by gojūon happen to match code
 //! points only partly), contractions (Czech `ch`) and French backward
@@ -24,7 +25,10 @@
 
 use std::cmp::Ordering;
 
-use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
+use icu_normalizer::{
+    ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed,
+    properties::{CanonicalCombiningClassMapBorrowed, CanonicalCompositionBorrowed},
+};
 
 /// How many levels compare (`sensitivity`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,6 +185,15 @@ fn tailoring(language: &str) -> &'static [Tailored] {
             ('š', 's', 1),
             ('ž', 'z', 1),
         ],
+        "vi" => &[
+            ('ă', 'a', 1),
+            ('â', 'a', 2),
+            ('đ', 'd', 1),
+            ('ê', 'e', 1),
+            ('ô', 'o', 1),
+            ('ơ', 'o', 2),
+            ('ư', 'u', 1),
+        ],
         _ => &[],
     }
 }
@@ -202,6 +215,20 @@ fn fold(c: char) -> Option<(&'static str, u32)> {
         'þ' => ("th", 0x00FE),
         _ => return None,
     })
+}
+
+/// What tells an accent apart from others: its code point, but for the
+/// tones of Vietnamese, which come before other accents in an order of their
+/// own.
+fn accent(mark: char, language: &str) -> u32 {
+    match (language, mark) {
+        ("vi", '\u{300}') => 1,
+        ("vi", '\u{309}') => 2,
+        ("vi", '\u{303}') => 3,
+        ("vi", '\u{301}') => 4,
+        ("vi", '\u{323}') => 5,
+        _ => mark as u32,
+    }
 }
 
 /// A combining mark: an accent of the letter before it.
@@ -228,6 +255,13 @@ impl Key {
         self.primary.push(primary);
         self.secondary.push(0);
         self.tertiary.push(u8::from(upper));
+    }
+
+    /// The last letter is another one: an accent made it the language's.
+    fn becomes(&mut self, primary: u32) {
+        if let Some(last) = self.primary.last_mut() {
+            *last = primary;
+        }
     }
 
     fn accent(&mut self, mark: u32) {
@@ -266,6 +300,11 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
         };
         letter(base) + t.2
     };
+    // The language's letter that `base` with `mark` is.
+    let marked = |base: Option<char>, mark: char| {
+        tailored(CanonicalCompositionBorrowed::new().compose(base?, mark)?)
+    };
+    let classes = CanonicalCombiningClassMapBorrowed::new();
     let nfd = DecomposingNormalizerBorrowed::new_nfd();
     let mut key = Key::default();
     // Composed first, so that a letter typed as base and mark (`a\u{308}`)
@@ -309,9 +348,22 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
             continue;
         }
         let one = lower.encode_utf8(&mut buf);
+        // In a language with letters of its own, the letter the marks are on,
+        // and the combining class of the last.
+        let (mut base, mut class) = (None, 0);
         for d in nfd.normalize(one).chars() {
             if is_mark(d) {
-                key.accent(d as u32);
+                // One of several marks can make it the language's letter
+                // (Vietnamese `ệ` is `ê` with a tone). Not one stacked on
+                // another: `ấ` is no Icelandic `á`.
+                let below = std::mem::replace(&mut class, classes.get_u8(d));
+                match marked(base.filter(|_| below < class), d) {
+                    Some((t, variant)) => {
+                        key.becomes(tailored_primary(t));
+                        key.accent(variant);
+                    }
+                    None => key.accent(accent(d, language)),
+                }
             } else if let Some((base, mark)) = fold(d) {
                 for b in base.chars() {
                     key.push(letter(b), upper);
@@ -326,6 +378,7 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
                     }
                     None => key.push(letter(d), upper),
                 }
+                base = (!tailoring.is_empty()).then_some(d);
             } else if d.is_numeric() {
                 key.push(DIGIT + 0x20000 + d as u32, false);
             } else if !options.ignore_punctuation {
@@ -430,6 +483,44 @@ mod tests {
         }
         assert_eq!(sorted(&["äb", "æa"], "sv", o), ["æa", "äb"]);
         assert_eq!(compare("İ", "i", "tr", &base), Ordering::Equal);
+    }
+
+    /// The expected orders are ICU 78.3's.
+    #[test]
+    fn vietnamese_sorts_its_letters_then_their_tones() {
+        let o = Options::default();
+        assert_eq!(
+            sorted(
+                &["ăn", "anh", "ân", "an", "đá", "dân", "uống", "ưa"],
+                "vi",
+                o
+            ),
+            ["an", "anh", "ăn", "ân", "dân", "đá", "uống", "ưa"]
+        );
+        // Grave, hook, tilde, acute and dot below, also on a letter with a
+        // mark of its own.
+        for tones in [
+            ["a", "à", "ả", "ã", "á", "ạ"],
+            ["ê", "ề", "ể", "ễ", "ế", "ệ"],
+            ["ư", "ừ", "ử", "ữ", "ứ", "ự"],
+        ] {
+            let mut reversed = tones;
+            reversed.reverse();
+            assert_eq!(sorted(&reversed, "vi", o), tones);
+        }
+        // The letters first, then the tones, then the case.
+        assert_eq!(
+            sorted(&["Ấn", "ấn", "ân", "ặt", "ầm", "an"], "vi", o),
+            ["an", "ặt", "ầm", "ân", "ấn", "Ấn"]
+        );
+        let base = Options {
+            sensitivity: Sensitivity::Base,
+            ..o
+        };
+        assert_eq!(compare("ộ", "ô", "vi", &base), Ordering::Equal);
+        assert_eq!(compare("ộ", "o", "vi", &base), Ordering::Greater);
+        // Another language's letters keep their own accents.
+        assert_eq!(compare("ấ", "áb", "is", &o), Ordering::Less);
     }
 
     #[test]
