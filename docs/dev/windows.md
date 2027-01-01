@@ -215,8 +215,8 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
 - **Devices**: one Direct3D 11 device (hardware, else WARP) and its Direct2D device and context per thread
   (`gfx.rs`); a lost device (driver update, GPU reset) is made again and `gfx::generation` tells caches of device
   resources (bitmaps, command lists) to make theirs again. Devices are made with
-  `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`: NSH draws with a device from the thread that made
-  it (video decoding takes Direct3D's multithread lock), and the worker threads drivers otherwise start for each
+  `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`: NSH draws with a device from one thread, its
+  window's (video decoding takes Direct3D's multithread lock), and the worker threads drivers otherwise start for each
   device (about 28 on NVIDIA, 15 on AMD) only contend with the UI threads; the driver does its work on the calling
   thread instead, and no call becomes unsafe. Measured against the flag's absence on an NVIDIA laptop (RTX 3050, 4K
   60 Hz), one 1280×800 window: animating lightly, CPU 27% → 12% of a core; redrawing the whole window every frame,
@@ -226,7 +226,7 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   Intel UHD and AMD Radeon alike. On WARP, which then rasterizes on the calling thread too, 1 and 4 windows improved
   and 8 windows missed about 0.3% more of their frames.
   A standalone app whose nsh.json has a `window` makes the Direct3D device of its UI thread on a worker thread
-  (`gfx::prepare`), started once the app is loaded, and the first frame takes it. The UI thread makes its own when the
+  (`gfx::prepare`), started once the app is handed to the engine, and the first frame takes it. The UI thread makes its own when the
   worker failed; a headless or forwarded launch and a development host start no worker.
 - **The standalone app** (`run_app`, `app.rs`) runs the window and its message loop on a thread of its own
   (`nsh-ui`, 8 MiB of stack for deep trees) and joins it: the devices, font faces and bitmaps cached in that thread's

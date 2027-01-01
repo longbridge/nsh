@@ -326,7 +326,7 @@ impl Gfx {
 
 fn create_d3d(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     let mut device = None;
-    // NSH draws with a device from the thread that made it (video decoding,
+    // NSH draws with a device from one thread, its window's (video decoding,
     // which also uses it, takes Direct3D's multithread lock). The worker
     // threads drivers otherwise start for each device (about 28 on NVIDIA,
     // 15 on AMD) take that submission off the drawing thread, but here they
