@@ -1217,6 +1217,7 @@ impl Keymap {
 /// platform has. No other binding ever gets its id.
 #[doc(hidden)]
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct KeyBindings<B, T> {
     list: Vec<Bound<B, T>>,
     /// The last id given.
