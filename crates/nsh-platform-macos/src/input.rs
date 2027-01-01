@@ -5730,20 +5730,33 @@ pub(crate) fn hit_target(root: &NshView, x: f32, y: f32) -> Option<HitTarget> {
     }
 }
 
-/// The closest file-drop listener under the pointer, within its modal root.
-pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
-    let view = pick(&event_root(surface), x, y)?.view;
-    drop_listener(view, EventKind::FileDrop)
+/// What takes a drag let go somewhere.
+pub(crate) enum DropTarget {
+    Files(NshView),
+    Text(NshView),
 }
 
-/// The closest view that takes text let go at `(x, y)`; none on an input,
-/// whose text view takes what text it can itself.
-pub(crate) fn text_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
+/// What takes a drag let go at `(x, y)` that has `files` (or links) or
+/// `text`, asked only where a view takes text: the closest listener to file
+/// drops under the pointer, else the closest one to text drops, within its
+/// modal root. None takes text on an input, whose text view takes what text
+/// it can itself.
+pub(crate) fn drop_target(
+    surface: &Surface,
+    x: f32,
+    y: f32,
+    files: bool,
+    text: impl FnOnce() -> bool,
+) -> Option<DropTarget> {
     let view = pick(&event_root(surface), x, y)?.view;
+    if files && let Some(view) = drop_listener(view.clone(), EventKind::FileDrop) {
+        return Some(DropTarget::Files(view));
+    }
     if view.kind() == ViewKind::Input {
         return None;
     }
-    drop_listener(view, EventKind::TextDrop)
+    let view = drop_listener(view, EventKind::TextDrop)?;
+    text().then_some(DropTarget::Text(view))
 }
 
 /// The closest of `view` and the views around it, in its window and modal,
