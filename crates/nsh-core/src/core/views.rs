@@ -541,10 +541,61 @@ impl<M: TextEngine> Core<M> {
         id
     }
 
-    /// Sets what region `region`'s nodes go before.
-    pub(super) fn set_region_anchor(&mut self, region: u32, anchor: Anchor) {
+    /// Sets what region `region`'s nodes go before. Whether what is last in
+    /// it has to follow ([`Self::follow_anchor`]).
+    fn set_region_anchor(&mut self, region: u32, anchor: Anchor) -> bool {
+        match self.components.regions.get_mut(&region) {
+            Some(state) if state.anchor != anchor => {
+                state.anchor = anchor;
+                state.children.last().is_some_and(|e| {
+                    // (A node is what goes before it.)
+                    !matches!(e.part, Part::Node | Part::Component(_) | Part::JsChild)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// What follows `region` of `host`'s view changed while what it holds
+    /// stays (rows came, went or moved around the row it is in): what is
+    /// last in it goes before that now.
+    #[cold]
+    #[inline(never)]
+    fn follow_anchor(&mut self, region: u32, host: NodeId, inst: &mut Instance) {
+        let Some(state) = self.components.regions.get_mut(&region) else {
+            return;
+        };
+        let end = state.anchor;
+        let children = std::mem::take(&mut state.children);
+        for (i, e) in children.iter().enumerate().rev() {
+            let after = self.anchor_after(&children[i + 1..], host, inst, end);
+            match e.part {
+                Part::Region(inner) => {
+                    if self.set_region_anchor(inner, after) {
+                        self.follow_anchor(inner, host, inst);
+                    }
+                    break;
+                }
+                Part::Children => {
+                    if inst.children_are_at(e) {
+                        inst.children_at.go_before(after);
+                    }
+                    break;
+                }
+                Part::Filled(name) => {
+                    let mut fills = inst.fills.iter_mut();
+                    if let Some(fill) = fills.find(|f| f.name == name)
+                        && fill.placement_version == e.filled_placement
+                    {
+                        fill.at.go_before(after);
+                    }
+                }
+                Part::Fill(_) | Part::Tooltip => {}
+                _ => break,
+            }
+        }
         if let Some(state) = self.components.regions.get_mut(&region) {
-            state.anchor = anchor;
+            state.children = children;
         }
     }
 
@@ -590,19 +641,25 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// What `elements` of the view of `inst`, `host`'s, put in their parent,
-    /// with the JS children where a region that stays has them together.
+    /// What `region` puts in its parent, with the JS children where a region
+    /// in it that stays has them together.
     #[cold]
     #[inline(never)]
-    fn placed_with_children(
-        &self,
-        elements: &[Expanded],
-        host: NodeId,
-        inst: &Instance,
-    ) -> Vec<NodeId> {
-        let mut flat = Vec::with_capacity(elements.len());
-        self.flatten_regions(elements, &mut flat);
-        let mut nodes = Vec::with_capacity(flat.len() + inst.js_children.len());
+    fn placed_with_children(&self, region: u32) -> Vec<NodeId> {
+        match self.components.regions.get(&region) {
+            Some(state) => self.rows_with_children(&state.children, state.host),
+            None => Vec::new(),
+        }
+    }
+
+    /// [`Self::placed_with_children`], of `rows` of the view of `host`.
+    fn rows_with_children(&self, rows: &[Expanded], host: NodeId) -> Vec<NodeId> {
+        let Some(inst) = self.components.instances.get(&host) else {
+            return Vec::new();
+        };
+        let mut flat = Vec::with_capacity(rows.len());
+        self.flatten_regions(rows, &mut flat);
+        let mut nodes = Vec::with_capacity(flat.len());
         for e in flat {
             match e.part {
                 Part::Children if inst.children_are_at(e) => {
@@ -619,6 +676,43 @@ impl<M: TextEngine> Core<M> {
             }
         }
         nodes
+    }
+
+    /// What follows the first `stay` rows of `region`, which stayed, when
+    /// those end right before `before`: only it is to be placed. (The JS
+    /// children in one of them may be many, and are not looked at.)
+    #[cold]
+    #[inline(never)]
+    fn added_after_children(
+        &self,
+        region: u32,
+        stay: usize,
+        before: Option<NodeId>,
+    ) -> Option<Vec<NodeId>> {
+        let state = self.components.regions.get(&region)?;
+        let (rows, added) = state.children.split_at(stay);
+        let mut nodes = Vec::new();
+        for e in rows.iter().rev() {
+            self.add_placed(std::slice::from_ref(e), &mut nodes);
+            if !nodes.is_empty() {
+                break;
+            }
+        }
+        let last = match nodes.pop()? {
+            // (Without any, what goes before them may be out of place.)
+            0 => {
+                let inst = self.components.instances.get(&state.host)?;
+                inst.js_children.iter().next_back().copied()?
+            }
+            last => last,
+        };
+        let children = &self.nodes[self.key(state.parent).ok()? as usize].children;
+        let end = match before {
+            Some(id) => super::position_from_ends(children, &self.key(id).ok()?)?.0,
+            None => children.len(),
+        };
+        let there = children[end.checked_sub(1)?];
+        (self.nodes[there as usize].id == last).then(|| self.rows_with_children(added, state.host))
     }
 
     /// The first node region `region` puts in its parent now, if any,
@@ -722,13 +816,15 @@ impl<M: TextEngine> Core<M> {
         &mut self,
         out: &[Expanded],
         host: NodeId,
-        inst: &Instance,
+        inst: &mut Instance,
         end: Anchor,
     ) {
         for (i, e) in out.iter().enumerate() {
             if let Part::Region(region) = e.part {
                 let anchor = self.anchor_after(&out[i + 1..], host, inst, end);
-                self.set_region_anchor(region, anchor);
+                if self.set_region_anchor(region, anchor) {
+                    self.follow_anchor(region, host, inst);
+                }
             }
         }
     }
@@ -748,6 +844,7 @@ impl<M: TextEngine> Core<M> {
         out: Option<&Instance>,
     ) -> Option<NodeId> {
         let mut anchor = anchor;
+        let mut asked_children = false;
         loop {
             match anchor {
                 Anchor::End => return None,
@@ -761,6 +858,11 @@ impl<M: TextEngine> Core<M> {
                     anchor = self.components.regions.get(&region)?.anchor;
                 }
                 Anchor::Children(host) => {
+                    // (A region they went to since has them as what follows
+                    // it, until what both are in is reconciled: at the end.)
+                    if std::mem::replace(&mut asked_children, true) {
+                        return None;
+                    }
                     let inst =
                         out.or_else(|| self.components.instances.get(&host).map(|i| &**i))?;
                     if let Some(first) = self.first_child(inst) {
@@ -1124,7 +1226,7 @@ impl<M: TextEngine> Core<M> {
         };
         // What it holds resolves past its end to what follows it: its
         // regions, the JS children, what fills a slot.
-        self.set_region_anchors(&out, host, &inst, state.anchor);
+        self.set_region_anchors(&out, host, &mut inst, state.anchor);
         // (Or a row that stays is the children.)
         let placeholder = match placeholder {
             None if had_children => children_row(&out),
@@ -1153,9 +1255,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // (A region that stays has them together: 0 stands for them.)
-        if inst.placed_together() && nodes.contains(&0) {
-            nodes = self.placed_with_children(&out, host, &inst);
-        }
+        let with_children = inst.placed_together() && nodes.contains(&0);
         self.children_placed(host, &mut inst, old_place);
         self.components.instances.insert(host, inst);
         self.components.regions.insert(
@@ -1185,6 +1285,19 @@ impl<M: TextEngine> Core<M> {
         // (Resolved with the host's instance back: a region after this one
         // may hold its JS children.)
         let mut before = self.anchor_node(state.anchor, host);
+        let mut added = None;
+        if with_children {
+            if !nested {
+                if let Ok(key) = self.key(parent) {
+                    self.flush_detached_node(key);
+                }
+                added = self.added_after_children(region, stay, before);
+            }
+            nodes = match &mut added {
+                Some(added) => std::mem::take(added),
+                None => self.placed_with_children(region),
+            };
+        }
         if nested {
             self.place_in_nested(parent, &nodes, before);
             return;
@@ -1222,10 +1335,13 @@ impl<M: TextEngine> Core<M> {
         // goes right before the anchor, in order. Placed from the last, each
         // would go before the one placed last and move every node placed
         // so far: n rows moved n²/2 children.
-        if nodes.iter().all(|&id| {
-            self.key(id)
-                .is_ok_and(|k| self.nodes[k as usize].parent == NO_KEY)
-        }) {
+        // (Not those added after rows that stay, which go as below.)
+        if added.is_none()
+            && nodes.iter().all(|&id| {
+                self.key(id)
+                    .is_ok_and(|k| self.nodes[k as usize].parent == NO_KEY)
+            })
+        {
             if let Some(start) = next
                 && let Some(state) = self.components.regions.get_mut(&region)
             {
@@ -1379,6 +1495,7 @@ impl<M: TextEngine> Core<M> {
                         slot,
                         old_id,
                         Anchor::Node(new_id),
+                        host,
                         &mut inst,
                     );
                     continue;
@@ -1397,7 +1514,7 @@ impl<M: TextEngine> Core<M> {
                     Placement::At(parent, after)
                 }
             };
-            self.set_region_anchors(&out, host, &inst, tail_anchor);
+            self.set_region_anchors(&out, host, &mut inst, tail_anchor);
             if let Some(at) = placeholder_at {
                 let at_place = place(self.anchor_after(&out[at + 1..], host, &inst, tail_anchor));
                 self.place_children(&mut out, at, &mut inst, at_place);
@@ -1431,7 +1548,14 @@ impl<M: TextEngine> Core<M> {
                 removed
             };
             let new_anchor = self.anchor_after(&state.children[slot..], host, &inst, state.anchor);
-            self.update_preceding_anchors(&state.children, slot, old_id, new_anchor, &mut inst);
+            self.update_preceding_anchors(
+                &state.children,
+                slot,
+                old_id,
+                new_anchor,
+                host,
+                &mut inst,
+            );
 
             if fill.is_some() {
                 self.release_expanded(old_exp);
@@ -1488,15 +1612,17 @@ impl<M: TextEngine> Core<M> {
         slot: usize,
         old_id: NodeId,
         new_anchor: Anchor,
+        host: NodeId,
         inst: &mut Instance,
     ) {
         for e in children[..slot].iter().rev() {
             match e.part {
                 Part::Region(prev_region) => {
-                    if let Some(prev) = self.components.regions.get_mut(&prev_region)
-                        && prev.anchor == Anchor::Node(old_id)
+                    let prev = self.components.regions.get(&prev_region);
+                    if prev.is_some_and(|prev| prev.anchor == Anchor::Node(old_id))
+                        && self.set_region_anchor(prev_region, new_anchor)
                     {
-                        prev.anchor = new_anchor;
+                        self.follow_anchor(prev_region, host, inst);
                     }
                     break;
                 }

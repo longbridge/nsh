@@ -1380,6 +1380,8 @@ enum Way {
     Bare,
     /// Together and by a view, in another region there.
     InWhen,
+    /// Together, in a region in another region there.
+    InWhens,
     Not,
 }
 
@@ -1424,6 +1426,7 @@ fn Shows(props: GroupProps) -> impl IntoElement {
                 move || vec![view().test_id("by").into_element(), kids.into_element()],
             )
             .into_element(),
+            Way::InWhens => when(|| true, move || when(|| true, move || kids)).into_element(),
             Way::Not => view().test_id("not").into_element(),
         }
     }
@@ -1567,6 +1570,7 @@ fn RowsAround(props: GroupProps) -> impl IntoElement {
                 _ if i != 0 => view().test_id(&format!("row-{i}")).into_element(),
                 Way::Bare => kids.into_element(),
                 Way::InWhen => when(|| true, move || kids).into_element(),
+                Way::InWhens => when(|| true, move || when(|| true, move || kids)).into_element(),
                 _ => view().test_id("all").child(kids).into_element(),
             }
         },
@@ -1590,7 +1594,7 @@ fn RowsAround(props: GroupProps) -> impl IntoElement {
 #[test]
 fn children_stay_in_a_row_that_stays() {
     let mut wrong = Vec::new();
-    for way in [Way::Bare, Way::InWhen, Way::All] {
+    for way in [Way::Bare, Way::InWhen, Way::InWhens, Way::All] {
         for in_shell in [false, true] {
             SHOWS.with(|s| s.set(([way; 2], Turns::Region, in_shell, 0)));
             let mut c = mount_js::<RowsAround>(&[4, 6]);
@@ -1628,22 +1632,150 @@ fn children_stay_in_a_row_that_stays() {
                     ));
                 }
             }
-            // And JS's changes after that.
+            // And JS's changes after that: the children go before the row
+            // that follows now.
+            let mut check = |c: &Core<FakeEngine>, expected: &str| {
+                let mut got = within(c, 2);
+                got.retain(|id| id != "row" && id != "all");
+                if got.join(" ") != expected {
+                    wrong.push(format!(
+                        "{way:?}, in_shell {in_shell}: expected {expected}\n  got      {}",
+                        got.join(" ")
+                    ));
+                }
+            };
             apply(&mut c, js_child(8, Some(6)));
             write(&mut c, || set_kids(&[10, 0, 11]));
             apply(&mut c, vec![js_removes(4)]);
             let _ = c.commit();
-            let mut got = within(&c, 2);
-            got.retain(|id| id != "row" && id != "all");
-            if got.join(" ") != "row-10 kid-8 kid-6 row-11 tail" {
-                wrong.push(format!(
-                    "{way:?}, in_shell {in_shell}: then {}",
-                    got.join(" ")
-                ));
-            }
+            check(&c, "row-10 kid-8 kid-6 row-11 tail");
+            apply(&mut c, js_child(10, None));
+            let _ = c.commit();
+            check(&c, "row-10 kid-8 kid-6 kid-10 row-11 tail");
+            write(&mut c, || set_kids(&[10, 0, 12, 11]));
+            apply(&mut c, js_child(12, None));
+            let _ = c.commit();
+            check(&c, "row-10 kid-8 kid-6 kid-10 kid-12 row-12 row-11 tail");
+            write(&mut c, || set_kids(&[0]));
+            apply(&mut c, js_child(14, None));
+            let _ = c.commit();
+            check(&c, "kid-8 kid-6 kid-10 kid-12 kid-14 tail");
+            // All of them out, and some in again.
+            apply(&mut c, [8, 6, 10, 12, 14].map(js_removes).into());
+            let _ = c.commit();
+            write(&mut c, || set_kids(&[0, 13]));
+            apply(&mut c, js_child(16, None));
+            let _ = c.commit();
+            check(&c, "kid-16 row-13 tail");
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Rows by [`KIDS`], of which the one with key 0 is a region with another in
+/// it, which shows a view while the pages are odd.
+#[component]
+fn RowsAroundRegions(_props: GroupProps) -> impl IntoElement {
+    let rows = signal(vec![0u32]);
+    KIDS.with(|s| s.set(Some(rows)));
+    let pages = signal(0u32);
+    PAGES.with(|s| s.set(Some(pages)));
+    let rows = each(
+        rows,
+        |&i| i,
+        move |i, _| match i.get_untracked() {
+            0 => when(
+                || true,
+                move || when(move || pages.get() % 2 == 1, || view().test_id("late")),
+            )
+            .into_element(),
+            i => view().test_id(&format!("row-{i}")).into_element(),
+        },
+    );
+    view()
+        .test_id("row")
+        .child(rows)
+        .child(view().test_id("tail"))
+}
+
+/// What a region in a row that stays shows later goes before the row that
+/// follows then, not the one that did as the row was made.
+#[test]
+fn a_region_in_a_row_that_stays_shows_before_what_follows_now() {
+    for (rows, expected) in [
+        (&[0, 1][..], "late row-1 tail"),
+        (&[0, 2, 1], "late row-2 row-1 tail"),
+        (&[3, 0, 2], "row-3 late row-2 tail"),
+        (&[3, 0], "row-3 late tail"),
+    ] {
+        let mut c = mount_js::<RowsAroundRegions>(&[]);
+        write(&mut c, || set_kids(&[0, 1]));
+        write(&mut c, || set_kids(rows));
+        write(&mut c, || set_pages(1));
+        assert_eq!(within(&c, 2).join(" "), expected, "{rows:?}");
+    }
+}
+
+/// Rows by [`KIDS`]: the one with key 0 shows a view and the children while
+/// the pages are odd, the one with key 1 always shows the children.
+#[component]
+fn RowsThatTurn(props: GroupProps) -> impl IntoElement {
+    let rows = signal(vec![0u32, 1]);
+    KIDS.with(|s| s.set(Some(rows)));
+    let pages = signal(0u32);
+    PAGES.with(|s| s.set(Some(pages)));
+    let kids = props.children;
+    let rows = each(
+        rows,
+        |&i| i,
+        move |i, _| match i.get_untracked() {
+            0 => when(
+                move || pages.get() % 2 == 1,
+                move || vec![view().test_id("by").into_element(), kids.into_element()],
+            )
+            .into_element(),
+            1 => kids.into_element(),
+            i => view().test_id(&format!("row-{i}")).into_element(),
+        },
+    );
+    view()
+        .test_id("row")
+        .child(rows)
+        .child(view().test_id("tail"))
+}
+
+/// The children go from a row to a region in the row before it, which has
+/// what follows it from when they were there: with none of them, looking for
+/// that must come to an end.
+#[test]
+fn children_turn_from_a_row_to_the_region_before_it() {
+    let many: Vec<NodeId> = (2..42).map(|i| i * 2).collect();
+    for kids in [&[][..], &[4, 6], &many] {
+        for (from, to, before, after) in [
+            (&[0, 1][..], &[0, 2][..], "", "row-2 "),
+            (&[9, 0, 1], &[9, 0, 2], "row-9 ", "row-2 "),
+            (&[9, 0, 1, 3], &[9, 0], "row-9 ", ""),
+        ] {
+            let mut c = mount_js::<RowsThatTurn>(kids);
+            write(&mut c, || set_kids(from));
+            write(&mut c, || {
+                set_pages(1);
+                set_kids(to);
+            });
+            let shown: String = kids.iter().map(|k| format!("kid-{k} ")).collect();
+            assert_eq!(
+                within(&c, 2).join(" "),
+                format!("{before}by {shown}{after}tail")
+            );
+            apply(&mut c, js_child(100, None));
+            write(&mut c, || set_kids(from));
+            write(&mut c, || set_kids(to));
+            assert_eq!(
+                within(&c, 2).join(" "),
+                format!("{before}by {shown}kid-100 {after}tail")
+            );
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Props)]

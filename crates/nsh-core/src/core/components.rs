@@ -200,6 +200,15 @@ pub(super) enum Placement {
     Nested(NodeId, Anchor),
 }
 
+impl Placement {
+    /// What they go before changed.
+    pub(super) fn go_before(&mut self, after: Anchor) {
+        if let Self::At(_, anchor) | Self::Nested(_, anchor) = self {
+            *anchor = after;
+        }
+    }
+}
+
 /// A JS child that left a host placing its children one by one
 /// ([`Components::left_each`]).
 #[derive(Debug, Clone, Copy)]
@@ -864,7 +873,7 @@ pub(super) struct Fill {
     pub(super) at: Placement,
     /// Increased for each placeholder application; the placeholder keeps
     /// the version it established.
-    placement_version: u32,
+    pub(super) placement_version: u32,
     /// The slot of a component in the nested view whose fill places this
     /// one (`.fill(name, props.slot.place(|s| s))`): its nodes go there.
     forwarded: Option<(NodeId, &'static str)>,
@@ -1060,7 +1069,7 @@ pub(super) struct Expanded {
     /// The same of where the JS children are ([`Instance::children_placement`]):
     /// a `Children`, or the region of `children_each` (another region: 0).
     /// Of a `JsChild`, the host of the view it is in ([`Self::view_host`]).
-    filled_placement: u32,
+    pub(super) filled_placement: u32,
     pub(super) children: Vec<Expanded>,
 }
 
