@@ -135,8 +135,9 @@ pub fn decode<L: HostList<Item: HostInput>>(
 }
 
 /// A constant, or an animated value the canvas reads while it draws (a slot
-/// of the drawing); anything else (an animated value past the most a
-/// drawing reads among them) is 0.
+/// of the drawing; one past the most a drawing reads is 0). Anything else
+/// (NaN, a value left undefined) drops the operation, as in HTML Canvas: a
+/// line goes on to the point after a gap in a chart's data.
 impl OpArg<Recording> for Num {
     #[inline]
     fn read<L: HostList<Item: HostInput>>(
@@ -145,14 +146,11 @@ impl OpArg<Recording> for Num {
     ) -> Result<Option<Self>, OpsError> {
         let v = r.arg()?;
         if let Some(n) = v.as_number() {
-            return Ok(Some(Num::Const(n as f32)));
+            let n = n as f32;
+            return Ok(n.is_finite().then_some(Num::Const(n)));
         }
-        Ok(Some(
-            match v.animated_node().and_then(|node| rec.slot(node)) {
-                Some(slot) => Num::Slot(slot),
-                None => Num::Const(0.0),
-            },
-        ))
+        Ok(v.animated_node()
+            .map(|node| rec.slot(node).map_or(Num::Const(0.0), Num::Slot)))
     }
 
     fn ts(_: &mut TsTypes) -> String {
@@ -297,7 +295,8 @@ impl OpArg<Recording> for CanvasImage {
     }
 }
 
-/// `drawImage`'s source rectangle `[sx, sy, sw, sh]`, or the whole image.
+/// `drawImage`'s source rectangle `[sx, sy, sw, sh]`, or the whole image; a
+/// number that is not finite drops the operation.
 impl OpArg<Recording> for Option<Bounds<ScaledPixels>> {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
@@ -308,7 +307,10 @@ impl OpArg<Recording> for Option<Bounds<ScaledPixels>> {
         };
         let mut out = [0f32; 4];
         for (i, o) in out.iter_mut().enumerate().take(v.len()) {
-            *o = v.item(i).and_then(|n| n.as_number()).unwrap_or(0.0) as f32;
+            *o = v.item(i).and_then(|n| n.as_number()).unwrap_or(f64::NAN) as f32;
+        }
+        if out.iter().any(|n| !n.is_finite()) {
+            return Ok(None);
         }
         let [x, y, w, h] = out.map(ScaledPixels);
         Ok(Some(Some(Bounds {
@@ -385,6 +387,38 @@ named!(
     CanvasTextAlign,
     CanvasTextBaseline
 );
+
+/// `drawImage(image, [sx, sy, sw, sh,] dx, dy, dw, dh)`: recorded without a
+/// size, its `dw` and `dh` are NaN, the image's own, and stay so.
+pub(crate) fn draw_image<L: HostList<Item: HostInput>>(
+    r: &mut OpReader<'_, L>,
+    rec: &mut Recording,
+) -> Result<Option<CanvasOp>, OpsError> {
+    let image = CanvasImage::read(r, rec)?;
+    let source = Option::<Bounds<ScaledPixels>>::read(r, rec)?;
+    let origin = <[Num; 2]>::read(r, rec)?;
+    let mut side = || -> Result<Option<Num>, OpsError> {
+        if r.peek()
+            .and_then(|v| v.as_number())
+            .is_some_and(f64::is_nan)
+        {
+            r.arg()?;
+            return Ok(Some(Num::Const(f32::NAN)));
+        }
+        Num::read(r, rec)
+    };
+    let size = (side()?, side()?);
+    Ok(match (image, source, origin, size) {
+        (Some(image), Some(source), Some([x, y]), (Some(w), Some(h))) => {
+            Some(CanvasOp::DrawImage {
+                image,
+                source,
+                dest: [x, y, w, h],
+            })
+        }
+        _ => None,
+    })
+}
 
 /// `setLineDash(segments)`: lists with negative or non-finite entries are
 /// ignored, as in canvas; an odd count is repeated.

@@ -195,7 +195,7 @@ Strokes are tested with round joins and without dashes; coordinates given as ani
 
 `cx.canvas.width` and `cx.canvas.height` give the canvas's size in points in TSX.
 
-**The supported set**: drawing operations. Pixels are written by the platform, so `getImageData` / `putImageData` and other pixel access are outside it, as is `filter`. An invalid color or font drops that one operation, as in HTML Canvas.
+**The supported set**: drawing operations. Pixels are written by the platform, so `getImageData` / `putImageData` and other pixel access are outside it, as is `filter`. An invalid color or font drops that one operation, as in HTML Canvas. In TSX, so does a number that is not finite: where a chart's data has a gap (`NaN` or `undefined`), the line goes on to the next point.
 
 ## Paths and SVG path data
 

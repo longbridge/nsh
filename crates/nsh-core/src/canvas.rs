@@ -892,7 +892,7 @@ pub enum CanvasOp {
         max_width: Option<Points>,
     },
     /// `drawImage(image, [sx, sy, sw, sh,] dx, dy, dw, dh)`.
-    #[op(code = CV_DRAW_IMAGE)]
+    #[op(code = CV_DRAW_IMAGE, with = crate::js::canvas::draw_image)]
     DrawImage {
         /// The image.
         image: CanvasImage,
@@ -1295,7 +1295,7 @@ impl Drawing {
     }
 }
 
-/// A length: values of another type are zero (as `f32`'s).
+/// A length: one that is not finite drops the operation (as an `f32`).
 impl<Cx> OpArg<Cx> for Points {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
