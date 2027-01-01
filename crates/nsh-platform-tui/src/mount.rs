@@ -54,6 +54,8 @@ pub(crate) struct Mounter {
     pub(crate) menus: crate::menu::Menus,
     /// The scroll bars drawn in the last frame, topmost last.
     pub(crate) scroll_bars: Vec<crate::scrollbar::ScrollBar>,
+    /// A view has listened to `onMouseDown`.
+    pub(crate) hears_mouse_down: bool,
     /// The Cells text was drawn on this frame (by buffer index), kept to
     /// reuse its allocation (`render.rs`).
     pub(crate) text_cells: Vec<bool>,
@@ -108,6 +110,7 @@ impl Default for Mounter {
             dialogs: Default::default(),
             menus: Default::default(),
             geometry_stale: true,
+            hears_mouse_down: false,
             unhandled: HashSet::new(),
             unsupported: HashSet::new(),
         };
@@ -491,6 +494,7 @@ impl Mounter {
                     }
                 }
                 MountItem::Events { id, events } => {
+                    self.hears_mouse_down |= events.contains(nsh_core::EventKind::MouseDown);
                     if let Some(view) = self.get_mut(id) {
                         view.events = events;
                     }

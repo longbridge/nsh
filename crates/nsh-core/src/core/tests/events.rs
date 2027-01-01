@@ -1499,6 +1499,40 @@ fn mouse_ups_reach_rust_listeners_with_their_positions_and_button() {
 }
 
 #[test]
+fn mouse_downs_reach_rust_listeners_with_the_button_held() {
+    use crate::prelude::*;
+    #[component]
+    fn Press() -> impl IntoElement {
+        let at = signal(String::new());
+        view()
+            .on_mouse_down(move |e: &MouseEvent| {
+                let (x, y) = (e.position.x.0, e.position.y.0);
+                at.set(format!("{x} {y} {:?} {:?}", e.button, e.pressed_button));
+            })
+            .child(text(move || at.get()))
+    }
+    let mut c = core();
+    c.mount_root(&crate::element::Root::of::<Press>());
+    let batch = c.commit().unwrap();
+    let down = |item: &MountItem| match item {
+        MountItem::Events { id, events } if events.contains(EventKind::MouseDown) => Some(*id),
+        _ => None,
+    };
+    let host = batch.items.iter().find_map(down).unwrap();
+    let event = crate::MouseEvent::pressed(
+        point(px(6.0), px(7.0)),
+        point(px(16.0), px(27.0)),
+        crate::keymap::Modifiers::default(),
+        crate::MouseButton::Middle,
+    );
+    assert_eq!(event.pressure, 0.5);
+    assert!(c.component_event(host, EventKind::MouseDown, &EventPayload::Mouse(event)));
+    let delivered = c.commit().unwrap();
+    assert!(delivered.items.iter().any(|item| matches!(item,
+        MountItem::Text { text, .. } if text.text == "6 7 Some(Middle) Some(Middle)")));
+}
+
+#[test]
 fn pinches_reach_rust_listeners_with_their_delta_and_phase() {
     use crate::prelude::*;
     #[component]
