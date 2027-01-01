@@ -20,7 +20,9 @@
 //!   NSH's (using `<app id>.png` beside the executable or, when an XDG icon
 //!   directory holds one, the theme icon `<app id>`), and rewrites whenever it
 //!   differs (the executable may move, and a package unpacked anywhere still
-//!   opens its links);
+//!   opens its links); an app in an AppImage is started through the AppImage,
+//!   and its icon, whose file goes with the mount as the app quits, is copied
+//!   to the user's icon theme ([`keep_icon`]);
 //! - one an installer or the user wrote in `$XDG_DATA_HOME/applications`
 //!   whose `Exec` starts this executable (by path, or by name on the `PATH`):
 //!   the types it lacks are added to its `MimeType`, and a URL field code to
@@ -130,6 +132,8 @@ struct DesktopEnv<'a> {
     user_data_dir: &'a Path,
     system_dirs: &'a [PathBuf],
     path: Option<&'a OsStr>,
+    /// The executable in the mount of the AppImage the app runs from.
+    mounted: Option<&'a Path>,
 }
 
 /// Makes the app's desktop entry open `schemes` and the files of
@@ -151,10 +155,12 @@ pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types:
     // `nsh run` started it: with arguments (a TSX app's host), or naming the
     // app's directory (a Rust app's runner).
     let development = !args.is_empty() || std::env::var_os("NSH_APP_DIR").is_some();
+    let mounted = nsh_core::restart::app_image().and_then(|_| std::env::current_exe().ok());
     let env = DesktopEnv {
         user_data_dir: &user_data_dir,
         system_dirs: &system_dirs,
         path: path_env.as_deref(),
+        mounted: mounted.as_deref(),
     };
     let Some(plan) = plan_in(app_id, name, &types, &exe, &args, development, &env) else {
         return;
@@ -259,7 +265,11 @@ fn plan_in(
     let own = OwnEntry {
         build: |icon: Option<&str>| entry(app_id, name, exe, args, types, icon),
         adjacent_icon: || adjacent_icon(exe, app_id),
-        has_theme_icon: || has_theme_icon(app_id, env.user_data_dir, env.system_dirs),
+        has_theme_icon: || {
+            env.mounted
+                .is_some_and(|exe| keep_icon(exe, app_id, env.user_data_dir))
+                || has_theme_icon(app_id, env.user_data_dir, env.system_dirs)
+        },
         development,
     };
     Some(plan(
@@ -344,6 +354,22 @@ fn adjacent_icon(exe: &Path, app_id: &str) -> Option<String> {
         .map(|dir| dir.join(format!("{app_id}.png")))
         .filter(|icon| icon.is_file())
         .map(|icon| icon.to_string_lossy().into_owned())
+}
+
+/// Copies the icon beside `exe`, in an AppImage's mount, to the user's icon
+/// theme, where the entry finds it by name once the mount is gone. Whether it
+/// is there.
+fn keep_icon(exe: &Path, app_id: &str, user_data_dir: &Path) -> bool {
+    let Some(icon) = adjacent_icon(exe, app_id) else {
+        return false;
+    };
+    let dir = user_data_dir.join("icons/hicolor/256x256/apps");
+    let kept = std::fs::read(icon)
+        .and_then(|png| write_atomically(&dir, &dir.join(format!("{app_id}.png")), png));
+    if let Err(e) = &kept {
+        log::warn!("nsh: cannot keep the app's icon in {}: {e}", dir.display());
+    }
+    kept.is_ok()
 }
 
 /// Whether an absolute XDG data directory in `user_data_dir` or `system_dirs`
@@ -1894,6 +1920,7 @@ mod tests {
             user_data_dir: &root,
             system_dirs: &[],
             path: None,
+            mounted: None,
         };
         let one = types(&["b"], &[]);
         for bad in [
@@ -2032,6 +2059,39 @@ mod tests {
     }
 
     #[test]
+    fn an_appimages_entry_outlives_its_mount() {
+        let root = std::env::temp_dir().join(format!("nsh-links-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mount = root.join(".mount_Demo");
+        let mounted = mount.join("usr/lib/com.a.b/Demo");
+        let image = root.join("Demo.AppImage");
+        let user_data = root.join("share");
+        std::fs::create_dir_all(mounted.parent().unwrap()).unwrap();
+        std::fs::write(&mounted, b"").unwrap();
+        std::fs::write(&image, b"").unwrap();
+        std::fs::write(mounted.with_file_name("com.a.b.png"), b"png").unwrap();
+        let types = types(&["b"], &[]);
+        let env = DesktopEnv {
+            user_data_dir: &user_data,
+            system_dirs: &[],
+            path: None,
+            mounted: Some(&mounted),
+        };
+        let plan = || plan_in("com.a.b", "Demo", &types, &image, &[], false, &env);
+        let text = entry("com.a.b", "Demo", &image, &[], &types, Some("com.a.b"));
+        assert!(!text.contains(".mount_"), "{text}");
+        assert_eq!(plan(), Some(Plan::Write(text.clone())));
+        let kept = user_data.join("icons/hicolor/256x256/apps/com.a.b.png");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"png");
+
+        // Started again, from another mount.
+        let apps = user_data.join("applications");
+        write_atomically(&apps, &apps.join("com.a.b.desktop"), &text).unwrap();
+        assert_eq!(plan(), Some(Plan::Current));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn plan_in_handles_fhs_package_layout_and_development_runs() {
         let root = std::env::temp_dir().join(format!("nsh-links-plan-in-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2066,6 +2126,7 @@ mod tests {
             user_data_dir: &user_data,
             system_dirs: &sys_dirs,
             path: Some(path_env.as_os_str()),
+            mounted: None,
         };
         let one = types(&["demo"], &[]);
 
