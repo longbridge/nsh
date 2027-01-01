@@ -2100,7 +2100,7 @@ fn a_slot_stays_in_a_row_that_stays() {
 /// again while [`GATE`] is open.
 #[component]
 fn SlotTwice(props: LabeledProps) -> impl IntoElement {
-    let rows = signal(vec![0]);
+    let rows = signal(Vec::<u32>::new());
     KIDS.with(|s| s.set(Some(rows)));
     let gate = signal(false);
     GATE.with(|s| s.set(Some(gate)));
@@ -2131,16 +2131,16 @@ fn FillsSlotTwice(_props: GroupProps) -> impl IntoElement {
 fn a_row_that_stays_leaves_its_slot_to_a_newer_place() {
     for by_js in [false, true] {
         let mount = || {
-            if by_js {
+            let mut c = if by_js {
                 let mut c = mount_js::<SlotTwice>(&[]);
                 js_fills_slot(&mut c);
-                // (The row was made before there was a slot.)
-                write(&mut c, || set_kids(&[]));
-                write(&mut c, || set_kids(&[0]));
                 c
             } else {
                 mount_js::<FillsSlotTwice>(&[])
-            }
+            };
+            // (Now that something fills the slot: it is none before.)
+            write(&mut c, || set_kids(&[0]));
+            c
         };
         let open = |is| GATE.with(Cell::get).unwrap().set(is);
         let shows = |c: &Core<FakeEngine>, expected: &str| {
