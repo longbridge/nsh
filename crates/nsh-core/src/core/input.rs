@@ -31,6 +31,9 @@ pub(super) struct Typed {
     shown: Option<String>,
     /// The platform was not sent the value yet.
     unsent: bool,
+    /// The app was told of a composition that has not ended
+    /// ([`Core::input_composition_told`]).
+    composing: bool,
     /// The last texts reported, as the platform had them and as the app heard
     /// of them, by length and last bytes: an app that writes one of them back
     /// late echoes the user's typing.
@@ -140,7 +143,7 @@ impl InputState {
             typed.replaced.clear();
             return;
         }
-        let answered = self.composing.is_some() || typed.echoes(&self.value);
+        let answered = self.composing.is_some() || typed.composing || typed.echoes(&self.value);
         typed.keep(self.serial, old, answered);
     }
 
@@ -318,6 +321,22 @@ impl<M: TextEngine> Core<M> {
         self.measure_input(key);
         if settle && self.nodes[key as usize].created {
             self.queue_input_content_size(key);
+        }
+    }
+
+    /// The app hears (`onCompositionChange`) that an input method composes in
+    /// input `id`, or stopped: a value it sets in between answers that. Not
+    /// every platform reports what the input shows ([`Self::input_composing`]).
+    #[doc(hidden)]
+    pub fn input_composition_told(&mut self, id: NodeId, composing: bool) {
+        let Ok(key) = self.key(id) else { return };
+        let Some(input) = self.nodes[key as usize].input.as_mut() else {
+            return;
+        };
+        if composing {
+            input.typed.get_or_insert_default().composing = true;
+        } else if let Some(typed) = &mut input.typed {
+            typed.composing = false;
         }
     }
 }

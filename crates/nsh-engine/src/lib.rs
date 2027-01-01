@@ -5374,7 +5374,11 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
                 true
             }
-            message @ (Message::Event(_, EventKind::ChangeText | EventKind::SubmitEditing, ..)
+            message @ (Message::Event(
+                _,
+                EventKind::ChangeText | EventKind::SubmitEditing | EventKind::CompositionChange,
+                ..,
+            )
             | Message::InputComposing(_, Some(_)))
                 if self.state.may_send =>
             {
@@ -8183,6 +8187,14 @@ fn handle_in_app_points<M: TextEngine>(
                 if let Some(moved) = moved {
                     *text = moved;
                 }
+            }
+            if event == EventKind::CompositionChange
+                && let EventPayload::Map(map) = &payload
+            {
+                let composing = (map.iter()).any(|(name, value)| {
+                    *name == "composing" && *value == PayloadValue::Bool(true)
+                });
+                state.core.input_composition_told(id, composing);
             }
             // The platform knows the caret in the input, the core where
             // the input is.

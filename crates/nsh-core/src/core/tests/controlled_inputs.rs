@@ -839,6 +839,34 @@ fn a_value_that_answers_a_composition_changes_nothing_composed() {
 }
 
 #[test]
+fn a_value_that_answers_a_composition_the_app_was_told_of_is_dropped() {
+    // A platform that keeps what is composed out of the text, and says so to
+    // the app only.
+    let mut app = Apart::new();
+    app.edit("abcd");
+    app.core.input_composition_told(2, true);
+    let (_, held) = app.set("held").unwrap();
+    app.core.input_composition_told(2, false);
+    app.take(held);
+    app.core.input_composition_told(2, true);
+    app.set("stale").unwrap();
+    assert_eq!(app.edit("held\u{597d}"), "held\u{597d}");
+    app.core.input_composition_told(2, false);
+    // Set once it ended, a value takes the text's place again.
+    app.set("").unwrap();
+    assert_eq!(app.edit("held\u{597d}t"), "t");
+}
+
+#[test]
+fn a_composition_the_app_was_told_of_after_it_emptied_the_input_loses_the_old_text() {
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("").unwrap();
+    app.core.input_composition_told(2, true);
+    assert_eq!(app.edit("one\u{4f60}"), "\u{4f60}");
+}
+
+#[test]
 fn return_before_the_apps_text_arrived_submits_the_apps_text() {
     let mut app = Apart::new();
     app.edit("one");
