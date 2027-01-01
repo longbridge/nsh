@@ -24,14 +24,11 @@ const app = JSON.parse(document.getElementById("nsh-app").textContent);
 const url = (path) => new URL(path, document.baseURI).href;
 for (const key of ["wasm", "glue", "code", "host"]) if (app[key]) app[key] = url(app[key]);
 for (const urls of [app.assets, app.data, app.chunks, app.imports, app.locales]) for (const key in urls) urls[key] = url(urls[key]);
-for (const runtime of [app, app.webgl]) for (const name in runtime?.sides) runtime.sides[name].url = url(runtime.sides[name].url);
-for (const key of ["wasm", "glue"]) if (app.webgl?.[key]) app.webgl[key] = url(app.webgl[key]);
+for (const name in app.sides) app.sides[name].url = url(app.sides[name].url);
 const status = document.getElementById("status");
 const fonts = new Map();
-// The responses the head's script requested (its `fetches`), if it ran, and
-// what ends its download of the runtime (its `runtimeEnd`).
+// The responses the head's script requested (its `fetches`), if it ran.
 const requested = typeof fetches === "undefined" ? new Map() : fetches;
-const ending = typeof runtimeEnd === "undefined" ? null : runtimeEnd;
 let player;
 
 // The page says why the app is not there and offers to load it again (a
@@ -79,66 +76,6 @@ const loadFont = (font) => {
   }
   return loads.get(font);
 };
-
-// Whether WebGPU gave an adapter the last time an app with GPU views started
-// here: "yes" or "none", or null when it is not known. It is a matter of the
-// browser, so the apps of an origin share it, outside their own storage
-// (`nsh:<app id>:`).
-const adapterKey = "nsh-webgpu";
-let lastAdapter = null;
-if (app.webgl && navigator.gpu) {
-  try { lastAdapter = localStorage.getItem(adapterKey); } catch { /* Storage is off. */ }
-}
-function keepAdapter(answer) {
-  if (answer === lastAdapter) return;
-  try { localStorage.setItem(adapterKey, answer); } catch { /* Storage is off: the next visit waits for the answer too. */ }
-}
-
-// Asks WebGPU for an adapter and keeps the answer. The head's script asked
-// already (its `gpuAdapter`) when there is no last answer, if it ran. The
-// async function takes what a script that replaced `requestAdapter` throws or
-// returns.
-async function askAdapter() {
-  const asked = typeof gpuAdapter === "undefined" ? (async () => navigator.gpu.requestAdapter())().catch(() => null) : gpuAdapter;
-  const has = !!(await asked);
-  keepAdapter(has ? "yes" : "none");
-  return has;
-}
-
-// Whether WebGPU gives an adapter: by the last answer, asked for again once
-// the app started. Without one the app waits, but not for an answer that does
-// not come: it starts with its usual runtime, and the next visit does not wait.
-async function hasAdapter() {
-  if (lastAdapter) return lastAdapter !== "none";
-  let timer;
-  const late = new Promise((resolve) => {
-    timer = setTimeout(() => {
-      keepAdapter("yes");
-      resolve(true);
-    }, 1000);
-  });
-  const has = await Promise.race([askAdapter(), late]);
-  clearTimeout(timer);
-  return has;
-}
-
-// Whether an app with GPU views draws them with WebGL 2: this browser has no
-// WebGPU, or has it and gives no adapter (a blocked driver, some systems).
-// Without WebGL 2 either, its usual runtime reports it.
-async function drawsWithWebGl() {
-  if (!app.webgl || (navigator.gpu && await hasAdapter())) return false;
-  return !!document.createElement("canvas").getContext("webgl2");
-}
-
-// The runtime's module, as the player compiles it: streamed when it is
-// served as exactly `application/wasm`, else from its bytes.
-async function compile(wasm) {
-  const response = await wasm;
-  const type = response.headers.get("Content-Type")?.trim().toLowerCase();
-  return type === "application/wasm" && WebAssembly.compileStreaming
-    ? WebAssembly.compileStreaming(response)
-    : WebAssembly.compile(await response.arrayBuffer());
-}
 
 // The app's translations, a file per language (`app.locales`): the one its
 // first texts are in, the browser's, is there before it starts, another one is
@@ -242,22 +179,12 @@ try {
     // One that failed is asked for again once the app chooses it.
     table.then((texts) => { tables[next] = texts; }, () => early.delete(next));
   }
-  // A browser that was just started takes longer to answer for its adapter
-  // than a near server to send the app: the first time, the usual runtime
-  // compiles while it is asked. Later the runtime to load is known.
-  const ahead = app.webgl && navigator.gpu && !lastAdapter ? compile(take(app.wasm)) : null;
-  ahead?.catch(() => {});
-  const [{ createPlayer }, webgl] = await Promise.all([import(url(app.runtime)), drawsWithWebGl()]);
-  // The head's script guessed: the download of the runtime this browser
-  // does not load ends here, compiling or not.
-  if (webgl ? ahead || requested.delete(app.wasm) : requested.delete(app.webgl?.wasm)) ending?.abort();
-  if (webgl) Object.assign(app, app.webgl);
+  const { createPlayer } = await import(url(app.runtime));
   let host;
   const [loaded, hostModule] = await Promise.all([
     createPlayer(root, {
-      wasm: (!webgl && ahead) || take(app.wasm),
+      wasm: take(app.wasm),
       glue: app.glue,
-      webgl,
       host: app.host ? { call: (name, args) => host.call(name, args), post: (name, args) => (host.post ?? host.call).call(host, name, args), openUrl: (url) => host.openUrl?.(url) } : undefined,
       assets: app.assets,
       data: app.data,
@@ -319,9 +246,4 @@ try {
   starting = false;
   show();
   fail("This app could not be loaded.", String(err?.message ?? err));
-} finally {
-  // The first question to a browser that was just started wakes its GPU side:
-  // only now, for the next visit. Also when the app did not start: the last
-  // answer may be why.
-  if (lastAdapter) askAdapter();
 }

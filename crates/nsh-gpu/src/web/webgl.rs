@@ -9,16 +9,17 @@ use std::{
     cell::{Cell, RefCell},
     future::Future,
     pin::pin,
+    rc::Rc,
     sync::Arc,
     task::{Context, Poll, Waker},
 };
 
 use wasm_bindgen::JsCast;
 
-use super::{Gpu, Runtime, Update};
+use super::{Backend, Gpu, Runtime, Surface, Update};
 
 /// The canvas the views draw into.
-pub(super) struct Shared {
+struct Shared {
     canvas: web_sys::HtmlCanvasElement,
     context: web_sys::WebGl2RenderingContext,
     surface: wgpu::Surface<'static>,
@@ -28,36 +29,60 @@ pub(super) struct Shared {
 }
 
 /// A view's canvas, which takes a copy of its frames.
-pub(super) struct Surface {
+struct Canvas {
+    shared: Rc<Shared>,
     canvas: web_sys::HtmlCanvasElement,
     context: web_sys::CanvasRenderingContext2d,
     /// The renderer generation whose first frame was [`checked`]; none is 0.
     checked: Cell<u64>,
 }
 
-impl Surface {
-    pub(super) fn new(_: &Gpu, canvas: web_sys::HtmlCanvasElement) -> Result<Self, &'static str> {
+impl Backend for Rc<Shared> {
+    fn surface(
+        &self,
+        _: &Gpu,
+        canvas: web_sys::HtmlCanvasElement,
+    ) -> Result<Box<dyn Surface>, &'static str> {
         let context = canvas
             .get_context("2d")
             .ok()
             .flatten()
             .and_then(|context| context.dyn_into().ok())
             .ok_or("Could not create a 2D context on the canvas")?;
-        Ok(Surface {
+        Ok(Box::new(Canvas {
+            shared: Rc::clone(self),
             canvas,
             context,
             checked: Cell::new(0),
-        })
+        }))
     }
 
+    fn checked(&self, gpu: &Gpu, draw: &mut dyn FnMut()) -> Result<(), wgpu::Error> {
+        checked(gpu, draw)
+    }
+
+    /// Whether the GPU has work left, once the callbacks of what it
+    /// finished ran.
+    fn busy(&self, gpu: &Gpu) -> bool {
+        gpu.device
+            .poll(wgpu::PollType::Poll)
+            .is_ok_and(|status| !status.is_queue_empty())
+    }
+
+    fn lost(&self) -> bool {
+        self.context.is_context_lost()
+    }
+}
+
+impl Surface for Canvas {
     /// Sizes the canvas; the format of its frames. A view too large for the
     /// shared canvas shows none of them, rather than a part of one.
-    pub(super) fn configure(
+    fn configure(
         &self,
-        gpu: &Gpu,
+        _: &Gpu,
         (width, height): (u32, u32),
     ) -> Result<wgpu::TextureFormat, &'static str> {
-        if width.max(height) > gpu.shared.longest {
+        if width.max(height) > self.shared.longest {
             self.canvas.set_width(0);
             self.canvas.set_height(0);
             return Err("The GPU view is larger than WebGL 2 can draw");
@@ -68,19 +93,15 @@ impl Surface {
         // the canvas reset its context: set here again, not on each frame.
         // The setter does not throw.
         let _ = self.context.set_global_composite_operation("copy");
-        Ok(gpu.shared.config.borrow().format)
+        Ok(self.shared.config.borrow().format)
     }
 
     /// The texture of the next frame: the shared surface's, at this view's
     /// size, one [`Surface::configure`] took.
-    pub(super) fn texture(
-        &self,
-        gpu: &Gpu,
-        (width, height): (u32, u32),
-    ) -> wgpu::CurrentSurfaceTexture {
+    fn texture(&self, gpu: &Gpu, (width, height): (u32, u32)) -> wgpu::CurrentSurfaceTexture {
         let Shared {
             surface, config, ..
-        } = &gpu.shared;
+        } = &*self.shared;
         let mut config = config.borrow_mut();
         if (config.width, config.height) != (width, height) {
             (config.width, config.height) = (width, height);
@@ -91,25 +112,21 @@ impl Surface {
 
     /// Runs `draw`, a frame of the renderer `generation`: its first one is
     /// [`checked`], as a renderer may make its pipelines there.
-    pub(super) fn draw<T>(
-        &self,
-        gpu: &Gpu,
-        generation: u64,
-        draw: impl FnOnce() -> T,
-    ) -> Result<T, wgpu::Error> {
+    fn draw(&self, gpu: &Gpu, generation: u64, draw: &mut dyn FnMut()) -> Result<(), wgpu::Error> {
         if self.checked.get() == generation {
-            return Ok(draw());
+            draw();
+            return Ok(());
         }
-        let drawn = checked(gpu, draw)?;
+        checked(gpu, draw)?;
         self.checked.set(generation);
-        Ok(drawn)
+        Ok(())
     }
 
     /// Copies the frame just drawn, before another view draws over it.
-    pub(super) fn presented(&self, gpu: &Gpu) {
+    fn presented(&self, _: &Gpu) {
         if self
             .context
-            .draw_image_with_html_canvas_element(&gpu.shared.canvas, 0.0, 0.0)
+            .draw_image_with_html_canvas_element(&self.shared.canvas, 0.0, 0.0)
             .is_err()
         {
             log::warn!("GPU views: a frame could not be copied to its canvas");
@@ -120,13 +137,13 @@ impl Surface {
 /// Runs a renderer's `draw`, with what WebGL 2 lacks as an error: wgpu
 /// validates here at once, itself (compute passes, storage buffers), and
 /// translates the shaders as it makes a pipeline (an internal error).
-pub(super) fn checked<T>(gpu: &Gpu, draw: impl FnOnce() -> T) -> Result<T, wgpu::Error> {
+fn checked(gpu: &Gpu, draw: &mut dyn FnMut()) -> Result<(), wgpu::Error> {
     let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
     let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let drawn = draw();
+    draw();
     let validation = ready(validation.pop());
     let internal = ready(internal.pop());
-    validation.or(internal).map_or(Ok(drawn), Err)
+    validation.or(internal).map_or(Ok(()), Err)
 }
 
 /// The output of a future that never waits.
@@ -135,16 +152,6 @@ fn ready<T>(future: impl Future<Output = Option<T>>) -> Option<T> {
         Poll::Ready(output) => output,
         Poll::Pending => None,
     }
-}
-
-/// Whether the GPU has work left, once the callbacks of what it finished
-/// ran: the next frame asks again. A lost context finishes nothing.
-pub(super) fn busy(gpu: &Gpu) -> bool {
-    let left = gpu
-        .device
-        .poll(wgpu::PollType::Poll)
-        .is_ok_and(|status| !status.is_queue_empty());
-    left && !gpu.shared.context.is_context_lost()
 }
 
 /// Opens the device, on the canvas the views share.
@@ -203,12 +210,12 @@ pub(super) async fn open() -> Result<Gpu, String> {
         adapter,
         device,
         queue,
-        shared: Shared {
+        backend: Box::new(Rc::new(Shared {
             canvas,
             context,
             surface,
             config: RefCell::new(config),
             longest,
-        },
+        })),
     })
 }

@@ -181,7 +181,6 @@ pub(crate) fn package(
     let mut sides = serde_json::Map::new();
     let mut published = BTreeSet::new();
     let entry_sides: Vec<String>;
-    let mut webgl = None;
     // An app with Rust components of its own has a runtime built for it,
     // linkable as nsh's own, with a gate per UI set (`nsh_ui_set_*`).
     let (linked, glue, has_math, has_emoji) = {
@@ -204,15 +203,17 @@ pub(crate) fn package(
             let (keep, lazy) = shared_split(&exports);
             link(&linkable, &keep, &lazy, bindgen.as_ref())?
         } else {
-            // Only an app with GPU views has a second runtime to link, and
-            // its own: nsh's makes no GPU renderer.
-            if exports.iter().any(|e| e == GPU_GATE) {
-                webgl = publish_webgl(&site, built, &plan)?;
-            }
             let app = app_split(built, &plan, &linkable, &exports)?;
             link_app(&linkable, app, bindgen.as_ref())?
         };
-        publish_sides(&site, &split.sides, &mut sides, &mut published)?;
+        for side in &split.sides {
+            let file = side_file_name(&side.gates);
+            let url = site.add(&format!("{file}.wasm"), &side.bytes)?;
+            if let Some(gate) = &side.gate {
+                published.insert(gate.clone());
+            }
+            sides.insert(side.name.clone(), side_entry(side, &url));
+        }
         chunk_sides = plan.chunk_sides(&published);
         entry_sides = plan.entry_sides(&published, built.rust_root);
         // A runtime published whole has the typesetter in its main module.
@@ -347,9 +348,6 @@ pub(crate) fn package(
     if let Some(glue) = &glue {
         app["glue"] = glue.as_str().into();
     }
-    if let Some(webgl) = webgl {
-        app["webgl"] = webgl;
-    }
     app["runtime"] = site.module(&js).into();
     if linked {
         app["linked"] = true.into();
@@ -436,65 +434,6 @@ pub(crate) fn package(
     Ok(())
 }
 
-/// Adds the side modules `split` made to the site, to the page's `sides`,
-/// and their gates to `published`.
-fn publish_sides(
-    site: &Site,
-    split: &[prune::split::Side],
-    sides: &mut serde_json::Map<String, serde_json::Value>,
-    published: &mut BTreeSet<String>,
-) -> anyhow::Result<()> {
-    for side in split {
-        let file = side_file_name(&side.gates);
-        let url = site.add(&format!("{file}.wasm"), &side.bytes)?;
-        if let Some(gate) = &side.gate {
-            published.insert(gate.clone());
-        }
-        sides.insert(side.name.clone(), side_entry(side, &url));
-    }
-    Ok(())
-}
-
-/// The runtime of an app with GPU views for the browsers without WebGPU
-/// ([`runtime::WebKind::WebGl`]): what the page's script puts in place of
-/// the same keys of `#nsh-app` there. A runtime of its own, not a side
-/// module: the renderers call wgpu from the main module, which would hold
-/// both backends for every visitor. None when the app builds with an nsh
-/// from before it: its page is as it was.
-fn publish_webgl(
-    site: &Site,
-    built: &Built,
-    plan: &GatePlan,
-) -> anyhow::Result<Option<serde_json::Value>> {
-    let Some(runtime) = runtime::package_webgl()? else {
-        return Ok(None);
-    };
-    let linkable =
-        fs::read(&runtime.wasm).with_context(|| format!("read {}", runtime.wasm.display()))?;
-    let exports = prune::exports(&linkable)?;
-    let bindgen = crate::bindgen::needs(&linkable)
-        .with_context(|| format!("read {}", runtime.wasm.display()))?
-        .map(|version| BindgenRun::next_to(&runtime.wasm, version))
-        .transpose()?;
-    let app = app_split(built, plan, &linkable, &exports)?;
-    let (split, glue) = link_app(&linkable, app, bindgen.as_ref())?;
-    let mut sides = serde_json::Map::new();
-    let mut published = BTreeSet::new();
-    publish_sides(site, &split.sides, &mut sides, &mut published)?;
-    let mut webgl = serde_json::json!({
-        "wasm": site.add("nsh.wasm", &split.main)?,
-        "sides": sides,
-        "chunkSides": plan.chunk_sides(&published),
-    });
-    if let Some(glue) = glue {
-        webgl["glue"] = publish_glue(site, &glue)?.into();
-    }
-    if let Some(run) = &bindgen {
-        run.remove_output()?;
-    }
-    Ok(Some(webgl))
-}
-
 /// What a shared runtime (`--shared-runtime`) keeps in its main
 /// module and splits off, whatever the app uses: every export but the
 /// gates, and every gate, in order. The same for every app on one
@@ -555,8 +494,10 @@ fn app_split<'a>(
         .filter_map(|gate| exports.iter().find(|e| *e == gate).map(String::as_str))
         .collect();
     lazy.extend(exports.iter().map(String::as_str).filter(|n| rust_part(n)));
-    if exports.iter().any(|e| e == GPU_GATE) {
-        lazy.push(GPU_GATE);
+    for gate in [GPU_GATE, GPU_WEBGL_GATE] {
+        if exports.iter().any(|e| e == gate) {
+            lazy.push(gate);
+        }
     }
     if built.rust_root {
         let app_parts: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
@@ -839,6 +780,8 @@ const SHADER_GATE: &str = "nsh_feature_shader";
 const SHADER_CALLBACKS: [&str; 2] = ["nsh_shader_pipeline_refused", "nsh_shader_first_frame"];
 /// The WebGPU device, requested by the page for its first GPU view.
 const GPU_GATE: &str = "nsh_feature_gpu";
+/// wgpu's WebGL 2 side, which the page loads when WebGPU gives no adapter.
+const GPU_WEBGL_GATE: &str = "nsh_feature_gpu_webgl";
 /// The decoder of WOFF and WOFF2 fonts (`nsh_core::woff`), which a font
 /// the app ships or registers needs ([`GatePlan::place_woff`]).
 const WOFF_GATE: &str = "nsh_feature_woff";
@@ -3205,13 +3148,9 @@ fn page(parts: &PageParts<'_>) -> String {
         .chain(parts.fonts.iter().map(String::as_str))
         .collect();
     let urls = serde_json::json!(urls).to_string().replace("</", "<\\/");
-    let webgl = match parts.app["webgl"]["wasm"].as_str() {
-        Some(url) => format!(" data-webgl=\"{url}\""),
-        None => String::new(),
-    };
     let _ = writeln!(
         head,
-        "<script type=\"application/json\" id=\"nsh-fetch\"{webgl}>{urls}</script>\n<script src=\"{}\"></script>",
+        "<script type=\"application/json\" id=\"nsh-fetch\">{urls}</script>\n<script src=\"{}\"></script>",
         parts.prefetch
     );
     // JSON in a script: `</script>` in a string must not end it.
@@ -5484,40 +5423,6 @@ mod tests {
     }
 
     #[test]
-    fn the_page_of_an_app_with_gpu_views_can_fetch_its_webgl_runtime() {
-        let fetches = |app: serde_json::Value| {
-            let html = page(&PageParts {
-                name: "App",
-                appearance: Appearance::System,
-                base: None,
-                icons: &Icons::default(),
-                runtime: "./nsh.1.js",
-                wasm: "nsh.1.wasm",
-                entry_sides: &[],
-                glue: None,
-                code: "app.1.js",
-                fonts: &[],
-                app: &app,
-                policy: None,
-                style: "nsh-page.1.css",
-                prefetch: "nsh-prefetch.1.js",
-                start: "nsh-start.1.js",
-            });
-            html.lines()
-                .find(|line| line.contains("id=\"nsh-fetch\""))
-                .unwrap()
-                .to_owned()
-        };
-        // The runtime the script replaces is the first of the list.
-        assert!(PAGE_PREFETCH.contains("paths[0] = list.dataset.webgl"));
-        assert_eq!(
-            fetches(serde_json::json!({ "webgl": { "wasm": "nsh.2.wasm" } })),
-            "<script type=\"application/json\" id=\"nsh-fetch\" data-webgl=\"nsh.2.wasm\">[\"nsh.1.wasm\",\"app.1.js\"]</script>"
-        );
-        assert!(!fetches(serde_json::json!({})).contains("webgl"));
-    }
-
-    #[test]
     fn side_modules_are_fetched_only_by_the_load_that_needs_them() {
         let side = |name: &str, gate: Option<&str>, needs: &[&str]| prune::split::Side {
             name: name.to_owned(),
@@ -6049,7 +5954,7 @@ mod tests {
         assert!(!html.contains("<base"), "{html}");
         assert!(!html.contains(" style=\""), "{html}");
         assert!(html.contains("<link rel=\"stylesheet\" href=\"nsh-page.1.css\">"));
-        assert!(PAGE_START.contains("wasm: (!webgl && ahead) || take(app.wasm)"));
+        assert!(PAGE_START.contains("wasm: take(app.wasm)"));
         assert!(!html.contains("rel=\"preload\""));
         assert!(html.contains("media=\"(prefers-color-scheme: dark)\""));
         assert!(!html.contains("</script><b>"));

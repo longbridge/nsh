@@ -389,16 +389,6 @@ impl Nsh {
             .is_some_and(|manifest| manifest.lines().any(|l| l.starts_with("nshs = ")))
     }
 
-    /// Whether GPU views can draw with WebGL 2 (`nsh-gpu`'s feature
-    /// `webgl`): a checkout the app pins may be an nsh from before it, and
-    /// Cargo refuses a workspace that asks for a feature a crate lacks.
-    pub(super) fn has_webgl(&self) -> bool {
-        self.crate_dir("nsh-gpu").is_none_or(|dir| {
-            std::fs::read_to_string(dir.join("Cargo.toml"))
-                .is_ok_and(|manifest| manifest.lines().any(|l| l.starts_with("webgl = ")))
-        })
-    }
-
     /// The dependency on nsh's crate `name` for a generated manifest, with
     /// `extra` keys (`, default-features = false`): `{ version = "=0.1.1" }`
     /// or `{ path = "…" }`.
@@ -494,17 +484,6 @@ pub(super) fn rust_base_defaults(app: &AppFeatures) -> &'static str {
             ", default-features = false, features = [\"editor\", \"plot\", \"rich-editor\", \"term\"]"
         }
         false => HIGHLIGHT,
-    }
-}
-
-impl Nsh {
-    /// The dependency on `nsh-gpu` of the web runtime for the browsers
-    /// without WebGPU, for its manifest: GPU views draw with WebGL 2.
-    pub(super) fn webgl_dep(&self) -> String {
-        format!(
-            "# GPU views draw with WebGL 2.\nnsh-gpu = {}\n",
-            self.dep("nsh-gpu", ", features = [\"webgl\"]")
-        )
     }
 }
 

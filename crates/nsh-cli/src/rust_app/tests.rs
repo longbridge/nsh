@@ -3579,7 +3579,7 @@ fn a_rust_app_gets_runners_without_js() {
     app.write_rust_web_lib(&app.workspace, &[]).unwrap();
     let read = |file: &str| std::fs::read_to_string(app.workspace.join(file)).unwrap();
     let manifest = read("Cargo.toml");
-    assert!(manifest.contains("\"rust-linux\", \"rust-macos\", \"rust-windows\", \"rust-ios\", \"rust-android\", \"rust-web\", \"rust-app\", \"rust-web-webgl\"]"), "{manifest}");
+    assert!(manifest.contains("\"rust-linux\", \"rust-macos\", \"rust-windows\", \"rust-ios\", \"rust-android\", \"rust-web\", \"rust-app\"]"), "{manifest}");
     for (dir, lib, platform) in [
         ("rust-linux", "nsh-linux-app", "nsh-platform-linux"),
         ("rust-macos", "nsh-macos-app", "nsh-platform-macos"),
@@ -3853,22 +3853,6 @@ fn the_web_runtime_gates_a_set_made_of_parts_part_by_part() {
     );
     let web = std::fs::read_to_string(app.workspace.join("web/Cargo.toml")).unwrap();
     assert!(web.contains("features = [\"app-parts\"]"), "{web}");
-    // Only the runtime for the browsers without WebGPU takes `nsh-gpu`
-    // itself: the same library, in a package of its own.
-    assert!(!web.contains("nsh-gpu"), "{web}");
-    let read = |file: &str| std::fs::read_to_string(app.workspace.join(file)).unwrap();
-    let webgl = read("web-webgl/Cargo.toml");
-    assert!(webgl.contains(", features = [\"webgl\"] }"), "{webgl}");
-    assert_eq!(
-        webgl
-            .replace("web-webgl", "web")
-            .replace("web_webgl", "web")
-            .split("# GPU views")
-            .next(),
-        Some(&*web)
-    );
-    assert_eq!(read("web-webgl/lib.rs"), lib);
-    assert_eq!(read("web-webgl/build.rs"), read("web/build.rs"));
     // The whole set's gate and function would link every part.
     assert!(!lib.contains("nsh_ui_set_app_ui,"), "{lib}");
     assert!(!lib.contains("set_app_ui()"), "{lib}");
@@ -3885,76 +3869,6 @@ fn the_web_runtime_gates_a_set_made_of_parts_part_by_part() {
     let none = std::fs::read_to_string(ui.workspace.join("web/lib.rs")).unwrap();
     assert!(!none.contains("nsh_feature_app_parts"), "{none}");
     assert!(!lib.contains("no_native_module"), "{lib}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// An app that pins an nsh from before GPU views drew with WebGL 2 keeps
-/// building: its web runtimes ask `nsh-gpu` for no feature it lacks, and
-/// it has no runtime for the browsers without WebGPU.
-#[test]
-fn an_nsh_from_before_webgl_gets_no_runtime_for_it() {
-    let dir = std::env::temp_dir().join(format!("nsh-before-webgl-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let gpu = dir.join("crates/nsh-gpu");
-    std::fs::create_dir_all(&gpu).unwrap();
-    std::fs::write(gpu.join("Cargo.toml"), "[features]\ndefault = []\n").unwrap();
-    let before = Nsh::Source(dir.clone());
-    assert!(!before.has_webgl());
-    let app = RustApp {
-        nsh: before,
-        ..app(&dir, &[("ui", dir.join("ui"))], None)
-    };
-    for member in ["web", "rust-web"] {
-        let members: Vec<&str> = app.web_members(member).map(|(member, _)| member).collect();
-        assert_eq!(members, [member]);
-    }
-    let webgl = crate::runtime::WebKind::WebGl;
-    assert!(app.web(webgl, true).unwrap().is_none());
-    // This checkout has it, and so does the release of this command line.
-    let here = Nsh::Source(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    assert!(here.has_webgl());
-    assert!(Nsh::Registry.has_webgl());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The web runtime for the browsers without WebGPU is a member of its own,
-/// which Cargo builds to a file of its own: a build of one runtime leaves
-/// the other as it was recorded, so packaging again builds neither.
-#[test]
-fn the_web_runtimes_of_an_app_each_keep_their_build() {
-    use crate::runtime::WebKind;
-    let dir = std::env::temp_dir().join(format!("nsh-web-builds-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let app = app(&dir, &[("ui", dir.join("ui"))], None);
-    for rust in [false, true] {
-        let ws = dir.join(format!("workspace-{rust}"));
-        let profile = ws.join("target/wasm32-unknown-unknown/web");
-        let kinds = [WebKind::Browser, WebKind::WebGl].map(|kind| {
-            let (package, artifact) = app.web_package(kind, rust);
-            let member = ws.join(&package);
-            std::fs::create_dir_all(&member).unwrap();
-            let manifest = format!("[package]\nname = {package:?}\n");
-            std::fs::write(member.join("Cargo.toml"), manifest).unwrap();
-            (package, profile.join(artifact))
-        });
-        std::fs::write(ws.join("Cargo.toml"), "[workspace]\n").unwrap();
-        std::fs::write(ws.join("Cargo.lock"), "").unwrap();
-        let once = |package: &str| {
-            let mut cmd = std::process::Command::new("cargo");
-            cmd.args(["build", "-p", package]);
-            BuiltOnce::of_in(&ws, package, &cmd, None).unwrap()
-        };
-        // Each is built and recorded in turn, as `nsh package` does.
-        let dirs = cargo_profile(&profile);
-        for (package, artifact) in &kinds {
-            std::fs::write(artifact, package).unwrap();
-            once(package).record(artifact, &dirs);
-        }
-        for (package, artifact) in &kinds {
-            let built = once(package).built();
-            assert_eq!(built, Some(dunce::canonicalize(artifact).unwrap()));
-        }
-    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4017,9 +3931,6 @@ fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
         manifest.contains("app-parts = [\"nsh-platform-web/rust-app-parts\"]"),
         "{manifest}"
     );
-    assert!(!manifest.contains("nsh-gpu"), "{manifest}");
-    let webgl = std::fs::read_to_string(app.workspace.join("rust-web-webgl/Cargo.toml")).unwrap();
-    assert!(webgl.contains(", features = [\"webgl\"] }"), "{webgl}");
     let lib = std::fs::read_to_string(app.workspace.join("rust-web/lib.rs")).unwrap();
     let wasm = "#[cfg(target_arch = \"wasm32\")]\n";
     for line in [
@@ -5609,7 +5520,6 @@ fn the_published_web_runtime_leaves_the_development_one_and_its_glue() {
         };
         let (dev, browser) = (stem(WebKind::Dev), stem(WebKind::Browser));
         assert_ne!(dev, browser);
-        assert!(![dev, browser].contains(&stem(WebKind::WebGl)));
         // What `bindgen::install` leaves for the development runtime
         // when its crates call JS through wasm-bindgen.
         let dev_files = [
@@ -5817,7 +5727,7 @@ fn the_generated_code_calls_the_entry_of_the_crate() {
     // backend have no crates for it to resolve.
     assert!(!manifest.contains("\"tui-host\""), "{manifest}");
     // The web runtime is built as nsh builds its own.
-    assert!(manifest.contains("\"web\", \"web-webgl\"]"), "{manifest}");
+    assert!(manifest.contains("\"web\"]"), "{manifest}");
     assert!(manifest.contains("[profile.web]"), "{manifest}");
     let web = read("web/Cargo.toml");
     assert!(web.contains("crate-type = [\"cdylib\"]"), "{web}");

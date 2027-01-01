@@ -411,6 +411,9 @@ struct Module<'a> {
     memory_imported: bool,
     func_types: Vec<u32>,
     table: Option<Table>,
+    /// Slots past the linker's, for functions called through the table
+    /// that had none ([`split::split`]).
+    added_slots: Vec<u32>,
     memory: Option<Memory>,
     /// Each global's initial value, when it is an `i32.const`.
     globals: Vec<Option<i32>>,
@@ -443,6 +446,8 @@ struct Live {
     /// The data kept: ranges of addresses with their segment, and whether
     /// a symbol starts there (the bytes no symbol covers need no alignment).
     data: Vec<(usize, u32, u32, bool)>,
+    /// The functions it stopped at ([`Module::mark_until`]), some twice.
+    met: Vec<u32>,
 }
 
 impl<'a> Module<'a> {
@@ -844,14 +849,26 @@ impl<'a> Module<'a> {
     /// bytes no symbol covers.
     fn mark_from(
         &self,
+        funcs: Vec<u32>,
+        ranges: Vec<(usize, u32, u32, bool)>,
+    ) -> anyhow::Result<Live> {
+        self.mark_until(funcs, ranges, &[])
+    }
+
+    /// As [`Self::mark_from`], without going into the functions `stop`
+    /// marks: [`Live::met`] has those it meets.
+    fn mark_until(
+        &self,
         mut funcs: Vec<u32>,
         mut ranges: Vec<(usize, u32, u32, bool)>,
+        stop: &[bool],
     ) -> anyhow::Result<Live> {
         let body_relocs = self.body_relocs()?;
         let mut live = Live {
             funcs: vec![false; self.func_count()],
             taken: vec![false; self.func_count()],
             data: Vec::new(),
+            met: Vec::new(),
         };
         let mut live_symbols = vec![false; self.symbols.len()];
         funcs.extend(self.start);
@@ -873,6 +890,10 @@ impl<'a> Module<'a> {
             let data_entries: &[DataReloc];
             let mut calls: &[u32] = &[];
             if let Some(func) = funcs.pop() {
+                if stop.get(func as usize) == Some(&true) {
+                    live.met.push(func);
+                    continue;
+                }
                 if std::mem::replace(&mut live.funcs[func as usize], true) {
                     continue;
                 }
@@ -1339,7 +1360,8 @@ pub(super) mod tests {
         section(&mut wasm, 0, &linking);
         let mut reloc = Vec::new();
         name(&mut reloc, "reloc.CODE");
-        reloc.extend_from_slice(&[5, relocs.len() as u8]);
+        reloc.push(5);
+        put_uleb(&mut reloc, relocs.len() as u64);
         for (at, symbol) in relocs {
             reloc.push(0);
             put_uleb(&mut reloc, at as u64);
@@ -1381,6 +1403,60 @@ pub(super) mod tests {
         assert_eq!(side.elements, [(1, vec![0])]);
         assert_eq!(side.data, [(1024, vec![0xaa; 16])]);
         assert_eq!(read_sleb5(&side.bodies[0][9..]), 1024);
+    }
+
+    #[test]
+    fn what_draws_with_webgl_2_is_apart_from_the_gpu_gate() {
+        let wgpu = "_RNvNtNtCs1aB_4wgpu7backend9wgpu_core6create";
+        // An app's own, whatever it is called.
+        let own = "_RNvNtNtCs2aB_3app7backend9wgpu_core4draw";
+        // They reach enough code to be worth a module of their own.
+        let wasm = module_calling(&[
+            ("a", true, vec![]),
+            ("nsh_feature_gpu", true, vec![2, 3, 6]),
+            (wgpu, false, [vec![3; 700], vec![4]].concat()),
+            ("shared", false, vec![]),
+            ("naga", false, vec![]),
+            ("nsh_feature_gpu_webgl", true, vec![]),
+            (own, false, vec![3; 700]),
+            ("nsh_part_x", true, vec![2]),
+        ]);
+        let gates = ["nsh_feature_gpu", "nsh_feature_gpu_webgl"];
+        let split = split::split(&wasm, &["a", "memory"], &gates, false).unwrap();
+        let [gpu, webgl] = &split.sides[..] else {
+            panic!("two side modules")
+        };
+        assert_eq!(
+            (gpu.name.as_str(), webgl.name.as_str()),
+            (gates[0], gates[1])
+        );
+        // The second loads after the first, which has what both use.
+        assert!(gpu.needs.is_empty());
+        assert_eq!(webgl.needs, [gates[0]]);
+        assert_eq!(parts(&gpu.bytes).bodies.len(), 3);
+        let webgl = parts(&webgl.bytes);
+        assert_eq!(webgl.bodies.len(), 3);
+        // The first calls the second's function through the main module,
+        // by a slot past the linker's, which the second fills.
+        let main = parts(&split.main);
+        assert_eq!(main.bodies.len(), 2);
+        assert_eq!(main.bodies[1], [0, 0x41, 1, 0x11, 0, 0, 0x0b]);
+        assert!(main.elements.is_empty());
+        assert_eq!(webgl.elements.len(), 1);
+        assert_eq!(webgl.elements[0].0, 1);
+
+        // Another part that uses wgpu does not have it, nor wait for it.
+        let all = [gates[0], gates[1], "nsh_part_x"];
+        let split = split::split(&wasm, &["a", "memory"], &all, false).unwrap();
+        let part = split.sides.iter().find(|s| s.name == all[2]).unwrap();
+        assert!(part.needs.is_empty());
+        assert_eq!(parts(&part.bytes).bodies.len(), 1);
+        assert_eq!(parts(&split.main).bodies.len(), 2);
+
+        // Without the second gate, the first has it all.
+        let split = split::split(&wasm, &["a", "memory"], &gates[..1], false).unwrap();
+        assert_eq!(split.sides.len(), 1);
+        assert_eq!(parts(&split.sides[0].bytes).bodies.len(), 5);
     }
 
     /// `wasm` split without its [`unused_gates`], as `web::app_split`

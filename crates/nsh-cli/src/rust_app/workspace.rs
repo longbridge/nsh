@@ -101,34 +101,7 @@ const RUST_MEMBERS: [&str; 8] = [
     "rust-app",
 ];
 
-/// The member next to the web runtime `member` (`web`, `rust-web`) for the
-/// browsers without WebGPU ([`RustApp::web_members`]).
-fn webgl_member(member: &str) -> &'static str {
-    match member {
-        "rust-web" => "rust-web-webgl",
-        _ => "web-webgl",
-    }
-}
-
 impl RustApp {
-    /// The web runtime `member` (`web`, `rust-web`) and, unless nsh is from
-    /// before it ([`Nsh::has_webgl`]), the same one for the browsers without
-    /// WebGPU, each with what its manifest adds to its dependencies: that
-    /// one's `nsh-gpu` draws with WebGL 2. It is a package of its own and
-    /// not a feature of the first: Cargo writes a package's library to one
-    /// file whatever its features, so each build would replace the other's,
-    /// and neither would be the one built before ([`BuiltOnce`]).
-    pub(super) fn web_members(
-        &self,
-        member: &'static str,
-    ) -> impl Iterator<Item = (&'static str, String)> {
-        let webgl = self
-            .nsh
-            .has_webgl()
-            .then(|| (webgl_member(member), self.nsh.webgl_dep()));
-        std::iter::once((member, String::new())).chain(webgl)
-    }
-
     /// The generated workspace.
     pub(super) fn write_workspace(&self) -> anyhow::Result<()> {
         let ws = &self.workspace;
@@ -141,17 +114,11 @@ impl RustApp {
                 members.push("compile-nshs");
             }
             members.extend(JS_MEMBERS);
-            members.extend(self.web_members("web").skip(1).map(|(member, _)| member));
         }
         // A Rust app's runners too (`nsh.json` "root"), only then: they
         // name its root component.
         if self.root.is_some() {
             members.extend(RUST_MEMBERS);
-            members.extend(
-                self.web_members("rust-web")
-                    .skip(1)
-                    .map(|(member, _)| member),
-            );
         }
         self.write_workspace_manifest(
             ws,
@@ -624,39 +591,37 @@ incremental = false
             ),
         )?;
         write(&ws.join("rust-android/build.rs"), ANDROID_BUILD_RS)?;
-        for (member, gpu) in self.web_members("rust-web") {
-            write(
-                &ws.join(member).join("Cargo.toml"),
-                &format!(
-                    "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
-                     [lib]\nname = {:?}\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
-                     [features]\n# What `nsh package` links the app's runtime from (its relocations kept).\n\
-                     linkable = [\"nsh-platform-web/linkable\"]\n\
-                     # Loads parts of the app's own UI sets on demand (`lib.rs`).\n\
-                     app-parts = [\"nsh-platform-web/rust-app-parts\"]\n\n\
-                     [dependencies]\nnsh-core = {}\nnsh-base = {}\n{app}\n\n\
-                     [target.'cfg(target_arch = \"wasm32\")'.dependencies]\n\
-                     nsh-platform-web = {}\n{gpu}",
-                    self.bin(member),
-                    self.web_lib(member),
-                    self.nsh.dep("nsh-core", ""),
-                    // `rust-web/lib.rs` calls only `nsh_base::registry_of([])` for
-                    // theme tokens, so it enables no optional `nsh-base` features
-                    // of its own: whatever the app's crates turn on, plus what
-                    // `rust_web_features` forwards from code use and `nsh.json`,
-                    // stays on.
-                    self.nsh.dep("nsh-base", ", default-features = false"),
-                    self.nsh.dep(
-                        "nsh-platform-web",
-                        ", default-features = false, features = [\"rust-parts\"]"
-                    ),
+        write(
+            &ws.join("rust-web/Cargo.toml"),
+            &format!(
+                "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
+                 [lib]\nname = {:?}\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
+                 [features]\n# What `nsh package` links the app's runtime from (its relocations kept).\n\
+                 linkable = [\"nsh-platform-web/linkable\"]\n\
+                 # Loads parts of the app's own UI sets on demand (`lib.rs`).\n\
+                 app-parts = [\"nsh-platform-web/rust-app-parts\"]\n\n\
+                 [dependencies]\nnsh-core = {}\nnsh-base = {}\n{app}\n\n\
+                 [target.'cfg(target_arch = \"wasm32\")'.dependencies]\n\
+                 nsh-platform-web = {}\n",
+                self.bin("rust-web"),
+                self.rust_web_lib(),
+                self.nsh.dep("nsh-core", ""),
+                // `rust-web/lib.rs` calls only `nsh_base::registry_of([])` for
+                // theme tokens, so it enables no optional `nsh-base` features
+                // of its own: whatever the app's crates turn on, plus what
+                // `rust_web_features` forwards from code use and `nsh.json`,
+                // stays on.
+                self.nsh.dep("nsh-base", ", default-features = false"),
+                self.nsh.dep(
+                    "nsh-platform-web",
+                    ", default-features = false, features = [\"rust-parts\"]"
                 ),
-            )?;
-            // Its library waits for the app's description, as the TSX
-            // runtime's does ([`Self::write_rust_web_lib`]).
-            write(&ws.join(member).join("build.rs"), WEB_BUILD_RS)?;
-        }
-        self.write_rust_app(ws, root)
+            ),
+        )?;
+        self.write_rust_app(ws, root)?;
+        // Its library waits for the app's description, as the TSX
+        // runtime's does ([`Self::write_rust_web_lib`]).
+        write(&ws.join("rust-web/build.rs"), WEB_BUILD_RS)
     }
 
     /// Writes the library of a Rust app's web runtime (`<ws>/rust-web`),
@@ -731,20 +696,20 @@ incremental = false
                  {sets}\n}}\n"
             )
         };
-        let lib = format!(
-            "//! The Rust app's web runtime: its root, which `nsh.js` runs, with the\n\
-             //! app's components and the theme of `nsh/base`. Its components link\n\
-             //! by type or load through their gates when made by name.\n\n\
-             {register}{gates}\n\
-             // Off WebAssembly it is empty, as nsh-platform-web is.\n\
-             #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_core as _;\n\
-             #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_base as _;\n{}{}",
-            set_fns(wasm, &whole),
-            self.root_fn(wasm, root),
-        );
-        for (member, _) in self.web_members("rust-web") {
-            write(&ws.join(member).join("lib.rs"), &lib)?;
-        }
+        write(
+            &ws.join("rust-web/lib.rs"),
+            &format!(
+                "//! The Rust app's web runtime: its root, which `nsh.js` runs, with the\n\
+                 //! app's components and the theme of `nsh/base`. Its components link\n\
+                 //! by type or load through their gates when made by name.\n\n\
+                 {register}{gates}\n\
+                 // Off WebAssembly it is empty, as nsh-platform-web is.\n\
+                 #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_core as _;\n\
+                 #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_base as _;\n{}{}",
+                set_fns(wasm, &whole),
+                self.root_fn(wasm, root),
+            ),
+        )?;
         Ok(app_parts)
     }
 
@@ -990,6 +955,11 @@ incremental = false
         }
     }
 
+    /// The Rust app's web runtime's library name ([`Self::web_lib`]).
+    pub(super) fn rust_web_lib(&self) -> String {
+        self.bin("rust-web").replace('-', "_")
+    }
+
     /// The library name of the app's Android library (`rust`: a Rust app's
     /// runner), named after the app as its binaries are, so apps sharing a
     /// target directory (`CARGO_TARGET_DIR`) never take each other's; it is
@@ -1006,38 +976,35 @@ incremental = false
     pub(super) fn write_web(&self, ws: &Path) -> anyhow::Result<()> {
         let src = |c: &str| self.nsh.dep(c, "");
         let app = self.dependencies();
-        for (member, gpu) in self.web_members("web") {
-            write(
-                &ws.join(member).join("Cargo.toml"),
-                &format!(
-                    "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
-                     [lib]\nname = {:?}\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
-                     [features]\n# The runtime of published apps: TSX on the browser's JavaScript engine.\n\
-                     browser = [\"nsh-platform-web/browser\"]\n\
-                     # The development host's: hot updates, and what `nsh test --target web` asks about.\n\
-                     dev = [\"nsh-platform-web/dev\"]\n                 # What `nsh package` links the app's runtime from (its relocations kept).\n\
-                     linkable = [\"nsh-platform-web/linkable\"]\n\n\
-                     [dependencies]\nnsh-core = {}\nnsh-base = {}\n{app}\n\n\
-                     [target.'cfg(target_arch = \"wasm32\")'.dependencies]\nnsh-platform-web = {}\n{gpu}",
-                    self.bin(member),
-                    self.web_lib(member),
-                    src("nsh-core"),
-                    self.nsh.dep("nsh-base", HIGHLIGHT),
-                    // `app-parts`: the parts of the app's own UI sets that its
-                    // Rust code makes components of only by name load on demand
-                    // (`nsh_feature_app_parts`, [`Self::write_web_lib`]).
-                    self.nsh.dep(
-                        "nsh-platform-web",
-                        ", default-features = false, features = [\"app-parts\"]"
-                    ),
+        write(
+            &ws.join("web/Cargo.toml"),
+            &format!(
+                "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
+                 [lib]\nname = {:?}\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
+                 [features]\n# The runtime of published apps: TSX on the browser's JavaScript engine.\n\
+                 browser = [\"nsh-platform-web/browser\"]\n\
+                 # The development host's: hot updates, and what `nsh test --target web` asks about.\n\
+                 dev = [\"nsh-platform-web/dev\"]\n                 # What `nsh package` links the app's runtime from (its relocations kept).\n\
+                 linkable = [\"nsh-platform-web/linkable\"]\n\n\
+                 [dependencies]\nnsh-core = {}\nnsh-base = {}\n{app}\n\n\
+                 [target.'cfg(target_arch = \"wasm32\")'.dependencies]\nnsh-platform-web = {}\n",
+                self.bin("web"),
+                self.web_lib(),
+                src("nsh-core"),
+                self.nsh.dep("nsh-base", HIGHLIGHT),
+                // `app-parts`: the parts of the app's own UI sets that its
+                // Rust code makes components of only by name load on demand
+                // (`nsh_feature_app_parts`, [`Self::write_web_lib`]).
+                self.nsh.dep(
+                    "nsh-platform-web",
+                    ", default-features = false, features = [\"app-parts\"]"
                 ),
-            )?;
-            // nsh's `.cargo/config.toml` gives its own web runtime this stack
-            // (deep component trees); the app's build does
-            // not run under it, so this package passes the link argument.
-            write(&ws.join(member).join("build.rs"), WEB_BUILD_RS)?;
-        }
-        Ok(())
+            ),
+        )?;
+        // nsh's `.cargo/config.toml` gives its own web runtime this stack
+        // (deep component trees); the app's build does
+        // not run under it, so this package passes the link argument.
+        write(&ws.join("web/build.rs"), WEB_BUILD_RS)
     }
 
     /// Writes the library of the crate `<ws>/web` ([`Self::write_web`]),
@@ -1078,17 +1045,16 @@ incremental = false
                 )
             }
         };
-        let lib = format!(
-            "//! The app's web runtime: `nsh.wasm` with `nsh/base` and the app's\n//! Rust components.\n\n\
-             {register}{sets}{root}\n\
-             // Off WebAssembly it is empty, as nsh-platform-web is.\n\
-             #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_core as _;\n\
-             #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_base as _;\n",
-        );
-        for (member, _) in self.web_members("web") {
-            write(&ws.join(member).join("lib.rs"), &lib)?;
-        }
-        Ok(())
+        write(
+            &ws.join("web/lib.rs"),
+            &format!(
+                "//! The app's web runtime: `nsh.wasm` with `nsh/base` and the app's\n//! Rust components.\n\n\
+                 {register}{sets}{root}\n\
+                 // Off WebAssembly it is empty, as nsh-platform-web is.\n\
+                 #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_core as _;\n\
+                 #[cfg(not(target_arch = \"wasm32\"))]\nuse nsh_base as _;\n",
+            ),
+        )
     }
 
     /// A TSX app's gate `nsh_feature_app_parts` (`crate::web::APP_PARTS_GATE`),
@@ -1159,10 +1125,10 @@ opt-level = \"s\"
         profile
     }
 
-    /// The library name of the web runtime `member` (its module is
-    /// `<name>.wasm`), after the app as its binaries are ([`Self::bin`]).
-    pub(super) fn web_lib(&self, member: &str) -> String {
-        self.bin(member).replace('-', "_")
+    /// The web runtime's library name (its module is `<name>.wasm`),
+    /// after the app as its binaries are ([`Self::bin`]).
+    pub(super) fn web_lib(&self) -> String {
+        self.bin("web").replace('-', "_")
     }
 
     /// The app's web runtime of `kind` (its `nsh.wasm` / `nsh-dev.wasm`, and
@@ -1186,21 +1152,6 @@ opt-level = \"s\"
             .context("no web runtime")
     }
 
-    /// The package of the web runtime of `kind` and the file Cargo builds
-    /// it to; `rust`: a Rust app's.
-    pub(super) fn web_package(
-        &self,
-        kind: crate::runtime::WebKind,
-        rust: bool,
-    ) -> (String, String) {
-        let member = if rust { "rust-web" } else { "web" };
-        let member = match kind {
-            crate::runtime::WebKind::WebGl => webgl_member(member),
-            _ => member,
-        };
-        (self.bin(member), format!("{}.wasm", self.web_lib(member)))
-    }
-
     /// [`Self::web`]; `rust`: a Rust app's runtime, with no QuickJS.
     pub(super) fn web_runtime(
         &self,
@@ -1209,10 +1160,6 @@ opt-level = \"s\"
         rust: bool,
     ) -> anyhow::Result<Option<crate::runtime::WebRuntime>> {
         const WASM: &str = "wasm32-unknown-unknown";
-        // An nsh from before GPU views drew with WebGL 2 has no such runtime.
-        if kind == crate::runtime::WebKind::WebGl && !self.nsh.has_webgl() {
-            return Ok(None);
-        }
         let out = self.workspace.join("web-runtime");
         let wasm = out.join(web_runtime_file(kind, rust));
         // The module's wasm-bindgen glue, when the app's crates call JS
@@ -1250,13 +1197,9 @@ opt-level = \"s\"
         // The published one is linkable, as nsh's own (`runtime::WebKind`):
         // `nsh package` drops the parts and sets the app does not use.
         let mut features: Vec<String> = match kind {
-            crate::runtime::WebKind::Browser | crate::runtime::WebKind::WebGl if rust => {
-                vec!["linkable".into()]
-            }
+            crate::runtime::WebKind::Browser if rust => vec!["linkable".into()],
             _ if rust => Vec::new(),
-            crate::runtime::WebKind::Browser | crate::runtime::WebKind::WebGl => {
-                vec!["browser".into(), "linkable".into()]
-            }
+            crate::runtime::WebKind::Browser => vec!["browser".into(), "linkable".into()],
             crate::runtime::WebKind::Dev => vec!["dev".into()],
         };
         if rust {
@@ -1272,7 +1215,14 @@ opt-level = \"s\"
         } else {
             &["--features", &features]
         };
-        let (package, artifact) = self.web_package(kind, rust);
+        let (package, artifact) = if rust {
+            (
+                self.bin("rust-web"),
+                format!("{}.wasm", self.rust_web_lib()),
+            )
+        } else {
+            (self.bin("web"), format!("{}.wasm", self.web_lib()))
+        };
         let build = Build {
             workspace: &self.workspace,
             package: &package,
@@ -1281,14 +1231,7 @@ opt-level = \"s\"
             profile: Some(web_profile(kind)),
             extra: features,
             artifact: &artifact,
-            what: &format!(
-                "the web runtime of {}{}",
-                self.packages(),
-                match kind {
-                    crate::runtime::WebKind::WebGl => " for WebGL 2",
-                    _ => "",
-                }
-            ),
+            what: &format!("the web runtime of {}", self.packages()),
         };
         let built = self.build_with(cargo_command(), &build)?;
         fs::create_dir_all(&out)?;
@@ -1297,7 +1240,7 @@ opt-level = \"s\"
         // through it; the published one is linkable and kept as it is:
         // `nsh package` splits it first (`web::link`).
         runtime.glue = match kind {
-            crate::runtime::WebKind::Browser | crate::runtime::WebKind::WebGl => {
+            crate::runtime::WebKind::Browser => {
                 crate::bindgen::install_linkable(&built, &out, &stem)?;
                 None
             }

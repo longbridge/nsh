@@ -2,8 +2,8 @@
 // rounded box to its `color` prop) in a headless Chromium with WebGPU. What the page shows is read back from a
 // screenshot: the renderer's color inside the box, the page's outside its rounded corner, the new color after a press
 // changes the prop, and the renderer's `drawn` events reaching the app. A second renderer starts to animate while it
-// renders a change, and gets the frames it asks for. Both use one download of the GPU side module; without WebGPU
-// or its adapter the page loads the runtime that draws with WebGL 2, and without WebGL 2 either the views still mount
+// renders a change, and gets the frames it asks for. Both use one download of the GPU side module; where WebGPU gives
+// no device the page also loads the module that draws with WebGL 2, and without WebGL 2 either the views still mount
 // but the page needs no such download. Each failed renderer reports one error; a new renderer can retry a failed
 // download. A view larger than WebGL 2 can draw reports it and leaves the rest of the app as it is.
 //
@@ -29,12 +29,12 @@ const site = process.env.NSH_GPU_VIEW_SITE;
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm',
   '.json': 'application/json', '.css': 'text/css' };
 
-/** Serves `root` on a free port. */
-async function serve(root, failFirstGpu = false) {
+/** Serves `root` on a free port; the first request `failFirst` matches fails. */
+async function serve(root, failFirst) {
   const server = createServer((req, res) => {
     let path = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/^(\.\.[/\\])+/, '');
-    if (failFirstGpu && GPU.test(req.url)) {
-      failFirstGpu = false;
+    if (failFirst?.test(req.url)) {
+      failFirst = undefined;
       res.writeHead(503);
       res.end();
       return;
@@ -147,8 +147,11 @@ async function withPage(url, fn, setup) {
 const options = { skip: (!chromium || !site) && 'needs NSH_GPU_VIEW_SITE (a packaged tests/web/gpu-view) and a Chromium' };
 const near = (pixel, rgb) => rgb.every((c, i) => Math.abs(pixel[i] - c) <= 8);
 const GPU = /\/nsh-gpu\.[^/]+\.wasm$/;
+const GPU_WEBGL = /\/nsh-gpu-webgl\.[^/]+\.wasm$/;
 const NO_WEBGPU = "Object.defineProperty(navigator, 'gpu', { value: undefined });";
 const NO_ADAPTER = 'GPU.prototype.requestAdapter = async () => null;';
+const NO_DEVICE = `window.deviceRequests = 0;
+  GPUAdapter.prototype.requestDevice = async () => { window.deviceRequests++; throw Error('device refused'); };`;
 const NO_WEBGL = `const { getContext } = HTMLCanvasElement.prototype;
   HTMLCanvasElement.prototype.getContext = function (id, ...rest) {
     return id === 'webgl2' ? null : getContext.call(this, id, ...rest);
@@ -159,14 +162,8 @@ const SMALL_WEBGL = `const { getParameter } = WebGL2RenderingContext.prototype;
     return name === this.MAX_TEXTURE_SIZE ? 150 : getParameter.call(this, name);
   };`;
 
-/** The runtimes of the packaged page: the usual one, and the one that draws with WebGL 2. */
-function runtimes() {
-  const html = readFileSync(join(site, 'index.html'), 'utf8');
-  const app = JSON.parse(/id="nsh-app">(.*?)<\/script>/s.exec(html)[1]);
-  return { webgpu: app.wasm, webgl: app.webgl.wasm };
-}
-
-for (const [how, setup] of [['WebGPU'], ['WebGL 2 without WebGPU', NO_WEBGPU], ['WebGL 2 without a WebGPU adapter', NO_ADAPTER]]) {
+for (const [how, setup] of [['WebGPU'], ['WebGL 2 without WebGPU', NO_WEBGPU], ['WebGL 2 without a WebGPU adapter', NO_ADAPTER],
+  ['WebGL 2 without a WebGPU device', NO_DEVICE]]) {
   test(`a GPU view draws its renderer's frames with ${how} in its rounded box, again when a prop changes`,
     options, async () => {
       const server = await serve(site);
@@ -205,19 +202,11 @@ for (const [how, setup] of [['WebGPU'], ['WebGL 2 without WebGPU', NO_WEBGPU], [
           const storage = "document.querySelector('[data-testid=storage]')?.textContent";
           if (setup) await until(`${storage} === 'The GPU renderer cannot draw with WebGL 2'`, 'the unsupported renderer');
           else assert.equal(await evaluate(storage), 'none');
-          // Only the runtime this browser needs is downloaded.
-          const { webgpu, webgl } = runtimes();
-          const loaded = (name) => requests.filter((r) => r.endsWith(name)).length;
-          assert.equal(loaded(webgl), setup ? 1 : 0);
-          if (setup !== NO_ADAPTER) assert.equal(loaded(webgpu), setup ? 0 : 1);
-          assert.equal(requests.filter((r) => GPU.test(r)).length, 1, 'both views share one GPU module');
-          // The next visit knows the adapter's answer: it requests that runtime alone.
-          assert.equal(await evaluate("localStorage.getItem('nsh-webgpu')"), setup === NO_WEBGPU ? null : setup ? 'none' : 'yes');
-          requests.length = 0;
-          await evaluate('window.left = true; location.reload()');
-          await until("!window.left && document.querySelector('[data-testid=drawn]')?.textContent === '#ff0000'", 'a frame after a reload');
-          assert.equal(loaded(webgl), setup ? 1 : 0);
-          assert.equal(loaded(webgpu), setup ? 0 : 1);
+          // One runtime for every browser, and WebGL 2's code only where it draws.
+          const loaded = (name) => requests.filter((r) => name.test(r)).length;
+          assert.equal(loaded(/\/nsh\.[^/]+\.wasm$/), 1);
+          assert.equal(loaded(GPU), 1, 'the views share one GPU module');
+          assert.equal(loaded(GPU_WEBGL), setup ? 1 : 0);
         }, setup);
       } finally {
         server.close();
@@ -227,10 +216,9 @@ for (const [how, setup] of [['WebGPU'], ['WebGL 2 without WebGPU', NO_WEBGPU], [
 
 for (const { reason, setup, download, missing } of [
   { reason: 'no WebGPU nor WebGL 2', missing: true, setup: NO_WEBGPU + NO_WEBGL },
-  { reason: 'a rejected device request', setup: `
-    window.deviceRequests = 0;
-    GPUAdapter.prototype.requestDevice = async () => { window.deviceRequests++; throw Error("device refused"); };` },
-  { reason: 'a failed GPU module download', download: true },
+  { reason: 'a rejected device request without WebGL 2', setup: NO_DEVICE + NO_WEBGL },
+  { reason: 'a failed GPU module download', download: GPU },
+  { reason: 'a failed WebGL 2 module download', download: GPU_WEBGL, setup: NO_WEBGPU },
 ]) {
   test(`GPU views report ${reason} once per renderer, even when a prop changes`, options, async () => {
     const server = await serve(site, download);
@@ -238,7 +226,8 @@ for (const { reason, setup, download, missing } of [
       await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, press, logs, requests }) => {
         const text = (id) => `document.querySelector('[data-testid=${id}]')?.textContent`;
         const failures = `${text('failures')}?.split(', ').sort()`;
-        const message = download ? 'Could not load the WebGPU module' : 'No GPU device is available';
+        const message = download ? `Could not load the ${download === GPU ? 'WebGPU' : 'WebGL 2'} module`
+          : 'No GPU device is available';
         const expected = [`fill: ${message}`, `settle: ${message}`];
         await until(`${failures}?.length >= 2`, 'an error from each renderer');
         assert.deepEqual(await evaluate(failures), expected);
@@ -265,7 +254,8 @@ for (const { reason, setup, download, missing } of [
           assert.equal(await evaluate("document.querySelector('canvas.nsh-gpu')"), null);
           assert.deepEqual(requests.filter((r) => GPU.test(r)), []);
         } else {
-          assert.equal(requests.filter((r) => GPU.test(r)).length, download ? 2 : 1);
+          assert.equal(requests.filter((r) => (download ?? GPU).test(r)).length, download ? 2 : 1);
+          if (!download) assert.deepEqual(requests.filter((r) => GPU_WEBGL.test(r)), []);
           if (!download) assert.equal(await evaluate('window.deviceRequests'), 1);
         }
       }, setup);

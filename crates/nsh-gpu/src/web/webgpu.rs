@@ -2,18 +2,24 @@
 
 use std::sync::Arc;
 
-use super::{Gpu, NO_WEBGPU, Runtime, Update};
+use super::{Backend, Gpu, NO_WEBGPU, Runtime, Surface, Update};
 
 /// What a view's frames are drawn into: its canvas.
-pub(super) struct Surface(wgpu::Surface<'static>);
+struct Canvas(wgpu::Surface<'static>);
 
-impl Surface {
-    pub(super) fn new(gpu: &Gpu, canvas: web_sys::HtmlCanvasElement) -> Result<Self, &'static str> {
+struct WebGpu;
+
+impl Backend for WebGpu {
+    fn surface(
+        &self,
+        gpu: &Gpu,
+        canvas: web_sys::HtmlCanvasElement,
+    ) -> Result<Box<dyn Surface>, &'static str> {
         match gpu
             .instance
             .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
         {
-            Ok(surface) => Ok(Surface(surface)),
+            Ok(surface) => Ok(Box::new(Canvas(surface))),
             Err(e) => {
                 log::warn!("GPU views: no WebGPU context on the canvas ({e})");
                 Err("Could not create a WebGPU context on the canvas")
@@ -21,8 +27,25 @@ impl Surface {
         }
     }
 
+    /// The browser validates it later, and its errors are logged.
+    fn checked(&self, _: &Gpu, draw: &mut dyn FnMut()) -> Result<(), wgpu::Error> {
+        draw();
+        Ok(())
+    }
+
+    /// The browser calls back when the GPU is done.
+    fn busy(&self, _: &Gpu) -> bool {
+        false
+    }
+
+    fn lost(&self) -> bool {
+        false
+    }
+}
+
+impl Surface for Canvas {
     /// Sizes the canvas; the format of its frames.
-    pub(super) fn configure(
+    fn configure(
         &self,
         gpu: &Gpu,
         (width, height): (u32, u32),
@@ -53,34 +76,18 @@ impl Surface {
     }
 
     /// The texture of the next frame.
-    pub(super) fn texture(&self, _: &Gpu, _: (u32, u32)) -> wgpu::CurrentSurfaceTexture {
+    fn texture(&self, _: &Gpu, _: (u32, u32)) -> wgpu::CurrentSurfaceTexture {
         self.0.get_current_texture()
     }
 
-    /// Runs `draw`, a frame of the renderer `generation`. The browser
-    /// validates it later, and its errors are logged.
-    pub(super) fn draw<T>(
-        &self,
-        _: &Gpu,
-        _: u64,
-        draw: impl FnOnce() -> T,
-    ) -> Result<T, wgpu::Error> {
-        Ok(draw())
+    /// The browser validates it later, and its errors are logged.
+    fn draw(&self, _: &Gpu, _: u64, draw: &mut dyn FnMut()) -> Result<(), wgpu::Error> {
+        draw();
+        Ok(())
     }
 
     /// The browser composites the canvas itself.
-    pub(super) fn presented(&self, _: &Gpu) {}
-}
-
-/// Runs a renderer's `prepare`. The browser validates it later, and its
-/// errors are logged.
-pub(super) fn checked<T>(_: &Gpu, draw: impl FnOnce() -> T) -> Result<T, wgpu::Error> {
-    Ok(draw())
-}
-
-/// The browser calls back when the GPU is done.
-pub(super) fn busy(_: &Gpu) -> bool {
-    false
+    fn presented(&self, _: &Gpu) {}
 }
 
 /// Opens the device: a high-performance adapter with all of its features
@@ -119,5 +126,6 @@ pub(super) async fn open() -> Result<Gpu, String> {
         adapter,
         device,
         queue,
+        backend: Box::new(WebGpu),
     })
 }

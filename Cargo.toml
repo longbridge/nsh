@@ -144,10 +144,8 @@ axum = { version = "0.8", default-features = false, features = ["http1", "matche
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 rustc-hash = "2.1"
 # Shaders (`nsh_core::shader`): the WGSL front end and validator wgpu uses, and
-# its GLSL ES writer for the web's WebGL 2. With its default features, which
-# are none: `wgpu-core` names them, and a web runtime that links it (GPU views
-# with WebGL 2) would otherwise build another naga, and nsh again on it.
-naga = { version = "30", features = ["wgsl-in"] }
+# its GLSL ES writer for the web's WebGL 2.
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }
 # The native backends' shader renderer (`nsh_engine::shader`), the version GPUI uses:
 # WGSL only, each OS's own GPU API (and GL where Vulkan may be missing).
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan", "gles"] }
