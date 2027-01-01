@@ -64,6 +64,8 @@ pub(crate) struct Editing<'a> {
     /// How tall a page is, in rows of a line's height (the layout moves
     /// by that height).
     pub(crate) page_rows: usize,
+    /// What the occurrence commands last selected from a caret's word.
+    pub(crate) word_occurrences: &'a mut Option<Selections>,
 }
 
 /// A command a key binding runs.
@@ -104,7 +106,8 @@ pub(crate) enum Command {
     /// Selects the next occurrence of the primary selection's text (its word
     /// when it is a caret).
     SelectNextOccurrence,
-    /// Selects every occurrence of the primary selection's text.
+    /// Selects every occurrence of the primary selection's text (its word
+    /// when it is a caret).
     SelectAllOccurrences,
     /// A new caret on the row above the primary one.
     AddCaretAbove,
@@ -828,6 +831,7 @@ impl Editing<'_> {
     }
 
     fn select_all_occurrences(&mut self) -> Outcome {
+        let words = self.finds_words();
         let primary = self.selections.primary();
         let Some(target) = self
             .word_at(primary)
@@ -840,12 +844,15 @@ impl Editing<'_> {
         let all: Vec<Selection> = text
             .match_indices(&needle)
             .map(|(i, _)| Selection::new(i, i + needle.len()))
+            .filter(|s| {
+                !words || movement::is_whole_run(self.buffer, s.range(), self.language.word_chars)
+            })
             .collect();
         let primary = all
             .iter()
             .position(|s| s.start() == target.start())
             .unwrap_or(0);
-        self.set_selections(all, primary)
+        self.set_occurrences(Selections::new(all, primary), words)
     }
 
     fn add_caret(&mut self, rows: isize) -> Outcome {
@@ -1593,6 +1600,7 @@ mod tests {
         selections: Selections,
         language: &'static LanguageConfig,
         options: EditOptions,
+        word_occurrences: Option<Selections>,
     }
 
     impl Test {
@@ -1625,6 +1633,7 @@ mod tests {
                     tab_size: 4,
                     ..EditOptions::default()
                 },
+                word_occurrences: None,
             }
         }
 
@@ -1637,6 +1646,7 @@ mod tests {
                 options: &self.options,
                 layout: &rows,
                 page_rows: 3,
+                word_occurrences: &mut self.word_occurrences,
             };
             f(&mut cx)
         }
@@ -2030,6 +2040,51 @@ mod tests {
         t.run(Command::SelectAllOccurrences);
         t.assert("«foo» bar «foo»");
         assert_eq!(t.selections.primary().start(), 8);
+    }
+
+    #[test]
+    fn occurrences_of_a_carets_word_are_whole_words() {
+        let mut t = Test::plain("ˇi if i");
+        t.run(Command::SelectAllOccurrences);
+        t.assert("«i» if «i»");
+
+        // One at a time too, once the word is selected.
+        let mut t = Test::plain("iˇd width id_ id");
+        t.run(Command::SelectNextOccurrence);
+        t.assert("«id» width id_ id");
+        t.run(Command::SelectNextOccurrence);
+        t.assert("«id» width id_ «id»");
+        assert_eq!(t.run(Command::SelectNextOccurrence), Outcome::Nothing);
+
+        let mut t = Test::plain("id width id_ iˇd");
+        t.run(Command::SelectPreviousOccurrence);
+        t.run(Command::SelectPreviousOccurrence);
+        t.assert("«id» width id_ «id»");
+
+        // And beside carets added on the rows below, which keep their x.
+        let mut t = Test::plain("iˇd\nid\nid\nwidth");
+        t.run(Command::AddCaretBelow);
+        t.run(Command::AddCaretBelow);
+        t.run(Command::SelectNextOccurrence);
+        t.assert("iˇd\niˇd\n«id»\nwidth");
+        t.run(Command::SelectNextOccurrence);
+        t.assert("«id»\niˇd\n«id»\nwidth");
+
+        // Punctuation between words, which starts where a word ends.
+        let mut t = Test::plain("a(ˇ) b(())");
+        t.run(Command::SelectAllOccurrences);
+        t.assert("a«()» b(())");
+    }
+
+    #[test]
+    fn occurrences_of_a_selected_text_are_found_inside_words() {
+        let mut t = Test::plain("«id» width");
+        t.run(Command::SelectNextOccurrence);
+        t.assert("«id» w«id»th");
+
+        let mut t = Test::plain("«id» width");
+        t.run(Command::SelectAllOccurrences);
+        t.assert("«id» w«id»th");
     }
 
     #[test]

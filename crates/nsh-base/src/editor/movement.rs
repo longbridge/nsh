@@ -240,6 +240,16 @@ pub(crate) fn word_range(buffer: &Buffer, offset: usize, word_chars: &str) -> Ra
     run_start(buffer, offset, class, word_chars)..run_end(buffer, offset, class, word_chars)
 }
 
+/// Whether `range`, which holds the text of a run [`word_range`] gave, is a
+/// whole run too: what is around it on its line is of another class.
+pub(crate) fn is_whole_run(buffer: &Buffer, range: Range<usize>, word_chars: &str) -> bool {
+    let Some(class) = class_at(buffer, range.start, word_chars) else {
+        return false;
+    };
+    class_before(buffer, range.start, word_chars).is_none_or(|(before, _)| before != class)
+        && run_end(buffer, range.start, class, word_chars) == range.end
+}
+
 /// The first non-whitespace offset of the line offset is on (its end when the line is blank).
 pub(crate) fn first_non_blank(buffer: &Buffer, line: usize) -> usize {
     let start = buffer.line_start(line);

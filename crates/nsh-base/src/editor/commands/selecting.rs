@@ -1,20 +1,55 @@
 //! Commands that only select: another occurrence of the selected text,
 //! and a selection split into its lines.
 
-use super::{super::types::Selection, Editing, Outcome};
+use super::{
+    super::{
+        movement,
+        types::{Selection, Selections},
+    },
+    Editing, Outcome,
+};
 
 impl Editing<'_> {
+    /// Whether an occurrence has to be a whole word: of a caret's word, and
+    /// of the words the occurrence commands selected from one. Any other
+    /// selection is a text, which words can hold.
+    pub(super) fn finds_words(&self) -> bool {
+        let primary = self.selections.primary();
+        primary.is_empty()
+            || (self.word_occurrences.as_ref() == Some(&*self.selections)
+                && movement::is_whole_run(self.buffer, primary.range(), self.language.word_chars))
+    }
+
+    /// Selects the occurrences `selections`, remembered when they are
+    /// `words`.
+    pub(super) fn set_occurrences(&mut self, selections: Selections, words: bool) -> Outcome {
+        let outcome = self.replace_selections(selections);
+        if words {
+            *self.word_occurrences = Some(self.selections.clone());
+        }
+        outcome
+    }
+
     /// Adds the next or previous occurrence as the primary selection,
     /// wrapping at the ends of the text. A caret selects its word first.
     pub(super) fn select_occurrence(&mut self, forward: bool) -> Outcome {
+        let words = self.finds_words();
         let primary = self.selections.primary();
         if primary.is_empty() {
             let Some(word) = self.word_at(primary) else {
                 return Outcome::Nothing;
             };
-            let mut all = self.selections.all().to_vec();
-            all[self.selections.primary_index()] = word;
-            return self.set_selections(all, self.selections.primary_index());
+            // Without the goals, which `run` clears after the command: the
+            // selections remembered are those the next one finds.
+            let mut all: Vec<Selection> = self
+                .selections
+                .all()
+                .iter()
+                .map(|s| Selection::new(s.anchor, s.head))
+                .collect();
+            let index = self.selections.primary_index();
+            all[index] = word;
+            return self.set_occurrences(Selections::new(all, index), words);
         }
         let text = self.buffer.text();
         let needle = &text[primary.range()];
@@ -35,18 +70,22 @@ impl Editing<'_> {
                 (start, &text[start..end])
             })
             .filter(|(_, gap)| gap.len() >= needle.len());
+        let fits = |at: &usize| {
+            let range = *at..*at + needle.len();
+            !words || movement::is_whole_run(self.buffer, range, self.language.word_chars)
+        };
         let found = if forward {
-            gaps.find_map(|(at, gap)| Some(at + gap.find(needle)?))
+            gaps.find_map(|(at, gap)| gap.match_indices(needle).map(|(i, _)| at + i).find(fits))
         } else {
             gaps.rev()
-                .find_map(|(at, gap)| Some(at + gap.rfind(needle)?))
+                .find_map(|(at, gap)| gap.rmatch_indices(needle).map(|(i, _)| at + i).find(fits))
         };
         let Some(found) = found else {
             return Outcome::Nothing;
         };
         let mut selections = self.selections.clone();
         selections.push(Selection::new(found, found + needle.len()));
-        self.replace_selections(selections)
+        self.set_occurrences(selections, words)
     }
 
     /// Each selection over several lines becomes one selection per line,

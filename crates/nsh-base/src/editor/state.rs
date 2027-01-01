@@ -301,6 +301,8 @@ impl Composing {
 pub(crate) struct State {
     pub(crate) buffer: Buffer,
     pub(crate) selections: Selections,
+    /// [`Editing::word_occurrences`].
+    word_occurrences: Option<Selections>,
     pub(crate) display: DisplayMap,
     pub(crate) highlighter: Option<Highlighter>,
     /// What highlights the language: the built-in highlighter, or the
@@ -431,6 +433,7 @@ impl State {
         State {
             buffer,
             selections: Selections::default(),
+            word_occurrences: None,
             display,
             // Made here where it needs nothing loaded first (its first job
             // loads the syntaxes); on the web once they come from the page
@@ -606,6 +609,7 @@ impl State {
             options: &self.options,
             layout: &layout,
             page_rows,
+            word_occurrences: &mut self.word_occurrences,
         };
         f(&mut editing)
     }
