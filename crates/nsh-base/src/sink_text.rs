@@ -371,7 +371,7 @@ pub(crate) fn common_prefix(a: &str, b: &str) -> usize {
 
 /// The length in bytes of the common end of `a` and `b`, on a character
 /// boundary.
-fn common_suffix(a: &str, b: &str) -> usize {
+pub(crate) fn common_suffix(a: &str, b: &str) -> usize {
     a.chars()
         .rev()
         .zip(b.chars().rev())

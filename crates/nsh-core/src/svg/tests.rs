@@ -3615,6 +3615,55 @@ fn svg_text_of_nested_resources_by_class_is_counted_once() {
 }
 
 #[test]
+fn svg_rules_for_what_a_pattern_draws_are_not_counted_for_all() {
+    let path = |class: &str| format!(r#"<path class="{class}" d="M0 0h9"/>"#);
+    let marker = |id: &str, body: String| format!(r#"<marker id="{id}">{body}</marker>"#);
+    let sheet = "<style>.l{marker-end:url(#m)}.h{marker-end:url(#n)}</style>";
+    let count = |head: String, hatch: String, lines: String| {
+        let head = marker("m", head);
+        let text = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg">{sheet}{head}{}<pattern id="p">{hatch}</pattern>{lines}<rect width="9" height="9" fill="url(#p)"/></svg>"##,
+            marker("n", r#"<path d="M0 0h1"/>"#.repeat(300)),
+        );
+        let runs = exact::RUNS.get();
+        let result = check_text(&xml(&text).unwrap(), None, false);
+        (result, exact::RUNS.get() - runs)
+    };
+    let head = || r#"<path d="M0 0h1"/>"#.to_string();
+    let lines = || path("l").repeat(4000);
+    let hatch = || path("h").repeat(200);
+    assert_eq!(count(head(), hatch(), lines()), (Ok(false), 0));
+    // Each line has an arrow head then, and that has the other marker.
+    assert!(count(path("h"), hatch(), lines()).0.is_err());
+    let around = format!(r#"<g class="h">{}</g>"#, head());
+    assert!(count(around, hatch(), lines()).0.is_err());
+    // So has each line here.
+    assert!(count(head(), hatch(), path("h").repeat(4000)).0.is_err());
+    // Also if only one selector of the rule is for what a resource draws.
+    for selectors in [".g .h,.k", ".g&gt;.h,.k", ".k,.g .h"] {
+        let sheet =
+            format!("<style>{selectors}{{marker-end:url(#n)}}.l{{marker-end:url(#m)}}</style>");
+        let text = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">{sheet}{}{}{}<g class="g">{}</g></svg>"#,
+            marker("m", path("k")),
+            marker("n", r#"<path d="M0 0h1"/>"#.repeat(300)),
+            path("l"),
+            path("h").repeat(4000),
+        );
+        let result = check_text(&xml(&text).unwrap(), None, false);
+        assert!(result.is_err(), "{selectors}");
+    }
+    // What is around the markers is inherited by the arrow heads.
+    let wrapped = format!(r#"<g class="h">{}</g>"#, marker("m", head()));
+    let text = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg">{sheet}{wrapped}{}{}</svg>"##,
+        marker("n", r#"<path d="M0 0h1"/>"#.repeat(300)),
+        lines()
+    );
+    assert!(check_text(&xml(&text).unwrap(), None, false).is_err());
+}
+
+#[test]
 fn svg_safety_text_that_paints_a_long_text_is_counted() {
     // The text that is measured by its lines still has what its patterns lay out.
     let spans = |count: usize| "<tspan>ww</tspan>".repeat(count);
@@ -3787,7 +3836,7 @@ fn svg_text_of_tiny_documents_is_not_walked() {
             let tiny = is_tiny(&doc);
             seen[usize::from(tiny)] += 1;
             if tiny {
-                let walked = walk_text(&doc, &sheets, references, None);
+                let walked = walk_text(&doc, &sheets, references, false);
                 assert!(matches!(walked, Ok(false)), "{deep} {inner} {wide}");
             }
         }
@@ -4112,4 +4161,108 @@ fn svg_context_paints_by_rules_are_only_counted_where_they_may_be_large() {
     );
     let (is_taken, runs) = ran(".h{marker-start:url(#d)}", "class='h'", "", &many, painted);
     assert_eq!((is_taken, runs), (false, 1));
+}
+
+/// Shapes with a pattern may be many beside many arrows. Only where a shape may have both
+/// is the document counted exactly.
+#[test]
+fn svg_context_paints_beside_many_patterns_are_not_counted_exactly() {
+    let ran = |rules: &str, body: &str| {
+        let hatch = "<path d='M0 0h9'/>".repeat(20);
+        let doc = format!(
+            "<svg xmlns='{SVG_NS}' width='32' height='32'><style>.l{{marker-end:url(#m)}}.h{{fill:url(#p)}}{rules}</style><pattern id='p' width='9' height='9' patternUnits='userSpaceOnUse'>{hatch}</pattern><marker id='d'><path d='M0 0h1' fill='context-fill'/></marker>{body}</svg>"
+        );
+        guarded(doc.as_bytes(), |checked, _| {
+            let before = exact::RUNS.get();
+            check_text(&checked.doc, checked.css.as_ref(), checked.nesting.context)?;
+            Ok(exact::RUNS.get() - before)
+        })
+    };
+    let marker = |part: &str| {
+        format!("<marker id='m'><path d='M0 0L4 2L0 4z' fill='context-stroke'/>{part}</marker>")
+    };
+    let many = |attributes: &str| format!("<path {attributes} d='M1 1h9'/>").repeat(4000);
+    let head = marker("");
+    let (line, arrow) = (many("class='l'"), many("marker-end='url(#m)'"));
+    let (hatch, filled) = (many("class='h'"), many("fill='url(#p)'"));
+    let group = |attributes: &str, body: &str| format!("<g {attributes}>{body}</g>");
+    for body in [
+        format!("{line}{hatch}"),
+        format!("{line}{filled}"),
+        format!("{arrow}{hatch}"),
+        format!("{arrow}{filled}"),
+        format!("{line}{}", many("style='fill:url(#p)'")),
+        format!("{arrow}{}", group("class='h'", &many(""))),
+        format!("{}{filled}", group("class='l'", &many(""))),
+        format!("{}{hatch}", group("marker-end='url(#m)'", &many(""))),
+        // The paint is not around what is copied.
+        format!(
+            "{line}{hatch}<defs class='h'><path id='g' class='l' d='M1 1h9'/></defs><use href='#g'/>"
+        ),
+        // These name no pattern.
+        format!("{line}{}", many("class='l' fill='url(#none)'")),
+    ] {
+        let doc = format!("{head}{body}");
+        assert_eq!(ran("", &doc), Ok(0), "{}", &body[..60]);
+    }
+    let all = format!("{line}{hatch}");
+    for (rules, more) in [
+        ("", "<path class='l h' d='M1 1h9'/>".to_owned()),
+        ("", "<path class='l' fill='url(#p)' d='M1 1h9'/>".to_owned()),
+        (
+            "",
+            "<path class='h' marker-mid='url(#d)' d='M1 1h9'/>".to_owned(),
+        ),
+        (
+            "",
+            "<path fill='url(#p)' marker-end='url(#m)' d='M1 1h9'/>".to_owned(),
+        ),
+        (
+            "",
+            "<path style='marker:url(#m);fill:url(#p)' d='M1 1h9'/>".to_owned(),
+        ),
+        ("", group("class='h'", "<path class='l' d='M1 1h9'/>")),
+        // Which of them is the class is not looked at.
+        (
+            "",
+            "<path class='h' x:class='y' marker-end='url(#m)' d='M1 1h9' xmlns:x='x'/>".to_owned(),
+        ),
+        // A rule looks at what is around an element where it is written.
+        (
+            ".k path{marker-end:url(#m)}",
+            "<defs class='k'><g id='g'><path fill='url(#p)' d='M1 1h9'/></g></defs><use href='#g'/>"
+                .to_owned(),
+        ),
+        ("", group("class='l'", "<path fill='url(#p)' d='M1 1h9'/>")),
+        ("", group("fill='url(#p)'", "<path class='l' d='M1 1h9'/>")),
+        (
+            ".k path{fill:url(#p)}",
+            group("class='k'", "<path class='l' d='M1 1h9'/>"),
+        ),
+        (
+            "",
+            group(
+                "fill='url(#p)'",
+                "<path fill='inherit' class='l' d='M1 1h9'/>",
+            ),
+        ),
+        (
+            "",
+            "<defs><path id='g' d='M1 1h9'/></defs><use href='#g' class='h'/>".to_owned(),
+        ),
+        (
+            "",
+            "<defs><path id='g' class='l' d='M1 1h9'/></defs><use href='#g' fill='url(#p)'/>"
+                .to_owned(),
+        ),
+    ] {
+        let doc = format!("{head}{all}{more}");
+        assert_eq!(ran(rules, &doc), Ok(1), "{rules} {more}");
+    }
+    // What is around a marker is not drawn, but the shapes in it inherit that.
+    let part = marker("<path d='M0 0h1' marker-end='url(#d)'/>");
+    for around in ["class='h'", "fill='url(#p)'", "style='fill:url(#p)'"] {
+        let doc = format!("<defs {around}>{part}</defs>{all}");
+        assert_eq!(ran("", &doc), Ok(1), "{around}");
+    }
 }

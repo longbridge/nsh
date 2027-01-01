@@ -606,7 +606,10 @@ impl DevSession {
                         script
                     }
                 };
-                let built = build::hot_built(&hot, code, source_map, start.elapsed());
+                let built = match build::hot_built(&hot, code, source_map, start.elapsed()) {
+                    Ok(built) => built,
+                    Err(err) => return self.failed(err),
+                };
                 // The compiled `<WebView>` passes the tag `webview` to
                 // `element` (`nsh_bundler::NativeUse::web_view`).
                 self.note_web_view(built.code.contains("webview"));
@@ -725,8 +728,7 @@ impl DevSession {
         let kept = || {
             // The build has already read the manifest; this only keeps the
             // host's earlier webview decision in step with it when it can.
-            crate::package::read_config(&self.entry)
-                .is_ok_and(|c| c.features.iter().any(|f| f == "webview"))
+            crate::package::read_config(&self.entry).is_ok_and(|c| c.features.keeps("webview"))
         };
         crate::rust_app::set_dev_bundle_web_view(bundle || kept());
     }

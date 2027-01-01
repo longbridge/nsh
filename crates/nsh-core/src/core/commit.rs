@@ -30,6 +30,7 @@ impl<M: TextEngine> Core<M> {
         // The hosts the children left have rendered: an entry left (a host
         // that made no element for the child) must not spare a later one.
         self.components.left_each.clear();
+        self.components.child_waits = false;
         if let Some(batch) = &batch {
             self.work.commits += 1;
             self.work.mount_items += batch.items.len() as u64;
@@ -60,7 +61,7 @@ impl<M: TextEngine> Core<M> {
             self.release_parted();
         }
         self.measure_cache.commit_seq += 1;
-        self.attachments_fitted.clear();
+        self.forget_fitted();
         self.flush_detached_all();
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).
@@ -743,6 +744,7 @@ impl<M: TextEngine> Core<M> {
             // (`Access::media_url`), as an `<Image>` does.
             if let Command::Desktop(desktop) = &mut command {
                 self.check_menu_icons(desktop);
+                self.give_quit_shortcut(desktop);
                 if id == crate::ROOT_ID {
                     self.remember_app_menu(desktop);
                 }

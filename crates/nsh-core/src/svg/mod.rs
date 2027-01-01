@@ -616,24 +616,26 @@ fn check_references<'a, 'input>(
         Some(true) if sheets.styles.is_empty() && is_tiny(doc) => return Ok(false),
         _ => {}
     }
-    let copied = context.then(|| references.most_stops().div_ceil(exact::STOPS));
-    walk_text(doc, sheets, references, copied)
+    walk_text(doc, sheets, references, context)
 }
 
-/// Goes through what is drawn, with each reference to it. `copied` is how many elements
-/// take as much as a copy of a gradient, if elements may have copies of the paints around
-/// them.
+/// Goes through what is drawn, with each reference to it. `context` says that elements may
+/// have copies of the paints around them.
 fn walk_text<'a, 'input>(
     doc: &'a roxmltree::Document<'input>,
     sheets: &matching::Sheets<'a, 'input>,
     mut references: References<'a, 'input>,
-    copied: Option<u32>,
+    context: bool,
 ) -> Result<bool, Error> {
-    let count_exactly = || match copied {
-        Some(gradient) => exact::check_context(doc, gradient),
-        None => exact::check_text(doc),
+    let count_exactly = |scan: TextScan<'_, '_>| {
+        let gradient = context.then(|| scan.references.gradient_copy());
+        drop(scan);
+        match gradient {
+            Some(gradient) => exact::check_context(doc, gradient),
+            None => exact::check_text(doc),
+        }
     };
-    references.has_context = copied.is_some();
+    references.has_context = context;
     let mut scan = TextScan::of(references);
     scan.has_styles = !sheets.styles.is_empty();
     scan.style = sheets
@@ -645,13 +647,10 @@ fn walk_text<'a, 'input>(
     if references.resources.is_empty() {
         scan.total = scan.document(doc)?;
         let layout = u64::from(scan.total.layout);
-        if layout <= MAX_LAYOUT
-            && copied.is_none_or(|it| scan.has_few_copies(sheets, Styled::Nothing, it))
-        {
+        if layout <= MAX_LAYOUT && (!context || scan.has_few_copies(sheets, Styled::Nothing)) {
             return Ok(layout > 0);
         }
-        drop(scan);
-        return count_exactly();
+        return count_exactly(scan);
     }
     let styled = if sheets.styles.is_empty() {
         Styled::Nothing
@@ -660,13 +659,11 @@ fn walk_text<'a, 'input>(
     };
     if !matches!(styled, Styled::Unknown)
         && let Some(result) = scan.bound(doc, sheets, styled)
-        && (result.is_err()
-            || copied.is_none_or(|gradient| scan.has_few_copies(sheets, styled, gradient)))
+        && (result.is_err() || !context || scan.has_few_copies(sheets, styled))
     {
         return result;
     }
-    drop(scan);
-    count_exactly()
+    count_exactly(scan)
 }
 
 /// Whether `doc` has no more nodes, and none nested deeper, than [`check_text`]
@@ -747,27 +744,20 @@ struct MarkerTarget {
 /// Whether an element `tag` without content is drawn where it is, and refers to
 /// nothing by an `href`: a shape, or what is unknown.
 fn is_leaf(tag: &str) -> bool {
-    !matches!(
-        tag.as_bytes(),
-        b"defs"
-            | b"clipPath"
-            | b"mask"
-            | b"pattern"
-            | b"marker"
-            | b"linearGradient"
-            | b"radialGradient"
-            | b"filter"
-            | b"style"
-            | b"title"
-            | b"desc"
-            | b"metadata"
-            | b"script"
-            | b"symbol"
-            | b"text"
-            | b"tref"
-            | b"use"
-            | b"feImage"
-    )
+    // The first byte leaves none or a few to compare with, which takes less for a shape.
+    match tag.as_bytes().first() {
+        Some(b'c') => tag != "clipPath",
+        Some(b'd') => !matches!(tag, "defs" | "desc"),
+        Some(b'f') => !matches!(tag, "filter" | "feImage"),
+        Some(b'l') => tag != "linearGradient",
+        Some(b'm') => !matches!(tag, "mask" | "marker" | "metadata"),
+        Some(b'p') => tag != "pattern",
+        Some(b'r') => tag != "radialGradient",
+        Some(b's') => !matches!(tag, "style" | "script" | "symbol"),
+        Some(b't') => !matches!(tag, "title" | "text" | "tref"),
+        Some(b'u') => tag != "use",
+        _ => true,
+    }
 }
 
 impl Expansion {
@@ -970,6 +960,15 @@ impl Drawn {
             elements: self.elements.max(other.elements),
             paints: self.paints.max(other.paints),
             markers: self.markers.max(other.markers),
+        }
+    }
+
+    /// The least of each, where both are bounds.
+    fn least(self, other: Self) -> Self {
+        Self {
+            elements: self.elements.min(other.elements),
+            paints: self.paints.min(other.paints),
+            markers: self.markers.min(other.markers),
         }
     }
 
@@ -1252,22 +1251,17 @@ impl<'a, 'input> TextScan<'a, 'input> {
 
     /// Whether the copies that usvg makes of fills and strokes, for the elements that have
     /// one as `context-fill` or `context-stroke`, are so few that a document may have as
-    /// many elements, if all elements that [`Self::bound`] counted have one. A copy of a
-    /// gradient takes as much as `gradient` elements. `false` if that is not known.
-    fn has_few_copies(
-        &mut self,
-        sheets: &matching::Sheets<'a, 'input>,
-        styled: Styled,
-        gradient: u32,
-    ) -> bool {
+    /// many elements, if all elements that [`Self::bound`] counted have one. `false` if that
+    /// is not known.
+    fn has_few_copies(&mut self, sheets: &matching::Sheets<'a, 'input>, styled: Styled) -> bool {
         let mut rounds = self.references.rounds(Told::Guess);
         if rounds != Rounds::NONE {
-            if self.are_copies_few(sheets, styled, gradient, rounds, false) {
+            if self.are_copies_few(sheets, styled, rounds, false) {
                 return true;
             }
             rounds = self.references.rounds(Told::Each);
         }
-        self.are_copies_few(sheets, styled, gradient, rounds, true)
+        self.are_copies_few(sheets, styled, rounds, true)
     }
 
     /// [`Self::has_few_copies`] if a document takes so many `rounds` more. What each rule is
@@ -1276,7 +1270,6 @@ impl<'a, 'input> TextScan<'a, 'input> {
         &mut self,
         sheets: &matching::Sheets<'a, 'input>,
         styled: Styled,
-        gradient: u32,
         rounds: Rounds,
         may_match: bool,
     ) -> bool {
@@ -1286,12 +1279,13 @@ impl<'a, 'input> TextScan<'a, 'input> {
         };
         let (total, added) = (self.total, self.added);
         let most = |own: u64, more: u64| own.saturating_mul(rounds.all).saturating_add(more);
-        // In a small drawing each element may have a copy of all that is made.
+        // In a small drawing each element may have a copy of all that is made, and of all
+        // that is written.
         let chars = most(self.made.1.max(total.chars.into()), added.chars);
         let all = (u64::from(total.again).saturating_add(added.again))
             .saturating_add(added.layouts)
             .saturating_add(chars.saturating_mul(exact::CHAR_ELEMENTS))
-            .saturating_add(u64::from(gradient) + 1)
+            .saturating_add(self.references.nodes() as u64)
             .saturating_mul(rounds.all);
         let each = match chars == 0 && added.layouts == 0 {
             true => 2,
@@ -1302,6 +1296,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if is_known && all.saturating_mul(of) <= layers::MAX_VISITS.into() {
             return true;
         }
+        let gradient = self.references.gradient_copy();
         // What rules may name for what a resource draws, and how many levels of it.
         let (mut loads, levels) = match count {
             0 => Default::default(),
@@ -1405,7 +1400,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
         // What each rule is for tells more, and takes less than to count exactly.
         (self.added, _) = self.matched(&total, rules, sheets, rounds);
-        self.are_copies_few(sheets, styled, gradient, rounds, true)
+        self.are_copies_few(sheets, styled, rounds, true)
     }
 
     /// Whether what is in a cycle of one resource may be counted by this walk. It is
@@ -1444,7 +1439,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
         rounds: Rounds,
     ) -> (Added, bool) {
         self.is_matched = true;
-        let (names, nested) = self.references.reach(rules, sheets, total.nodes);
+        let has_copies = !sheets.uses.is_empty() || self.references.has_images;
+        // Then what has no class, and is in nothing that has one, draws nothing by a rule.
+        let by_class = !has_copies && rules.are_few() && rules.are_for_classes();
+        let (names, nested, is_inside) = self.references.reach(rules, sheets, total.nodes);
         let is_own = names.iter().any(|name| name.reach == Reach::Resource);
         // The most elements that have one of these in what holds no resource: the
         // document, or a resource that draws each once.
@@ -1455,7 +1453,6 @@ impl<'a, 'input> TextScan<'a, 'input> {
             *few = few.saturating_add(name.matched.elements.into());
         }
         let few = few.into_iter().max().unwrap_or_default();
-        let has_copies = !sheets.uses.is_empty() || self.references.has_images;
         let few_inside = if has_copies { u64::MAX } else { few };
         // The most that rules for what resources draw name, and what those for
         // others add, by kind.
@@ -1472,6 +1469,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         };
         let all = Drawn::default().with(all, rounds.all);
         let mut last = (u32::MAX, Load::default(), false);
+        // How much is looked at for classes: an arrow head has a few nodes.
+        let mut left = 1024;
         // A rule, and what its filters add up to: a value can name several.
         let mut filters = (u32::MAX, Load::default());
         for name in names.iter().filter(|name| name.reach >= Reach::Outside) {
@@ -1482,8 +1481,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
             let index = name.resource as usize;
             let kind = self.references.resources[index].kind;
             if last.0 != name.resource {
-                let (load, may_have_text) =
+                let (mut load, may_have_text) =
                     self.load(index, kind, is_own, Some(few_inside), rounds);
+                if nested > 0 && by_class && self.draws_no_class(index, &mut left) {
+                    load.draws = Drawn::default();
+                }
                 last = (name.resource, load, may_have_text);
             }
             let (_, load, may_have_text) = last;
@@ -1526,6 +1528,15 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
         self.reached = Some(Box::new((loads, nested)));
         let mut drawn = self.drawn(total, None, rounds);
+        if is_inside && !has_copies {
+            // The shapes are those that no resource draws.
+            let inside = Expansion {
+                again: total.again.saturating_sub(total.shapes),
+                chars: total.chars,
+                ..Expansion::default()
+            };
+            drawn = drawn.least(self.drawn(&inside, None, rounds));
+        }
         if total.again == total.nodes {
             drawn.elements = drawn.elements.min(few);
         }
@@ -1536,6 +1547,18 @@ impl<'a, 'input> TextScan<'a, 'input> {
         added = Self::spread(next, added, &loads, nested - 1, limit);
         added = Self::spread(draws, added, &loads, nested, limit);
         (added, has_text)
+    }
+
+    /// Whether all that the resource at `index` draws is written in it, and no class is
+    /// there or around it. It is known already. One that draws more elements than an arrow
+    /// head may have a class.
+    fn draws_no_class(&mut self, index: usize, left: &mut usize) -> bool {
+        let body = self.resource_body(index, 0);
+        // It holds no other resource: that counts as an element too.
+        body.is_ok_and(|body| {
+            body.nodes <= 64 && u64::from(body.again) == u64::from(body.nodes) + 1
+        }) && self.references.linked(index).is_none()
+            && self.references.has_no_class(index, left)
     }
 
     /// Adds what the `drawn` may have of `loads`, and what those draw, for so
@@ -1882,7 +1905,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
         let repeats = !self.visiting.is_empty();
         let element = self.references.leaf(node, tag, repeats);
-        if !element.values.range().is_empty() {
+        let values = element.values.range();
+        if !values.is_empty() {
+            if self.references.says_more(node.id(), values.len()) {
+                self.references.add_linked(element, Some(node.id()));
+            }
             let mut own = Expansion::of(element.vertices);
             let target = own.marker_target();
             self.add_values(&mut own, element, target, depth)?;
@@ -1909,7 +1936,21 @@ impl<'a, 'input> TextScan<'a, 'input> {
             made: 1,
             ..Expansion::default()
         };
-        self.add_text(&mut out, node, depth + 1)?;
+        let first = node.first_child();
+        match first.filter(|it| it.next_sibling().is_none()) {
+            // As `add_text` has it, for most texts.
+            Some(only) if !only.is_text() => {
+                out.add(self.expand(only, true, false, depth + 1)?)?;
+            }
+            Some(only) if depth < MAX_DEPTH => {
+                self.step()?;
+                (out.chars, out.layout) = (count_chars(only), 1);
+                if out.chars as usize > MAX_TEXT_CHARS {
+                    return Err(Error::TooMuchText);
+                }
+            }
+            _ => self.add_text(&mut out, node, depth + 1)?,
+        }
         let mut layout = u64::from(out.layout) * u64::from(out.chars);
         if layout > MAX_LAYOUT {
             // That is without what the paints of its parts lay out, which `out` has, with
@@ -2115,6 +2156,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
     ) -> Result<(), Error> {
         if element.values.range().is_empty() {
             return Ok(());
+        }
+        if self.references.has_context {
+            self.references.add_linked(element, None);
         }
         let target = target.unwrap_or_else(|| out.marker_target());
         self.add_values(out, element, target, depth)

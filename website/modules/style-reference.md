@@ -433,7 +433,8 @@ pointer's appearance. Set [`canDrop`](../elements/drag-and-drop.md#candrop) to d
 
 The web, Linux and Android use their own shapes for these keywords. macOS and GPUI have context menu, copy
 and shortcut cursors. Windows adds a small menu (`context-menu`), shortcut arrow (`alias`) or plus sign
-(`copy`) to your pointer. It shows the plain arrow for `cell`.
+(`copy`) to your pointer. For `cell` it shows a thick white plus with a black outline. The center of the plus
+points to the cell.
 
 ### System controls
 
