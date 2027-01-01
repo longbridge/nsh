@@ -11323,11 +11323,11 @@ mod selection_layer_tests {
         ResolvedTextStyle, Size, TextBackground, TextEngine, ViewKind, ViewStyle,
     };
     use nsh_engine::Environment;
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
-        CGBitmapContextGetHeight, CGBitmapContextGetWidth, CGColorSpace, CGImageAlphaInfo,
-        CGImageByteOrderInfo, CGPath, kCGColorSpaceSRGB,
+        CGBitmapContextGetHeight, CGBitmapContextGetWidth, CGColorSpace, CGContext,
+        CGImageAlphaInfo, CGImageByteOrderInfo, CGPath, kCGColorSpaceSRGB,
     };
     use objc2_quartz_core::CALayer;
 
