@@ -823,10 +823,10 @@ with that code ([Split bundles](./web.md#split-bundles)). A Rust app's root (`"r
 in the same parts: a component it makes only by name (`ComponentElement::by_name`) is downloaded the first time it is
 made, and the rest is in `nsh.wasm` ([Rust apps](./web.md#rust-apps)).
 
-A Rust app's packages for the other platforms link only the components its code uses too, and run the rest of the
-function, when the function is split and only calls its registry's methods, each in a statement of its own. One that
-gives the registry to a helper function keeps its whole set. So does a TSX app's native runner, a Rust app's when one of
-its crates turns on the platform crate's feature `js` or `nshs` to show TSX screens, and every app while you develop it.
+A Rust app's packages for the other platforms leave out the components registered in statements of their own that its
+code does not use, and run the rest of the function. A function that gives the registry to a helper function, or reads
+it, keeps its whole set. So does a TSX app's native runner, and a Rust app's when one of its crates turns on the platform
+crate's feature `js` or `nshs` to show TSX screens.
 
 For the web, the split is checked on the machine that builds the app: when `nsh` describes the app, it makes the set
 both ways, from the function as written and from its parts, and links the set whole if they register anything

@@ -702,10 +702,10 @@ impl RustApp {
     /// show TSX screens, which import them by name, nor when Cargo cannot
     /// say.
     ///
-    /// The answer is kept (`<ws>/.built/<dir>-tsx`) with a fingerprint of
-    /// all it depends on, so packaging the same app again asks Cargo
-    /// nothing.
-    fn leaves_components_out(
+    /// The answer is kept, one per target (`<ws>/.built/<dir>-tsx…`), with
+    /// a fingerprint of all it depends on, so packaging the same app again
+    /// asks Cargo nothing.
+    pub(super) fn leaves_components_out(
         &self,
         dir: &str,
         args: &[impl AsRef<std::ffi::OsStr>],
@@ -716,7 +716,11 @@ impl RustApp {
         }
         let package = self.bin(dir);
         let cmd = self.runner_tree_command(&package, args, triple);
-        let record = self.workspace.join(".built").join(format!("{dir}-tsx"));
+        let target = triple.map(|t| format!("-{t}")).unwrap_or_default();
+        let record = self
+            .workspace
+            .join(".built")
+            .join(format!("{dir}-tsx{target}"));
         let answer = |tsx: bool| {
             let once = BuiltOnce::of(&self.workspace, &package, &cmd)?;
             Some(format!("{} {tsx}", once.fingerprint))
@@ -914,7 +918,10 @@ impl RustApp {
                 Vec::new()
             };
             let mut trimmed: Vec<&str> = trimmed.iter().map(String::as_str).collect();
-            if !dev && rust && self.leaves_components_out("rust-android", &trimmed, Some(triple)) {
+            if rust
+                && android_lib_profile(dev, development).is_some()
+                && self.leaves_components_out("rust-android", &trimmed, Some(triple))
+            {
                 trimmed.extend(["--features", APP_PARTS_FEATURE]);
             }
             let features: &[&str] = if dev && !rust {

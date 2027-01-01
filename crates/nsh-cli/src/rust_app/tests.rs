@@ -4198,7 +4198,7 @@ fn a_release_runner_s_sets_link_no_component_they_leave_out() {
 }
 
 #[test]
-fn a_set_function_that_only_calls_the_registry_is_told_from_one_that_may_read_it() {
+fn a_set_function_that_only_registers_is_told_from_one_that_may_read_the_registry() {
     let function = |body: &str| {
         format!(
             "use nsh_core::element::native_module;\nfn other(registry: u8) {{ drop(registry) }}\n\
@@ -4211,24 +4211,113 @@ fn a_set_function_that_only_calls_the_registry_is_told_from_one_that_may_read_it
         "use crate::Button; registry.register::<Button>(); log::info!(\"registry\"); registry.setup(|| { install(); });",
         "// gives registry to nobody\n#[cfg(windows)]\nregistry.module::<Tray>();",
         "if beta() { registry.register::<Button>(); }",
+        "registry.class::<Map<fn(u8) -> u8, Vec<u8>>>().native_values(&[\"A\"]);",
         "",
     ] {
-        assert!(super::only_calls_registry(&function(body)), "{body}");
+        assert!(super::only_registers_in(&function(body)), "{body}");
     }
     for body in [
         "add(registry);",
         "let n = registry.specs().len();",
         "if registry.specs().is_empty() { return; }",
         "let r = registry; r.register::<Button>();",
+        "registry.specs().iter().for_each(|s| catalog::add(s.name));",
+        "registry.register::<Button>().specs().iter().for_each(add);",
+        "let n = { registry.specs().len() };",
+        "let r = { registry.register::<Button>() };",
+        "registry.add_all();",
         "registry.setup({ assert!(format!(\"{registry:?}\").contains(\"Badge\")); || {} });",
         "registry.setup(move || keep(registry.specs()));",
     ] {
-        assert!(!super::only_calls_registry(&function(body)), "{body}");
+        assert!(!super::only_registers_in(&function(body)), "{body}");
     }
     // None at the root, or in a form not read.
     for code in ["", "mod ui;", "#[native_module(\"a\")]\nui!(native);"] {
-        assert!(!super::only_calls_registry(code), "{code}");
+        assert!(!super::only_registers_in(code), "{code}");
     }
+    // A second function, which `#[cfg]` may choose.
+    let both = function("registry.register::<Button>();") + &function("add(registry);");
+    assert!(!super::only_registers_in(&both));
+}
+
+/// [`super::REGISTERS`] are the methods `#[native_module]` splits at.
+#[test]
+fn the_registry_s_methods_are_those_the_macro_splits_at() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nsh-macros/src/native_module.rs");
+    let source = std::fs::read_to_string(file).unwrap();
+    let list = source.split_once("const CHAIN: &[&str] = &[").unwrap().1;
+    let list = list.split_once("];").unwrap().0;
+    let names: Vec<&str> = list
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
+        .collect();
+    assert_eq!(names, super::REGISTERS);
+}
+
+#[test]
+fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-tsx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let app = app(&dir, &[("app-native", dir.join("native"))], None);
+    let write = |file: &str, text: &str| {
+        let file = app.workspace.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    std::fs::create_dir_all(dir.join("native/src")).unwrap();
+    std::fs::write(
+        dir.join("native/src/lib.rs"),
+        "#[native_module(\"app\")]\nfn native(registry: &mut Registry) {\n    registry.register::<App>();\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("native/Cargo.toml"), "[package]\n").unwrap();
+    // A workspace of a runner and an engine, with no other package.
+    write(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"rust-macos\", \"engine\"]\n",
+    );
+    write(
+        "engine/Cargo.toml",
+        "[package]\nname = \"nsh-engine\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\njs-core = []\n",
+    );
+    write("engine/src/lib.rs", "");
+    write("rust-macos/src/main.rs", "fn main() {}\n");
+    let runner = |features: &str| {
+        write(
+            "rust-macos/Cargo.toml",
+            &format!(
+                "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nnsh-engine = {{ path = \"../engine\", features = [{features}] }}\n",
+                app.bin("rust-macos")
+            ),
+        );
+    };
+    let triples = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
+    let record = |triple: &str| {
+        app.workspace
+            .join(".built")
+            .join(format!("rust-macos-tsx-{triple}"))
+    };
+    let args: [&str; 0] = [];
+    let leaves_out = |triple: &str| app.leaves_components_out("rust-macos", &args, Some(triple));
+    runner("");
+    for triple in triples {
+        assert!(leaves_out(triple));
+    }
+    // Each target's answer is kept: another one there is what it says.
+    for triple in triples {
+        let kept = std::fs::read_to_string(record(triple)).unwrap();
+        let other = kept.replace(" false", " true");
+        assert_ne!(kept, other);
+        std::fs::write(record(triple), other).unwrap();
+        assert!(!leaves_out(triple), "asked again for {triple}");
+    }
+    // The app's crates turn TSX on, and off again.
+    runner("\"js-core\"");
+    assert!(!leaves_out(triples[0]));
+    runner("");
+    assert!(leaves_out(triples[0]));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// What `nsh package`, `nsh build` and `nsh check` build a Rust app in has
