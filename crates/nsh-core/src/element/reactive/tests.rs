@@ -591,6 +591,151 @@ fn runs_let_go_one_by_one_each_see_their_own_context() {
     );
 }
 
+/// Rows that go with a run that was let go leave nothing more to note, and are
+/// not looked at closely. A run that begins after them is one again, and so is
+/// the live one that let them go.
+#[test]
+fn a_run_let_go_after_other_rows_sees_its_context() {
+    #[derive(Clone)]
+    struct Theme(&'static str);
+    let theme = || use_context::<Theme>().map_or("none", |t| t.0);
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    r::FINISHES_RUNS.set(true);
+    let before = runtime.slots_in_use();
+    let themed = |name| {
+        create_root(move || {
+            provide_context(Theme(name));
+            Owner::current()
+        })
+        .0
+    };
+    for pulled in [false, true] {
+        let seen: Rc<RefCell<Vec<&str>>> = Rc::default();
+        let (outer, list) = (themed("outer"), themed("list"));
+        let (late, last) = (themed("late"), themed("last"));
+        let rows = move || (0..4).for_each(|_| themed("row").dispose());
+        let log = seen.clone();
+        batch(|| {
+            outer.run(|| {
+                computed(move || {
+                    let own = |owner: Owner| {
+                        let log = log.clone();
+                        owner.run(|| {
+                            computed(move || {
+                                rows();
+                                log.borrow_mut().push(theme());
+                                owner.dispose();
+                                rows();
+                                log.borrow_mut().push(theme());
+                            })
+                        });
+                    };
+                    if pulled {
+                        // The live run inside lets this one go, then rows,
+                        // then itself.
+                        let log = log.clone();
+                        list.run(|| {
+                            computed(move || {
+                                outer.dispose();
+                                rows();
+                                list.dispose();
+                                rows();
+                                log.borrow_mut().push(theme());
+                            })
+                        });
+                    } else {
+                        outer.dispose();
+                        rows();
+                    }
+                    log.borrow_mut().push(theme());
+                    own(late);
+                    log.borrow_mut().push(theme());
+                    own(last);
+                    log.borrow_mut().push(theme());
+                })
+            });
+        });
+        let mut expected = vec!["outer", "late", "late", "outer", "last", "last", "outer"];
+        if pulled {
+            expected.insert(0, "list");
+        } else {
+            list.dispose();
+        }
+        assert_eq!(*seen.borrow(), expected, "pulled: {pulled}");
+        assert_eq!(runtime.slots_in_use(), before, "pulled: {pulled}");
+    }
+}
+
+/// A run inside which its computation ran again hides those around it. Rows
+/// that went in the inner one say nothing of these: each still sees its own
+/// context when it goes later.
+#[test]
+fn a_run_hidden_as_rows_went_sees_its_context_when_it_goes() {
+    #[derive(Clone)]
+    struct Theme(&'static str);
+    let theme = || use_context::<Theme>().map_or("none", |t| t.0);
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    r::FINISHES_RUNS.set(true);
+    let themed = |name| {
+        create_root(move || {
+            provide_context(Theme(name));
+            Owner::current()
+        })
+        .0
+    };
+    for itself_first in [false, true] {
+        let (other, x) = create_root(|| signal(0));
+        let (first, hidden) = (themed("first"), themed("hidden"));
+        let (inner, again) = (themed("inner"), themed("again"));
+        let seen: Rc<RefCell<Vec<&str>>> = Rc::default();
+        let log = seen.clone();
+        let innermost = move || {
+            let itself: Rc<Cell<Option<Memo<i32>>>> = Rc::default();
+            let own = itself.clone();
+            let memo = again.run(|| {
+                computed(move || {
+                    let n = x.get();
+                    if n == 1 {
+                        x.set(2);
+                        own.get().expect("itself").get_untracked();
+                    } else if n == 2 {
+                        themed("row").dispose();
+                    }
+                    n
+                })
+            });
+            itself.set(Some(memo));
+            x.set(1);
+            memo.get_untracked();
+            if itself_first {
+                inner.dispose();
+            }
+            hidden.dispose();
+        };
+        batch(|| {
+            first.run(|| {
+                computed(move || {
+                    first.dispose();
+                    let log = log.clone();
+                    hidden.run(|| {
+                        computed(move || {
+                            inner.run(|| computed(innermost));
+                            log.borrow_mut().push(theme());
+                        })
+                    });
+                })
+            });
+        });
+        assert_eq!(*seen.borrow(), ["hidden"], "itself first: {itself_first}");
+        for owner in [inner, again, other] {
+            owner.dispose();
+        }
+        assert_eq!(runtime.slots_in_use(), 0, "itself first: {itself_first}");
+    }
+}
+
 /// A run whose slot another node took before it ended, and one inside which
 /// its computation ran again: once they ended, the run around them sees its
 /// own context.
