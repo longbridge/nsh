@@ -304,15 +304,15 @@ match only redraws the matches. Selection, copying and link presses work over th
 `revealRange(range)` scrolls the scroll views around the view so the paragraph holding a range of the plain text
 (pass the current match's) shows in their middle.
 
-Footnote text follows the body in `TextView.plainText(document)`. You can highlight a match in a footnote and
-scroll to it with `revealRange` just as you would in the body.
-
 The ranges are offsets into `TextView.plainText(document)` in UTF-16 code units, which is how JS strings index, so the
 matches of a plain `indexOf` loop can be passed as they are. An emoji or another character of two code units is never
 split: a range that cuts one takes all of it. Ranges inside code blocks, formulas and images count toward the offsets
 but are not drawn. Ranges inside custom nodes are drawn where the nodes show as their content; with `renderCustom` or
 Markdown plugins, which may show them another way, they only count. Ranges belong to the text they were given with:
 when the text changes, they stop showing until new ranges are given.
+
+Footnote text follows the body in `TextView.plainText(document)`. You can highlight a match in a footnote and
+scroll to it with `revealRange` just as you would in the body.
 
 ```tsx
 const text = TextView.plainText(TextView.parse(reply));
