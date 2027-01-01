@@ -735,10 +735,7 @@ fn replace_outer(
         let content = parent.content();
         close(
             parent,
-            content
-                .cut(0, from.parent_offset)
-                .append(&slice.content)
-                .append(&content.cut(to.parent_offset, content.size())),
+            content.splice(from.parent_offset, to.parent_offset, &slice.content),
         )
     } else {
         let (start, end) = prepare_slice_for_replace(slice, from)?;

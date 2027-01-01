@@ -278,35 +278,36 @@ impl Transaction {
             let _ = self.transform.delete_range(from, to);
             return self;
         }
-        let marks = match self.stored_marks() {
-            Some(marks) => marks.to_vec(),
-            None => self
-                .doc()
-                .resolve(from)
-                .map(|start| self.range_marks(&start, to))
-                .unwrap_or_default(),
+        let (Ok(start), Ok(end)) = (self.doc().resolve(from), self.doc().resolve(to)) else {
+            return self.select_after_insertion();
         };
-        let node = self.schema.text(text, marks);
-        self.insert_inline(from, to, Fragment::from(node))
+        let node = self.schema.text(text, self.replacement_marks(&start, &end));
+        self.insert_inline(&start, &end, Fragment::from(node))
     }
 
-    /// The marks new text inherits from the range in the absence of stored marks.
-    pub(crate) fn range_marks(&self, start: &ResolvedPos, to: usize) -> Vec<Mark> {
-        if to == start.pos {
-            return start.marks();
+    /// The marks text replacing the range takes: the stored ones, or those of
+    /// the range.
+    pub(crate) fn replacement_marks(&self, start: &ResolvedPos, end: &ResolvedPos) -> Vec<Mark> {
+        match self.stored_marks() {
+            Some(marks) => marks.to_vec(),
+            None if start.pos == end.pos => start.marks(),
+            None => start.marks_across(end).unwrap_or_default(),
         }
-        self.doc()
-            .resolve(to)
-            .ok()
-            .and_then(|end| start.marks_across(&end))
-            .unwrap_or_default()
     }
 
     /// Like `insert_text`, with marks already set on each run of text.
-    pub(crate) fn insert_inline(&mut self, from: usize, to: usize, content: Fragment) -> &mut Self {
-        let _ = self
-            .transform
-            .replace_range(from, to, Slice::new(content, 0, 0));
+    pub(crate) fn insert_inline(
+        &mut self,
+        start: &ResolvedPos,
+        end: &ResolvedPos,
+        content: Fragment,
+    ) -> &mut Self {
+        let slice = Slice::new(content, 0, 0);
+        let _ = self.transform.replace_between(start, end, slice);
+        self.select_after_insertion()
+    }
+
+    fn select_after_insertion(&mut self) -> &mut Self {
         let selection = self.selection();
         if !selection.empty() {
             let end = selection.resolved_to().clone();

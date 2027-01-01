@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use crate::rich_editor::{
     commands::{BoxCommand, CommandRegistry, Dispatch, command},
-    model::{Node, utf16_len, utf16_position},
+    model::{Fragment, Mark, Node, Schema, utf16_len, utf16_position, utf16_slice},
     state::{
         Decoration, DecorationSet, EditorState, EditorStateConfig, Plugin, PluginKey, PluginSpec,
         PluginState, TextSelection, Transaction,
@@ -887,22 +887,17 @@ impl ReplaceMatch {
             tr.insert_text(text, Some(self.from), Some(self.to));
             return true;
         }
-        let Ok(start) = tr.doc().resolve(self.from) else {
+        let doc = tr.doc();
+        let (Ok(start), Ok(end)) = (doc.resolve(self.from), doc.resolve(self.to)) else {
             return false;
         };
-        let marks = match tr.stored_marks() {
-            Some(marks) => marks.to_vec(),
-            None => tr.range_marks(&start, self.to),
-        };
+        let marks = tr.replacement_marks(&start, &end);
         let parent = start.parent().content();
-        // Accumulate a single text node until a reference copies other
-        // marks. Matches never leave their textblock.
-        let mut text = String::new();
-        let mut nodes = Vec::new();
+        let mut pieces = Pieces::new(tr.schema(), &marks);
         for part in parts {
             let (group, range) = match part {
                 Part::Text(literal) => {
-                    text.push_str(literal);
+                    pieces.push(literal, &marks);
                     continue;
                 }
                 Part::Group(n) => self.group(*n),
@@ -910,34 +905,97 @@ impl ReplaceMatch {
             if group.is_empty() {
                 continue;
             }
+            // Matches never leave their textblock.
             let from = start.parent_offset + range.start;
             let to = start.parent_offset + range.end;
-            let (index, offset) = parent.find_index(from, -1);
-            let child = parent.child(index);
-            if to <= offset + child.node_size() && child.marks() == marks {
-                text.push_str(group);
-                continue;
+            let (mut index, mut offset) = parent.find_index(from, -1);
+            while offset < to {
+                let child = parent.child(index);
+                let end = offset + child.node_size();
+                if from <= offset && end <= to {
+                    pieces.push_node(child);
+                } else if offset <= from && to <= end {
+                    pieces.push(group, child.marks());
+                } else {
+                    let (from, to) = (from.saturating_sub(offset), to.min(end) - offset);
+                    let text = child.text().unwrap_or_default();
+                    pieces.push(utf16_slice(text, from, to), child.marks());
+                }
+                index += 1;
+                offset = end;
             }
-            if !text.is_empty() {
-                nodes.push(tr.schema().text(&text, marks.clone()));
-                text.clear();
-            }
-            nodes.extend(parent.cut(from, to).iter().cloned());
         }
-        if nodes.is_empty() && !text.is_empty() {
-            let node = tr.schema().text(&text, marks);
-            tr.insert_inline(self.from, self.to, node.into());
-            return true;
-        }
-        if !text.is_empty() {
-            nodes.push(tr.schema().text(&text, marks));
-        }
+        let nodes = pieces.finish();
         if nodes.is_empty() {
             tr.insert_text("", Some(self.from), Some(self.to));
         } else {
-            tr.insert_inline(self.from, self.to, nodes.into());
+            tr.insert_inline(&start, &end, Fragment::from(nodes));
         }
         true
+    }
+}
+
+/// The text nodes of a replacement: one for each stretch of equal marks.
+/// `Fragment::from` joins those whose marks only came in another order.
+struct Pieces<'a> {
+    schema: &'a Schema,
+    nodes: Vec<Node>,
+    // The stretch being collected: a node of the document as long as it is
+    // that node alone, else `text` with `marks`.
+    node: Option<&'a Node>,
+    text: String,
+    marks: &'a [Mark],
+}
+
+impl<'a> Pieces<'a> {
+    fn new(schema: &'a Schema, marks: &'a [Mark]) -> Self {
+        Self {
+            schema,
+            nodes: Vec::new(),
+            node: None,
+            text: String::new(),
+            marks,
+        }
+    }
+
+    fn push(&mut self, text: &str, marks: &'a [Mark]) {
+        self.start(marks);
+        if let Some(node) = self.node.take() {
+            self.text.push_str(node.text().unwrap_or_default());
+        }
+        self.text.push_str(text);
+    }
+
+    fn push_node(&mut self, node: &'a Node) {
+        self.start(node.marks());
+        if self.node.is_none() && self.text.is_empty() {
+            self.node = Some(node);
+        } else {
+            self.push(node.text().unwrap_or_default(), node.marks());
+        }
+    }
+
+    /// Ends the stretch when `marks` are others.
+    fn start(&mut self, marks: &'a [Mark]) {
+        if self.marks != marks {
+            self.end();
+            self.marks = marks;
+        }
+    }
+
+    fn end(&mut self) {
+        if let Some(node) = self.node.take() {
+            self.nodes.push(node.clone());
+        } else if !self.text.is_empty() {
+            let node = self.schema.text(&self.text, self.marks.to_vec());
+            self.nodes.push(node);
+            self.text.clear();
+        }
+    }
+
+    fn finish(mut self) -> Vec<Node> {
+        self.end();
+        self.nodes
     }
 }
 
@@ -1342,6 +1400,84 @@ mod tests {
                 schema.text(" <", vec![]),
                 schema.text("a😀", vec![link]),
                 schema.text(">", vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn stored_marks_in_any_order_join_the_text_a_reference_copies() {
+        let mut s = state(&["foo"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let italic = schema.mark("italic", None).unwrap();
+        set(
+            &mut s,
+            SearchQuery::new("foo").regexp(true).replace("$&-"),
+            None,
+        );
+        let mut tr = s.tr();
+        tr.add_mark(1, 4, bold.clone()).unwrap();
+        tr.add_mark(1, 4, italic.clone()).unwrap();
+        s = s.apply(tr).unwrap();
+        let node = s.doc().child(0).child(0).clone();
+        let marks: Vec<Mark> = node.marks().iter().rev().cloned().collect();
+        let mut tr = s.tr();
+        tr.set_stored_marks(Some(marks));
+        s = s.apply(tr).unwrap();
+        assert!(run(&mut s, &*replace_all()));
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[node.with_text("foo-")]
+        );
+    }
+
+    #[test]
+    fn typed_text_with_marks_in_any_order_joins_the_literal_text() {
+        let mut s = state(&[""], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let italic = schema.mark("italic", None).unwrap();
+        select(&mut s, 1);
+        let mut tr = s.tr();
+        tr.set_stored_marks(Some(vec![italic.clone(), bold.clone()]));
+        tr.insert_text("foo", None, None);
+        s = s.apply(tr).unwrap();
+        set(
+            &mut s,
+            SearchQuery::new("(f)oo").regexp(true).replace("$1-"),
+            None,
+        );
+        assert!(run(&mut s, &*replace_all()));
+        let joined = schema.text("f-", vec![bold, italic]);
+        assert_eq!(s.doc().child(0).content().children(), &[joined]);
+    }
+
+    #[test]
+    fn a_reference_over_several_marks_cuts_its_ends_and_joins_equal_ones() {
+        let mut s = state(&["abcdef"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let italic = schema.mark("italic", None).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(1, 3, bold.clone()).unwrap();
+        tr.add_mark(4, 7, italic.clone()).unwrap();
+        s = s.apply(tr).unwrap();
+        // "bcde" starts in the bold "ab" and ends in the italic "def".
+        set(
+            &mut s,
+            SearchQuery::new("b(c)de").regexp(true).replace("$&$1$1-"),
+            None,
+        );
+        assert!(run(&mut s, &*replace_all()));
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[
+                schema.text("ab", vec![bold.clone()]),
+                schema.text("c", vec![]),
+                schema.text("de", vec![italic.clone()]),
+                schema.text("cc", vec![]),
+                schema.text("-", vec![bold]),
+                schema.text("f", vec![italic]),
             ]
         );
     }

@@ -450,6 +450,32 @@ impl Fragment {
         Fragment::from_joined(content)
     }
 
+    /// The fragment with `from..to` replaced by `other`, joining the texts that
+    /// meet: cutting and appending in one list instead of one for each side.
+    pub(crate) fn splice(&self, from: usize, to: usize, other: &Fragment) -> Fragment {
+        let (before, after) = (self.cut(0, from), self.cut(to, self.size));
+        if before.size == 0 && after.size == 0 {
+            return other.clone();
+        }
+        let count = before.child_count() + other.child_count() + after.child_count();
+        let mut content = Vec::with_capacity(count);
+        content.extend_from_slice(before.nodes());
+        for part in [other, &after] {
+            let mut rest = part.nodes();
+            if let (Some(last), Some(first)) = (content.last_mut(), rest.first())
+                && last.is_text()
+                && last.same_markup(first)
+            {
+                let (a, b) = (last.text().unwrap_or(""), first.text().unwrap_or(""));
+                let text = format!("{a}{b}");
+                *last = last.with_text(text);
+                rest = &rest[1..];
+            }
+            content.extend_from_slice(rest);
+        }
+        Fragment::from_joined(content)
+    }
+
     /// The part between `from` and `to`, cutting nodes that cross them. A
     /// text cut down to half a surrogate pair is left out.
     pub fn cut(&self, from: usize, to: usize) -> Fragment {
@@ -708,6 +734,36 @@ mod tests {
         let g = f.append(&Fragment::from(tm(&s, "d", &["em"])));
         assert_eq!(g.child_count(), 2);
         assert_eq!(g.child(1).text(), Some("cd"));
+    }
+
+    #[test]
+    fn a_splice_is_a_cut_and_two_appends() {
+        let s = schema();
+        let f = Fragment::from(vec![
+            t(&s, "a😀"),
+            tm(&s, "bc", &["em"]),
+            t(&s, "d"),
+            tm(&s, "e", &["strong"]),
+        ]);
+        let others = [
+            Fragment::empty(),
+            Fragment::from(t(&s, "x")),
+            Fragment::from(tm(&s, "x", &["em"])),
+            Fragment::from(vec![tm(&s, "x", &["em"]), t(&s, "y"), tm(&s, "z", &["em"])]),
+        ];
+        for from in 0..=f.size() {
+            for to in from..=f.size() {
+                for other in &others {
+                    let appended = f.cut(0, from).append(other).append(&f.cut(to, f.size()));
+                    let spliced = f.splice(from, to, other);
+                    assert_eq!(spliced, appended, "{from}..{to} with {other:?}");
+                    assert_eq!(spliced.size(), appended.size());
+                    if (from, to) == (0, f.size()) {
+                        assert_eq!(spliced.nodes().as_ptr(), other.nodes().as_ptr());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
