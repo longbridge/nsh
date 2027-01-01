@@ -430,14 +430,16 @@ enum Kind {
     Input,
     Stack,
     Screen,
+    // The four that start a page of their own (`measure.rs`) are in a row, to
+    // be told apart by one comparison.
     Modal,
     HeaderItem,
     InputAccessory,
+    Overlay,
     Canvas,
     WebView,
     Video,
     Native,
-    Overlay,
     Shader,
     /// A GPU view ([`crate::gpu`]): a view whose box its renderer draws
     /// under its children, with a native component's own props.
