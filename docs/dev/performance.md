@@ -6,8 +6,9 @@ after `nsh test --trace` timings and item counts (`nsh trace` before it, in the 
 
 Terminal layout (`nsh-core` `terminal_layout.rs`, Linux x86-64, release without LTO, 16 codegen units,
 against `433395111`). Nine alternating pairs on one CPU. The terminal now walks icon layers and label groups
-once per query and asks each parent once for both edges. Grid placement reuses the track sizes for cumulative
-ends. With 2,000 items, `compute` took 492.6 → 446.8 µs for 20 columns and 560.7 → 440.9 µs for 200 columns.
+once per query and asks each parent once for both edges (since #9406 a parent hands them down). Grid placement
+reuses the track sizes for cumulative ends. With 2,000 items, `compute` took 492.6 → 446.8 µs for 20 columns and
+560.7 → 440.9 µs for 200 columns.
 At depth 16 the icon case took 1,971 → 1.87 µs and the band reach case took 39,176 → 7.20 µs.
 
 Median `Core::commit` times on an 8×16 pt cell grid, resizing between 320 and 640 pt. Allocation counts

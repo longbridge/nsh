@@ -183,7 +183,7 @@ mod mark {
     pub(super) const ROOT: u8 = 8;
     /// In a terminal, for a node that is in no other one and was, or has one in
     /// it that was: one more than the index of what it left in
-    /// [`super::LayoutTree::taken_out`].
+    /// [`super::Colors::taken_out`].
     pub(super) const TAKEN_OUT: u8 = 0xf0;
 }
 
@@ -215,6 +215,22 @@ struct Terminal {
 /// many layouts at other sizes (a window resized), and are not worth
 /// measuring again.
 const MEASURED: usize = 8;
+
+/// What a [`LayoutTree`] keeps of the colors in it.
+#[derive(Default)]
+struct Colors {
+    /// The fills ([`Role::fill`]) nodes have, each with how many: a new
+    /// color none of them looks otherwise over moves no box
+    /// ([`LayoutTree::set_role`]).
+    fills: FxHashMap<u32, usize>,
+    /// In a terminal, what the nodes that are in none now left
+    /// ([`mark::TAKEN_OUT`]), each with how many left it: a layout reads more of
+    /// what it is in than it is cached by, so they are compared once they are
+    /// in one again ([`LayoutTree::placed`]). Until then the color behind them
+    /// is the one they were laid out over. Few, as the rows of a table all
+    /// leave the same.
+    taken_out: Vec<(Left, usize)>,
+}
 
 /// From this many boxes in a recolored one, the fills in the tree are looked
 /// at first ([`LayoutTree::fills_change`]).
@@ -301,18 +317,12 @@ pub(crate) struct LayoutTree<C> {
     replaced: fn(&C) -> bool,
     /// How many nodes currently in the tree have `align-items: baseline` or
     /// `align-self: baseline`: when 0, baseline alignment updates are skipped.
-    baseline_nodes: usize,
-    /// The fills ([`Role::fill`]) nodes have, each with how many: a new
-    /// color none of them looks otherwise over moves no box
-    /// ([`LayoutTree::set_role`]).
-    fills: FxHashMap<u32, usize>,
-    /// In a terminal, what the nodes that are in none now left
-    /// ([`mark::TAKEN_OUT`]), each with how many left it: a layout reads more of
-    /// what it is in than it is cached by, so they are compared once they are
-    /// in one again ([`Self::placed`]). Until then the color behind them is the
-    /// one they were laid out over. Few, as the rows of a table all leave the
-    /// same.
-    taken_out: Vec<(Left, usize)>,
+    baseline_nodes: u32,
+    /// The colors a terminal's layout is told apart by: boxed, as off a
+    /// terminal there are none. The tree is a field of the core, and one more
+    /// word in it takes the fields after it off the 16 bytes that loads of two
+    /// words at once want: 4 instructions more for each row a scroll looks at.
+    colors: Box<Colors>,
     /// Whether a node was ever given an `aspectRatio`: until then no flex
     /// container looks for items with one.
     ratios: bool,
@@ -380,8 +390,7 @@ impl<C> LayoutTree<C> {
             default_style: Rc::new(crate::style::unstyled_layout()),
             replaced: |_| false,
             baseline_nodes: 0,
-            fills: FxHashMap::default(),
-            taken_out: Vec::new(),
+            colors: Box::default(),
             ratios: false,
             computed: 0,
             lookups: 0,
@@ -536,7 +545,7 @@ impl<C> LayoutTree<C> {
             return false;
         }
         self.grid = grid;
-        self.taken_out.clear();
+        self.colors.taken_out.clear();
         for (_, n) in self.nodes.iter_mut() {
             n.clear_cache();
             n.marks &= !(mark::TAKEN_OUT | mark::ROOT);
@@ -614,17 +623,17 @@ impl<C> LayoutTree<C> {
         changed
     }
 
-    /// Counts a node's fill among [`Self::fills`].
+    /// Counts a node's fill among [`Colors::fills`].
     fn add_fill(&mut self, fill: Color) {
         if !fill.is_transparent() {
-            *self.fills.entry(fill.0).or_default() += 1;
+            *self.colors.fills.entry(fill.0).or_default() += 1;
         }
     }
 
-    /// Takes a node's fill out of [`Self::fills`].
+    /// Takes a node's fill out of [`Colors::fills`].
     fn drop_fill(&mut self, fill: Color) {
         if !fill.is_transparent()
-            && let Entry::Occupied(mut nodes) = self.fills.entry(fill.0)
+            && let Entry::Occupied(mut nodes) = self.colors.fills.entry(fill.0)
         {
             *nodes.get_mut() -= 1;
             if *nodes.get() == 0 {
@@ -748,8 +757,8 @@ impl<C> LayoutTree<C> {
         // Alone in its fill, the box that is `now` lies over none. The page is
         // no box.
         let page = self.grid().is_some_and(|grid| grid.page == now);
-        self.fills.len() > MANY_FILLS
-            || (self.fills.iter()).any(|(&fill, &nodes)| {
+        self.colors.fills.len() > MANY_FILLS
+            || (self.colors.fills.iter()).any(|(&fill, &nodes)| {
                 (fill != now.0 || nodes > 1 || page)
                     && !terminal_layout::looks_the_same(Color(fill), was, now)
             })
@@ -781,7 +790,7 @@ impl<C> LayoutTree<C> {
     /// What `node` left where it was taken out.
     fn left(&self, node: NodeId) -> Option<Left> {
         let at = usize::from(self.nodes[key(node)].marks >> mark::TAKEN_OUT.trailing_zeros());
-        let (left, _) = self.taken_out.get(at.checked_sub(1)?)?;
+        let (left, _) = self.colors.taken_out.get(at.checked_sub(1)?)?;
         Some(*left)
     }
 
@@ -795,7 +804,7 @@ impl<C> LayoutTree<C> {
         *marks &= !mark::TAKEN_OUT;
         if let Some((_, nodes)) = before
             .checked_sub(1)
-            .and_then(|at| self.taken_out.get_mut(at))
+            .and_then(|at| self.colors.taken_out.get_mut(at))
         {
             *nodes -= 1;
         }
@@ -803,7 +812,7 @@ impl<C> LayoutTree<C> {
             return true;
         };
         let mut free = None;
-        for (at, (other, nodes)) in self.taken_out.iter().enumerate() {
+        for (at, (other, nodes)) in self.colors.taken_out.iter().enumerate() {
             if *nodes > 0 && *other == left {
                 free = Some(at);
                 break;
@@ -812,14 +821,14 @@ impl<C> LayoutTree<C> {
                 free = Some(at);
             }
         }
-        let at = free.unwrap_or(self.taken_out.len());
+        let at = free.unwrap_or(self.colors.taken_out.len());
         if at == MOST {
             return false;
         }
-        if at == self.taken_out.len() {
-            self.taken_out.push((left, 0));
+        if at == self.colors.taken_out.len() {
+            self.colors.taken_out.push((left, 0));
         }
-        let (other, nodes) = &mut self.taken_out[at];
+        let (other, nodes) = &mut self.colors.taken_out[at];
         *other = left;
         *nodes += 1;
         *marks |= (at as u8 + 1) << SHIFT;
@@ -1118,7 +1127,10 @@ impl<C> LayoutTree<C> {
             .iter()
             .filter(|(_, n)| has_baseline(&n.style))
             .count();
-        assert_eq!(self.baseline_nodes, expected_count, "baseline_nodes drift");
+        assert_eq!(
+            self.baseline_nodes as usize, expected_count,
+            "baseline_nodes drift"
+        );
         for (idx, n) in self.nodes.iter() {
             let id = NodeId::from(idx);
             let mut expected = Aligned::Edges;
@@ -3740,22 +3752,22 @@ where
         output
     }
 
-    /// What `node`'s layouts are cached by for `input`: what it reads of its
-    /// parent's size only (a terminal's layout reads all of it). It is laid
-    /// out with all of it.
-    fn keyed(&self, node: NodeId, mut input: LayoutInput) -> LayoutInput {
+    /// The parent's size the layouts of node `n` are cached by for `input`:
+    /// what it reads of it only (a terminal's layout reads all of it). It is
+    /// laid out with all of it.
+    fn keyed_parent(&self, n: &LayoutNode<C>, input: &LayoutInput) -> Size<Option<f32>> {
+        let mut parent = input.parent_size;
         if self.tree.grid().is_none() {
-            let n = self.node(node);
             let reads = n.reads_parent;
             if !reads.width() {
-                let known = n.reads.has(Reads::PARENT) && input.parent_size.width.is_some();
-                input.parent_size.width = known.then_some(0.0);
+                let known = n.reads.has(Reads::PARENT) && parent.width.is_some();
+                parent.width = known.then_some(0.0);
             }
             if !reads.height {
-                input.parent_size.height = None;
+                parent.height = None;
             }
         }
-        input
+        parent
     }
 
     /// The items in `node` that read the width of the box they are in, the
@@ -4335,30 +4347,31 @@ where
         if n.cache.is_empty() {
             return None;
         }
+        let full = input.run_mode == RunMode::PerformLayout;
+        if full && !n.cache.is_laid_out() {
+            return None;
+        }
         // The output of its last full layout is kept once, in `last`, and
         // answers full layouts only.
         let last = n
             .last
             .as_ref()
-            .filter(|_| input.run_mode == RunMode::PerformLayout)
-            .map(|(given, output)| (self.keyed(node, *given), output));
-        n.cache.get(
-            &self.keyed(node, *input),
-            self.keyed_place(node),
-            last.as_ref().map(|(given, output)| (given, *output)),
-        )
+            .filter(|_| full)
+            .map(|(given, output)| (given, self.keyed_parent(n, given), output));
+        let parent = self.keyed_parent(n, input);
+        n.cache.get(input, parent, self.keyed_place(node), last)
     }
 
     fn cache_store(&mut self, node: NodeId, input: &LayoutInput, output: LayoutOutput) {
         // Keyed once it is laid out, which tells what it reads.
-        let input = self.keyed(node, *input);
+        let parent = self.keyed_parent(self.node(node), input);
         let place = self.keyed_place(node);
         let most = match self.tree.grid() {
             Some(_) => TERMINAL_CACHE_SIZE,
             None => CACHE_SIZE,
         };
         let cache = &mut self.tree.nodes[key(node)].cache;
-        cache.store(&input, place, output, most);
+        cache.store(input, parent, place, output, most);
     }
 
     fn cache_clear(&mut self, node: NodeId) {

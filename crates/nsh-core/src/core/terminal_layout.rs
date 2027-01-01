@@ -115,7 +115,7 @@
 //! - **grids** (`display: grid`): columns from the template (`fr` fills,
 //!   points are Cells, the rest their content's), rows their content's.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 
 use taffy::{
     AlignContentKeyword as J, AlignItemsKeyword as A, AvailableSpace, CompactLength, Dimension,
@@ -598,11 +598,15 @@ fn pinned_splitters(tree: &impl Tree, absolute: &[(u32, NodeId)]) -> Sides {
 /// Whether `node` is out of the layout: `display: none`, left out, or a
 /// decoration.
 fn hidden(tree: &impl Tree, node: NodeId) -> bool {
-    let style = tree.style(node);
+    let (role, style) = (tree.role(node), tree.style(node));
     style.display == Display::None
-        || left_out(style, tree.role(node).left_out)
-        || (tree.role(node).splitter == Splitter::No
-            && (decoration(tree, node) || unlabelled_icon(tree, node) || icon_layer(tree, node)))
+        || left_out(style, role.left_out)
+        || (role.splitter == Splitter::No
+            && match tree.child_count(node) {
+                // A decoration has nothing in it, the others have an icon.
+                0 => decoration(tree, node),
+                _ => unlabelled_icon(tree, node) || icon_layer(tree, node),
+            })
 }
 
 /// Whether a box is a divider the user drags (its cursor `col-resize` or
@@ -660,6 +664,14 @@ fn backing(tree: &impl Tree, node: NodeId) -> bool {
         }
     }
     icon
+}
+
+/// Whether `node` is laid out as its label ([`Kind::labelled`]). A divider the
+/// user drags is its one Cell across, whatever it is named: its label would
+/// not fit in it.
+fn labelled(tree: &impl Tree, node: NodeId) -> bool {
+    let role = tree.role(node);
+    role.label > 0 && role.splitter == Splitter::No && icon_control(tree, node)
 }
 
 /// A control whose content is all left out (an icon button): it shows its
@@ -960,9 +972,7 @@ fn kind(tree: &impl Tree, node: NodeId) -> Kind {
         boxes |= !tree.role(child).text && !bare(tree, child) && !hollow(tree, child);
     }
     let measures = count == 0 && tree.measures(node);
-    // A divider the user drags is its one Cell across, whatever it is
-    // named: its label would not fit in it.
-    let labelled = role.label > 0 && role.splitter == Splitter::No && icon_control(tree, node);
+    let labelled = labelled(tree, node);
     let empty = !visible && !measures && !labelled;
     // An absolutely placed line of no width with a height (a chart's
     // anchor down the room around a tick): its height is the room its
@@ -1639,7 +1649,7 @@ pub(crate) struct Reads(u8);
 impl Reads {
     const FRAMED: Reads = Reads(1);
     const POPUP: Reads = Reads(1 << 1);
-    /// [`Around::against`] at the left, and at the right.
+    /// [`Seen::against`] at the left, and at the right.
     const LEFT: Reads = Reads(1 << 2);
     const RIGHT: Reads = Reads(1 << 3);
     /// The edges by what they are: [`Edge::Line`], [`Edge::Group`], others.
@@ -1802,6 +1812,8 @@ fn given_around(
     let popup = around.is(Reads::POPUP);
     let panel = role.overlay || popup;
     let mut passes = false;
+    // Both sides read the same pair: asked for once, where a side needs it.
+    let mut reached = None;
     let mut edge = |side: Side, border: i32, padding: i32| {
         if !column {
             return Edge::None;
@@ -1828,13 +1840,9 @@ fn given_around(
             if root {
                 return Edge::None;
             }
-            let (l, r) = reach(tree, grid, node, None, seen, true);
-            let (reached, _) = if side == Side::Left { l } else { r };
-            return if reached > 0 {
-                Edge::Group(p)
-            } else {
-                Edge::None
-            };
+            let (l, r) = *reached.get_or_insert_with(|| reach(tree, grid, node, None, seen, true));
+            let (cols, _) = if side == Side::Left { l } else { r };
+            return if cols > 0 { Edge::Group(p) } else { Edge::None };
         }
         if border > 0 || root || role.scroll {
             return Edge::None;
@@ -2209,16 +2217,20 @@ fn margins(
     style: &Style,
     parent_width: Option<f32>,
     framed: impl Fn() -> bool,
-    layers: bool,
+    layers: impl Fn() -> bool,
 ) -> Sides {
+    // Most boxes have no margin: what they hold is not looked at then.
+    let given = |v| lpa(v, parent_width).filter(|&p| p > 0.0);
+    let asked = OnceCell::new();
+    let layers = || *asked.get_or_init(&layers);
     let x = |v| {
-        lpa(v, parent_width).map_or(0, |p| match layers {
+        given(v).map_or(0, |p| match layers() {
             true => grid.cols(p).max(0),
             false => space_x(p),
         })
     };
     let y = |v| {
-        lpa(v, parent_width).map_or(0, |p| match layers {
+        given(v).map_or(0, |p| match layers() {
             true => grid.rows(p).max(0),
             false => space_between(p, &framed),
         })
@@ -2234,7 +2246,7 @@ fn margins(
 /// The margins of a box with `style` in a line of text `width` wide, in
 /// points: whole Cells ([`margins`]).
 pub(super) fn inline_margin(grid: Grid, style: &Style, width: Option<f32>) -> Rect<f32> {
-    let cells = margins(grid, style, width, || false, false);
+    let cells = margins(grid, style, width, || false, || false);
     Rect {
         left: cells.l as f32 * grid.width,
         right: cells.r as f32 * grid.width,
@@ -3261,8 +3273,8 @@ fn controls_group(tree: &impl Tree, flow: &[(u32, NodeId)]) -> bool {
 
 /// The number of icon labels in a row or wrapper and the columns their
 /// first words take, one column apart. Only all-label groups shrink as a unit.
-fn label_group(tree: &impl Tree, node: NodeId, k: Kind) -> (i32, i32) {
-    if k.labelled {
+fn label_group(tree: &impl Tree, node: NodeId) -> (i32, i32) {
+    if labelled(tree, node) {
         return (1, i32::from(label_cols(tree, node).1));
     }
     let role = tree.role(node);
@@ -3276,7 +3288,7 @@ fn label_group(tree: &impl Tree, node: NodeId, k: Kind) -> (i32, i32) {
         if hidden(tree, child) || tree.style(child).position.is_out_of_flow() {
             continue;
         }
-        let (count, cols) = label_group(tree, child, kind(tree, child));
+        let (count, cols) = label_group(tree, child);
         if count == 0 {
             return (0, 0);
         }
@@ -3369,7 +3381,13 @@ fn arrange_flex(
             let style = tree.style(node);
             let m = style.margin;
             let auto = [m.left, m.right, m.top, m.bottom].map(|v| v.is_auto());
-            let mut margin = margins(grid, style, parent_w, || seen.framed(), layers(tree, node));
+            let mut margin = margins(
+                grid,
+                style,
+                parent_w,
+                || seen.framed(),
+                || layers(tree, node),
+            );
             // A box that shows nothing in a row (a field's prefix holding
             // only its focus ring, its icon left out) spaces nothing.
             if row && shows_nothing(tree, node) {
@@ -3399,7 +3417,7 @@ fn arrange_flex(
                 };
                 a || b
             };
-            let (labels, short) = label_group(tree, node, k);
+            let (labels, short) = label_group(tree, node);
             let (min_main, min_cross) = limits(style.min_size);
             let (max_main, max_cross) = limits(style.max_size);
             Item {
@@ -3419,7 +3437,7 @@ fn arrange_flex(
                 labels,
                 short,
                 control: tree.role(node).control,
-                filled: surface_at(tree, grid, node).is_some(),
+                filled: row && surface_at(tree, grid, node).is_some(),
                 overlaps: row && {
                     let negative =
                         |v: LengthPercentageAuto| lpa(v, parent_w).is_some_and(|m| m < 0.0);
@@ -3932,7 +3950,7 @@ fn place(
         tree.style(node),
         parent_w,
         || seen.framed(),
-        layers(tree, node),
+        || layers(tree, node),
     );
     let (l, r) = band_reach(tree, grid, node, parent_w, &seen);
     tree.note(seen.reads.get());

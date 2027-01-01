@@ -98,7 +98,8 @@ struct Key {
 }
 
 impl Key {
-    fn of(input: &LayoutInput, place: Place) -> Self {
+    /// `input` told apart by `parent` instead of its parent's size.
+    fn of(input: &LayoutInput, parent: Size<Option<f32>>, place: Place) -> Self {
         let axis = match input.axis {
             RequestedAxis::Horizontal => SIGN_BIT_1,
             RequestedAxis::Vertical => SIGN_BIT_2,
@@ -106,7 +107,6 @@ impl Key {
         };
         let known = input.known_dimensions;
         let space = input.available_space;
-        let parent = input.parent_size;
         let definite = input.known_dimensions_are_definite;
         let definite = u32::from(definite.width || known.width.is_none())
             | u32::from(definite.height || known.height.is_none()) << 1;
@@ -193,24 +193,29 @@ impl LayoutCache {
         }
     }
 
-    /// The answer cached for `input`, if any. `last` is the node's last
-    /// full layout, its input keyed as `input` is: the output stored with
-    /// the last [`LayoutCache::store`] of a full layout, which the cache
-    /// does not keep itself.
+    /// The answer cached for `input`, if any, told apart by `parent` instead
+    /// of its parent's size. `last` is the node's last full layout, its
+    /// `parent` keyed as this one's is: the output stored with the last
+    /// [`LayoutCache::store`] of a full layout, which the cache does not keep
+    /// itself.
     pub(crate) fn get(
         &self,
         input: &LayoutInput,
+        parent: Size<Option<f32>>,
         place: Place,
-        last: Option<(&LayoutInput, &LayoutOutput)>,
+        last: Option<(&LayoutInput, Size<Option<f32>>, &LayoutOutput)>,
     ) -> Option<LayoutOutput> {
         if self.mode != mode(input) {
             return None;
         }
-        let key = Key::of(input, place);
+        let key = Key::of(input, parent, place);
         match input.run_mode {
             RunMode::PerformLayout => last
-                .filter(|(given, _)| self.laid_out.is_some_and(|at| Key::of(given, at) == key))
-                .map(|(_, output)| output.clone()),
+                .filter(|&(given, parent, _)| {
+                    self.laid_out
+                        .is_some_and(|at| Key::of(given, parent, at) == key)
+                })
+                .map(|(_, _, output)| output.clone()),
             RunMode::ComputeSize => {
                 let index = self.measures.iter().position(|(k, _)| k.answers(&key))?;
                 self.used.set(self.used.get() | 1 << index);
@@ -220,13 +225,14 @@ impl LayoutCache {
         }
     }
 
-    /// Caches `output` as the answer to `input`, keeping up to `most`
-    /// measuring answers: the same each time until it is cleared. Of a full
-    /// layout only the fact is kept: the caller keeps the input and output,
-    /// and passes them to [`LayoutCache::get`].
+    /// Caches `output` as the answer to `input`, keyed as in
+    /// [`LayoutCache::get`], keeping up to `most` measuring answers: the same
+    /// each time until it is cleared. Of a full layout only the fact is kept:
+    /// the caller keeps the input and output, and passes them there.
     pub(crate) fn store(
         &mut self,
         input: &LayoutInput,
+        parent: Size<Option<f32>>,
         place: Place,
         output: LayoutOutput,
         most: usize,
@@ -244,7 +250,7 @@ impl LayoutCache {
             self.laid_out = Some(place);
             return;
         }
-        let key = Key::of(input, place);
+        let key = Key::of(input, parent, place);
         if output.margins_can_collapse_through
             || output.top_margin != CollapsibleMarginSet::ZERO
             || output.bottom_margin != CollapsibleMarginSet::ZERO
@@ -284,6 +290,11 @@ impl LayoutCache {
         self.measures.clear();
         *self.used.get_mut() = 0;
         self.next = 0;
+    }
+
+    /// Whether the node's last full layout stands.
+    pub(crate) fn is_laid_out(&self) -> bool {
+        self.laid_out.is_some()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -341,29 +352,41 @@ mod tests {
             0., 1., 2., 3., 1., 4., 5., 6., 7., 8., 9., 2., 10., 1., 11., 12., 3.,
         ];
         for (i, &w) in widths.iter().enumerate() {
-            ours.store(&input(w), Place::new(0), output(w), CACHE_SIZE);
+            ours.store(&input(w), Size::NONE, Place::new(0), output(w), CACHE_SIZE);
             theirs.store(&input(w), output(w));
             for probe in 0..14 {
                 let probe = input(probe as f32);
                 if i % 3 == 0 {
-                    assert_eq!(ours.get(&probe, Place::new(0), None), theirs.get(&probe));
+                    assert_eq!(
+                        ours.get(&probe, Size::NONE, Place::new(0), None),
+                        theirs.get(&probe)
+                    );
                 }
             }
         }
         let mut layout = input(3.);
         layout.run_mode = RunMode::PerformLayout;
-        ours.store(&layout, Place::new(0), output(3.), CACHE_SIZE);
+        ours.store(&layout, Size::NONE, Place::new(0), output(3.), CACHE_SIZE);
         theirs.store(&layout, output(3.));
         // The node keeps the full layout's input and output.
         let last = (layout, output(3.));
-        let kept = Some((&last.0, &last.1));
-        assert_eq!(ours.get(&layout, Place::new(0), kept), theirs.get(&layout));
-        assert!(ours.get(&layout, Place::new(0), kept).is_some());
+        let kept = Some((&last.0, Size::NONE, &last.1));
+        assert_eq!(
+            ours.get(&layout, Size::NONE, Place::new(0), kept),
+            theirs.get(&layout)
+        );
+        assert!(ours.get(&layout, Size::NONE, Place::new(0), kept).is_some());
         let mut other = layout;
         other.known_dimensions.width = Some(4.);
-        assert_eq!(ours.get(&other, Place::new(0), kept), theirs.get(&other));
+        assert_eq!(
+            ours.get(&other, Size::NONE, Place::new(0), kept),
+            theirs.get(&other)
+        );
         layout.sizing_mode = SizingMode::ContentSize;
-        assert_eq!(ours.get(&layout, Place::new(0), kept), theirs.get(&layout));
+        assert_eq!(
+            ours.get(&layout, Size::NONE, Place::new(0), kept),
+            theirs.get(&layout)
+        );
         ours.clear();
         theirs.clear();
         assert!(ours.is_empty() && theirs.is_empty());
