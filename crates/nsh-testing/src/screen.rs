@@ -517,6 +517,8 @@ struct View {
     animated_transform: [Option<f32>; nsh_core::MAX_TRANSFORMS],
     /// Its own `opacity`, `None` until its style arrives (fully opaque).
     opacity: Option<f32>,
+    /// Whether animated values are bound to it.
+    bound: bool,
     /// Its `backgroundColor`, `0xRRGGBBAA`; transparent is `0`.
     background: u32,
     /// Its border widths (top, right, bottom, left).
@@ -1037,6 +1039,9 @@ impl Screen {
                 if view.scroll.is_some() {
                     self.resized.push(*id);
                 }
+            }
+            MountItem::AnimationBindings { id, bindings } => {
+                self.nodes.entry(*id).or_default().bound = !bindings.is_empty();
             }
             MountItem::ViewStyle { id, style } => {
                 let view = self.nodes.entry(*id).or_default();
@@ -1592,17 +1597,18 @@ impl Screen {
     /// view matches; an error when several do.
     pub fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
         Ok(self
-            .view_style_with_shadows(selector, &Ends::new())?
+            .view_style_with_shadows(selector, Ends::new)?
             .map(|(style, _)| style))
     }
 
     /// The same style as [`Screen::view_style`], together with its resolved
     /// shadow layers in paint declaration order. An unshadowed view has an empty slice.
-    /// The values animated values end at (`bound`) win over the style's.
+    /// The values animated values end at (`ends`) win over the style's;
+    /// they are asked for only where the view or one around it is bound.
     pub(crate) fn view_style_with_shadows(
         &self,
         selector: &str,
-        bound: &Ends,
+        ends: impl FnOnce() -> Ends,
     ) -> Result<Option<(ViewStyle, &[nsh_core::BoxShadow])>, String> {
         let parsed = Selector::parse(selector)?;
         let id = match self.resolve(&parsed)[..] {
@@ -1611,6 +1617,12 @@ impl Screen {
             ref all => return Err(format!("`{selector}` matches {} views", all.len())),
         };
         let view = self.nodes.get(&id);
+        let parent = |v: &&View| v.parent.and_then(|p| self.nodes.get(&p));
+        let bound = if std::iter::successors(view, parent).any(|v| v.bound) {
+            ends()
+        } else {
+            Ends::new()
+        };
         let opacity_of = |id: NodeId, v: &View| {
             let animated = bound.get(&id).and_then(|b| b.opacity);
             animated.or(v.opacity).unwrap_or(1.0)

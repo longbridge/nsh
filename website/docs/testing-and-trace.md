@@ -610,7 +610,7 @@ await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISAB
 lists the view's resolved shadow layers in CSS order, and is absent for a view with no layers. Each layer has `x`,
 `y`, `blur` and `spread` in points, a resolved `color` in `#rrggbbaa`, and `inset`.
 
-It reads the values the app set: while an animation runs it reports the animation’s end value, not the frame on screen. A style bound to an animated value (`createAnimatedValue`, `createMotion`) reads as that value: as the app set it last, or where its animation ends. With `--target`, what a drag or a scroll view moves it to is not included. An animation that repeats forever, or thousands of times, reads as a moment on its way. Backgrounds a native control paints by itself are not reported; check those with `app.screenshot`.
+It reads the values the app set: while an animation runs it reports the animation’s end value, not the frame on screen. A style bound to an animated value (`createAnimatedValue`, `createMotion`) reads as that value: as the app set it last, or where its animation ends. With `--target`, what a drag or a scroll view moves it to is not included. An animation that repeats forever reads as a moment on its way. Backgrounds a native control paints by itself are not reported; check those with `app.screenshot`.
 
 A headless run draws no native component, but keeps its registered name and last props, so a screen that uses one can be tested without a device:
 

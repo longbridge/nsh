@@ -9,6 +9,10 @@ use nsh_core::{
 
 use crate::bound::{Ends, ends, run};
 
+/// The shortest time between two steps: a platform steps its graph once a
+/// display frame.
+const FRAME: f64 = 1.0 / 60.0;
+
 /// The graph, without what a drag or a scroll view sets natively: no batch
 /// says it.
 #[derive(Default)]
@@ -23,8 +27,6 @@ pub(crate) struct Followed {
     at: f64,
     /// Whether an animation waits for its first step, which starts it.
     starting: bool,
-    /// Whether a view was ever bound: most apps bind none.
-    used: bool,
 }
 
 impl Followed {
@@ -38,34 +40,35 @@ impl Followed {
         // The graph is stepped once for a batch, however many it starts.
         let mut stepped = false;
         for item in &batch.items {
-            match item {
-                MountItem::AnimationBindings { bindings, .. } => self.used |= !bindings.is_empty(),
-                MountItem::Animation(
-                    op @ (AnimationOp::Stop { .. }
-                    | AnimationOp::StopAnimation { .. }
-                    | AnimationOp::Start { .. }
-                    | AnimationOp::StartComposite { .. }),
-                ) => {
-                    if !stepped {
-                        self.step();
-                        stepped = true;
-                    }
-                    self.starting |= matches!(
-                        op,
-                        AnimationOp::Start { .. } | AnimationOp::StartComposite { .. }
-                    );
+            if let MountItem::Animation(
+                op @ (AnimationOp::Stop { .. }
+                | AnimationOp::StopAnimation { .. }
+                | AnimationOp::Start { .. }
+                | AnimationOp::StartComposite { .. }),
+            ) = item
+            {
+                if !stepped {
+                    self.step();
+                    stepped = true;
                 }
-                _ => {}
+                self.starting |= matches!(
+                    op,
+                    AnimationOp::Start { .. } | AnimationOp::StartComposite { .. }
+                );
             }
             self.graph.apply(item);
+            // The graph looks through these at each operation.
+            self.graph.finished.clear();
         }
-        self.graph.finished.clear();
     }
 
-    /// Steps the graph to now.
+    /// Steps the graph to now, unless it was within a [`FRAME`].
     fn step(&mut self) {
         let now = self.clock.now();
         let now = (now - *self.epoch.get_or_insert(now)).as_secs_f64();
+        if now - self.at < FRAME {
+            return;
+        }
         if self.starting {
             self.graph.tick(self.at);
             self.starting = false;
@@ -77,11 +80,7 @@ impl Followed {
 
     /// The values it ends at ([`ends`]).
     pub(crate) fn ends(&self) -> Ends {
-        if self.used {
-            ends(&self.graph, self.at)
-        } else {
-            Ends::new()
-        }
+        ends(&self.graph, self.at)
     }
 }
 
@@ -155,6 +154,91 @@ mod tests {
         let ends = bound.ends();
         assert_eq!(ends.len(), 1_000);
         assert!(ends.values().all(|v| v.opacity == Some(0.0)));
+    }
+
+    #[test]
+    fn animations_that_end_one_after_another_end_where_they_go() {
+        let (mut bound, _) = bound();
+        apply(
+            &mut bound,
+            (1..=3_000).flat_map(|id| {
+                let [value, binding] = shown(id);
+                let MountItem::Animation(AnimationOp::Start {
+                    node,
+                    animation,
+                    driver:
+                        Driver::Timing {
+                            to,
+                            duration_ms,
+                            easing,
+                            frame_rate,
+                            ..
+                        },
+                }) = fade(id)
+                else {
+                    unreachable!()
+                };
+                let driver = Driver::Timing {
+                    to,
+                    duration_ms,
+                    easing,
+                    delay_ms: id as f32 * 20.0,
+                    frame_rate,
+                };
+                [
+                    value,
+                    binding,
+                    MountItem::Animation(AnimationOp::Start {
+                        node,
+                        animation,
+                        driver,
+                    }),
+                ]
+            }),
+        );
+        let ends = bound.ends();
+        assert_eq!(ends.len(), 3_000);
+        assert!(ends.values().all(|v| v.opacity == Some(0.0)));
+    }
+
+    #[test]
+    fn animations_started_in_batches_of_their_own_end_where_they_go() {
+        let (mut bound, clock) = bound();
+        for id in 1..=3_000 {
+            let [value, binding] = shown(id);
+            apply(&mut bound, [value, binding, fade(id)]);
+            clock.advance_to(clock.now() + Duration::from_micros(100));
+        }
+        // 300 ms after the first started.
+        let stop = |node| MountItem::Animation(AnimationOp::Stop { node });
+        apply(&mut bound, [stop(1)]);
+        assert!((opacity(&bound, 1) - 0.7).abs() < 0.02);
+        assert_eq!(opacity(&bound, 3_000), 0.0);
+    }
+
+    #[test]
+    fn animations_restarted_in_one_batch_end_where_they_go_now() {
+        let (mut bound, clock) = bound();
+        apply(&mut bound, (1..=3_000).flat_map(shown));
+        apply(&mut bound, (1..=3_000).map(fade));
+        clock.advance_to(clock.now() + Duration::from_millis(500));
+        apply(
+            &mut bound,
+            (1..=3_000).map(|id| {
+                MountItem::Animation(AnimationOp::Start {
+                    node: id,
+                    animation: 3_000 + id,
+                    driver: Driver::Timing {
+                        to: 0.25,
+                        duration_ms: 1_000.0,
+                        easing: Easing::Linear,
+                        delay_ms: 0.0,
+                        frame_rate: None,
+                    },
+                })
+            }),
+        );
+        assert!(bound.ends().values().all(|v| v.opacity == Some(0.25)));
     }
 
     #[test]

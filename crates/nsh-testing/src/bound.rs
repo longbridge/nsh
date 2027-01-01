@@ -16,9 +16,14 @@ pub(crate) type Ends = HashMap<NodeId, AnimValues>;
 #[cfg(any(test, feature = "agent", feature = "js"))]
 const STEPS: usize = 10_000;
 
+/// The steps that stop at every end. Where two composite animations move one
+/// value, which of them wins can depend on it.
+#[cfg(any(test, feature = "agent", feature = "js"))]
+const EXACT: usize = 32;
+
 /// The bound values of every view once the animations of `graph`, last
-/// stepped `at`, have ended. One that repeats forever, or for more than
-/// [`STEPS`], gives the values of a moment on its way.
+/// stepped `at`, have ended. One that repeats forever gives the values of a
+/// moment on its way.
 #[cfg(any(test, feature = "agent", feature = "js"))]
 pub(crate) fn ends(graph: &Animator, at: f64) -> Ends {
     let mut graph = graph.clone();
@@ -31,13 +36,18 @@ pub(crate) fn ends(graph: &Animator, at: f64) -> Ends {
 }
 
 /// Steps `graph`, last stepped `at`, at each end of an animation up to
-/// `until`.
+/// `until`. Each step goes through all that runs: after the first
+/// [`EXACT`], they grow longer and take in many ends at once.
 #[cfg(any(test, feature = "agent", feature = "js"))]
 pub(crate) fn run(graph: &mut Animator, mut at: f64, until: f64) {
-    for _ in 0..STEPS {
+    let mut gap = 0.0;
+    for step in 0..STEPS {
         match graph.deadline(at) {
             Some(next) if next <= until => {
-                at = next.max(at);
+                if step >= EXACT {
+                    gap = (gap * 2.0_f64).clamp(0.01, 60.0);
+                }
+                at = next.max(at + gap).min(until);
                 graph.tick(at);
             }
             _ => break,
