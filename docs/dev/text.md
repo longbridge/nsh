@@ -371,7 +371,11 @@
   (`AttributedText::attachments`), not only by U+FFFC. U+2060 is transparent to cursive joining, so letters would
   join across the padding, and takes the bidi level of what precedes it, so the padding could stand on the wrong side
   of a number or a word. `joiner_hides` therefore keeps U+FFFC between cursive letters, and where the
-  nearest letter on either side may run right to left (or is over 32 characters away).
+  nearest letter on either side may run right to left (or is over 32 characters away). `runs_one_way` settles this
+  once for most paragraphs: it scans the UTF-8 bytes for anything that could run right to left, unless the text is
+  long for the few spans it pads.
+  CoreText deletes the glyph of a U+2060 even under a run delegate, so the letters would not move over for the padding:
+  the Apple engines lay out U+00A0 in its place (`core_text::laid_out_characters`), one unit as well and just as glued.
   Android writes U+FFFC over every `ReplacementSpan` before it looks for breaks (`MeasuredParagraph`), so the text is
   measured through `TextLayouts.JoinedText`, which leaves these attachments out when asked for that class. Android 8
   has no `PrecomputedText` to measure so, and still breaks there.

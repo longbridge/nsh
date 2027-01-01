@@ -453,10 +453,10 @@ impl<M: TextEngine> Core<M> {
         let merge_paint_spans = self.text_engine.shapes_across_paint_spans();
         let cx = self.text_cx(layout);
         cx.deferred = deferred;
-        if padding.is_empty() {
-            cx.spacers = Vec::new();
-        } else {
+        if !padding.is_empty() {
             text.join_padding(&padding, &mut cx.spacers);
+        } else if !cx.spacers.is_empty() {
+            cx.spacers = Vec::new();
         }
         let pretty_changed = cx.pretty.is_some() != pretty;
         if pretty_changed {

@@ -880,6 +880,8 @@ struct PaddingEdges {
     plain: String,
     /// The paragraph's direction, `None` from each line's content.
     right_to_left: Option<bool>,
+    /// Whether the whole paragraph runs left to right, once looked up.
+    one_way: Option<bool>,
     /// Nothing but plain neutrals up to here since the last letter.
     left_to: usize,
     /// Where the line starts that holds byte `seen`.
@@ -894,25 +896,42 @@ struct PaddingEdges {
 /// the padding could stand on the wrong side of a word. The levels are the same
 /// between two letters that run left to right, whatever stands between those
 /// and the padding.
-fn joiner_hides(s: &str, start: usize, end: usize, edges: &mut PaddingEdges) -> bool {
-    let (before, after) = (&s[..start], &s[end..]);
-    let (Some(a), Some(b)) = (before.chars().next_back(), after.chars().next()) else {
-        return false;
-    };
+fn joiner_hides(
+    s: &str,
+    pads: &[(usize, u32)],
+    (start, a): (usize, char),
+    (end, b): (usize, char),
+    edges: &mut PaddingEdges,
+) -> bool {
     let cursive = |c| matches!(c, '\u{1800}'..='\u{18AF}' | '\u{A840}'..='\u{A877}');
+    if cursive(a) && cursive(b) {
+        return false;
+    }
+    let one_way = || edges.right_to_left != Some(true) && runs_one_way(s, pads.len());
+    *edges.one_way.get_or_insert_with(one_way) || stays_level(s, (start, a), (end, b), edges)
+}
+
+/// [`joiner_hides`] for a text that may run both ways, by the letters nearest
+/// to the padding.
+#[inline(never)]
+fn stays_level(
+    s: &str,
+    (start, a): (usize, char),
+    (end, b): (usize, char),
+    edges: &mut PaddingEdges,
+) -> bool {
     let hebrew =
         |c| matches!(c, '\u{5D0}'..='\u{5F2}' | '\u{FB1F}'..='\u{FB28}' | '\u{FB2A}'..='\u{FB4F}');
-    if !a.is_ascii() && !b.is_ascii() {
-        if hebrew(a) && hebrew(b) {
-            return true;
-        }
-        if cursive(a) && cursive(b) {
-            return false;
-        }
-    }
-    // Still between the two letters of the edge before this one.
-    if end < edges.left_to {
+    // Or still between the two letters of the edge before this one.
+    if end < edges.left_to || hebrew(a) && hebrew(b) {
         return true;
+    }
+    let (before, after) = (&s[..start], &s[end..]);
+    // A row of digits, spaces and marks as long as `first_strong` looks.
+    if let Some(row) = before.as_bytes().last_chunk::<REACH>()
+        && row.iter().fold(true, |all, c| all & (c & 0xE0 == 0x20))
+    {
+        return false;
     }
     let before = if a.is_ascii_alphabetic() {
         Strong::Left
@@ -941,6 +960,47 @@ fn joiner_hides(s: &str, start: usize, end: usize, edges: &mut PaddingEdges) -> 
         ),
     }
 }
+
+/// Whether nothing in `s` runs right to left or changes the direction, so
+/// every character of a left-to-right paragraph has the same level. Goes by
+/// the UTF-8 bytes, 16 at a time on most processors: some characters that do
+/// neither count too, and [`first_strong`] looks at those. So it does at a
+/// text that is long for its `pads`, where that reads less.
+fn runs_one_way(s: &str, pads: usize) -> bool {
+    // Sixteen characters' first bytes, each with the two bytes after it.
+    let turns = |w: &[u8; 18]| {
+        let mut found = false;
+        for i in 0..16 {
+            let (a, b, c) = (w[i], w[i + 1], w[i + 2]);
+            // U+0580 to U+07FF, and U+0800 to U+08FF.
+            found |= (a.wrapping_sub(0xD6) < 10)
+                | ((a == 0xE0) & (b < 0xA4))
+                // U+2000 to U+200F, U+2028 to U+203F and U+2061 to U+207F.
+                | ((a == 0xE2) & (b == 0x80) & (c.wrapping_sub(0x90) >= 0x18))
+                | ((a == 0xE2) & (b == 0x81) & (c > 0xA0))
+                // U+FB00 to U+FEFF, and past U+FFFF all but U+1F000 to U+1FFFF.
+                | ((a == 0xEF) & (b.wrapping_sub(0xAC) < 0x10))
+                | ((a >= 0xF0) & (b != 0x9F));
+        }
+        found
+    };
+    if s.len() > pads * 64 {
+        return false;
+    }
+    let mut rest = s.as_bytes();
+    while let Some(w) = rest.first_chunk() {
+        if turns(w) {
+            return false;
+        }
+        rest = &rest[16..];
+    }
+    let mut end = [0; 18];
+    end[..rest.len()].copy_from_slice(rest);
+    !turns(&end)
+}
+
+/// How many characters [`first_strong`] looks at.
+const REACH: usize = 32;
 
 /// The first character that gives its neighbors a direction.
 #[derive(Clone, Copy, PartialEq)]
@@ -978,7 +1038,7 @@ fn first_strong(chars: &mut impl Iterator<Item = char>) -> Strong {
         kinds
     };
     let mut left = Strong::Left;
-    let mut room = 32;
+    let mut room = REACH;
     for c in chars {
         let kind = if c.is_ascii() {
             ASCII[c as usize]
@@ -1054,7 +1114,7 @@ fn padding_break(
             After, CombiningMark, ComplexContext, Contingent, HebrewLetter, Hyphen,
             RegionalIndicator, Space, WordJoiner, ZeroWidthJoiner,
         },
-        break_property, linebreaks, split_at_safe,
+        break_property,
     };
     let byte = pads[i].0;
     let right = byte + PADDING_PAIR;
@@ -1065,38 +1125,41 @@ fn padding_break(
         return true;
     }
     let class = |c: char| break_property(c as u32);
-    // The inner joiner of a pair right beside this edge holds it.
-    let glue = PADDING_GLUE.len_utf8();
-    let prev = i.checked_sub(1).map(|j| pads[j].0);
-    if edge == byte
-        && prev == Some(byte.wrapping_sub(PADDING_PAIR))
-        && s[byte - glue..].starts_with(PADDING_GLUE)
-        || edge == right
-            && pads.get(i + 1).is_some_and(|p| p.0 == right)
-            && s[right..].starts_with(PADDING_GLUE)
-    {
-        return false;
-    }
-    // The spacers right beside each other around this one.
-    let run = &mut edges.run;
-    if !run.contains(&i) {
-        *run = i..i + 1;
-        while run.start > 0 && pads[run.start - 1].0 + PADDING_PAIR == pads[run.start].0 {
-            run.start -= 1;
-        }
-        while pads
-            .get(run.end)
-            .is_some_and(|p| p.0 == pads[run.end - 1].0 + PADDING_PAIR)
+    let last = i > 0 && pads[i - 1].0 + PADDING_PAIR == byte;
+    let next = pads.get(i + 1).is_some_and(|p| p.0 == right);
+    let (mut start, mut end) = (byte, right);
+    if !last && !next {
+        edges.run = i..i + 1;
+    } else {
+        // The inner joiner of a pair right beside this edge holds it.
+        let glue = PADDING_GLUE.len_utf8();
+        if last && edge == byte && s[byte - glue..].starts_with(PADDING_GLUE)
+            || next && edge == right && s[right..].starts_with(PADDING_GLUE)
         {
-            run.end += 1;
+            return false;
         }
+        // The spacers right beside each other around this one.
+        let run = &mut edges.run;
+        if !run.contains(&i) {
+            *run = i..i + 1;
+            while run.start > 0 && pads[run.start - 1].0 + PADDING_PAIR == pads[run.start].0 {
+                run.start -= 1;
+            }
+            while pads
+                .get(run.end)
+                .is_some_and(|p| p.0 == pads[run.end - 1].0 + PADDING_PAIR)
+            {
+                run.end += 1;
+            }
+        }
+        start = pads[run.start].0;
+        end = pads[run.end - 1].0 + PADDING_PAIR;
     }
-    let (start, end) = (pads[run.start].0, pads[run.end - 1].0 + PADDING_PAIR);
-    let mut before = s[..start].chars().rev();
-    let (Some(a), Some(after)) = (before.next(), s[end..].chars().next()) else {
+    let before = &s[..start];
+    let (Some(a), Some(b)) = (before.chars().next_back(), s[end..].chars().next()) else {
         return false;
     };
-    let (a, b) = (class(a), class(after));
+    let (sides, a, b) = ((a, b), class(a), class(b));
     // No dictionary here: the platform knows whether a word goes on.
     if a == ComplexContext && b == ComplexContext {
         return false;
@@ -1112,7 +1175,7 @@ fn padding_break(
         CombiningMark | Space => false,
         RegionalIndicator => b != RegionalIndicator,
         // A Hebrew letter before it counts (LB21a), also behind marks.
-        Hyphen | After => before.next().is_none_or(|c| {
+        Hyphen | After => before.chars().rev().nth(1).is_none_or(|c| {
             !matches!(
                 class(c),
                 HebrewLetter | CombiningMark | ZeroWidthJoiner | WordJoiner | Contingent
@@ -1121,8 +1184,25 @@ fn padding_break(
         _ => true,
     };
     if by_class {
-        return has(HOLDS[a as usize], b) && joiner_hides(s, start, end, edges);
+        return has(HOLDS[a as usize], b)
+            && joiner_hides(s, pads, (start, sides.0), (end, sides.1), edges);
     }
+    breaks_differ(s, pads, edge, sides.1, edges)
+        && joiner_hides(s, pads, (start, sides.0), (end, sides.1), edges)
+}
+
+/// Whether the text breaks at `edge` with the padding of `edges.run`, and not
+/// before `after`, the character behind it, without any padding. Apart from
+/// [`padding_break`], which few texts leave for this.
+#[inline(never)]
+fn breaks_differ(
+    s: &str,
+    pads: &[(usize, u32)],
+    edge: usize,
+    after: char,
+    edges: &mut PaddingEdges,
+) -> bool {
+    use unicode_linebreak::{linebreaks, split_at_safe};
     let (_, left) = split_at_safe(&s[..edge]);
     let next = s[edge..].chars().next().expect("inside the paragraph");
     let padded = &s[edge - left.len()..edge + next.len_utf8()];
@@ -1145,13 +1225,14 @@ fn padding_break(
     }
     let at = plain.len();
     plain.push(after);
-    !linebreaks(plain).any(|(i, _)| i == at) && joiner_hides(s, start, end, edges)
+    !linebreaks(plain).any(|(i, _)| i == at)
 }
 
 impl AttributedText {
     /// Puts the padding attachments of the finished paragraph that would
     /// split a word on U+2060 in place of U+FFFC. Both characters take three
     /// bytes and one UTF-16 unit, so no offset moves.
+    #[inline(never)]
     pub(crate) fn join_padding(&mut self, pads: &[(usize, u32)], spacers: &mut Vec<u32>) {
         spacers.clear();
         spacers.reserve(pads.len() * 2);
@@ -3838,6 +3919,30 @@ fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No character that turns the text slips past the scan, wherever it
+    /// stands among the 16 bytes, and ordinary text stays on the fast path.
+    #[test]
+    fn the_one_way_scan_finds_every_character_that_turns_the_text() {
+        for c in (1..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            let turns = crate::core::is_right_to_left(c)
+                || matches!(c, '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            if turns {
+                for at in [0, 1, 13, 14, 15, 16, 17, 18] {
+                    let text = format!("{}{c}{}", "a".repeat(at), "b".repeat(at % 3));
+                    assert!(!runs_one_way(&text, 2), "{text:?}");
+                }
+            }
+        }
+        for text in [
+            "",
+            "a\u{fffc}\u{2060}→\u{2060}\u{fffc}b “c” — d… ≤ 1,234\n",
+            "слово 類型 カー 한글 ไทย हिन्दी 😀",
+        ] {
+            assert!(runs_one_way(text, 2), "{text:?}");
+        }
+        assert!(!runs_one_way(&"a".repeat(129), 2));
+    }
 
     /// The tables against `unicode_linebreak` itself, with every two classes
     /// before the pair.

@@ -2154,6 +2154,9 @@ fn padding_inside_a_word_stands_on_a_joiner_where_letters_do_not_change() {
         ("קובץ ", "abc", "-ים", [false, false]),
         ("קובץ a", "bc", "d", [true, true]),
         ("in ", "1990", "-1995", [false, true]),
+        // No letter near, and none that runs right to left anywhere.
+        ("→", "→", "→", [true, true]),
+        ("קובץ →", "→", "→", [false, false]),
     ] {
         let mut c = core();
         apply(&mut c, hidden_span_ops(false));
