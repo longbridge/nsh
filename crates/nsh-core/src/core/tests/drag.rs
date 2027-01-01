@@ -481,6 +481,206 @@ fn every_destination_of_a_page_is_asked_as_the_page_comes_in() {
 }
 
 #[test]
+fn a_row_bound_as_it_comes_in_is_asked_once() {
+    use PointerType::Mouse;
+    let mut c = board();
+    send(&mut c, TouchPhase::Start, Mouse, 10.0);
+    send(&mut c, TouchPhase::Move, Mouse, 60.0);
+    let session = c.drag.session().unwrap();
+    // As JS makes a list's cell: it listens, is put in, then is bound.
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let mut ops = vec![
+        create(14),
+        create(12),
+        style_op(12, &[("height", StyleValue::Number(100.0))]),
+    ];
+    ops.extend(listen(12, &DESTINATION));
+    ops.extend([insert(14, 12), insert(ROOT_ID, 14)]);
+    apply(&mut c, ops);
+    let cell = c.key(14).unwrap();
+    c.drag_cell_rebound(cell);
+    c.commit();
+    drag_events(&mut c);
+    send(&mut c, TouchPhase::Move, Mouse, 250.0);
+    c.drag_tick(session);
+    c.drag_tick(session);
+    let of_row: Vec<_> = drag_events(&mut c)
+        .into_iter()
+        .filter(|e| e.0 == 12 && e.1 != EventKind::DragOver)
+        .collect();
+    assert_eq!(of_row, [(12, EventKind::DragEnter, 0.0)]);
+}
+
+#[test]
+fn a_release_right_after_a_page_came_in_drops_on_it() {
+    use PointerType::Mouse;
+    let mut c = board();
+    send(&mut c, TouchPhase::Start, Mouse, 10.0);
+    send(&mut c, TouchPhase::Move, Mouse, 60.0);
+    let mut ops = vec![
+        Op::Create {
+            id: 12,
+            tag: Tag::View,
+        },
+        style_op(12, &[("height", StyleValue::Number(100.0))]),
+    ];
+    ops.extend(listen(12, &DESTINATION));
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: 12,
+        before: None,
+    });
+    apply(&mut c, ops);
+    c.commit();
+    send(&mut c, TouchPhase::End, Mouse, 250.0);
+    assert!(drag_events(&mut c).contains(&(12, EventKind::Drop, 10.0)));
+}
+
+#[test]
+fn a_drag_of_a_closed_dialog_asks_nothing_in_the_next_one() {
+    use PointerType::Mouse;
+    for ops in leaves(30) {
+        let case = format!("{ops:?}");
+        let mut c = core();
+        add(&mut c, 30, Tag::Modal, ROOT_ID, &[]);
+        add(
+            &mut c,
+            2,
+            Tag::View,
+            30,
+            &[("height", StyleValue::Number(40.0))],
+        );
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::DragValue(Some(DragValue::new("bot"))),
+            }],
+        );
+        c.commit();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        assert!(c.drag.session().is_some());
+        // The next dialog may take the key of the one released.
+        apply(&mut c, ops);
+        add(&mut c, 50, Tag::Modal, ROOT_ID, &[]);
+        add(&mut c, 52, Tag::View, 50, &[]);
+        apply(&mut c, listen(52, &DESTINATION));
+        assert_ne!(c.drag.takes(52), Some(true), "{case}");
+    }
+}
+
+#[test]
+fn a_popup_of_the_dialog_a_drag_is_in_is_asked_before_it_shows() {
+    use PointerType::Mouse;
+    // The dialog the popup goes in, or the surface beside it.
+    for (parent, takes) in [(30, true), (ROOT_ID, false)] {
+        let mut c = core();
+        add(&mut c, 30, Tag::Modal, ROOT_ID, &[]);
+        add(
+            &mut c,
+            2,
+            Tag::View,
+            30,
+            &[("height", StyleValue::Number(40.0))],
+        );
+        add(&mut c, 4, Tag::View, 30, &[]);
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::DragValue(Some(DragValue::new("bot"))),
+            }],
+        );
+        c.commit();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        // A destination in a popup, then another asked in the same batch,
+        // before the popup has a host.
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let create = |id, tag| Op::Create { id, tag };
+        let mut ops = vec![create(40, Tag::Overlay), create(42, Tag::View)];
+        ops.extend(listen(42, &DESTINATION));
+        ops.extend([insert(40, 42), insert(parent, 40)]);
+        ops.extend(listen(4, &DESTINATION));
+        apply(&mut c, ops);
+        c.commit();
+        let session = c.drag.session().unwrap();
+        c.drag_tick(session);
+        assert_eq!(c.drag.takes(42), Some(takes), "in {parent}");
+    }
+}
+
+#[test]
+fn a_destination_moved_out_of_a_closed_dialog_is_asked_whenever_that_is_released() {
+    use PointerType::Mouse;
+    for ops in leaves(30) {
+        let case = format!("{ops:?}");
+        let mut c = board();
+        add(&mut c, 30, Tag::Modal, ROOT_ID, &[]);
+        add(&mut c, 32, Tag::View, 30, &[]);
+        apply(&mut c, listen(32, &DESTINATION));
+        c.commit();
+        apply(&mut c, ops);
+        c.commit();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        assert_eq!(c.drag.takes(32), None, "{case}");
+        apply(
+            &mut c,
+            vec![Op::Insert {
+                parent: ROOT_ID,
+                child: 32,
+                before: None,
+            }],
+        );
+        c.commit();
+        let session = c.drag.session().unwrap();
+        c.drag_tick(session);
+        assert_eq!(c.drag.takes(32), Some(true), "{case}");
+    }
+}
+
+#[test]
+fn the_scroll_view_of_a_page_as_large_as_the_one_it_replaces_is_stepped() {
+    let mut c = scroll_around_view(0.0, 30.0);
+    hold(&mut c, 6, (10.0, 30.0));
+    c.component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch(TouchPhase::Move, PointerType::Mouse, 10.0, 296.0, &[6]),
+    );
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(2));
+    apply(&mut c, [6, 4, 2].map(|id| Op::Release { id }).into());
+    for (id, tag, parent, height) in [
+        (20, Tag::Scroll, ROOT_ID, 300.0),
+        (22, Tag::View, 20, 1000.0),
+        (24, Tag::View, 22, 30.0),
+    ] {
+        add(
+            &mut c,
+            id,
+            tag,
+            parent,
+            &[("height", StyleValue::Number(height))],
+        );
+    }
+    c.commit();
+    let session = c.drag.session().unwrap();
+    c.drag_tick(session);
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(20));
+}
+
+#[test]
 fn a_drag_ends_as_the_dialog_it_started_in_goes() {
     use StyleValue::Number;
     for next in ["tick", "move", "release"] {

@@ -76,7 +76,7 @@
 //! `data-dragging` styles the source and `data-drag-over` the destination
 //! under the pointer meanwhile, merged with what a component projects.
 
-use std::time::Duration;
+use std::{cell::Cell, time::Duration};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -138,13 +138,6 @@ impl DragState {
     /// Nothing to drag, nothing dragged.
     pub(super) fn is_idle(&self) -> bool {
         self.sources.is_empty() && self.active.is_none()
-    }
-
-    /// A node was put in another.
-    pub(super) fn note_inserted(&mut self) {
-        if let Some(drag) = self.active.as_deref_mut() {
-            drag.inserted = true;
-        }
     }
 
     /// The drag going on, by its session.
@@ -236,22 +229,17 @@ struct Drag {
     /// takes the value (`None`: its JS function has not answered yet).
     answers: FxHashMap<NodeId, (u32, Option<bool>)>,
     /// The destinations that were out of the tree when it was their turn to
-    /// be asked: looked at again in the tick after a node is inserted.
-    out: Vec<NodeId>,
-    /// Whether a node was put in another since [`Core::ask_come_in`] looked
-    /// last: nothing else brings one into the tree. Kept here, not in
-    /// [`DragState`]: that would move the fields of the core behind it, and
-    /// scrolling runs slower then.
-    inserted: bool,
+    /// be asked: asked once they are put in it ([`Core::drag_inserted`]).
+    out: FxHashSet<NodeId>,
     /// Askings so far: an answer to one asked again since is dropped.
     asked: u32,
     /// The scroll views and lists of the tree, and how many nodes the tree
     /// had when they were listed.
     scrollers: Vec<NodeId>,
-    listed_at: usize,
+    listed_at: Cell<usize>,
     /// Room for the scroll views the pointer is near an edge of: key, id,
     /// step and depth. Empty between ticks.
-    near: std::cell::Cell<Vec<(Key, NodeId, f32, u32)>>,
+    near: Cell<Vec<(Key, NodeId, f32, u32)>>,
     /// The next tick.
     ticker: Option<Task<()>>,
 }
@@ -380,11 +368,10 @@ impl<M: TextEngine> Core<M> {
             pointer: at,
             over: None,
             answers: FxHashMap::default(),
-            out: Vec::new(),
-            inserted: false,
+            out: FxHashSet::default(),
             asked: 0,
             scrollers: Vec::new(),
-            listed_at: usize::MAX,
+            listed_at: Cell::new(usize::MAX),
             near: Default::default(),
             ticker: None,
         }));
@@ -607,27 +594,29 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// [`Self::root_view_of`] `key`; `None` when that is only the top of a
-    /// tree of views taken out, or not put in yet.
+    /// The root view `key` is in as the tree is now, [`Self::root_view_of`]
+    /// once what is in the tree is laid out; `None` when it is out of the
+    /// tree, whether what is around it is released or not.
     fn root_view_in_tree(&self, key: Key) -> Option<Key> {
-        let mut k = key;
-        loop {
+        let (mut k, mut root, mut in_overlay) = (key, None, false);
+        while k != NO_KEY {
+            if k == self.root {
+                return Some(root.unwrap_or(k));
+            }
             let n = &self.nodes[k as usize];
-            if n.is_overlay() {
-                // One with no host is not shown, or is out of the tree.
-                return match self.overlay(k).and_then(|o| o.host) {
-                    Some(_) => Some(self.root_view_of(k)),
-                    None => self.in_tree(k).then_some(self.root),
+            if root.is_none() {
+                // An overlay shows in the window or dialog around it, and its
+                // `host` is not known until the commit.
+                let own = match in_overlay {
+                    true => n.kind == Kind::Modal,
+                    false => self.own_root_view(k),
                 };
-            }
-            if k == self.root || self.own_root_view(k) {
-                return Some(k);
-            }
-            if n.parent == NO_KEY {
-                return None;
+                root = own.then_some(k);
+                in_overlay |= n.is_overlay();
             }
             k = n.parent;
         }
+        None
     }
 
     /// Asks destination `id` whether it takes the drag's value, once per
@@ -641,12 +630,14 @@ impl<M: TextEngine> Core<M> {
         };
         drag.asked += 1;
         let Some(root_view) = root_view else {
-            drag.out.push(id);
+            drag.out.insert(id);
             drag.answers.insert(id, (drag.asked, None));
             return;
         };
-        let (session, ask, value, root) = (drag.session, drag.asked, drag.value.clone(), drag.root);
-        let answer = match (root_view == root, self.drag.can_drop.get(&id).cloned()) {
+        let (session, ask, value) = (drag.session, drag.asked, drag.value.clone());
+        // By its id: the key of a dialog that closed may be another's now.
+        let in_root = self.nodes[root_view as usize].id == drag.root_id;
+        let answer = match (in_root, self.drag.can_drop.get(&id).cloned()) {
             (false, _) => Some(false),
             (true, None) => Some(true),
             (true, Some(can_drop)) => {
@@ -733,43 +724,32 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The destinations that came into the tree since they were to be asked
-    /// are asked next.
-    fn ask_come_in(&mut self) {
+    /// Node `child` was put in `parent`, from `from` ([`NO_KEY`]: from none).
+    pub(super) fn drag_inserted(&mut self, parent: Key, child: Key, from: Key) {
+        if let Some(drag) = self.drag.active.as_deref()
+            && !drag.out.is_empty()
+        {
+            self.ask_come_in(parent, child, from);
+        }
+    }
+
+    /// The destinations waiting in `child` are asked next, when it came into
+    /// the tree: only an insert brings one in.
+    #[cold]
+    fn ask_come_in(&mut self, parent: Key, child: Key, from: Key) {
+        if self.in_tree(from) || !self.in_tree(parent) {
+            return;
+        }
         let Some(drag) = self.drag.active.as_deref_mut() else {
             return;
         };
-        if drag.out.is_empty() || !std::mem::take(&mut drag.inserted) {
-            return;
-        }
-        let mut out = std::mem::take(&mut drag.out);
-        let mut came_in = Vec::new();
-        // A page taken out has many under one view, all in the tree or not.
-        let mut asked = (NO_KEY, false);
-        out.retain(|&id| {
-            let Ok(key) = self.key(id) else {
-                return false;
-            };
+        let mut left = vec![child];
+        while let Some(key) = left.pop() {
             let n = &self.nodes[key as usize];
-            let (parent, top) = (n.parent, n.is_overlay() || self.own_root_view(key));
-            let waits = if !top && parent != NO_KEY && parent == asked.0 {
-                asked.1
-            } else {
-                self.root_view_in_tree(key).is_none()
-            };
-            if !top {
-                asked = (parent, waits);
+            if n.events.contains(EventKind::Drop) && drag.out.remove(&n.id) {
+                drag.answers.remove(&n.id);
             }
-            if !waits {
-                came_in.push(id);
-            }
-            waits
-        });
-        if let Some(drag) = self.drag.active.as_deref_mut() {
-            for id in came_in {
-                drag.answers.remove(&id);
-            }
-            drag.out = out;
+            left.extend_from_slice(&n.children);
         }
     }
 
@@ -796,7 +776,6 @@ impl<M: TextEngine> Core<M> {
         if self.drag_root_left() {
             return self.end_drag();
         }
-        self.ask_come_in();
         if let Some((id, command)) = self.auto_scroll() {
             let _ = self.apply_op(Op::Command { id, command });
         }
@@ -813,7 +792,7 @@ impl<M: TextEngine> Core<M> {
         let count = self.nodes.len();
         let drag = self.drag.active.as_deref()?;
         // Listed again only when nodes came or went.
-        if drag.listed_at != count {
+        if drag.listed_at.get() != count {
             let scrollers = self
                 .nodes
                 .iter()
@@ -822,7 +801,7 @@ impl<M: TextEngine> Core<M> {
                 .collect();
             let drag = self.drag.active.as_deref_mut()?;
             drag.scrollers = scrollers;
-            drag.listed_at = count;
+            drag.listed_at.set(count);
         }
         let drag = self.drag.active.as_deref()?;
         let (at, root) = (drag.pointer, drag.root);
@@ -832,6 +811,8 @@ impl<M: TextEngine> Core<M> {
         let mut near = Vec::new();
         for &id in &drag.scrollers {
             let Ok(key) = self.key(id) else {
+                // As many may have come as went: the next tick lists them.
+                drag.listed_at.set(usize::MAX);
                 continue;
             };
             let n = &self.nodes[key as usize];
@@ -1051,9 +1032,14 @@ impl<M: TextEngine> Core<M> {
             self.drag.targets.remove(&id);
             if let Some(drag) = self.drag.active.as_mut() {
                 drag.answers.remove(&id);
+                drag.out.remove(&id);
             }
         }
-        if self.drag.active.is_some() {
+        // JS makes a page before it puts it in the tree: its destinations are
+        // asked together once it is.
+        if self.drag.active.is_some()
+            && (!listens || self.key(id).is_ok_and(|key| self.in_tree(key)))
+        {
             self.resolve_drag();
         }
     }
@@ -1075,6 +1061,7 @@ impl<M: TextEngine> Core<M> {
         };
         if target {
             drag.answers.remove(&id);
+            drag.out.remove(&id);
             if drag.over.is_some_and(|(o, _)| o == id) {
                 drag.over = None;
             }
