@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Handler;
@@ -68,8 +69,9 @@ import org.json.JSONTokener;
 @SuppressLint({"ViewConstructor", "SetJavaScriptEnabled"})
 final class WebBox extends WidgetBox {
     private Page web;
-    /** Captures sharing this page's texture; ordinary WebViews need no extra layer. */
+    /** Captures sharing this page's layer; ordinary WebViews need no extra layer. */
     private int captureLayers;
+    private WebLayer layer;
     /** Source kind (0 none, 1 uri, 2 html) and fields; null before the first load. */
     private Object[] source;
     private String injected, injectedBefore, userAgent;
@@ -198,7 +200,6 @@ final class WebBox extends WidgetBox {
 
     private void attach(Page web) {
         web.box = this;
-        if (captureLayers > 0) web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         if (pageBackground != 0) web.setBackgroundColor(pageBackground);
         web.getSettings().setDomStorageEnabled(true);
         // Match WKWebView and desktop engines: media the page starts from a native message (WebRTC audio)
@@ -279,6 +280,19 @@ final class WebBox extends WidgetBox {
             return super.overScrollBy(deltaX, deltaY, scrollX, scrollY, scrollRangeX, scrollRangeY, maxOverScrollX,
                     maxOverScrollY, isTouchEvent);
         }
+
+        /** Through the layer it shares with the backdrops over it, while there are any. */
+        @Override
+        public void draw(Canvas canvas) {
+            WebLayer layer = box == null ? null : box.layer;
+            if (layer == null || !canvas.isHardwareAccelerated()) super.draw(canvas);
+            else layer.draw(canvas, this);
+        }
+
+        /** The page itself, on the canvas of its layer. */
+        void drawPage(Canvas canvas) {
+            super.draw(canvas);
+        }
     }
 
     /** {@code ref.focus()}: hands the page the hardware keyboard, whose keys go to what the page itself focused. */
@@ -350,13 +364,27 @@ final class WebBox extends WidgetBox {
         if (!scrollable) view.evaluateJavascript(NO_SCROLL, null);
     }
 
-    /** Lets captures sample the page without replaying its functor at another viewport size. */
+    /** Lets captures sample the page without replaying its functor at another viewport size ({@link WebLayer}). */
     void retainCaptureLayer() {
-        if (captureLayers++ == 0) web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        if (captureLayers++ > 0) return;
+        layer = new WebLayer();
+        web.invalidate();
     }
 
     void releaseCaptureLayer() {
-        if (--captureLayers == 0) web.setLayerType(View.LAYER_TYPE_NONE, null);
+        if (--captureLayers > 0) return;
+        layer = null;
+        web.invalidate();
+    }
+
+    /** The layer captures sample the page from, null while none does (tests). */
+    WebLayer captureLayer() {
+        return layer;
+    }
+
+    /** What shows of the page may have moved: the layer captures sample it from follows. */
+    void placeCaptureLayer() {
+        if (layer.follow(web)) web.invalidate();
     }
 
     /**
