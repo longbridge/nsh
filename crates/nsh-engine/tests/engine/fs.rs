@@ -521,7 +521,7 @@ import fs from "fs/promises";
   const streamed = fs.writeFile("large", chunks());
   await fs.writeFile("beside", new Uint8Array(64 * 1024 * 1024));
   await streamed;
-  await fs.writeFile("body", new Response("from a response").body);
+  await fs.writeFile("body", new Response("from a response").body!);
   // Bytes are written whole, whatever they were given to iterate with.
   const bytes = Object.defineProperty(new Uint8Array([104, 105]), Symbol.asyncIterator, {
     get() { throw new Error("looked up"); },
@@ -550,6 +550,101 @@ import fs from "fs/promises";
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A stream is written whatever the app's types say of it: as what it is, and
+/// as `any`, which nshs converts to what `writeFile` takes before the call. It
+/// must reach the core as the iterable, not as its text, and end when the
+/// write fails.
+#[test]
+fn a_stream_is_written_of_its_type_and_as_any() {
+    let (root, app) = support_dir("streamed-types");
+    let (_engine, rx) = start(
+        r#"
+import { writeFile } from "fs/promises";
+const ended: string[] = [];
+async function* chunks(name: string): AsyncGenerator<string | Uint8Array> {
+  try {
+    yield "a";
+    yield new Uint8Array([98, 99]);
+  } finally {
+    ended.push(name);
+  }
+}
+async function* wrong(name: string): AsyncGenerator<any> {
+  try {
+    yield "a";
+    yield 7;
+    yield "b";
+  } finally {
+    ended.push(name);
+  }
+}
+class Parts {
+  async *[Symbol.asyncIterator](): AsyncGenerator<string> {
+    yield "of ";
+    yield "a class";
+  }
+}
+async function fails(name: string, data: any): Promise<void> {
+  let why = "written";
+  try { await writeFile(name, data); } catch (e) { why = e instanceof TypeError ? "TypeError" : String(e); }
+  // `return()` runs in a turn of its own.
+  await new Promise<void>((r) => setTimeout(r, 0));
+  ended.push(why);
+}
+(async () => {
+  await writeFile("generator", chunks("typed"));
+  const generator: any = chunks("any");
+  await writeFile("generator-any", generator);
+  await writeFile("body", new Response("from a response").body!);
+  const body: any = new Response("from a response").body;
+  await writeFile("body-any", body);
+  await writeFile("class", new Parts());
+  const parts: any = new Parts();
+  await writeFile("class-any", parts);
+  let why = "written";
+  try { await writeFile("wrong", wrong("wrong")); } catch (e) { why = e instanceof TypeError ? "TypeError" : String(e); }
+  await new Promise<void>((r) => setTimeout(r, 0));
+  ended.push(why);
+  await fails("wrong-any", wrong("wrong any"));
+  await fails("object", { a: 1 });
+  // An iterator of the app's own that gives no result is ended too.
+  const empty: any = {
+    [Symbol.asyncIterator]: (): any => ({
+      next: async (): Promise<any> => undefined,
+      return: async (): Promise<any> => { ended.push("empty"); return { done: true }; },
+    }),
+  };
+  await fails("empty", empty);
+  class Throws { get [Symbol.asyncIterator](): any { throw new RangeError("looked up"); } }
+  const throws: any = new Throws();
+  await fails("throws", throws);
+  report(ended.join(","));
+})().catch((e) => report(String(e)));
+"#,
+        DATA_GRANT,
+        Some(root.clone()),
+        Default::default(),
+    );
+    assert_eq!(
+        shown(&rx, "done"),
+        "done typed,any,wrong,TypeError,wrong any,TypeError,TypeError,empty,TypeError,\
+         RangeError: looked up"
+    );
+    for (name, expected) in [
+        ("generator", "abc"),
+        ("body", "from a response"),
+        ("class", "of a class"),
+        ("wrong", "a"),
+    ] {
+        for name in [name.to_owned(), format!("{name}-any")] {
+            let written = std::fs::read_to_string(app.join(&name)).unwrap();
+            assert_eq!(written, expected, "{name}");
+        }
+    }
+    assert!(!app.join("object").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A streamed write that fails rejects with why and lets go of the iterable:
 /// one that threw is over, one that gave no data is returned from, and one
 /// whose file did not open was never begun.
@@ -561,7 +656,7 @@ fn a_failed_streamed_write_says_why_and_ends_the_iterable() {
 import fs from "fs/promises";
 (async () => {
   const seen = [];
-  const why = async (path, data) => {
+  const why = async (path: string, data: any) => {
     try { await fs.writeFile(path, data); seen.push("written"); }
     catch (e) { seen.push(`${e instanceof TypeError} ${e.name} ${e.code} ${e.message}`); }
   };
@@ -580,7 +675,7 @@ import fs from "fs/promises";
   await new Promise((r) => setTimeout(r, 0));
   seen.push(`cancelled ${cancelled}`);
   await why("aborted", new ReadableStream({ start: (c) => c.error(AbortSignal.abort().reason) }));
-  const body = new Response("again").body;
+  const body = new Response("again").body!;
   await why("missing/file", body);
   seen.push(`locked ${body.locked}`);
   await why("retried", body);
@@ -629,7 +724,7 @@ import fs from "fs/promises";
   data[limit / 2] = 2;
   data[limit - 1] = 3;
   // Nothing settles within one turn: the second write finds no budget left.
-  const [large, small] = await Promise.allSettled([fs.writeFile("large", data), fs.writeFile("small", "x")]);
+  const [large, small]: any[] = await Promise.allSettled([fs.writeFile("large", data), fs.writeFile("small", "x")]);
   const budget = large.status === "fulfilled" && small.reason?.code === "ERR_NSH_QUOTA_EXCEEDED";
   await fs.writeFile("small", "x");
   const back = await fs.readFile("large");
