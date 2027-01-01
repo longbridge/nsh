@@ -28,6 +28,7 @@
     "weekdayFirst": false,
     "weekdaySep": " ",
     "dateTimeSep": ", ",
+    "dateTimeAt": " ",
     "names": {
       "months": [
         "Ocak",

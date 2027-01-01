@@ -108,18 +108,32 @@ pub enum MediaSessionAction {
     Pause,
     /// Stop playback.
     Stop,
+    /// Go to the next track.
+    #[prop(rename = "nexttrack")]
+    NextTrack,
+    /// Go to the previous track.
+    #[prop(rename = "previoustrack")]
+    PreviousTrack,
 }
 
 impl MediaSessionAction {
     /// Every supported transport action, in index order.
-    pub const ALL: [Self; 3] = [Self::Play, Self::Pause, Self::Stop];
+    pub const ALL: &[Self] = &[
+        Self::Play,
+        Self::Pause,
+        Self::Stop,
+        Self::NextTrack,
+        Self::PreviousTrack,
+    ];
 
-    /// Its JS and protocol name (`"play"`, `"pause"`, `"stop"`).
+    /// Its JS and protocol name.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Play => "play",
             Self::Pause => "pause",
             Self::Stop => "stop",
+            Self::NextTrack => "nexttrack",
+            Self::PreviousTrack => "previoustrack",
         }
     }
 
@@ -129,16 +143,20 @@ impl MediaSessionAction {
             "play" => Self::Play,
             "pause" => Self::Pause,
             "stop" => Self::Stop,
+            "nexttrack" => Self::NextTrack,
+            "previoustrack" => Self::PreviousTrack,
             _ => return None,
         })
     }
 
-    /// Slot index in `[0..3)`.
+    /// Slot index in [`Self::ALL`].
     pub(crate) const fn index(self) -> usize {
         match self {
             Self::Play => 0,
             Self::Pause => 1,
             Self::Stop => 2,
+            Self::NextTrack => 3,
+            Self::PreviousTrack => 4,
         }
     }
 
@@ -171,17 +189,27 @@ pub struct MediaSessionActions {
     pub pause: bool,
     /// [`MediaSessionAction::Stop`] has a handler.
     pub stop: bool,
+    /// [`MediaSessionAction::NextTrack`] has a handler.
+    pub next_track: bool,
+    /// [`MediaSessionAction::PreviousTrack`] has a handler.
+    pub previous_track: bool,
 }
 
 impl MediaSessionActions {
-    /// Creates an enabled-actions mask for `play`, `pause` and `stop`.
+    /// Creates a mask for `play`, `pause` and `stop`. Enable track actions with [`Self::set`].
     pub const fn new(play: bool, pause: bool, stop: bool) -> Self {
-        Self { play, pause, stop }
+        Self {
+            play,
+            pause,
+            stop,
+            next_track: false,
+            previous_track: false,
+        }
     }
 
     /// Whether at least one transport action has a handler.
     pub const fn any(self) -> bool {
-        self.play || self.pause || self.stop
+        self.play || self.pause || self.stop || self.next_track || self.previous_track
     }
 
     /// Whether `action` has a handler.
@@ -190,6 +218,8 @@ impl MediaSessionActions {
             MediaSessionAction::Play => self.play,
             MediaSessionAction::Pause => self.pause,
             MediaSessionAction::Stop => self.stop,
+            MediaSessionAction::NextTrack => self.next_track,
+            MediaSessionAction::PreviousTrack => self.previous_track,
         }
     }
 
@@ -199,6 +229,8 @@ impl MediaSessionActions {
             MediaSessionAction::Play => self.play = enabled,
             MediaSessionAction::Pause => self.pause = enabled,
             MediaSessionAction::Stop => self.stop = enabled,
+            MediaSessionAction::NextTrack => self.next_track = enabled,
+            MediaSessionAction::PreviousTrack => self.previous_track = enabled,
         }
     }
 
@@ -302,7 +334,8 @@ mod tests {
 
         let mut mask = MediaSessionActions::default();
         assert!(!mask.any());
-        for action in MediaSessionAction::ALL {
+        for (index, &action) in MediaSessionAction::ALL.iter().enumerate() {
+            assert_eq!(action.index(), index);
             assert_eq!(MediaSessionAction::from_name(action.as_str()), Some(action));
             assert_eq!(
                 MediaSessionAction::from_payload(&action.payload()),
@@ -311,6 +344,8 @@ mod tests {
             mask.set(action, true);
             assert!(mask.get(action));
             assert!(mask.any());
+            mask.set(action, false);
+            assert!(!mask.any());
         }
         assert_eq!(MediaSessionAction::from_name("seekto"), None);
         assert_eq!(MediaSessionAction::from_payload(&EventPayload::None), None);

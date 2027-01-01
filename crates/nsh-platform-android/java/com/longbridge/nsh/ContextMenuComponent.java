@@ -27,6 +27,9 @@ import java.util.function.BooleanSupplier;
  * New items change an open menu at once. {@code open} set false closes it. Asked for a menu it cannot show (gone
  * from the window, disabled, no items), it tells {@code close} at once, so
  * {@code open} does not stay set.
+ *
+ * <p>With {@code links}, it is the menu of a link in a {@code TextView}: the
+ * component covers the whole view, and the menu drops from the held point.
  */
 final class ContextMenuComponent implements NshComponent {
     /** Its name ({@code nsh_core::platform::CONTEXT_MENU_COMPONENT}). */
@@ -44,6 +47,8 @@ final class ContextMenuComponent implements NshComponent {
     private List<SystemMenus.Entry> items = new ArrayList<>();
     private String title;
     private boolean disabled;
+    /** The menu of a link in the view: it drops from the held point. */
+    private boolean links;
     /** Where a finger asked for it, in the surface's points (null: none). */
     private float[] at;
     /** The menu shown (null: none). */
@@ -80,6 +85,9 @@ final class ContextMenuComponent implements NshComponent {
             case "disabled":
                 disabled = Boolean.TRUE.equals(value);
                 break;
+            case "links":
+                links = Boolean.TRUE.equals(value);
+                break;
             case "at":
                 at = point(value);
                 break;
@@ -111,8 +119,20 @@ final class ContextMenuComponent implements NshComponent {
             return;
         }
         boolean held = at != null;
-        anchor.setTranslationY(dropLine());
-        SystemMenus.Popup popup = SystemMenus.popup(context, night.getAsBoolean(), anchor, Gravity.END, title,
+        boolean atPoint = links && held;
+        if (atPoint) {
+            FrameLayout.LayoutParams line = (FrameLayout.LayoutParams) anchor.getLayoutParams();
+            line.width = 0;
+            // From the left, also in a right-to-left view: the point is.
+            line.gravity = Gravity.TOP | Gravity.LEFT;
+            anchor.setRight(anchor.getLeft());
+            anchor.setTranslationX(inRoot(0));
+            anchor.setTranslationY(inRoot(1));
+        } else {
+            anchor.setTranslationY(dropLine());
+        }
+        SystemMenus.Popup popup = SystemMenus.popup(context, night.getAsBoolean(), anchor,
+                atPoint ? Gravity.START : Gravity.END, title,
                 items, e -> events.emit(e.closeOnSelect ? "select" : "selectOpen", e.id));
         popup.setOnDismissListener(() -> {
             if (shown != popup) return;
@@ -135,15 +155,16 @@ final class ContextMenuComponent implements NshComponent {
         if (!root.getLocalVisibleRect(visible)) return height;
         if (visible.bottom >= height) return height;
         float y = visible.bottom;
-        if (at != null) {
-            View surface = surface();
-            int[] origin = new int[2], mine = new int[2];
-            surface.getLocationOnScreen(origin);
-            root.getLocationOnScreen(mine);
-            float density = context.getResources().getDisplayMetrics().density;
-            y = origin[1] + at[1] * density - mine[1];
-        }
+        if (at != null) y = inRoot(1);
         return Math.max(visible.top, Math.min(y, visible.bottom));
+    }
+
+    /** The held point ({@link #at}) in the component's pixels: x (0) or y (1). */
+    private float inRoot(int axis) {
+        int[] origin = new int[2], mine = new int[2];
+        surface().getLocationOnScreen(origin);
+        root.getLocationOnScreen(mine);
+        return origin[axis] + at[axis] * context.getResources().getDisplayMetrics().density - mine[axis];
     }
 
     /**

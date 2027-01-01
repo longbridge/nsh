@@ -160,12 +160,14 @@ impl Grown {
         alignments: &nsh_core::AttachmentAlignments,
     ) -> u32 {
         let old = &self.text;
-        let mut at = old
-            .text
-            .encode_utf16()
-            .zip(units)
-            .take_while(|(a, b)| a == *b)
-            .count() as u32;
+        // Most often it only grew: comparing the bytes takes a fraction of the
+        // time the units one by one do.
+        let mut at = if t.text.starts_with(&old.text) {
+            self.len
+        } else {
+            let old = old.text.encode_utf16();
+            old.zip(units).take_while(|(a, b)| a == *b).count() as u32
+        };
         if let Some((a, b)) = old.spans.iter().zip(&t.spans).find(|(a, b)| a != b) {
             at = at.min(if (a.start, a.style) == (b.start, b.style) {
                 a.end.min(b.end)

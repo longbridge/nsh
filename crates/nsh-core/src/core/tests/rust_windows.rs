@@ -1573,6 +1573,49 @@ fn closing_the_implicit_main_window_quits_unless_a_quit_mode_is_set() {
     );
 }
 
+/// The updater restarts an app that declares capabilities without
+/// `application`; the app's own restarts are refused, before and after.
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+#[test]
+fn only_the_updater_restarts_without_the_application_capability() {
+    use crate::element::desktop::{restart, restart_for_updater};
+    let mut c = core();
+    c.set_access(std::sync::Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(&serde_json::json!({})).unwrap(),
+        granted: None,
+    }));
+    c.mount_root(&Root::of::<Empty>());
+    let _ = c.commit();
+    let restarts = |c: &mut Core<FakeEngine>, ask: &[fn()]| {
+        {
+            let _entered = c.components.runtime.enter();
+            ask.iter().for_each(|ask| ask());
+        }
+        c.commit().map_or(0, |batch| {
+            app_commands(&batch)
+                .iter()
+                .filter(|command| **command == DesktopCommand::Restart)
+                .count()
+        })
+    };
+    assert_eq!(restarts(&mut c, &[restart]), 0, "the app's own");
+    assert_eq!(restarts(&mut c, &[restart_for_updater]), 1, "the updater's");
+    assert_eq!(restarts(&mut c, &[restart]), 0, "it grants no later one");
+    assert_eq!(
+        restarts(&mut c, &[restart, restart_for_updater]),
+        1,
+        "one restart for both"
+    );
+    assert_eq!(restarts(&mut c, &[restart]), 0, "nor one after both");
+}
+
 /// Rust sets the mode as TSX does (`set_quit_mode`), and the last
 /// window's close follows it.
 #[test]

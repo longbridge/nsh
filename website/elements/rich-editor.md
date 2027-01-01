@@ -380,7 +380,7 @@ For example, `## &#32;# Plan&#9;` preserves the space before `# Plan` and the ta
 Multiline headings stay together when you export and reimport Markdown.
 RichEditor can underline level-one and level-two headings with `===` or `---` to keep hard breaks between lines.
 It uses `&#13;` and `&#10;` where a literal line ending would split the heading or trim spaces.
-A hard break at the end of a heading or anywhere in levels three to six reads back as a newline in the text.
+A hard break at the end of a paragraph or heading, or anywhere in levels three to six, reads back as a newline in the text.
 
 If a list item starts with a heading, quote, code block or nested list, that block stays inside the item
 when you export and reimport Markdown.

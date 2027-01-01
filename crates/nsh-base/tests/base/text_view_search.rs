@@ -2,9 +2,14 @@
 //! multi-byte letters and emoji) show a background behind their glyphs,
 //! the current one's stronger, with the text's layout as it was, across a
 //! line wrap too; moving the current match recolors the two it leaves and
-//! enters; empty ranges, or a new text, show none.
+//! enters; empty ranges, or a new text, show none; a match in a custom node
+//! shows and scrolls into view when the node shows its content, and stays
+//! the app's when a render function shows it.
 
-use nsh_base::{TextView, TextViewRange, text_view};
+use nsh_base::{
+    TextView, TextViewApi, TextViewRange, text_view,
+    text_view::{Block, CustomNode, MarkdownExtension},
+};
 use nsh_core::{Size, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -138,4 +143,90 @@ fn empty_ranges_or_a_new_text_show_no_match() {
     app.press("text:New text").unwrap();
     app.wait_for("text:/A new text/").unwrap();
     wait(&mut app, "café", &[None]);
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct AsideProps {
+    /// Whether the app shows the `<aside>` itself.
+    render: bool,
+}
+
+/// A word, then 30 lines and a needle in an `<aside>`, a custom node, 100
+/// points of it all in sight.
+#[component]
+fn Aside(props: AsideProps) -> impl IntoElement {
+    let lines = "<p>line</p>".repeat(30);
+    let html = format!("<p>start</p><aside>{lines}<p>the needle</p></aside>");
+    let extensions = vec![MarkdownExtension::tag("aside", "aside")];
+    let doc = nsh_base::text_view::Parser::new()
+        .extensions(extensions.clone())
+        .html(&html);
+    let at = TextView::plain_text(doc).find("needle").unwrap() as u32;
+    let needle = TextViewRange::new(at, at + 6);
+    let ranges = signal(Vec::<TextViewRange>::new());
+    let view_ref = component_ref::<TextView>();
+    let mut shown = text_view()
+        .test_id("view")
+        .component_ref(&view_ref)
+        .html(SharedString::from(html))
+        .extensions(extensions)
+        .search_matches(move || ranges.get());
+    if props.render {
+        shown = shown.render_custom(|node: &CustomNode| {
+            let Some(Block::Paragraph { content, .. }) = node.children.last() else {
+                panic!("{node:?}");
+            };
+            text(format!("The app's: {content:?}")).into_element()
+        });
+    }
+    view()
+        .child(scroll().h(px(100.0)).child(shown))
+        .child(button("Find", move || {
+            ranges.set(vec![TextViewRange::new(0, 5), needle])
+        }))
+        .child(button("Reveal", move || {
+            view_ref.api::<TextViewApi>().unwrap().reveal_range(needle)
+        }))
+}
+
+fn start_aside(render: bool) -> Headless {
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Aside>(move || {
+            AsideProps { render }
+        }))
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app
+}
+
+#[test]
+fn a_match_in_a_custom_node_shown_as_its_content_shows_and_comes_into_view() {
+    let mut app = start_aside(false);
+    app.press("text:Find").unwrap();
+    wait(&mut app, "start", &[Some(0.25)]);
+    assert_eq!(backgrounds(app.screen(), "needle"), [Some(0.25)]);
+    let cut = |screen: &nsh_testing::Screen| {
+        let needle = screen.layout("text:the needle").unwrap().unwrap();
+        needle.clipped
+    };
+    assert!(cut(app.screen()));
+    app.press("text:Reveal").unwrap();
+    app.wait_until(
+        "the needle in view",
+        std::time::Duration::from_secs(5),
+        |screen| !cut(screen),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_custom_node_the_app_shows_comes_to_it_without_the_matches() {
+    let mut app = start_aside(true);
+    let node = r#"The app's: [Text { text: "the needle" }]"#;
+    app.wait_for(node).unwrap();
+    app.press("text:Find").unwrap();
+    wait(&mut app, "start", &[Some(0.25)]);
+    app.wait_for(node).unwrap();
 }
