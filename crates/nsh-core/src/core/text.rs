@@ -1354,8 +1354,10 @@ impl<M: TextEngine> Core<M> {
         self.content_limit_in::<false>(layout)
     }
 
-    /// [`Self::content_limit`], with the padding and border the style has now
-    /// if `RESTYLED`: before the text is laid out with them.
+    /// [`Self::content_limit`], with the padding and border the text's style
+    /// has now if `RESTYLED`: before it is laid out with them. The box around
+    /// it is as it was laid out last. Not on a grid, where the layout rounds
+    /// them to Cells.
     fn content_limit_in<const RESTYLED: bool>(&self, layout: LayoutId) -> f32 {
         use taffy::{MaybeResolve as _, ResolveOrZero as _};
         let style = self.layout.style(layout);
@@ -1370,7 +1372,7 @@ impl<M: TextEngine> Core<M> {
         let max: Option<f32> = style.max_size.width.maybe_resolve(around, |_, _| 0.0);
         let max = max.map_or(f32::INFINITY, |max| match style.box_sizing {
             taffy::BoxSizing::BorderBox => {
-                let (padding, border) = if RESTYLED {
+                let (padding, border) = if RESTYLED && self.layout.grid().is_none() {
                     (
                         style.padding.resolve_or_zero(around, |_, _| 0.0),
                         style.border.resolve_or_zero(around, |_, _| 0.0),
