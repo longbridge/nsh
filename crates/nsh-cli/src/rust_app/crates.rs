@@ -1,6 +1,7 @@
 //! The app's crates and nsh's: where they come from, their dependencies and how they are retargeted.
 
 use super::*;
+use crate::native_features::AppFeatures;
 
 /// A crate of the app (`nsh.json` `"rust"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -450,17 +451,37 @@ pub(crate) fn rust_template_platform(platform: &str) -> String {
 /// Cargo resolves a workspace's
 /// dependencies for every target, so a feature named on a crate that lacks
 /// it fails every build of the generated workspace, a web one included.
-pub(crate) fn rust_app_platform(platform: &str) -> String {
+///
+/// Without the features the app's `nsh.json` leaves out of its package
+/// (`app`).
+pub(super) fn rust_app_platform(platform: &str, app: &AppFeatures) -> String {
     let own = match platform {
         "nsh-platform-linux" => ", \"net\", \"sound\", \"webp\"]",
         "nsh-platform-windows" => ", \"net\", \"webp\"]",
-        _ => return RUST_APP_PLATFORM.to_owned(),
+        _ => "]",
     };
-    RUST_APP_PLATFORM.replacen(']', own, 1)
+    let mut keys = RUST_APP_PLATFORM.replacen(']', own, 1);
+    for feature in &app.leave_out {
+        keys = keys.replacen(&format!("{feature:?}, "), "", 1);
+    }
+    keys
 }
+
 /// `nsh-base`'s features the hosts and runners name: they show TextView's
 /// code blocks highlighted, whatever `nsh-base`'s defaults are.
 pub(super) const HIGHLIGHT: &str = ", features = [\"highlight\"]";
+
+/// The keys of a Rust app's runner's dependency on `nsh-base` when the app's
+/// crates do not name it: its defaults and highlighting, or its other
+/// defaults when `nsh.json` leaves that out (`app`).
+pub(super) fn rust_base_defaults(app: &AppFeatures) -> &'static str {
+    match app.leaves_out("highlight") {
+        true => {
+            ", default-features = false, features = [\"editor\", \"plot\", \"rich-editor\", \"term\"]"
+        }
+        false => HIGHLIGHT,
+    }
+}
 
 /// Whether the crate in `dir` depends on `name` (`[dependencies]`, on any
 /// target; not dev or build dependencies), by its key or the table it
