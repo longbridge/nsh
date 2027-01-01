@@ -192,9 +192,15 @@ impl Pressed {
     /// while the view still shows that text.
     fn offset(&self, text: &Arc<AttributedText>) -> Option<usize> {
         let surface = self.surface.upgrade()?;
-        let view = surface.mounter.borrow().views.get(&self.view)?.clone();
+        let view = surface
+            .mounter
+            .try_borrow()
+            .ok()?
+            .views
+            .get(&self.view)?
+            .clone();
         let (x, y) = crate::input::local(&surface, &view, self.point.0, self.point.1);
-        let state = view.state();
+        let state = view.try_state().ok()?;
         let drawn = state.text.as_ref()?;
         if !Arc::ptr_eq(&drawn.text, text) {
             return None;
