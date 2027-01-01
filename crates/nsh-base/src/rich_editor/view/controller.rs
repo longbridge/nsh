@@ -5415,9 +5415,10 @@ impl Rv {
             resize.viewport = viewport;
             if !first {
                 resize.resizing = true;
+                if let Some(old) = resize.settle.take() {
+                    old.cancel();
+                }
                 let rv = self.clone();
-                // Replacing the task cancels the last one: the resize ends
-                // a settle time after its last step.
                 resize.settle = Some(self.scroll_owner.run(|| {
                     set_timeout(RESIZE_SETTLE, move || {
                         rv.window_resize.borrow_mut().resizing = false;
