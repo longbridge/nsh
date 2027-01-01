@@ -3397,12 +3397,6 @@ impl ListState {
         (up * cols, end.min(self.count) - 1)
     }
 
-    /// Whether item `index` has a cell that shows it.
-    fn shows(&self, index: u32) -> bool {
-        (self.by_index.get(&index))
-            .is_some_and(|&slot| self.slots[slot as usize].rendered == Some(index))
-    }
-
     /// What fills the window `start..end` (natural coordinates; the items
     /// `first..=last` at the estimate), with the viewport at `at`, where rows
     /// are far shorter than the estimate: that would take the window many
@@ -3720,7 +3714,8 @@ impl ListState {
         if self.shown_size * SHORT < self.estimated
             && self.shown_size > 0.0
             && let Some(counted) = range
-            && !(self.shows(counted.1) && self.shows(counted.0))
+            && !(self.sizes.items.contains_key(&counted.1)
+                && self.sizes.items.contains_key(&counted.0))
         {
             let (filled, now) = self.short_range(at, (start, end), counted);
             range = Some(filled);

@@ -7510,6 +7510,32 @@ fn a_jump_from_short_rows_binds_what_the_estimate_says() {
     }
 }
 
+/// Cells that show their rows but wait for what is in them, and so have no
+/// height yet, stay bound.
+#[test]
+fn short_rows_without_a_height_yet_keep_their_cells() {
+    let mut l = tall_list(6000, false);
+    l.set_estimated(100.0);
+    for step in [0.0, 900.0, 900.0] {
+        l.reported(l.offset + step, 0);
+        for _ in 0..4 {
+            bind_rounds(&mut l, None, 2, |_| 20.0);
+        }
+    }
+    l.reported(l.offset + 600.0, 0);
+    let mut binds = Vec::new();
+    l.update_window_for_turn(&mut binds, 0, &mut |_| 0);
+    assert!(binds.len() >= 25, "{binds:?}");
+    for &(slot, index) in &binds {
+        l.add_slot_cell(CellSlot::Item(slot), 100 + slot);
+        l.rendered(100 + slot, index);
+    }
+    let before = bound(&l);
+    binds.clear();
+    l.update_window_for_turn(&mut binds, 0, &mut |_| 0);
+    assert_eq!((bound(&l), binds), (before, Vec::new()));
+}
+
 /// Short rows do not make cells for a window of them that taller ones after
 /// them fill.
 #[test]
