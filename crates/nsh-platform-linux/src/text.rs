@@ -3578,7 +3578,7 @@ fn build(
                 let color = crate::decor::rgba(style.color);
                 let at = graphene::Point::new(origin + first, baseline);
                 if by_font {
-                    stretches.push((font.clone(), string, color, at));
+                    stretches.push((font.clone(), font.font_map(), string, color, at));
                 } else if let Some(node) = gsk::TextNode::new(font, &string, &color, &at) {
                     nodes.push(node.upcast());
                 }
@@ -3648,9 +3648,11 @@ fn build(
     })
 }
 
-/// What `build` makes a text node of.
+/// What `build` makes a text node of. With the font map, which a font does not hold
+/// and [`main_font`] may drop before the node is made.
 type Stretch = (
     pango::Font,
+    Option<pango::FontMap>,
     pango::GlyphString,
     gtk::gdk::RGBA,
     graphene::Point,
@@ -3662,7 +3664,7 @@ fn text_nodes(stretches: &[Stretch]) -> impl Iterator<Item = gsk::RenderNode> {
     order.sort_by_key(|i| stretches[*i].0.as_ptr());
     let mut nodes = vec![None; stretches.len()];
     for i in order {
-        let (font, glyphs, color, at) = &stretches[i];
+        let (font, _, glyphs, color, at) = &stretches[i];
         nodes[i] = gsk::TextNode::new(font, glyphs, color, at).map(|node| node.upcast());
     }
     nodes.into_iter().flatten()
