@@ -8046,6 +8046,123 @@ mod tests {
         assert_eq!(app.screen().key_focus(), None);
     }
 
+    /// A form longer than its scroll view, with nothing to Tab to between
+    /// its first field and its last ones.
+    #[component]
+    fn LongForm() -> impl IntoElement {
+        let show = signal(false);
+        on_key("f1", move |_| show.set(true));
+        view()
+            .flex_1()
+            .child(input().test_id("before"))
+            .child(when(show, || {
+                scroll()
+                    .test_id("form")
+                    .h(px(100.0))
+                    .child(input().test_id("first").h(px(40.0)))
+                    .child(view().h(px(3000.0)))
+                    .child(input().test_id("middle").h(px(40.0)))
+                    .child(view().h(px(3000.0)))
+                    .child(input().test_id("last").h(px(40.0)))
+            }))
+            .child(input().test_id("after"))
+    }
+
+    #[test]
+    fn tab_reaches_the_fields_of_a_form_that_are_not_made_yet() {
+        for os in [Os::MacOs, Os::Windows] {
+            let mut config = EngineConfig::new(crate::windowed_root::<LongForm>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            // As the desktop platforms run.
+            app.engine.control().set_content_culling(true);
+            app.press_key("f1").unwrap();
+            app.wait_for("id:first").unwrap();
+            let order = ["before", "first", "middle", "last", "after"];
+            let mut walk = |key: &str, to: &str| {
+                app.press_key(key).unwrap();
+                let at = Selector::parse(&format!("id:{to}")).unwrap();
+                let focused = app.screen().focused().map(crate::screen::Pick::One);
+                assert_eq!(
+                    focused,
+                    Some(app.screen().view(&at)),
+                    "{os:?} {key} to {to}"
+                );
+            };
+            for to in order {
+                walk("tab", to);
+            }
+            for to in order.iter().rev().skip(1) {
+                walk("shift+tab", to);
+            }
+        }
+    }
+
+    /// Fields far down in the rows of an `each`, in a scroll view in another,
+    /// and after them.
+    #[component]
+    fn LongFormOfRows() -> impl IntoElement {
+        let show = signal(false);
+        on_key("f1", move |_| show.set(true));
+        view().flex_1().child(when(show, || {
+            scroll()
+                .h(px(100.0))
+                .child(input().test_id("first").h(px(40.0)))
+                .child(view().h(px(3000.0)))
+                .child(view().child(each(
+                    || (0..40).collect::<Vec<u32>>(),
+                    |i| *i,
+                    |i, _| {
+                        view().h(px(500.0)).child(
+                            input()
+                                .test_id(&format!("row{}", i.get()))
+                                .h(px(40.0))
+                                .mt(px(400.0)),
+                        )
+                    },
+                )))
+                .child(
+                    scroll()
+                        .h(px(90.0))
+                        .child(view().h(px(900.0)))
+                        .child(input().test_id("nested").h(px(40.0))),
+                )
+                .child(view().h(px(3000.0)))
+                .child(input().test_id("last").h(px(40.0)))
+        }))
+    }
+
+    #[test]
+    fn tab_reaches_the_fields_of_rows_that_are_not_rendered_yet() {
+        let mut config = EngineConfig::new(crate::windowed_root::<LongFormOfRows>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.engine.control().set_content_culling(true);
+        app.press_key("f1").unwrap();
+        app.wait_for("id:first").unwrap();
+        let mut walk = |key: &str, to: &str| {
+            app.press_key(key).unwrap();
+            let at = Selector::parse(&format!("id:{to}")).unwrap();
+            let focused = app.screen().focused().map(crate::screen::Pick::One);
+            assert_eq!(focused, Some(app.screen().view(&at)), "{key} to {to}");
+        };
+        let rows: Vec<String> = (0..40).map(|i| format!("row{i}")).collect();
+        let order: Vec<&str> = std::iter::once("first")
+            .chain(rows.iter().map(String::as_str))
+            .chain(["nested", "last"])
+            .collect();
+        for to in &order {
+            walk("tab", to);
+        }
+        for to in order.iter().rev().skip(1) {
+            walk("shift+tab", to);
+        }
+    }
+
     /// A list of 200 rows of its own, each a button showing its row.
     #[component]
     fn LongList() -> impl IntoElement {

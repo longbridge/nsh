@@ -2364,6 +2364,8 @@ impl<M: TextEngine> Core<M> {
                 if props.focusable != value {
                     props.focusable = value;
                     flags |= dirty::VIEW_PROPS;
+                    self.tab_beside.stale = true;
+                    self.note_tab_stop(key);
                 }
             }
             Prop::KeyCapture(value) => {

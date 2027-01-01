@@ -1068,6 +1068,7 @@ impl<M: TextEngine> Core<M> {
         }
         if node.states != before {
             self.disabled_focus |= disabled;
+            self.tab_beside.stale = true;
             if disabling_changes(node.events) {
                 self.mark(key, dirty::EVENTS);
             }

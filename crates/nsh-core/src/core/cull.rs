@@ -84,7 +84,7 @@ const LEAD_MAX: f32 = 8.0;
 
 /// The fewest children a parent has for culling to note it as a
 /// [`Column`]: fewer are walked as quickly.
-const COLUMN_MIN: usize = 64;
+pub(super) const COLUMN_MIN: usize = 64;
 
 /// Up to how many children are gone through each time to tell whether any is
 /// culled, instead of one that is being remembered.
@@ -492,6 +492,7 @@ impl<M: TextEngine> Core<M> {
     #[cold]
     #[inline(never)]
     pub(super) fn culled_moved(&mut self, key: Key) {
+        self.tab_beside.stale = true;
         let parent = self.nodes[key as usize].parent;
         // Among siblings that are looked at already, or wait as it does: a
         // row moved in its column.
@@ -1115,7 +1116,7 @@ impl<M: TextEngine> Core<M> {
             (prev_start, prev_end) = (s, s + len);
             starts.push(s);
             ends.push(s + len);
-            if c.created {
+            if c.created && !self.tab_beside.is_far(parent, child) {
                 made = (made.0.min(i), i + 1);
             }
         }
@@ -1163,7 +1164,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 let children = &self.nodes[parent as usize].children;
                 for (i, &child) in children.iter().enumerate() {
-                    if self.nodes[child as usize].created && !self.cull_settled.contains(&child) {
+                    if self.nodes[child as usize].created
+                        && !self.cull_settled.contains(&child)
+                        && !self.tab_beside.is_far(parent, child)
+                    {
                         debug_assert!(
                             cam.0 <= i && i < cam.1,
                             "cached column active_made {cam:?} missed active created child {i} for parent {parent}"
@@ -1173,6 +1177,11 @@ impl<M: TextEngine> Core<M> {
             }
             _ => panic!("cached column variant diverged for parent {parent}"),
         }
+    }
+
+    /// Whether culling knows `parent`'s children as a column.
+    pub(super) fn in_column(&self, parent: Key) -> bool {
+        matches!(self.columns.get(&parent), Some(Column::Stacked { .. }))
     }
 
     /// Updates `made` and `active_made` for a [`Column::Stacked`] parent after
@@ -1211,6 +1220,9 @@ impl<M: TextEngine> Core<M> {
             } else if range_made.0 < range_made.1 {
                 *made = (made.0.min(range_made.0), made.1.max(range_made.1));
             }
+        }
+        if self.tab_beside.has_far(parent) {
+            self.far_reached(parent, first, last);
         }
     }
 
@@ -1389,7 +1401,7 @@ impl<M: TextEngine> Core<M> {
 
     /// The nodes whose views must outlive scrolling away: the focus, the
     /// hosts of open overlays and the ends of a text selection.
-    fn view_holders(&self) -> Vec<Key> {
+    pub(super) fn view_holders(&self) -> Vec<Key> {
         let mut holders: Vec<Key> = self
             .selection_kept
             .iter()
@@ -1398,6 +1410,7 @@ impl<M: TextEngine> Core<M> {
         if let Some((key, _)) = self.focus {
             holders.push(key);
         }
+        holders.extend((self.tab_beside.kept.iter()).filter_map(|&id| self.key(id).ok()));
         // A reveal is resolved after layout; its target must survive the
         // culling pass until that command has its text attachment's position.
         holders.extend(self.commands.iter().filter_map(|(id, command)| {
@@ -1489,8 +1502,9 @@ impl<M: TextEngine> Core<M> {
 
     /// Every ancestor of `holders` (not crossing uncreated overlays): any node
     /// in this set holds a dynamic view-keeper and cannot be reclaimed.
-    fn holder_ancestors(&self, holders: &[Key]) -> rustc_hash::FxHashSet<Key> {
-        let mut set = rustc_hash::FxHashSet::default();
+    pub(super) fn holder_ancestors(&self, holders: &[Key]) -> rustc_hash::FxHashSet<Key> {
+        // Room for the focus and the stops beside it, in one allocation.
+        let mut set = rustc_hash::FxHashSet::with_capacity_and_hasher(28, Default::default());
         for &h in holders {
             let mut k = h;
             while k != NO_KEY {
@@ -1508,7 +1522,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// O(1) check whether made `key`'s views may be reclaimed.
-    fn reclaimable_fast(
+    pub(super) fn reclaimable_fast(
         &self,
         key: Key,
         holder_ancestors: &rustc_hash::FxHashSet<Key>,
@@ -1564,7 +1578,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Gives up the views of made `key`'s subtree: it is culled again, its
     /// layout and measurements kept, and made again as it comes near.
-    fn reclaim(&mut self, key: Key) {
+    pub(super) fn reclaim(&mut self, key: Key) {
         self.parent_loses_view(key);
         let id = self.nodes[key as usize].id;
         self.mount.push(MountItem::Remove { id });
@@ -1603,6 +1617,7 @@ impl<M: TextEngine> Core<M> {
                 cx.laid_out = None;
             }
         }
+        self.gave_up_views(&order);
         self.cull_reclaim_order = order;
         self.cull_reclaim_stack = stack;
         if !self.cull_walking {

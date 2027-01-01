@@ -356,6 +356,9 @@ impl<M: TextEngine> Core<M> {
         {
             self.sync_kept();
         }
+        if self.focus.is_some() || !self.tab_beside.kept.is_empty() {
+            self.sync_tab_beside();
+        }
         self.sync_back();
         self.sync_back_progress();
         self.sync_keys();

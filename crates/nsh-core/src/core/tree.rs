@@ -1259,6 +1259,7 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_parent_column(key);
         self.forget_child_order(key);
         let node = self.nodes.remove(key as usize);
+        self.tab_beside.released(key);
         // Its children, orphaned below, keep what it kept.
         let kept_scheme = if self.taken_out_schemes.is_empty() {
             None
