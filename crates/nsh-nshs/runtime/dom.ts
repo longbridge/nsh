@@ -18,7 +18,7 @@ import {
   setForget,
   Held,
 } from "native:nsh";
-import { Computation, Owner, answered, currentOwner, edited, giveUntracked, heldHere, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
+import { Computation, Owner, answered, currentOwner, edited, giveUntracked, heldUnder, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
 import { platformApplies } from "native:nsh-desktop";
 import { MenuFunctions, forgetMenus, setMenuProp } from "nsh:menus";
 import { forgetTouches, isTouchHandler, setPanGated, touchHandlerChanged, terminateRemoved, touchRemoved, touchesFollowed } from "nsh:touch";
@@ -717,7 +717,7 @@ setForget((ids: number[]): void => {
 /** The app may hold `node` from now on, as it got it by a `ref`: also after
  * what made it is gone, so its owner is one nothing disposes. */
 export function hold(node: ViewNode): void {
-  node.owner = heldHere();
+  node.owner = heldUnder(node.owner);
 }
 
 /** Whether `node` left the tree for good: what made it is gone (disposed, or

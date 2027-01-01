@@ -59,6 +59,18 @@ fn a_boundary_catches_what_a_handler_throws_after_it_removed_its_view() {
     assert!(errors[0].starts_with("Error: left"), "{errors:?}");
 }
 
+/// A component gives its inner view to its caller's `ref` later, from an
+/// event: what the view throws still goes to the boundary it is in.
+#[test]
+fn a_boundary_catches_what_a_view_throws_after_its_ref_was_passed_on() {
+    let mut ui = Ui::start("passed_ref.tsx");
+    assert_eq!(ui.texts(), ["throw", "pass"]);
+    ui.press("pass");
+    ui.press("throw");
+    assert_eq!(ui.texts(), ["caught", "pass"]);
+    assert!(ui.errors.borrow().is_empty(), "{:?}", ui.errors.borrow());
+}
+
 /// Without a boundary the first failure is reported once; the other
 /// computations and later writes still run.
 #[test]

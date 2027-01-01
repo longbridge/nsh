@@ -551,12 +551,12 @@ export function run(c: Computation): void {
 }
 
 /** The owner of views alone, for how long they are the app's ([`madeHere`],
- * [`heldHere`]). */
+ * [`heldUnder`]). */
 class Views extends Owner {}
 
 /** What [`madeHere`] gave last. */
 let made: Views | null = null;
-/** What [`heldHere`] gave last. */
+/** What [`heldUnder`] gave last. */
 let held: Views | null = null;
 
 /** An owner the current one owns, of what this run of it makes: disposed when
@@ -572,10 +572,12 @@ export function madeHere(): Owner | null {
   return made;
 }
 
-/** An owner under the current one that nothing disposes, of views the app may
- * hold after it is gone. */
-export function heldHere(): Owner {
-  if (held === null || held.owner !== owner) held = new Views(owner);
+/** An owner that nothing disposes, of views the app may hold after what made
+ * them is gone. It is under `from`, the one they have, so that what they throw
+ * goes to the same boundary; under the current one when they have none. */
+export function heldUnder(from: Owner | null): Owner {
+  const over = from === null ? owner : from instanceof Views ? from.owner : from;
+  if (held === null || held.owner !== over) held = new Views(over);
   return held;
 }
 
