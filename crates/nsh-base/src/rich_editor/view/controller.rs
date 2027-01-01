@@ -2574,8 +2574,9 @@ impl Rv {
         let Some((from, to)) = caret_text_range(&state, before, after) else {
             return false;
         };
-        let kept = match after {
-            "" => common_suffix(before, text),
+        // The first character is replaced in any case: the new text has its marks.
+        let kept = match (before.char_indices().nth(1), after) {
+            (Some((second, _)), "") => common_suffix(&before[second..], text),
             _ => 0,
         };
         let (text, kept) = text.split_at(text.len() - kept);

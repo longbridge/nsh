@@ -1553,6 +1553,20 @@ fn a_corrected_word_keeps_its_marks() {
     see(&mut app, &tree(r#"doc(paragraph("x ", bold("the")))"#));
     see(&mut app, "Sel 6-6");
 
+    // The new word ends with the whole old one.
+    let (mut app, _) = start_corrected(
+        text_doc(json!([plain("x "), bold("ello")])),
+        Os::Ios,
+        Some(true),
+        None,
+    );
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 7-7");
+    sink_correct(&mut app, 2, 6, "hello", "x hello");
+    see(&mut app, &tree(r#"doc(paragraph("x ", bold("hello")))"#));
+    see(&mut app, "Sel 8-8");
+
     let (mut app, _) = start_corrected(text_doc(json!([bold("i")])), Os::Ios, Some(true), None);
     focus(&mut app);
     keys(&mut app, &["end"]);
