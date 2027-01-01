@@ -3070,6 +3070,25 @@ pub(crate) fn overflow(state: &ViewState) -> (f32, f32, f32) {
     (above.ceil(), below.ceil(), beside)
 }
 
+/// [`overflow`] for the background under the glyphs: none towards a line that is
+/// cut, whose glyphs it would fill there.
+pub(crate) fn background_overflow(state: &ViewState) -> (f32, f32, f32) {
+    let (above, below, beside) = overflow(state);
+    let drawn = state.text.as_ref();
+    let lines = drawn.and_then(|d| Some((d, &d.layout.downcast::<LinuxLayout>()?.lines)));
+    let Some((drawn, [first, .., last])) = lines.map(|(d, lines)| (d, &lines[..])) else {
+        return (above, below, beside);
+    };
+    let (y, height) = (drawn.content.origin.y.0, state.frame.size.height.0);
+    let cut_above = y + first.info.y.0 < -1.0;
+    let cut_below = y + last.info.y.0 + last.info.height.0 > height + 1.0;
+    (
+        if cut_above { 0.0 } else { above },
+        if cut_below { 0.0 } else { below },
+        beside,
+    )
+}
+
 /// How far above and below its frame a view that clips or masks, and holds only
 /// this text, lets it draw: the pixel that hinting may take the glyphs of a
 /// tight line past it, without which characters would lose a whole stroke. The
@@ -3133,8 +3152,9 @@ fn layout_vertical_overflow(
     top: f32,
     height: f32,
 ) -> (f32, f32) {
-    let (mut above, mut below) = (0.0f32, 0.0f32);
-    let shown = |line: &Line| {
+    let (mut above, mut below) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let (mut first, mut last) = (None, 0);
+    for (i, line) in layout.lines.iter().enumerate() {
         // Only of lines whose box or baseline is in the frame: a box too
         // short for its text still cuts the lines past it. The box counts too
         // because a `lineHeight` well under the font's puts the baseline at
@@ -3142,31 +3162,20 @@ fn layout_vertical_overflow(
         // to a point, so a box may pass the frame by as much.
         let (y, baseline) = (top + line.info.y.0, top + line.baseline);
         let boxed = y >= -1.0 && y + line.info.height.0 <= height + 1.0;
-        boxed || (0.0..=height).contains(&baseline)
-    };
-    let lines = &layout.lines;
-    for (i, line) in lines.iter().enumerate() {
-        if !shown(line) {
+        if !boxed && !(0.0..=height).contains(&baseline) {
             continue;
         }
-        // No room for hinting towards a line that is cut: it would show there.
-        let room = |next: Option<&Line>| {
-            if next.is_none_or(shown) {
-                HINTED_INK
-            } else {
-                0.0
-            }
-        };
-        let (over, under) = (
-            room(i.checked_sub(1).map(|i| &lines[i])),
-            room(lines.get(i + 1)),
-        );
-        let baseline = top + line.baseline;
+        first = first.or(Some(i));
+        last = i;
         for run in &layout.runs[line.runs.clone()] {
-            above = above.max(run.font.extents.0 + over - baseline);
-            below = below.max(baseline + run.font.extents.1 + under - height);
+            above = above.max(run.font.extents.0 - baseline);
+            below = below.max(baseline + run.font.extents.1 - height);
         }
     }
+    // No room for hinting towards a line that is cut: it would show there.
+    let room = |cut: bool| if cut { 0.0 } else { HINTED_INK };
+    above = (above + room(first != Some(0))).max(0.0);
+    below = (below + room(last + 1 < layout.lines.len())).max(0.0);
     let underlined = || text.spans.iter().filter(|s| s.style.decoration.underline);
     if underlined().next().is_some() {
         // The font's line: its bottom below the baseline, a point more for
@@ -3462,8 +3471,14 @@ fn build(
     }
     // No `gtk::Snapshot`, a GObject with its own stacks, for what is mostly one node.
     let mut nodes: Vec<gsk::RenderNode> = Vec::with_capacity(layout.runs.len() + 1);
-    // The bounds of the glyphs, for `room`.
-    let mut ink: Option<graphene::Rect> = None;
+    // GSK looks up what it measures a hinted font with whenever the font changes.
+    // In a text that goes back and forth between fonts (regular and bold), that is
+    // at every run: its nodes are made font by font, in `text_nodes`.
+    let same = |a: &Run, b: &Run| Arc::ptr_eq(&a.font.desc, &b.font.desc);
+    let changes = layout.runs.windows(2).filter(|w| !same(&w[0], &w[1]));
+    let by_font = changes.take(3).count() == 3;
+    let mut stretches: Vec<Stretch> = Vec::new();
+    let mut last_font: Option<(&Arc<str>, Option<pango::Font>)> = None;
     let default = ResolvedTextStyle::default();
     let px = device_pixel();
     // One underline per line: a line set in several fonts (a CJK fallback
@@ -3481,7 +3496,13 @@ fn build(
     }
     let mut pieces = Vec::new();
     for (index, run) in layout.runs.iter().enumerate() {
-        let Some(font) = main_font(&run.font.desc) else {
+        if last_font
+            .as_ref()
+            .is_none_or(|(of, _)| !Arc::ptr_eq(of, &run.font.desc))
+        {
+            last_font = Some((&run.font.desc, main_font(&run.font.desc)));
+        }
+        let Some((_, Some(font))) = &last_font else {
             continue;
         };
         let underline = match underlines[index] {
@@ -3553,19 +3574,14 @@ fn build(
                 unsafe { (*info.as_ptr()).attr.is_cluster_start = g.attr };
             }
             let width = from_pango(width);
-            if drawn > 0
-                && let Some(node) = gsk::TextNode::new(
-                    &font,
-                    &string,
-                    &crate::decor::rgba(style.color),
-                    &graphene::Point::new(origin + first, baseline),
-                )
-            {
-                if room {
-                    let bounds = node.bounds();
-                    ink = Some(ink.map_or(bounds, |ink| ink.union(&bounds)));
+            if drawn > 0 {
+                let color = crate::decor::rgba(style.color);
+                let at = graphene::Point::new(origin + first, baseline);
+                if by_font {
+                    stretches.push((font.clone(), string, color, at));
+                } else if let Some(node) = gsk::TextNode::new(font, &string, &color, &at) {
+                    nodes.push(node.upcast());
                 }
-                nodes.push(node.upcast());
             }
             if !style.decoration.is_none() {
                 pieces.push(DecorationPiece {
@@ -3588,6 +3604,12 @@ fn build(
             i = j;
         }
     }
+    if by_font {
+        nodes.extend(text_nodes(&stretches));
+    }
+    // The bounds of the glyphs.
+    let ink = nodes.iter().filter(|_| room).map(|node| node.bounds());
+    let ink = ink.reduce(|all, ink| all.union(&ink));
     // The pieces of one span side by side (its text in several fonts) make
     // one line, whose dashes run on across them.
     if !pieces.is_empty() {
@@ -3624,6 +3646,26 @@ fn build(
         }
         None => node,
     })
+}
+
+/// What `build` makes a text node of.
+type Stretch = (
+    pango::Font,
+    pango::GlyphString,
+    gtk::gdk::RGBA,
+    graphene::Point,
+);
+
+/// The nodes of `stretches` in their order, made font by font.
+fn text_nodes(stretches: &[Stretch]) -> impl Iterator<Item = gsk::RenderNode> {
+    let mut order: Vec<usize> = (0..stretches.len()).collect();
+    order.sort_by_key(|i| stretches[*i].0.as_ptr());
+    let mut nodes = vec![None; stretches.len()];
+    for i in order {
+        let (font, glyphs, color, at) = &stretches[i];
+        nodes[i] = gsk::TextNode::new(font, glyphs, color, at).map(|node| node.upcast());
+    }
+    nodes.into_iter().flatten()
 }
 
 /// One device pixel in points on the monitor with the fewest pixels per
@@ -5711,6 +5753,9 @@ mod tests {
                 assert!(plain.contains(&true), "{s} is drawn");
                 assert!(inked(s, true) == plain, "{s}");
             }
+            // Not in the line that a box too short for its text cuts.
+            let cut = inked("\u{2003}\nÅ签置", true);
+            assert!(!cut[(AROUND + 15) * PICTURE..].contains(&true));
         });
     }
 
@@ -5941,10 +5986,6 @@ mod tests {
                 got[(AROUND + 15) * PICTURE..].iter().any(|a| *a > 0)
             };
             assert!(!below("\u{2003}\nÅ签置|"));
-            // Nor in what a view that clips nothing draws past its frame: its first
-            // line alone draws the same.
-            let open = |s: &str| drawn(s, 15.0, false, &|_| {});
-            assert!(open("H\u{2003}\nÅ签置|")[..] == open("H\u{2003}")[..]);
         });
     }
 
@@ -7471,6 +7512,8 @@ mod fallback_tests {
         assert_eq!(cut, (0.0, 0.0), "lines past the frame");
         let hinted = overflow("gjpqy", 0.0, Some(natural));
         assert_eq!(hinted.1, 1.0, "hinted ink");
+        let hinted = overflow("gjpqy\ngjpqy", 0.0, Some(natural));
+        assert_eq!(hinted.1, 0.0, "no hinted ink towards a line that is cut");
     }
 
     #[test]

@@ -898,7 +898,7 @@ pub(crate) fn draw_text_background(snapshot: &gtk::Snapshot, state: &ViewState) 
         return;
     }
     // As far as the glyphs: hinted ones may end a pixel past the box.
-    let (above, below, beside) = crate::text::overflow(state);
+    let (above, below, beside) = crate::text::background_overflow(state);
     let area = graphene::Rect::new(-beside, -above, w + 2.0 * beside, h + above + below);
     crate::text::draw_clipped_background(snapshot, state, |snapshot| {
         if !bg.is_transparent() {
