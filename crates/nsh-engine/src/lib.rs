@@ -5117,12 +5117,10 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
                 true
             }
-            Message::Event(
-                id,
-                event @ (EventKind::ChangeText | EventKind::SubmitEditing),
-                payload,
-                lifetime,
-            ) if self.state.may_send => {
+            message @ (Message::Event(_, EventKind::ChangeText | EventKind::SubmitEditing, ..)
+            | Message::InputComposing(_, Some(_)))
+                if self.state.may_send =>
+            {
                 // A Return, a shortcut or a press in the same turn may have
                 // sent a draft and emptied its input: the core has to know the
                 // app's text before it hears of an edit of the old one.
@@ -5133,7 +5131,6 @@ impl<M: TextEngine + 'static> Driver<M> {
                 if !self.quitting {
                     self.state.submit_mount(&*self.sink, batch);
                 }
-                let message = Message::Event(id, event, payload, lifetime);
                 handle(self.script.as_ref(), &mut self.state, message)
             }
             Message::Event(id, EventKind::AuxClick, payload, lifetime) => {

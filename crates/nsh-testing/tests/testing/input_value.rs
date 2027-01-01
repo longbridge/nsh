@@ -18,7 +18,11 @@ fn MessageBox() -> impl IntoElement {
         draft.set(String::new());
         sent.update(|all| all.push(message));
     };
-    on_key("mod+enter", move |_| send());
+    let always = KeyOptions {
+        when: When::Always,
+        ..KeyOptions::default()
+    };
+    on_key_with("mod+enter", always, move |_| send());
     window().id("main").content(move || {
         view()
             .child(text(move || {

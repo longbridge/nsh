@@ -662,6 +662,38 @@ fn a_late_echo_takes_no_key_back() {
 }
 
 #[test]
+fn late_echoes_one_after_another_take_no_key_back() {
+    let mut app = Apart::new();
+    for text in ["a", "ab", "abc"] {
+        app.edit(text);
+    }
+    app.set("a").unwrap();
+    app.set("ab").unwrap();
+    assert_eq!(app.edit("abcd"), "abcd");
+    // Nor do values set one after another as the user composes.
+    let mut app = Apart::new();
+    app.edit("ab");
+    app.core.input_composing(2, Some("abn"));
+    app.set("x").unwrap();
+    app.set("y").unwrap();
+    assert_eq!(app.edit("ab\u{4f60}"), "ab\u{4f60}");
+}
+
+#[test]
+fn a_key_typed_before_a_text_sent_back_and_the_empty_value_goes_alone() {
+    let mut app = Apart::new();
+    app.edit("a");
+    app.edit("ab");
+    // An echo the next key comes before: the text goes back as typed.
+    let prop = Prop::Value("a".into());
+    app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    assert_eq!(app.edit("abc"), "abc");
+    app.sent().unwrap();
+    app.set("").unwrap();
+    assert_eq!(app.edit("abcd"), "d");
+}
+
+#[test]
 fn a_late_echo_of_a_text_the_app_heard_of_takes_no_key_back() {
     // The app heard "t" for the platform's "onet".
     let mut app = Apart::new();
