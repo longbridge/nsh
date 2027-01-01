@@ -807,9 +807,16 @@ impl<M: TextEngine> Core<M> {
         let merge_paint_spans = self.merge_paint_spans();
         let cx = self.text_cx(layout);
         let same = cx.text.layout_eq_for(&text, merge_paint_spans);
-        let same_field = field.as_ref().is_none_or(|field| {
-            (cx.field.as_ref()).is_some_and(|f| f.text.layout_eq_for(field, merge_paint_spans))
-        });
+        let field = match (field, cx.field.as_mut()) {
+            (Some(new), Some(f)) if f.text.layout_eq_for(&new, merge_paint_spans) => {
+                // Another color, say: measured the same, and kept to compare
+                // the next key's style with.
+                f.text = Arc::new(new);
+                None
+            }
+            (field, _) => field,
+        };
+        let same_field = field.is_none();
         let was_held = cx.held;
         let input = self.nodes[key as usize]
             .input
@@ -827,7 +834,7 @@ impl<M: TextEngine> Core<M> {
             *cx = TextContext::new_for(Arc::new(text), merge_paint_spans);
             cx.field = kept;
         }
-        if let Some(field) = field.filter(|_| !same_field) {
+        if let Some(field) = field {
             cx.field = Some(Box::new(TextContext::new_for(
                 Arc::new(field),
                 merge_paint_spans,
