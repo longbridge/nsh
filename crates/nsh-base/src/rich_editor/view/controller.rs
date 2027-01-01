@@ -54,7 +54,7 @@ use crate::{
         commands::base_keymap,
         extensions::{
             HistoryOptions, Keymap, KeymapOptions, clear_document::replace_document, history, link,
-            starter,
+            starter, suggestion::SuggestionState,
         },
         formats::{DomSerializer, slice_to_text},
         js::{RichClipboardContent, SliceJson, paste_hooks, take_key_answer},
@@ -69,8 +69,9 @@ use crate::{
     },
     sink_place::Scrolling,
     sink_text::{
-        COMPOSITION_END_WAIT, HeldPress, SinkEdit, backspace_len, common_prefix, deleted_text,
-        exact_deletion, is_replacement, replayed_backspaces, sink_edit, utf16_to_byte,
+        COMPOSITION_END_WAIT, HeldPress, SinkEdit, backspace_len, common_prefix, common_suffix,
+        deleted_text, exact_deletion, is_replacement, replayed_backspaces, sink_edit,
+        utf16_to_byte,
     },
 };
 
@@ -370,6 +371,9 @@ struct Sink {
     /// the new text before that text is the replacement's own, not a move
     /// to follow (`sink_selection`). Kept as `deletion` is.
     replacement: Option<((usize, usize), String)>,
+    /// It was told that the app's list for a suggestion shows
+    /// (`sync_suggesting`).
+    suggesting: bool,
 }
 
 /// A composition the app's change ended, which the platform may commit after.
@@ -1383,6 +1387,7 @@ impl Rv {
         if self.sync_decorations(&state) {
             self.deco_rev.update(|r| *r += 1);
         }
+        self.sync_suggesting(&state);
         let selection_changed = doc_changed || !same_selection(&old, &state);
         let own = self
             .own_state
@@ -1683,6 +1688,20 @@ impl Rv {
         }
         *current = all;
         true
+    }
+
+    /// Tells the sink when the app's list for a suggestion opens or closes.
+    /// On iOS a touch has the last word corrected, and while the list shows
+    /// the touch may choose from it: the corrected word is another query,
+    /// and the row under the finger may be gone.
+    fn sync_suggesting(&self, state: &EditorState) {
+        if os() != Os::Ios {
+            return;
+        }
+        let shows = state.any_plugin_state(|suggestion: &SuggestionState| suggestion.open);
+        if std::mem::replace(&mut self.sink.borrow_mut().suggesting, shows) != shows {
+            self.input.__correct_on_press(!shows);
+        }
     }
 
     /// Tells node views a node selection took or left their node.
@@ -2594,9 +2613,11 @@ impl Rv {
     /// (input rules), else `insert_text` over it, which keeps the marks of
     /// the text it replaces (`marks_across`). Replayed as Backspaces and
     /// typing, a bold word replaced whole would take the marks of the text
-    /// before it. False when the caret's textblock does not read the text
-    /// the sink replaced there, or the new text breaks the line: the change
-    /// is replayed then.
+    /// before it. What both texts end with before the caret is not replaced:
+    /// a correction further back (iOS makes one as a tap moves the caret)
+    /// leaves the text after the word as it is, with its marks. False when
+    /// the caret's textblock does not read the text the sink replaced there,
+    /// or the new text breaks the line: the change is replayed then.
     fn sink_replace(&self, before: &str, after: &str, text: &str, composed: bool) -> bool {
         if text.contains('\n') || !self.editable() {
             return false;
@@ -2605,9 +2626,18 @@ impl Rv {
         let Some((from, to)) = caret_text_range(&state, before, after) else {
             return false;
         };
-        if self.some_hook(&state, |p, d| {
-            p.handle_text_input(&state, from, to, text, d)
-        }) {
+        // The first character is replaced in any case: the new text has its marks.
+        let kept = match (before.char_indices().nth(1), after) {
+            (Some((second, _)), "") => common_suffix(&before[second..], text),
+            _ => 0,
+        };
+        let (text, kept) = text.split_at(text.len() - kept);
+        let to = to - utf16_len(kept);
+        if !text.is_empty()
+            && self.some_hook(&state, |p, d| {
+                p.handle_text_input(&state, from, to, text, d)
+            })
+        {
             return true;
         }
         let mut tr = state.tr();
@@ -5411,7 +5441,10 @@ impl Rv {
         } else {
             RichEditorEvent::Blur
         });
-        if !focused {
+        if focused {
+            // The list may show already in an editor that is mounted again.
+            self.sync_suggesting(&self.st.borrow());
+        } else {
             self.held_press.forget();
             self.drag.borrow_mut().take();
             self.drop_at.set(None);
@@ -7443,14 +7476,14 @@ fn caret_text_range(state: &EditorState, before: &str, after: &str) -> Option<(u
     reads.then(|| (head - back, head + ahead))
 }
 
-/// Puts `text` over `from..to`, the text around the caret. The caret ends
-/// after it, where the sink's own caret stands for it ([`SinkEdit::caret`]),
-/// also when the text replaced started at the caret (which maps the caret
-/// before the new text).
+/// Puts `text` over `from..to`, the text around the caret or before it. A
+/// caret there ends after it, where the sink's own caret stands for it
+/// ([`SinkEdit::caret`]), also when the text replaced started at the caret
+/// (which maps the caret before the new text).
 fn insert_over(tr: &mut Transaction, text: &str, from: usize, to: usize) {
     tr.insert_text(text, Some(from), Some(to));
     let end = from + utf16_len(text);
-    if tr.selection().head() != end {
+    if tr.selection().head() < end {
         let caret = TextSelection::create(tr.doc(), end, None);
         tr.set_selection(caret);
     }

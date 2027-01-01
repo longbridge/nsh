@@ -1079,6 +1079,12 @@ impl JsHost for CallHost<'_> {
         self.checked(js::invoke(self.cx, from_raw(v), name, &args))
     }
 
+    fn chunk_puller(&self, v: JsRaw) -> Result<Option<JsRaw>, PropError> {
+        crate::web::chunk_puller(self.cx, from_raw(v))
+            .map(|f| f.map(|f| to_raw(f.take())))
+            .map_err(|Throw| self.threw())
+    }
+
     fn to_json(&self, v: JsRaw) -> Result<JsonValue, PropError> {
         // SAFETY: a context reference and a dup for the converter.
         let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(self.cx)) };
