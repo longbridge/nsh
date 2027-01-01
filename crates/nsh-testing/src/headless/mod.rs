@@ -9651,6 +9651,92 @@ mod tests {
         );
     }
 
+    #[component]
+    fn AsksToQuit() -> impl IntoElement {
+        use nsh_core::{desktop::MenuRole, element::desktop::*};
+        let said = signal(String::from("none"));
+        on_quit_request(move || said.set("quit".into()));
+        set_application_menu(vec![MenuItem::submenu(
+            "File",
+            [
+                MenuItem::role(MenuRole::Quit),
+                MenuItem::new("Mine")
+                    .shortcut("alt+f4")
+                    .on_select(move || said.set("mine".into())),
+            ],
+        )]);
+        text(move || said.get())
+    }
+
+    #[component]
+    fn OwnCtrlQ() -> impl IntoElement {
+        use nsh_core::{desktop::MenuRole, element::desktop::*};
+        let said = signal(String::from("none"));
+        on_quit_request(move || said.set("quit".into()));
+        set_application_menu(vec![MenuItem::submenu(
+            "File",
+            [
+                MenuItem::role(MenuRole::Quit),
+                MenuItem::new("Mine")
+                    .shortcut("ctrl+q")
+                    .on_select(move || said.set("mine".into())),
+            ],
+        )]);
+        text(move || said.get())
+    }
+
+    /// Quit, first in the menu, does not take Ctrl+Q from the app's item.
+    #[test]
+    fn an_items_own_ctrl_q_is_not_quits() {
+        for os in [Os::Linux, Os::Windows] {
+            let root = crate::windowed_root::<OwnCtrlQ>();
+            let mut app = start_as(root, os, nsh_core::platform::Idiom::Desktop);
+            app.first_render().unwrap();
+            app.press_key("ctrl+q").unwrap();
+            assert_eq!(app.screen().texts().join("|"), "mine", "{os:?}");
+        }
+    }
+
+    #[component]
+    fn OnlyQuit() -> impl IntoElement {
+        use nsh_core::{desktop::MenuRole, element::desktop::*};
+        let said = signal(String::from("none"));
+        on_quit_request(move || said.set("quit".into()));
+        set_application_menu(vec![MenuItem::submenu(
+            "File",
+            [MenuItem::role(MenuRole::Quit)],
+        )]);
+        text(move || said.get())
+    }
+
+    /// Alt+F4 quits a terminal app, which has no window to close. An item
+    /// of the app's that asks for the key gets it, there and on a desktop.
+    #[test]
+    fn quit_answers_its_own_key() {
+        use nsh_core::platform::Idiom;
+        let says = |os, idiom, key| {
+            let root = match idiom {
+                Idiom::Terminal => Root::of::<AsksToQuit>(),
+                _ => crate::windowed_root::<AsksToQuit>(),
+            };
+            let mut app = start_as(root, os, idiom);
+            app.first_render().unwrap();
+            app.press_key(key).unwrap();
+            app.screen().texts().join("|")
+        };
+        for os in [Os::Linux, Os::Windows] {
+            let mut app = start_as(Root::of::<OnlyQuit>(), os, Idiom::Terminal);
+            app.first_render().unwrap();
+            app.press_key("alt+f4").unwrap();
+            assert_eq!(app.screen().texts().join("|"), "quit", "{os:?}");
+            assert_eq!(says(os, Idiom::Terminal, "alt+f4"), "mine", "{os:?}");
+        }
+        assert_eq!(says(Os::Linux, Idiom::Desktop, "ctrl+q"), "quit");
+        assert_eq!(says(Os::Windows, Idiom::Desktop, "ctrl+q"), "none");
+        assert_eq!(says(Os::Linux, Idiom::Desktop, "alt+f4"), "mine");
+        assert_eq!(says(Os::Windows, Idiom::Desktop, "alt+f4"), "mine");
+    }
+
     /// UIKit gives a held key once, no release of a key the keymap took and
     /// none of a captured Tab, a key command there.
     #[test]

@@ -3436,7 +3436,7 @@ iOS 与 macOS 一致（`mod` 是 Command），Android 与 Windows、Linux 一致
 | 平台 | 保留 |
 |---|---|
 | macOS、iOS | Cmd+Q（退出）、Cmd+H（隐藏）、Option+Cmd+H（隐藏其他）、Cmd+M（最小化）、Ctrl+Cmd+F（全屏） |
-| Linux、Windows、Android | Ctrl+Q（退出）、Alt+F4（关闭）、F11（全屏） |
+| Linux、Windows、Android | Ctrl+Q（在 Linux 上退出）、Alt+F4（关闭）、F11（全屏） |
 | Web | 无（浏览器保留它自己的按键） |
 
 ### 输入时

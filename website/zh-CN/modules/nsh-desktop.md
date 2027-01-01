@@ -558,7 +558,7 @@ macOS 的 Dock/访达重新打开，Windows/Linux 上的再次启动，或 Linux
 `on_reopen`）：应用自己打开或聚焦想要的窗口。NSH 不会自己显示窗口。
 
 没有监听 `quitRequest` 时，应用菜单的 `{ role: "quit" }`
-项和平台的退出快捷键（Cmd+Q、Ctrl+Q）会立即退出。需要先询问用户的应用（有未保存的修改、正在上传）用
+项和平台的退出快捷键（macOS 的 Cmd+Q、Linux 的 Ctrl+Q）会立即退出。需要先询问用户的应用（有未保存的修改、正在上传）用
 `Application.on("quitRequest", listener)`（Rust：`on_quit_request`）监听它，与 AppKit 的 `applicationShouldTerminate:`
 相同：此后「退出」项、退出快捷键和 Dock 的「退出」都交给 listener，应用不会退出；应用询问之后调用 `quit()`，`quit()`
 总会退出。最后一个 listener 停止后，「退出」项和快捷键恢复立即退出。默认情况下，系统结束应用（用户注销、关机）时会先执行清理，再退出。
@@ -1232,7 +1232,7 @@ Role：
 
 在 macOS 上，第一个含窗口 role 的顶层菜单就是应用的 Window 菜单：macOS 会在它末尾加上“Bring All to Front”和已打开的窗口（按标题），并自动保持同步。默认菜单栏的 Window 菜单同样如此。其他平台没有这个列表。
 
-带 role 的菜单项默认使用平台的文字和快捷键，除非自己设置（macOS 会在 `about`、`hide` 和 `quit` 中加上应用名）。在 Windows 和 Linux 上，`quit` 菜单项显示 Alt+F4，这是系统的快捷键：它关闭按下时所在的窗口，关闭的是最后一个窗口时应用才退出（[退出](#退出)）；选择这个菜单项则直接退出应用。
+带 role 的菜单项默认使用平台的文字和快捷键，除非自己设置（macOS 会在 `about`、`hide` 和 `quit` 中加上应用名）。`quit` 菜单项在 macOS 上是 Cmd+Q，在 Linux 上是 Ctrl+Q（菜单中其他项已使用这个键时除外），在 Windows 上没有快捷键。Alt+F4 是 Windows 和 Linux 系统的快捷键：它关闭按下时所在的窗口，关闭的是最后一个窗口时应用才退出（[退出](#退出)）。
 
 菜单快捷键的优先级最高，和原生应用一样：菜单项占用的按键不会再传给获得焦点的输入框，也不会触发 NSH 自己的按键处理。排在它们前面的只有两类按键：[`keymap`](./nsh.md#keymap) 中相同按键组合的绑定，以及获得焦点的 `Editor`、`RichEditor` 或 `Terminal` 自己要用的键（如加粗的 `mod+b`）。所以编辑快捷键（`mod+c`、`mod+v`、`mod+x`、`mod+a`、`mod+z`）只交给编辑类 role（它们会把按键转给输入框），也不要使用不带修饰键的键（`escape`、方向键、字母），否则输入框和返回导航就收不到它们了。在 GPUI 后端上，`when: "auto"` 让菜单项和输入框共用按键：没有输入框获得焦点时，`delete` 或 `mod+z` 选中菜单项；有输入框获得焦点时，它们编辑文本。
 

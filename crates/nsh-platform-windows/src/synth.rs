@@ -227,7 +227,9 @@ pub(crate) fn press(surface: &Rc<Surface>, vk: u16, modifiers: Modifiers) {
                 UI::WindowsAndMessaging::{PostMessageW, SC_CLOSE, WM_SYSCOMMAND},
             };
             let hwnd = crate::app_window::hwnd_showing(surface, &surface.input_root());
-            if let Some(shell) = crate::window::shell(hwnd) {
+            if let Some(shell) = crate::window::shell(hwnd)
+                && shell.attrs().closable
+            {
                 shell.close_key.set(true);
             }
             let close = WPARAM(SC_CLOSE as usize);

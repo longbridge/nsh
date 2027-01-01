@@ -3947,16 +3947,16 @@ mod tests {
             gdk::Display::default().is_some_and(|display| display.type_().name() == "GdkX11Display")
         }
 
-        /// A menu item with Ctrl+N, or Quit's own key, that does `role`.
+        /// A menu item with Ctrl+N, or Quit's Ctrl+Q, that does `role`.
         fn menu_item(role: MenuRole) -> MenuItem {
             let shortcut = match role {
-                MenuRole::Quit => role.shortcut(false),
-                _ => Shortcut::parse("mod+n", false).ok(),
+                MenuRole::Quit => "mod+q",
+                _ => "mod+n",
             };
             MenuItem::Action(MenuAction {
                 id: 1,
                 label: "Test".into(),
-                shortcut,
+                shortcut: Some(Shortcut::parse(shortcut, false).expect("a shortcut")),
                 enabled: true,
                 checked: None,
                 role: Some(role),
@@ -4080,8 +4080,8 @@ mod tests {
             });
         }
 
-        /// Quit shows Alt+F4, which closes the window it is pressed in, here
-        /// without a window manager to take it.
+        /// Alt+F4 closes the window it is pressed in, also with Quit in the
+        /// menu, here without a window manager to take the key.
         #[test]
         fn alt_f4_closes_its_window_and_does_not_choose_quit() {
             run(|| {

@@ -309,8 +309,8 @@ when the pixel scale changes.
   everything after this. A consumed key was taken out of `TranslateMessage` before the loop translated it, so it
   made no characters.
 - **The application menu's** shortcuts (`chrome::shortcut`, the editing roles excepted; the full screen item's, F11 by
-  default, only in a window that can go full screen, as above). A Quit item only shows Alt+F4
-  (`MenuAction::shows_system_key`): `DefWindowProc` closes the window the key is pressed in, a dialog too.
+  default, only in a window that can go full screen, as above). Quit has none
+  (`MenuRole::quit_shortcut`): Alt+F4 goes on to `DefWindowProc`, which closes the window it is pressed in, a dialog too.
 - **The focused field** (`text_input.rs`): arrows (Ctrl: by word; Alt+Left / Right are left for navigation), Home /
   End (Ctrl: the text's edges), Up / Down and Page Up / Down in a multiline field, Backspace / Delete (Ctrl: a word),
   Ctrl+A / C / X / V / Z / Y, Ctrl+Shift+Z, Ctrl+Insert / Shift+Insert / Shift+Delete. Return does what

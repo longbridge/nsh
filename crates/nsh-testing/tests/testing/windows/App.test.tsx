@@ -105,7 +105,7 @@ test("the close button closes a window, unless it keeps itself open", async () =
 });
 
 for (const platform of ["windows", "linux"] as const) {
-  test(`Alt+F4 closes the window it is pressed in, whatever the menu's Quit shows, on ${platform}`, async () => {
+  test(`Alt+F4 closes the window it is pressed in, also with Quit in the menu, on ${platform}`, async () => {
     const app = await open("./App.tsx", { ...DESKTOP, platform });
     await app.press("Open guard");
     await app.waitFor("Focused: guard");

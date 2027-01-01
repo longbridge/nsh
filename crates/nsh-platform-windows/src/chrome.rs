@@ -3272,8 +3272,7 @@ pub(crate) fn shortcut_key(vk: u16) -> Option<Key> {
 /// A key pressed: the application menu's item with that shortcut is
 /// chosen (true), before the app gets the key; its role acts on the window
 /// the key was pressed in. Full screen's, in a window that cannot go full
-/// screen, chooses nothing: the key goes on to the app. Alt+F4 never chooses
-/// Quit, which shows it: `DefWindowProc` closes the window.
+/// screen, chooses nothing: the key goes on to the app.
 pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let Some(key) = shortcut_key(event.vk) else {
         return false;
@@ -3293,7 +3292,7 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         };
         // `plus` is the `=` key, which `shortcut_key` reads.
         MenuItem::find_shortcut(items, &pressed)
-            .filter(|a| !unsupported(a.role) && !a.shows_system_key())
+            .filter(|a| !unsupported(a.role))
             .map(|a| (a.id, a.role))
     };
     match found {

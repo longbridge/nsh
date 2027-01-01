@@ -3539,7 +3539,7 @@ pub(crate) mod tests {
         surface: &Rc<Surface>,
         label: &str,
         role: nsh_core::desktop::MenuRole,
-        shortcut: nsh_core::desktop::Shortcut,
+        shortcut: impl Into<Option<nsh_core::desktop::Shortcut>>,
     ) {
         use nsh_core::{
             desktop::{MenuAction, MenuItem},
@@ -3548,7 +3548,7 @@ pub(crate) mod tests {
         let item = MenuItem::Action(MenuAction {
             id: 0,
             label: String::new(),
-            shortcut: Some(shortcut),
+            shortcut: shortcut.into(),
             enabled: true,
             checked: None,
             role: Some(role),
@@ -3795,8 +3795,8 @@ pub(crate) mod tests {
         let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 
-    /// Quit in the application menu shows Alt+F4, which the system turns into
-    /// the close of the window it is pressed in, here a dialog.
+    /// With Quit in the application menu, Alt+F4 still closes the window it
+    /// is pressed in, here a dialog.
     #[test]
     #[cfg(feature = "dev")]
     fn alt_f4_closes_its_window_and_does_not_choose_quit() {
@@ -3807,7 +3807,7 @@ pub(crate) mod tests {
         open_test_window(surface, 2, None);
         open_test_window(surface, 3, Some(2));
         let quit = MenuRole::Quit;
-        set_menu(surface, "File", quit, quit.shortcut(false).unwrap());
+        set_menu(surface, "File", quit, quit.shortcut(false));
         surface.record_events();
         {
             let _root = enter(surface, 3).unwrap();

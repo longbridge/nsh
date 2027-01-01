@@ -27,7 +27,7 @@
 use nsh_core::{
     Command, EventKind, EventPayload, KeyEvent, MountBatch, MountItem, NodeId, PayloadValue,
     ROOT_ID,
-    desktop::{CloseReason, MenuItem, Shortcut},
+    desktop::{CloseReason, MenuItem, MenuRole, Shortcut},
     element::{PropEnum, SharedString},
     geometry::Points,
     keymap::{self, KeyFocus, KeyMatch, Keystroke},
@@ -366,16 +366,26 @@ impl Headless {
                 // The bar the platform shows: the app's menus with the
                 // standard ones, roles with their platform shortcuts.
                 let mac = self.environment.os == Os::MacOs;
+                // A Linux desktop quits with Ctrl+Q, unless an item of the
+                // app's has it.
+                let mut quits = None;
+                if self.environment.os == Os::Linux
+                    && self.environment.idiom != nsh_core::platform::Idiom::Terminal
+                {
+                    quits = Shortcut::parse("ctrl+q", false).ok();
+                    MenuItem::each_action(self.screen.app_menu().unwrap_or_default(), &mut |a| {
+                        quits = quits.filter(|_| a.shortcut != quits);
+                    });
+                }
                 let bar = self.screen.app_menu().map(|items| {
                     let mut bar = nsh_core::desktop::menu_bar(items, mac);
                     nsh_core::desktop::MenuLabels::default().title_menus(&mut bar);
-                    with_role_shortcuts(bar, mac)
+                    with_role_shortcuts(bar, mac, quits)
                 });
                 if self.environment.desktop()
                     && let Ok(pressed) = Shortcut::parse(keys, apple)
                     && let Some((id, role, fires)) = bar.as_deref().and_then(|items| {
                         MenuItem::find_shortcut(items, &pressed)
-                            .filter(|a| mac || !a.shows_system_key())
                             .map(|a| (a.id, a.role, !editing || a.fires_while_editing()))
                     })
                     && fires
@@ -383,7 +393,7 @@ impl Headless {
                     // A role item (id 0) is the system's on a platform:
                     // Quit asks to quit, the others take the key and do
                     // nothing here.
-                    if role == Some(nsh_core::desktop::MenuRole::Quit) {
+                    if role == Some(MenuRole::Quit) {
                         self.engine.control().dispatch_event(
                             ROOT_ID,
                             EventKind::Window,
@@ -1328,15 +1338,18 @@ fn closes_window(stroke: &Keystroke) -> bool {
 }
 
 /// `items` with each role item that has no shortcut of its own given its
-/// platform's ([`nsh_core::desktop::MenuRole::shortcut`]), as the
-/// platforms' menus show and answer them.
-fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
+/// platform's ([`nsh_core::desktop::MenuRole::shortcut`]; Quit's off a
+/// Mac is `quits`), as the platforms' menus show and answer them.
+fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool, quits: Option<Shortcut>) -> Vec<MenuItem> {
     items
         .into_iter()
         .map(|item| match item {
             MenuItem::Action(mut action) => {
                 if action.shortcut.is_none() {
-                    action.shortcut = action.role.and_then(|r| r.shortcut(mac));
+                    action.shortcut = match action.role {
+                        Some(MenuRole::Quit) if !mac => quits,
+                        role => role.and_then(|r| r.shortcut(mac)),
+                    };
                 }
                 MenuItem::Action(action)
             }
@@ -1351,7 +1364,7 @@ fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
             } => MenuItem::Submenu {
                 label,
                 enabled,
-                items: with_role_shortcuts(items, mac),
+                items: with_role_shortcuts(items, mac, quits),
                 icon,
                 symbol,
                 subtitle,
