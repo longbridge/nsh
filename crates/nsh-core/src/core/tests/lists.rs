@@ -8447,3 +8447,91 @@ fn a_list_in_a_row_of_a_list_keeps_what_shows_through_a_resize_once() {
         assert!(moved.abs() <= 16.0, "{width} wide: moved by {moved}");
     }
 }
+
+/// The view a resize would keep in place can go as the window gets narrow
+/// (`hidden md:block`): the list stays where it is.
+#[test]
+fn a_list_stays_as_a_resize_hides_what_it_shows_inside_a_tall_row() {
+    use crate::prelude::*;
+
+    #[component]
+    fn Doc() -> impl IntoElement {
+        list(1, |_| {
+            view().children((0..60).map(|i| text(format!("{i:02} {PARAGRAPH}")).into_element()))
+        })
+        .size_full()
+    }
+
+    let mut c = words_core();
+    c.mount_root(&crate::element::Root::of::<Doc>());
+    let first = c.commit().unwrap();
+    let (list, read) = list_and_text(&first, "40");
+    let mut platform = ScrollingPlatform::default();
+    platform.apply(&first, list, 100.0);
+    platform.y = c.measure(read).unwrap().page.y.0 + 5.0;
+    settle_scrolls(&mut c, &mut platform, list, 100.0);
+    let at = platform.y;
+    c.set_viewport(size_pt(150.0, 100.0));
+    apply(
+        &mut c,
+        vec![style_op(read, &[("display", StyleValue::Str("none"))])],
+    );
+    settle_scrolls(&mut c, &mut platform, list, 100.0);
+    assert_eq!(platform.y, at);
+}
+
+/// In a burst of resizes the app can scroll to a row whose cell was another
+/// row's just before: where that one's views were says nothing of this row.
+#[test]
+fn a_scroll_to_another_tall_row_in_a_resize_lands_where_it_says() {
+    use crate::prelude::*;
+
+    #[component]
+    fn Doc() -> impl IntoElement {
+        list(12, |at| {
+            view()
+                .child(view().h(move || px(40.0 * (1 + at.index() % 4) as f32)))
+                .child(view().h(px(100.0)))
+                .child(view().h(px(100.0)))
+        })
+        .estimated_item_size(px(300.0))
+        .size_full()
+    }
+
+    for to in [1, 4, 7, 10] {
+        let mut c = words_core();
+        c.mount_root(&crate::element::Root::of::<Doc>());
+        let first = c.commit().unwrap();
+        let list = first.items.iter().find_map(|item| match item {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        });
+        let list = list.unwrap();
+        let mut platform = ScrollingPlatform::default();
+        platform.apply(&first, list, 100.0);
+        // Every row was shown, and measured, once.
+        for y in (0..3600).step_by(60) {
+            platform.y = y as f32;
+            settle_scrolls(&mut c, &mut platform, list, 100.0);
+        }
+        platform.y = 0.0;
+        settle_scrolls(&mut c, &mut platform, list, 100.0);
+        // In the last part of row `to`.
+        let start: u32 = (0..to).map(|i| 200 + 40 * (1 + i % 4)).sum();
+        let y = (start + 40 * (1 + to % 4) + 130) as f32;
+        c.set_resizing(true);
+        c.set_viewport(size_pt(200.0, 101.0));
+        let command = Command::ScrollTo {
+            x: px(0.0),
+            y: px(y),
+            animated: false,
+        };
+        c.apply(Op::Command { id: list, command }).unwrap();
+        platform.apply(&c.commit().unwrap(), list, 101.0);
+        settle_scrolls(&mut c, &mut platform, list, 101.0);
+        assert_eq!(platform.y, y, "row {to}");
+    }
+}

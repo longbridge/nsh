@@ -45,6 +45,7 @@ pub(super) struct ResizeAnchor {
 /// The view a list keeps in place inside the row its viewport's start cuts.
 pub(super) struct RowAnchor {
     list: Key,
+    /// `NO_KEY` once there is nothing to keep.
     cell: Key,
     anchor: Key,
     /// The anchor's id: its key can go to another view before the layout.
@@ -169,11 +170,12 @@ impl<M: TextEngine> Core<M> {
         if self.awaiting_renders.binary_search(&cell).is_ok() {
             return 0.0;
         }
+        // Hidden at the new width, it is nowhere.
         let y = (self.nodes.get(anchor as usize))
-            .filter(|node| node.id == id)
+            .filter(|node| node.id == id && !self.displays_none(anchor))
             .and_then(|_| self.laid_out_y(cell, anchor));
         let Some(y) = y else {
-            self.row_anchors.swap_remove(i);
+            self.row_anchors[i].cell = NO_KEY;
             return 0.0;
         };
         // A later round of the commit goes on from here.
@@ -182,11 +184,14 @@ impl<M: TextEngine> Core<M> {
         list.measured_cut(row.index, row.size.height, y - at)
     }
 
-    /// The app scrolled list `key`: it no longer keeps what it showed.
+    /// The app scrolled list `key`: it no longer keeps what it showed. The
+    /// note stays, without its cell, so that no later round makes another.
     #[cold]
     #[inline(never)]
     pub(super) fn forget_row_anchor(&mut self, key: Key) {
-        self.row_anchors.retain(|a| a.list != key);
+        if let Some(a) = self.row_anchors.iter_mut().find(|a| a.list == key) {
+            a.cell = NO_KEY;
+        }
     }
 
     /// Where the last layout put view `key` in `cell`, if it is still inside.

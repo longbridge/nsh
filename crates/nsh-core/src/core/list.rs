@@ -1668,7 +1668,8 @@ impl ListState {
     /// The cell of the row the viewport's start cuts, and how far into it the
     /// viewport starts: for what a resize keeps in place inside that row
     /// (`resize_anchor.rs`). `None` where the row's start is not what a
-    /// measurement keeps, or a scroll command still moves the list.
+    /// measurement keeps, the list goes to a row or its end, or the cell does
+    /// not show the row yet: its views are still where another row put them.
     pub(super) fn cut_cell(&self) -> Option<(u32, f32)> {
         if self.horizontal || self.inverted || self.parent || self.columns != 1 || self.pinned() {
             return None;
@@ -1681,16 +1682,23 @@ impl ListState {
         }
         let mut slots = self.slots.iter();
         let slot = slots.find(|slot| slot.ready() == Some(index))?;
-        Some((slot.cell, into))
+        (slot.placed == Some(index)).then_some((slot.cell, into))
     }
 
-    /// [`Self::measured`] for the row the viewport's start cuts, in which what
+    /// [`Self::measured`] for the row the viewport's start cut, in which what
     /// shows moved by `by` ([`Self::cut_cell`]): that keeps its place, not the
-    /// row's start. Rows measured after it are judged from there.
+    /// row's start. Rows measured after it are judged from there. Once the row
+    /// got so short in an earlier round that it ends above the viewport, the
+    /// rows after it keep theirs, as for any row above.
     pub(super) fn measured_cut(&mut self, i: u32, size: f32, by: f32) -> f32 {
-        let scroll = self.measured(i, size) + by;
+        let natural = self.measuring_natural_offset();
+        let cut = self.item_at(i) + self.row_size(self.row_of(i)) > natural;
+        let scroll = self.measured(i, size);
+        if !cut {
+            return scroll;
+        }
         self.measured_scroll += by;
-        scroll
+        scroll + by
     }
 
     /// Scrolls so item `index` starts `from_top` below the viewport's start
@@ -5346,6 +5354,26 @@ mod tests {
         m.offset = 5000.0 - 400.0;
         m.measured(99, 80.0);
         assert_eq!(m.anchor_end(0.0), 0.0);
+    }
+
+    /// A row that got so short that it ends above the viewport moves the rows
+    /// after it, and what showed in it moved with it: once, not twice.
+    #[test]
+    fn what_moves_in_a_cut_row_is_scrolled_for_once() {
+        let mut l = list(100, 50.0, 400.0);
+        l.anchor_end(0.0);
+        for i in 0..10 {
+            l.measured(i, 50.0);
+        }
+        l.offset = 4.0 * 50.0 + 20.0;
+        assert_eq!(l.measured_cut(4, 80.0, 30.0), 30.0);
+        l.offset += 30.0;
+        l.anchor_end(30.0);
+        // Now 50 into row 4, which shrinks below what showed: that stays.
+        assert_eq!(l.measured_cut(4, 40.0, 0.0), 0.0);
+        l.anchor_end(0.0);
+        // The next round makes it 25 longer, above what showed.
+        assert_eq!(l.measured_cut(4, 65.0, 25.0), 25.0);
     }
 
     /// A `follow_end` list of 100 rows of 50 pt in a 400 pt viewport,

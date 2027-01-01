@@ -136,13 +136,13 @@ impl<M: TextEngine> Core<M> {
         if !self.resized_roots.is_empty() || !self.resized_anchors.is_empty() {
             self.forget_resized_roots();
         }
-        self.row_anchors.clear();
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
         if quit {
             self.commit_round(&mut Vec::new(), item_type);
         }
+        self.row_anchors.clear();
         // Commands too can make culled views after layout.
         self.flush_overflow();
         self.flush_list_content_sizes();

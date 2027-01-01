@@ -12,7 +12,10 @@
   lines moves nothing on screen, through a window's drag and when text that waited catches up (`docs/dev/text.md`).
   After its first size report, a window or modal that changes size or insets (`set_root_size`) anchors only its own
   scroll views, each as the layout walk reaches it and before new frames go to its rows (`Core::anchor_before_frames`):
-  no work is spent on one that is not laid out again. A viewport resize or resize burst still anchors all of them. Lists keep their rows themselves.
+  no work is spent on one that is not laid out again. A viewport resize or resize burst still anchors all of them. Lists keep their rows themselves:
+  the row the viewport's start cuts keeps its start, and a vertical list of one column notes the first view it shows
+  inside that row too (`RowAnchor`), since in a row taller than the viewport that is what is read. Not inverted lists,
+  lists in a parent's viewport, or lists with such lists in their rows. An app sends no scroll command to hold its place.
 - **A component keeps what its scroll view shows** (`ElementRef::scroll_by`, `Command::ScrollBy`, doc-hidden): a
   component that moves what is above the rows the user sees (a row above the top one changes its size) asks the same
   relative scroll. The core resolves it in `commit.rs` through `ask_outer` (the asks of a commit sum, one
