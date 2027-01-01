@@ -14,10 +14,10 @@
 //! image's alt text counts but is not drawn, and so is one inside a custom
 //! node when the app's render function or plugins may show it: they get
 //! the document's own nodes. Without them a custom node shows as its
-//! content, and is marked as other content is. Blocks no range touches
-//! keep their allocation, so their rows are not made again, and moving the
-//! current match only remakes the two blocks it leaves and enters: their
-//! spans keep their ends, and only a color changes.
+//! content, and is marked as other content is. Body blocks no range touches
+//! keep their allocation. Moving the current match remakes only the body
+//! blocks it leaves and enters. In footnotes the spans themselves follow
+//! the current index, so the notes stay in place.
 
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
@@ -74,9 +74,8 @@ impl JsValue for TextViewRange {
     }
 }
 
-/// `parsed` with the matches `ranges` marked, the one at `current` as the
-/// current one; those in custom nodes too with `custom`, when the view
-/// shows them as their content.
+/// Marks `ranges` in `parsed`, including custom nodes when the view shows
+/// their content. Only body blocks record `current` in the marked document.
 pub(crate) fn mark(
     parsed: &Parsed,
     ranges: &[TextViewRange],
@@ -100,6 +99,9 @@ pub(crate) fn mark(
             blocks.push(block.clone());
         }
     }
+    // Footnotes share one region. Their spans follow the current match
+    // directly, so advancing it leaves the marked notes equal.
+    marker.current = None;
     let mut footnotes = parsed.footnotes.clone();
     for block in footnotes.iter_mut().flat_map(|note| &mut note.children) {
         if marker.touches_block(block) {

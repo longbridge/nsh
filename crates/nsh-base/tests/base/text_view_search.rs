@@ -249,10 +249,16 @@ static NOTES_MADE: AtomicUsize = AtomicUsize::new(0);
 fn CountedFootnotes() -> impl IntoElement {
     use nsh_base::{TextViewPart, TextViewParts, TextViewTaskPressEvent};
 
-    provide_context(TextViewParts::new().part(TextViewPart::Footnote, |style| {
-        NOTES_MADE.fetch_add(1, Ordering::Relaxed);
-        style
-    }));
+    provide_context(
+        TextViewParts::new()
+            .part(TextViewPart::Footnote, |style| {
+                NOTES_MADE.fetch_add(1, Ordering::Relaxed);
+                style
+            })
+            .part(TextViewPart::CurrentSearchMatch, |style| {
+                style.bg(|| AdaptiveColor::rgb(0x3366ff, 0x6699ff).opacity(0.8))
+            }),
+    );
     let markdown = "- [ ] needle needle[^a][^b][^c]\n\n[^a]: - [ ] needle needle\n\n[^b]: - [ ] Second needle\n\n[^c]: Last needle";
     let ranges = signal(ranges_of(markdown, "needle"));
     let current = signal(0u32);
@@ -272,7 +278,7 @@ fn CountedFootnotes() -> impl IntoElement {
 }
 
 #[test]
-fn moving_the_current_match_remakes_only_the_footnotes_it_leaves_and_enters() {
+fn moving_a_styled_match_keeps_all_footnotes_in_place() {
     let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
         CountedFootnotes,
     >()))
@@ -280,19 +286,14 @@ fn moving_the_current_match_remakes_only_the_footnotes_it_leaves_and_enters() {
     app.first_render().unwrap();
     // Two matches in the body, two in the first footnote and one in each of the others.
     let mut want = [Some(0.25); 6];
-    want[0] = Some(0.55);
+    want[0] = Some(0.8);
     wait(&mut app, "needle", &want);
     assert_eq!(NOTES_MADE.load(Ordering::Relaxed), 3);
-    for (i, made) in [0, 1, 1, 2, 2].into_iter().enumerate() {
-        let before = NOTES_MADE.load(Ordering::Relaxed);
+    for i in 0..want.len() - 1 {
         app.press("text:Next").unwrap();
         want.swap(i, i + 1);
         wait(&mut app, "needle", &want);
-        assert_eq!(
-            NOTES_MADE.load(Ordering::Relaxed) - before,
-            made,
-            "from match {i}"
-        );
+        assert_eq!(NOTES_MADE.load(Ordering::Relaxed), 3, "from match {i}");
     }
     app.press("label:Second needle").unwrap();
     app.wait_for("Task Some(2)").unwrap();
