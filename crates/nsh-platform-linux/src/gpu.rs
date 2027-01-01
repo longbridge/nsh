@@ -61,6 +61,7 @@ impl SurfaceGpu {
         let ticking = &self.ticking_active;
         self.views.get_or_insert_with(|| {
             let views = GpuViews::new(nsh_engine::shader::PixelFormat::Rgba);
+            crate::shader::note_wgpu_local();
             let ticking = Arc::clone(ticking);
             views.on_ready(move || {
                 if !ticking.load(Ordering::SeqCst) {
@@ -69,6 +70,14 @@ impl SurfaceGpu {
             });
             views
         })
+    }
+}
+
+impl Drop for SurfaceGpu {
+    fn drop(&mut self) {
+        if !crate::shader::wgpu_local_alive() {
+            std::mem::forget(self.views.take());
+        }
     }
 }
 
