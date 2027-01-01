@@ -966,6 +966,13 @@ pub(crate) fn background_key() -> Option<HWND> {
     BACKGROUND_KEY.get()
 }
 
+/// No window of the background app would have the keyboard from now on, as
+/// while another app is in front.
+#[cfg(test)]
+pub(crate) fn clear_background_key() {
+    BACKGROUND_KEY.set(None);
+}
+
 /// The window with the keyboard: the foreground window, or in a background
 /// app the one that would be (none while it is hidden or gone).
 pub(crate) fn foreground() -> HWND {

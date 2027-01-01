@@ -142,6 +142,9 @@ pub(crate) struct AppWindow {
     closed: Cell<bool>,
     /// The state last reported.
     state: Cell<Option<WindowState>>,
+    /// When it last had the keyboard focus (a count): the newest is the
+    /// window the user was in last ([`last_focused_hwnd`]).
+    focus_order: Cell<u64>,
 }
 
 impl AppWindow {
@@ -241,6 +244,18 @@ pub(crate) fn focused_hwnd(surface: &Surface) -> Option<HWND> {
         .iter()
         .find(|w| w.state.get().is_some_and(|state| state.focused))
         .map(|w| w.hwnd)
+}
+
+/// The app window that shows and had the keyboard focus last, or has it.
+pub(crate) fn last_focused_hwnd(surface: &Surface) -> Option<HWND> {
+    let windows = surface.windows.borrow();
+    // SAFETY: a plain query; a window gone is not visible.
+    let shown = |w: &&Rc<AppWindow>| unsafe { IsWindowVisible(w.hwnd) }.as_bool();
+    let last = windows
+        .iter()
+        .filter(shown)
+        .max_by_key(|w| w.focus_order.get())?;
+    Some(last.hwnd)
 }
 
 /// The window a dialog the app raised without naming a window
@@ -658,6 +673,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         closed: Cell::new(false),
         hidden: Cell::new(false),
         state: Cell::new(None),
+        focus_order: Cell::new(0),
     });
     let weak = Rc::downgrade(&window);
     view.set_invalidate(Rc::new(move |target| {
@@ -1619,6 +1635,12 @@ fn report_now(surface: &Surface, window: &AppWindow) {
     let Some(state) = crate::window_state::state(window.hwnd) else {
         return;
     };
+    if state.focused {
+        let newest = (surface.windows.borrow().iter())
+            .map(|w| w.focus_order.get())
+            .max();
+        window.focus_order.set(newest.unwrap_or(0) + 1);
+    }
     if window.state.replace(Some(state)) != Some(state) {
         report(surface, window.id, WindowEvent::State(Box::new(state)));
     }
@@ -2022,6 +2044,7 @@ pub(crate) mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            focus_order: Cell::new(0),
         }));
         // Its attributes, as `open` sets them.
         let mut resolved = crate::shell::Attrs::of_kind(WindowKind::Normal);
@@ -2082,6 +2105,7 @@ pub(crate) mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            focus_order: Cell::new(0),
         }));
         (hwnd, view)
     }
@@ -2541,6 +2565,7 @@ pub(crate) mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            focus_order: Cell::new(0),
         }));
         let registered = |hwnd: HWND| {
             // SAFETY: reads the property OLE's RegisterDragDrop sets.
@@ -2598,6 +2623,7 @@ pub(crate) mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            focus_order: Cell::new(0),
         }));
         assert_eq!(activation_target(surface, surface.hwnd()), None);
         // SAFETY: the test's own window.
@@ -3795,6 +3821,54 @@ pub(crate) mod tests {
         let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 
+    /// `Menu.perform` while none of the app's windows is active is for the
+    /// one the user was in last, as the tray's menu is, never for the hidden
+    /// host, whose Close ends the app.
+    #[test]
+    fn a_performed_role_acts_on_the_window_focused_last() {
+        use nsh_core::desktop::MenuRole;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+        std::thread::spawn(|| {
+            crate::window::run_in_background();
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            let host = app.hwnd();
+            let [first, second, third] = [2, 3, 4].map(|id| open_test_window(surface, id, None));
+            let closed = || {
+                let role = DesktopCommand::PerformMenuRole(MenuRole::Close);
+                crate::chrome::command(surface, &role);
+                [host, first, second, third].map(close_posted)
+            };
+            assert_eq!(closed(), [false; 4], "no window shows");
+
+            for (id, hwnd) in [(2, first), (3, second), (4, third)] {
+                get(surface, id).unwrap().show_state.set(ShowState::Opened);
+                // SAFETY: the test's own window.
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            }
+            for hwnd in [third, first, second] {
+                crate::window::set_foreground(hwnd);
+            }
+            assert_eq!(closed(), [false, false, true, false], "the focused one");
+
+            // Another app comes to the front.
+            crate::window::clear_background_key();
+            let windows = surface.windows.borrow().clone();
+            for window in &windows {
+                report_now(surface, window);
+            }
+            assert_eq!(focused_hwnd(surface), None);
+            assert_eq!(closed(), [false, false, true, false], "focused last");
+
+            close_all(surface);
+            // SAFETY: the test app host window.
+            let _ = unsafe { DestroyWindow(host) };
+        })
+        .join()
+        .unwrap();
+    }
+
     /// With Quit in the application menu, Alt+F4 still closes the window it
     /// is pressed in, here a dialog.
     #[test]
@@ -4037,6 +4111,7 @@ pub(crate) mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            focus_order: Cell::new(0),
         });
         surface.windows.borrow_mut().push(window.clone());
 
@@ -4724,6 +4799,7 @@ pub(crate) mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            focus_order: Cell::new(0),
         }));
         let other_input = NshView::new(105, ViewKind::Input);
         other_input.insert_before(&win_root, None);
