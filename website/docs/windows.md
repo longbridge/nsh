@@ -95,15 +95,15 @@ and spaces dropped, a device name such as `NUL` prefixed with `_`; display metad
   nsh\app.json           the window title, the app id, the version, the appearance and nsh.json's window options
   WebView2Loader.dll     starts WebView2, when nsh's x86_64 release runner may show a web view; its licence is next to it
 .nsh\out\<Name>.zip
-.nsh\out\<Name>.iss        the Inno Setup script for the installer
-.nsh\out\<Name>-setup.exe  the installer, when Inno Setup is installed
+.nsh\out\<Name>.iss        the script of the installer
+.nsh\out\<Name>-setup.exe  the installer, when NSH Setup or Inno Setup is installed
 ```
 
 The executable finds `nsh\` next to itself; copy the whole directory (or unpack the `.zip`) wherever the app should
-live, or ship the installer. `nsh package` also writes `.nsh\out\<Name>.iss`, an [Inno Setup](https://jrsoftware.org/isinfo.php)
-script, and compiles it to `.nsh\out\<Name>-setup.exe` when Inno Setup is installed (`winget install
-JRSoftware.InnoSetup.7`). The installer is in the language Windows is in, or in English when Inno Setup has no
-translation for it: Inno Setup 7 has one for Chinese, 6 does not. It needs no administrator rights: it installs for
+live, or ship the installer. `nsh package` also writes the installer's script,
+`.nsh\out\<Name>.iss`. [NSH Setup](./packaging.md#nsh-setup) or [Inno Setup](https://jrsoftware.org/isinfo.php), whichever
+is installed, compiles it to `.nsh\out\<Name>-setup.exe`. The installer is in the language Windows is in, or in English
+when the compiler has no translation for it. NSH Setup and Inno Setup 7 have Chinese, Inno Setup 6 does not. It needs no administrator rights: it installs for
 the current user in `%LOCALAPPDATA%\Programs\<Name>`, adds a Start menu shortcut (with the app id, which the taskbar
 and notifications use) and an entry in Installed apps that uninstalls it and shows the installed version, also after an
 [app update](./app-updates.md). Its AppId is the app id, so the installer of a newer version
