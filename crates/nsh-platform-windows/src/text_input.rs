@@ -7797,12 +7797,97 @@ mod tests {
         }
     }
 
+    /// Prints each time RichEdit's table of predefined fonts holds an empty answer, and where it crashes.
+    fn zz_watch() {
+        use windows::{
+            Win32::System::{
+                Diagnostics::Debug::{
+                    AddVectoredExceptionHandler, EXCEPTION_POINTERS, RtlCaptureStackBackTrace,
+                },
+                LibraryLoader::GetModuleHandleW,
+            },
+            core::w,
+        };
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if std::env::var_os("NSH_WATCH").is_none() {
+            return;
+        }
+        unsafe extern "system" fn crashed(p: *mut EXCEPTION_POINTERS) -> i32 {
+            let r = unsafe { &*(*p).ExceptionRecord };
+            if r.ExceptionCode.0 as u32 == 0xC0000005 {
+                let base = unsafe { GetModuleHandleW(w!("msftedit.dll")) }.unwrap().0 as usize;
+                let mut at = [std::ptr::null_mut(); 40];
+                let n = unsafe { RtlCaptureStackBackTrace(0, &mut at, None) };
+                let at: Vec<_> = at[..n as usize]
+                    .iter()
+                    .map(|a| (*a as usize).wrapping_sub(base))
+                    .filter(|a| *a < 0x400000)
+                    .map(|a| format!("{a:x}"))
+                    .collect();
+                eprintln!(
+                    "WATCH crash at {:x} stack {}",
+                    (r.ExceptionAddress as usize).wrapping_sub(base),
+                    at.join(" ")
+                );
+            }
+            0
+        }
+        ONCE.call_once(|| {
+            unsafe { AddVectoredExceptionHandler(1, Some(crashed)) };
+            std::thread::spawn(|| {
+                let base = loop {
+                    if let Ok(m) = unsafe { GetModuleHandleW(w!("msftedit.dll")) } {
+                        break m.0 as usize;
+                    }
+                    std::thread::yield_now();
+                };
+                let name: extern "system" fn(i16) -> *const u16 =
+                    unsafe { std::mem::transmute(base + 0x5de38) };
+                let start = std::time::Instant::now();
+                let mut was = [(0u64, 0u64, 0u16); 0x46];
+                loop {
+                    for i in 0..0x46usize {
+                        let e = (base + 0x2ecee0 + i * 0x30) as *const u64;
+                        let now = unsafe {
+                            (
+                                e.read_volatile(),
+                                e.add(1).read_volatile(),
+                                (e.add(3) as *const u16).read_volatile(),
+                            )
+                        };
+                        if now.2 & 1 == 1
+                            && was[i].2 & 1 == 1
+                            && (now.0, now.1) != (was[i].0, was[i].1)
+                            || now.2 & 1 == 1 && was[i].2 & 1 == 0 && (now.0, now.1) == (0, 0)
+                        {
+                            let n = name(i as i16);
+                            let n = if n.is_null() {
+                                String::new()
+                            } else {
+                                unsafe { windows::core::PCWSTR(n).to_string() }.unwrap_or_default()
+                            };
+                            eprintln!(
+                                "WATCH {}us #{i} {n} {:x?} -> {:x?}",
+                                start.elapsed().as_micros(),
+                                was[i],
+                                now
+                            );
+                        }
+                        was[i] = now;
+                    }
+                    std::thread::yield_now();
+                }
+            });
+        });
+    }
+
     fn make_input_with_family(
         surface: &Rc<Surface>,
         id: NodeId,
         font_family: &str,
         text: &str,
     ) -> (NshView, Rc<InputState>, InputConfig) {
+        zz_watch();
         let view = NshView::new(id, nsh_core::ViewKind::Input);
         create(surface, &view);
         let input = input_of(&view).expect("input");
@@ -10917,6 +11002,278 @@ mod tests {
 
     /// T-J1497 scratch: types in two threads at once. `NSH_RACE` is a list of
     /// <this thread's keyboard><the other's><i: the other one only holds it, t: it types too>.
+    /// The steps of `typed_latin_keeps_cjk_ui_face_after_applying_cjk_locale` in `family`: the face of each character.
+    fn zz_steps(surface: &Rc<Surface>, id: u32, family: &str) -> Vec<String> {
+        let (view, input, mut cfg) = make_input_with_family(surface, id, family, "");
+        view.insert_before(&surface.root, None);
+        cfg.multiline = false;
+        cfg.style.font_size = Points(14.0);
+        cfg.locale = nsh_core::platform::Locale::parse("zh-CN");
+        config(surface, &view, &cfg);
+        focus(&view);
+        char_input(surface, "a");
+        char_input(surface, "b");
+        let mut faces = vec![selection_face_at(&input, 0), selection_face_at(&input, 1)];
+        value(&view, "Deep Dive", input.count.get());
+        char_input(surface, "!");
+        faces.extend((0..10).map(|i| selection_face_at(&input, i)));
+        blur(&view);
+        removed(surface, &view);
+        surface.take_events();
+        faces
+    }
+
+    /// Whether the wrong face stays: the same steps in new fields of this process, now and a little later.
+    fn zz_again() -> String {
+        let surface = Surface::new(Default::default());
+        let mut all = String::new();
+        for (n, wait) in [0, 0, 300].into_iter().enumerate() {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            for (f, family) in [
+                "Microsoft YaHei UI",
+                "Microsoft YaHei",
+                "SimSun",
+                "Consolas",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let faces = zz_steps(&surface, 98000 + (n * 10 + f) as u32, family);
+                let wrong: Vec<_> = faces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, face)| *face != family)
+                    .map(|(i, face)| format!("{i}:{face}"))
+                    .collect();
+                all += &format!(" [{n} {family}: {}]", wrong.join(","));
+            }
+        }
+        all
+    }
+
+    /// The first inputs of a process, on several threads at once.
+    #[test]
+    fn zz_fresh() {
+        let Ok(threads) = std::env::var("NSH_FRESH") else {
+            return;
+        };
+        let threads: usize = threads.parse().unwrap();
+        let gate = std::sync::Barrier::new(threads);
+        let wrong: Vec<String> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..threads)
+                .map(|t| {
+                    let gate = &gate;
+                    scope.spawn(move || {
+                        let surface = Surface::new(Default::default());
+                        gate.wait();
+                        let faces = zz_steps(&surface, 99000 + t as u32, "Microsoft YaHei UI");
+                        faces
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(_, face)| face != "Microsoft YaHei UI")
+                            .map(|(i, face)| format!("{t}/{i}:{face}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                })
+                .collect();
+            all.into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|w| !w.is_empty())
+                .collect()
+        });
+        assert!(
+            wrong.is_empty(),
+            "SEEN fresh {} then{}",
+            wrong.join(" "),
+            zz_again()
+        );
+    }
+
+    /// Threads that all look YaHei UI up at once when RichEdit does not know it: who gets an empty answer.
+    #[test]
+    fn zz_first_use() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows::{Win32::System::LibraryLoader::GetModuleHandleW, core::w};
+        let Ok(plan) = std::env::var("NSH_FIRST") else {
+            return;
+        };
+        // <threads><d: Direct2D, g: GDI, m: one of them GDI>
+        let threads = plan[..1].parse::<usize>().unwrap();
+        let mode = plan.as_bytes()[1];
+        let seconds: f32 = std::env::var("NSH_RACE_SECONDS").unwrap().parse().unwrap();
+        let gate = std::sync::Barrier::new(threads);
+        let (rounds, empty, other, wrong) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let (gate, rounds, empty, other, wrong, stop) =
+                    (&gate, &rounds, &empty, &other, &wrong, &stop);
+                scope.spawn(move || {
+                    let surface = Surface::new(Default::default());
+                    let (_view, input, _) = make_input_with_family(
+                        &surface,
+                        97000 + t as u32,
+                        "Microsoft YaHei UI",
+                        "ab",
+                    );
+                    input.ensure_editor_mode(mode == b'g' || mode == b'm' && t == 1);
+                    input.send(EM_SETSEL, 2, 2);
+                    let base = unsafe { GetModuleHandleW(w!("msftedit.dll")) }.unwrap().0 as usize;
+                    let e = (base + 0x2ecee0 + 39 * 0x30) as *mut u64;
+                    let start = std::time::Instant::now();
+                    loop {
+                        if t == 0 {
+                            stop.store(start.elapsed().as_secs_f32() > seconds, Ordering::SeqCst);
+                            unsafe {
+                                (e.add(3) as *mut u16).write_volatile(*(e.add(3) as *mut u16) & !1)
+                            };
+                        }
+                        gate.wait();
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        input.send(WM_CHAR, '!' as usize, 1);
+                        gate.wait();
+                        let n = input.units().len() as isize;
+                        input.send(EM_SETSEL, (n - 1) as usize, n);
+                        let face = selection_face_at(&input, (n - 1) as usize);
+                        if face != "Microsoft YaHei UI" {
+                            wrong.fetch_add(1, Ordering::SeqCst);
+                        }
+                        input.with_editor(|e| e.set_text("ab"));
+                        input.send(EM_SETSEL, 2, 2);
+                        gate.wait();
+                        if t == 0 {
+                            rounds.fetch_add(1, Ordering::SeqCst);
+                            let now = unsafe { (e.read_volatile(), e.add(1).read_volatile()) };
+                            if now == (0, 0) {
+                                empty.fetch_add(1, Ordering::SeqCst);
+                            } else if now != (0x201fc0, 0x2000) {
+                                other.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        println!(
+            "FIRST {plan}: {rounds:?} rounds, {empty:?} empty, {other:?} other answers, {wrong:?} wrong faces"
+        );
+    }
+
+    #[test]
+    fn zz_poison() {
+        use windows::{
+            Win32::{
+                System::LibraryLoader::GetModuleHandleW,
+                UI::Controls::RichEdit::{CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION},
+            },
+            core::w,
+        };
+        let Ok(plans) = std::env::var("NSH_POISON") else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        let mut id = 95000;
+        for plan in plans.split(' ') {
+            let p: Vec<char> = plan.chars().collect();
+            id += 1;
+            let (view, input, mut cfg) =
+                make_input_with_family(&surface, id, "Microsoft YaHei UI", "");
+            view.insert_before(&surface.root, None);
+            let base = unsafe { GetModuleHandleW(w!("msftedit.dll")) }.unwrap().0 as usize;
+            let index: extern "system" fn(*const u16, bool) -> i16 =
+                unsafe { std::mem::transmute(base + 0x1867c) };
+            let entry = |name: windows::core::PCWSTR| {
+                let i = index(name.0, false) as isize;
+                let at = if i < 0x46 {
+                    base + 0x2ecee0 + i as usize * 0x30
+                } else {
+                    unsafe { *((base + 0x2eeb80) as *const usize) + (i as usize - 0x46) * 0x38 }
+                };
+                (i, at as *mut u64)
+            };
+            let show = |when: &str| {
+                for name in [w!("Microsoft YaHei UI"), w!("Calibri")] {
+                    let (i, e) = entry(name);
+                    unsafe {
+                        println!(
+                            "  {when} {} #{i} sig {:x} {:x} flags {:x}",
+                            name.to_string().unwrap(),
+                            *e,
+                            *e.add(1),
+                            *(e.add(3) as *const u16)
+                        )
+                    };
+                }
+            };
+            let spoil = |step: char| {
+                if p[1] != step {
+                    return;
+                }
+                let (_, e) = entry(w!("Microsoft YaHei UI"));
+                unsafe {
+                    match p[0] {
+                        // A font that could not be created.
+                        '0' => (*e, *e.add(1), *(e.add(3) as *mut u16)) = (0, 0, 1),
+                        // Another font's answer.
+                        'L' => {
+                            let (_, c) = entry(w!("Calibri"));
+                            (*e, *e.add(1)) = (*c, *c.add(1));
+                            *(e.add(3) as *mut u16) |= 1;
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            cfg.multiline = false;
+            cfg.style.font_size = Points(14.0);
+            cfg.locale = nsh_core::platform::Locale::parse("zh-CN");
+            config(&surface, &view, &cfg);
+            focus(&view);
+            spoil('a');
+            char_input(&surface, "a");
+            char_input(&surface, "b");
+            let ab = face_of(&input, 0) + "," + &face_of(&input, 1);
+            value(&view, "Deep Dive", input.count.get());
+            spoil('!');
+            show("before !");
+            char_input(&surface, "!");
+            let faces: Vec<_> = (0..10).map(|i| face_of(&input, i)).collect();
+            println!("POISON {plan}: ab={ab} 0..9={} !={}", faces[0], faces[9]);
+            // Put the entry back to "not known" for the next plan.
+            unsafe { *(entry(w!("Microsoft YaHei UI")).1.add(3) as *mut u16) &= !1 };
+            blur(&view);
+            removed(&surface, &view);
+            surface.take_events();
+        }
+        fn face_of(input: &InputState, i: usize) -> String {
+            input.send(EM_SETSEL, i, i as isize + 1);
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            input.send(
+                EM_GETCHARFORMAT,
+                SCF_SELECTION as usize,
+                &mut cf as *mut _ as isize,
+            );
+            let n = cf
+                .Base
+                .szFaceName
+                .iter()
+                .position(|&u| u == 0)
+                .unwrap_or(32);
+            let face = String::from_utf16_lossy(&cf.Base.szFaceName[..n]);
+            input.send(EM_SETSEL, 99, 99);
+            face
+        }
+    }
+
     #[test]
     fn zz_race_typed_face() {
         use windows::{
@@ -10931,7 +11288,11 @@ mod tests {
         };
         let keyboard = |k: char| unsafe {
             let _ = LoadKeyboardLayoutW(
-                if k == 'Z' { w!("00000804") } else { w!("00000409") },
+                if k == 'Z' {
+                    w!("00000804")
+                } else {
+                    w!("00000409")
+                },
                 KLF_ACTIVATE,
             );
         };
@@ -10953,9 +11314,18 @@ mod tests {
                         ready.send(()).unwrap();
                         let mut keys = 0u64;
                         let families = [
-                            "Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Consolas", "Segoe UI",
-                            "Yu Gothic UI", "Malgun Gothic", "Calibri", "Arial", "Cascadia Mono",
-                            "Times New Roman", "Microsoft JhengHei UI",
+                            "Microsoft YaHei UI",
+                            "Microsoft YaHei",
+                            "SimSun",
+                            "Consolas",
+                            "Segoe UI",
+                            "Yu Gothic UI",
+                            "Malgun Gothic",
+                            "Calibri",
+                            "Arial",
+                            "Cascadia Mono",
+                            "Times New Roman",
+                            "Microsoft JhengHei UI",
                         ];
                         while !done.load(std::sync::atomic::Ordering::Relaxed) {
                             match p[2] {
@@ -10971,11 +11341,14 @@ mod tests {
                                 mode => {
                                     keys += 1;
                                     let k = keys as usize * 7 + worker * 5;
-                                    cfg.style.font_family =
-                                        Some(nsh_core::FontFamily::new(families[k % families.len()]));
+                                    cfg.style.font_family = Some(nsh_core::FontFamily::new(
+                                        families[k % families.len()],
+                                    ));
                                     cfg.style.font_size = Points(9.0 + (k % 23) as f32);
                                     let _ = config(&surface, &view, &cfg);
-                                    let gdi = mode == 'g' || (mode == 'd' && worker % 2 == 1);
+                                    let gdi = mode == 'g'
+                                        || (mode == 'd' && worker % 2 == 1)
+                                        || (mode == 'h' && worker < 2);
                                     input.ensure_editor_mode(gdi);
                                     input.with_editor(|e| {
                                         e.set_text("ab中 1");
@@ -11019,8 +11392,17 @@ mod tests {
                     input.send(EM_SETSEL, i, i as isize + 1);
                     let mut cf = CHARFORMAT2W::default();
                     cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
-                    input.send(EM_GETCHARFORMAT, SCF_SELECTION as usize, &mut cf as *mut _ as isize);
-                    let n = cf.Base.szFaceName.iter().position(|&u| u == 0).unwrap_or(32);
+                    input.send(
+                        EM_GETCHARFORMAT,
+                        SCF_SELECTION as usize,
+                        &mut cf as *mut _ as isize,
+                    );
+                    let n = cf
+                        .Base
+                        .szFaceName
+                        .iter()
+                        .position(|&u| u == 0)
+                        .unwrap_or(32);
                     let face = String::from_utf16_lossy(&cf.Base.szFaceName[..n]);
                     if face != "Microsoft YaHei UI" {
                         bad.push(format!("{i}:{face}/{}/{:x}", cf.Base.bCharSet.0, cf.lcid));
@@ -11037,7 +11419,9 @@ mod tests {
             }
             done.store(true, std::sync::atomic::Ordering::Relaxed);
             let keys: u64 = others.into_iter().map(|o| o.join().unwrap()).sum();
-            println!("RACE {plan}: {wrong} wrong of {fields} fields; the other thread typed {keys}; {seen:?}");
+            println!(
+                "RACE {plan}: {wrong} wrong of {fields} fields; the other thread typed {keys}; {seen:?}"
+            );
         }
     }
 
@@ -11060,7 +11444,11 @@ mod tests {
         let list = || {
             let mut all = [windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(); 16];
             let n = unsafe { GetKeyboardLayoutList(Some(&mut all)) } as usize;
-            all[..n].iter().map(|h| format!("{:x}", h.0 as usize as u32)).collect::<Vec<_>>().join(",")
+            all[..n]
+                .iter()
+                .map(|h| format!("{:x}", h.0 as usize as u32))
+                .collect::<Vec<_>>()
+                .join(",")
         };
         // E: English here, Chinese not loaded. L: another thread loads Chinese. Z: active here.
         let (stop, stopped_rx) = std::sync::mpsc::channel::<()>();
@@ -11108,8 +11496,17 @@ mod tests {
                 input.send(EM_SETSEL, i, i as isize + 1);
                 let mut cf = CHARFORMAT2W::default();
                 cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
-                input.send(EM_GETCHARFORMAT, SCF_SELECTION as usize, &mut cf as *mut _ as isize);
-                let n = cf.Base.szFaceName.iter().position(|&u| u == 0).unwrap_or(32);
+                input.send(
+                    EM_GETCHARFORMAT,
+                    SCF_SELECTION as usize,
+                    &mut cf as *mut _ as isize,
+                );
+                let n = cf
+                    .Base
+                    .szFaceName
+                    .iter()
+                    .position(|&u| u == 0)
+                    .unwrap_or(32);
                 let f = format!(
                     "{}/{}/{:x}",
                     String::from_utf16_lossy(&cf.Base.szFaceName[..n]),
@@ -11121,7 +11518,10 @@ mod tests {
                     _ => out.push((f, 1)),
                 }
             }
-            out.iter().map(|(f, n)| format!("{f}x{n}")).collect::<Vec<_>>().join("+")
+            out.iter()
+                .map(|(f, n)| format!("{f}x{n}"))
+                .collect::<Vec<_>>()
+                .join("+")
         };
         let before = ();
         let surface = Surface::new(Default::default());
@@ -11146,7 +11546,9 @@ mod tests {
             // D: dual font from the start. V: on before the value. T: on before typing.
             let dual = |at: char| {
                 if plan.get(4) == Some(&at) {
-                    input.with_editor(|e| set_lang_options(e, windows::Win32::UI::Controls::RichEdit::IMF_DUALFONT, 0));
+                    input.with_editor(|e| {
+                        set_lang_options(e, windows::Win32::UI::Controls::RichEdit::IMF_DUALFONT, 0)
+                    });
                 }
             };
             dual('D');
@@ -11163,7 +11565,11 @@ mod tests {
             let caret = {
                 let mut cf = CHARFORMAT2W::default();
                 cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
-                input.send(EM_GETCHARFORMAT, SCF_SELECTION as usize, &mut cf as *mut _ as isize);
+                input.send(
+                    EM_GETCHARFORMAT,
+                    SCF_SELECTION as usize,
+                    &mut cf as *mut _ as isize,
+                );
                 format!("{}/{:x}", cf.Base.bCharSet.0, cf.lcid)
             };
             char_input(&surface, if plan.get(5) == Some(&'c') { "c" } else { "!" });
@@ -11261,7 +11667,10 @@ mod tests {
             let mut all = [HKL::default(); 16];
             let n = unsafe { GetKeyboardLayoutList(Some(&mut all)) } as usize;
             let all: Vec<_> = all[..n].iter().map(|h| h.0 as usize as u32).collect();
-            format!("{:x} of {all:x?}", unsafe { GetKeyboardLayout(0) }.0 as usize as u32)
+            format!(
+                "{:x} of {all:x?}",
+                unsafe { GetKeyboardLayout(0) }.0 as usize as u32
+            )
         };
         let options = |input: &InputState| {
             use windows::Win32::UI::Controls::RichEdit::EM_GETLANGOPTIONS;
@@ -11269,14 +11678,19 @@ mod tests {
         };
         let k0 = keyboard();
         value(&view, "Deep Dive", input.count.get());
-        let (k1, o1, caret) = (keyboard(), options(&input), format_of(&input, SCF_SELECTION));
+        let (k1, o1, caret) = (
+            keyboard(),
+            options(&input),
+            format_of(&input, SCF_SELECTION),
+        );
         char_input(&surface, "!");
         let k2 = keyboard();
         let seen = char_formats(&input);
         if seen.iter().any(|(face, ..)| face != "Microsoft YaHei UI") {
             eprintln!(
-                "SEEN before value {k0}; before key {k1} options {o1:x} caret {caret:?}; after {k2}; generation {}; {seen:?}",
-                crate::text::font_generation()
+                "SEEN before value {k0}; before key {k1} options {o1:x} caret {caret:?}; after {k2}; generation {}; {seen:?}; then{}",
+                crate::text::font_generation(),
+                zz_again()
             );
         }
         assert_eq!(input.text(), "Deep Dive!");

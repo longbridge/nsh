@@ -88,6 +88,11 @@ jobs:
             $other.GetEnumerator() | ForEach-Object { "   other: $($_.Value) x $($_.Key)" }
             $seen | Group-Object | Sort-Object Count -Descending | Select-Object -First 6 | ForEach-Object { "   $($_.Count) x $($_.Name)" }
           }
+          foreach ($threads in 1, 2, 4, 8) {
+            $env:NSH_FRESH = $threads
+            Batch "first inputs of a process, $threads threads" 45 @('text_input::tests::zz_fresh')
+          }
+          $env:NSH_FRESH = $null
           Batch 'alone' 40 @($cjk)
           Batch 'with the Chinese keyboard test' 60 @('typed_latin_keeps', '--test-threads', '4')
           Batch 'text_input' 240 @('text_input::', '--test-threads', '4')
