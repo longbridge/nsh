@@ -1,10 +1,12 @@
 //! Views in a line of text that take another width later: the text is as wide,
 //! and they wrap, as if they had been so from the start.
 
-use super::inline_margins::{
-    LABEL, TEXT, VIEW, create, frame, insert, paragraph, paragraph_in, raw, settled,
+use super::{
+    inline_margins::{
+        LABEL, TEXT, VIEW, create, frame, insert, paragraph, paragraph_in, raw, settled,
+    },
+    *,
 };
-use super::*;
 
 const LABEL_TEXT: NodeId = 12;
 const LABELS: [&str; 6] = [
@@ -96,8 +98,10 @@ fn steps_with<M: TextEngine + 'static>(
                 },
             ],
         );
-        // Frames that stay are not sent again.
-        sent.items.extend(settled(&mut c).items);
+        // Frames that stay are not sent again, and nothing may change.
+        while let Some(next) = c.commit() {
+            sent.items.extend(next.items);
+        }
         assert_eq!(
             frames(&sent),
             frames(&shown(step).1),
@@ -837,4 +841,117 @@ fn a_page_made_in_the_place_of_a_fitted_text_keeps_its_command() {
     assert!(c.item_held(PAGE));
     c.commit();
     assert!(c.item_held(PAGE));
+}
+
+/// A view that takes a share of a text sized by it: what it takes is a share of
+/// the width the text has with all of it, not of what it took before (#9035).
+const SHARES: [&str; 12] = [
+    "w-1/2",
+    "w-full",
+    "w-full px-2",
+    "w-1/4 px-1",
+    "max-w-1/2",
+    "max-w-3/4 px-2",
+    "mx-[10%]",
+    "ml-[20%] mr-1",
+    "px-[10%]",
+    "w-1/2 mx-2",
+    "w-[150%]",
+    "w-1/2 min-w-[20px]",
+];
+
+#[test]
+fn a_label_in_a_share_of_the_text_sizes_it() {
+    let labels = [
+        "a",
+        "hello",
+        "hi",
+        "hello world and more",
+        "hello",
+        LABELS[4],
+        "hi",
+        LABELS[4],
+    ];
+    for around in [
+        "items-start",
+        "flex-row",
+        "items-center",
+        "items-start max-w-[90px]",
+        "self-start",
+        "",
+    ] {
+        for text in ["", "max-w-full", "max-w-[60px]", "px-2"] {
+            for before in ["", "ab "] {
+                for view in SHARES {
+                    let steps = labels.map(|label| (view, label));
+                    as_from_the_start(around, text, before, &steps);
+                    steps_with(|| LongestLine, around, text, before, &steps);
+                }
+            }
+        }
+    }
+}
+
+/// So too where its style changes: another share, or only its heights.
+#[test]
+fn a_share_of_the_text_that_changes_sizes_it() {
+    for around in ["items-start", "flex-row", "self-start", ""] {
+        for before in ["", "ab "] {
+            for view in SHARES {
+                for label in ["hello", "hello world and more"] {
+                    let tall = format!("{view} py-2");
+                    let wide = format!("{view} pr-3");
+                    let steps = [
+                        view,
+                        &tall,
+                        view,
+                        &wide,
+                        &tall,
+                        "",
+                        view,
+                        "px-1",
+                        "w-1/4",
+                        "w-full",
+                        "mx-[10%]",
+                        "max-w-1/2",
+                        "px-2",
+                        view,
+                    ]
+                    .map(|view| (view, label));
+                    steps_with(|| LongestLine, around, "", before, &steps);
+                }
+            }
+        }
+    }
+}
+
+/// So too where the most that the text may be changes with the window: a view
+/// cut by it takes its share of that, also where the text is no wider than it
+/// was. Of a text that is that view: words beside it may go on another line,
+/// and it then still has a share of the width they had together.
+#[test]
+fn a_share_of_a_text_cut_by_a_maximum_follows_the_window() {
+    for around in ["items-start", "self-start", "items-start px-2"] {
+        for text in ["max-w-full", "max-w-1/2", "max-w-full px-2"] {
+            for label in ["hello", LABELS[4]] {
+                for view in SHARES {
+                    let mounted = |width: f32| {
+                        paragraph_in(width, LongestLine, around, text, "", view, label)
+                    };
+                    let (mut c, mut sent) = mounted(200.0);
+                    for width in [240.0, 160.0, 200.0, 320.0, 100.0] {
+                        c.set_viewport(size_pt(width, 480.0));
+                        while let Some(next) = c.commit() {
+                            sent.items.extend(next.items);
+                        }
+                        assert_eq!(
+                            frames(&sent),
+                            frames(&mounted(width).1),
+                            "{around:?} {text:?} {view:?} {label:?} in {width}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

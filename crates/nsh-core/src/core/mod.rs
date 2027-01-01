@@ -231,6 +231,9 @@ mod dirty {
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
     /// Tell which way it is laid out ([`crate::MountItem::Directions`]).
     pub(super) const DIRECTION: u32 = 1 << 23;
+    /// Only views in a text block changed, not the text around them
+    /// ([`super::Core::rebuild_text`]); [`TEXT_BUILD`] builds all of it.
+    pub(super) const TEXT_VIEWS: u32 = 1 << 24;
 }
 
 /// What a node's props say in a bit each (`Node::prop_bits`).
@@ -1792,6 +1795,13 @@ enum Cut {
     /// They were, and the text is not laid out with them yet: they stay as they
     /// are if it has room for the widest of them ([`Core::fit_attachments`]).
     Widened,
+    /// Nothing: its one view takes a share of the text's width, and was laid out
+    /// in the width that a text mounted with it fits it to. The text is not laid
+    /// out with it yet, and is not to fit it to what that leaves it again.
+    Settles,
+    /// As `Settles`, in a width worked out from the last layout of what is around
+    /// the text ([`Core::width_around`]): looked at again after this one.
+    Told,
 }
 
 /// Taffy context of a text block.

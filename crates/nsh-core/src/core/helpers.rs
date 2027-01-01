@@ -659,7 +659,9 @@ pub(super) struct LaidOut {
     /// its margins; 0 where its content gives it none.
     pub(super) natural_width: f32,
     /// [`Self::natural_width`] where it is cut and that says all there is to
-    /// know of it, as it has no margins and no maximum; else `NAN`.
+    /// know of it, as it has no margins and no maximum; else `NAN`. Of one that
+    /// [`Self::takes_share`] the width it gives its text in no width, its
+    /// margins included, which that text is then sized by.
     pub(super) cut_from: f32,
     /// The width of its text from which on it is as it was laid out now, its
     /// margins included: that of its content. Infinite where it is cut, or
