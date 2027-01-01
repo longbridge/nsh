@@ -48,12 +48,16 @@ pub(crate) struct Mounter {
     pub(crate) clear_selection_requests: Vec<NodeId>,
     /// The views `ref.selectAll()` was called on.
     pub(crate) select_all_requests: Vec<NodeId>,
+    /// Fields whose text the app edited (`insertText`), to report.
+    pub(crate) edited: Vec<NodeId>,
     /// The system dialogs shown (`AlertDialog`), oldest first.
     pub(crate) dialogs: crate::dialog::Dialogs,
     /// The context menu open (`Menu.popup`), and where the pointer last was.
     pub(crate) menus: crate::menu::Menus,
     /// The scroll bars drawn in the last frame, topmost last.
     pub(crate) scroll_bars: Vec<crate::scrollbar::ScrollBar>,
+    /// A view has listened to `onMouseDown`.
+    pub(crate) hears_mouse_down: bool,
     /// The Cells text was drawn on this frame (by buffer index), kept to
     /// reuse its allocation (`render.rs`).
     pub(crate) text_cells: Vec<bool>,
@@ -99,6 +103,7 @@ impl Default for Mounter {
             state_reports: Vec::new(),
             clear_selection_requests: Vec::new(),
             select_all_requests: Vec::new(),
+            edited: Vec::new(),
             scroll_bars: Vec::new(),
             text_cells: Vec::new(),
             links: Default::default(),
@@ -108,6 +113,7 @@ impl Default for Mounter {
             dialogs: Default::default(),
             menus: Default::default(),
             geometry_stale: true,
+            hears_mouse_down: false,
             unhandled: HashSet::new(),
             unsupported: HashSet::new(),
         };
@@ -255,6 +261,7 @@ impl Mounter {
         self.state_reports.clear();
         self.clear_selection_requests.clear();
         self.select_all_requests.clear();
+        self.edited.clear();
         self.scroll_bars.clear();
         self.dialogs.clear();
         self.menus.reset();
@@ -460,6 +467,20 @@ impl Mounter {
                 }
                 MountItem::Command {
                     id,
+                    command: Command::InsertText(text),
+                } => {
+                    if let Some(NshView {
+                        field: Some(field),
+                        input: Some(input),
+                        ..
+                    }) = self.get_mut(id)
+                        && field.replace(input, &text)
+                    {
+                        self.edited.push(id);
+                    }
+                }
+                MountItem::Command {
+                    id,
                     command: Command::Focus | Command::FocusInPlace,
                 } => self.focus_requests.push((id, true)),
                 MountItem::Command {
@@ -491,6 +512,7 @@ impl Mounter {
                     }
                 }
                 MountItem::Events { id, events } => {
+                    self.hears_mouse_down |= events.contains(nsh_core::EventKind::MouseDown);
                     if let Some(view) = self.get_mut(id) {
                         view.events = events;
                     }

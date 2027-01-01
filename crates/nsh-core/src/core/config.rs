@@ -36,6 +36,8 @@ impl<M: TextEngine> Core<M> {
             measure_cache: MeasureCache::default(),
             resizing_commit: 0,
             resize_settling: false,
+            resized_roots: Vec::new(),
+            resized_anchors: Vec::new(),
             work: WorkCounts::default(),
             phase_clock: PhaseClock::default(),
             pending_text: Vec::new(),
@@ -56,6 +58,7 @@ impl<M: TextEngine> Core<M> {
             // `application.quitMode` before the app runs).
             quit_mode: None,
             default_quit_mode: crate::desktop::QuitMode::Explicit,
+            updater_restart: false,
             main_window_options: None,
             launch_defaults_applied: false,
             launch_window: None,
@@ -90,6 +93,7 @@ impl<M: TextEngine> Core<M> {
             cull_settled_epoch: u64::MAX,
             cull_settled_reclaim_epoch: u64::MAX,
             cull_settled_holders: Vec::new(),
+            cull_witness: Default::default(),
             cull_walking: false,
             columns: rustc_hash::FxHashMap::default(),
             hit_epoch: 0,
@@ -396,6 +400,9 @@ impl<M: TextEngine> Core<M> {
         if let Some(root) = self.nodes[key as usize].root.as_mut()
             && (root.reported != Some(size) || root.insets != insets)
         {
+            if root.reported.is_some() && !self.resized_roots.contains(&key) {
+                self.resized_roots.push(key);
+            }
             root.reported = Some(size);
             root.insets = insets;
             self.needs_layout = true;

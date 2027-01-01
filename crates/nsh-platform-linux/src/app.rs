@@ -596,7 +596,10 @@ pub(crate) fn restart() {
 
 /// The standalone app's application ([`run_app`]), if one runs.
 pub(crate) fn standalone() -> Option<gtk::Application> {
-    STANDALONE.with(|s| s.borrow().as_ref().and_then(|app| app.upgrade()))
+    STANDALONE
+        .try_with(|s| s.borrow().as_ref().and_then(|app| app.upgrade()))
+        .ok()
+        .flatten()
 }
 
 /// Quits the standalone app ([`run_app`]), as its `quit` role and Ctrl+Q:

@@ -1,6 +1,7 @@
 //! Single-line inputs set their explicit `spellCheck` on the window's shared
 //! AppKit field editor and restore its saved AppKit state once for an unset
-//! field, preserving a change made from AppKit's context menu.
+//! field, preserving a change made from AppKit's context menu. `autoCorrect`
+//! off turns the editor's corrections off for that field alone.
 //!
 //! `NSH_INPUT_SPELLING_CHECK_ONLY=1` runs this check alone.
 
@@ -88,6 +89,34 @@ fn set_spelling(field: &NSTextField, enabled: bool) {
         .setContinuousSpellCheckingEnabled(enabled);
 }
 
+/// Automatic spelling correction, smart quotes, smart dashes and text
+/// replacement.
+fn corrections(field: &NSTextField) -> [bool; 4] {
+    let editor = field
+        .currentEditor()
+        .unwrap()
+        .downcast::<NSTextView>()
+        .unwrap();
+    [
+        editor.isAutomaticSpellingCorrectionEnabled(),
+        editor.isAutomaticQuoteSubstitutionEnabled(),
+        editor.isAutomaticDashSubstitutionEnabled(),
+        editor.isAutomaticTextReplacementEnabled(),
+    ]
+}
+
+fn set_corrections(field: &NSTextField, enabled: bool) {
+    let editor = field
+        .currentEditor()
+        .unwrap()
+        .downcast::<NSTextView>()
+        .unwrap();
+    editor.setAutomaticSpellingCorrectionEnabled(enabled);
+    editor.setAutomaticQuoteSubstitutionEnabled(enabled);
+    editor.setAutomaticDashSubstitutionEnabled(enabled);
+    editor.setAutomaticTextReplacementEnabled(enabled);
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -167,6 +196,20 @@ pub(super) fn run() {
         spelling(&unset),
         appkit_default,
         "an unset field inherited spellCheck on"
+    );
+    // The user's own corrections, in every field but the one that refuses them.
+    set_corrections(&unset, true);
+    let auto_correct_off = focus(&window, &root, "auto-correct-off");
+    assert_eq!(
+        corrections(&auto_correct_off),
+        [false; 4],
+        "autoCorrect off left AppKit's corrections on"
+    );
+    let unset = focus(&window, &root, "unset");
+    assert_eq!(
+        corrections(&unset),
+        [true; 4],
+        "a field did not get AppKit's corrections back"
     );
     println!("input_spelling: ok");
     window.close();

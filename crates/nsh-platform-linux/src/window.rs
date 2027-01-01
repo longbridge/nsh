@@ -230,7 +230,9 @@ pub(crate) fn is_focused(window: &gtk::Window) -> bool {
         || (in_background()
             && window.is_visible()
             && BACKGROUND_KEY
-                .with_borrow(|k| k.as_ref().and_then(|w| w.upgrade()))
+                .try_with(|k| k.borrow().as_ref().and_then(|w| w.upgrade()))
+                .ok()
+                .flatten()
                 .as_ref()
                 == Some(window))
 }
@@ -3976,7 +3978,8 @@ pub(crate) fn clear(surface: &Surface) {
     // In the background the main window is the one that would be active
     // for the next app (a development host's reload).
     if in_background() {
-        BACKGROUND_KEY.set(main_window(surface).map(|w| w.downgrade()));
+        let next = main_window(surface).map(|w| w.downgrade());
+        let _ = BACKGROUND_KEY.try_with(|k| *k.borrow_mut() = next);
     }
     let mut main = surface.main_window.borrow_mut();
     // The main window stays for the next app (a development host's

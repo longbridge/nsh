@@ -17,7 +17,7 @@ pub(super) enum KeyBytes {
     ModCursor(char, u8),
     /// Delete, Page Up, Page Down or F5–F12 with modifiers: `ESC [ n ; m ~`.
     ModTilde(u8, u8),
-    /// Alt with a letter: the letter after `ESC` (Meta).
+    /// Alt with a letter or punctuation: it after `ESC` (Meta).
     Meta(char),
 }
 
@@ -57,6 +57,11 @@ const CTRL_PUNCTUATION: [(&str, &str); 4] = [
     ("ctrl+/", "\x1f"),
 ];
 
+/// The punctuation a US keyboard types without Shift: `Alt+.` is a shell's
+/// last argument. Digits are not here: on Windows, Alt with the keypad's
+/// types a character by its code.
+const PUNCTUATION: &str = "`-=[]\\;',./";
+
 /// The function keys as xterm sends them: F1–F4 as `ESC O P`–`S`, the
 /// rest as `ESC [ n ~`.
 const FUNCTION_KEYS: [(&str, &str); 12] = [
@@ -92,7 +97,7 @@ const MODIFIERS: [(&str, u8); 7] = [
 /// characters, so Option with a letter is not Meta. Elsewhere Ctrl+Q,
 /// Alt+F4 and F11 stay the system's, Shift+F10 opens the context menu,
 /// Ctrl+Shift+C / V are the clipboard's, as in terminals, and Alt with a
-/// letter sends it after `ESC`.
+/// letter or [`PUNCTUATION`] sends it after `ESC`.
 pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
     use KeyBytes::*;
     let mut out: Vec<(String, KeyBytes)> = [
@@ -182,7 +187,8 @@ pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
                 .map(|&(keys, bytes)| (keys.to_owned(), Fixed(bytes))),
         );
     } else {
-        out.extend(('a'..='z').map(|c| (format!("alt+{c}"), Meta(c))));
+        let keys = ('a'..='z').chain(PUNCTUATION.chars());
+        out.extend(keys.map(|c| (format!("alt+{c}"), Meta(c))));
     }
     out
 }
@@ -320,11 +326,13 @@ mod tests {
         assert_eq!(sends(false, "ctrl+pageup").as_deref(), Some("\x1b[5;5~"));
         assert_eq!(sends(false, "alt+left").as_deref(), Some("\x1bb"));
         assert_eq!(sends(false, "alt+b").as_deref(), Some("\x1bb"));
-        assert_eq!(
-            sends(true, "alt+b"),
-            None,
-            "Option types on Apple platforms"
-        );
+        // A shell's last argument, and its deletion of blanks.
+        assert_eq!(sends(false, "alt+.").as_deref(), Some("\x1b."));
+        assert_eq!(sends(false, "alt+\\").as_deref(), Some("\x1b\\"));
+        assert_eq!(sends(false, "alt+1"), None, "Alt codes on Windows");
+        for keys in ["alt+b", "alt+."] {
+            assert_eq!(sends(true, keys), None, "Option types on Apple platforms");
+        }
         // The modifier parameter holds in application cursor mode.
         let app = TerminalModes {
             application_cursor: true,

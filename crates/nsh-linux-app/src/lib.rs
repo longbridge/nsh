@@ -174,20 +174,6 @@ fn install_logger(
     nsh_engine::logging::install(logging);
 }
 
-#[cfg(target_os = "linux")]
-fn run(
-    source: nsh_platform_linux::AppSource,
-    options: nsh_platform_linux::AppOptions,
-) -> std::process::ExitCode {
-    if nsh_platform_linux::run_app(source, options)
-        == nsh_platform_linux::gtk4::glib::ExitCode::SUCCESS
-    {
-        std::process::ExitCode::SUCCESS
-    } else {
-        std::process::ExitCode::FAILURE
-    }
-}
-
 /// Built without the features `js` and `nshs`: runs Rust apps only
 /// ([`run_rust`]).
 #[cfg(all(target_os = "linux", not(any(feature = "js", feature = "nshs"))))]

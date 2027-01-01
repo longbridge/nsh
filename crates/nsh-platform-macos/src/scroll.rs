@@ -73,11 +73,14 @@ use nsh_core::{
         wheel_glide::{Glide, Notches},
     },
 };
-use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
+use objc2::{
+    AnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
+    runtime::AnyObject,
+};
 use objc2_app_kit::{NSResponder, NSScroller, NSScrollerStyle, NSView, NSWindowOrderingMode};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
-use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint};
+use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSString};
 use objc2_quartz_core::{CAGradientLayer, CALayer, CATransform3D};
 use rustc_hash::FxHashMap;
 
@@ -1777,7 +1780,7 @@ fn report_ax_idle(view: &NshView) {
 }
 
 fn report(surface: &Surface, view: &NshView) {
-    let (id, x, y, applied, zoom, unzoomed, post_ax) = {
+    let (id, x, y, applied, zoom, unzoomed, post_ax, t) = {
         let mut state = view.state_mut();
         let Some(s) = state.scroll.as_mut() else {
             return;
@@ -1801,13 +1804,14 @@ fn report(surface: &Surface, view: &NshView) {
             s.live.last_ax_report = t;
         }
         let (x, y) = reported(&state);
-        (state.id, x, y, applied, zoom, unzoomed, post_ax)
+        (state.id, x, y, applied, zoom, unzoomed, post_ax, t)
     };
     surface.set_raster_scroll(id, unzoomed.then_some((x, y)));
     if let Some(zoom) = zoom {
         surface.control(|c| c.zoom(id, zoom));
     }
     surface.control(|c| c.scroll(id, point(Points(x), Points(y)), applied));
+    surface.scrolled_at.set(t);
     if post_ax {
         crate::access::scroll_bar::moved(view);
     }
@@ -2397,8 +2401,62 @@ define_class!(
         fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
             None
         }
+
+        // Holds only Core Animation sublayers (indicator thumb and refresh
+        // spinner), never subviews or tracking areas: resizing it must not
+        // trigger AppKit layout or window-wide tracking-area rebuilds.
+        #[unsafe(method(setNeedsLayout:))]
+        fn set_needs_layout(&self, flag: bool) {
+            if flag {
+                return;
+            }
+            // SAFETY: NSView's own setter, on the main thread.
+            unsafe { msg_send![super(self), setNeedsLayout: flag] }
+        }
+
+        #[unsafe(method(_setTrackingAreasDirty:))]
+        fn set_tracking_areas_dirty(&self, dirty: usize) {
+            if dirty != 0 {
+                return;
+            }
+            // SAFETY: NSView's own internal tracking-area dirty setter, on the
+            // main thread.
+            unsafe { msg_send![super(self), _setTrackingAreasDirty: dirty] }
+        }
     }
 );
+
+/// Whether `view` is a scroll view's layer-only indicator overlay (`Overlay`),
+/// which holds no subviews or tracking areas.
+pub(crate) fn is_overlay(view: &NSView) -> bool {
+    view.downcast_ref::<Overlay>().is_some()
+}
+
+define_class!(
+    // SAFETY: CALayer asks nothing of its subclasses here, and there is
+    // nothing to drop.
+    /// A layer that changes at once whoever changes it: one that is no
+    /// view's own animates each change implicitly unless its caller turned
+    /// that off ([`crate::surface::quiet`]).
+    #[unsafe(super(CALayer, NSObject))]
+    #[name = "NshStillLayer"]
+    struct StillLayer;
+
+    impl StillLayer {
+        #[unsafe(method_id(actionForKey:))]
+        fn action_for_key(&self, _key: &NSString) -> Option<Retained<AnyObject>> {
+            None
+        }
+    }
+);
+
+impl StillLayer {
+    fn create() -> Retained<CALayer> {
+        // SAFETY: CALayer's designated initializer.
+        let layer: Retained<Self> = unsafe { msg_send![Self::alloc(), init] };
+        Retained::into_super(layer)
+    }
+}
 
 /// A layer in `view`'s overlay view (made on first use), which stays the
 /// size of the view.
@@ -2419,7 +2477,7 @@ fn overlay_layer(
             host
         }
     };
-    let layer = CALayer::new();
+    let layer = StillLayer::create();
     layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
     host.layer()?.addSublayer(&layer);
     Some(layer)
@@ -2626,7 +2684,7 @@ fn update_overlays_with(view: &NshView, visible: Option<Bounds<Points>>) {
     if s.live.spinner.is_none() {
         s.live.spinner = overlay_layer(view, &mut s.live.overlay).inspect(|layer| {
             for _ in 0..SPOKES {
-                let spoke = CALayer::new();
+                let spoke = StillLayer::create();
                 spoke.setBounds(rect(0.0, 0.0, 2.5, 5.5));
                 spoke.setCornerRadius(1.25);
                 layer.addSublayer(&spoke);
