@@ -870,34 +870,6 @@ fn a_press_on_the_track_marks_the_thumb_it_moves() {
     assert!(marked(&mut app).is_empty());
 }
 
-/// As a Win32 trackbar and a `GtkScale` do; an `NSSlider` takes no focus
-/// from a press.
-#[test]
-fn a_press_on_the_track_focuses_the_thumb_it_moves_where_the_system_does() {
-    for (os, focuses) in [
-        (Os::Windows, true),
-        (Os::Linux, true),
-        (Os::MacOs, false),
-        (Os::Ios, false),
-    ] {
-        let (mut app, _) = start_bubbles(os);
-        touch_track(&mut app, TouchPhase::Start, 150.0);
-        app.wait_for("text:Value 20-75").unwrap();
-        touch_track(&mut app, TouchPhase::End, 150.0);
-        // The release is handled: a key's change is not the drag's.
-        assert!(!marked(&mut app).iter().any(|m| m.ends_with("dragging")));
-        app.press_key("right").unwrap();
-        app.wait(Duration::from_millis(50)).unwrap();
-        let value = if focuses {
-            "Value 20-80"
-        } else {
-            "Value 20-75"
-        };
-        let now = app.screen().texts();
-        assert!(app.shows(value), "{os:?}: {now:?}");
-    }
-}
-
 #[test]
 fn a_finger_on_a_thumb_marks_it_before_it_moves() {
     let (mut app, _) = start_bubbles(Os::Ios);
