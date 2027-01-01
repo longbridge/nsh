@@ -1902,6 +1902,278 @@ fn lazy_children_one_by_one_go_as_their_region_closes() {
     assert_eq!(within(&c, 2), ["kid-6"]);
 }
 
+/// How the row of [`RowsAroundSlot`] with key 0 places the slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlacedAs {
+    /// The slot's own element, with nothing set on it.
+    Plain,
+    /// With a style.
+    Styled,
+    /// In a region of the row's own.
+    When,
+    /// By [`crate::element::Prop::place`], which makes a region.
+    Place,
+}
+
+thread_local! {
+    /// How the slot is placed, and whether in another component's content.
+    static PLACED_AS: Cell<(PlacedAs, bool)> = const { Cell::new((PlacedAs::Plain, false)) };
+}
+
+/// Rows by [`KIDS`], none at first: the one with key 0 is the slot, as
+/// [`PLACED_AS`] says, the one with key 20 is [`pages`], and the others are a
+/// view of their own.
+#[component]
+fn RowsAroundSlot(props: LabeledProps) -> impl IntoElement {
+    let (placed_as, in_shell) = PLACED_AS.with(Cell::get);
+    let rows = signal(Vec::<u32>::new());
+    KIDS.with(|s| s.set(Some(rows)));
+    let label = props.label;
+    let slot = move || label.get_untracked().expect("a slot").element();
+    let rows = each(
+        rows,
+        |&i| i,
+        move |i, _| match (i.get_untracked(), placed_as) {
+            (0, PlacedAs::Plain) => slot().into_element(),
+            (0, PlacedAs::Styled) => slot().p_2().into_element(),
+            (0, PlacedAs::When) => when(|| true, slot).into_element(),
+            (0, PlacedAs::Place) => label.place(|s| s),
+            (20, _) => pages(0),
+            (i, _) => view().test_id(&format!("row-{i}")).into_element(),
+        },
+    );
+    let tail = view().test_id("tail");
+    if in_shell {
+        shell().child(rows).child(tail).into_element()
+    } else {
+        view().child(rows).child(tail).into_element()
+    }
+}
+
+/// Fills the slot of a [`RowsAroundSlot`] with pages.
+#[component]
+fn FillsRowsAroundSlot(_props: GroupProps) -> impl IntoElement {
+    view().child(RowsAroundSlot::element(LabeledProps::default()).fill("label", pages(1)))
+}
+
+/// A [`RowsAroundSlot`], whose slot JS fills (holder 4, with `page-0` in it)
+/// or Rust.
+fn mount_rows_around_slot(by_js: bool, placed_as: PlacedAs, in_shell: bool) -> Core<FakeEngine> {
+    PLACED_AS.with(|s| s.set((placed_as, in_shell)));
+    if !by_js {
+        return mount_js::<FillsRowsAroundSlot>(&[]);
+    }
+    let mut c = mount_js::<RowsAroundSlot>(&[]);
+    js_fills_slot(&mut c);
+    c
+}
+
+/// JS fills slot `label` of the component: holder 4, with `page-0` in it.
+fn js_fills_slot(c: &mut Core<FakeEngine>) {
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let set = |id, prop| Op::SetProp { id, prop };
+    let ops = vec![
+        create(4),
+        set(4, crate::Prop::ComponentSlot("label".into())),
+        create(6),
+        set(6, crate::Prop::TestId(Some("page-0".into()))),
+        insert(4, 6),
+        insert(2, 4),
+    ];
+    apply(c, ops);
+    let _ = c.commit();
+}
+
+/// What a [`RowsAroundSlot`] shows, and how many rows that stayed it lost.
+fn around_slot(c: &Core<FakeEngine>) -> (String, usize) {
+    let mut ids = within(c, 2);
+    ids.retain(|id| id != "row");
+    (ids.join(" "), c.components.kept_rows_gone.take())
+}
+
+/// What it should show with `rows` and `count` pages in the slot.
+fn expected_around_slot(rows: &[u32], count: u32) -> String {
+    let mut ids = Vec::new();
+    for &i in rows {
+        match i {
+            0 => ids.extend((0..count).map(|i| format!("page-{i}"))),
+            _ => ids.push(format!("row-{i}")),
+        }
+    }
+    ids.push("tail".into());
+    ids.join(" ")
+}
+
+/// The row of an `each` that is a slot itself keeps what fills the slot, and
+/// its place, as rows come, go and move around it.
+#[test]
+fn a_slot_stays_in_a_row_that_stays() {
+    let mut wrong = Vec::new();
+    for (by_js, placed_as, in_shell) in [
+        (false, PlacedAs::Plain, false),
+        (false, PlacedAs::Plain, true),
+        (false, PlacedAs::Styled, false),
+        (false, PlacedAs::Styled, true),
+        (true, PlacedAs::Plain, false),
+        (true, PlacedAs::Styled, false),
+        (true, PlacedAs::When, false),
+        (true, PlacedAs::Place, false),
+    ] {
+        let mut c = mount_rows_around_slot(by_js, placed_as, in_shell);
+        let mut check = |c: &Core<FakeEngine>, step: &str, expected: String| {
+            let (got, gone) = around_slot(c);
+            if got != expected || gone != 0 {
+                wrong.push(format!(
+                    "by_js {by_js}, {placed_as:?}, in_shell {in_shell}: {step}, {gone} kept rows \
+                     gone\n  got      {got}\n  expected {expected}"
+                ));
+            }
+        };
+        let steps: [&[u32]; 10] = [
+            &[0],
+            &[0, 1],
+            &[2, 0, 1],
+            &[3, 2, 0, 1, 5],
+            &[0, 3, 2, 1, 5],
+            &[1, 5, 3, 0],
+            &[7, 0],
+            &[0],
+            &[8, 9, 0, 10],
+            &[10, 0, 8],
+        ];
+        for (step, rows) in steps.into_iter().enumerate() {
+            write(&mut c, || set_kids(rows));
+            // What fills it grows and shrinks in its place.
+            let count = if by_js { 1 } else { [1, 3, 0, 2][step % 4] };
+            if !by_js {
+                write(&mut c, || set_pages(count));
+            }
+            check(&c, &format!("{rows:?}"), expected_around_slot(rows, count));
+        }
+        // (A region in the row that has the slot is not told that it left.)
+        if by_js && matches!(placed_as, PlacedAs::Plain | PlacedAs::Styled) {
+            // Taken out by JS, the slot's node is not put back by the row it
+            // was in, and nothing goes before it.
+            write(&mut c, || set_kids(&[11, 20, 0, 12]));
+            apply(&mut c, vec![js_removes(4)]);
+            let _ = c.commit();
+            check(&c, "taken out", "row-11 row-12 tail".into());
+            // (Rows that stay where they were are not matched again.)
+            write(&mut c, || set_kids(&[11, 20, 0, 12, 14]));
+            check(&c, "a row added", "row-11 row-12 row-14 tail".into());
+            write(&mut c, || set_kids(&[11, 20, 0, 12]));
+            check(&c, "and gone", "row-11 row-12 tail".into());
+            write(&mut c, || set_kids(&[13, 11, 20, 0, 12]));
+            check(&c, "rows after", "row-13 row-11 row-12 tail".into());
+            write(&mut c, || set_pages(2));
+            let pages = "row-13 row-11 page-0 page-1 row-12 tail";
+            check(&c, "pages after", pages.into());
+            // Put back, it shows in a row made since, and goes with that one.
+            let back = Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            };
+            apply(&mut c, vec![back]);
+            let _ = c.commit();
+            write(&mut c, || set_kids(&[12]));
+            write(&mut c, || set_kids(&[12, 0]));
+            check(&c, "put back", "row-12 page-0 tail".into());
+            write(&mut c, || set_kids(&[12]));
+            check(&c, "gone", "row-12 tail".into());
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Rows by [`KIDS`], those with key 0 and 30 the slot itself, then the slot
+/// again while [`GATE`] is open.
+#[component]
+fn SlotTwice(props: LabeledProps) -> impl IntoElement {
+    let rows = signal(Vec::<u32>::new());
+    KIDS.with(|s| s.set(Some(rows)));
+    let gate = signal(false);
+    GATE.with(|s| s.set(Some(gate)));
+    let label = props.label;
+    let slot = move || label.get_untracked().expect("a slot").element();
+    view()
+        .child(each(
+            rows,
+            |&i| i,
+            move |i, _| match i.get_untracked() {
+                0 | 30 => slot().into_element(),
+                i => view().test_id(&format!("row-{i}")).into_element(),
+            },
+        ))
+        .child(when(move || gate.get(), slot))
+        .child(view().test_id("tail"))
+}
+
+/// Fills the slot of a [`SlotTwice`].
+#[component]
+fn FillsSlotTwice(_props: GroupProps) -> impl IntoElement {
+    view().child(SlotTwice::element(LabeledProps::default()).fill("label", pages(1)))
+}
+
+/// A row that is a slot and stays does not take back what a newer place of
+/// the slot shows, in a region after the rows or in a row added later.
+#[test]
+fn a_row_that_stays_leaves_its_slot_to_a_newer_place() {
+    for by_js in [false, true] {
+        let mount = || {
+            let mut c = if by_js {
+                let mut c = mount_js::<SlotTwice>(&[]);
+                js_fills_slot(&mut c);
+                c
+            } else {
+                mount_js::<FillsSlotTwice>(&[])
+            };
+            // (Now that something fills the slot: it is none before.)
+            write(&mut c, || set_kids(&[0]));
+            c
+        };
+        let open = |is| GATE.with(Cell::get).unwrap().set(is);
+        let shows = |c: &Core<FakeEngine>, expected: &str| {
+            let (got, gone) = around_slot(c);
+            assert_eq!((got.as_str(), gone), (expected, 0), "by_js {by_js}");
+        };
+
+        let mut c = mount();
+        shows(&c, "page-0 tail");
+        write(&mut c, || open(true));
+        shows(&c, "page-0 tail");
+        write(&mut c, || set_kids(&[0, 1]));
+        shows(&c, "row-1 page-0 tail");
+        write(&mut c, || set_kids(&[2, 0, 1]));
+        shows(&c, "row-2 row-1 page-0 tail");
+
+        let mut c = mount();
+        write(&mut c, || set_kids(&[0, 1, 30]));
+        shows(&c, "row-1 page-0 tail");
+        write(&mut c, || set_kids(&[0, 1, 30, 2]));
+        shows(&c, "row-1 page-0 row-2 tail");
+
+        // (The place that took it from the first row is gone by then.)
+        let mut c = mount();
+        write(&mut c, || open(true));
+        write(&mut c, || open(false));
+        write(&mut c, || set_kids(&[0, 1, 30]));
+        shows(&c, "row-1 page-0 tail");
+        write(&mut c, || set_kids(&[0, 1, 30, 2]));
+        shows(&c, "row-1 page-0 row-2 tail");
+    }
+}
+
 thread_local! {
     /// What the row of [`SlotInRows`] with key 0 is, and whether the rows are
     /// another component's content.
@@ -2140,4 +2412,120 @@ fn a_child_put_back_shows_in_rows_with_a_slot() {
             }
         }
     }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct TwoSlotsProps {
+    label: crate::element::Prop<Option<Slot>>,
+    other: crate::element::Prop<Option<Slot>>,
+    children: Children,
+}
+
+/// Rows by [`KIDS`], none at first: the one with key 0 is slot `label` itself, the one with
+/// key 30 has slot `other`, in a region in it or itself ([`SLOT_ROW`]), the one with key 100 the
+/// children. A region after them has `label` instead while [`LENT`] says so.
+#[component]
+fn SlotLentByRow(props: TwoSlotsProps) -> impl IntoElement {
+    let (shape, in_shell) = SLOT_ROW.with(Cell::get);
+    let (rows, lent) = (signal(Vec::<u32>::new()), signal(false));
+    KIDS.with(|s| s.set(Some(rows)));
+    LENT.with(|s| s.set(Some(lent)));
+    let (label, other, kids) = (props.label, props.other, props.children);
+    let slot = move || label.get_untracked().expect("a slot").element();
+    let rows = each(
+        rows,
+        |&i| i,
+        move |i, _| match i.get_untracked() {
+            0 => slot().into_element(),
+            30 if shape == 1 => {
+                let other = other.get_untracked().expect("a slot");
+                other.element().into_element()
+            }
+            30 => when(|| true, move || other.place(|s| s)).into_element(),
+            100 => when(|| true, move || kids).into_element(),
+            i => view().test_id(&format!("row-{i}")).into_element(),
+        },
+    );
+    let lent = when(move || lent.get(), slot);
+    let tail = view().test_id("tail");
+    if in_shell {
+        shell().child(rows).child(lent).child(tail).into_element()
+    } else {
+        view().child(rows).child(lent).child(tail).into_element()
+    }
+}
+
+thread_local! {
+    /// Whether the region after the rows of a [`SlotLentByRow`] has the slot.
+    static LENT: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+}
+
+#[component]
+fn FillsSlotLentByRow(props: GroupProps) -> impl IntoElement {
+    view().child(
+        SlotLentByRow::element(TwoSlotsProps::default())
+            .fill("label", view().test_id("label"))
+            .fill("other", pages(1))
+            .child(props.children),
+    )
+}
+
+/// What fills a slot comes back to the row that is the slot once the place
+/// that had it since is gone, also as the list leaves the rows that stay
+/// before another slot, or the children, alone. What goes before it then
+/// goes before it later too.
+#[test]
+fn a_slot_comes_back_to_its_row_before_another_slot() {
+    let mut wrong = Vec::new();
+    let firsts: [&[u32]; 6] = [
+        &[0, 30],
+        &[0, 100],
+        &[0, 30, 100],
+        &[30, 0],
+        &[100, 0],
+        &[1, 0, 2, 30],
+    ];
+    for (shape, in_shell) in [(0, false), (0, true), (1, false), (1, true)] {
+        for first in firsts {
+            for more in [&[5u32][..], &[5, 6, 7, 8]] {
+                SLOT_ROW.with(|s| s.set((shape, in_shell)));
+                let mut c = mount_js::<FillsSlotLentByRow>(&[4, 6]);
+                write(&mut c, || set_kids(first));
+                for on in [true, false] {
+                    write(&mut c, || LENT.with(Cell::get).expect("mounted").set(on));
+                }
+                let rows = [first, more].concat();
+                write(&mut c, || set_kids(&rows));
+                for count in [1, 3] {
+                    write(&mut c, || set_pages(count));
+                    let mut expected = Vec::new();
+                    for &i in &rows {
+                        match i {
+                            0 => expected.push("label".to_string()),
+                            30 => expected.extend((0..count).map(|i| format!("page-{i}"))),
+                            100 => expected.extend(["kid-4", "kid-6"].map(String::from)),
+                            _ => expected.push(format!("row-{i}")),
+                        }
+                    }
+                    expected.push("tail".into());
+                    let mut got = within(&c, 2);
+                    got.retain(|id| id != "row");
+                    if got != expected {
+                        wrong.push(format!(
+                            "shape {shape}, in_shell {in_shell}: {rows:?}, {count} pages\n  \
+                             got      {}\n  expected {}",
+                            got.join(" "),
+                            expected.join(" ")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }

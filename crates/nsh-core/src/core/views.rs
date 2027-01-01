@@ -1327,6 +1327,12 @@ impl<M: TextEngine> Core<M> {
             matched
         };
         self.components.in_item = in_item;
+        // (What comes back to a row that stays is not in its place yet.)
+        let mut back = false;
+        if self.components.slot_rows {
+            self.empty_left_slots(&mut out, &mut inst);
+            back = fills_come_back(&mut out, &inst);
+        }
         #[cfg(test)]
         {
             self.components.cleanup_work.regions += 1;
@@ -1382,7 +1388,7 @@ impl<M: TextEngine> Core<M> {
         // (A region that stays has them together, or what fills a slot.)
         let mut with_children =
             (inst.placed_together() || inst.fill_placements != 0) && stands_for_others(&nodes);
-        if with_children && inst.fill_placements != 0 {
+        if with_children && inst.fill_placements != 0 && !back {
             with_children = self.keep_filled(&out[stay..], &mut nodes);
         }
         self.children_placed(host, &mut inst, old_place);
@@ -1416,7 +1422,7 @@ impl<M: TextEngine> Core<M> {
         let mut before = self.anchor_node(state.anchor, host);
         let mut added = false;
         if with_children {
-            if !nested {
+            if !nested && !back {
                 if let Ok(key) = self.key(parent) {
                     self.flush_detached_node(key);
                 }
@@ -2177,6 +2183,28 @@ fn stands_for_others(nodes: &[NodeId]) -> bool {
     nodes
         .iter()
         .fold(false, |found, id| found | (id.wrapping_add(1) <= 1))
+}
+
+/// Whether one of `rows` that stays is a slot of `inst`'s placed nowhere, as
+/// the newer place it had is gone: the row has it again, without a version as
+/// one being placed, so that what goes before it is told of it.
+#[cold]
+#[inline(never)]
+fn fills_come_back(rows: &mut [Expanded], inst: &Instance) -> bool {
+    if inst.fills.iter().all(|f| f.at != Placement::None) {
+        return false;
+    }
+    let mut back = false;
+    for e in rows {
+        if let Part::Filled(name) = e.part
+            && e.filled_placement != 0
+            && (inst.fills.iter()).any(|f| f.name == name && f.at == Placement::None)
+        {
+            e.filled_placement = 0;
+            back = true;
+        }
+    }
+    back
 }
 
 /// Which of `rows` is the JS children.
