@@ -530,7 +530,9 @@ struct SurfaceResize {
     steady: u8,
     /// How far the surface was in the last of them.
     seen: f64,
-    /// Runs until `late_by` is certain ([`Mounter::surface_frame`]).
+    /// Whether `late_by` is right, or cannot be told.
+    certain: bool,
+    /// Runs until it is, if a batch is late ([`Mounter::follow_late`]).
     link: Option<crate::animation::Link>,
     /// The layers and keys of the moves that may still need another start:
     /// those of batches after the animation was committed, while `link` runs.
@@ -559,7 +561,7 @@ impl SurfaceResize {
             0.0 => 0.0,
             begin => begin + self.late_by,
         };
-        self.late = begin != 0.0 && self.link.is_some();
+        self.late = begin != 0.0 && !self.certain;
         let ends = [
             ("position", NSValue::new(CGPoint::ZERO)),
             ("bounds.size", NSValue::new(CGSize::ZERO)),
@@ -633,6 +635,7 @@ impl SurfaceResize {
     }
 
     fn settled(&mut self) {
+        self.certain = true;
         self.link = None;
         self.unsettled.take();
     }
@@ -1842,9 +1845,8 @@ impl Mounter {
 
     /// UIKit resizes the surface from size `from` in an animation (the device
     /// turns, an embedding app animates the surface's frame). The engine lays
-    /// the app out for the new size on its own thread, so the frames come a
-    /// little later, outside that animation: until it ends, they move along
-    /// with it.
+    /// the app out for the new size on its own thread, outside that animation:
+    /// until it ends, the frames move along with it.
     pub(crate) fn resizes(&mut self, from: CGSize) {
         let root = self.ui_view(nsh_core::ROOT_ID);
         let to = root.as_ref().map_or(from, |root| root.bounds().size);
@@ -1852,9 +1854,6 @@ impl Mounter {
             // Of a turn before this one.
             crate::decor::remove_probe(&root.layer());
         }
-        // SAFETY: the target answers it, taking the link.
-        let link = unsafe { crate::animation::Link::new(&self.target, sel!(surfaceFrame:)) };
-        link.set_running(true);
         self.resizing = Some(Box::new(SurfaceResize {
             reach: CGSize::new(from.width.max(to.width), from.height.max(to.height)),
             // The moves of a turn before this one may still run.
@@ -1863,7 +1862,8 @@ impl Mounter {
             late_by: 0.0,
             steady: 0,
             seen: 0.0,
-            link: Some(link),
+            link: None,
+            certain: false,
             unsettled: RefCell::default(),
             late: false,
         }));
@@ -1886,7 +1886,36 @@ impl Mounter {
         let begin = surface.beginTime();
         if begin == 0.0 || now - begin - resize.late_by < surface.duration() {
             resize.next_batch(&surface, now);
+            let late = resize.late;
             self.resizing = Some(resize);
+            if late {
+                self.follow_late();
+            }
+        }
+    }
+
+    /// Whether UIKit's animation of the surface's size still waits to be
+    /// committed, so that what is added now starts with it.
+    pub(crate) fn surface_starts(&self) -> bool {
+        self.resizing.is_some()
+            && self
+                .ui_view(nsh_core::ROOT_ID)
+                .and_then(|root| crate::decor::size_animation(&root.layer()))
+                .is_some_and(|surface| surface.beginTime() == 0.0)
+    }
+
+    /// The layout at the new size was not there in time to start with the
+    /// surface ([`RootView::await_layout`](crate::surface::RootView)): finds
+    /// out when that really started.
+    pub(crate) fn follow_late(&mut self) {
+        if let Some(resize) = &mut self.resizing
+            && !resize.certain
+            && resize.link.is_none()
+        {
+            // SAFETY: the target answers it, taking the link.
+            let link = unsafe { crate::animation::Link::new(&self.target, sel!(surfaceFrame:)) };
+            link.set_running(true);
+            resize.link = Some(link);
         }
     }
 

@@ -1,8 +1,14 @@
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    collections::VecDeque,
     io,
     ptr::NonNull,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
 };
 
 use block2::RcBlock;
@@ -25,8 +31,8 @@ use objc2::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSCurrentLocaleDidChangeNotification, NSNotification, NSNotificationCenter, NSNumber,
-    NSObject, NSObjectProtocol, NSOperationQueue, NSSet, NSSystemTimeZoneDidChangeNotification,
-    NSTimeZone, NSValue,
+    NSObject, NSObjectProtocol, NSOperationQueue, NSRunLoop, NSRunLoopCommonModes, NSSet,
+    NSSystemTimeZoneDidChangeNotification, NSTimeZone, NSValue,
 };
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions, UIApplication, UIApplicationDidBecomeActiveNotification,
@@ -63,6 +69,7 @@ type TestModel = Arc<std::sync::Mutex<Option<Arc<nsh_testing::agent::Model>>>>;
 #[derive(Clone)]
 struct MainThreadSink {
     mounter: SharedMounter,
+    sent: SentQueue,
     on_error: SharedErrorHandler,
     on_hot_failed: SharedHandler,
     standalone: bool,
@@ -71,31 +78,96 @@ struct MainThreadSink {
     test_model: TestModel,
 }
 
+/// What the engine sent the main thread that has to run in order.
+enum Sent {
+    Batch(MountBatch),
+    Resized(Size<Points>),
+    Task(MainThreadTask),
+}
+
+impl Sent {
+    fn run(self, mounter: &SharedMounter) {
+        let mtm = MainThreadMarker::new().expect("runs on the main thread");
+        let task = match self {
+            Sent::Task(task) => task,
+            sent => {
+                if let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut() {
+                    match sent {
+                        Sent::Batch(batch) => mounter.apply(batch),
+                        Sent::Resized(size) => mounter.resized(size),
+                        Sent::Task(_) => {}
+                    }
+                }
+                return;
+            }
+        };
+        crate::presenting::run_for(mounter.clone(), || task.run());
+    }
+}
+
+/// What was sent and did not run yet, numbered. Each has a turn of the main
+/// queue; [`RootView::await_layout`] runs them ahead of it.
+#[derive(Clone, Default)]
+struct SentQueue(Arc<Mutex<Numbered>>);
+
+#[derive(Default)]
+struct Numbered {
+    last: u64,
+    sent: VecDeque<(u64, Sent)>,
+}
+
+impl SentQueue {
+    fn send(&self, sent: Sent, mounter: &SharedMounter) {
+        let (this, mounter) = (self.clone(), mounter.clone());
+        // Held until its turn is queued, so the turns are in order too.
+        let mut queue = self.lock();
+        queue.last += 1;
+        let number = queue.last;
+        queue.sent.push_back((number, sent));
+        DispatchQueue::main().exec_async(move || {
+            if let Some(sent) = this.take(|n, _| n == number) {
+                sent.run(&mounter);
+            }
+        });
+    }
+
+    /// Runs what came before the first function of the app. That one may run
+    /// the run loop, which must not get to what was sent after it: its turn
+    /// of the main queue holds the others back.
+    fn run_ahead(&self, mounter: &SharedMounter) {
+        while let Some(sent) = self.take(|_, sent| !matches!(sent, Sent::Task(_))) {
+            sent.run(mounter);
+        }
+    }
+
+    /// The first of them, if it is one that `which` wants.
+    fn take(&self, which: impl FnOnce(u64, &Sent) -> bool) -> Option<Sent> {
+        let mut queue = self.lock();
+        let (number, sent) = queue.sent.front()?;
+        if !which(*number, sent) {
+            return None;
+        }
+        queue.sent.pop_front().map(|(_, sent)| sent)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Numbered> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl MountSink for MainThreadSink {
     fn submit(&self, batch: MountBatch) {
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
             model.apply(&batch);
         }
-        let mounter = self.mounter.clone();
-        DispatchQueue::main().exec_async(move || {
-            let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
-            if let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut() {
-                mounter.apply(batch);
-            }
-        });
+        self.sent.send(Sent::Batch(batch), &self.mounter);
     }
 
     fn resized(&self, size: Size<Points>) {
         if self.standalone {
             // A resize can settle without emitting any new frames.
-            let mounter = self.mounter.clone();
-            DispatchQueue::main().exec_async(move || {
-                let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
-                if let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut() {
-                    mounter.resized(size);
-                }
-            });
+            self.sent.send(Sent::Resized(size), &self.mounter);
         }
     }
 
@@ -110,11 +182,8 @@ impl MountSink for MainThreadSink {
     }
 
     fn run_on_main_thread(&self, task: MainThreadTask) {
-        let mounter = self.mounter.clone();
-        // The main queue is serial: after the batches submitted before it.
-        DispatchQueue::main().exec_async(move || {
-            crate::presenting::run_for(mounter, || task.run());
-        });
+        // After the batches submitted before it.
+        self.sent.send(Sent::Task(task), &self.mounter);
     }
 
     fn header_heights_source(&self) -> Option<nsh_core::HeaderHeightsSource> {
@@ -163,6 +232,9 @@ struct Running {
     // Field order: the engine (and its thread) stops before the mounter goes.
     engine: Engine,
     mounter: SharedMounter,
+    sent: SentQueue,
+    /// The engine has not answered the last [`RootView::await_layout`] yet.
+    behind: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -290,6 +362,7 @@ define_class!(
                 .borrow()
                 .as_ref()
                 .map(|r| r.mounter.clone());
+            let mut in_animation = false;
             if let Some(shared) = shared
                 && let Ok(mut slot) = shared.get(self.mtm()).try_borrow_mut()
                 && let Some(mounter) = slot.as_mut()
@@ -300,6 +373,7 @@ define_class!(
                 let from = self.ivars().size.get();
                 if animated && self.bounds().size != from {
                     mounter.resizes(from);
+                    in_animation = true;
                 }
             }
             let size = self.bounds().size;
@@ -335,6 +409,9 @@ define_class!(
                 control.resize(viewport);
                 if !self.reconcile_keyboard() {
                     self.publish_environment();
+                }
+                if in_animation {
+                    self.await_layout();
                 }
                 return;
             }
@@ -877,6 +954,66 @@ impl RootView {
             self.ivars().environment.set(Some(env));
             self.ivars().text_scale.set(f64::from(env.pixel_ratio));
             running.engine.control().set_environment(env);
+        }
+    }
+
+    /// UIKit resizes the surface in an animation it has not committed yet:
+    /// waits for the layout at the new size and applies it, so that the views
+    /// start to move in the same commit. Nothing moves on the screen
+    /// meanwhile. A layout that takes longer comes in its own turn and
+    /// catches up with the animation ([`Mounter::follow_late`]); an engine
+    /// that has not answered since is not waited for again.
+    fn await_layout(&self) {
+        const LONGEST: Duration = Duration::from_millis(50);
+        let (laid_out, done) = mpsc::sync_channel(1);
+        let (mounter, sent, behind) = {
+            let running = self.ivars().running.borrow();
+            let Some(running) = running.as_ref() else {
+                return;
+            };
+            let answered = running.behind.clone();
+            running.engine.control().flush(move |_| {
+                let _ = laid_out.send(());
+                answered.store(false, Ordering::Release);
+            });
+            (
+                running.mounter.clone(),
+                running.sent.clone(),
+                running.behind.clone(),
+            )
+        };
+        let mtm = self.mtm();
+        // Once UIKit is out of its animation block, in which it would animate
+        // each view laid out. The run loop runs its blocks before it lets
+        // Core Animation commit; a turn of the main queue may come after.
+        let apply = RcBlock::new(move || {
+            let waits = match mounter.get(mtm).try_borrow_mut() {
+                Ok(mounter) => mounter.as_ref().is_some_and(Mounter::surface_starts),
+                // In the middle of a batch: the rest keep their turns.
+                Err(_) => return,
+            };
+            let mut in_time = false;
+            if waits && !behind.load(Ordering::Acquire) {
+                in_time = done.recv_timeout(LONGEST).is_ok();
+                if !in_time {
+                    // The engine clears it after it answers, or just did.
+                    behind.store(true, Ordering::Release);
+                    if done.try_recv().is_ok() {
+                        behind.store(false, Ordering::Release);
+                        in_time = true;
+                    }
+                }
+            }
+            sent.run_ahead(&mounter);
+            if !in_time && let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut() {
+                mounter.follow_late();
+            }
+        });
+        // SAFETY: an immutable Foundation constant; the block stays on this
+        // thread, the run loop's.
+        unsafe {
+            let modes = NSArray::from_slice(&[NSRunLoopCommonModes]);
+            NSRunLoop::mainRunLoop().performInModes_block(&modes, &apply);
         }
     }
 
@@ -1550,8 +1687,10 @@ impl RootView {
             model.set_up_engine(&mut config);
         }
         let header = HeaderHeights::default();
+        let sent = SentQueue::default();
         let sink = MainThreadSink {
             mounter: mounter.clone(),
+            sent: sent.clone(),
             header: header.clone(),
             on_error: self.ivars().on_error.clone(),
             on_hot_failed: self.ivars().on_hot_failed.clone(),
@@ -1628,6 +1767,8 @@ impl RootView {
             header: ReleaseHeader(header),
             engine,
             mounter,
+            sent,
+            behind: Arc::default(),
         });
         self.ivars().environment.set(Some(self.environment()));
         // Take hardware keys only if the host has no focused responder.
@@ -1647,6 +1788,7 @@ impl RootView {
             header,
             engine,
             mounter,
+            ..
         }) = running
         {
             drop(header);
@@ -2386,6 +2528,30 @@ mod tests {
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+    }
+
+    /// A resize runs what was sent ahead of its turns, which then find
+    /// nothing left to run.
+    #[test]
+    fn what_was_sent_runs_once_and_in_order() {
+        // SAFETY: the mounter is never there, and no turn runs in a test.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let sent = SentQueue::default();
+        let batch = |items| Sent::Batch(MountBatch { items });
+        sent.send(batch(Vec::new()), &mounter);
+        sent.send(Sent::Resized(Size::default()), &mounter);
+        sent.send(batch(Vec::new()), &mounter);
+
+        let turn = |number| sent.take(|n, _| n == number);
+        assert!(turn(2).is_none(), "not before the first");
+        assert!(matches!(sent.take(|_, _| true), Some(Sent::Batch(_))));
+        assert!(turn(1).is_none(), "ran ahead of its turn");
+        assert!(matches!(turn(2), Some(Sent::Resized(_))));
+        assert!(matches!(turn(3), Some(Sent::Batch(_))));
+        assert!(turn(3).is_none(), "each runs once");
+        // Nothing may drop the mounter off the main thread.
+        std::mem::forget(mounter);
     }
 
     #[test]
