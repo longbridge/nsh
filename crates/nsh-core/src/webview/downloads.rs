@@ -99,10 +99,11 @@ pub enum WebDownloadSource {
     /// NSH issued the single request itself, inside the app's declared
     /// scope (Android).
     Request,
-    /// The page hands the bytes over itself (later; every engine).
+    /// Only the page has the bytes, and NSH reads them from it (a `blob:`
+    /// URL on Android).
     Page,
-    /// The response is gone: the download can only be cancelled (Android's
-    /// system WebView, the browser).
+    /// The response is gone: the download can only be cancelled (a
+    /// `blob:` URL a frame made on Android, the browser).
     None,
 }
 

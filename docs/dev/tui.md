@@ -1189,7 +1189,7 @@ least the local count; an equal value preserves the selection and undo history. 
 positions; Cell columns and model byte offsets are never used as event offsets. Typed insertions and Backspace
 report `KeyPress`; Enter reports it before `SubmitEditing`, and Esc / C-g report `Escape` before the field loses
 the focus, as on the desktops. Focus changes use the shared keyboard Focus/Blur and
-tracked-state path. `autoFocus`, `focus()`, `blur()` and `setSelection` use the same field state.
+tracked-state path. `autoFocus`, `focus()`, `blur()`, `setSelection` and `insertText` use the same field state.
 
 Tab / Shift+Tab enter and leave fields. C-n/C-p and Up/Down traverse controls in single-line fields; in multiline
 fields they move between visual lines, retaining the desired Cell column across short lines. A mouse press in a

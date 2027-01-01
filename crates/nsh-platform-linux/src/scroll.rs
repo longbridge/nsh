@@ -1148,6 +1148,29 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
     let Some(target) = nearest_view(focus) else {
         return;
     };
+    reveal_in(surface, &target, |view| target.compute_bounds(view));
+}
+
+/// Scrolls the scroll views around `target` (animated) so that `rect`, in
+/// the coordinates of `area`, shows: the caret of a selection a key extends.
+pub(crate) fn reveal_rect(
+    surface: &Rc<Surface>,
+    target: &NshView,
+    area: &NshView,
+    rect: &graphene::Rect,
+) {
+    reveal_in(surface, target, |view| {
+        Some(area.compute_transform(view)?.transform_bounds(rect))
+    });
+}
+
+/// Scrolls the scroll views around `target` so that what `bounds` places in
+/// each (in its coordinates) shows.
+fn reveal_in(
+    surface: &Rc<Surface>,
+    target: &NshView,
+    bounds: impl Fn(&NshView) -> Option<graphene::Rect>,
+) {
     // How far the content of the scroll views inside has yet to go, which
     // bounds measured now do not show.
     let (mut moved_x, mut moved_y) = (0.0, 0.0);
@@ -1157,7 +1180,7 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
         if view.kind() != ViewKind::Scroll || !view.is_mapped() {
             continue;
         }
-        let Some(bounds) = target.compute_bounds(&view) else {
+        let Some(bounds) = bounds(&view) else {
             continue;
         };
         let Some(horizontal) = view.state().scroll.as_ref().map(|s| s.horizontal) else {
