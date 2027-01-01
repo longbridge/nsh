@@ -2099,6 +2099,8 @@ fn span_padding_does_not_split_the_word_around_it() {
         ("한", "ゃ", false),
         ("😀 left ", "右", true),
         ("one ", " two", false),
+        ("", "s first", false),
+        ("last ", "", true),
     ] {
         let mut c = core();
         apply(&mut c, hidden_span_ops(false));
@@ -2201,6 +2203,50 @@ fn padding_inside_a_word_stands_on_a_joiner_where_letters_do_not_change() {
             "{plain}: {width}"
         );
     }
+}
+
+/// Padded spans right beside each other (tags, keys) are boxes of their own:
+/// a line may still break between them, and not beside the letters around.
+#[test]
+fn a_line_breaks_between_two_padded_spans() {
+    let mut c = core();
+    apply(&mut c, hidden_span_ops(false));
+    let pad = |id| style_op(id, &[("paddingHorizontal", StyleValue::Number(4.0))]);
+    let set = |id, text: &str| Op::SetText {
+        id,
+        text: text.into(),
+    };
+    apply(
+        &mut c,
+        vec![
+            set(3, "a"),
+            set(8, "d"),
+            pad(4),
+            Op::Create {
+                id: 9,
+                tag: Tag::Text,
+            },
+            pad(9),
+            Op::CreateText {
+                id: 10,
+                text: "x".into(),
+            },
+            Op::Insert {
+                parent: 9,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 9,
+                before: Some(8),
+            },
+        ],
+    );
+    let text = text_item(&c.commit().unwrap()).unwrap();
+    assert_eq!(text.copied_text(0..text.len_utf16()), "abcxd");
+    let (joined, apart) = ("\u{2060}\u{2060}", "\u{2060}\u{fffc}\u{fffc}\u{2060}");
+    assert_eq!(text.text, format!("a{joined}bc{apart}x{joined}d"));
 }
 
 #[test]

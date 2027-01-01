@@ -1131,11 +1131,9 @@ fn padding_break(
     if !last && !next {
         edges.run = i..i + 1;
     } else {
-        // The inner joiner of a pair right beside this edge holds it.
-        let glue = PADDING_GLUE.len_utf8();
-        if last && edge == byte && s[byte - glue..].starts_with(PADDING_GLUE)
-            || next && edge == right && s[right..].starts_with(PADDING_GLUE)
-        {
+        // The inner joiner of a span around or in this one holds the edge, or
+        // it is between two padded spans, where a line may break.
+        if last && edge == byte || next && edge == right {
             return false;
         }
         // The spacers right beside each other around this one.
@@ -1236,9 +1234,6 @@ impl AttributedText {
     pub(crate) fn join_padding(&mut self, pads: &[(usize, u32)], spacers: &mut Vec<u32>) {
         spacers.clear();
         spacers.reserve(pads.len() * 2);
-        // Where the last edge was: a span's end and the next one's start
-        // right after it share one, which the first of them holds.
-        let mut last = 0;
         let mut edges = PaddingEdges {
             right_to_left: if self.rtl {
                 Some(true)
@@ -1252,8 +1247,7 @@ impl AttributedText {
             spacers.push(unit + 1);
             let opens = self.text[byte..].starts_with(ATTACHMENT_CHAR);
             let edge = if opens { byte } else { byte + PADDING_PAIR };
-            let shared = std::mem::replace(&mut last, edge) == edge;
-            if !shared
+            if edge > 0
                 && edge < self.text.len()
                 && self.text.as_bytes()[edge - 1] != b' '
                 && self.text.as_bytes()[edge] != b' '

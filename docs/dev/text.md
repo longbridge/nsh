@@ -358,7 +358,8 @@
   word joiner together, and every engine breaks lines by UAX #14 (CoreText, ICU in `StaticLayout`, Pango,
   DirectWrite, the web's `wrap::glue`). After `collect_text`, `AttributedText::join_padding` checks each outer
   edge separately. It skips spaces, nonwrapping text and edges held by a neighboring spacer's inner joiner.
-  For nested, touching or empty spans, find each group of consecutive spacers once and look at the characters
+  Two padded spans right beside each other (tags, keys) stay apart: a line may break between them, as they are boxes of
+  their own. For nested or empty spans, find each group of consecutive spacers once and look at the characters
   on either side. At the start or end of the paragraph there is no word to split. Punctuation on the outside
   can already hold the attachment, including quotation marks on either side. `HOLDS`, a table by UAX #14 class,
   answers whether the two characters stay together without the padding; a test derives it from `unicode_linebreak`.
