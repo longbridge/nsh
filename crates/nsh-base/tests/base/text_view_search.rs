@@ -181,6 +181,34 @@ fn matches_inside_inline_code_keep_the_code_font_and_layout() {
 }
 
 #[component]
+fn Keycaps() -> impl IntoElement {
+    use nsh_base::{TextViewStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    let keys = StyleRefinement::default().text_color(rgb(0x336699));
+    text_view()
+        .test_id("view")
+        .html("<p>🦀 <kbd>Ctrl+P</kbd> or <kbd>⌘+P</kbd></p>")
+        .styles(TextViewStyles {
+            keyboard: Some(PartStyle(keys.into())),
+            ..Default::default()
+        })
+        .search_matches(vec![TextViewRange::new(8, 9), TextViewRange::new(15, 16)])
+        .current_search_match(Some(1))
+}
+
+#[test]
+fn matches_inside_keycaps_keep_the_keyboard_style() {
+    let config = EngineConfig::new(nsh_testing::windowed_root::<Keycaps>());
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    assert_eq!(backgrounds(app.screen(), "P"), [Some(0.25), Some(0.55)]);
+    assert_eq!(backgrounds(app.screen(), "Ctrl+"), [Some(0.06)]);
+    let hit = app.screen().span_style("text:P >> nth=0").unwrap();
+    assert_eq!(hit.color, nsh_core::Color(0x3366_99ff));
+}
+
+#[component]
 fn CodeWithMention() -> impl IntoElement {
     struct Mentions;
     impl MarkdownPlugin for Mentions {
@@ -196,9 +224,9 @@ fn CodeWithMention() -> impl IntoElement {
     provide_context(MarkdownPlugins::new().with(Mentions));
     text_view()
         .test_id("view")
-        .markdown("`pre_needle_post` @you")
+        .markdown("`pre_needle_post` <kbd>needle</kbd> @you")
         .extensions(vec![MarkdownExtension::pattern("mention", "@you")])
-        .search_matches(vec![TextViewRange::new(4, 10)])
+        .search_matches(vec![TextViewRange::new(4, 10), TextViewRange::new(16, 22)])
         .render_custom(|node: &CustomNode| text(format!("Hello {}", node.text)))
 }
 
@@ -207,7 +235,7 @@ fn plugins_and_render_custom_only_see_the_apps_own_nodes() {
     let config = EngineConfig::new(nsh_testing::windowed_root::<CodeWithMention>());
     let mut app = Headless::start(config).unwrap();
     app.wait_for("text:/Hello @you/").unwrap();
-    wait(&mut app, "needle", &[Some(0.25)]);
+    wait(&mut app, "needle", &[Some(0.25), Some(0.25)]);
 }
 
 #[component]

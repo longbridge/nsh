@@ -26,9 +26,10 @@ use super::{
     markdown::{Parsed, SharedBlock},
 };
 
-/// A code span split for display. An app can give a node any name, but
-/// only the view puts search matches in it.
+// Code spans and keycaps split for display. An app can give a node any
+// name, but only the view puts search matches in it.
 pub(super) const MARKED_CODE: &str = "\0nsh:marked-code";
+pub(super) const MARKED_KEYBOARD: &str = "\0nsh:marked-keyboard";
 
 /// A range of a `TextView`'s plain text (`TextView.plainText`), in UTF-16
 /// code units, as JS strings index: `start` included, `end` not.
@@ -408,7 +409,7 @@ impl Marker {
     }
 
     /// Marks `inlines`, as `inline_text` counts them. They are rebuilt
-    /// only when a range meets a text or code span right in them, or to
+    /// only when a range meets text, code or a keycap right in them, or to
     /// leave out an empty text; those before it are only counted.
     fn inlines(&mut self, inlines: &mut Vec<Inline>) {
         let mut len = 0;
@@ -416,7 +417,9 @@ impl Marker {
             match inline {
                 // Left out below.
                 Inline::Text { text } if text.is_empty() => return true,
-                Inline::Text { text } | Inline::Code { code: text } => len = self.count(text),
+                Inline::Text { text } | Inline::Code { code: text } | Inline::Keyboard { text } => {
+                    len = self.count(text)
+                }
                 other => self.inside(other),
             }
             len > 0
@@ -435,7 +438,8 @@ impl Marker {
         out.extend(rest.by_ref().take(first));
         match rest.next() {
             Some(Inline::Text { text }) if len > 0 => self.text(text, len, &mut out),
-            Some(Inline::Code { code }) => self.code(code, len, &mut out),
+            Some(Inline::Code { code }) => self.span(MARKED_CODE, code, len, &mut out),
+            Some(Inline::Keyboard { text }) => self.span(MARKED_KEYBOARD, text, len, &mut out),
             _ => {}
         }
         for mut inline in rest {
@@ -447,7 +451,11 @@ impl Marker {
                 },
                 Inline::Code { code } => match self.count(&code) {
                     0 => out.push(Inline::Code { code }),
-                    len => self.code(code, len, &mut out),
+                    len => self.span(MARKED_CODE, code, len, &mut out),
+                },
+                Inline::Keyboard { text } => match self.count(&text) {
+                    0 => out.push(Inline::Keyboard { text }),
+                    len => self.span(MARKED_KEYBOARD, text, len, &mut out),
                 },
                 _ => {
                     self.inside(&mut inline);
@@ -458,7 +466,7 @@ impl Marker {
         *inlines = out;
     }
 
-    /// Marks what `inline`, no text or code span, holds.
+    /// Marks what the other kinds of inline hold.
     fn inside(&mut self, inline: &mut Inline) {
         match inline {
             Inline::Strong { content }
@@ -474,12 +482,12 @@ impl Marker {
             Inline::Custom(node) => {
                 // A node shown as its content can gain matches too.
                 // Keep it distinct without changing what renderers get.
-                if self.custom && node.name == MARKED_CODE {
+                if self.custom && matches!(node.name.as_str(), MARKED_CODE | MARKED_KEYBOARD) {
                     node.name.clear();
                 }
                 self.custom(node);
             }
-            // Keycaps, formulas, images, breaks and footnote numbers count, unmarked.
+            // Formulas, images, breaks and footnote numbers count, unmarked.
             other => self.cursor += inline_units(other),
         }
     }
@@ -495,11 +503,10 @@ impl Marker {
         0
     }
 
-    /// `code`, which a range meets, into `out`: one code span still, with
-    /// the background changed only on the matching characters.
-    fn code(&mut self, code: String, len: u32, out: &mut Vec<Inline>) {
-        let mut node = CustomNode::new(MARKED_CODE);
-        self.text(code, len, &mut node.content);
+    /// Keep one code span or keycap around the parts of its text.
+    fn span(&mut self, name: &str, text: String, len: u32, out: &mut Vec<Inline>) {
+        let mut node = CustomNode::new(name);
+        self.text(text, len, &mut node.content);
         out.push(Inline::Custom(node));
     }
 
@@ -652,7 +659,7 @@ mod tests {
 
     #[test]
     fn halves_of_one_emoji_mark_it_once() {
-        for doc in [parsed("🦀"), parsed("`🦀`")] {
+        for doc in [parsed("🦀"), parsed("`🦀`"), parsed("<kbd>🦀</kbd>")] {
             let halves = [TextViewRange::new(0, 1), TextViewRange::new(1, 2)];
             let marked = mark(&doc, &halves, Some(1));
             assert_eq!(matches(&marked), [(0, false, "🦀".into())]);

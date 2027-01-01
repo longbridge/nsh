@@ -23,7 +23,7 @@ use super::{
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
-    search::{MARKED_CODE, TextViewRange},
+    search::{MARKED_CODE, MARKED_KEYBOARD, TextViewRange},
     selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
 };
 use crate::{
@@ -2963,9 +2963,6 @@ impl Cx {
             Inline::Code { code } => self
                 .part(code_span(text(code.clone())), Part::Code)
                 .into_element(),
-            Inline::Custom(node) if is_marked_code(node) => self
-                .part(code_span(self.span(&node.content, key)), Part::Code)
-                .into_element(),
             Inline::Keyboard { text: keys } => self
                 .part(code_span(text(keys.clone())), Part::Keyboard)
                 .into_element(),
@@ -3078,6 +3075,11 @@ impl Cx {
                 .into_element()
             }
             Inline::Custom(node) => {
+                if let Some(part) = marked_span_part(node) {
+                    return self
+                        .part(code_span(self.span(&node.content, key)), part)
+                        .into_element();
+                }
                 if let Some(el) = self.plugins.render(node) {
                     return el;
                 }
@@ -4011,12 +4013,16 @@ impl BlockKey {
 }
 
 /// A name alone could intercept an app's own node before its renderer.
-fn is_marked_code(node: &CustomNode) -> bool {
-    node.name == MARKED_CODE
-        && node
-            .content
-            .iter()
-            .any(|part| matches!(part, Inline::SearchMatch { .. }))
+fn marked_span_part(node: &CustomNode) -> Option<Part> {
+    let part = match node.name.as_str() {
+        MARKED_CODE => Part::Code,
+        MARKED_KEYBOARD => Part::Keyboard,
+        _ => return None,
+    };
+    node.content
+        .iter()
+        .any(|part| matches!(part, Inline::SearchMatch { .. }))
+        .then_some(part)
 }
 
 /// Inlines whose rendered copy is exactly their document text.
@@ -4033,7 +4039,7 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         | Inline::Superscript { content }
         | Inline::Subscript { content }
         | Inline::Small { content } => copyable_inlines(content),
-        Inline::Custom(node) if is_marked_code(node) => copyable_inlines(&node.content),
+        Inline::Custom(node) if marked_span_part(node).is_some() => copyable_inlines(&node.content),
         _ => false,
     })
 }
@@ -4388,21 +4394,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marked_code_stays_copyable_but_a_custom_node_of_the_same_name_does_not() {
+    fn marked_spans_stay_copyable_but_custom_nodes_of_the_same_names_do_not() {
         use crate::text_view::search::mark;
 
         let doc = Document::new(vec![Block::paragraph(vec![
             Inline::Code { code: "abc".into() },
+            Inline::Keyboard { text: "def".into() },
             Inline::Custom(CustomNode::new(MARKED_CODE).with_text("abc")),
+            Inline::Custom(CustomNode::new(MARKED_KEYBOARD).with_text("def")),
         ])])
         .into();
         for custom in [false, true] {
-            let shown = mark(&doc, &[TextViewRange::new(1, 5)], None, custom);
+            let shown = mark(&doc, &[TextViewRange::new(1, 11)], None, custom);
             let Block::Paragraph { content, .. } = &*shown.blocks[0] else {
                 panic!()
             };
-            assert!(copyable_inlines(&content[..1]));
-            assert!(!copyable_inlines(&content[1..]));
+            assert!(copyable_inlines(&content[..2]));
+            assert!(!copyable_inlines(&content[2..3]));
+            assert!(!copyable_inlines(&content[3..]));
         }
     }
 
