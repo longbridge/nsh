@@ -1931,6 +1931,7 @@ impl Cx {
                         .when(!marker.is_empty(), |t| t.child(text(marker)))
                         .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
                         .when(cx.selectable, |t| t.select_text())
+                        .map(|t| cx.holding_matches(t, content))
                 });
                 vec![
                     view()

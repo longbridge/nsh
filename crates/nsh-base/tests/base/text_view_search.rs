@@ -230,3 +230,55 @@ fn a_custom_node_the_app_shows_comes_to_it_without_the_matches() {
     wait(&mut app, "start", &[Some(0.25)]);
     app.wait_for(node).unwrap();
 }
+
+#[component]
+fn FindInList() -> impl IntoElement {
+    let markdown = (1..=96)
+        .map(|i| format!("{i}. Entry {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ranges = ranges_of(&markdown, "Entry 80");
+    let target = ranges[0];
+    let view_ref = component_ref::<TextView>();
+    view()
+        .child(
+            scroll().test_id("list").h(px(120.0)).child(
+                text_view()
+                    .component_ref(&view_ref)
+                    .markdown(markdown)
+                    .search_matches(ranges),
+            ),
+        )
+        .child(button("Reveal", move || {
+            view_ref.api::<TextViewApi>().unwrap().reveal_range(target)
+        }))
+}
+
+#[test]
+fn a_match_in_a_deferred_list_item_comes_into_view_on_the_first_reveal() {
+    let config = EngineConfig::new(nsh_testing::windowed_root::<FindInList>());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Entry 1").unwrap();
+    // The deferred item's text still includes its marker.
+    assert!(app.shows("80. Entry 80"));
+    let visible = |screen: &nsh_testing::Screen| {
+        screen
+            .layout("text:Entry 80")
+            .unwrap()
+            .is_some_and(|row| !row.clipped)
+    };
+    let reveal = |app: &mut Headless| {
+        assert!(!visible(app.screen()));
+        app.press("text:Reveal").unwrap();
+        app.wait_until(
+            "the full row for Entry 80 in view",
+            std::time::Duration::from_secs(5),
+            visible,
+        )
+        .unwrap();
+    };
+    reveal(&mut app);
+    // The full row replaces the deferred text and becomes the target.
+    app.scroll("id:list", px(-400.0)).unwrap();
+    reveal(&mut app);
+}
