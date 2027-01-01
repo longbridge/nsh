@@ -545,6 +545,7 @@ impl<M: TextEngine> Core<M> {
     /// is last in it goes before that as well: a region, and what is last in
     /// that one, or the JS children. Returns the region in which something
     /// else has to follow ([`Self::follow_anchor`]).
+    #[inline(always)] // Of every region a view has, mostly with no change.
     fn set_region_anchor(
         &mut self,
         mut region: u32,
@@ -648,11 +649,22 @@ impl<M: TextEngine> Core<M> {
     /// Adds what `elements` put in their parent ([`Self::placed`]) to `nodes`
     /// (0 for a `Children`: [`Self::placed_with_children`]).
     pub(super) fn add_placed(&self, elements: &[Expanded], nodes: &mut Vec<NodeId>) {
-        for e in elements {
+        for mut e in elements {
+            // (Most regions in one hold a single element, as a `when` does:
+            // followed in line.)
+            while let Part::Region(region) = e.part {
+                match self.components.regions.get(&region) {
+                    Some(state) if let [only] = &state.children[..] => e = only,
+                    Some(state) => {
+                        self.add_placed(&state.children, nodes);
+                        break;
+                    }
+                    None => break,
+                }
+            }
             match e.part {
-                Part::Region(region) => self.add_region_nodes(region, nodes),
                 Part::Fill(_) => self.add_placed(&e.children, nodes),
-                Part::Filled(_) | Part::Tooltip => {}
+                Part::Region(_) | Part::Filled(_) | Part::Tooltip => {}
                 _ => nodes.push(e.id),
             }
         }
@@ -842,16 +854,23 @@ impl<M: TextEngine> Core<M> {
     /// Anchors each region among `out` (`host`'s view's children, or a
     /// region's) to what follows it: past `out`'s end, `end` (a region in
     /// a region resolves to what follows the outer one, as its nodes do).
+    /// The first `stay` are as they were: a region among them that another
+    /// one follows goes before it already.
     pub(super) fn set_region_anchors(
         &mut self,
         out: &[Expanded],
         host: NodeId,
         inst: &mut Instance,
         end: Anchor,
+        stay: usize,
     ) {
         for (i, e) in out.iter().enumerate() {
             if let Part::Region(region) = e.part {
-                let anchor = self.anchor_after(&out[i + 1..], host, inst, end);
+                let anchor = match out.get(i + 1).map(|next| &next.part) {
+                    Some(Part::Region(_)) if i + 1 < stay => continue,
+                    Some(&Part::Region(next)) => Anchor::Region(next),
+                    _ => self.anchor_after(&out[i + 1..], host, inst, end),
+                };
                 if let Some(region) = self.set_region_anchor(region, anchor, inst) {
                     self.follow_anchor(region, host, inst);
                 }
@@ -1160,7 +1179,8 @@ impl<M: TextEngine> Core<M> {
         let parent = state.parent;
         // The JS children were placed by this region: placed again below.
         let old_place = inst.children_at;
-        let had_children = state.children.iter().any(|e| inst.children_are_at(e));
+        let had_children =
+            inst.placed_together() && state.children.iter().any(|e| inst.children_are_at(e));
         if had_children {
             inst.children_at = Placement::None;
         }
@@ -1256,7 +1276,7 @@ impl<M: TextEngine> Core<M> {
         };
         // What it holds resolves past its end to what follows it: its
         // regions, the JS children, what fills a slot.
-        self.set_region_anchors(&out, host, &mut inst, state.anchor);
+        self.set_region_anchors(&out, host, &mut inst, state.anchor, stay);
         // (Or a row that stays is the children.)
         let placeholder = match placeholder {
             None if had_children => children_row(&out),
@@ -1543,7 +1563,7 @@ impl<M: TextEngine> Core<M> {
                     Placement::At(parent, after)
                 }
             };
-            self.set_region_anchors(&out, host, &mut inst, tail_anchor);
+            self.set_region_anchors(&out, host, &mut inst, tail_anchor, 0);
             if let Some(at) = placeholder_at {
                 let at_place = place(self.anchor_after(&out[at + 1..], host, &inst, tail_anchor));
                 self.place_children(&mut out, at, &mut inst, at_place);

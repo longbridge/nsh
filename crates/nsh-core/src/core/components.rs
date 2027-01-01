@@ -5979,7 +5979,7 @@ impl<M: TextEngine> Core<M> {
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
         let (mut out, placeholder) = self.match_children(parent, old, new, host, inst);
         // A region's nodes go before what follows it.
-        self.set_region_anchors(&out, host, inst, Anchor::End);
+        self.set_region_anchors(&out, host, inst, Anchor::End, 0);
         let nested = parent != host && self.is_host(parent);
         if nested {
             if let Some(at) = placeholder {
@@ -6444,9 +6444,9 @@ impl<M: TextEngine> Core<M> {
             // What fills a slot this view placed there stays (another
             // view's): it leaves first.
             self.unplace_filled(&o, inst);
-            // (Most that leave are views with nothing in them.)
+            // (Most that leave are views with nothing in them, or a JS child.)
             let replaced = inst.children_at != Placement::None
-                && !(o.part == Part::Node && o.children.is_empty())
+                && !(matches!(o.part, Part::Node | Part::JsChild) && o.children.is_empty())
                 && self.unplace_children(&o, inst);
             if nested && self.passes_children(&o) {
                 // The JS children passed on stay (JS's): they leave, unless
