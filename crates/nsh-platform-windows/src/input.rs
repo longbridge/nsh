@@ -2870,16 +2870,13 @@ fn put(surface: &Surface, p: Pointer) {
     surface.input.pointers.borrow_mut().push(p);
 }
 
-/// Whether `field` is in an overlay and a press on `views` (innermost first)
-/// beside it: that ends the editing, as the press usually closes the overlay,
-/// and a field that goes with it hears no blur. An overlay is anchored, or
-/// has its place in the Tab order (one that holds a list or a menu has none).
+/// Whether `field` is in a popup (an anchored overlay) and a press on `views`
+/// (innermost first) beside it: that ends the editing, as the press usually
+/// closes the popup, and a field that goes with it hears no blur. An overlay
+/// without an anchor is no popup: a `fixed` view of the page is one.
 fn beside_popup_of(field: &NshView, views: &[NshView]) -> bool {
     std::iter::successors(Some(field.clone()), NshView::parent_view)
-        .find(|view| {
-            let state = view.state();
-            state.props.overlay_anchor.is_some() || state.props.tab_after.is_some()
-        })
+        .find(|view| view.state().props.overlay_anchor.is_some())
         .is_some_and(|popup| !views.contains(&popup))
 }
 
@@ -5879,8 +5876,8 @@ mod tests {
         stop.state_mut().events.set(EventKind::Press, true);
         click(10.0, 60.0);
         assert_eq!(crate::text_input::focused(&surface), None);
-        // A field in an overlay keeps editing on a press in the overlay, and
-        // stops on one beside it, which usually closes the overlay.
+        // A field in a popup keeps editing on a press in the popup, and
+        // stops on one beside it, which usually closes the popup.
         let overlay = view(
             &surface.root,
             9,
@@ -5892,6 +5889,16 @@ mod tests {
         crate::text_input::create(&surface, &inner);
         click(210.0, 60.0);
         assert_eq!(crate::text_input::focused(&surface), Some(inner.clone()));
+        click(210.0, 90.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(inner.clone()));
+        // No popup without an anchor: a `fixed` view of the page.
+        click(200.0, 200.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(inner.clone()));
+        overlay.state_mut().props.overlay_anchor = Some(nsh_core::overlay::PlacedAnchor {
+            bounds: rect(200.0, 20.0, 200.0, 30.0),
+            node: None,
+            placement: Default::default(),
+        });
         click(210.0, 90.0);
         assert_eq!(crate::text_input::focused(&surface), Some(inner));
         click(200.0, 200.0);

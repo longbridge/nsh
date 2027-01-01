@@ -2841,17 +2841,14 @@ fn put(surface: &Surface, p: Pointer) {
     *surface.input.pointer.borrow_mut() = Some(p);
 }
 
-/// Whether `field` is in an overlay and a press on `views` (innermost first)
-/// beside it: that ends the editing, as the press usually closes the overlay,
-/// and a field that goes with it hears no blur. An overlay is anchored, or
-/// has its place in the Tab order (one that holds a list or a menu has none).
+/// Whether `field` is in a popup (an anchored overlay) and a press on `views`
+/// (innermost first) beside it: that ends the editing, as the press usually
+/// closes the popup, and a field that goes with it hears no blur. An overlay
+/// without an anchor is no popup: a `fixed` view of the page is one.
 fn beside_popup_of(field: &NshView, views: &[NshView]) -> bool {
     chain(field)
         .iter()
-        .find(|view| {
-            let state = view.state();
-            state.props().overlay_anchor.is_some() || state.props().tab_after.is_some()
-        })
+        .find(|view| view.state().props().overlay_anchor.is_some())
         .is_some_and(|popup| !views.contains(popup))
 }
 
@@ -2910,7 +2907,7 @@ fn down(
                 let state = view.state();
                 state.kind == ViewKind::Input || state.props().focusable == Some(false)
             });
-        // A field in an overlay, pressed beside it.
+        // A field in a popup, pressed beside it.
         let beside = leaves_field
             && crate::text_input::focused_in(&window)
                 .is_some_and(|field| beside_popup_of(&field, &views));

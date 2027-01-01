@@ -5006,8 +5006,8 @@ impl Screen {
     /// PressDown. On Windows and Linux the stop under the pointer takes it,
     /// which may be inside the view that hears the press; on macOS only a
     /// `focusable` view not around a control. A press on anything else
-    /// leaves it where it is, in a field too, unless the field is in an
-    /// overlay and the press beside it. A text to select takes it from a
+    /// leaves it where it is, in a field too, unless the field is in a
+    /// popup (an anchored overlay) and the press beside it. A text to select takes it from a
     /// view, and leaves a field editing.
     pub(crate) fn desktop_press_focus(
         &self,
@@ -5040,15 +5040,13 @@ impl Screen {
                 if self.selects_text(hit) {
                     return field;
                 }
-                let overlay = field.and_then(|field| {
-                    self.window_chain(field).into_iter().find(|id| {
-                        self.nodes
-                            .get(id)
-                            .is_some_and(|v| v.anchored || v.tab_after.is_some())
-                    })
+                let popup = field.and_then(|field| {
+                    self.window_chain(field)
+                        .into_iter()
+                        .find(|id| self.nodes.get(id).is_some_and(|v| v.anchored))
                 });
                 field
-                    .filter(|_| overlay.is_none_or(|overlay| self.within(hit, overlay)))
+                    .filter(|_| popup.is_none_or(|popup| self.within(hit, popup)))
                     .or(focus.view)
             })
     }

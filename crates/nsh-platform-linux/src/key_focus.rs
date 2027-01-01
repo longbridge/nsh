@@ -3167,11 +3167,11 @@ mod tests {
     }
 
     /// A press on no stop leaves a field editing, and one on a stop takes the
-    /// focus from it. A field in an overlay stops editing when the press is
-    /// beside the overlay, which usually closes with it.
+    /// focus from it. A field in a popup stops editing when the press is
+    /// beside the popup, which usually closes with it.
     #[test]
     #[cfg(feature = "dev")]
-    fn a_press_ends_the_editing_of_a_field_only_on_a_stop_or_beside_its_overlay() {
+    fn a_press_ends_the_editing_of_a_field_only_on_a_stop_or_beside_its_popup() {
         use crate::input::{Simulated, simulate};
         run(|| {
             let surface = surface();
@@ -3244,7 +3244,18 @@ mod tests {
             click(10.0, 180.0);
             assert!(editing(&inner), "a press in the overlay ended the editing");
             click(150.0, 90.0);
-            assert!(!editing(&inner), "a press beside the overlay");
+            assert!(editing(&inner), "a press beside a `fixed` view");
+            props(&surface, 5, |props| {
+                props.overlay_anchor = Some(nsh_core::overlay::PlacedAnchor {
+                    bounds: frame(0.0, 40.0, 100.0, 30.0),
+                    node: None,
+                    placement: Default::default(),
+                });
+            });
+            click(10.0, 180.0);
+            assert!(editing(&inner), "a press in the popup ended the editing");
+            click(150.0, 90.0);
+            assert!(!editing(&inner), "a press beside the popup");
             window.destroy();
         });
     }

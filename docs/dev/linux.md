@@ -267,7 +267,7 @@ bubble back up. What NSH adds:
   key-down, once per press: their auto-repeats in the same window are consumed until the release, even when the
   press moved the focus. A press gives the focus to the stop it is on, as GTK's buttons, scales and lists take it
   (`focus-on-click`); one on blank space, a plain text or a disabled control leaves it on the view or field that has it,
-  as a `GtkWindow` does, unless the field is in an overlay and the press beside it (`beside_popup_of`); one on a text to
+  as a `GtkWindow` does, unless the field is in a popup and the press beside it (`beside_popup_of`); one on a text to
   select takes it from a view, as a selectable `GtkLabel` does, but not from a field. A control that may act on selected
   text (`keeps_selection`) takes no focus while the window has a selection, which would end with it.
 
