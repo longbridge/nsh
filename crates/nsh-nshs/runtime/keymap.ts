@@ -16,7 +16,7 @@ import {
   scopeTo,
   unbind,
 } from "native:nsh-keymap";
-import { Owner, currentOwner, undoWithOwner } from "nsh-reactive";
+import { currentOwner, undoWithOwner } from "nsh-reactive";
 import { setRootHandler } from "nsh:rt";
 import { currentWindowNode, focusWindow, whenFirstWindowOpens } from "nsh:windows";
 // The declarations' types (the module imports `nsh:impl`, which imports
@@ -48,8 +48,10 @@ class ActionHandler {
 }
 
 const bindings: Map<number, Binding> = new Map<number, Binding>();
-/** The owners that made a binding, by the numbers the host knows them by. */
-const makers: WeakMap<Owner, number> = new WeakMap<Owner, number>();
+/** The owners that made a binding, by the numbers the host knows them by (as
+ * strings: nshs compiles `WeakMap` again for each kind of value, at every
+ * start, and the runtime already has one of strings). */
+const makers: WeakMap<object, string> = new WeakMap<object, string>();
 let lastMaker = 0;
 /** Oldest first. */
 let actionHandlers: ActionHandler[] = [];
@@ -92,9 +94,9 @@ function onKeyCommand(id: number): void {
 function maker(): number {
   const owner = currentOwner();
   const known = owner !== null ? makers.get(owner) : undefined;
-  if (known !== undefined) return known;
+  if (known !== undefined) return Number(known);
   lastMaker += 1;
-  if (owner !== null) makers.set(owner, lastMaker);
+  if (owner !== null) makers.set(owner, String(lastMaker));
   return lastMaker;
 }
 
