@@ -13,6 +13,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+dunce.workspace = true
 log.workspace = true
 # `declarations`: the UI sets' modules are named after them (ui_sets.rs);
 # `svg`: the sizes of imported SVGs (assets.rs).

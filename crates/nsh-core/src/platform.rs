@@ -2264,6 +2264,12 @@ pub enum HttpBody {
     /// [`HttpBody::as_bytes`] reads both kinds.
     #[doc(hidden)]
     Shared(crate::ImageData),
+    /// All of it, some of it still in a file. A network stack reads it a part
+    /// at a time as it sends it, off the caller's thread, with the length
+    /// ([`Pieces::len`](crate::pieces::Pieces::len)) as its `Content-Length`;
+    /// a read that fails fails the request. Internal.
+    #[doc(hidden)]
+    Pieces(crate::pieces::Pieces),
     /// Produced while the request is sent (a `ReadableStream`), in chunks
     /// the stack asks for one at a time ([`FetchEvent::BodyWanted`]); sent
     /// with chunked transfer encoding.
@@ -2277,17 +2283,31 @@ impl HttpBody {
             HttpBody::Empty => true,
             HttpBody::Bytes(b) => b.is_empty(),
             HttpBody::Shared(b) => b.is_empty(),
+            HttpBody::Pieces(p) => p.is_empty(),
             HttpBody::Stream => false,
         }
     }
 
-    /// The bytes known up front: `None` without a body, or for a streamed one.
+    /// Itself with all its bytes in memory, for a stack that takes them no
+    /// other way: [`HttpBody::Pieces`] are read, on this thread.
+    #[doc(hidden)]
+    pub fn in_memory(self) -> std::io::Result<HttpBody> {
+        let HttpBody::Pieces(pieces) = self else {
+            return Ok(self);
+        };
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut pieces.reader(), &mut bytes)?;
+        Ok(HttpBody::Bytes(bytes))
+    }
+
+    /// The bytes known up front: `None` without a body, or for one that is
+    /// streamed or not all in memory.
     #[doc(hidden)]
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             HttpBody::Bytes(b) => Some(b),
             HttpBody::Shared(b) => Some(b),
-            HttpBody::Empty | HttpBody::Stream => None,
+            HttpBody::Empty | HttpBody::Pieces(_) | HttpBody::Stream => None,
         }
     }
 }
@@ -2494,6 +2514,11 @@ pub enum FetchOp {
     /// keeps, and keep none it answers with (`credentials: "omit"`).
     #[doc(hidden)]
     StartWithoutCookies(HttpRequest),
+    /// No request: read these bytes, off the engine's thread and all at once,
+    /// and report them as a response's body, without a head. A failure's
+    /// message begins with its `error.code` and a space.
+    #[doc(hidden)]
+    Read(crate::pieces::Pieces),
     /// The next chunk of a streamed body (after [`FetchEvent::BodyWanted`]).
     Send(Vec<u8>),
     /// A streamed body is complete.
