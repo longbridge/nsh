@@ -141,9 +141,10 @@ impl AssetBase {
         let Ok(file) = crate::access::canonicalize(file) else {
             return false;
         };
-        self.directories()
-            .iter()
-            .any(|dir| crate::access::canonicalize(dir).is_ok_and(|dir| file.starts_with(dir)))
+        self.directories().iter().any(|dir| {
+            crate::access::canonicalize(dir)
+                .is_ok_and(|dir| crate::access::below(&file, &dir).is_some())
+        })
     }
 
     /// Resolves an `asset:/…` URI to an existing file on disk inside one of

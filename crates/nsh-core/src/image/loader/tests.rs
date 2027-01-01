@@ -724,6 +724,43 @@ fn an_asset_s_query_and_fragment_name_the_same_file() {
 }
 
 #[test]
+fn a_bundled_file_is_found_whatever_the_length_of_its_path() {
+    use crate::runtime::fs::tests::{link_folder, path_of_length};
+
+    let root = TempDir::new("asset-long");
+    let app = root.0.join("app");
+    // Its name starts as the other's does.
+    let outside = root.0.join("app-2");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let link = app.join("link");
+    link_folder(&outside, &link);
+    let base = AssetBase::Directory(app.clone());
+    let uri = |rest: &Path| format!("asset:/{}", rest.to_str().unwrap().replace('\\', "/"));
+    for length in [200, 259, 260, 320] {
+        for folder in [&app, &outside] {
+            let file = path_of_length(folder, length);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"image").unwrap();
+        }
+        let file = path_of_length(&app, length);
+        let found = base.asset_file(&uri(file.strip_prefix(&app).unwrap()));
+        assert!(found.is_some_and(|found| found.is_file()), "{length}");
+        let outside_file = path_of_length(&outside, length);
+        let rest = outside_file.strip_prefix(&outside).unwrap();
+        assert_eq!(base.asset_file(&uri(&Path::new("link").join(rest))), None);
+        assert_eq!(
+            base.asset_file(&uri(&Path::new("../app-2").join(rest))),
+            None
+        );
+        assert!(!base.confines(&outside_file));
+    }
+    std::fs::remove_dir(&link)
+        .or_else(|_| std::fs::remove_file(&link))
+        .unwrap();
+}
+
+#[test]
 fn asset_file_resolves_confined_files_and_rejects_everything_else() {
     let root = TempDir::new("asset-file");
     let app = root.0.join("app");

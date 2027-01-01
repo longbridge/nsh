@@ -626,6 +626,21 @@ pub(crate) fn inside(path: &Path, root: &Path) -> Option<PathBuf> {
     Some(rest.collect())
 }
 
+/// [`Path::strip_prefix`] for resolved paths: [`canonicalize`] leaves a long
+/// path its Windows verbatim prefix, which a short `root` of it is without.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn below<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    let mut rest = path.components();
+    for part in root.components() {
+        let next = rest.next()?;
+        let prefixes = matches!((next, part), (Component::Prefix(_), Component::Prefix(_)));
+        if next != part && !(prefixes && same_component(next, part)) {
+            return None;
+        }
+    }
+    Some(rest.as_path())
+}
+
 /// The rest of `path` in root `(expanded, canonical)`: under either form
 /// (`/var/…` and `/private/var/…` on macOS).
 #[cfg(not(target_arch = "wasm32"))]
@@ -2751,7 +2766,7 @@ impl Access {
                 paths
                     .resolve_root(&root, data_dir)
                     .and_then(|r| resolved_path(&r))
-                    .is_ok_and(|root| resolved.starts_with(root))
+                    .is_ok_and(|root| below(&resolved, &root).is_some())
             })
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -3427,6 +3442,32 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn below_reads_a_verbatim_prefix_as_the_plain_one_alone() {
+        let below = |path, root| super::below(Path::new(path), Path::new(root));
+        let rest = Some(Path::new(r"docs\a"));
+        for (path, root) in [
+            (r"C:\app\docs\a", r"C:\app"),
+            (r"\\?\C:\app\docs\a", r"C:\app"),
+            (r"C:\app\docs\a", r"\\?\C:\app"),
+            (r"\\?\UNC\server\share\app\docs\a", r"\\server\share\app"),
+        ] {
+            assert_eq!(below(path, root), rest, "{path} {root}");
+        }
+        for (path, root) in [
+            (r"\\?\D:\app\docs\a", r"C:\app"),
+            (r"\\?\C:\app-2\docs\a", r"C:\app"),
+            (r"\\?\C:\App\docs\a", r"C:\app"),
+            (r"\\?\C:\", r"C:\app"),
+            (r"\\?\UNC\server\other\app\docs\a", r"\\server\share\app"),
+            (r"\\?\UNC\C:\app\docs\a", r"C:\app"),
+            (r"\\.\C:\app\docs\a", r"C:\app"),
+        ] {
+            assert_eq!(below(path, root), None, "{path} {root}");
+        }
+    }
+
     #[test]
     fn verbatim_windows_paths_compare_in_their_plain_form() {
         use super::without_verbatim_prefix as plain;
@@ -3650,6 +3691,70 @@ mod tests {
             assert!(super::valid_command("/bin/sh"));
             assert!(super::absolute(Path::new("/Applications")));
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_file_is_authorized_whatever_the_length_of_its_path() {
+        use crate::runtime::fs::tests::{link_folder, path_of_length};
+
+        let temp = std::env::temp_dir().join(format!("nsh-access-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data = temp.join("data");
+        std::fs::create_dir_all(data.join("updates")).unwrap();
+        // Its name starts as the root's does.
+        std::fs::create_dir_all(temp.join("data-2")).unwrap();
+        let data = canonicalize(&data).unwrap();
+        let outside = canonicalize(&temp.join("data-2")).unwrap();
+        let link = data.join("link");
+        link_folder(&outside, &link);
+        let granted = caps(r#"{"fs":{"read":["${dataDir}"],"write":["${dataDir}"]}}"#);
+        for host in [None, Some(granted.clone())] {
+            let access = Access {
+                declared: granted.clone(),
+                granted: host,
+            };
+            for length in [200, 259, 260, 320, 420] {
+                // 420: the root is long too, with what is in it.
+                let (root, file) = if length == 420 {
+                    let root = path_of_length(&data, 280);
+                    (root.clone(), path_of_length(&root, length))
+                } else {
+                    (data.clone(), path_of_length(&data, length))
+                };
+                let secret = path_of_length(&outside, length.min(320));
+                let linked = link.join(secret.strip_prefix(&outside).unwrap());
+                let updates = path_of_length(&root.join("updates"), length);
+                // Missing, as what a write makes, and there.
+                for there in [false, true] {
+                    if there {
+                        for file in [&file, &secret, &updates] {
+                            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                            std::fs::write(file, "a").unwrap();
+                        }
+                    }
+                    for write in [false, true] {
+                        let authorize = |path: &Path| access.authorize_file(path, &root, write);
+                        authorize(&file)
+                            .unwrap_or_else(|error| panic!("{length} {there} {write}: {error}"));
+                        assert_eq!(authorize(&updates).is_ok(), !write, "{length} {there}");
+                        for path in [&secret, &linked] {
+                            assert!(authorize(path).is_err(), "{length} {there} {write}");
+                        }
+                    }
+                }
+                std::fs::remove_file(&file).unwrap();
+                std::fs::remove_file(&secret).unwrap();
+                std::fs::remove_dir_all(updates.parent().unwrap()).unwrap();
+                let _ = std::fs::remove_dir_all(file.parent().unwrap());
+                let _ = std::fs::remove_dir_all(secret.parent().unwrap());
+                let _ = std::fs::remove_dir_all(data.join("f".repeat(40)));
+            }
+        }
+        std::fs::remove_dir(&link)
+            .or_else(|_| std::fs::remove_file(&link))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]

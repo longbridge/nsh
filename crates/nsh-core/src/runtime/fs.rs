@@ -1102,12 +1102,21 @@ fn user_save_file(sys: &System, requested: &Path) -> Option<(PathBuf, PathBuf)> 
         return None;
     }
     let requested = lexical(requested);
+    // Resolved once it is there, a long path has a prefix that `real`, whose
+    // parent alone was resolved, may be without.
+    let verbatim =
+        cfg!(windows) && (requested.as_os_str().as_encoded_bytes()).starts_with(br"\\?\");
+    let same = |real: &Path| {
+        verbatim
+            && crate::access::below(&requested, real)
+                .is_some_and(|rest| rest.as_os_str().is_empty())
+    };
     let files = sys.locals.get::<UserSaveFiles>();
     let files = files.0.borrow();
     let (_, real) = files
         .iter()
         .rev()
-        .find(|(given, real)| *given == requested || *real == requested)?;
+        .find(|(given, real)| *given == requested || *real == requested || same(real))?;
     Some((
         real.parent()?.to_path_buf(),
         PathBuf::from(real.file_name()?),
@@ -1125,10 +1134,8 @@ fn user_folder(sys: &System, requested: &Path) -> Option<(PathBuf, PathBuf)> {
     let folders = sys.locals.get::<UserFolders>();
     let folders = folders.0.borrow();
     folders.iter().rev().find_map(|(given, real)| {
-        let rest = requested
-            .strip_prefix(given)
-            .or_else(|_| requested.strip_prefix(real))
-            .ok()?;
+        let rest = crate::access::below(&requested, given)
+            .or_else(|| crate::access::below(&requested, real))?;
         Some((real.clone(), rest.to_path_buf()))
     })
 }
@@ -2883,6 +2890,132 @@ pub(crate) mod tests {
         super::grant(sys, path.to_str().unwrap(), true)?
             .mkdir(recursive, None)
             .await
+    }
+
+    /// A path below `root`, in a folder, of `length` characters. From 260 on
+    /// Windows resolves it to another form than a shorter one.
+    pub(crate) fn path_of_length(root: &std::path::Path, length: usize) -> std::path::PathBuf {
+        let folder = root.join("f".repeat(40));
+        let name = length - folder.as_os_str().len() - 1;
+        let path = folder.join("n".repeat(name));
+        assert_eq!(path.as_os_str().len(), length);
+        path
+    }
+
+    /// Makes `link` lead to the folder `target`.
+    pub(crate) fn link_folder(target: &std::path::Path, link: &std::path::Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        // A junction, which needs no rights.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link, target])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn files_are_granted_whatever_the_length_of_their_path() {
+        let temp = std::env::temp_dir().join(format!("nsh-fs-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let (root, outside) = (temp.join("root"), temp.join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let root = crate::access::canonicalize(&root).unwrap();
+        let outside = crate::access::canonicalize(&outside).unwrap();
+        let link = root.join("link");
+        link_folder(&outside, &link);
+        let declared = writable_system(&root);
+        // Nothing declared: the folder is the user's choice.
+        let picked = writable_system(&root.join("none"));
+        super::grant_picked_paths(&picked.locals, std::slice::from_ref(&root));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let denied = |error: crate::element::JsError, path: &std::path::Path| {
+            let code = error.code();
+            assert_eq!(
+                code,
+                Some("ERR_ACCESS_DENIED"),
+                "{}: {error:?}",
+                path.display()
+            );
+        };
+        for length in [200, 259, 260, 320] {
+            let path = path_of_length(&root, length);
+            let text = path.to_str().unwrap();
+            let of = |path: &std::path::Path| {
+                super::grant(&declared, path.to_str().unwrap(), true).unwrap()
+            };
+            let done = |what: &str, done: Result<(), crate::element::JsError>| {
+                done.unwrap_or_else(|error| panic!("{length}: {what}: {error:?}"))
+            };
+            done(
+                "mkdir",
+                runtime.block_on(of(path.parent().unwrap()).mkdir(true, None)),
+            );
+            done("write", runtime.block_on(of(&path).write(b"a".to_vec())));
+            let other = path.with_file_name("other");
+            done("rename", runtime.block_on(of(&path).rename(of(&other))));
+            done("rename", runtime.block_on(of(&other).rename(of(&path))));
+            // As the system resolves it, too: what an event or a dialog gives.
+            let real = std::fs::canonicalize(&path).unwrap();
+            for sys in [&declared, &picked] {
+                for path in [text, real.to_str().unwrap()] {
+                    let grant = || {
+                        super::grant(sys, path, false)
+                            .unwrap_or_else(|error| panic!("{length}: {path}: {error:?}"))
+                    };
+                    assert!(runtime.block_on(grant().exists()).unwrap(), "{length}");
+                    assert!(
+                        runtime.block_on(grant().stat(false)).unwrap().file,
+                        "{length}"
+                    );
+                    runtime
+                        .block_on(grant().read(sys, false))
+                        .unwrap_or_else(|error| panic!("{length}: {error:?}"));
+                    super::readable_file(sys, path)
+                        .unwrap_or_else(|error| panic!("{length}: {error:?}"));
+                }
+                let folder = super::grant(sys, path.parent().unwrap().to_str().unwrap(), false);
+                let listed = runtime
+                    .block_on(folder.unwrap().entries(&sys.quotas, false))
+                    .unwrap_or_else(|error| panic!("{length}: {error:?}"));
+                assert!(matches!(&listed.value, super::Entries::Names(names) if names.len() == 1));
+
+                // Beside the root, and through a link that leads there.
+                let secret = path_of_length(&outside, length);
+                std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+                std::fs::write(&secret, "secret").unwrap();
+                let real = std::fs::canonicalize(&secret).unwrap();
+                for path in [&secret, &real] {
+                    denied(
+                        super::grant(sys, path.to_str().unwrap(), false)
+                            .err()
+                            .unwrap(),
+                        path,
+                    );
+                }
+                let linked = link.join(secret.strip_prefix(&outside).unwrap());
+                let error = super::readable_file(sys, linked.to_str().unwrap()).unwrap_err();
+                denied(error, &linked);
+                let grant = super::grant(sys, linked.to_str().unwrap(), false).unwrap();
+                assert!(
+                    runtime.block_on(grant.read(sys, false)).is_err(),
+                    "{length}"
+                );
+            }
+            done("unlink", runtime.block_on(of(&path).unlink()));
+        }
+        std::fs::remove_dir(&link)
+            .or_else(|_| std::fs::remove_file(&link))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     /// By the names a disk may take for it, there or not yet; a directory above

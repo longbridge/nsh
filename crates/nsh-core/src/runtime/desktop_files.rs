@@ -416,9 +416,10 @@ impl SaveFileOptions {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     /// Nor a directory that holds them; what is beside them goes to the trash.
+    #[cfg(unix)]
     #[test]
     fn installed_updates_are_not_trashed() {
         let temp = std::env::temp_dir().join(format!("nsh-trash-updates-{}", std::process::id()));
@@ -435,6 +436,56 @@ mod tests {
             assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{name}");
         }
         assert!(removable("data/mine").is_ok());
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn a_file_in_a_picked_folder_is_opened_whatever_the_length_of_its_path() {
+        use crate::runtime::fs::{grant_picked_paths, grant_save_path, tests};
+
+        let temp = std::env::temp_dir().join(format!("nsh-open-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let (root, outside) = (temp.join("root"), temp.join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let root = crate::access::canonicalize(&root).unwrap();
+        let outside = crate::access::canonicalize(&outside).unwrap();
+        let link = root.join("link");
+        tests::link_folder(&outside, &link);
+        let declared = tests::writable_system(&root);
+        let picked = tests::writable_system(&root.join("none"));
+        grant_picked_paths(&picked.locals, std::slice::from_ref(&root));
+        for length in [200, 259, 260, 320] {
+            for folder in [&root, &outside] {
+                let path = tests::path_of_length(folder, length);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, "a").unwrap();
+            }
+            let path = tests::path_of_length(&root, length);
+            let secret = tests::path_of_length(&outside, length);
+            let linked = link.join(secret.strip_prefix(&outside).unwrap());
+            for sys in [&declared, &picked] {
+                super::readable(sys, path.to_str().unwrap())
+                    .unwrap_or_else(|error| panic!("{length}: {error:?}"));
+                for path in [&secret, &linked] {
+                    let error = super::readable(sys, path.to_str().unwrap()).unwrap_err();
+                    assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{length}");
+                }
+            }
+            // The one file the user chose in the save dialog.
+            let saved = tests::writable_system(&root.join("none"));
+            grant_save_path(&saved.locals, &path);
+            super::readable(&saved, path.to_str().unwrap())
+                .unwrap_or_else(|error| panic!("{length}: saved: {error:?}"));
+            let beside = path.with_file_name("beside");
+            std::fs::write(&beside, "a").unwrap();
+            assert!(super::readable(&saved, beside.to_str().unwrap()).is_err());
+            super::removable(&declared, path.to_str().unwrap())
+                .unwrap_or_else(|error| panic!("{length}: {error:?}"));
+        }
+        std::fs::remove_dir(&link)
+            .or_else(|_| std::fs::remove_file(&link))
+            .unwrap();
         let _ = std::fs::remove_dir_all(&temp);
     }
 }
