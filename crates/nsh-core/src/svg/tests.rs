@@ -4388,3 +4388,26 @@ fn svg_safety_context_paints_by_rules_for_tags_are_counted() {
     let rule = "marker path{fill:context-stroke}";
     assert_eq!(counted(rule, ""), Err(Error::TooManyNodes));
 }
+
+/// Each element that is compared with the rules goes through all names of these, of which one
+/// value may have millions.
+#[test]
+fn svg_safety_context_paints_and_many_names_are_not_compared_for_each_element() {
+    let ran = |names: usize| {
+        let hatch = "<path d='M0 0h9'/>".repeat(500);
+        let filters = "url(#f)".repeat(names);
+        let others = "<path id='a'/><path id='b'/><path id='c'/>";
+        let lines = "<path d='M1 1h9' stroke='red'/>".repeat(3000);
+        let doc = format!(
+            "<svg xmlns='{SVG_NS}' width='32' height='32'><style>b{{filter:{filters}}}a{{marker-end:url(#m);fill:url(#p)}}</style><pattern id='p' width='9' height='9' patternUnits='userSpaceOnUse'>{hatch}</pattern><filter id='f'><feFlood/></filter><marker id='m'><path d='M0 0h1' fill='context-fill'/></marker>{others}{lines}</svg>"
+        );
+        guarded(doc.as_bytes(), |checked, _| {
+            let before = exact::RUNS.get();
+            let result = check_text(&checked.doc, checked.css.as_ref(), checked.nesting.context);
+            Ok((result, exact::RUNS.get() - before))
+        })
+        .unwrap()
+    };
+    assert_eq!(ran(1000), (Ok(false), 0));
+    assert_eq!(ran(100_000), (Ok(false), 1));
+}

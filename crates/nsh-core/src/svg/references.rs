@@ -1139,6 +1139,8 @@ impl<'a, 'input> References<'a, 'input> {
                 );
                 let is_one = names.next().is_none();
                 if last.0 != Some(asked) || !is_one {
+                    // One value may name millions of filters, which are all gone through.
+                    within.left = within.left.checked_sub(rules.names.len() / 8)?;
                     within.clear();
                     for around in node.ancestors().skip(1) {
                         within.add(around, Place::Around)?;
