@@ -67,6 +67,8 @@ mod glass_overlays;
 #[cfg(all(target_os = "macos", feature = "shader"))]
 mod gpu_view;
 #[cfg(target_os = "macos")]
+mod host_exit;
+#[cfg(target_os = "macos")]
 mod hover_cursor;
 #[cfg(target_os = "macos")]
 mod image_drop_shadow;
@@ -138,6 +140,8 @@ mod modal_focus;
 mod momentum_bounce;
 #[cfg(target_os = "macos")]
 mod mount;
+#[cfg(target_os = "macos")]
+mod mouse_down;
 #[cfg(target_os = "macos")]
 mod multi_view;
 #[cfg(target_os = "macos")]
@@ -355,6 +359,10 @@ fn main() {
             } else if std::env::var_os("NSH_QUIT_ANSWER_CHECK_ONLY").is_some() {
                 #[cfg(feature = "updater")]
                 quit_answer::run();
+            } else if std::env::var_os("NSH_HOST_EXIT_CASE").is_some() {
+                host_exit::run_case();
+            } else if std::env::var_os("NSH_HOST_EXIT_CHECK_ONLY").is_some() {
+                host_exit::run();
             } else if std::env::var_os("NSH_QUIT_CHECK_CASE").is_some() {
                 quit_requests::run_case();
             } else if std::env::var_os("NSH_QUIT_CHECK_ONLY").is_some() {
@@ -487,6 +495,8 @@ fn main() {
                 inserted_text::run();
             } else if std::env::var_os("NSH_INPUT_PRESS_CHECK_ONLY").is_some() {
                 input_press::run();
+            } else if std::env::var_os("NSH_MOUSE_DOWN_CHECK_ONLY").is_some() {
+                mouse_down::run();
             } else if std::env::var_os("NSH_SCROLL_THUMB_PRESS_CHECK_ONLY").is_some() {
                 scroll_thumb_press::run();
             } else if std::env::var_os("NSH_SCROLL_THUMB_CURSOR_CHECK_ONLY").is_some() {
@@ -704,6 +714,7 @@ fn main() {
                 #[cfg(feature = "updater")]
                 quit_answer::run();
                 quit_requests::run();
+                host_exit::run();
                 app_appearance::run();
                 #[cfg(feature = "js")]
                 implicit_quit::run();
@@ -788,6 +799,7 @@ fn main() {
                 input_smoothing::run();
                 input_spelling::run();
                 input_press::run();
+                mouse_down::run();
                 scroll_thumb_press::run();
                 scroll_thumb_cursor::run();
                 scrollbar_pinning::run();
