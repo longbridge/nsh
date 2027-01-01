@@ -160,6 +160,10 @@ struct LongRow {
 /// pay 0 heap bytes during wrapping and editing.
 const CJK_ROW_CACHE_CAP: usize = 1024;
 
+/// Maximum total `(u16, f32)` delta entries across all cached rows (~128 KB),
+/// bounding peak memory even when every cached row is 64 KB of CJK marks.
+const CJK_ROW_CACHE_MAX_DELTAS: usize = 16_384;
+
 /// Sparse per-row contextual CJK width adjustments `(rel_byte_offset, delta)`
 /// for units starting before `upto`, where the row is `x` wide: a query walks
 /// no further than it asks, and a later query further right walks again.
@@ -174,12 +178,40 @@ struct RowCjkDeltas {
 type RowHit = Result<usize, Option<usize>>;
 
 /// Small on-demand cache of per-row contextual CJK width deltas
-/// `(rel_byte_offset, delta)` populated on first `offset_at` / `x_in_row`
-/// query for a row with `cjk_punct != Some(false)`. Empty (0 heap bytes) until
-/// queried, and cleared whenever rows, fonts, or wrap width change.
+/// `(rel_byte_offset, delta)` populated on first `offset_at` query for a row
+/// needing CJK spacing. Empty (0 heap bytes) until queried, and cleared
+/// whenever rows, fonts, or wrap width change.
 #[derive(Default)]
 struct CjkRowCache {
     entries: FxHashMap<usize, RowCjkDeltas>,
+    total_deltas: usize,
+}
+
+impl CjkRowCache {
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_deltas = 0;
+    }
+
+    #[inline]
+    fn insert(&mut self, row: usize, deltas: RowCjkDeltas) {
+        let new_len = deltas.deltas.len();
+        let existing_len = self.entries.get(&row).map_or(0, |e| e.deltas.len());
+        let replacing = existing_len > 0 || self.entries.contains_key(&row);
+        if (!replacing && self.entries.len() >= CJK_ROW_CACHE_CAP)
+            || self.total_deltas.saturating_sub(existing_len) + new_len > CJK_ROW_CACHE_MAX_DELTAS
+        {
+            self.clear();
+            if new_len > CJK_ROW_CACHE_MAX_DELTAS {
+                return;
+            }
+        } else {
+            self.total_deltas = self.total_deltas.saturating_sub(existing_len);
+        }
+        self.total_deltas += new_len;
+        self.entries.insert(row, deltas);
+    }
 }
 
 /// The text laid out in display rows.
@@ -280,7 +312,7 @@ impl DisplayMap {
     pub(crate) fn set_measure(&mut self, measure: Rc<dyn Fn(&str) -> Points>) {
         let tab_size = self.fonts.base.tab_size;
         self.fonts.base = Metrics::new(measure, tab_size);
-        self.cjk_row_cache.get_mut().entries.clear();
+        self.cjk_row_cache.get_mut().clear();
         self.dirty = true;
     }
 
@@ -294,7 +326,7 @@ impl DisplayMap {
             } = &face.metrics;
             face.metrics = Metrics::new(measure.clone(), *tab_size);
         }
-        self.cjk_row_cache.get_mut().entries.clear();
+        self.cjk_row_cache.get_mut().clear();
         self.dirty = true;
     }
 
@@ -680,7 +712,7 @@ impl DisplayMap {
         laid.widths.shrink_to_fit();
         self.rows = laid.rows;
         *self.widths.get_mut() = laid.widths;
-        self.cjk_row_cache.get_mut().entries.clear();
+        self.cjk_row_cache.get_mut().clear();
         self.line_rows = laid.line_rows;
         self.widest.set(None);
         self.long_row.get_mut().starts.clear();
@@ -842,11 +874,7 @@ impl DisplayMap {
 
     #[inline]
     fn insert_cjk_row_cache(&self, row: usize, deltas: RowCjkDeltas) {
-        let mut cache = self.cjk_row_cache.borrow_mut();
-        if cache.entries.len() >= CJK_ROW_CACHE_CAP {
-            cache.entries.clear();
-        }
-        cache.entries.insert(row, deltas);
+        self.cjk_row_cache.borrow_mut().insert(row, deltas);
     }
 
     /// Wraps a very long line again around an edit in it (`changes`): the
@@ -954,7 +982,7 @@ impl DisplayMap {
         new_widths: Vec<f32>,
     ) {
         self.long_row.get_mut().starts.clear();
-        self.cjk_row_cache.get_mut().entries.clear();
+        self.cjk_row_cache.get_mut().clear();
         let new_rows = new_widths.len();
         let prev_widest = self.widest.get();
         let old_eager = old_rows <= EAGER_ROWS;
@@ -1510,29 +1538,20 @@ impl DisplayMap {
             }
             Err(last)
         }
-        let hit = if row.cjk_punct == Some(false) {
-            hit_in_row(
-                &self.fonts,
-                &text,
-                row.range.start,
-                include_end,
-                target,
-                self.cells,
-                self.fonts.from(row.range.start),
-            )
-        } else if let Some(hit) = self.cached_cjk_hit(index, &drawn, &text, row.range.start, target)
-        {
-            hit
-        } else if self.fonts.needs_cjk_spacing(row.cjk_punct, &text) {
-            hit_in_row(
-                &self.fonts,
-                &text,
-                row.range.start,
-                include_end,
-                target,
-                self.cells,
-                CjkFaced::new(&self.fonts, row.range.start, &text),
-            )
+        let hit = if self.fonts.needs_cjk_spacing(row.cjk_punct, &text) {
+            if let Some(hit) = self.cached_cjk_hit(index, &drawn, &text, row.range.start, target) {
+                hit
+            } else {
+                hit_in_row(
+                    &self.fonts,
+                    &text,
+                    row.range.start,
+                    include_end,
+                    target,
+                    self.cells,
+                    CjkFaced::new(&self.fonts, row.range.start, &text),
+                )
+            }
         } else {
             hit_in_row(
                 &self.fonts,
@@ -2428,7 +2447,8 @@ fn wrap<const ASCII: bool, const CJK: bool>(
                 } else {
                     cf.base = start + end;
                     cf.text = &text[end..];
-                    cf.adjusted = prev_adjusted;
+                    cf.quote_run_cjk = None;
+                    cf.adjusted = prev_adjusted && has_cjk_punctuation(moved);
                     if moved.contains('\t') {
                         moved_width(fonts, start + end, moved)
                     } else {
@@ -3136,6 +3156,9 @@ struct CjkTable {
     /// `Metrics::width` (never true in production `controller::text_width`,
     /// only in synthetic test measurers where single-char probes differ).
     isolated_differs: Cell<bool>,
+    /// Cached width of `"中".repeat(65)` used by [`Metrics::measure_cjk_repeated`]
+    /// so cold mark/pair warmup shapes the separator string only once per font.
+    sep_65_width: Cell<f32>,
 }
 
 impl CjkTable {
@@ -3147,6 +3170,7 @@ impl CjkTable {
             pair_cache: std::array::from_fn(|_| Cell::new(0)),
             pairs: RefCell::default(),
             isolated_differs: Cell::new(false),
+            sep_65_width: Cell::new(f32::NAN),
         })
     }
 }
@@ -3220,8 +3244,13 @@ impl Metrics {
             separated.push_str(text);
         }
         separated.push('中');
-        let separators = "中".repeat(COPIES + 1);
-        (((self.measure)(&separated).0 - (self.measure)(&separators).0) / COPIES as f32).max(0.0)
+        let table = self.cjk_table();
+        let mut sep_w = table.sep_65_width.get();
+        if sep_w.is_nan() {
+            sep_w = (self.measure)(&"中".repeat(COPIES + 1)).0;
+            table.sep_65_width.set(sep_w);
+        }
+        (((self.measure)(&separated).0 - sep_w) / COPIES as f32).max(0.0)
     }
 
     #[inline]
@@ -6778,5 +6807,88 @@ mod tests {
             assert!(m.row_count() >= 2, "{line:?} should wrap at {wrap_w}");
             verify_matches_engine(&m, &b);
         }
+    }
+
+    #[test]
+    fn cjk_quote_run_cache_resets_across_wrapped_rows() {
+        let chws_measure: Rc<dyn Fn(&str) -> Points> = Rc::new(|s: &str| {
+            let chars: Vec<char> = s.chars().collect();
+            let n = chars.len();
+            let is_quote = |c: char| matches!(c, '‘' | '’' | '“' | '”');
+            if n == 1 && is_quote(chars[0]) {
+                return px(5.0);
+            }
+            let mut w = 0.0f32;
+            for i in 0..n {
+                let c = chars[i];
+                if c.is_ascii() {
+                    w += 8.0;
+                } else if is_quote(c) {
+                    let prev_cjk = i > 0 && !chars[i - 1].is_ascii();
+                    let next_cjk = i + 1 < n && !chars[i + 1].is_ascii();
+                    w += if prev_cjk || next_cjk { 13.0 } else { 5.0 };
+                } else {
+                    w += 13.0;
+                }
+            }
+            px(w)
+        });
+        let buf = Buffer::new("a“hello” bbb“你好”");
+        let mut map = DisplayMap::new(chws_measure, 4);
+        map.set_wrap_width(Some(px(88.0)));
+        map.rebuild(&buf);
+        assert_eq!(map.row_count(), 2);
+        map.assert_widths_measured(&buf);
+    }
+
+    #[test]
+    fn unwrapped_ascii_never_probes_cjk_chws() {
+        let calls = Rc::new(Cell::new(0usize));
+        let calls_c = calls.clone();
+        let measure: Rc<dyn Fn(&str) -> Points> = Rc::new(move |s: &str| {
+            if !s.is_ascii() {
+                calls_c.set(calls_c.get() + 1);
+            }
+            px(s.chars().count() as f32 * 8.0)
+        });
+        let buf = Buffer::new("hello world\nfoo bar");
+        let mut map = DisplayMap::new(measure, 4);
+        map.rebuild(&buf);
+        let _ = map.x_in(&buf, 0, 5);
+        let _ = map.offset_at(&buf, 0, px(20.0));
+        assert_eq!(calls.get(), 0);
+        assert!(map.fonts.base.cjk_chws.get().is_none());
+        assert!(map.fonts.base.cjk.get().is_none());
+        assert!(map.cjk_row_cache.borrow().entries.is_empty());
+    }
+
+    #[test]
+    fn measure_cjk_repeated_caches_65_copy_separator() {
+        let sep65 = "中".repeat(65);
+        let sep65_calls = Rc::new(Cell::new(0usize));
+        let sep65_calls_c = sep65_calls.clone();
+        let measure: Rc<dyn Fn(&str) -> Points> = Rc::new(move |s: &str| {
+            if s == sep65 {
+                sep65_calls_c.set(sep65_calls_c.get() + 1);
+            }
+            let mut w = 0.0f32;
+            let chars: Vec<char> = s.chars().collect();
+            for (i, &c) in chars.iter().enumerate() {
+                if c.is_ascii() {
+                    w += 8.0;
+                } else if is_cjk_punctuation(c) {
+                    let next = i + 1 < chars.len() && is_cjk_punctuation(chars[i + 1]);
+                    w += if i + 1 == chars.len() || next { 6.5 } else { 13.0 };
+                } else {
+                    w += 13.0;
+                }
+            }
+            px(w)
+        });
+        let buf = Buffer::new("测试，。！？：；");
+        let mut map = DisplayMap::new(measure, 4);
+        map.rebuild(&buf);
+        let _ = map.x_in(&buf, 0, buf.len());
+        assert_eq!(sep65_calls.get(), 1);
     }
 }
