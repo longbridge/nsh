@@ -5495,7 +5495,7 @@ fn place_after(indexed: bool, rows: &[u32], from: f32, change: RowsChange) -> f3
             .flex_1();
             view()
                 .flex_1()
-                .on_press(move || rows.update(|r| change(r)))
+                .on_press(move || rows.update(change))
                 .child(if indexed {
                     list.key_at(move |i| rows.with(|r| r[i]))
                 } else {
