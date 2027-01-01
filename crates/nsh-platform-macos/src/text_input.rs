@@ -431,6 +431,8 @@ pub(crate) struct InputState {
     /// An input method is setting what it composes (the editor's marked
     /// text), which `maxLength` leaves whole: it limits what is committed.
     marking: Cell<bool>,
+    /// The input method asked where what it composes is ([`catch_up`]).
+    asked: Cell<bool>,
     /// Focus as last reported.
     focused: Cell<bool>,
     /// Selection as last reported (UTF-16).
@@ -2655,10 +2657,13 @@ define_text_view!(
         /// ([`set_marked`]).
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(&self, string: &AnyObject, selected: NSRange, replacement: NSRange) {
+            let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
             if !self.hasMarkedText() {
                 commit_for_input_method(self);
+                if let Some(input) = &input {
+                    input.asked.set(false);
+                }
             }
-            let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
             set_marked(input.as_deref(), || {
                 let marked = marked_for_input(self, string);
                 let string = marked.as_deref().map_or(string, |s| s.as_ref());
@@ -2676,6 +2681,9 @@ define_text_view!(
         /// such text): the visible part, not the screen's corner.
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
         fn first_rect(&self, range: NSRange, actual: *mut NSRange) -> NSRect {
+            // What the engine sent may let go of the editor.
+            let _this = objc2::Message::retain(self);
+            catch_up(self);
             commit_for_input_method(self);
             // SAFETY: NSTextView's own method (NSTextInputClient); `actual`
             // is the caller's.
@@ -4888,6 +4896,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             applying: Cell::new(false),
             clipping: Cell::new(false),
             marking: Cell::new(false),
+            asked: Cell::new(false),
             focused: Cell::new(false),
             selection: Cell::new((0, 0)),
             caret: Cell::new(Bounds::default()),
@@ -7220,6 +7229,37 @@ fn commit_for_input_method(area: &TextArea) {
         .and_then(|v| NshView::from_ns(&v))
     {
         crate::scroll::commit_ancestors(&view);
+    }
+}
+
+/// How long after a scroll an editor's sink may be behind its caret, in
+/// milliseconds: without the scroll's end the editor waits up to twice 150
+/// (`nsh-base`'s `sink_place`), and then the sink's move takes a turn or two.
+const BEHIND: f64 = 400.0;
+
+/// Puts `area`, the keyboard sink of an editor, at the editor's caret before
+/// an input method that started to compose opens its candidates there. The
+/// editor leaves its sink behind while its text scrolls and brings it to the
+/// caret as it hears of the composition; an input method asks for the place
+/// right away, and leaves its candidates where that was. So the first
+/// question of a composition that starts right after a scroll waits for the
+/// engine ([`Surface::catch_up`]); from then on the sink follows the caret.
+/// Not in a call of NSH's own or in the midst of an edit, where a batch
+/// must not change the editor.
+fn catch_up(area: &TextArea) {
+    let Some((surface, _, input)) = area.ivars().get().and_then(Ctx::get) else {
+        return;
+    };
+    if crate::scroll::real_now() - surface.scrolled_at.get() < BEHIND
+        && area.hasMarkedText()
+        && input.config.borrow().caret_hidden
+        && !input.asked.get()
+        && !input.marking.get()
+        && !input.applying.get()
+        && input.editor.try_borrow_mut().is_ok()
+    {
+        input.asked.set(true);
+        surface.catch_up();
     }
 }
 

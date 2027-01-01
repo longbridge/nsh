@@ -2591,9 +2591,21 @@ video player so system transport controls show the matching play or pause button
 
 ### MediaSession.setActionHandler
 
-`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"` or
-`"stop"`. Registering another handler for the same action replaces the previous one. Clearing every handler alongside
-`metadata = null` and `playbackState = "none"` releases the platform media session.
+`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"`,
+`"stop"`, `"nexttrack"` or `"previoustrack"`. Registering another handler for the same action replaces the previous
+one. Clearing every handler alongside `metadata = null` and `playbackState = "none"` releases the platform media session.
+
+The app decides what “previous” does and when each track control is available. Update both handlers when
+the queue or current track changes. For example, pass `null` for next at the end of the queue.
+
+```tsx
+MediaSession.setActionHandler("nexttrack", hasNext ? playNext : null);
+MediaSession.setActionHandler("previoustrack", hasPrevious ? playPrevious : null);
+```
+
+Rust uses `MediaSessionAction::NextTrack` and `MediaSessionAction::PreviousTrack` with the same handler functions.
+On Android, the compact notification shows previous, play or pause, and next when all three are available.
+Stop remains available in the expanded notification if registered.
 
 ## UrlScheme
 
@@ -2873,7 +2885,11 @@ and `play()` fail with `"unavailable"`. Rust code calls `load_sound` and `audio_
 imports `Sound` and `AudioPlayer` from `nsh`.
 
 On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
-`"paused"`, and `play()` goes on.
+`"paused"`, and `play()` goes on. It holds the audio focus while it plays: when another app takes it for a while (a
+call, a navigation prompt) the player pauses, and plays on once the focus comes back. Where Android refuses it the
+focus, as during a call, `play()` leaves it `"paused"`, and its promise waits until the player plays. In the
+background, where Android 15 refuses the focus to every app without a foreground service, `play()` still plays, so a
+playlist goes on to its next track.
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";

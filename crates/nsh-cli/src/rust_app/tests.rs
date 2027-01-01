@@ -455,6 +455,116 @@ use std::{
 
 use super::{AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binary_stamp, write};
 
+#[test]
+fn the_generated_windows_host_never_uses_the_test_harness_as_rustc() {
+    let mut cmd = Command::new(env!("CARGO"));
+    assert!(super::apply_rustc_cache(&mut cmd).is_none());
+}
+
+/// Link the generated package with just the app crate. A library's build
+/// script can supply the process manifest to the final link (#9283).
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn the_generated_windows_host_keeps_the_apps_manifest_or_gets_nshs() {
+    let default = include_str!("../windows.manifest");
+    let custom = default.replace(
+        "</windowsSettings>",
+        r#"<activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage></windowsSettings>"#,
+    );
+    for resource in [
+        Some((1000u16, 0u16)),
+        Some((1000, 1033)),
+        Some((1, 1033)),
+        Some((1, 0)),
+        None,
+    ] {
+        let case = resource.map_or("default".to_owned(), |(id, lang)| format!("{id}-{lang}"));
+        let name = format!("manifest-{}-{case}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        let native = dir.join("native");
+        let app = app(&dir, &[(&name, native.clone())], None);
+        app.write_workspace().unwrap();
+        let host = app.workspace.join("windows-host");
+        let cargo = host.join("Cargo.toml");
+        let manifest = fs::read_to_string(&cargo).unwrap();
+        let (package, _) = manifest.split_once("[dependencies]").unwrap();
+        write(
+            &app.workspace.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"windows-host\"]\n",
+        )
+        .unwrap();
+        write(
+            &cargo,
+            &format!("{package}[dependencies]\nnative = {{ path = \"../../../native\" }}\n"),
+        )
+        .unwrap();
+        write(&host.join("main.rs"), "fn main() { native::probe(); }").unwrap();
+        write(
+            &native.join("Cargo.toml"),
+            "[package]\nname = \"native\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        // Import by name, independent of the SDK import library's ordinals.
+        write(
+            &native.join("src/lib.rs"),
+            r#"#[link(name = "comctl32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetWindowSubclass(hwnd: *mut (), callback: *const (), id: usize, data: *mut usize) -> i32;
+}
+unsafe extern "system" {
+    fn GetACP() -> u32;
+    fn FindResourceW(module: *mut (), name: *const u16, kind: *const u16) -> *mut ();
+}
+pub fn probe() {
+    for arg in std::env::args().skip(1) {
+        let id = arg.parse::<u16>().unwrap();
+        // SAFETY: A null module selects this executable. Both keys are integer resources.
+        let res = unsafe { FindResourceW(std::ptr::null_mut(), id as *const u16, 24 as *const u16) };
+        assert!(!res.is_null(), "missing manifest {id}");
+    }
+    std::hint::black_box(GetWindowSubclass as *const ());
+    // SAFETY: GetACP takes no arguments and has no preconditions.
+    println!("{}", unsafe { GetACP() });
+}
+"#,
+        )
+        .unwrap();
+        if let Some((id, lang)) = resource {
+            let res = crate::windows::manifest_res(&[0xffff, id], lang, &custom);
+            fs::write(native.join("own.res"), res).unwrap();
+            write(
+                &native.join("build.rs"),
+                r#"fn main() {
+    println!("cargo:rustc-link-search=native={}", env!("CARGO_MANIFEST_DIR"));
+    println!("cargo:rustc-link-lib=dylib:+verbatim=own.res");
+}
+"#,
+            )
+            .unwrap();
+        }
+        let exe = app.test_host(crate::runtime::Platform::Windows).unwrap();
+        let bytes = fs::read(&exe).unwrap();
+        let has = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+        assert!(has("GetWindowSubclass"));
+        assert!(has(default));
+        assert_eq!(has(&custom), resource.is_some(), "{resource:?}");
+        let mut command = Command::new(&exe);
+        command.arg("1");
+        if let Some((id, _)) = resource
+            && id != 1
+        {
+            command.arg(id.to_string());
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{resource:?}: {output:?}");
+        // The fallback is also in the image. The app's code page must win.
+        if matches!(resource, Some((1, _))) {
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "65001");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
 /// generated Android build script passes the same cdylib link arguments
 /// as `nsh-platform-android`'s, packed relocations among them. The gates of
@@ -728,7 +838,7 @@ fn rust_runners_keep_used_features_in_development_and_packages() {
         );
     }
     // What `nsh.json` keeps, whatever the code spells (dev and release alike).
-    super::set_rust_kept_features(vec!["math".into(), "js".into()]);
+    super::set_rust_app_features(["math", "js"].into());
     for release in [false, true] {
         assert_eq!(
             super::rust_runner_features(Platform::MacOs, release, || (vec![], false)),
@@ -739,7 +849,7 @@ fn rust_runners_keep_used_features_in_development_and_packages() {
         super::rust_web_features(|| vec!["shader", "websocket", "updater"]),
         ["nsh-platform-web/shader", "nsh-platform-web/math"]
     );
-    super::set_rust_kept_features(Vec::new());
+    super::set_rust_app_features(Default::default());
     assert!(super::rust_web_features(Vec::new).is_empty());
     assert_eq!(
         super::rust_web_features(|| vec!["plot", "net", "highlight"]),
@@ -835,55 +945,257 @@ fn a_tree_line_tells_a_package_s_features() {
     assert!(!super::tree_has_feature(tree, "app", "shader"));
 }
 
-#[test]
-fn rust_code_names_keep_the_features_they_need() {
-    let case = |w: &str| super::code_name_features(w).to_vec();
-    assert!(case("text").is_empty());
-    assert!(case("View").is_empty());
-    assert_eq!(case("TextView"), ["highlight", "math"]);
-    assert_eq!(case("text_view"), ["highlight", "math"]);
-    assert_eq!(case("Editor"), ["editor", "highlight"]);
-    assert_eq!(case("diff_view"), ["editor", "highlight"]);
-    assert_eq!(
-        case("RichEditor"),
-        ["rich-editor", "editor", "highlight", "math"]
-    );
-    assert_eq!(case("gpu_view"), ["shader"]);
-    assert_eq!(case("ShaderEffect"), ["shader"]);
-    assert_eq!(case("screen_transition"), ["shader"]);
-    assert_eq!(case("emoji_picker"), ["emoji-picker"]);
-    assert_eq!(case("plot"), ["plot"]);
-    assert_eq!(case("Terminal"), ["term"]);
-    assert_eq!(case("WebSocket"), ["websocket"]);
-    assert_eq!(case("updater"), ["updater"]);
-    assert_eq!(case("prompt_for_update"), ["updater"]);
-    assert_eq!(case("UpdatePromptOptions"), ["updater"]);
-    assert_eq!(case("set_update_presenter"), ["updater"]);
-    assert_eq!(case("PackageVersion"), ["updater"]);
+/// The features the files `sources` of a Rust app's code need.
+fn code_features(sources: &[&str]) -> Vec<&'static str> {
+    let sources: Vec<String> = sources.iter().map(|s| (*s).to_owned()).collect();
+    super::code_names::code_features(
+        &sources,
+        std::collections::HashSet::from(["nsh_base".to_owned()]),
+    )
+}
 
+#[test]
+fn a_rust_app_s_own_names_keep_no_features() {
+    // What #9476 reports: words in comments and strings, and names that
+    // only contain a feature's.
+    for code in [
+        "//! Compact terminal status strip\n/* an /* updater */ editor */",
+        "fn helper() { let update_ready = true; let _ = update_ready; }",
+        "fn editor() {} fn view() { editor() }",
+        "fn update_rejects_a_bad_signature() {}",
+        "fn reports_a_terminal_failure() { panic!(\"no \\\" Terminal, TextView\") }",
+        "const HELP: &str = r#\"the \"Editor\" and nsh_base::plot\"#;",
+        "struct Editor; enum Pane { Terminal } fn f(p: Pane) { Pane::Terminal; Editor::new() }",
+        "mod updater { pub fn run() {} } fn f() { updater::run() }",
+        "mod math; use crate::math::lerp; fn f(chart: Chart) { chart.plot() }",
+        "use tokio_tungstenite::WebSocketStream; fn f(s: &mut WebSocketStream<T>) {}",
+        "fn load(markdown: &str) -> Doc { Doc { markdown, editor: None } }",
+        "struct Markdown; fn markdown() -> Markdown { Markdown } fn f() { markdown() }",
+        "#[cfg(test)]\nmod tests { use nsh_base::{Terminal, text_view}; fn f() { text_view() } }",
+        "use nsh_base::{button, ButtonProps}; fn f<'a>(editor: &'a str) { button() }",
+        "use nsh_base::data_table::*; fn f(editor: Rect, diff: f32) { let term = diff; }",
+        "mod markdown; fn f() { markdown::lines(); crate::markdown::lines() } fn g(m: M) { m != markdown }",
+    ] {
+        assert!(code_features(&[code]).is_empty(), "{code}");
+    }
+}
+
+#[test]
+fn rust_code_keeps_the_features_it_uses() {
+    let rich = ["rich-editor", "editor", "highlight", "math"].as_slice();
+    let text = ["highlight", "math"].as_slice();
+    let editor = ["editor", "highlight"].as_slice();
+    for (code, features) in [
+        ("use nsh_base::text_view;", text),
+        ("fn f() { nsh_base::text_view().markdown(None) }", text),
+        ("use nsh_base::{TextView, TextViewProps};", text),
+        // Another crate's, over a text view of its own, also where the app
+        // declares the same name.
+        (
+            "pub fn text_view(s: &str) -> View { acme_ui::text_view(s) }",
+            text,
+        ),
+        (
+            "impl Doc { fn markdown(&self) {} } fn f(d: Doc) { acme_ui::markdown(d.markdown()) }",
+            text,
+        ),
+        ("fn f() { acme_ui::markdown(\"# Hi\") }", text),
+        ("use acme_ui::MarkdownView;", text),
+        (
+            "use nsh_base::{button, editor}; fn f() { editor() }",
+            editor,
+        ),
+        ("fn f(e: nsh_base::EditorApi) {}", editor),
+        ("use nsh_base::editor::EditorLanguage;", editor),
+        ("use nsh_base::{button::{Button}, diff_view};", editor),
+        ("use nsh_base::rich_editor::model::Node;", rich),
+        ("fn f() -> nsh_base::RichEditor {}", rich),
+        ("use nsh_base::emoji_picker;", &["emoji-picker"]),
+        ("use nsh_base::EmojiEntry;", &["emoji-picker"]),
+        ("use nsh_base::plot::{line, pie};", &["plot"]),
+        ("use nsh_base::plot::*;", &["plot"]),
+        ("fn f(x: &'static nsh_base::Terminal) {}", &["term"]),
+        ("fn f() { nsh_base::r#terminal() }", &["term"]),
+        (
+            "fn f(q: char) { q == '\"'; nsh_base::terminal(); '\"' }",
+            &["term"],
+        ),
+        (
+            "fn f(q: u8) { q == b'\\''; nsh_base::terminal(); b'\"' }",
+            &["term"],
+        ),
+        // The crate under another name.
+        ("use nsh_base as ui; fn f() { ui::terminal() }", &["term"]),
+        (
+            "use nsh_base::{self as ui}; fn f() { ui::terminal() }",
+            &["term"],
+        ),
+        ("fn f() { crate::prelude::nsh_base::terminal() }", &["term"]),
+        (
+            "extern crate nsh_base as ui; fn f() { ui::terminal() }",
+            &["term"],
+        ),
+        (
+            "mod ui { pub use nsh_base as base; } use ui::base as b; fn f() { b::terminal() }",
+            &["term"],
+        ),
+        (
+            "use nsh_base::parts; fn f() { registry_of([parts::core, parts::term]) }",
+            &["term"],
+        ),
+        (
+            "use nsh_base::parts::{self as p, Part}; fn f() -> Part { p::plot }",
+            &["plot"],
+        ),
+        // Every name of the crate.
+        (
+            "use nsh_base::*; fn f() { tab(\"x\", terminal) }",
+            &["term"],
+        ),
+        ("use nsh_base::*; fn f() { terminal().rows(3) }", &["term"]),
+        ("use nsh_base::*; fn f(t: Option<Terminal>) {}", &["term"]),
+        (
+            "use nsh_base::*; impl App { fn terminal(&self) { terminal() } }",
+            &["term"],
+        ),
+        ("fn f() { gpu_view() }", &["shader"]),
+        ("fn f(s: ShaderEffect) {}", &["shader"]),
+        ("fn f() { view().screen_transition(t) }", &["shader"]),
+        (
+            "fn f() { prompt_for_update(UpdatePromptOptions::default()) }",
+            &["updater"],
+        ),
+        (
+            "fn f() { nsh_core::runtime::set_update_presenter(p) }",
+            &["updater"],
+        ),
+        ("use nsh_core::runtime::PackageVersion;", &["updater"]),
+        ("use nsh_updater::Client;", &["updater"]),
+        ("use nsh_core::{color, websocket};", &["websocket"]),
+        ("fn f() { install_native_websocket() }", &["websocket"]),
+        ("use nsh_base::*; fn f(t: *const Terminal) {}", &["term"]),
+        (
+            "use nsh_base::*; fn f() { for y in 0..terminal().rows {} }",
+            &["term"],
+        ),
+        // Another crate's, where a module of the app has that name.
+        (
+            "mod markdown; use acme_ui::prelude::*; fn f(s: &str) { markdown(s) }",
+            text,
+        ),
+        (
+            "use acme_ui::prelude::*; fn f() { markdown!(\"# Hi\") }",
+            text,
+        ),
+        // A field after a test's.
+        (
+            "struct App { #[cfg(test)] pub(crate) probe: fn(u32), body: nsh_base::TerminalApi }",
+            &["term"],
+        ),
+        (
+            "fn f() { App { #[cfg(test)] raw: p as *const u8, body: nsh_base::terminal() } }",
+            &["term"],
+        ),
+        // An item after a test's.
+        (
+            "#[cfg(test)] mod tests; #[cfg(test)] fn t<A, B>() { nsh_base::plot::line(); } \
+             fn f() { nsh_base::terminal() }",
+            &["term"],
+        ),
+    ] {
+        assert_eq!(code_features(&[code]), features, "{code}");
+    }
+    // A module of the app that gives out all of `nsh-base`.
+    assert_eq!(
+        code_features(&[
+            "pub use nsh_base::*;",
+            "use crate::ui; fn f() { ui::terminal() }"
+        ]),
+        ["term"]
+    );
+    // A macro makes the name: any the app calls may be it.
+    assert_eq!(
+        code_features(&[
+            "macro_rules! make { ($n:ident) => { nsh_base::$n() } }",
+            "fn f() { make!(terminal) }"
+        ]),
+        ["term"]
+    );
+    assert_eq!(
+        code_features(&[
+            "macro_rules! make { ($n:ident) => {{ use nsh_base::{$n}; $n() }} }",
+            "fn f() { make!(terminal) }"
+        ]),
+        ["term"]
+    );
+}
+
+#[test]
+fn rust_code_features_read_the_app_s_crates() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-code-features-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let native = dir.join("native");
     std::fs::create_dir_all(native.join("src")).unwrap();
     std::fs::create_dir_all(native.join("target")).unwrap();
-    std::fs::write(native.join("target/x.rs"), "Terminal::new()").unwrap();
-    std::fs::write(
-        native.join("src/lib.rs"),
-        "fn view() -> View { text(\"hi\") }",
-    )
-    .unwrap();
+    std::fs::write(native.join("target/x.rs"), "nsh_base::Terminal::new()").unwrap();
+    let code = |code: &str| std::fs::write(native.join("src/lib.rs"), code).unwrap();
     let app = app(&dir, &[("app_native", native.clone())], None);
+    code("fn view() -> View { text(\"hi\") }");
     assert!(super::rust_code_features(&app).is_empty());
-    std::fs::write(
-        native.join("src/lib.rs"),
-        "use nsh_base::text_view; plot(data)",
-    )
-    .unwrap();
+    code("use nsh_base::{plot::line, text_view};");
     assert_eq!(
         super::rust_code_features(&app),
-        ["highlight", "math", "plot"]
+        ["plot", "highlight", "math"]
     );
+    // Its manifest, or its workspace's, names `nsh-base` otherwise.
+    code("use acme_base::terminal;");
+    assert!(super::rust_code_features(&app).is_empty());
+    for (manifest, text) in [
+        (
+            native.join("Cargo.toml"),
+            "[dependencies]\nacme-base = { package = \"nsh-base\", version = \"0.12\" }\n",
+        ),
+        (
+            native.join("Cargo.toml"),
+            "[dependencies]\nacme-base.version = \"0.12\"\nacme-base.package = \"nsh-base\"\n",
+        ),
+        (
+            dir.join("Cargo.toml"),
+            "[workspace.dependencies.acme-base]\nversion = \"0.12\"\npackage = \"nsh-base\"\n",
+        ),
+    ] {
+        std::fs::write(&manifest, text).unwrap();
+        assert_eq!(super::rust_code_features(&app), ["term"], "{text}");
+        std::fs::remove_file(manifest).unwrap();
+    }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A runner that names every feature, for an app whose crates name none,
+/// goes without those `nsh.json` leaves out (#9476).
+#[test]
+fn a_runner_names_no_feature_nsh_json_leaves_out() {
+    let app = serde_json::from_str(r#"{ "highlight": false, "math": false }"#).unwrap();
+    for platform in ["nsh-platform-macos", "nsh-platform-linux"] {
+        let all = super::rust_app_platform(platform, &Default::default());
+        assert_eq!(
+            super::rust_app_platform(platform, &app),
+            all.replace("\"highlight\", \"math\", ", "")
+        );
+        assert!(all.contains("\"highlight\", \"math\", "), "{all}");
+    }
+    assert_eq!(
+        super::rust_base_defaults(&Default::default()),
+        super::HIGHLIGHT
+    );
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nsh-base/Cargo.toml");
+    let manifest = std::fs::read_to_string(manifest).unwrap();
+    let defaults = manifest.lines().find_map(|l| l.strip_prefix("default = "));
+    let others = defaults.unwrap().replace("\"highlight\", ", "");
+    assert_eq!(
+        super::rust_base_defaults(&app),
+        format!(", default-features = false, features = {others}")
+    );
 }
 
 #[test]
@@ -902,7 +1214,7 @@ fn rust_app_platforms_name_only_features_they_have() {
             .filter(|(table, line)| *table == "features" && !line.starts_with('#'))
             .filter_map(|(_, line)| Some(line.split_once('=')?.0.trim()))
             .collect();
-        let named = super::rust_app_platform(platform);
+        let named = super::rust_app_platform(platform, &Default::default());
         let (_, list) = named.split_once("features = [").unwrap();
         for feature in list.trim_end_matches(']').split(',') {
             let feature = feature.trim().trim_matches('"');
@@ -933,7 +1245,7 @@ fn rust_app_platforms_name_only_features_they_have() {
         ("nsh-platform-ios", false),
         ("nsh-platform-android", false),
     ] {
-        let named = super::rust_app_platform(platform);
+        let named = super::rust_app_platform(platform, &Default::default());
         assert_eq!(named.contains("\"net\""), net, "{platform}: {named}");
     }
 }
@@ -2869,6 +3181,29 @@ fn specifiers_and_path_dependencies_come_from_the_crates() {
             canonical("shared/base"),
         ]
     );
+    // A workspace's crate, inherited in each way TOML can write it.
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join("app")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\n\
+         ui = { path = \"ui\" }\nstore = { path = \"store\", version = \"1\" }\n\
+         unused = { path = \"unused\" }\nserde = \"1\"\n\n\
+         [workspace.dependencies.net]\npath = \"net\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("app/Cargo.toml"),
+        "[dependencies]\nui.workspace = true\nserde = { workspace = true }\n\
+         store = { features = [\"x\"], workspace = true }\n\n\
+         [dependencies.net]\nworkspace = true\n\n\
+         [dev-dependencies]\nunused.workspace = true\n",
+    )
+    .unwrap();
+    assert_eq!(
+        super::path_dependencies(&ws.join("app")),
+        [ws.join("ui"), ws.join("store"), ws.join("net")]
+    );
     for (line, value) in [
         ("path = \"../a\"", Some("../a")),
         ("x = { version = \"1\", path = \"../a\" }", Some("../a")),
@@ -3139,7 +3474,7 @@ fn a_rust_app_s_runners_take_the_features_its_crates_turn_on() {
     // A platform crate the app does not name keeps all but `js`.
     assert_eq!(
         app.rust_platform_keys("nsh-platform-linux"),
-        super::rust_app_platform("nsh-platform-linux")
+        super::rust_app_platform("nsh-platform-linux", &Default::default())
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4638,6 +4973,36 @@ fn a_nightly_patches_the_app_crates_crates_io_nsh() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A nightly has nshs as a checkout does: `nsh package --nshs` finds the
+/// app's compiler in the workspace, from the nightly's commit. A release's
+/// crates have none.
+#[test]
+fn a_nightly_builds_the_apps_compiler_with_nshs() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-nightly-nshs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    for (nsh, has) in [(Nsh::Nightly(rev), true), (Nsh::Registry, false)] {
+        let mut app = app(&dir, &[("app-native", dir.join("native"))], None);
+        app.nsh = nsh;
+        let _ = std::fs::remove_dir_all(&app.workspace);
+        app.write_workspace().unwrap();
+        let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        assert_eq!(manifest.contains("\"compile-nshs\""), has, "{manifest}");
+        let compiler = app.workspace.join("compile-nshs/Cargo.toml");
+        assert_eq!(compiler.is_file(), has);
+        if has {
+            let cargo = std::fs::read_to_string(compiler).unwrap();
+            assert!(
+                cargo
+                    .lines()
+                    .any(|line| line.starts_with("nsh-nshs = ") && line.contains(rev)),
+                "{cargo}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A Git dependency whose library is named apart from its package
 /// (`nsh-platform-android`'s is `nsh`) is found by its package, not
 /// taken for one from crates.io beside the others from Git.
@@ -4726,7 +5091,7 @@ fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
             "-m",
             "fixture",
         ],
-        vec!["tag", "nightly"],
+        vec!["tag", "--no-sign", "nightly"],
     ] {
         let output = crate::git::command()
             .args(args)

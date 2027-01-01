@@ -890,8 +890,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             }
         }
         if (child != shaderTexture && child != gpuTexture && child != content) {
-            Box owner = scaling();
-            if (owner == null) {
+            if (scaling() == null) {
                 if (BACKDROPS && Backdrop.recording
                         && (Backdrop.flattening && Backdrop.drawWithoutNode(canvas, this, child)
                                 || Backdrop.drawKept(canvas, this, child))) {
@@ -899,12 +898,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 }
                 return super.drawChild(canvas, child, drawingTime);
             }
-            // A shared element's move scales the children it laid out at their size to its current one,
-            // inside the clip, computed per frame as the frame moves.
-            float k = owner.getWidth() / owner.followWidth;
+            // Inside the clip, computed per frame as the frame moves.
+            SCALED.reset();
+            scaleChild(child, SCALED);
             canvas.save();
-            canvas.translate(0, (owner.getHeight() - owner.followHeight * k) / 2);
-            canvas.scale(k, k);
+            canvas.concat(SCALED);
             boolean more = super.drawChild(canvas, child, drawingTime);
             canvas.restore();
             return more;
@@ -922,6 +920,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         canvas.restore();
         return more;
     }
+
+    /** How {@link #drawChild} draws the child it is at, where a shared element's move scales it; reused. */
+    private static final android.graphics.Matrix SCALED = new android.graphics.Matrix();
 
     /** {@code child} drawn as it is, for the picture {@link Backdrop#drawKept} keeps of it. */
     void drawChildAnew(Canvas canvas, View child) {
@@ -1565,6 +1566,19 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private Box scaling() {
         Box owner = contentWrapper && getParent() instanceof Box ? (Box) getParent() : this;
         return owner.followScale ? owner : null;
+    }
+
+    /**
+     * Adds to {@code to}, which takes what is in this box somewhere, how {@code child} is drawn in it: a shared
+     * element's move scales the children it laid out at their size to its current one.
+     */
+    void scaleChild(View child, android.graphics.Matrix to) {
+        // The wrapper is drawn as it is, and scales what it wraps.
+        Box owner = child == content ? null : scaling();
+        if (owner == null) return;
+        float k = owner.getWidth() / owner.followWidth;
+        to.preTranslate(0, (owner.getHeight() - owner.followHeight * k) / 2);
+        to.preScale(k, k);
     }
 
     /** Whether a shared element's move scales its children. */

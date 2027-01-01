@@ -113,17 +113,22 @@ impl AssetBase {
         }
     }
 
+    /// The directories a file is looked for in, in order. None over HTTP.
+    pub(crate) fn directories(&self) -> &[PathBuf] {
+        match self {
+            AssetBase::Http(_) => &[],
+            AssetBase::Directory(dir) => std::slice::from_ref(dir),
+            AssetBase::Directories(dirs) => dirs,
+        }
+    }
+
     /// Whether `path` is one of its bundled files (by its text, `..`
     /// resolved): those are the app's own, read whatever `fs.read` roots
     /// it declares.
     fn holds(&self, path: &std::path::Path) -> bool {
         let path = crate::access::lexical(path);
-        let dirs = match self {
-            AssetBase::Http(_) => return false,
-            AssetBase::Directory(dir) => std::slice::from_ref(dir),
-            AssetBase::Directories(dirs) => dirs.as_slice(),
-        };
-        dirs.iter()
+        self.directories()
+            .iter()
             .any(|dir| path.starts_with(crate::access::lexical(dir)))
     }
 
@@ -133,15 +138,11 @@ impl AssetBase {
     /// reached through a link still holds its own). `false` over HTTP, and
     /// for what cannot be resolved.
     pub(crate) fn confines(&self, file: &std::path::Path) -> bool {
-        let dirs = match self {
-            AssetBase::Http(_) => return false,
-            AssetBase::Directory(dir) => std::slice::from_ref(dir),
-            AssetBase::Directories(dirs) => dirs.as_slice(),
-        };
         let Ok(file) = crate::access::canonicalize(file) else {
             return false;
         };
-        dirs.iter()
+        self.directories()
+            .iter()
             .any(|dir| crate::access::canonicalize(dir).is_ok_and(|dir| file.starts_with(dir)))
     }
 

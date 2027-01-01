@@ -210,7 +210,7 @@ export interface MediaMetadata {
 }
 
 /** A transport control the user pressed in the system's media controls (`nsh`'s `MediaSession.setActionHandler`, `set_media_action_handler`(crate::prelude::set_media_action_handler)). */
-export type MediaSessionAction = "play" | "pause" | "stop";
+export type MediaSessionAction = "play" | "pause" | "stop" | "nexttrack" | "previoustrack";
 
 /** How the app's playback stands (`nsh`'s `MediaSession.playbackState`, `set_media_playback_state`(crate::prelude::set_media_playback_state)). */
 export type MediaSessionPlaybackState = "none" | "playing" | "paused";
@@ -454,7 +454,7 @@ export interface MediaSessionModule {
   metadata: MediaMetadata | null;
   /** How playback stands: `"playing"`, `"paused"` or `"none"`. Setting it throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted. */
   playbackState: MediaSessionPlaybackState;
-  /** Sets or clears (`null`) the handler for transport `action` (`"play"`, `"pause"` or `"stop"`). Calling it again for the same action replaces the previous handler. Throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted. */
+  /** Sets or clears (`null`) the handler for transport `action` (`"play"`, `"pause"`, `"stop"`, `"nexttrack"` or `"previoustrack"`). Calling it again for the same action replaces the previous handler. Throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted. */
   setActionHandler(action: MediaSessionAction, handler: (() => void) | null): void;
 }
 
