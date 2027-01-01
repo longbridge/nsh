@@ -80,7 +80,10 @@
 //!   the panels it resizes
 //!   want their new sizes from then on (the one panel without a size, when
 //!   there is one, keeps none: it takes the rest, which is what the drag
-//!   gives it). Nothing reaches JS
+//!   gives it), and the others are held at the sizes they showed at, which
+//!   the layout may have stretched or shrunk from what they want: one that
+//!   was shrunk takes the room the group gains until it has its size again.
+//!   Nothing reaches JS
 //!   until the drag ends: then the group reports every visible panel's
 //!   size (`onResize({ sizes })`), and each panel whose size changed its own
 //!   (`onResize({ size })`), which the app passes back as `size` to keep (a
