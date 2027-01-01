@@ -298,7 +298,7 @@ fn values_written_alike_in_rem_are_kept_once() {
         (StyleKey::BoxShadow, "0 1px 1rem red"),
         (StyleKey::Filter, "drop-shadow(0 1px 1rem red)"),
         (StyleKey::BackdropFilter, "drop-shadow(0 1px 1rem red)"),
-        (StyleKey::TransformOrigin, "1rem 2rem"),
+        (StyleKey::TextShadow, "0 1px 1rem red"),
         (StyleKey::ClipPath, "inset(calc(2rem + 4px))"),
     ];
     let first = kept(StyleKey::ClipPath, clip);

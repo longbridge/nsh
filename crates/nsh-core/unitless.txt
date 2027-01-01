@@ -356,6 +356,7 @@ style::PropertyValue::Number.0                                   # a unitless st
 style::PropertyValue::OptNumber.0                                # an aspect ratio
 style::PropertyValue::TextIndent.1                               # ems of the font size
 style::PropertyValue::Transform.0                                # transform operands (any of their kinds' units)
+style::PropertyValue::TransformRems.0                            # transform operands (any of their kinds' units)
 style::StyleKey::number_value(n)                                 # a style number as TSX writes it (points or a factor, by property)
 style::StyleDecl::Transform.1                                    # a transform operand (any of its kinds' units)
 style::StyleDecl::SetTransform.1                                 # transform operands (any of their kinds' units)

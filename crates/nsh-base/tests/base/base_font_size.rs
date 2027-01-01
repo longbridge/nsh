@@ -108,7 +108,7 @@ fn Pictures() -> impl IntoElement {
         |alt: &str| format!("<img alt=\"{alt}\" src=\"{DOT}\" width=\"12\" height=\"12\">");
     let [line, item, cell, inside] = ["line", "item", "cell", "inside"].map(picture);
     let markdown = format!(
-        "Before {line} after\n\n- An item {item}\n\n| Head |\n| --- |\n| {cell} |\n\n<details open>\n<summary>More</summary>\n\nInside {inside} it\n\n</details>\n"
+        "Before {line} after\n\n- An item {item}\n\n| Head |\n| --- |\n| A {cell} |\n\n<details open>\n<summary>More</summary>\n\nInside {inside} it\n\n</details>\n"
     );
     view()
         .child(
