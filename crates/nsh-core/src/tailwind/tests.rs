@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     effects::{BlendMode, Cursor, Filter, GradientKind, Keyframes},
+    element::{StyleRefinement, Styled},
     geometry::{DefiniteLength, deg, px},
     style::{Color, FontFamily, Style},
     transform::TransformKind,
@@ -3783,6 +3784,10 @@ fn a_text_size_brings_its_line_height_over_a_components() {
         let merged = base.merged(&over);
         assert_eq!(lines(&merged, true), lines(&over, true), "{classes}");
     }
+    // The last of two sizes in Rust, which are one rule.
+    let over = StyleRefinement::default().text_sm().text_3xl().lower();
+    let merged = base.merged(&over);
+    assert_eq!(lines(&merged, false), lines(&over, false));
     // A size without a line height, and one that does not apply, leave it.
     let (_, own, multiple) = lines(&base, false);
     for (classes, size) in [("text-[30px]", 30.0), ("dark:text-3xl", 15.0)] {
@@ -3790,6 +3795,27 @@ fn a_text_size_brings_its_line_height_over_a_components() {
         let expected = (Some(px(size)), own, multiple);
         assert_eq!(lines(&merged, false), expected, "{classes}");
     }
+    // A size that applies only in the dark goes over a plain one there, also
+    // the component's over the app's, with the line height of its own list.
+    for (own, over, app_in_dark) in [
+        ("dark:text-3xl hover:leading-6", "text-sm", false),
+        ("leading-6 dark:text-3xl", "text-sm", false),
+        ("dark:text-sm dark:leading-6", "dark:text-3xl", true),
+    ] {
+        let (own, over) = (parse(&theme, own), parse(&theme, over));
+        let merged = own.merged(&over);
+        let dark = if app_in_dark { &over } else { &own };
+        assert_eq!(lines(&merged, true), lines(dark, true), "{own:?}");
+        if !app_in_dark {
+            assert_eq!(lines(&merged, false), lines(&over, false), "{own:?}");
+        }
+    }
+    // Three lists: a component in another one's view.
+    let inner = base.merged(&parse(&theme, "text-3xl"));
+    let over = parse(&theme, "leading-4");
+    assert_eq!(lines(&inner.merged(&over), false).1, lines(&over, false).1);
+    let over = parse(&theme, "text-sm");
+    assert_eq!(lines(&inner.merged(&over), false), lines(&over, false));
 }
 
 #[test]
