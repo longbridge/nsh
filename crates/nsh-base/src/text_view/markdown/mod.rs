@@ -34,6 +34,7 @@ use std::{borrow::Cow, collections::HashMap};
 use markdown::{
     ParseOptions,
     mdast::{self, AlignKind, AttributeContent, AttributeValue, Node},
+    unist::{Point, Position},
 };
 
 pub use self::incremental::MarkdownStream;
@@ -241,7 +242,91 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     if !inserted.is_empty() {
         offsets::restore(&mut root, &source, &inserted, strip);
     }
+    if parser.options.html && text.contains("</") {
+        split_closing_tags(parser, text, &mut root);
+    }
     Tree { source: text, root }
+}
+
+/// Splits each block of HTML under `root` that starts with closing tags into
+/// a node for each of them and one for the rest. Only a blank line ends such
+/// a block, so a `</details>` right above the next `<details>` is in one node
+/// with it, and would close nothing ([`matching_close`]).
+fn split_closing_tags(parser: &Parser, source: &str, root: &mut Node) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        // In text every tag is a node of its own.
+        if matches!(node, Node::Paragraph(_) | Node::Heading(_) | Node::Table(_)) {
+            continue;
+        }
+        let Some(children) = node.children_mut() else {
+            continue;
+        };
+        if children.iter().any(|child| matches!(child, Node::Html(_))) {
+            for child in std::mem::take(children) {
+                let parts = match &child {
+                    Node::Html(html) => closing_tags_apart(parser, source, html),
+                    _ => None,
+                };
+                match parts {
+                    Some(parts) => children.extend(parts),
+                    None => children.push(child),
+                }
+            }
+        }
+        stack.extend(children.iter_mut());
+    }
+}
+
+/// The closing tags `html` starts with and what follows them, each a node at
+/// its place in `source`; `None` when there is nothing to split.
+fn closing_tags_apart(parser: &Parser, source: &str, html: &mdast::Html) -> Option<Vec<Node>> {
+    closing_tag(parser, html.value.trim_start())?;
+    let position = html.position.as_ref()?;
+    let written = source.get(position.start.offset..position.end.offset)?;
+    let part = |value: &str, start: Point, end: Point| {
+        Node::Html(mdast::Html {
+            value: value.to_owned(),
+            position: Some(Position { start, end }),
+        })
+    };
+    let mut parts = Vec::new();
+    let mut at = 0;
+    let mut offset = position.start.offset;
+    let lines = html.value.split('\n').zip(written.split('\n'));
+    for (i, (line, written)) in lines.enumerate() {
+        let mut rest = line.trim_start();
+        // The markers of a quote or an item are in the source only.
+        if !written.ends_with(rest) {
+            return None;
+        }
+        while !rest.is_empty() {
+            let before = written.len() - rest.len();
+            let column = if i == 0 { position.start.column } else { 1 };
+            let start = Point::new(position.start.line + i, column + before, offset + before);
+            let Some(tag) = closing_tag(parser, rest) else {
+                let rest = &html.value[at + line.len() - rest.len()..];
+                parts.push(part(rest, start, position.end.clone()));
+                return Some(parts);
+            };
+            let end = Point::new(
+                start.line,
+                start.column + tag.len(),
+                start.offset + tag.len(),
+            );
+            parts.push(part(tag, start, end));
+            rest = rest[tag.len()..].trim_start();
+        }
+        at += line.len() + 1;
+        offset += written.len() + 1;
+    }
+    (parts.len() > 1).then_some(parts)
+}
+
+/// The closing tag of an element ([`is_element`]) that `html` starts with.
+fn closing_tag<'h>(parser: &Parser, html: &'h str) -> Option<&'h str> {
+    let (name, _) = html.strip_prefix("</")?.split_once('>')?;
+    is_element(parser, name.trim()).then(|| &html[..name.len() + "</>".len()])
 }
 
 /// The syntax tree of Markdown `text`, for `RichEditor`: GitHub's Markdown
@@ -343,7 +428,7 @@ fn source_tree(text: &str) -> Node {
     #[cfg(test)]
     SOURCES_SHOWN.with(|shown| shown.set(shown.get() + 1));
     let last = text.rfind('\n').map_or(0, |i| i + 1);
-    let position = Some(markdown::unist::Position::new(
+    let position = Some(Position::new(
         1,
         1,
         0,

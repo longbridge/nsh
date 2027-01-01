@@ -1159,6 +1159,70 @@ fn html_in_markdown() {
 }
 
 #[test]
+fn closing_tags_right_above_other_html_close_their_elements() {
+    let details = |summary: &str, children: Vec<Block>| Block::Details {
+        open: false,
+        summary: vec![t(summary)],
+        children,
+    };
+    // One section after another with no blank line between them, in a quote
+    // too, and text right under the last.
+    let source = "<details>\n<summary>A</summary>\n\ntext A\n\n</details>\n<details>\n<summary>B</summary>\n\ntext B\n\n</details>\nAfter";
+    let sections = vec![
+        details("A", vec![p(vec![t("text A")])]),
+        details("B", vec![p(vec![t("text B")])]),
+        p(vec![t("After")]),
+    ];
+    assert_eq!(blocks(source), sections);
+    assert_eq!(
+        blocks(&format!("> {}", source.replace('\n', "\n> "))),
+        vec![Block::Blockquote {
+            children: sections,
+            alert: None,
+        }]
+    );
+    // Sections in each other, closed on lines in a row.
+    assert_eq!(
+        blocks(
+            "<details>\n<summary>Outer</summary>\n\n<details>\n<summary>Inner</summary>\n\ntext\n\n</details>\n</details>\n\nAfter"
+        ),
+        vec![
+            details("Outer", vec![details("Inner", vec![p(vec![t("text")])])]),
+            p(vec![t("After")]),
+        ]
+    );
+    // An aligned block likewise.
+    assert_eq!(
+        blocks("<div align=\"center\">\n\none\n\n</div>\n<div align=\"right\">\n\ntwo\n\n</div>"),
+        vec![
+            Block::Paragraph {
+                content: vec![t("one")],
+                align: ColumnAlign::Center,
+            },
+            Block::Paragraph {
+                content: vec![t("two")],
+                align: ColumnAlign::Right,
+            },
+        ]
+    );
+
+    // The nodes are where they are written (what a plugin reads).
+    let source = "> </details>\n>  </div> <div>\n> x";
+    let tree = super::tree(&Parser::new(), source, true);
+    let quote = &tree.root.children().expect("blocks")[0];
+    let written: Vec<&str> = quote
+        .children()
+        .expect("blocks")
+        .iter()
+        .map(|node| {
+            let position = node.position().expect("a position");
+            &source[position.start.offset..position.end.offset]
+        })
+        .collect();
+    assert_eq!(written, ["</details>", "</div>", "<div>\n> x"]);
+}
+
+#[test]
 fn tags_of_no_element_are_text() {
     // Not HTML's elements: the tags show as written.
     assert_eq!(
