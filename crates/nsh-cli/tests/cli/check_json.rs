@@ -1,9 +1,11 @@
 //! `nsh check --format json`: the diagnostics agents and CI read from the
 //! CLI.
 
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf, process::Command};
 
 use serde_json::{Value, json};
+
+use crate::test_program;
 
 struct Directory(PathBuf);
 
@@ -34,12 +36,10 @@ fn app(name: &str, app: &str) -> Directory {
     .unwrap();
     fs::write(root.join("App.tsx"), app).unwrap();
     let tsc = root.join("tsc");
-    fs::write(
+    test_program::write(
         &tsc,
         "#!/bin/sh\necho \"App.tsx(3,7): error TS2322: Type 'number' is not assignable to type 'string'.\"\nexit 2\n",
-    )
-    .unwrap();
-    fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     dir
 }
 
@@ -129,7 +129,7 @@ fn check_reports_json_with_codes_and_positions() {
 #[test]
 fn check_reports_codes_and_paths_for_ignored_manifest_fields() {
     let dir = app("check-manifest", CLEAN);
-    fs::write(dir.0.join("tsc"), "#!/bin/sh\nexit 0\n").unwrap();
+    test_program::write(&dir.0.join("tsc"), "#!/bin/sh\nexit 0\n");
     fs::write(
         dir.0.join("nsh.json"),
         r#"{
@@ -245,7 +245,7 @@ function local(Fx) { return <Fx source="shadowed" />; }
 function parameter(BAD) { return <Fx source={BAD} />; }
 "#,
     );
-    fs::write(dir.0.join("tsc"), "#!/bin/sh\nexit 0\n").unwrap();
+    test_program::write(&dir.0.join("tsc"), "#!/bin/sh\nexit 0\n");
     let output = nsh()
         .args(["check", "--format", "json", "--tsc"])
         .arg(dir.0.join("tsc"))
