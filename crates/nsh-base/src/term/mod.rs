@@ -246,6 +246,9 @@ struct SinkText {
     /// ([`Term::clear_input`]): its next change is that reset, not an
     /// edit for the program.
     clearing: bool,
+    /// That emptying may never land (a field that composes, or one without
+    /// the focus, can be left as it is): the next line sends another.
+    may_be_lost: bool,
 }
 
 /// What erases a character before the cursor (the Backspace key's byte).
@@ -291,6 +294,7 @@ impl SinkText {
     fn composed(&mut self, composing: bool) -> String {
         if composing && !self.composing {
             self.composed_from = self.sent.chars().count();
+            self.may_be_lost = true;
         }
         self.composing = composing;
         if composing {
@@ -506,14 +510,21 @@ impl Term {
     /// composes only what is typed next, not every line typed into the
     /// input before (run together, they read as one long word it offers to
     /// correct). An edit like the user's, reported as a change that only
-    /// deletes, so nothing goes to the program.
+    /// deletes, so nothing goes to the program. One emptying at a time: a
+    /// line sent before it has landed stays for a later one, as a second
+    /// change that only deletes would read as the user's.
     fn clear_input(&self) {
-        let typed = self.sink_text.borrow().sent.encode_utf16().count() as u32;
-        if typed > 0 {
-            self.sink_text.borrow_mut().clearing = true;
-            self.sink.set_selection(0, typed);
-            self.sink.insert_text("");
-        }
+        let typed = {
+            let mut sink = self.sink_text.borrow_mut();
+            if sink.sent.is_empty() || (sink.clearing && !sink.may_be_lost) {
+                return;
+            }
+            sink.clearing = true;
+            sink.may_be_lost = false;
+            sink.sent.encode_utf16().count() as u32
+        };
+        self.sink.set_selection(0, typed);
+        self.sink.insert_text("");
     }
 
     /// A key the hidden input reported (a software keyboard's Delete on an
@@ -1323,7 +1334,10 @@ fn sink(
             submit.typed("\r");
             submit.clear_input();
         })
-        .on_focus(move || focus.focused.set(true))
+        .on_focus(move || {
+            focus.sink_text.borrow_mut().may_be_lost = true;
+            focus.focused.set(true);
+        })
         .on_blur(move || blur.focused.set(false))
 }
 
