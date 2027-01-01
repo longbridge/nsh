@@ -532,7 +532,7 @@ mod tests {
             // On screen, where the transition takes it on from.
             CATransaction::flush();
             CATransaction::begin();
-            crate::interaction::transition(&view, &t, || layer.setTransform(moved(0.0, 0.0)));
+            crate::interaction::transition(&view, &t, |_| layer.setTransform(moved(0.0, 0.0)));
             // SAFETY: a plain getter.
             let new = unsafe { layer.animationForKey(ns_string!("transform")) }.expect("runs");
             CATransaction::commit();

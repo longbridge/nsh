@@ -72,29 +72,20 @@ pub(crate) fn transitions(group: u8) -> bool {
 /// without its overshoot.
 const SPRING_CURVE: [f32; 4] = [0.2, 0.9, 0.3, 1.0];
 
-/// Layer properties a transition animates, by group.
-fn keys(props: TransitionProps) -> Vec<&'static NSString> {
-    let mut keys = Vec::new();
-    if props.has(TransitionProps::COLORS) {
-        keys.extend([ns_string!("backgroundColor"), ns_string!("borderColor")]);
-    }
-    if props.has(TransitionProps::OPACITY) {
-        keys.push(ns_string!("opacity"));
-    }
-    if props.has(TransitionProps::TRANSFORM) {
-        keys.push(ns_string!("transform"));
-    }
-    if props.has(TransitionProps::SHADOW) {
-        keys.extend([
-            ns_string!("shadowOpacity"),
-            ns_string!("shadowRadius"),
-            ns_string!("shadowOffset"),
-        ]);
-    }
-    if props.has(TransitionProps::SHAPE) {
-        keys.extend([ns_string!("cornerRadius"), ns_string!("borderWidth")]);
-    }
-    keys
+/// Layer properties a transition animates, each with its group.
+fn keys(props: TransitionProps) -> impl Iterator<Item = (u8, &'static NSString)> {
+    let keys = [
+        (TransitionProps::COLORS, ns_string!("backgroundColor")),
+        (TransitionProps::COLORS, ns_string!("borderColor")),
+        (TransitionProps::OPACITY, ns_string!("opacity")),
+        (TransitionProps::TRANSFORM, ns_string!("transform")),
+        (TransitionProps::SHADOW, ns_string!("shadowOpacity")),
+        (TransitionProps::SHADOW, ns_string!("shadowRadius")),
+        (TransitionProps::SHADOW, ns_string!("shadowOffset")),
+        (TransitionProps::SHAPE, ns_string!("cornerRadius")),
+        (TransitionProps::SHAPE, ns_string!("borderWidth")),
+    ];
+    keys.into_iter().filter(move |&(group, _)| props.has(group))
 }
 
 /// `layer`'s value for `key` (key-value coding).
@@ -210,11 +201,7 @@ fn animate_after(delay: f64, layer: &CALayer, key: &NSString, apply: impl FnOnce
         return;
     }
     // From what is on screen now, mid-animation included.
-    // SAFETY: the presentation layer is only read.
-    let from = match unsafe { layer.presentationLayer() } {
-        Some(presented) => value(&presented, key),
-        None => crate::decor::shown(layer, key),
-    };
+    let from = crate::decor::shown(layer, key);
     apply();
     let (Some(from), Some(to)) = (from, value(layer, key)) else {
         return;
@@ -257,7 +244,20 @@ fn delayed(animation: &CABasicAnimation, delay: f64) {
 
 /// [`animate_geometry`] where the transition restyling the view now animates
 /// `group` ([`transitions`]), after its delay; else `apply` holds at once.
-pub(crate) fn animate_in(group: u8, layer: &CALayer, key: &NSString, apply: impl FnOnce()) {
+/// Costs next to nothing where the layer `is_set` to the value already, as
+/// most are in most transitions.
+pub(crate) fn animate_in(
+    group: u8,
+    layer: &CALayer,
+    key: &NSString,
+    is_set: bool,
+    apply: impl FnOnce(),
+) {
+    // One under way may be headed elsewhere.
+    // SAFETY: a plain getter.
+    if is_set && unsafe { layer.animationForKey(key) }.is_none() {
+        return;
+    }
     let apply = || crate::decor::quiet(apply);
     if transitions(group) {
         animate_after(DELAY.get(), layer, key, apply);
@@ -275,14 +275,14 @@ pub(crate) fn leave_out(group: u8) {
 /// Runs `apply` (which restyles the view) so that the changes animate
 /// along `t`: the view's own layer through explicit animations from its
 /// current (presented) values, its sublayers through implicit ones.
-pub(crate) fn transition(view: &UIView, t: &Transition, apply: impl FnOnce()) {
+/// `apply` gets what the view's own layer shows until now.
+pub(crate) fn transition(view: &UIView, t: &Transition, apply: impl FnOnce(&CALayer)) {
     let layer = view.layer();
-    let keys = keys(t.properties);
     // From what is on screen now, mid-animation included.
     // SAFETY: a plain getter; the presentation copy is only read.
     let from_layer = unsafe { layer.presentationLayer() }.unwrap_or_else(|| layer.clone());
-    let before: Vec<Option<Retained<AnyObject>>> =
-        keys.iter().map(|k| value(&from_layer, k)).collect();
+    let keys = keys(t.properties).map(|(group, key)| (group, key, value(&from_layer, key)));
+    let before: Vec<_> = keys.collect();
     let duration = t.run_ms() as f64 / 1000.0;
     let spring = t.spring;
     let curve = if spring.is_some() {
@@ -298,13 +298,13 @@ pub(crate) fn transition(view: &UIView, t: &Transition, apply: impl FnOnce()) {
     PROPS.set(t.properties);
     let delay = t.delay as f64 / 1000.0;
     DELAY.set(delay);
-    apply();
-    let left = self::keys(PROPS.replace(TransitionProps(0)));
+    apply(&from_layer);
+    let left = PROPS.replace(TransitionProps(0));
     SPRING.set(None);
     DELAY.set(0.0);
     CATransaction::commit();
-    for (key, from) in keys.iter().zip(before) {
-        if !left.contains(key) {
+    for (group, key, from) in before {
+        if !left.has(group) {
             layer.removeAnimationForKey(key);
             continue;
         }
@@ -623,10 +623,10 @@ mod tests {
             let moving = || unsafe { layer.animationForKey(key) }.is_some();
             CATransaction::begin();
             t.spring = spring;
-            transition(&view, &t, || layer.setTransform(pressed));
+            transition(&view, &t, |_| layer.setTransform(pressed));
             assert!(moving());
             t.spring = Some(Spring::default());
-            transition(&view, &t, || layer.setTransform(rest));
+            transition(&view, &t, |_| layer.setTransform(rest));
             let stale = moving();
             CATransaction::commit();
             assert!(!stale, "the view would shrink after release");
