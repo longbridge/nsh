@@ -1,5 +1,5 @@
-// A press on blank space leaves an input editing, as in the desktops' own
-// windows; a row whose keys are the app's ends the editing in its press.
+// A press on a button leaves an input editing on macOS, as AppKit's does; a
+// row whose keys are the app's ends the editing in its press.
 import { Keyboard, keymap, mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 
@@ -19,6 +19,6 @@ mount(() => (
       <Text class="text-white">Row</Text>
     </View>
     <Text class="text-white">{`shortcut: ${count()} rows: ${rows()}`}</Text>
-    <View testID="blank" class="h-10" />
+    <View testID="button" class="h-10 bg-gray-800" onPress={() => {}} />
   </View>
 ));

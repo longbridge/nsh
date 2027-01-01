@@ -1034,8 +1034,9 @@ fn a_popover_the_app_closes_after_keeping_it_open_gives_the_trigger_the_keyboard
     );
 }
 
-/// A popover with a field in it, a plain view `blank` and a button
-/// `control` beside it, and what the field heard.
+/// A popover with a field in it, beside it a `tool` that takes no focus (as
+/// blank space, which the driver does not press) and a `control`, and what
+/// the field heard.
 #[component]
 fn FieldPopoverScreen() -> impl IntoElement {
     let heard = signal(String::new());
@@ -1070,7 +1071,7 @@ fn FieldPopoverScreen() -> impl IntoElement {
                         .on_blur(move || note(" blur")),
                 ),
         )
-        .child(beside("blank", 0.0))
+        .child(beside("tool", 0.0).focusable(false).on_press(|| {}))
         .child(beside("control", 50.0).on_press(|| {}))
         .child(text(move || format!("heard:{}", heard.get())))
 }
@@ -1081,7 +1082,7 @@ fn FieldPopoverScreen() -> impl IntoElement {
 #[test]
 fn a_press_outside_a_popover_ends_the_editing_of_its_field() {
     for os in [Os::MacOs, Os::Windows, Os::Linux] {
-        for (on, moves) in [("blank", false), ("control", os != Os::MacOs)] {
+        for (on, moves) in [("tool", false), ("control", os != Os::MacOs)] {
             let root = nsh_testing::windowed_root::<FieldPopoverScreen>();
             let mut app = start_on(root, false, os, Idiom::Desktop).app;
             app.press_key("tab").unwrap();

@@ -25,10 +25,10 @@ test("the keymap hears undo, redo and select all", async () => {
   expect(app.texts()).toContain("log: mod+z mod+shift+z mod+a");
 });
 
-test("a press on blank space leaves the input editing, and a row that dismisses the keyboard takes the keys", async () => {
+test("a press on a button leaves the input editing, and a row that dismisses the keyboard takes the keys", async () => {
   const app = await open("./fixtures/smoke-press-blur.tsx", desktop);
   await app.type("id:field", "a");
-  await app.press("id:blank");
+  await app.press("id:button");
   await app.keyboard.press("k");
   await app.waitFor("text:/shortcut: 0/");
   expect(app.value("id:field")).toBe("ak");

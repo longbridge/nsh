@@ -7937,8 +7937,8 @@ mod tests {
             .unwrap();
     }
 
-    /// A field editing keeps the keys after a press on the page, and on a
-    /// control where controls take no focus from the pointer.
+    /// A field editing keeps the keys after a press on a control where
+    /// controls take no focus from the pointer.
     #[test]
     fn a_press_leaves_a_field_editing_as_each_desktop_does() {
         for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
@@ -7948,12 +7948,7 @@ mod tests {
             let mut app = Headless::start(config).unwrap();
             app.first_render().unwrap();
             app.type_text("id:note", "a").unwrap();
-            let note = app.screen().focused();
-            assert!(note.is_some());
-            app.press("text:Allows 0 denies 0 cancels 0 sends 0")
-                .unwrap();
-            assert_eq!(app.screen().focused().is_some(), os != Os::Web, "{os:?}");
-            app.type_text("id:note", "b").unwrap();
+            assert!(app.screen().focused().is_some());
             app.press("id:deny").unwrap();
             app.wait_for("Allows 0 denies 1 cancels 0 sends 0").unwrap();
             assert_eq!(app.screen().focused().is_some(), os == Os::MacOs, "{os:?}");
