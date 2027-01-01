@@ -908,8 +908,9 @@ impl Builder<'_> {
                         if let Some(shortcut) = &a.shortcut {
                             self.labels.push((accel.clone(), shortcut_label(shortcut)));
                         }
-                        // The editing roles' keys stay the text field's.
-                        if !a.role.is_some_and(MenuRole::edits_text) {
+                        // The editing roles' keys stay the text field's,
+                        // Quit's Alt+F4 the window's.
+                        if !a.role.is_some_and(MenuRole::edits_text) && !a.shows_system_key() {
                             self.shortcuts.push((accel, action.clone()));
                         }
                     }

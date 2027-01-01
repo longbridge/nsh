@@ -215,6 +215,25 @@ pub(crate) fn press(surface: &Rc<Surface>, vk: u16, modifiers: Modifiers) {
                 time: None,
             },
         );
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        // Alt+F4 is the system's: `DefWindowProc` asks the active window to
+        // close, here the one the key is pressed in, active or not.
+        if down && !handled && vk == 0x73 && modifiers == alt {
+            use windows::Win32::{
+                Foundation::{LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{PostMessageW, SC_CLOSE, WM_SYSCOMMAND},
+            };
+            let hwnd = crate::app_window::hwnd_showing(surface, &surface.input_root());
+            if let Some(shell) = crate::window::shell(hwnd) {
+                shell.close_key.set(true);
+            }
+            let close = WPARAM(SC_CLOSE as usize);
+            // SAFETY: posting to a live window of this thread.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, close, LPARAM(0)) };
+        }
         let moved_to_input = !was_input
             && !matches!(vk, 0x09 | 0x0D | 0x20)
             && crate::text_input::focused_in(surface, window).is_some();

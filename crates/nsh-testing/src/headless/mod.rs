@@ -1946,7 +1946,7 @@ impl Headless {
             .ok_or_else(|| format!("no window {id:?} is open"))?;
         let windows = self.windows.as_mut().ok_or_else(no_windows)?;
         windows
-            .press_close(root)
+            .press_close(root, nsh_core::desktop::CloseReason::CloseButton)
             .map_err(|e| format!("cannot press the close button of window {id:?}: {e}"))?;
         self.report_windows();
         self.done()
@@ -9582,6 +9582,17 @@ mod tests {
         pad_capturing_all(false)
     }
 
+    /// The same in a window that stays open when the user asks to close it.
+    #[component]
+    fn CapturesAllAndStays() -> impl IntoElement {
+        let mut stays = nsh_core::desktop::WindowAttributes::default();
+        stays.close_on_press = Some(false);
+        nsh_core::element::desktop::window()
+            .id("main")
+            .attributes(stays)
+            .content(|| pad_capturing_all(false))
+    }
+
     #[component]
     fn TypesAndCaptures() -> impl IntoElement {
         pad_capturing_all(true)
@@ -9631,8 +9642,13 @@ mod tests {
         let hears = |os, key| pad_hears(crate::windowed_root::<CapturesAll>(), os, &[key], 0);
         assert_eq!(hears(Os::MacOs, "cmd+j"), "+j! -j!");
         assert_eq!(hears(Os::MacOs, "cmd+h"), "+h -h");
-        assert_eq!(hears(Os::Windows, "alt+f4"), "+F4 -F4");
         assert_eq!(hears(Os::Windows, "ctrl+q"), "+q! -q!");
+        let stays = Root::of::<CapturesAllAndStays>();
+        assert_eq!(
+            pad_hears(stays, Os::Windows, &["alt+f4"], 0),
+            "+F4 -F4",
+            "the key that closes the window"
+        );
     }
 
     /// UIKit gives a held key once, no release of a key the keymap took and

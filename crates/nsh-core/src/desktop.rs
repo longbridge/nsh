@@ -877,6 +877,14 @@ impl MenuAction {
             When::Auto => !self.shortcut.is_some_and(|s| s.edits_text()),
         }
     }
+
+    /// Whether the menu only shows its shortcut, a key of the system's:
+    /// Quit's Alt+F4 off a Mac, which closes the window it is pressed in
+    /// ([`Keystroke::reserved`]). Choosing the item quits the app.
+    #[doc(hidden)]
+    pub fn shows_system_key(&self) -> bool {
+        self.role == Some(MenuRole::Quit) && self.shortcut == MenuRole::Quit.shortcut(false)
+    }
 }
 
 /// An item of a menu.

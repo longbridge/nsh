@@ -206,7 +206,9 @@ bubble back up. What NSH adds:
   `quitRequest`, Ctrl+Q and the `quit` role report a quit request to it instead (`chrome::ask_quit`); `Application.restart()` takes
   the same path, then `run_app` starts the program again once the process has exited, `nsh_core::restart`; a development host, feature `dev`, only quits), Ctrl+W closes the
   window (GtkWindow's `window.close`, a bubble-phase shortcut of the window rather than an application accelerator,
-  which would run before everything: the app may bind Ctrl+W), F11 toggles full screen, as GNOME apps do; the dev host's Ctrl+R (`dev.rs`) is a
+  which would run before everything: the app may bind Ctrl+W), and so does Alt+F4 under a window manager that leaves it
+  to the app (a Quit item of the application menu only shows it, `MenuAction::shows_system_key`), F11 toggles full
+  screen, as GNOME apps do; the dev host's Ctrl+R (`dev.rs`) is a
   global-scope `gtk::ShortcutController`. Application accelerators and shortcut triggers also match the key of the
   layout's Latin group, so they work under Cyrillic or Greek layouts.
 - **In a field** (`text_input.rs`), GTK's own bindings edit: Ctrl+arrows, Ctrl+Backspace / Delete, Home / End and their
