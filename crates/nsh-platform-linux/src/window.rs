@@ -1400,12 +1400,13 @@ pub(crate) fn fullscreen_action(window: &gtk::Window) {
 }
 
 /// Ctrl+W closes `window` as a press of the close key (a bubble-phase
-/// shortcut: the app's own Ctrl+W comes first).
+/// shortcut: the app's own Ctrl+W comes first), and Alt+F4 under a window
+/// manager that leaves it to the app.
 pub(crate) fn close_shortcut(window: &gtk::Window) {
     let close = gtk::ShortcutController::new();
     close.set_propagation_phase(gtk::PropagationPhase::Bubble);
     close.add_shortcut(gtk::Shortcut::new(
-        gtk::ShortcutTrigger::parse_string("<Control>w"),
+        gtk::ShortcutTrigger::parse_string("<Control>w|<Alt>F4"),
         Some(gtk::CallbackAction::new(|widget, _| {
             if let Some(window) = widget.downcast_ref::<gtk::Window>() {
                 press_close(window, CloseReason::Shortcut);

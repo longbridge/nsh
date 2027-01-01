@@ -143,6 +143,7 @@ expect Listed: a.txt,drafts
 expect Entries: a.txt:file,drafts:dir
 expect Renamed: false true
 expect Removed: 0
+expect Streamed: chunks of a stream
 expect Missing: ENOENT
 # Outside the granted root, and what the app did not declare: refused,
 # with the capability the call needs.

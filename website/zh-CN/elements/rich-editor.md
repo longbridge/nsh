@@ -140,7 +140,7 @@ import { InputAccessoryView } from "nsh/mobile";
 <RichEditor editor={editor} autoCorrect autoCapitalize="sentences" />
 ```
 
-打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。被更正的单词保留原有格式：粗体单词仍是粗体。代码块中的文本总是按原样输入。
+打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。被更正的单词保留原有格式：粗体单词仍是粗体。代码块中的文本总是按原样输入。在 iOS 上，如果键盘对正在输入的单词有更正，用户触碰别处时会先更正，与 `Input` 一样，所以发送按钮或菜单项读到的是更正后的文本。[建议](#链接字数统计与建议)列表打开时，单词保持原样，按下哪一行就选中哪一行。
 
 ### 气泡菜单
 
@@ -227,6 +227,7 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 粗体、斜体和删除线可以从软换行处开始或结束。例如，取消同一段落中第二行的加粗后，RichEditor 会把结束标记 `**` 写在软换行之前。重新导入后，第一行仍是粗体。
 
 同一段中的空行也会保留。例如，`**计划&#10;&#10;下一步**` 导出为 Markdown 再导入后仍是一个段落，两行文字都保持粗体，中间保留一个空行。
+为了保留段末的软换行，RichEditor 会把换行符写成 `&#10;`，把回车符写成 `&#13;`。
 
 选中的标点也会保留粗体、斜体和删除线。例如，在 `点击“保存”继续` 中加粗 `“保存”`，导出 Markdown 再导入后，“保存”这两个字和两侧的引号仍是粗体，前后的文字保持原样。
 
