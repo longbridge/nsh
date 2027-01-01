@@ -1188,6 +1188,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 if rounds == Rounds::NONE {
                     break;
                 }
+                // None makes it less than what is drawn without rules and large arcs. The
+                // exact count reads the radii it needs.
+                if !is_little(Rounds::NONE, Added::default(), total.again.into()) {
+                    return None;
+                }
                 if told == Told::Arcs && !rounds.are_arcs {
                     continue;
                 }
