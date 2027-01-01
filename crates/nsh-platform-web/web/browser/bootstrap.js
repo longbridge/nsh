@@ -3948,6 +3948,7 @@
 		"desktop",
 		"web"
 	]);
+	const CONTENT_PROPS = /* @__PURE__ */ new Set(["contentStyle", "contentClass"]);
 	const FOLLOWED = /* @__PURE__ */ new Set(["tooltip", "dragPreview"]);
 	function createDom(invoke, values, reactive, live, wake) {
 		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), heldProps = /* @__PURE__ */ new WeakMap(), platformKeys = /* @__PURE__ */ new WeakMap();
@@ -4160,6 +4161,7 @@
 			if (value === void 0 || value === null) held.delete(name);
 			else held.set(name, value);
 		};
+		const unset = (node, name, value) => value === void 0 && CONTENT_PROPS.has(name) && !heldProps.get(node)?.has(name);
 		const platformProps = (node, name, value) => {
 			const previous = heldProps.get(node)?.get(name);
 			hold(node, name, value);
@@ -4234,7 +4236,10 @@
 			]);
 			else insert(parent, child);
 		};
-		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read(), true));
+		const bindProp = (node, name, read) => reactive.renderEffect(() => {
+			const value = read();
+			if (!unset(node, name, value)) prop(node, name, value, true);
+		});
 		const template = (desc) => ({ desc });
 		const make = (desc) => {
 			if (typeof desc === "string") return call(301, [desc]);
@@ -4333,12 +4338,15 @@
 			reactive.renderEffect(() => {
 				const props = given(source) ?? {};
 				const next = Object.keys(props).filter((key) => !Object.hasOwn(skip, key));
-				for (const key of keys) if (!next.includes(key) && !bound.has(key)) prop(node, key, void 0);
+				for (const key of keys) if (!next.includes(key) && !bound.has(key) && !unset(node, key, void 0)) prop(node, key, void 0);
 				for (const key of next) {
 					if (key === "children") continue;
 					if (key === "value" && inputs.has(node)) bindProp(node, key, () => props[key]);
 					else if (apart(props, key)) bindElement(bound, node, key, props, () => given(source)?.[key]);
-					else prop(node, key, props[key]);
+					else {
+						const value = props[key];
+						if (!unset(node, key, value)) prop(node, key, value);
+					}
 				}
 				keys = next;
 			});
