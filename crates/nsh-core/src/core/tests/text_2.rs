@@ -2094,6 +2094,9 @@ fn span_padding_does_not_split_the_word_around_it() {
         ("a non", "-like word", false),
         ("two ", "s here", false),
         ("see (", "), please", false),
+        ("请使用", "类型来", false),
+        ("я", "2", false),
+        ("한", "ゃ", false),
         ("😀 left ", "右", true),
         ("one ", " two", false),
     ] {

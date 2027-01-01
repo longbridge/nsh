@@ -857,16 +857,38 @@ fn padding_break(
     plain: &mut String,
 ) -> bool {
     use unicode_linebreak::{
-        BreakClass::ComplexContext, break_property, linebreaks, split_at_safe,
+        BreakClass::{
+            Alphabetic, CloseParenthesis, ClosePunctuation, ComplexContext, Exclamation,
+            HebrewLetter, Ideographic, InfixSeparator, Numeric, OpenPunctuation, Symbol,
+        },
+        break_property, linebreaks, split_at_safe,
     };
     let byte = pads[i].0;
     let mut right = byte + PADDING_PAIR;
-    // Letters stay together (LB28); a padding attachment separates them (LB20).
-    if byte > 0
-        && s.as_bytes()[byte - 1].is_ascii_alphabetic()
-        && s.as_bytes().get(right).is_some_and(u8::is_ascii_alphabetic)
-    {
-        return true;
+    let class = |c: char| break_property(c as u32);
+    if let (Some(a), Some(b)) = (s[..byte].chars().next_back(), s[right..].chars().next()) {
+        let (a, b) = (class(a), class(b));
+        // Only punctuation outside the padding already holds the attachment (LB13, LB14).
+        if (edge == byte && a == OpenPunctuation)
+            || (edge == right
+                && matches!(
+                    b,
+                    ClosePunctuation | CloseParenthesis | Exclamation | InfixSeparator | Symbol
+                ))
+        {
+            return false;
+        }
+        let simple = |c| {
+            matches!(
+                c,
+                Alphabetic | HebrewLetter | Numeric | ComplexContext | Ideographic
+            )
+        };
+        if simple(a) && simple(b) {
+            return a != Ideographic
+                && b != Ideographic
+                && !(a == ComplexContext && b == ComplexContext);
+        }
     }
     let (_, left) = split_at_safe(&s[..edge]);
     let next = s[edge..].chars().next().expect("inside the paragraph");
@@ -900,9 +922,7 @@ fn padding_break(
         return false;
     };
     // Dictionary breaks (Thai, Lao, Khmer, Burmese) belong to the platform.
-    if break_property(before as u32) == ComplexContext
-        && break_property(after as u32) == ComplexContext
-    {
+    if class(before) == ComplexContext && class(after) == ComplexContext {
         return false;
     }
     let at = plain.len();
@@ -927,6 +947,8 @@ impl AttributedText {
             let opens = self.text[byte..].starts_with(ATTACHMENT_CHAR);
             let edge = if opens { byte } else { byte + PADDING_PAIR };
             let start = unit + joins.len() as u32;
+            spacers.push(start);
+            spacers.push(start + 1);
             if edge != 0
                 && edge < self.text.len()
                 && self.text.as_bytes()[edge - 1] != b' '
@@ -936,8 +958,8 @@ impl AttributedText {
                 && padding_break(&self.text, pads, i, edge, &mut plain)
             {
                 joins.push((edge, unit + u32::from(!opens), opens));
+                spacers.push(start + 2);
             }
-            spacers.extend(start..unit + 2 + joins.len() as u32);
         }
         if joins.is_empty() {
             return;
@@ -952,11 +974,26 @@ impl AttributedText {
         }
         text.push_str(&self.text[prev..]);
         self.text = text;
-        let shift = |x: &mut u32| *x += joins.partition_point(|&(_, at, _)| at < *x) as u32;
+        // Runs are contiguous and attachments are in text order. Links can nest.
+        let mut added = 0;
         for s in &mut self.spans {
-            shift(&mut s.start);
-            shift(&mut s.end);
+            s.start += added as u32;
+            while joins.get(added).is_some_and(|&(_, at, _)| at < s.end) {
+                added += 1;
+            }
+            s.end += added as u32;
         }
+        added = 0;
+        for a in &mut self.attachments {
+            while joins
+                .get(added)
+                .is_some_and(|&(_, at, opens)| at < a.index || (opens && at == a.index))
+            {
+                added += 1;
+            }
+            a.index += added as u32;
+        }
+        let shift = |x: &mut u32| *x += joins.partition_point(|&(_, at, _)| at < *x) as u32;
         for l in &mut self.links {
             shift(&mut l.start);
             shift(&mut l.end);
@@ -967,11 +1004,6 @@ impl AttributedText {
         }
         for c in &mut self.copy_texts {
             shift(&mut c.index);
-        }
-        for a in &mut self.attachments {
-            a.index += joins
-                .partition_point(|&(_, at, opens)| at < a.index || (opens && at == a.index))
-                as u32;
         }
         for (index, _) in &mut alignments.values {
             shift(index);

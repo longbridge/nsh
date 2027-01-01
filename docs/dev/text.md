@@ -357,8 +357,10 @@
   (`text::PADDING_GLUE`): `[U+FFFC][U+2060]text[U+2060][U+FFFC]`. UAX #14 keeps the characters on both sides of a
   word joiner together, and every engine breaks lines by UAX #14 (CoreText, ICU in `StaticLayout`, Pango,
   DirectWrite, the web's `wrap::glue`). After `collect_text`, `AttributedText::join_padding` checks each outer
-  edge separately. It skips spaces and nonwrapping text. Between ASCII letters the attachment adds a break;
-  otherwise compare breaks with and without the padding from that edge's safe split through the next character.
+  edge separately. It skips spaces and nonwrapping text. Where the two line break classes suffice (letters
+  and digits together, ideographs beside them, or punctuation that already holds the attachment on the outside),
+  there is no scan. Otherwise compare breaks with and without the padding from that edge's safe split through
+  the next character.
   Leave two characters of line break class SA to the platform's dictionary (Thai, Lao, Khmer, Burmese).
   Where padding adds a break (between a padded `Vec` and the `s` after it), insert a joiner on that outer edge
   too and shift the UTF-16 offsets, without collecting the paragraph again.
