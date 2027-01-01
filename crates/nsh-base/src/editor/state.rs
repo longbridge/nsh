@@ -216,8 +216,6 @@ pub(crate) struct RowContent {
 pub(crate) struct GutterRow {
     /// The line number to show (from 1), on a row that starts its line.
     pub(crate) number: Option<usize>,
-    /// The line has a caret.
-    pub(crate) active: bool,
     /// A fold can start on the line: `Some(folded)`.
     pub(crate) fold: Option<bool>,
     /// The most serious diagnostic on the line.
@@ -1868,21 +1866,6 @@ impl State {
             return GutterRow::default();
         }
         let line = info.line;
-        // The rows know where the lines start: every row in view asks this
-        // with every edit, and the text would look each one up.
-        let start = info.range.start;
-        let next = self.display.line_row(line + 1);
-        let end = match next < self.display.row_count() {
-            true if self.display.row(next).line == line + 1 => {
-                self.display.row(next).range.start - 1
-            }
-            _ => self.buffer.line_end(line),
-        };
-        let active = self
-            .selections
-            .all()
-            .iter()
-            .any(|s| s.head >= start && s.head <= end);
         let folded = self
             .display
             .folds()
@@ -1905,10 +1888,37 @@ impl State {
         };
         GutterRow {
             number: Some(line + 1),
-            active,
             fold,
             severity,
         }
+    }
+
+    /// Whether display row `row` starts a line that has a caret. Apart from
+    /// [`Self::gutter_row`]: every row in view asks this with every move of a
+    /// caret, and no such move changes where a fold can start, which takes
+    /// reading the line and the next.
+    pub(crate) fn row_is_active(&self, row: usize) -> bool {
+        if row >= self.display.row_count() {
+            return false;
+        }
+        let info = self.display.row(row);
+        if !info.first {
+            return false;
+        }
+        let line = info.line;
+        // The rows know where the lines start: the text would look each up.
+        let start = info.range.start;
+        let next = self.display.line_row(line + 1);
+        let end = match next < self.display.row_count() {
+            true if self.display.row(next).line == line + 1 => {
+                self.display.row(next).range.start - 1
+            }
+            _ => self.buffer.line_end(line),
+        };
+        self.selections
+            .all()
+            .iter()
+            .any(|s| s.head >= start && s.head <= end)
     }
 
     /// Whether a decoration has a gutter mark: the strip of marks is
@@ -4496,9 +4506,8 @@ mod tests {
                 st.selections = Selections::single(Selection::caret(at));
                 let line = st.buffer.line_of(st.primary_head());
                 let active: Vec<usize> = (0..st.display.row_count())
-                    .map(|row| st.gutter_row(row))
-                    .filter(|row| row.active)
-                    .filter_map(|row| row.number)
+                    .filter(|&row| st.row_is_active(row))
+                    .filter_map(|row| st.gutter_row(row).number)
                     .collect();
                 // A hidden line has no row.
                 let shown = (!st.display.is_hidden(line)).then_some(line + 1);

@@ -3,51 +3,65 @@
 //! The first time a `CTLine` is asked where a character is, it looks at every
 //! character it has, which for a line of a thousand characters costs more than
 //! typesetting it: an editor that asks for its caret with every key would do so
-//! with every key. A few characters around the one asked for, typeset on their
-//! own, give the same answer, as long as CoreText puts them where it does in
-//! the line.
+//! with every key. Between two glyphs that have their own widths the caret is
+//! where the first one ends. Elsewhere (beside a mark drawn narrower, with
+//! kerning or letter spacing) a line of the few characters around it, from the
+//! typesetter of the whole text, gives the same answer, as long as its glyphs
+//! are where they are in the line. The typesetter has shaped them already, so
+//! that is a tenth of what typesetting those characters anew takes.
 
 use std::{
-    ops::Range,
-    sync::{Mutex, PoisonError},
+    collections::VecDeque,
+    ops::{Range, RangeInclusive},
+    ptr::NonNull,
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
 };
 
 use objc2_core_foundation::{
-    CFAttributedString, CFIndex, CFRange, CFRetained, CGFloat, CGPoint, Type,
+    CFArray, CFAttributedString, CFDictionary, CFIndex, CFRange, CFRetained, CFString, CFType,
+    CGFloat, CGPoint, CGSize, Type,
 };
-use objc2_core_text::{CTLine, CTRun, CTRunStatus, CTTypesetter};
+use objc2_core_graphics::CGGlyph;
+use objc2_core_text::{
+    CTFont, CTFontOrientation, CTLine, CTRun, CTRunStatus, CTTypesetter, kCTFontAttributeName,
+};
 
 /// The shortest line, in UTF-16 units, that is asked in pieces.
 const LONG: CFIndex = 128;
 
-/// How many units on either side of a caret are typeset with it.
-const AROUND: CFIndex = 10;
+/// How many more characters on either side a piece has when its glyphs are not
+/// where the line has them without.
+const MORE: [usize; 2] = [0, 8];
 
-/// How many units on either side of a caret have to be where they are in the
-/// line. Further out a character may be spaced by one the piece leaves out.
-const NEAR: CFIndex = 4;
-
-/// How many units from the one it was typeset for a piece answers for.
-const REACH: CFIndex = 2;
+/// How many answers are kept.
+const ANSWERS: usize = 4;
 
 /// How many units of a line its first answer takes as long for as a piece
 /// does.
-const PIECE: CFIndex = 32;
+const PIECE: CFIndex = 8;
 
-/// What answers for a long line in pieces: one that is all of a text.
-pub struct LongLine {
+/// What answers for a long line in pieces: one that is all of a text. `T` is
+/// what the lock the text is typeset under holds.
+pub struct LongLine<T> {
     string: CFRetained<CFAttributedString>,
+    typesetter: CFRetained<CTTypesetter>,
+    /// Held while the typesetter works, which is for one thread at a time. Who
+    /// else uses it holds this; once nobody does it is this line's alone.
+    typesetting: Weak<Mutex<T>>,
     /// Its length in UTF-16 units.
     end: CFIndex,
+    /// Whether all of it runs from left to right, once asked.
+    forward: OnceLock<bool>,
     state: Mutex<State>,
 }
 
 // SAFETY: nobody changes the string, and its attributes are what the line itself
-// holds, which its owner sends and shares as well; the lines in the state are
-// immutable, and read under its lock.
-unsafe impl Send for LongLine {}
+// holds, which its owner sends and shares as well. The typesetter works under
+// the lock of `typesetting`, or under the state's when no other owner is left
+// to. The lines in the state are immutable, and read under its lock.
+unsafe impl<T: Send> Send for LongLine<T> {}
 // SAFETY: as above.
-unsafe impl Sync for LongLine {}
+unsafe impl<T: Send> Sync for LongLine<T> {}
 
 #[derive(Default)]
 struct State {
@@ -55,15 +69,16 @@ struct State {
     pieces: CFIndex,
     /// The last one: who asks for a caret often asks for the one beside it.
     last: Option<Piece>,
+    /// The last answers, the oldest first: everything drawn at a caret asks
+    /// for it again.
+    answers: VecDeque<(CFIndex, Carets)>,
 }
 
-/// A few characters of a line.
+/// A few characters of a line, which keep their indices.
 struct Piece {
     line: CFRetained<CTLine>,
-    /// Its first character.
-    from: CFIndex,
-    /// The character it was typeset for.
-    of: CFIndex,
+    /// The characters it has the carets of.
+    of: RangeInclusive<CFIndex>,
     /// How much further right the line has its characters.
     moved: CGFloat,
 }
@@ -72,10 +87,7 @@ impl Piece {
     fn carets(&self, index: CFIndex) -> Carets {
         let mut secondary = CGFloat::NAN;
         // SAFETY: a valid line and out pointer.
-        let primary = unsafe {
-            self.line
-                .offset_for_string_index(index - self.from, &mut secondary)
-        };
+        let primary = unsafe { self.line.offset_for_string_index(index, &mut secondary) };
         (primary + self.moved, secondary + self.moved)
     }
 }
@@ -84,59 +96,152 @@ impl Piece {
 /// line's origin.
 pub type Carets = (CGFloat, CGFloat);
 
-impl LongLine {
-    /// For the line of the characters `range` of `string`, typeset from it as
-    /// it is (not truncated), whose paragraphs run as `rtl` says or, without
-    /// it, as their text does. `None` for a line that is not long, runs from
-    /// right to left, or is only a part of the text, which the line may
-    /// outlive and which may be far longer.
-    pub fn new(string: &CFAttributedString, range: CFRange, rtl: Option<bool>) -> Option<Self> {
+impl<T> LongLine<T> {
+    /// For the line of the characters `range` of `string`, made by its
+    /// `typesetter` as it is (not truncated), whose paragraphs run as `rtl`
+    /// says or, without it, as their text does. Whoever uses the typesetter
+    /// as well does so under the lock `typesetting`. `None` for a line that is
+    /// not long, runs from right to left, or is only a part of the text, which
+    /// the line may outlive and which may be far longer.
+    pub fn new(
+        string: &CFAttributedString,
+        typesetter: impl FnOnce() -> CFRetained<CTTypesetter>,
+        typesetting: &Arc<Mutex<T>>,
+        range: CFRange,
+        rtl: Option<bool>,
+    ) -> Option<Self> {
         let end = range.length;
         if end < LONG || end != string.length() || rtl == Some(true) {
             return None;
         }
         Some(Self {
             string: string.retain(),
+            typesetter: typesetter(),
+            typesetting: Arc::downgrade(typesetting),
             end,
+            forward: OnceLock::new(),
             state: Mutex::default(),
         })
     }
 
     /// The carets at `index`, as `line` (the one this is for) says; `None`
-    /// when the line has to be asked.
+    /// when the line has to be asked. After a joiner (U+200D) that joins
+    /// nothing the line can be wrong by many characters, and this is not.
     pub fn carets(&self, line: &CTLine, index: CFIndex) -> Option<Carets> {
-        self.piece(line, index, |piece| Some(piece.carets(index)))
+        {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, carets)) = state.answers.iter().find(|(of, _)| *of == index) {
+                return Some(*carets);
+            }
+        }
+        let runs = self.runs(line)?;
+        let carets = match self.between(&runs, index) {
+            Some(x) => (x, x),
+            None => self.piece(line, index..=index, index, |piece| {
+                Some(piece.carets(index))
+            })?,
+        };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.answers.len() == ANSWERS {
+            state.answers.pop_front();
+        }
+        state.answers.push_back((index, carets));
+        Some(carets)
     }
 
     /// The character whose caret is nearest `x` (from the line's origin), as
     /// `line` (the one this is for) says; `None` when the line has to be
     /// asked.
     pub fn index_at(&self, line: &CTLine, x: CGFloat) -> Option<CFIndex> {
-        let near = glyph_at(line, x)?;
-        self.piece(line, near, |piece| {
+        let runs = self.runs(line)?;
+        let glyph = runs.glyph_at(x)?;
+        let near = glyph.index();
+        if let Some(next) = glyph.after(&runs)
+            && let Some(left) = self.between(&runs, near)
+            && let Some(right) = self.between(&runs, next.index())
+            && (left - 1e-3..=next.x()).contains(&x)
+        {
+            return Some(match x < f64::midpoint(left, right) {
+                true => near,
+                false => next.index(),
+            });
+        }
+        // With the one before it: who looks for the nearest compares both.
+        let of = self.around(near..near, 1)?;
+        self.piece(line, of.start..=of.end, near, |piece| {
             let at = CGPoint::new(x - piece.moved, 0.0);
             // SAFETY: a valid line.
-            let index = unsafe { piece.line.string_index_for_position(at) } + piece.from;
-            ((near - REACH)..=(near + REACH))
-                .contains(&index)
-                .then_some(index)
+            let index = unsafe { piece.line.string_index_for_position(at) };
+            piece.of.contains(&index).then_some(index)
         })
     }
 
-    /// What `read` finds in a piece around `index`, from the line's start.
-    fn piece<T>(
+    /// The runs of `line`, which are in the order of their characters; `None`
+    /// when any is from right to left.
+    fn runs(&self, line: &CTLine) -> Option<Runs> {
+        // SAFETY: the line's own run array (of CTRuns).
+        let runs = Runs(unsafe { line.glyph_runs() });
+        let forward = self.forward.get_or_init(|| {
+            // SAFETY: a valid run.
+            let status = |run: &CTRun| unsafe { run.status() };
+            (0..runs.0.count())
+                .filter_map(|number| runs.run(number))
+                .all(|run| !status(run).contains(CTRunStatus::RightToLeft))
+        });
+        forward.then_some(runs)
+    }
+
+    /// The caret at `index` when it is between two glyphs, each of one whole
+    /// character and as wide as its font has it.
+    fn between(&self, runs: &Runs, index: CFIndex) -> Option<CGFloat> {
+        if !(1..self.end).contains(&index) {
+            return None;
+        }
+        let left = runs.last(|glyph| glyph.index() < index)?;
+        let glyph = left.after(runs)?;
+        // SAFETY: valid runs.
+        let status = unsafe { glyph.run.status() | left.run.status() };
+        if status.contains(CTRunStatus::NonMonotonic) {
+            return None;
+        }
+        let from = left.index();
+        if glyph.index() != index
+            || left.before(runs).is_some_and(|glyph| glyph.index() == from)
+            || glyph
+                .after(runs)
+                .is_some_and(|glyph| glyph.index() == index)
+        {
+            return None;
+        }
+        // SAFETY: an index within the string.
+        let character = unsafe {
+            let text = self.string.string()?;
+            text.range_of_composed_characters_at_index(from)
+        };
+        if character.location != from || character.length != index - from {
+            return None;
+        }
+        glyph.own_width()?;
+        let end = left.x() + left.own_width()?;
+        (end <= glyph.x() + 1e-3).then_some(end)
+    }
+
+    /// What `read` finds in a piece that answers for `index`; a new one does
+    /// for the characters `of`.
+    fn piece<R>(
         &self,
         line: &CTLine,
+        of: RangeInclusive<CFIndex>,
         index: CFIndex,
-        read: impl FnOnce(&Piece) -> Option<T>,
-    ) -> Option<T> {
+        read: impl FnOnce(&Piece) -> Option<R>,
+    ) -> Option<R> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         // Asked so often, the line itself is cheaper: it answers quickly from
         // its second time on.
         if state.pieces * PIECE >= self.end {
             return None;
         }
-        let found = self.find(&mut state.last, line, index).and_then(|new| {
+        let found = self.find(&mut state.last, line, of, index).and_then(|new| {
             state.pieces += CFIndex::from(new);
             read(state.last.as_ref()?)
         });
@@ -149,69 +254,233 @@ impl LongLine {
     }
 
     /// Makes `piece` one that answers for `index`; whether it is a new one.
-    fn find(&self, piece: &mut Option<Piece>, line: &CTLine, index: CFIndex) -> Option<bool> {
-        if !(0..=self.end).contains(&index) {
+    fn find(
+        &self,
+        piece: &mut Option<Piece>,
+        line: &CTLine,
+        of: RangeInclusive<CFIndex>,
+        index: CFIndex,
+    ) -> Option<bool> {
+        // Whole characters: the line says where a caret inside one is.
+        if !(0..=self.end).contains(&index) || self.character(index)?.start != index {
             return None;
         }
-        // SAFETY: an index within the string. Whole characters: the line says
-        // where a caret inside one is.
-        unsafe {
-            let text = self.string.string()?;
-            if index < self.end
-                && text.range_of_composed_characters_at_index(index).location != index
-            {
-                return None;
-            }
-        }
-        if piece
-            .as_ref()
-            .is_some_and(|p| (p.of - index).abs() <= REACH)
-        {
+        if piece.as_ref().is_some_and(|p| p.of.contains(&index)) {
             return Some(false);
         }
-        *piece = Some(self.typeset(line, index)?);
+        *piece = Some(self.typeset(line, of)?);
         Some(true)
     }
 
-    fn typeset(&self, line: &CTLine, of: CFIndex) -> Option<Piece> {
-        let end = self.end;
-        let near = (of - REACH - NEAR).max(0)..(of + REACH + NEAR).min(end);
-        let whole = places(line, 0, &near, end)?;
-        // SAFETY: a valid string, and indices within it.
-        let (piece, from) = unsafe {
+    /// The units of the character at `index`; none at the end.
+    fn character(&self, index: CFIndex) -> Option<Range<CFIndex>> {
+        if index >= self.end {
+            return Some(self.end..self.end);
+        }
+        // SAFETY: an index within the string.
+        let of = unsafe {
             let text = self.string.string()?;
-            let character = |at| text.range_of_composed_characters_at_index(at);
-            let from = match of - AROUND {
-                at if at > 0 => character(at).location,
-                _ => 0,
-            };
-            let to = match of + AROUND {
-                at if at < end => character(at).location + character(at).length,
-                _ => end,
-            };
-            if to - from > 6 * AROUND {
-                return None;
-            }
-            let part = CFRange {
-                location: from,
-                length: to - from,
-            };
-            let part = CFAttributedString::with_substring(None, Some(&self.string), part)?;
-            (CTTypesetter::with_attributed_string(&part).line(ALL), from)
+            text.range_of_composed_characters_at_index(index)
         };
-        let part = places(&piece, from, &near, end)?;
-        let moved = whole.first()?.1 - part.first()?.1;
-        let same = whole.len() == part.len()
-            && whole
-                .iter()
-                .zip(&part)
-                .all(|(a, b)| a.0 == b.0 && (a.1 - b.1 - moved).abs() < 1e-3);
-        same.then_some(Piece {
-            line: piece,
-            from,
-            of,
-            moved,
+        Some(of.location..of.location + of.length)
+    }
+
+    /// `range` and `count` more characters on either side.
+    fn around(&self, range: Range<CFIndex>, count: usize) -> Option<Range<CFIndex>> {
+        let Range { mut start, mut end } = range;
+        for _ in 0..count {
+            if start > 0 {
+                start = self.character(start - 1)?.start;
+            }
+            end = self.character(end)?.end;
+        }
+        Some(start..end)
+    }
+
+    /// A piece for the characters `of`. A caret is where it is by the glyphs on
+    /// both sides of it, and by what the one before those does to them.
+    fn typeset(&self, line: &CTLine, of: RangeInclusive<CFIndex>) -> Option<Piece> {
+        let start = self.around(*of.start()..*of.start(), 2)?.start;
+        let near = start..self.character(*of.end())?.end;
+        let whole = places(line, &near)?;
+        MORE.iter().find_map(|&more| {
+            let part = self.around(near.clone(), more)?;
+            let part = CFRange {
+                location: part.start,
+                length: part.end - part.start,
+            };
+            let piece = {
+                let typesetting = self.typesetting.upgrade();
+                let _held = typesetting
+                    .as_ref()
+                    .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+                // SAFETY: a range within the typesetter's string.
+                unsafe { self.typesetter.line(part) }
+            };
+            let part = places(&piece, &near)?;
+            let moved = whole.first()?.x - part.first()?.x;
+            // The last can be wider by what comes after it, and no caret is by
+            // that but the one at the end of the line.
+            let last = (near.end < self.end).then_some(whole.last()?.index);
+            let same = whole.len() == part.len()
+                && whole.iter().zip(&part).all(|(a, b)| {
+                    a.index == b.index
+                        && a.glyph == b.glyph
+                        && (a.x - b.x - moved).abs() < 1e-3
+                        && (Some(a.index) == last || (a.width - b.width).abs() < 1e-3)
+                });
+            same.then_some(Piece {
+                line: piece,
+                of: of.clone(),
+                moved,
+            })
         })
+    }
+}
+
+/// The runs of a line.
+struct Runs(CFRetained<CFArray>);
+
+impl Runs {
+    fn run(&self, number: CFIndex) -> Option<&CTRun> {
+        (0..self.0.count()).contains(&number).then(|| {
+            // SAFETY: an index within the array, which holds CTRuns.
+            unsafe { &*self.0.value_at_index(number).cast::<CTRun>() }
+        })
+    }
+
+    /// Glyph `at` of run `number`.
+    fn get(&self, number: CFIndex, at: CFIndex) -> Option<Glyph<'_>> {
+        let run = self.run(number)?;
+        // SAFETY: a valid run.
+        let count = unsafe { run.glyph_count() };
+        (0..count).contains(&at).then_some(Glyph {
+            run,
+            number,
+            at,
+            count,
+        })
+    }
+
+    /// The last glyph `of` holds for, as it does for all before.
+    fn last(&self, of: impl Fn(&Glyph) -> bool) -> Option<Glyph<'_>> {
+        let holds = |number, at| self.get(number, at).is_some_and(|glyph| of(&glyph));
+        let run = first(self.0.count(), |run| !holds(run, 0)) - 1;
+        let count = self.get(run, 0)?.count;
+        self.get(run, first(count, |at| !holds(run, at)) - 1)
+    }
+
+    /// The last glyph that starts left of `x`, or the first.
+    fn glyph_at(&self, x: CGFloat) -> Option<Glyph<'_>> {
+        self.last(|glyph| glyph.x() <= x).or_else(|| self.get(0, 0))
+    }
+}
+
+/// The first of `count` numbers that `of` holds for, as it does for all after;
+/// `count` when it does for none.
+fn first(count: CFIndex, of: impl Fn(CFIndex) -> bool) -> CFIndex {
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let at = CFIndex::midpoint(low, high);
+        match of(at) {
+            true => high = at,
+            false => low = at + 1,
+        }
+    }
+    low
+}
+
+/// A glyph of a line.
+#[derive(Clone, Copy)]
+struct Glyph<'a> {
+    run: &'a CTRun,
+    /// Which of the line's runs that is.
+    number: CFIndex,
+    at: CFIndex,
+    /// How many glyphs the run has.
+    count: CFIndex,
+}
+
+impl<'a> Glyph<'a> {
+    fn before(self, runs: &'a Runs) -> Option<Self> {
+        match self.at {
+            0 => {
+                let count = runs.get(self.number - 1, 0)?.count;
+                runs.get(self.number - 1, count - 1)
+            }
+            at => Some(Glyph { at: at - 1, ..self }),
+        }
+    }
+
+    fn after(self, runs: &'a Runs) -> Option<Self> {
+        match self.at + 1 {
+            at if at < self.count => Some(Glyph { at, ..self }),
+            _ => runs.get(self.number + 1, 0),
+        }
+    }
+
+    fn range(&self) -> CFRange {
+        CFRange {
+            location: self.at,
+            length: 1,
+        }
+    }
+
+    /// The character it is of.
+    fn index(&self) -> CFIndex {
+        let mut index = 0;
+        // SAFETY: a glyph of the run, and room for its index.
+        unsafe {
+            self.run
+                .string_indices(self.range(), NonNull::from(&mut index));
+        }
+        index
+    }
+
+    fn x(&self) -> CGFloat {
+        let mut at = CGPoint::ZERO;
+        // SAFETY: a glyph of the run, and room for its position.
+        unsafe {
+            self.run.positions(self.range(), NonNull::from(&mut at));
+        }
+        at.x
+    }
+
+    fn glyph(&self) -> CGGlyph {
+        let mut glyph = 0;
+        // SAFETY: a glyph of the run, and room for it.
+        unsafe {
+            self.run.glyphs(self.range(), NonNull::from(&mut glyph));
+        }
+        glyph
+    }
+
+    fn width(&self) -> CGFloat {
+        let mut size = CGSize::ZERO;
+        // SAFETY: a glyph of the run, and room for its advance.
+        unsafe {
+            self.run.advances(self.range(), NonNull::from(&mut size));
+        }
+        size.width
+    }
+
+    /// How wide it is, when that is what its font says.
+    fn own_width(&self) -> Option<CGFloat> {
+        let (mut glyph, width) = (self.glyph(), self.width());
+        // SAFETY: a run's font and a glyph of it; the run's attributes have
+        // strings for keys.
+        let own = unsafe {
+            let attributes = self.run.attributes();
+            let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
+            let font = attributes.get(kCTFontAttributeName)?;
+            font.downcast::<CTFont>().ok()?.advances_for_glyphs(
+                CTFontOrientation::Horizontal,
+                NonNull::from(&mut glyph),
+                std::ptr::null_mut(),
+                1,
+            )
+        };
+        (width > 0.0 && (width - own).abs() < 1e-6).then_some(width)
     }
 }
 
@@ -221,99 +490,52 @@ const ALL: CFRange = CFRange {
     length: 0,
 };
 
-/// The character of the last glyph of `line` that starts left of `x`, or of
-/// its first; `None` with any text from right to left.
-fn glyph_at(line: &CTLine, x: CGFloat) -> Option<CFIndex> {
-    // SAFETY: the line's own run array (of CTRuns).
-    let runs = unsafe { line.glyph_runs() };
-    let mut found = None;
-    for i in 0..runs.count() {
-        // SAFETY: an index within the array.
-        let run = unsafe { &*runs.value_at_index(i).cast::<CTRun>() };
-        // SAFETY: a valid run.
-        let (status, glyphs) = unsafe { (run.status(), run.glyph_count()) };
-        if status.contains(CTRunStatus::RightToLeft) {
-            return None;
-        }
-        let mut first = CGPoint::ZERO;
-        if glyphs > 0 {
-            let one = CFRange {
-                location: 0,
-                length: 1,
-            };
-            // SAFETY: a run with a glyph, and room for its position.
-            unsafe { run.positions(one, std::ptr::NonNull::from(&mut first)) };
-            if found.is_none() || first.x <= x {
-                found = Some((run, glyphs));
-            }
-        }
-    }
-    let (run, glyphs) = found?;
-    let mut positions = vec![CGPoint::ZERO; glyphs as usize];
-    // SAFETY: a valid run and a buffer of all its glyphs.
-    unsafe { run.positions(ALL, std::ptr::NonNull::new(positions.as_mut_ptr())?) };
-    let at = positions.partition_point(|p| p.x <= x).saturating_sub(1);
-    let mut index = 0;
-    let one = CFRange {
-        location: at as CFIndex,
-        length: 1,
-    };
-    // SAFETY: a glyph of the run, and room for its index.
-    unsafe { run.string_indices(one, std::ptr::NonNull::from(&mut index)) };
-    Some(index)
+/// A glyph of a line, of the character `index`.
+struct Place {
+    index: CFIndex,
+    glyph: CGGlyph,
+    x: CGFloat,
+    width: CGFloat,
 }
 
-/// The glyphs of `line`, whose characters start at `first`, that are of the
-/// characters `near`: the character of each and its x. Where those reach the
-/// end of the line, at `end`, its width is the last. `None` with any text from
-/// right to left.
-fn places(
-    line: &CTLine,
-    first: CFIndex,
-    near: &Range<CFIndex>,
-    end: CFIndex,
-) -> Option<Vec<(CFIndex, CGFloat)>> {
+/// The glyphs of `line`, which runs from left to right, that are of the
+/// characters `near`.
+fn places(line: &CTLine, near: &Range<CFIndex>) -> Option<Vec<Place>> {
     let mut out = Vec::new();
     let mut indices: Vec<CFIndex> = Vec::new();
     // SAFETY: the line's own run array (of CTRuns).
-    let runs = unsafe { line.glyph_runs() };
-    for i in 0..runs.count() {
-        // SAFETY: an index within the array.
-        let run = unsafe { &*runs.value_at_index(i).cast::<CTRun>() };
+    let runs = Runs(unsafe { line.glyph_runs() });
+    // SAFETY: a valid run.
+    let range = |run: &CTRun| unsafe { run.string_range() };
+    let ends_before = |number| {
+        runs.run(number).is_some_and(|run| {
+            let range = range(run);
+            range.location + range.length <= near.start
+        })
+    };
+    let count = runs.0.count();
+    for number in first(count, |number| !ends_before(number))..count {
+        let run = runs.run(number)?;
+        if range(run).location >= near.end {
+            break;
+        }
         // SAFETY: a valid run.
-        let (range, status, glyphs) =
-            unsafe { (run.string_range(), run.status(), run.glyph_count()) };
-        if status.contains(CTRunStatus::RightToLeft) {
-            return None;
-        }
-        let start = first + range.location;
-        if glyphs <= 0 || start >= near.end || start + range.length <= near.start {
-            continue;
-        }
+        let glyphs = unsafe { run.glyph_count() };
         indices.clear();
         indices.resize(glyphs as usize, 0);
         // SAFETY: a valid run and a buffer of all its glyphs.
-        unsafe { run.string_indices(ALL, std::ptr::NonNull::new(indices.as_mut_ptr())?) };
-        let within = |index: &CFIndex| near.contains(&(first + index));
-        let Some(from) = indices.iter().position(within) else {
-            continue;
-        };
-        let to = indices.iter().rposition(within).map_or(from, |at| at + 1);
-        let mut positions = vec![CGPoint::ZERO; to - from];
-        let some = CFRange {
-            location: from as CFIndex,
-            length: (to - from) as CFIndex,
-        };
-        // SAFETY: a valid run, glyphs of it and a buffer of as many.
-        unsafe { run.positions(some, std::ptr::NonNull::new(positions.as_mut_ptr())?) };
-        let places = indices[from..to].iter().zip(&positions);
-        out.extend(places.map(|(index, at)| (first + index, at.x)));
-    }
-    if near.end == end {
-        let none = std::ptr::null_mut;
-        // SAFETY: a valid line, and no out pointers.
-        let width = unsafe { line.typographic_bounds(none(), none(), none()) };
-        out.push((end, width));
+        unsafe { run.string_indices(ALL, NonNull::new(indices.as_mut_ptr())?) };
+        for (at, &index) in indices.iter().enumerate() {
+            if near.contains(&index) {
+                let glyph = runs.get(number, at as CFIndex)?;
+                out.push(Place {
+                    index,
+                    glyph: glyph.glyph(),
+                    x: glyph.x(),
+                    width: glyph.width(),
+                });
+            }
+        }
     }
     Some(out)
 }
@@ -328,6 +550,8 @@ mod tests {
 
     use super::*;
 
+    // No joiner on its own: after one the line has carets tens of points from
+    // its glyphs.
     const TEXT: &[&str] = &[
         "用",
         "户",
@@ -354,6 +578,7 @@ mod tests {
         "l",
         " ",
         "  ",
+        "\t",
         "1",
         "é",
         "e\u{301}",
@@ -370,7 +595,7 @@ mod tests {
         "=",
         ">",
         "कि",
-        "\u{200d}",
+        "สำ",
         "API",
         "JSON ",
     ];
@@ -407,17 +632,24 @@ mod tests {
     }
 
     fn line(string: &CFAttributedString) -> CFRetained<CTLine> {
-        let all = CFRange {
-            location: 0,
-            length: 0,
-        };
         // SAFETY: a valid string and its whole range.
-        unsafe { CTTypesetter::with_attributed_string(string).line(all) }
+        unsafe { CTTypesetter::with_attributed_string(string).line(ALL) }
+    }
+
+    /// Of `line`, or a part of it, whose text nobody else typesets.
+    fn long_line(
+        string: &CFAttributedString,
+        range: CFRange,
+        rtl: Option<bool>,
+    ) -> Option<LongLine<()>> {
+        // SAFETY: a valid string.
+        let typesetter = || unsafe { CTTypesetter::with_attributed_string(string) };
+        LongLine::new(string, typesetter, &Arc::default(), range, rtl)
     }
 
     /// What `long` says, however often it was asked.
-    fn ask<T>(long: &LongLine, of: impl FnOnce(&LongLine) -> T) -> T {
-        long.state.lock().expect("the state").pieces = 0;
+    fn ask<T>(long: &LongLine<()>, of: impl FnOnce(&LongLine<()>) -> T) -> T {
+        *long.state.lock().expect("the state") = State::default();
         of(long)
     }
 
@@ -443,15 +675,19 @@ mod tests {
             let language = ["zh-Hans", "ja", "en"][round / 3 % 3];
             let kern = if round % 5 == 0 { 0.7 } else { 0.0 };
             // Few kinds of character make one meet each other more often.
-            let kinds: Vec<&str> = (0..3 + random(20))
+            let mut kinds: Vec<&str> = (0..3 + random(20))
                 .map(|_| TEXT[random(TEXT.len())])
                 .collect();
+            // Hardly answered, but not wrong either.
+            if round % 9 == 8 {
+                kinds.push("\u{5e9}");
+            }
             let text: String = (0..400).map(|_| kinds[random(kinds.len())]).collect();
             let string = string(&text, &font, language, kern);
             let line = line(&string);
             // SAFETY: a valid line.
             let range = unsafe { line.string_range() };
-            let long = LongLine::new(&string, range, None).expect("a long line");
+            let long = long_line(&string, range, None).expect("a long line");
             let inside = |index: CFIndex| {
                 // SAFETY: a valid string and an index within it.
                 let of = unsafe {
@@ -494,7 +730,36 @@ mod tests {
             }
         }
         eprintln!("{answered} of {asked}");
-        assert!(answered * 10 > asked * 9, "{answered} of {asked}");
+        assert!(answered * 10 > asked * 8, "{answered} of {asked}");
+    }
+
+    #[test]
+    fn a_caret_between_glyphs_of_their_own_width_needs_no_piece() {
+        let line_of = |font, text: &str| {
+            // SAFETY: a system font without a language.
+            let font = unsafe { CTFont::new_ui_font_for_language(font, 13.0, None) };
+            let font = font.expect("a system font");
+            let string = string(&text.repeat(40), &font, "zh-Hans", 0.0);
+            let line = line(&string);
+            // SAFETY: a valid line.
+            let range = unsafe { line.string_range() };
+            (long_line(&string, range, None).expect("a long line"), line)
+        };
+        let pieces = |long: &LongLine<()>| long.state.lock().expect("the state").pieces;
+        // Between Chinese, between Chinese and Latin, and in Latin.
+        let (long, line) = line_of(CTFontUIFontType::UserFixedPitch, "用户写NSH，配置");
+        for index in 90..108 {
+            let (x, _) = long.carets(&line, index).expect("an answer");
+            // SAFETY: a valid line, and no out pointer.
+            let one = unsafe { line.offset_for_string_index(index, std::ptr::null_mut()) };
+            assert!((x - one).abs() < 1e-3, "{index}: {x}, not {one}");
+            assert_eq!(long.index_at(&line, x + 0.5), Some(index));
+        }
+        assert_eq!(pieces(&long), 0);
+        // Between two marks, one of them narrower.
+        let (long, line) = line_of(CTFontUIFontType::System, "用户写NSH」，配置");
+        long.carets(&line, 97).expect("an answer");
+        assert_eq!(pieces(&long), 1);
     }
 
     #[test]
@@ -507,7 +772,7 @@ mod tests {
         let line = line(&string);
         // SAFETY: a valid line.
         let range = unsafe { line.string_range() };
-        let long = LongLine::new(&string, range, None).expect("a long line");
+        let long = long_line(&string, range, None).expect("a long line");
         assert!(ask(&long, |long| long.carets(&line, 300)).is_some());
         // A tab stop is so far from the line's start, not from the piece's.
         assert!(ask(&long, |long| long.carets(&line, range.length)).is_none());
@@ -523,9 +788,9 @@ mod tests {
         let line = line(&string);
         // SAFETY: a valid line.
         let range = unsafe { line.string_range() };
-        assert!(LongLine::new(&string, range, Some(true)).is_none());
+        assert!(long_line(&string, range, Some(true)).is_none());
         // Its Hebrew shows.
-        let long = LongLine::new(&string, range, None).expect("a long line");
+        let long = long_line(&string, range, None).expect("a long line");
         assert!(ask(&long, |long| long.carets(&line, 200)).is_none());
         assert!(ask(&long, |long| long.index_at(&line, 200.0)).is_none());
         // A part of a text does not answer.
@@ -533,6 +798,6 @@ mod tests {
             location: 2,
             length: 300,
         };
-        assert!(LongLine::new(&string, part, None).is_none());
+        assert!(long_line(&string, part, None).is_none());
     }
 }

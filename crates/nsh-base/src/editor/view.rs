@@ -548,7 +548,6 @@ fn gutter_row(
         let ed = ed.clone();
         computed(move || {
             ed.text_rev.get();
-            ed.sel_rev.get();
             ed.marks_rev.get();
             let row = slot.get().1;
             ed.st.borrow().gutter_row(row)
@@ -584,7 +583,14 @@ fn gutter_row(
                 // The row's number changes with each edit above it: the
                 // text follows it, the element is made again only for
                 // another part.
-                let active = computed(move || info.get().active);
+                let active = {
+                    let ed = ed.clone();
+                    computed(move || {
+                        ed.text_rev.get();
+                        ed.sel_rev.get();
+                        ed.st.borrow().row_is_active(slot.get().1)
+                    })
+                };
                 dynamic(move || {
                     let active = active.get();
                     let el = text(number)

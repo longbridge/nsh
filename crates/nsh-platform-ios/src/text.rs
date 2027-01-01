@@ -1,7 +1,13 @@
 //! CoreText text engine: typesets on the engine thread, draws on the main
 //! thread from finished `CTLine`s, so every text is laid out once.
 
-use std::{cell::RefCell, ffi::c_void, ops::Range, ptr::NonNull, sync::Arc};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    ops::Range,
+    ptr::NonNull,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use nsh_core::{
     Affinity, AttributedText, Color, EllipsizeMode, FamilyName, FontFamily, Point, Points,
@@ -344,9 +350,11 @@ pub struct Prepared {
     framesetter: CFRetained<CTFramesetter>,
     /// The frame the last measure typeset, which laying the text out in a
     /// box it holds takes instead of typesetting it again, along with any
-    /// cached truncation growth. The engine measures and lays a text out on
-    /// its own thread, one after the other.
-    typesetting: RefCell<Typesetting>,
+    /// cached truncation growth. Held while the framesetter works: the engine
+    /// measures and lays a text out on its own thread, one after the other,
+    /// but the main thread can ask a long line for its carets, which its
+    /// typesetter answers ([`LongLine`]).
+    typesetting: Arc<Mutex<Typesetting>>,
     string: CFRetained<CFMutableAttributedString>,
     /// String length in UTF-16 units.
     length: CFIndex,
@@ -417,6 +425,9 @@ struct Measured {
     size: CGSize,
 }
 
+// SAFETY: an immutable frame, only read, under the `typesetting` lock.
+unsafe impl Send for Measured {}
+
 impl Measured {
     /// Whether laying the text out `width` wide and `height` tall breaks
     /// and places its lines as this frame did: as wide (or, for lines
@@ -448,7 +459,7 @@ pub(crate) struct LaidLine {
     /// An ellipsis stands for the text after `range`.
     pub(crate) truncated: bool,
     /// Answers for `line` where its carets are when it is long.
-    long: Option<LongLine>,
+    long: Option<LongLine<Typesetting>>,
 }
 
 /// A laid out line in content coordinates (y down), for hit testing.
@@ -1499,6 +1510,11 @@ impl Prepared {
         (trimmed_line_width(&line) + self.indent).max(0.0)
     }
 
+    /// Held while the framesetter works.
+    fn typesetting(&self) -> MutexGuard<'_, Typesetting> {
+        self.typesetting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn typesetter(&self) -> CFRetained<CTTypesetter> {
         // SAFETY: a valid framesetter.
         unsafe { self.framesetter.typesetter() }
@@ -1685,7 +1701,11 @@ fn prepare_options(
     let string = engine.attributed_string_with_tallest(text, alignments, indent, tallest);
     let attributed: &CFAttributedString = &string;
     // SAFETY: a valid attributed string.
-    let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
+    // With its typesetter, as on macOS: one made from the string shapes it once
+    // more for the typesetter it hands out, which a long line keeps.
+    let framesetter = unsafe {
+        CTFramesetter::with_typesetter(&CTTypesetter::with_attributed_string(attributed))
+    };
     let strut_style = text.paragraph_strut_or_first();
     let attachments: Vec<_> = text
         .attachments
@@ -1731,7 +1751,7 @@ fn prepare_options(
     };
     Prepared {
         framesetter,
-        typesetting: RefCell::default(),
+        typesetting: Arc::default(),
         length: text.text.encode_utf16().count() as CFIndex,
         trailing: trailing_whitespace(&text.text),
         string,
@@ -1786,6 +1806,7 @@ impl TextEngine for CoreTextEngine {
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
+        let mut typesetting = prepared.typesetting();
         let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
         let last = (prepared.max_lines > 0).then(|| prepared.last_line(prepared.max_lines, width));
         // Lines cut by `numberOfLines` are measured by CoreText alone (a
@@ -1797,7 +1818,6 @@ impl TextEngine for CoreTextEngine {
             length: last.end,
         });
         let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
-        let mut typesetting = prepared.typesetting.borrow_mut();
         let mut size = match measured {
             Some((frame, mut size)) => {
                 if prepared.may_undermeasure_last_line && size.height > 0.0 {
@@ -1893,6 +1913,7 @@ impl TextEngine for CoreTextEngine {
     }
 
     fn measure_advance(&self, prepared: &Prepared) -> Points {
+        let _typesetting = prepared.typesetting();
         Points(prepared.advance_width() as f32)
     }
 
@@ -1910,20 +1931,17 @@ impl TextEngine for CoreTextEngine {
         let (width, height) = (size.width.0 as CGFloat, size.height.0 as CGFloat);
         // The frame the text measured this box with: its lines are the same,
         // a constant way further from the bottom of its taller box.
-        let measured = {
-            let mut typesetting = prepared.typesetting.borrow_mut();
-            let measured = typesetting
-                .measured
-                .as_ref()
-                .filter(|m| m.fits(width, height, prepared.flush_left))
-                .map(|m| m.frame.clone());
-            // A frame this box cannot take is not kept: a text laid out
-            // holds its own lines (the taken frame's, shared with it).
-            if measured.is_none() {
-                typesetting.measured = None;
-            }
-            measured
-        };
+        let mut typesetting = prepared.typesetting();
+        let measured = typesetting
+            .measured
+            .as_ref()
+            .filter(|m| m.fits(width, height, prepared.flush_left))
+            .map(|m| m.frame.clone());
+        // A frame this box cannot take is not kept: a text laid out holds
+        // its own lines (the taken frame's, shared with it).
+        if measured.is_none() {
+            typesetting.measured = None;
+        }
         let reused = measured.is_some();
         let mut frame_height = if reused { MEASURE_HEIGHT } else { height };
         let mut frame: CFRetained<CTFrame> = measured.unwrap_or_else(|| {
@@ -1995,7 +2013,13 @@ impl TextEngine for CoreTextEngine {
                         range,
                         caret_end,
                         truncated: false,
-                        long: LongLine::new(&prepared.string, range, prepared.writing_direction),
+                        long: LongLine::new(
+                            &prepared.string,
+                            || prepared.typesetter(),
+                            &prepared.typesetting,
+                            range,
+                            prepared.writing_direction,
+                        ),
                     }
                 })
                 .collect::<Vec<_>>()
@@ -2032,7 +2056,6 @@ impl TextEngine for CoreTextEngine {
                 let mut moved = 0.0;
                 // As `measure` grew the box for it: below the line above.
                 if prepared.ellipsize != EllipsizeMode::Clip {
-                    let mut typesetting = prepared.typesetting.borrow_mut();
                     let cache = prepared.uniform_style.then_some(&mut typesetting.growth);
                     // SAFETY: lines typeset from the prepared string.
                     let (up, _) = unsafe {
@@ -3914,7 +3937,7 @@ mod frame_measure {
             );
             let p = engine.prepare(&t);
             let lines = |size: Size<Points>| {
-                *p.typesetting.borrow_mut() = Typesetting::default();
+                *p.typesetting() = Typesetting::default();
                 engine
                     .layout(&p, size)
                     .downcast::<CoreTextLayout>()
@@ -4071,21 +4094,17 @@ mod frame_measure {
                                         ];
                                         for size in boxes {
                                             engine.measure(&p, width);
-                                            reused += p
-                                                .typesetting
-                                                .borrow()
-                                                .measured
-                                                .as_ref()
-                                                .is_some_and(|m| {
+                                            reused +=
+                                                p.typesetting().measured.as_ref().is_some_and(|m| {
                                                     m.fits(
                                                         size.width.0 as CGFloat,
                                                         size.height.0 as CGFloat,
                                                         p.flush_left,
                                                     )
                                                 })
-                                                as usize;
+                                                    as usize;
                                             let laid = shown(&engine.layout(&p, size));
-                                            *p.typesetting.borrow_mut() = Typesetting::default();
+                                            *p.typesetting() = Typesetting::default();
                                             let fresh = shown(&engine.layout(&p, size));
                                             assert_eq!(
                                                 laid, fresh,
@@ -4136,7 +4155,7 @@ mod frame_measure {
         for _ in 0..rounds {
             for p in &prepared {
                 let size = suggested(p, width);
-                *p.typesetting.borrow_mut() = Typesetting::default();
+                *p.typesetting() = Typesetting::default();
                 std::hint::black_box(engine.layout(p, size));
             }
         }

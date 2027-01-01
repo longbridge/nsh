@@ -462,7 +462,9 @@ pub(super) struct CorePrepared {
     /// Held while the framesetter works: the engine may measure a text at
     /// a new width while the main thread lays it out at the old one
     /// ([`CoreTextLayout`]), and a framesetter is not documented safe for
-    /// that. Uncontended but for that text, for the time of one layout.
+    /// that. Uncontended but for that text, for the time of one layout. A
+    /// long line goes on using its typesetter ([`LongLine`]), under this as
+    /// well for as long as the text is kept.
     /// It keeps the frame the last measure typeset, which laying the text
     /// out in the box it measured takes instead of typesetting it again,
     /// along with any cached truncation growth.
@@ -593,7 +595,7 @@ pub(crate) struct LaidLine {
     /// End of the source a truncated line can display, including its suffix.
     hit_end: CFIndex,
     /// Answers for `line` where its carets are when it is long.
-    long: Option<LongLine>,
+    long: Option<LongLine<Typesetting>>,
 }
 
 /// A text's final layout, made when first read: drawing it, or anything
@@ -606,7 +608,7 @@ pub(crate) struct CoreTextLayout {
     /// What typesets the lines, until they are made: the framesetter,
     /// string and measuring frame it shares with the core's [`Prepared`].
     /// Taken then, so that a layout the core and views keep holds only its
-    /// lines (and the string of a single long one): the core releases its
+    /// lines (and what typeset a single long one): the core releases its
     /// [`Prepared`] once a text is laid out, which frees the typesetting only
     /// once this lets it go too.
     source: std::sync::Mutex<Option<Prepared>>,
@@ -2293,7 +2295,12 @@ impl TextEngine for CoreTextEngine {
         {
             return size.width;
         }
-        Points(prepared.as_core().advance_width() as f32)
+        let prepared = prepared.as_core();
+        let _typesetting = prepared
+            .typesetting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Points(prepared.advance_width() as f32)
     }
 
     fn first_baseline(&self, prepared: &Prepared, width: Points) -> Option<Points> {
@@ -2636,7 +2643,13 @@ fn lay_out(prepared: &CorePrepared, size: Size<Points>) -> LaidLines {
                     range,
                     break_len: break_len(attributed, range),
                     hit_end: range.location + range.length,
-                    long: LongLine::new(attributed, range, prepared.writing_direction),
+                    long: LongLine::new(
+                        attributed,
+                        || prepared.typesetter(),
+                        &prepared.typesetting,
+                        range,
+                        prepared.writing_direction,
+                    ),
                 }
             })
             .collect::<Vec<_>>()
@@ -3748,7 +3761,7 @@ fn draw_backgrounds(
 /// [`CoreTextLayout::lines`] are reported in).
 struct LineBox<'a> {
     line: &'a CTLine,
-    long: Option<&'a LongLine>,
+    long: Option<&'a LongLine<Typesetting>>,
     /// Its characters.
     start: CFIndex,
     end: CFIndex,

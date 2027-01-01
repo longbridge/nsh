@@ -158,8 +158,6 @@ struct PlacedRow {
     slot: usize,
     row: usize,
     geometry: TextGeometry,
-    /// The text the layout is of, once asked.
-    drawn: OnceCell<String>,
     /// The row's text as drawn, once the layout was compared with it; the
     /// inner `None` when the layout is of another text. Empty until asked,
     /// and again when the rows change.
@@ -1597,7 +1595,6 @@ impl DisplayMap {
             slot,
             row,
             geometry,
-            drawn: OnceCell::new(),
             text: OnceCell::new(),
         });
     }
@@ -1672,15 +1669,20 @@ impl DisplayMap {
         let placed = placed.iter().find(|p| p.row == index)?;
         let text = placed.text.get_or_init(|| {
             let text = self.row_text_of(rope, index);
-            let drawn = placed.drawn.get_or_init(|| {
-                let first = placed.geometry.lines().into_iter().next();
-                first.map(|line| line.text).unwrap_or_default()
-            });
+            let padded;
+            let drawn = match placed.geometry.text() {
+                Some(drawn) => drawn,
+                None => {
+                    let first = placed.geometry.lines().into_iter().next();
+                    padded = first.map(|line| line.text).unwrap_or_default();
+                    &padded
+                }
+            };
             // A fold's placeholder, the mark of a cut row and what an input
             // method composes at the end follow the row's own text.
             let same = text.labels.is_empty()
                 && drawn.starts_with(text.text.as_str())
-                && !text.text.chars().any(is_rtl);
+                && !any_rtl_or_break(&text.text);
             same.then_some(text)
         });
         read(placed, text.as_ref()?)
@@ -1897,6 +1899,34 @@ fn has_spaced(text: &str) -> bool {
                 _ => return true,
             },
         };
+    }
+    false
+}
+
+/// Whether what follows `c` is drawn on a line of its own, though the buffer
+/// has it in the same one.
+fn breaks_line(c: char) -> bool {
+    matches!(c, '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Whether any character of `text` is of a right-to-left script or breaks a
+/// line ([`is_rtl`], [`breaks_line`]). A long row asks this of all its text, so
+/// only those characters are looked at whose first byte such a one has.
+fn any_rtl_or_break(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let may_start =
+        |byte: &u8| matches!(byte, 0x0b | 0x0c | 0xc2 | 0xd6..=0xe0 | 0xe2 | 0xef | 0xf0);
+    let mut from = 0;
+    while let Some(at) = bytes[from..].iter().position(may_start) {
+        from += at;
+        // Not inside a character: none of those bytes continues one.
+        let Some(c) = text[from..].chars().next() else {
+            return false;
+        };
+        if is_rtl(c) || breaks_line(c) {
+            return true;
+        }
+        from += c.len_utf8();
     }
     false
 }
@@ -4120,6 +4150,15 @@ mod tests {
                 assert!(first <= unit.saturating_sub(2), "{text:?} at {at}");
                 assert!(first + near.len() > (unit + 1).min(all.len() - 1));
             }
+        }
+    }
+
+    #[test]
+    fn a_text_says_whether_it_has_right_to_left_letters_or_breaks() {
+        for c in '\0'..=char::MAX {
+            let one = is_rtl(c) || breaks_line(c);
+            let text = format!("a用”{c}」b");
+            assert_eq!(any_rtl_or_break(&text), one, "{c:?}");
         }
     }
 
