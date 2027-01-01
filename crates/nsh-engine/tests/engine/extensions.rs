@@ -67,9 +67,34 @@ fn extension(id: &str, code: &str, trial: &Arc<Recorded>) -> LaunchedExtension {
     extension.version = "1.0.0".to_owned();
     extension.build = 2;
     extension.api = nsh_engine::package::ApiVersion::new(1, 2);
-    extension.code = BundleCode::Source(code.to_owned());
+    extension.code = BundleCode::Source(self::code(code));
     extension.trial = Some(trial.clone() as Arc<dyn Trial>);
     extension
+}
+
+/// `contents`, an extension's, for apps on either VM (`nsh publish
+/// --extension --nshs`): `code` without its types is their QuickJS code.
+fn for_both(contents: nsh_engine::package::Contents) -> nsh_engine::package::Contents {
+    #[cfg(feature = "nshs")]
+    if crate::vm::nshs() {
+        use nsh_nshs::extensions::{EXTENSION_VERSION, ExtensionCode};
+        let code = ExtensionCode::of_source(&contents.source).to_bytes();
+        return contents.bytecode(code, EXTENSION_VERSION);
+    }
+    contents
+}
+
+/// `typed` with what only nshs reads left out for QuickJS, the types
+/// written as `/*: string */`.
+fn code(typed: &str) -> String {
+    if crate::vm::nshs() {
+        typed
+            .replace("/*:", ":")
+            .replace("/*!", "")
+            .replace("*/", "")
+    } else {
+        typed.to_owned()
+    }
 }
 
 fn config(bundle: Bundle) -> EngineConfig {
@@ -114,14 +139,14 @@ fn a_failing_extension_fails_its_own_trial_only() {
     );
     let code = r#"
         import { Extensions } from "nsh/extensions";
-        const api = { tools: [] };
+        const api/*: { tools: string[] } */ = { tools: [] };
         Extensions.activate(api).then((results) => {
           const states = Extensions.list().map((e) => `${e.id}:${e.state}`).join(",");
           const outcome = results.map((r) => `${r.id}:${r.ok}`).join(",");
           setTimeout(() => { throw new Error(`report ${outcome} ${states} ${api.tools.join()}`); }, 0);
         });
     "#;
-    let mut bundle = Bundle::source(code.to_owned()).with_extensions(vec![
+    let mut bundle = crate::vm::source(self::code(code)).with_extensions(vec![
         extension(
             "com.example.bad",
             "export default function () { throw new Error('no api'); }",
@@ -129,7 +154,7 @@ fn a_failing_extension_fails_its_own_trial_only() {
         ),
         extension(
             "com.example.good",
-            "export default function (api) { api.tools.push('report'); }",
+            "export default function (api/*: { tools: string[] } */) { api.tools.push('report'); }",
             &good,
         ),
         extension(
@@ -147,8 +172,12 @@ fn a_failing_extension_fails_its_own_trial_only() {
     )
     .unwrap();
     let mut errors = Vec::new();
-    while let Ok(error) = rx.recv_timeout(Duration::from_millis(1500)) {
+    // (Compiling the extensions with the app may take longer than any of
+    // them waits.)
+    let mut wait = Duration::from_secs(60);
+    while let Ok(error) = rx.recv_timeout(wait) {
         errors.push(error);
+        wait = Duration::from_millis(1500);
     }
     drop(engine);
     let of = |id: Option<&str>| {
@@ -207,21 +236,21 @@ fn runtime_hot_install_upgrade_assets_and_uninstall_without_restart() {
                 version: format!("1.0.{build_num}"),
                 build: build_num,
             },
-            source,
+            code(source),
         )
         .extension(Extension::new(APP_ID, ApiVersion::new(1, 2)))
         .asset("hello.txt", asset_text.as_bytes().to_vec());
-        build(&contents, &release, &cert).unwrap()
+        build(&for_both(contents), &release, &cert).unwrap()
     };
 
     let v1_bytes = make_pkg(
         EXT_ID,
         1,
         r#"
-        export default async function activate(api) {
+        export default async function activate(api/*: { events: string[] } */) {
           const text = await (await fetch("asset:/ext/com.example.hotapp.tools/hello.txt")).text();
           api.events.push(`v1:up:${text}`);
-          return () => api.events.push("v1:down");
+          return () => { api.events.push("v1:down"); };
         }
         "#,
         "asset-v1",
@@ -230,7 +259,7 @@ fn runtime_hot_install_upgrade_assets_and_uninstall_without_restart() {
         EXT_ID,
         2,
         r#"
-        export default async function activate(api) {
+        export default async function activate(api/*: { events: string[] } */) {
           const text = await (await fetch("asset:/ext/com.example.hotapp.tools/hello.txt")).text();
           api.events.push(`v2:up:${text}`);
           return async () => {
@@ -249,7 +278,7 @@ fn runtime_hot_install_upgrade_assets_and_uninstall_without_restart() {
         EXT_ID,
         3,
         r#"
-        export default function activate(api) {
+        export default function activate(api/*: { events: string[] } */) {
           api.events.push("v3:up");
         }
         "#,
@@ -288,14 +317,16 @@ fn runtime_hot_install_upgrade_assets_and_uninstall_without_restart() {
             version: "1.0.0".into(),
             build: 1,
         },
-        r#"
-        export default function activate(api) {
+        code(
+            r#"
+        export default function activate(api/*: { events: string[] } */) {
           api.events.push("staged:up");
         }
         "#,
+        ),
     )
     .extension(Extension::new(APP_ID, ApiVersion::new(1, 0)));
-    let staged_bytes = build(&staged_contents, &release, &cert).unwrap();
+    let staged_bytes = build(&for_both(staged_contents), &release, &cert).unwrap();
     let staged_dir = data_dir.join("updates/extensions").join(STAGED_ID);
     std::fs::create_dir_all(&staged_dir).unwrap();
     std::fs::write(staged_dir.join("next.nshpkg"), &staged_bytes).unwrap();
@@ -307,7 +338,7 @@ fn runtime_hot_install_upgrade_assets_and_uninstall_without_restart() {
         const v2 = {v2};
         const tampered = {tampered};
         const v3 = {v3};
-        const api = {{ events: [] }};
+        const api/*: {{ events: string[] }} */ = {{ events: [] }};
         (async () => {{
           const boot = await Extensions.activate(api);
           const r1 = await Extensions.install(v1);
@@ -362,7 +393,7 @@ fn runtime_hot_install_upgrade_assets_and_uninstall_without_restart() {
         v3 = js_array(&v3_bytes),
     );
 
-    let mut bundle = Bundle::source(app_code).with_app_id(Some(APP_ID));
+    let mut bundle = crate::vm::source(code(&app_code)).with_app_id(Some(APP_ID));
     bundle.updater_config = Some(Arc::from(updater_config.into_bytes()));
     let mut cfg = config(bundle);
     cfg.data_dir = Some(data_dir.clone());
@@ -372,7 +403,8 @@ fn runtime_hot_install_upgrade_assets_and_uninstall_without_restart() {
     let sink = AssetsSink(ReportSink(Mutex::new(tx)), given.clone());
     let engine = Engine::start(cfg, || ApproxTextEngine, sink).unwrap();
     let mut done_json = None;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline =
+        std::time::Instant::now() + Duration::from_secs(if crate::vm::nshs() { 60 } else { 5 });
     while std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(err) => {
@@ -463,11 +495,11 @@ fn runtime_hot_install_activation_failure_rolls_back_without_failing_app() {
                 version: format!("1.0.{build_num}"),
                 build: build_num,
             },
-            source,
+            code(source),
         )
         .extension(Extension::new(APP_ID, ApiVersion::new(1, 0)))
         .asset("f.txt", format!("b{build_num}").into_bytes());
-        build(&contents, &release, &cert).unwrap()
+        build(&for_both(contents), &release, &cert).unwrap()
     };
 
     let bad_fresh = make_pkg(
@@ -476,7 +508,7 @@ fn runtime_hot_install_activation_failure_rolls_back_without_failing_app() {
     );
     let good_v1 = make_pkg(
         1,
-        "export default function (api) { api.v1Runs = (api.v1Runs || 0) + 1; return () => { api.disposed = true; }; }",
+        "export default function (api/*: { v1Runs?: number, disposed?: boolean } */) { api.v1Runs = (api.v1Runs || 0) + 1; return () => { api.disposed = true; }; }",
     );
     let bad_v2 = make_pkg(
         2,
@@ -511,7 +543,7 @@ fn runtime_hot_install_activation_failure_rolls_back_without_failing_app() {
         const badFresh = {bad_fresh};
         const goodV1 = {good_v1};
         const badV2 = {bad_v2};
-        const api = {{}};
+        const api/*: {{ v1Runs?: number, disposed?: boolean }} */ = {{}};
         (async () => {{
           await Extensions.activate(api);
           const rBad1 = await Extensions.install(badFresh);
@@ -546,7 +578,7 @@ fn runtime_hot_install_activation_failure_rolls_back_without_failing_app() {
     );
 
     let app_trial = Arc::new(Recorded::default());
-    let mut bundle = Bundle::source(app_code).with_app_id(Some(APP_ID));
+    let mut bundle = crate::vm::source(code(&app_code)).with_app_id(Some(APP_ID));
     bundle.updater_config = Some(Arc::from(updater_config.into_bytes()));
     bundle.trial = Some(app_trial.clone() as Arc<dyn Trial>);
     let mut cfg = config(bundle);
@@ -556,7 +588,8 @@ fn runtime_hot_install_activation_failure_rolls_back_without_failing_app() {
     let engine = Engine::start(cfg, || ApproxTextEngine, ReportSink(Mutex::new(tx))).unwrap();
     let mut ext_errors = Vec::new();
     let mut done_json = None;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline =
+        std::time::Instant::now() + Duration::from_secs(if crate::vm::nshs() { 60 } else { 5 });
     while std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(err) => {
@@ -647,7 +680,7 @@ fn runtime_hot_install_enforces_immutable_host_config_and_refuses_asset_fallback
         "export default function () {}".to_string(),
     )
     .extension(PkgExtension::new(APP_ID, ApiVersion::new(1, 0)));
-    let pkg = build(&contents, &release, &cert).unwrap();
+    let pkg = build(&for_both(contents), &release, &cert).unwrap();
     let nums: Vec<String> = pkg.iter().map(|b| b.to_string()).collect();
     let pkg_js = format!("new Uint8Array([{}])", nums.join(","));
 
@@ -689,13 +722,13 @@ fn runtime_hot_install_enforces_immutable_host_config_and_refuses_asset_fallback
               try {{
                 await Extensions.install(pkg);
               }} catch (e) {{
-                installCode = e.code || "";
+                installCode = (e/*! as any*/).code || "";
               }}
               let uninstallCode = "";
               try {{
                 await Extensions.uninstall("{EXT_ID}");
               }} catch (e) {{
-                uninstallCode = e.code || "";
+                uninstallCode = (e/*! as any*/).code || "";
               }}
               setTimeout(() => {{
                 throw new Error(`DONE:${{installCode}},${{uninstallCode}}`);
@@ -704,7 +737,7 @@ fn runtime_hot_install_enforces_immutable_host_config_and_refuses_asset_fallback
             "#
         );
 
-        let mut bundle = Bundle::source(app_code).with_app_id(Some(bundle_app_id));
+        let mut bundle = crate::vm::source(code(&app_code)).with_app_id(Some(bundle_app_id));
         bundle.updater_config = host_config.map(Arc::from);
         let mut cfg = config(bundle);
         cfg.data_dir = Some(data_dir.clone());
@@ -715,7 +748,8 @@ fn runtime_hot_install_enforces_immutable_host_config_and_refuses_asset_fallback
         let (tx, rx) = mpsc::channel();
         let engine = Engine::start(cfg, || ApproxTextEngine, ReportSink(Mutex::new(tx))).unwrap();
         let mut done = None;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline =
+            std::time::Instant::now() + Duration::from_secs(if crate::vm::nshs() { 60 } else { 5 });
         while std::time::Instant::now() < deadline {
             if let Ok(err) = rx.recv_timeout(Duration::from_millis(200))
                 && let Some(val) = err.message.strip_prefix("Error: DONE:")
@@ -760,11 +794,11 @@ fn runtime_hot_install_failed_trial_asset_refresh_and_uninstall() {
                 version: format!("1.0.{build_num}"),
                 build: build_num,
             },
-            js.to_string(),
+            code(js),
         )
         .extension(PkgExtension::new(APP_ID, ApiVersion::new(1, 0)))
         .asset("hello.txt", txt.as_bytes().to_vec());
-        build(&contents, &release, &cert).unwrap()
+        build(&for_both(contents), &release, &cert).unwrap()
     };
 
     let v1 = make_pkg(1, "export default function () {}", "asset-v1");
@@ -818,7 +852,7 @@ fn runtime_hot_install_failed_trial_asset_refresh_and_uninstall() {
           const aAfterUninstall = await readAsset();
           await Extensions.install(v3);
           // Wait past the 5ms timer so the uncaught exception marks the trial failed.
-          await new Promise((r) => setTimeout(r, 80));
+          await new Promise/*!<void>*/((r) => {{ setTimeout(() => {{ r(); }}, 80); }});
           const summary = JSON.stringify({{ a1, a2, aAfterUninstall }});
           setTimeout(() => {{ throw new Error(`DONE:${{summary}}`); }}, 0);
         }})().catch((e) => {{
@@ -830,7 +864,7 @@ fn runtime_hot_install_failed_trial_asset_refresh_and_uninstall() {
         v3 = js_array(&v3_late_crash),
     );
 
-    let mut bundle = Bundle::source(app_code).with_app_id(Some(APP_ID));
+    let mut bundle = crate::vm::source(code(&app_code)).with_app_id(Some(APP_ID));
     bundle.updater_config = Some(Arc::from(updater_config.into_bytes()));
     let mut cfg = config(bundle);
     cfg.data_dir = Some(data_dir.clone());
@@ -839,7 +873,8 @@ fn runtime_hot_install_failed_trial_asset_refresh_and_uninstall() {
     let engine = Engine::start(cfg, || ApproxTextEngine, ReportSink(Mutex::new(tx))).unwrap();
     let mut done_json = None;
     let mut late_crash_attributed = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline =
+        std::time::Instant::now() + Duration::from_secs(if crate::vm::nshs() { 60 } else { 5 });
     while std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(err) => {

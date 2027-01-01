@@ -368,6 +368,96 @@ impl Drop for ScrollLanded {
     }
 }
 
+crate::pooled_thread_local! {
+    /// The window, by its root node, of the view whose event is dispatched
+    /// now ([`with_event_window`]).
+    static EVENT_WINDOW: Cell<Option<crate::NodeId>> = const { Cell::new(None) };
+}
+
+/// Restores the window [`with_event_window`] set before when it drops.
+pub(crate) struct EventWindow(Option<crate::NodeId>);
+
+impl Drop for EventWindow {
+    fn drop(&mut self) {
+        EVENT_WINDOW.with(|w| w.set(self.0));
+    }
+}
+
+/// While an event of a view in window `window` (its root node) is
+/// dispatched: [`super::dark`] in its listeners, which run with no owner,
+/// reads that window's color scheme, not the main window's.
+pub(crate) fn with_event_window(window: crate::NodeId) -> EventWindow {
+    EventWindow(EVENT_WINDOW.with(|w| w.replace(Some(window))))
+}
+
+/// The window of the view whose event is dispatched now
+/// ([`with_event_window`]).
+pub(crate) fn event_window() -> Option<crate::NodeId> {
+    EVENT_WINDOW.with(Cell::get)
+}
+
+crate::pooled_thread_local! {
+    /// The window, by its root node, whose color scheme the handler of an
+    /// app-wide shortcut or menu item the core runs now reads ([`for_app`]).
+    static APP_WINDOW: Cell<Option<crate::NodeId>> = const { Cell::new(None) };
+}
+
+crate::pooled_thread_local! {
+    /// That window, once the handler runs, with the owner it runs under
+    /// ([`run_handler`]).
+    static HANDLER_WINDOW: Cell<Option<(super::Owner, crate::NodeId)>> =
+        const { Cell::new(None) };
+}
+
+/// Restores the window [`for_app`] set before when it drops.
+pub(crate) struct AppWindow(Option<crate::NodeId>);
+
+impl Drop for AppWindow {
+    fn drop(&mut self) {
+        APP_WINDOW.with(|w| w.set(self.0));
+    }
+}
+
+/// While the core runs the handler of an app-wide shortcut or menu item
+/// (one of every window's, the application menu's, the Dock's, the
+/// tray's, a global shortcut's): [`super::dark`] in it reads the color
+/// scheme of window `window` (its root node), the focused one, wherever
+/// the handler was made.
+pub(crate) fn for_app(window: crate::NodeId) -> AppWindow {
+    AppWindow(APP_WINDOW.with(|w| w.replace(Some(window))))
+}
+
+/// Restores what [`run_handler`] replaced when it drops.
+struct HandlerWindow(Option<(super::Owner, crate::NodeId)>);
+
+impl Drop for HandlerWindow {
+    fn drop(&mut self) {
+        HANDLER_WINDOW.with(|w| w.set(self.0));
+    }
+}
+
+/// Runs `f`, the handler of a shortcut or a menu item, under `owner`, the
+/// owner it was made under. Run for the app ([`for_app`]), its own code
+/// reads that window's color scheme ([`handler_window`]); what runs under
+/// other owners meanwhile (the effects a component API it calls runs
+/// first) still reads its own.
+pub(crate) fn run_handler<R>(owner: super::Owner, f: impl FnOnce() -> R) -> R {
+    owner.run(|| {
+        let _window = APP_WINDOW
+            .with(Cell::take)
+            .map(|window| HandlerWindow(HANDLER_WINDOW.with(|w| w.replace(Some((owner, window))))));
+        f()
+    })
+}
+
+/// The window whose color scheme the code that runs now reads as the
+/// handler of an app-wide shortcut or menu item ([`run_handler`]), if it
+/// is that.
+pub(crate) fn handler_window() -> Option<crate::NodeId> {
+    let (owner, window) = HANDLER_WINDOW.with(Cell::get)?;
+    (super::Owner::current() == owner).then_some(window)
+}
+
 /// Has [`scroll_landed`] answer `landed` to the event dispatched now.
 pub(crate) fn with_scroll_landed(landed: Option<bool>) -> ScrollLanded {
     ScrollLanded(SCROLL_LANDED.with(|l| l.replace(landed)))

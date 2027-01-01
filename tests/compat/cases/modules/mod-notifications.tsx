@@ -1,10 +1,11 @@
 // A case of the API's test suite (docs/dev/compatibility.md):
 // `Notifications` on the headless runtime, where nothing shows them:
 // `permission()` and `requestPermission()` resolve "unavailable", `show`
-// resolves false (a `silent` one, one with an `icon` and one with `actions`
-// too), `setBadge`, `close` and `closeAll` resolve, `on` returns a function
-// that stops listening. An empty `id`, an empty action `id` and a badge that
-// is not a whole number reject with a `RangeError`. Its script checks each.
+// resolves false (a `silent` one and those with an `icon`, `actions` and a
+// `subtitle` too), `setBadge`, `close` and `closeAll` resolve, `on` returns a
+// function that stops listening. An empty `id`, an empty action `id` and a
+// badge that is not a whole number reject with a `RangeError`. Its script
+// checks each.
 import { Notifications, Text, View, signal } from "nsh";
 
 function App() {
@@ -49,7 +50,8 @@ function App() {
             title: "T",
             actions: [{ id: "reply", label: "Reply" }],
           });
-          shown.set(`${loud} ${quiet} ${photo} ${buttons}`);
+          const subject = await Notifications.show({ id: "e", title: "T", subtitle: "S", body: "B" });
+          shown.set(`${loud} ${quiet} ${photo} ${buttons} ${subject}`);
         }}
       >
         <Text>Notify</Text>

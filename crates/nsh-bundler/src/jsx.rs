@@ -51,6 +51,7 @@ use oxc::{
             Expression, ImportDeclarationSpecifier, JSXAttributeItem, JSXAttributeName,
             JSXAttributeValue, JSXChild, JSXElement, JSXElementName, JSXExpression, JSXFragment,
             JSXMemberExpression, JSXMemberExpressionObject, ModuleExportName, Program, Statement,
+            StringLiteral,
         },
         builder::AstBuilder,
     },
@@ -59,7 +60,10 @@ use oxc::{
     parser::Parser,
     semantic::Scoping,
     span::{GetSpan, SourceType, Span},
-    syntax::scope::{ScopeFlags, ScopeId},
+    syntax::{
+        scope::{ScopeFlags, ScopeId},
+        xml_entities::XML_ENTITIES,
+    },
 };
 
 /// What the tag of a primitive compiles to.
@@ -322,7 +326,9 @@ fn clean_text(raw: &str) -> Option<String> {
     (!out.is_empty()).then(|| decode_entities(&out))
 }
 
-fn decode_entities(s: &str) -> String {
+/// `s`, JSX text or a string attribute, with its character references as
+/// characters: the names JSX has (HTML 4's and `&apos;`) and numbers.
+pub(crate) fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_owned();
     }
@@ -331,42 +337,35 @@ fn decode_entities(s: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        // Search the bytes rather than slice the text: byte 12 may fall
-        // inside a character (`& 中文测试`). `;` is ASCII, so its index is a
-        // character boundary, which the slices below rely on.
-        let Some(end) = rest.bytes().take(12).position(|b| b == b';') else {
-            out.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let entity = &rest[1..end];
-        let decoded = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            "nbsp" => Some('\u{a0}'),
-            _ => entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
+        let (c, len) = entity(rest).unwrap_or(('&', 1));
+        out.push(c);
+        rest = &rest[len..];
     }
     out.push_str(rest);
     out
+}
+
+/// The character of the reference `s` starts with (`&amp;`), and the bytes it
+/// takes there.
+pub(crate) fn entity(s: &str) -> Option<(char, usize)> {
+    // Search the bytes rather than slice the text: byte 12 may fall inside a
+    // character (`& 中文测试`). `;` is ASCII, so its index is a character
+    // boundary, which the slices below rely on.
+    let end = s.bytes().take(12).position(|b| b == b';')?;
+    let name = s[..end].strip_prefix('&')?;
+    let c = match name.strip_prefix('#') {
+        Some(number) => number
+            .strip_prefix(['x', 'X'])
+            .map_or_else(|| number.parse().ok(), |h| u32::from_str_radix(h, 16).ok())
+            .and_then(char::from_u32)?,
+        None => XML_ENTITIES.get(name).copied()?,
+    };
+    Some((c, end + 1))
+}
+
+/// The JS string literal of a string attribute (`label="Q&amp;A"`).
+fn attr_string(s: &StringLiteral<'_>) -> String {
+    quote(&decode_entities(&s.value))
 }
 
 /// Whether cleaned JSX text is only spacing: what is left of ASCII spaces or
@@ -939,7 +938,7 @@ impl<'a> Compiler<'a, '_> {
             names.push(name);
             let value = match &a.value {
                 None => "true".to_owned(),
-                Some(JSXAttributeValue::StringLiteral(s)) => quote(&s.value),
+                Some(JSXAttributeValue::StringLiteral(s)) => attr_string(s),
                 Some(JSXAttributeValue::ExpressionContainer(c)) => {
                     constant(c.expression.as_expression()?)?
                 }
@@ -1059,7 +1058,7 @@ impl<'a> Compiler<'a, '_> {
                     match a.value {
                         None => body.push_str(&self.prop(&v, &name, "true")),
                         Some(JSXAttributeValue::StringLiteral(s)) => {
-                            body.push_str(&self.prop(&v, &name, &quote(&s.value)));
+                            body.push_str(&self.prop(&v, &name, &attr_string(&s)));
                         }
                         Some(JSXAttributeValue::ExpressionContainer(c)) => {
                             if let Some(e) = self.expression(c.unbox().expression) {
@@ -1405,7 +1404,7 @@ impl<'a> Compiler<'a, '_> {
                     match a.value {
                         None => props.push(format!("{k}: true")),
                         Some(JSXAttributeValue::StringLiteral(s)) => {
-                            props.push(format!("{k}: {}", quote(&s.value)));
+                            props.push(format!("{k}: {}", attr_string(&s)));
                         }
                         Some(JSXAttributeValue::ExpressionContainer(c)) => {
                             if let Some(mut e) = self.expression(c.unbox().expression) {
@@ -1513,7 +1512,7 @@ impl<'a> Compiler<'a, '_> {
                     }
                     let value = match a.value {
                         None => "true".to_owned(),
-                        Some(JSXAttributeValue::StringLiteral(s)) => quote(&s.value),
+                        Some(JSXAttributeValue::StringLiteral(s)) => attr_string(&s),
                         Some(JSXAttributeValue::ExpressionContainer(c)) => {
                             let c = c.unbox();
                             // `<If>`'s `else` is a branch, kept as a child
@@ -1761,6 +1760,41 @@ mod tests {
         )
         .unwrap();
         assert!(code.contains("A & 中文测试"), "{code}");
+    }
+
+    /// The names TypeScript and Babel decode, in texts and in the string
+    /// attributes of host elements, templates, components and `<If>`; a
+    /// string in braces is JavaScript's and stays as it is written.
+    #[test]
+    fn named_entities_decode_in_text_and_attributes() {
+        assert_eq!(
+            decode_entities("&copy; 2026 &mdash; 3 &times; 4&hellip; &thetasym;"),
+            "© 2026 — 3 × 4… ϑ"
+        );
+        assert_eq!(
+            decode_entities("&nope; &Copy; ?a=1&copy=2 &; &#; &#x; &#xD800;"),
+            "&nope; &Copy; ?a=1&copy=2 &; &#; &#x; &#xD800;"
+        );
+        let code = compile(
+            r#"import { Text, View } from "nsh";
+            declare const Field: any, x: any, f: () => void;
+            export const a = <Text onPress={f} accessibilityLabel="Terms &amp; Privacy">&copy; NSH</Text>;
+            export const b = <View><Text testID="a &lt; b">3 &times; 4</Text></View>;
+            export const c = <Field label="Caf&eacute;" note={"R&amp;D"} />;
+            export const d = <If when={x} else="&mdash;"><Text>x</Text></If>;"#,
+        )
+        .unwrap();
+        for literal in [
+            r#""Terms & Privacy""#,
+            r#""© NSH""#,
+            r#""a < b""#,
+            r#""3 × 4""#,
+            r#""Café""#,
+            r#""R&amp;D""#,
+            r#""—""#,
+        ] {
+            assert!(code.contains(literal), "{literal} in {code}");
+        }
     }
 
     #[test]

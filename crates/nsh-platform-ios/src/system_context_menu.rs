@@ -5,17 +5,27 @@
 //! afterwards: `open`, then a chosen action's `select` with the app's id
 //! (or `previewPress`), then `close`; an action that keeps the menu open is a `selectOpen`, told at
 //! once.
+//!
+//! With `links`, it is the menu of a `TextView`'s link, made while the link
+//! is held. The menus of links open from one interaction on the root view
+//! (one more on each modal; [`LinkMenus`]), so a link and its view hold
+//! nothing for theirs: such a link listens to `EventKind::Menu`. Held, it
+//! lifts by its own lines (a linked image whole) and hears that event with
+//! the finger's place; the component made in answer, which carries that
+//! place (`at`), has what the menu shows ([`Held`]).
 
 use std::{
     cell::{Cell, RefCell},
     ptr::NonNull,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
-use nsh_core::JsonValue;
+use nsh_core::{AttributedText, EventKind, EventPayload, JsonValue, NodeId, PayloadValue};
+use nsh_engine::EngineControl;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
@@ -24,19 +34,21 @@ use objc2::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol};
 use objc2_ui_kit::{
-    UIContextMenuConfiguration, UIContextMenuInteraction, UIContextMenuInteractionAnimating,
-    UIContextMenuInteractionAppearance, UIContextMenuInteractionCommitAnimating,
-    UIContextMenuInteractionCommitStyle, UIContextMenuInteractionDelegate, UIInteraction, UIMenu,
-    UIMenuElement, UIPreviewParameters, UIResponder, UITargetedPreview, UIView, UIViewController,
-    UIWindow,
+    UIBezierPath, UIContextMenuConfiguration, UIContextMenuInteraction,
+    UIContextMenuInteractionAnimating, UIContextMenuInteractionAppearance,
+    UIContextMenuInteractionCommitAnimating, UIContextMenuInteractionCommitStyle,
+    UIContextMenuInteractionDelegate, UIDeferredMenuElement, UIInteraction, UIMenu, UIMenuElement,
+    UIPreviewParameters, UIResponder, UITargetedPreview, UIView, UIViewController, UIWindow,
 };
 
 use crate::{
     component::{ComponentContext, ComponentFactory, NativeComponent},
     decor::PreviewBorder,
+    native_view::NshView,
     system_menu_button::{
-        Choose, Chosen, Entry, keep_item_order, parse_items, update_open, whole_menu,
+        Choose, Chosen, Entry, keep_item_order, menu_of, parse_items, update_open, whole_menu,
     },
+    text_view::TextView,
 };
 
 /// One opening of the menu. UIKit runs a chosen action's handler around
@@ -67,10 +79,65 @@ impl Choice {
     }
 }
 
+/// A link with a menu.
+struct Link {
+    node: NodeId,
+    url: Arc<str>,
+    lifted: Lifted,
+}
+
+/// What the system lifts of a link.
+enum Lifted {
+    /// The lines of a range of a text, while the view shows that text.
+    Lines {
+        view: Weak<TextView>,
+        text: std::sync::Weak<AttributedText>,
+        range: std::ops::Range<usize>,
+    },
+    /// A linked image.
+    View(Weak<UIView>),
+}
+
+/// What fills in a menu shown before its actions are there.
+type Fill = dyn Fn(NonNull<NSArray<UIMenuElement>>);
+
+/// A link held: its menu, from the finger going down on it until the menu
+/// went. The menu opens at once, and its actions come with the component
+/// the app makes for it.
+struct Held {
+    link: Link,
+    /// The finger's place, which the component made for it says too.
+    at: (f32, f32),
+    interaction: Weak<UIContextMenuInteraction>,
+    opening: Rc<Opening>,
+    /// The component with the menu's items, once there.
+    menu: RefCell<Option<Weak<NshContextMenu>>>,
+    /// The system asked for the actions before they were there.
+    fill: RefCell<Option<RcBlock<Fill>>>,
+    shown: Cell<bool>,
+    /// The items changed before the menu was up.
+    stale: Cell<bool>,
+    /// The menu went.
+    ended: Cell<bool>,
+    preview_border: RefCell<Option<PreviewBorder>>,
+}
+
+thread_local! {
+    /// The link held last: one finger opens one menu at a time.
+    static HELD: RefCell<Option<Rc<Held>>> = const { RefCell::new(None) };
+}
+
 pub(crate) struct Ivars {
     entries: RefCell<Vec<Entry>>,
     title: RefCell<String>,
     disabled: Cell<bool>,
+    /// The menu of a held link (`links`), and the place it was held at
+    /// (`at`): it has no interaction of its own.
+    links: Cell<bool>,
+    at: Cell<Option<(f32, f32)>>,
+    /// The link in the trigger whose menu the interaction shows, not the
+    /// trigger's.
+    held: RefCell<Option<Rc<Held>>>,
     /// The app gives a preview (`ContextMenu`'s `preview`).
     previews: Cell<bool>,
     /// The menu is up: from `willDisplay` to `willEnd`.
@@ -118,6 +185,11 @@ struct ActivePreview {
 /// window coalesce into one trailing redraw so rapid updates (such as streaming
 /// text or ticking numbers) stay bounded without losing the final state.
 const REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long a link's menu that is up waits for its actions. The view may
+/// have left, or its text changed, before it heard of the hold: the menu
+/// closes then.
+const ACTIONS_WAIT: Duration = Duration::from_secs(1);
 
 /// Small slack added past a UIKit / Core Animation nominal `delay + run_ms` so
 /// the transaction commit and final presentation frame land before snapshotting.
@@ -368,6 +440,9 @@ define_class!(
         ) {
             self.clear_active_preview();
             animator.setPreferredCommitStyle(UIContextMenuInteractionCommitStyle::Dismiss);
+            if self.ivars().held.borrow().is_some() {
+                return;
+            }
             if let Some(opening) = self.ivars().opening.borrow().clone() {
                 opening.choose(Choice::Preview, &self.ivars().context);
             }
@@ -381,6 +456,9 @@ define_class!(
             _animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
         ) {
             let ivars = self.ivars();
+            if let Some(held) = &*ivars.held.borrow() {
+                return held.show(self.mtm());
+            }
             ivars.shown.set(true);
             if ivars.stale.take() {
                 self.update_soon();
@@ -405,42 +483,19 @@ define_class!(
         ) {
             self.clear_active_preview();
             let ivars = self.ivars();
+            if let Some(held) = ivars.held.take() {
+                return held.end(&ivars.ending, animator, self.mtm());
+            }
             ivars.shown.set(false);
             let ending = ivars.ending.clone();
             ending.begin();
-            // Told once the menu went, a turn later, by when a chosen
-            // action's handler has run: its `select` goes first, in the same
-            // turn, so JS always hears the choice before the dismissal. A
-            // handler running later still is told at once, after it.
-            let (context, opening, mtm) = (ivars.context.clone(), ivars.opening.take(), self.mtm());
-            let preview_border = Rc::new(RefCell::new(ivars.preview_border.take()));
-            let close = move || {
-                let context = context.clone();
-                let opening = MainThreadBound::new(opening.clone(), mtm);
-                let preview_border = MainThreadBound::new(preview_border.clone(), mtm);
-                let ending = MainThreadBound::new(ending.clone(), mtm);
-                DispatchQueue::main().exec_async(move || {
-                    let mtm = MainThreadMarker::new().expect("main queue");
-                    let ending = ending.into_inner(mtm);
-                    let opening = opening.into_inner(mtm);
-                    let preview_border = preview_border.into_inner(mtm);
-                    if let Some(border) = preview_border.borrow_mut().take() {
-                        border.restore();
-                    }
-                    if let Some(opening) = opening {
-                        opening.ended.set(true);
-                        if let Some(choice) = opening.chosen.take() {
-                            choice.tell(&context);
-                        }
-                    }
-                    context.emit("close", JsonValue::Null);
-                    ending.finish();
-                });
+            let end = End {
+                context: Some(ivars.context.clone()),
+                opening: ivars.opening.take(),
+                preview_border: ivars.preview_border.take(),
+                ending,
             };
-            match animator {
-                Some(animator) => animator.addCompletion(&RcBlock::new(close)),
-                None => close(),
-            }
+            end.with(animator, self.mtm());
         }
     }
 );
@@ -468,6 +523,372 @@ impl Ending {
     }
 }
 
+/// A menu that is going away.
+struct End {
+    /// Whom to tell: none when the component never came.
+    context: Option<ComponentContext>,
+    opening: Option<Rc<Opening>>,
+    preview_border: Option<PreviewBorder>,
+    ending: Rc<Ending>,
+}
+
+impl End {
+    /// Told once the menu went, a turn later, by when a chosen action's
+    /// handler has run: its `select` goes first, in the same turn, so JS
+    /// always hears the choice before the dismissal. A handler running later
+    /// still is told at once, after it.
+    fn with(
+        self,
+        animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
+        mtm: MainThreadMarker,
+    ) {
+        let end = Rc::new(RefCell::new(Some(self)));
+        let close = move || {
+            let end = MainThreadBound::new(end.clone(), mtm);
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("main queue");
+                let Some(end) = end.into_inner(mtm).borrow_mut().take() else {
+                    return;
+                };
+                if let Some(border) = end.preview_border {
+                    border.restore();
+                }
+                if let Some(context) = &end.context {
+                    if let Some(opening) = end.opening {
+                        opening.ended.set(true);
+                        if let Some(choice) = opening.chosen.take() {
+                            choice.tell(context);
+                        }
+                    }
+                    context.emit("close", JsonValue::Null);
+                }
+                end.ending.finish();
+            });
+        };
+        match animator {
+            Some(animator) => animator.addCompletion(&RcBlock::new(close)),
+            None => close(),
+        }
+    }
+}
+
+impl Held {
+    /// The menu of the link at `at` of `interaction`'s view, if one with a
+    /// menu is there.
+    fn configuration(
+        interaction: &UIContextMenuInteraction,
+        at: CGPoint,
+        control: &EngineControl,
+        mtm: MainThreadMarker,
+    ) -> Option<(Rc<Self>, Retained<UIContextMenuConfiguration>)> {
+        let host = interaction.view()?;
+        let link = link_at(&host, at)?;
+        let at = host.convertPoint_toView(at, None);
+        let title = origin(&link.url).unwrap_or_default();
+        let held = Rc::new(Held {
+            link,
+            at: (at.x as f32, at.y as f32),
+            interaction: Weak::from_retained(&interaction.retain()),
+            opening: Rc::default(),
+            menu: RefCell::default(),
+            fill: RefCell::default(),
+            shown: Cell::new(false),
+            stale: Cell::new(false),
+            ended: Cell::new(false),
+            preview_border: RefCell::default(),
+        });
+        if let Some(before) = HELD.replace(Some(held.clone())) {
+            before.restore_border();
+            // It keeps the menu, which keeps `before`.
+            before.fill.take();
+        }
+        control.dispatch_event(
+            held.link.node,
+            EventKind::Menu,
+            EventPayload::Map(vec![
+                ("x", PayloadValue::Number(held.at.0.into())),
+                ("y", PayloadValue::Number(held.at.1.into())),
+            ]),
+        );
+        let of = held.clone();
+        let actions = RcBlock::new(move |fill: NonNull<block2::DynBlock<Fill>>| {
+            // SAFETY: UIKit passes a valid block, copied to outlive the
+            // call.
+            let fill = unsafe { fill.as_ref() }.copy();
+            of.fill.replace(Some(fill));
+            of.fill_in();
+        });
+        // SAFETY: the provider's argument is a block UIKit gives.
+        let actions = unsafe { UIDeferredMenuElement::elementWithUncachedProvider(&actions, mtm) };
+        let menu = menu_of(
+            &title,
+            &NSArray::from_retained_slice(&[actions.into_super()]),
+            mtm,
+        );
+        let provider = RcBlock::new(move |_: NonNull<NSArray<UIMenuElement>>| {
+            Retained::as_ptr(&menu).cast_mut()
+        });
+        // SAFETY: no identifier and no preview provider (the link is the
+        // preview); the action provider's block is copied and keeps the menu
+        // it returns alive.
+        let configuration = unsafe {
+            UIContextMenuConfiguration::configurationWithIdentifier_previewProvider_actionProvider(
+                None,
+                std::ptr::null_mut(),
+                RcBlock::as_ptr(&provider),
+                mtm,
+            )
+        };
+        keep_item_order(&configuration);
+        Some((held, configuration))
+    }
+
+    /// Shows the actions once both the system asked for them and the
+    /// component with them is there.
+    fn fill_in(&self) {
+        let Some(menu) = self.menu.borrow().as_ref().and_then(Weak::load) else {
+            return;
+        };
+        let Some(fill) = self.fill.take() else {
+            return;
+        };
+        let actions = menu.menu(&self.opening).children();
+        fill.call((NonNull::from(&*actions),));
+    }
+
+    /// The component with the menu's items, while it is mounted.
+    fn mounted(&self) -> Option<Retained<NshContextMenu>> {
+        let menu = self.menu.borrow().as_ref()?.load()?;
+        menu.window().is_some().then_some(menu)
+    }
+
+    /// The menu is up: it takes the items that changed meanwhile, or closes
+    /// when none come.
+    fn show(self: &Rc<Self>, mtm: MainThreadMarker) {
+        self.shown.set(true);
+        if let Some(menu) = self.mounted() {
+            if self.stale.take() {
+                menu.update_soon();
+            }
+            return;
+        }
+        let held = MainThreadBound::new(Rc::downgrade(self), mtm);
+        let nanos = ACTIONS_WAIT.as_nanos() as i64;
+        let _ = DispatchQueue::main().after(DispatchTime::NOW.time(nanos), move || {
+            let mtm = MainThreadMarker::new().expect("the main queue");
+            if let Some(held) = held.into_inner(mtm).upgrade()
+                && held.mounted().is_none()
+            {
+                held.dismiss();
+            }
+        });
+    }
+
+    fn dismiss(&self) {
+        if self.shown.get()
+            && let Some(interaction) = self.interaction.load()
+        {
+            interaction.dismissMenu();
+        }
+    }
+
+    fn preview(&self, mtm: MainThreadMarker) -> Option<Retained<UITargetedPreview>> {
+        match &self.link.lifted {
+            Lifted::Lines { view, text, range } => {
+                lines_preview(&*view.load()?, text, range.clone(), mtm)
+            }
+            Lifted::View(view) => lifted_view(&*view.load()?, &self.preview_border, mtm),
+        }
+    }
+
+    fn restore_border(&self) {
+        if let Some(border) = self.preview_border.take() {
+            border.restore();
+        }
+    }
+
+    fn end(
+        &self,
+        ending: &Rc<Ending>,
+        animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
+        mtm: MainThreadMarker,
+    ) {
+        self.shown.set(false);
+        self.ended.set(true);
+        self.fill.take();
+        ending.begin();
+        let menu = self.menu.borrow().as_ref().and_then(Weak::load);
+        let end = End {
+            context: menu.map(|menu| menu.ivars().context.clone()),
+            opening: Some(self.opening.clone()),
+            preview_border: self.preview_border.take(),
+            ending: ending.clone(),
+        };
+        end.with(animator, mtm);
+    }
+}
+
+pub(crate) struct LinkMenusIvars {
+    control: EngineControl,
+    held: RefCell<Option<Rc<Held>>>,
+    ending: Rc<Ending>,
+}
+
+define_class!(
+    /// The menus of the links in a root view or a modal: the delegate of the
+    /// interaction on it.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = LinkMenusIvars]
+    pub(crate) struct LinkMenus;
+
+    unsafe impl NSObjectProtocol for LinkMenus {}
+
+    unsafe impl UIContextMenuInteractionDelegate for LinkMenus {
+        #[unsafe(method_id(contextMenuInteraction:configurationForMenuAtLocation:))]
+        fn configuration_for_menu(
+            &self,
+            interaction: &UIContextMenuInteraction,
+            location: CGPoint,
+        ) -> Option<Retained<UIContextMenuConfiguration>> {
+            self.configuration(interaction, location)
+        }
+
+        #[unsafe(method_id(contextMenuInteraction:configuration:highlightPreviewForItemWithIdentifier:))]
+        fn highlight_preview(
+            &self,
+            _interaction: &UIContextMenuInteraction,
+            _configuration: &UIContextMenuConfiguration,
+            _identifier: &ProtocolObject<dyn NSCopying>,
+        ) -> Option<Retained<UITargetedPreview>> {
+            self.preview()
+        }
+
+        #[unsafe(method_id(contextMenuInteraction:configuration:dismissalPreviewForItemWithIdentifier:))]
+        fn dismissal_preview(
+            &self,
+            _interaction: &UIContextMenuInteraction,
+            _configuration: &UIContextMenuConfiguration,
+            _identifier: &ProtocolObject<dyn NSCopying>,
+        ) -> Option<Retained<UITargetedPreview>> {
+            self.preview()
+        }
+
+        // Before iOS 16 the system asks for the previews without an item.
+        #[unsafe(method_id(contextMenuInteraction:previewForHighlightingMenuWithConfiguration:))]
+        fn highlighting_preview(
+            &self,
+            _interaction: &UIContextMenuInteraction,
+            _configuration: &UIContextMenuConfiguration,
+        ) -> Option<Retained<UITargetedPreview>> {
+            self.preview()
+        }
+
+        #[unsafe(method_id(contextMenuInteraction:previewForDismissingMenuWithConfiguration:))]
+        fn dismissing_preview(
+            &self,
+            _interaction: &UIContextMenuInteraction,
+            _configuration: &UIContextMenuConfiguration,
+        ) -> Option<Retained<UITargetedPreview>> {
+            self.preview()
+        }
+
+        #[unsafe(method(contextMenuInteraction:willPerformPreviewActionForMenuWithConfiguration:animator:))]
+        fn will_perform_preview_action(
+            &self,
+            _interaction: &UIContextMenuInteraction,
+            _configuration: &UIContextMenuConfiguration,
+            animator: &ProtocolObject<dyn UIContextMenuInteractionCommitAnimating>,
+        ) {
+            animator.setPreferredCommitStyle(UIContextMenuInteractionCommitStyle::Dismiss);
+        }
+
+        #[unsafe(method(contextMenuInteraction:willDisplayMenuForConfiguration:animator:))]
+        fn will_display(
+            &self,
+            _interaction: &UIContextMenuInteraction,
+            _configuration: &UIContextMenuConfiguration,
+            _animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
+        ) {
+            if let Some(held) = &*self.ivars().held.borrow() {
+                held.show(self.mtm());
+            }
+        }
+
+        #[unsafe(method(contextMenuInteraction:willEndForConfiguration:animator:))]
+        fn will_end(
+            &self,
+            _interaction: &UIContextMenuInteraction,
+            _configuration: &UIContextMenuConfiguration,
+            animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
+        ) {
+            if let Some(held) = self.ivars().held.take() {
+                held.end(&self.ivars().ending, animator, self.mtm());
+            }
+        }
+    }
+);
+
+impl LinkMenus {
+    /// Opens the menus of the links in `root`, while it is kept.
+    pub(crate) fn attach(
+        root: &UIView,
+        control: EngineControl,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(LinkMenusIvars {
+            control,
+            held: RefCell::default(),
+            ending: Rc::default(),
+        });
+        // SAFETY: NSObject's designated initializer.
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        let interaction = UIContextMenuInteraction::initWithDelegate(
+            UIContextMenuInteraction::alloc(mtm),
+            ProtocolObject::from_ref(&*this),
+        );
+        // SAFETY: UIView's `addInteraction:` with a UIInteraction; the view
+        // keeps it, the interaction keeps its delegate weakly.
+        let () = unsafe { msg_send![root, addInteraction: &*interaction] };
+        this
+    }
+
+    fn configuration(
+        &self,
+        interaction: &UIContextMenuInteraction,
+        location: CGPoint,
+    ) -> Option<Retained<UIContextMenuConfiguration>> {
+        let ivars = self.ivars();
+        if ivars.ending.under_way() {
+            return None;
+        }
+        // A `ContextMenu` around the link opens its menu.
+        let host = interaction.view()?;
+        let link = link_at(&host, location)?;
+        let answered = HELD.with_borrow(|held| {
+            held.as_ref().is_some_and(|held| {
+                held.link.node == link.node
+                    && !held.ended.get()
+                    && held
+                        .interaction
+                        .load()
+                        .is_some_and(|other| !std::ptr::eq(&*other, interaction))
+            })
+        });
+        if answered {
+            return None;
+        }
+        let (held, configuration) =
+            Held::configuration(interaction, location, &ivars.control, self.mtm())?;
+        ivars.held.replace(Some(held));
+        Some(configuration)
+    }
+
+    fn preview(&self) -> Option<Retained<UITargetedPreview>> {
+        self.ivars().held.borrow().as_ref()?.preview(self.mtm())
+    }
+}
+
 impl Opening {
     /// The user chose: told now when the dismissal was, else with it.
     fn choose(&self, choice: Choice, context: &ComponentContext) {
@@ -485,6 +906,9 @@ impl NshContextMenu {
             entries: RefCell::default(),
             title: RefCell::default(),
             disabled: Cell::new(false),
+            links: Cell::new(false),
+            at: Cell::new(None),
+            held: RefCell::default(),
             previews: Cell::new(false),
             shown: Cell::new(false),
             stale: Cell::new(false),
@@ -681,6 +1105,9 @@ impl NshContextMenu {
     /// Puts the interaction on the view around the trigger, moving it there
     /// from where it was.
     fn attach(&self) {
+        if self.ivars().links.get() {
+            return;
+        }
         let Some((host, _)) = self.host() else { return };
         let ivars = self.ivars();
         let on_host = ivars
@@ -707,6 +1134,13 @@ impl NshContextMenu {
     }
 
     fn detach(&self) {
+        // Its view went with the link's menu up.
+        if let Some(held) = self.held() {
+            held.dismiss();
+        }
+        if let Some(held) = &*self.ivars().held.borrow() {
+            held.restore_border();
+        }
         self.clear_active_preview();
         self.restore_preview_border();
         if let Some((interaction, view)) = self.ivars().interaction.take()
@@ -732,7 +1166,19 @@ impl NshContextMenu {
         location: CGPoint,
     ) -> Option<Retained<UIContextMenuConfiguration>> {
         let ivars = self.ivars();
-        if ivars.disabled.get() || ivars.ending.under_way() || ivars.entries.borrow().is_empty() {
+        if ivars.ending.under_way() {
+            return None;
+        }
+        // A link in the trigger with a menu of its own shows that one.
+        let link = Held::configuration(interaction, location, ivars.context.control(), self.mtm());
+        if let Some((held, configuration)) = link {
+            ivars.held.replace(Some(held));
+            return Some(configuration);
+        }
+        if let Some(held) = ivars.held.take() {
+            held.restore_border();
+        }
+        if ivars.disabled.get() || ivars.entries.borrow().is_empty() {
             return None;
         }
         let host = interaction.view()?;
@@ -810,6 +1256,19 @@ impl NshContextMenu {
     /// closes.
     fn update_shown(&self) {
         let ivars = self.ivars();
+        if ivars.links.get() {
+            let Some(held) = self.held() else { return };
+            if !held.shown.get() {
+                held.stale.set(true);
+                return;
+            }
+            if ivars.entries.borrow().is_empty() {
+                held.dismiss();
+            } else if let Some(interaction) = held.interaction.load() {
+                update_open(&interaction, &self.menu(&held.opening));
+            }
+            return;
+        }
         if !ivars.shown.get() {
             ivars.stale.set(true);
             return;
@@ -824,6 +1283,40 @@ impl NshContextMenu {
             interaction.dismissMenu();
         } else {
             update_open(&interaction, &self.menu(&opening));
+        }
+    }
+
+    /// The held link whose menu's items these are.
+    fn held(&self) -> Option<Rc<Held>> {
+        HELD.with_borrow(|held| {
+            let held = held.as_ref()?;
+            let menu = held.menu.borrow().as_ref()?.load()?;
+            std::ptr::eq::<Self>(&*menu, self).then(|| held.clone())
+        })
+    }
+
+    /// Gives the menu of the link held at `at` these items (`links`).
+    fn give_held(&self) {
+        let ivars = self.ivars();
+        if !ivars.links.get() || ivars.entries.borrow().is_empty() {
+            return;
+        }
+        let held = HELD.with_borrow(|held| held.clone());
+        if let Some(held) = held
+            && ivars.at.get() == Some(held.at)
+            && held.mounted().is_none()
+        {
+            // Too late: the menu went before its items were there.
+            if held.ended.get() {
+                return ivars.context.emit("close", JsonValue::Null);
+            }
+            let menu = Weak::from_retained(&self.retain());
+            let again = held.menu.replace(Some(menu)).is_some();
+            if held.fill.borrow().is_some() {
+                held.fill_in();
+            } else if again {
+                self.update_shown();
+            }
         }
     }
 
@@ -842,29 +1335,145 @@ impl NshContextMenu {
     /// (each corner as drawn), on the system's platter behind what it
     /// leaves transparent.
     fn preview(&self) -> Option<Retained<UITargetedPreview>> {
-        let trigger = self.ivars().trigger.borrow().as_ref()?.load()?;
-        trigger.window()?;
-        if !self
-            .ivars()
-            .preview_border
-            .borrow()
-            .as_ref()
-            .is_some_and(|b| b.matches(&trigger))
-        {
-            self.restore_preview_border();
-            self.ivars()
-                .preview_border
-                .replace(PreviewBorder::take(&trigger));
+        let ivars = self.ivars();
+        if let Some(held) = &*ivars.held.borrow() {
+            return held.preview(self.mtm());
         }
-        let mtm = self.mtm();
-        let parameters = UIPreviewParameters::new(mtm);
-        parameters.setVisiblePath(Some(&crate::decor::outline(&trigger)));
-        Some(UITargetedPreview::initWithView_parameters(
-            UITargetedPreview::alloc(mtm),
-            &trigger,
-            &parameters,
-        ))
+        let trigger = ivars.trigger.borrow().as_ref()?.load()?;
+        lifted_view(&trigger, &ivars.preview_border, self.mtm())
     }
+}
+
+/// `view` as the system lifts it: itself, clipped to its outline, its border
+/// drawn on what is lifted (`border` puts it back).
+fn lifted_view(
+    view: &UIView,
+    border: &RefCell<Option<PreviewBorder>>,
+    mtm: MainThreadMarker,
+) -> Option<Retained<UITargetedPreview>> {
+    view.window()?;
+    if !border.borrow().as_ref().is_some_and(|b| b.matches(view)) {
+        if let Some(old) = border.take() {
+            old.restore();
+        }
+        border.replace(PreviewBorder::take(view));
+    }
+    let parameters = UIPreviewParameters::new(mtm);
+    parameters.setVisiblePath(Some(&crate::decor::outline(view)));
+    Some(UITargetedPreview::initWithView_parameters(
+        UITargetedPreview::alloc(mtm),
+        view,
+        &parameters,
+    ))
+}
+
+/// `range` of `text` as the system lifts it: its lines, while `view` still
+/// shows that text.
+fn lines_preview(
+    view: &TextView,
+    text: &std::sync::Weak<AttributedText>,
+    range: std::ops::Range<usize>,
+    mtm: MainThreadMarker,
+) -> Option<Retained<UITargetedPreview>> {
+    view.window()?;
+    if !std::ptr::eq(Arc::as_ptr(&view.attributed()?), text.as_ptr()) {
+        return None;
+    }
+    let path = UIBezierPath::bezierPath();
+    for (rect, ..) in view.range_rects(range.start, range.end) {
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            continue;
+        }
+        let line = CGRect::new(
+            CGPoint::new(rect.origin.x - 0.5, rect.origin.y - 1.0),
+            CGSize::new(rect.size.width + 1.0, rect.size.height + 2.0),
+        );
+        let radius = 4.0_f64.min(line.size.width.min(line.size.height) / 2.0);
+        path.appendPath(&UIBezierPath::bezierPathWithRoundedRect_cornerRadius(
+            line, radius,
+        ));
+    }
+    if path.isEmpty() {
+        return None;
+    }
+    let parameters = UIPreviewParameters::new(mtm);
+    parameters.setVisiblePath(Some(&path));
+    Some(UITargetedPreview::initWithView_parameters(
+        UITargetedPreview::alloc(mtm),
+        view,
+        &parameters,
+    ))
+}
+
+/// Where a link's menu says it goes: `url`'s scheme, host and port, without
+/// `user:password@`. None for a URL without a host.
+fn origin(url: &str) -> Option<String> {
+    let (head, _) = nsh_core::open_url::hint_url(url, 128)?;
+    let (scheme, authority) = head.split_once("//")?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    (!host.is_empty()).then(|| format!("{scheme}//{host}"))
+}
+
+/// The link with a menu at `at` (in `scope`'s coordinates): none where a
+/// `ContextMenu` closer to the finger has items.
+fn link_at(scope: &UIView, at: CGPoint) -> Option<Link> {
+    let mut next = scope.hitTest_withEvent(at, None);
+    while let Some(view) = next {
+        let link = if let Some(text) = view.downcast_ref::<TextView>() {
+            let at = scope.convertPoint_toView(at, Some(text));
+            text.menu_link_at(at).map(|(span, url, of)| Link {
+                node: span.node,
+                url,
+                lifted: Lifted::Lines {
+                    view: Weak::from_retained(&text.retain()),
+                    text: Arc::downgrade(&of),
+                    range: span.start as usize..span.end as usize,
+                },
+            })
+        } else {
+            let href = view.downcast_ref::<NshView>().and_then(NshView::menu_href);
+            href.map(|url| Link {
+                // Every view's tag is its node.
+                node: view.tag() as NodeId,
+                url,
+                lifted: Lifted::View(Weak::from_retained(&drawn(view.clone()))),
+            })
+        };
+        if link.is_some() {
+            return link;
+        }
+        if opens_a_menu(&view) {
+            return None;
+        }
+        next = view.superview();
+    }
+    None
+}
+
+/// Whether a finger held on `view` opens a `ContextMenu` now: one enabled,
+/// with items.
+fn opens_a_menu(view: &UIView) -> bool {
+    view.interactions().iter().any(|interaction| {
+        let Ok(interaction) = interaction.downcast::<UIContextMenuInteraction>() else {
+            return false;
+        };
+        let Some(delegate) = interaction.delegate() else {
+            return false;
+        };
+        let object: &objc2::runtime::AnyObject = ProtocolObject::as_ref(&*delegate);
+        object.downcast_ref::<NshContextMenu>().is_some_and(|menu| {
+            let ivars = menu.ivars();
+            !ivars.disabled.get() && !ivars.entries.borrow().is_empty()
+        })
+    })
+}
+
+/// Whether a finger held at `at` (in `area`'s coordinates) opens a link's
+/// menu, not a selection.
+pub(crate) fn over_link_menu(area: &UIView, at: CGPoint) -> bool {
+    link_at(area, at).is_some()
 }
 
 /// Draws `view` at its current bounds into a `UIImage`, returning the image
@@ -1199,6 +1808,7 @@ impl NativeComponent for SystemContextMenu {
                     ivars.entries.replace(entries);
                     self.view.update_shown();
                 }
+                self.view.give_held();
             }
             "title" => {
                 ivars.title.replace(
@@ -1220,6 +1830,18 @@ impl NativeComponent for SystemContextMenu {
                 ivars
                     .disabled
                     .set(value.and_then(JsonValue::as_bool).unwrap_or(false));
+            }
+            "links" => {
+                ivars
+                    .links
+                    .set(value.and_then(JsonValue::as_bool).unwrap_or(false));
+                self.view.detach();
+                self.view.give_held();
+            }
+            "at" => {
+                let side = |name| Some(value?.get(name)?.as_f64()? as f32);
+                ivars.at.set(side("x").zip(side("y")));
+                self.view.give_held();
             }
             // The app closing it; the system has no way to open one.
             "open" if value.and_then(JsonValue::as_bool) == Some(false) && ivars.shown.get() => {
@@ -1313,8 +1935,18 @@ mod tests {
 
     use super::{
         Ending, PreviewRefresh, REFRESH_MIN_INTERVAL, SETTLE_SLACK, animation_settle_delay,
-        contains,
+        contains, origin,
     };
+
+    #[test]
+    fn a_links_title_is_its_origin_without_credentials() {
+        assert_eq!(
+            origin("https://user:secret@example.com:8443/guide?token=1#top").as_deref(),
+            Some("https://example.com:8443")
+        );
+        assert_eq!(origin("mailto:ada@example.com"), None);
+        assert_eq!(origin("#top"), None);
+    }
 
     #[test]
     fn no_menu_opens_until_every_dismissal_finished() {

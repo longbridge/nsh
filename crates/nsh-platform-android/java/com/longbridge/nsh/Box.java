@@ -7,7 +7,11 @@ import android.graphics.Canvas;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.os.Build;
+import android.os.SystemClock;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.Selection;
+import android.text.TextUtils;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -44,6 +48,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** Explicit custom IME composition state while this view listens with `onTextInput`. */
     private boolean customComposing;
     private String customComposed = "";
+    /** The connection a keyboard last edited through, or null: the system also asks for some it does not use. */
+    private CustomTextInputConnection typing;
 
     boolean wantsTextInput() {
         return !contentWrapper && mounter.wants(id, Native.TEXT_INPUT);
@@ -72,6 +78,16 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         return customComposing;
     }
 
+    /** A key went down while this view has the focus, a hardware keyboard's or one the on-screen keyboard sent. */
+    void customKeyDown(KeyEvent event) {
+        if (typing != null) typing.keyDown(event);
+    }
+
+    /** A finger went down in the window while this view has the focus: the app may move its caret there. */
+    void customTouchDown() {
+        if (typing != null && !customComposing && !typing.heard.isEmpty()) typing.restart();
+    }
+
     @Override
     public boolean onCheckIsTextEditor() {
         return wantsTextInput() || super.onCheckIsTextEditor();
@@ -80,9 +96,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     @Override
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
         if (!wantsTextInput()) return null;
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT;
+        // Text as typed, as on iOS and the web.
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
-        return new CustomTextInputConnection(this);
+        outAttrs.initialSelStart = outAttrs.initialSelEnd = CustomTextInputConnection.START.length();
+        return new CustomTextInputConnection();
     }
 
     @Override
@@ -91,6 +109,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (!gainFocus) cancelCustomComposition();
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
         if (gainFocus && wantsTextInput()) {
+            if (!mounter.moving) mounter.endSelection();
             InputMethodManager imm = (InputMethodManager)
                     getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) {
@@ -141,61 +160,174 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     void cancelCustomComposition() {
-        if (!customComposing) return;
-        customComposing = false;
-        customComposed = "";
-        sendCustomComposition(false, "");
+        if (typing != null) typing.restart();
     }
 
-    private void sendCustomComposition(boolean composing, String text) {
+    void sendCustomComposition(boolean composing, String text) {
         if (mounter.wants(id, Native.COMPOSITION_CHANGE)) {
             mounter.eventMap(id, Native.COMPOSITION_CHANGE, new String[] {"composing", "text"},
                     new Object[] {composing, text});
         }
     }
 
+    /**
+     * What a keyboard sees of this view: the text it has typed here, as only the app knows the rest. A keyboard also
+     * edits what it has committed: it makes ". " of two spaces, or puts the accent on a Vietnamese vowel. So the
+     * connection holds that text, and the app hears what each edit has changed of it ({@link TypedChange}).
+     */
     private final class CustomTextInputConnection extends BaseInputConnection {
-        CustomTextInputConnection(Box target) {
-            super(target, false);
+        /** Stands before the text: some keyboards send no Backspace where they find nothing to delete. */
+        static final String START = "\n";
+        /** How much of its text a keyboard finds at least: it looks back a few words, and each edit reads all of it. */
+        private static final int KEPT = 1000;
+
+        /** The text as the app knows it, without what is being composed. */
+        private String heard = "";
+        private int batches;
+        /** Whether {@link #press} is sending a key. */
+        private boolean pressing;
+
+        CustomTextInputConnection() {
+            super(Box.this, true);
+            getEditable().append(START);
+        }
+
+        /** The app's caret may be elsewhere now: the keyboard finds no text to change. Cancels a composition. */
+        void restart() {
+            Editable text = getEditable();
+            removeComposingSpans(text);
+            text.clear();
+            heard = "";
+            setCustomComposition("");
+            tellSelection();
+            startText();
+        }
+
+        /**
+         * Puts {@link #START} back once the keyboard has been told that it is gone. A keyboard counts where its keys
+         * leave the caret, and the system passes on no position it has told before: told only the last one, the
+         * keyboard may stay out of step, and Gboard then ends the next Korean syllable at its first letter.
+         */
+        private void startText() {
+            getEditable().insert(0, START);
+            tellSelection();
         }
 
         @Override
-        public boolean setComposingText(CharSequence text, int newCursorPosition) {
-            if (!wantsTextInput()) return false;
-            setCustomComposition(text == null ? "" : text.toString());
+        public boolean beginBatchEdit() {
+            typing = this;
+            batches++;
             return true;
+        }
+
+        /** Each edit of the base class is a batch, inside the keyboard's if that has begun one. */
+        @Override
+        public boolean endBatchEdit() {
+            if (batches > 0 && --batches == 0) edited();
+            return batches > 0;
+        }
+
+        /** Tells the app what the keyboard has changed, and the keyboard where that leaves its text. */
+        private void edited() {
+            Editable text = getEditable();
+            String now = text.toString();
+            int start = now.startsWith(START) ? START.length() : 0;
+            int from = Math.max(start, getComposingSpanStart(text)), to = getComposingSpanEnd(text);
+            String done = now.substring(start), composed = "";
+            // A region marked in text the app has is no composition until the keyboard changes it.
+            if (from < to && !done.equals(heard)) {
+                composed = now.substring(from, to);
+                done = now.substring(start, from) + now.substring(to);
+            }
+            // The app's caret does not follow the keyboard's: typing goes on at the end. A selection up to there stays:
+            // a finger that slides from Backspace selects what the keyboard deletes when it lifts.
+            int reach = Math.max(Selection.getSelectionStart(text), Selection.getSelectionEnd(text));
+            if (to < 0 && reach != text.length()) Selection.setSelection(text, text.length());
+
+            TypedChange change = new TypedChange(heard, done);
+            heard = done;
+            if (to < 0 && heard.length() > 4 * KEPT) {
+                int old = heard.offsetByCodePoints(heard.length(), -KEPT);
+                heard = heard.substring(old);
+                text.delete(start, start + old);
+            }
+            // A Backspace before all it has typed: the app may have text there.
+            int deletes = now.isEmpty() ? Math.max(1, change.deletes) : change.deletes;
+            // While the view composes, `KeyDispatch` leaves the keys to the keyboard.
+            if (deletes > 0) setCustomComposition("");
+            for (int i = 0; i < deletes; i++) press(KeyEvent.KEYCODE_DEL);
+            if (!change.added.isEmpty()) commitCustomText(change.added);
+            setCustomComposition(composed);
+            tellSelection();
+            if (start == 0) startText();
+        }
+
+        private void tellSelection() {
+            InputMethodManager imm = (InputMethodManager)
+                    getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm == null || typing != this) return;
+            Editable text = getEditable();
+            imm.updateSelection(Box.this, Selection.getSelectionStart(text), Selection.getSelectionEnd(text),
+                    getComposingSpanStart(text), getComposingSpanEnd(text));
+        }
+
+        /** Sends a key now: {@link #sendKeyEvent} would send it after the text that follows. */
+        private void press(int keyCode) {
+            long now = SystemClock.uptimeMillis();
+            pressing = true;
+            for (int action : new int[] {KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
+                getRootView().dispatchKeyEvent(new KeyEvent(now, now, action, keyCode, 0, 0,
+                        KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+                        KeyEvent.FLAG_SOFT_KEYBOARD | KeyEvent.FLAG_KEEP_TOUCH_MODE));
+            }
+            pressing = false;
+        }
+
+        /** The app has heard a key: Backspace takes a character from the text, and others may move the app's caret. */
+        void keyDown(KeyEvent event) {
+            if (pressing) return;
+            // Shift may be part of what is typed, Control begins a shortcut.
+            int code = event.getKeyCode();
+            if (KeyEvent.isModifierKey(code) && !event.isCtrlPressed() && !event.isMetaPressed()) return;
+            if (code != KeyEvent.KEYCODE_DEL || !event.hasNoModifiers() || heard.isEmpty()) {
+                restart();
+                return;
+            }
+            heard = heard.substring(0, heard.offsetByCodePoints(heard.length(), -1));
+            Editable text = getEditable();
+            text.delete(START.length() + heard.length(), text.length());
+            Selection.setSelection(text, text.length());
+            tellSelection();
+        }
+
+        /** Holds for the edits of the same batch: typing goes on at the end ({@link #edited}). */
+        @Override
+        public boolean setSelection(int start, int end) {
+            beginBatchEdit();
+            boolean done = super.setSelection(start, end);
+            endBatchEdit();
+            return done;
         }
 
         @Override
         public boolean commitText(CharSequence text, int newCursorPosition) {
-            if (!wantsTextInput()) return false;
-            commitCustomText(text == null ? "" : text.toString());
+            if (!TextUtils.equals(text, "\n")) return super.commitText(text, newCursorPosition);
+            // The Return key, which other keyboards send as a key.
+            super.commitText("", 1);
+            edited();
+            restart();
+            press(KeyEvent.KEYCODE_ENTER);
             return true;
-        }
-
-        @Override
-        public boolean finishComposingText() {
-            // The composed text stays, as an EditText keeps it. What cancels a composition
-            // forgets its text first, so this commits nothing then.
-            commitCustomText(customComposed);
-            return true;
-        }
-
-        @Override
-        public boolean deleteSurroundingText(int beforeLength, int afterLength) {
-            if (customComposing) return false;
-            if (beforeLength > 0 && afterLength == 0) {
-                sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
-                sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL));
-                return true;
-            }
-            return super.deleteSurroundingText(beforeLength, afterLength);
         }
 
         @Override
         public void closeConnection() {
-            cancelCustomComposition();
+            CustomTextInputConnection used = typing;
+            if (used == this) restart();
+            // It finishes the composition here, which is no edit of the keyboard's.
+            batches++;
             super.closeConnection();
+            typing = used == this ? null : used;
         }
     }
 
@@ -758,8 +890,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             }
         }
         if (child != shaderTexture && child != gpuTexture && child != content) {
-            Box owner = scaling();
-            if (owner == null) {
+            if (scaling() == null) {
                 if (BACKDROPS && Backdrop.recording
                         && (Backdrop.flattening && Backdrop.drawWithoutNode(canvas, this, child)
                                 || Backdrop.drawKept(canvas, this, child))) {
@@ -767,12 +898,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 }
                 return super.drawChild(canvas, child, drawingTime);
             }
-            // A shared element's move scales the children it laid out at their size to its current one,
-            // inside the clip, computed per frame as the frame moves.
-            float k = owner.getWidth() / owner.followWidth;
+            // Inside the clip, computed per frame as the frame moves.
+            SCALED.reset();
+            scaleChild(child, SCALED);
             canvas.save();
-            canvas.translate(0, (owner.getHeight() - owner.followHeight * k) / 2);
-            canvas.scale(k, k);
+            canvas.concat(SCALED);
             boolean more = super.drawChild(canvas, child, drawingTime);
             canvas.restore();
             return more;
@@ -790,6 +920,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         canvas.restore();
         return more;
     }
+
+    /** How {@link #drawChild} draws the child it is at, where a shared element's move scales it; reused. */
+    private static final android.graphics.Matrix SCALED = new android.graphics.Matrix();
 
     /** {@code child} drawn as it is, for the picture {@link Backdrop#drawKept} keeps of it. */
     void drawChildAnew(Canvas canvas, View child) {
@@ -1274,9 +1407,18 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         int m = screen() ? 0 : shaderOverflow;
         int w = v.getWidth() + 2 * m, h = v.getHeight() + 2 * m;
         boolean backdrop = input == BACKDROP;
+        long handle = mounter.handle();
+        // Out of a window no WebView draws, and there may be no limit to ask for yet.
+        if (isAttachedToWindow() && Pictures.tooLarge(w, h)) {
+            Pictures old = backdrop ? backdropPictures : pictures;
+            if (old != null) old.release();
+            // libnsh lets the last one go and says why: the children show as they are.
+            boolean wantsFrame = Native.shaderInput(handle, id, input, null, w, h, w * 4);
+            if (wants != null) wants[0] |= wantsFrame;
+            return false;
+        }
         if (backdrop && backdropPictures == null) backdropPictures = new Pictures();
         if (!backdrop && pictures == null) pictures = new Pictures();
-        long handle = mounter.handle();
         return (backdrop ? backdropPictures : pictures).take(w, h, canvas -> {
             canvas.translate(m, m);
             if (backdrop) Pictures.drawBehind(canvas, v);
@@ -1433,6 +1575,19 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private Box scaling() {
         Box owner = contentWrapper && getParent() instanceof Box ? (Box) getParent() : this;
         return owner.followScale ? owner : null;
+    }
+
+    /**
+     * Adds to {@code to}, which takes what is in this box somewhere, how {@code child} is drawn in it: a shared
+     * element's move scales the children it laid out at their size to its current one.
+     */
+    void scaleChild(View child, android.graphics.Matrix to) {
+        // The wrapper is drawn as it is, and scales what it wraps.
+        Box owner = child == content ? null : scaling();
+        if (owner == null) return;
+        float k = owner.getWidth() / owner.followWidth;
+        to.preTranslate(0, (owner.getHeight() - owner.followHeight * k) / 2);
+        to.preScale(k, k);
     }
 
     /** Whether a shared element's move scales its children. */
@@ -2368,7 +2523,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * over the views that take none there (pointerEvents none, a backdrop or a ring drawn over the stage) on to
      * the view whose slop holds it.
      */
-    private View slopTarget(float x, float y) {
+    View slopTarget(float x, float y) {
         ViewGroup group = container();
         float ox = group == this ? 0 : group.getLeft(), oy = group == this ? 0 : group.getTop();
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
@@ -2821,6 +2976,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
         LongOnly(View view) {
             this.view = view;
+        }
+
+        Box target() {
+            return target;
         }
 
         void forward(MotionEvent e, boolean taps, Mounter mounter) {

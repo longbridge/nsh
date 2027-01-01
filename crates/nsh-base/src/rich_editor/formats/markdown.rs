@@ -25,10 +25,12 @@
 //! adjacent letter lets the delimiter open or close.
 //! Headings use character references for leading and trailing spaces and tabs.
 //! Multiline headings use setext underlines where possible. A hard break
-//! at the end or in levels three to six reads back as a text newline.
+//! at the end or in levels three to six reads back as a text newline, as
+//! one at the end of a paragraph does.
 //! Adjacent lists of the same type use alternating markers so they
 //! read back as separate lists with their own starting numbers.
 //! A list item's first block can start just below its marker.
+//! An item of nothing but an unescaped `[ ]` or `[x]` is a task without text.
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
@@ -59,7 +61,7 @@ use serde_json::Value;
 
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
-    mdast_parse::{html_end, is_punctuation},
+    mdast_parse::{html_end, is_punctuation, starts_character_reference},
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
         details,
@@ -887,9 +889,12 @@ impl Reader<'_> {
                     let mut run: Option<bool> = None;
                     let mut items = Vec::new();
                     for item in &l.children {
-                        let checked = match item {
-                            mdast::Node::ListItem(i) if tasks => i.checked,
-                            _ => None,
+                        let (checked, empty) = match item {
+                            mdast::Node::ListItem(i) if tasks => match i.checked {
+                                None => (empty_task(i), true),
+                                checked => (checked, false),
+                            },
+                            _ => (None, false),
                         };
                         if run.is_some_and(|task| task != checked.is_some()) {
                             let list = if run == Some(true) {
@@ -901,7 +906,13 @@ impl Reader<'_> {
                         }
                         run = Some(checked.is_some());
                         let children = item.children().map(Vec::as_slice).unwrap_or(&[]);
-                        let inner = self.blocks(children)?;
+                        let inner = if empty && checked.is_some() {
+                            let mut inner = vec![self.paragraph(Vec::new())?];
+                            inner.extend(self.blocks(&children[1..])?);
+                            inner
+                        } else {
+                            self.blocks(children)?
+                        };
                         // List and task items may start with a non-paragraph block or be
                         // empty while schemas like the starter require `paragraph block*`.
                         let (item_name, item_attrs) = match checked {
@@ -1168,6 +1179,29 @@ impl Reader<'_> {
             Err(_) => out.extend(self.text(alt, marks.to_vec())),
         }
     }
+}
+
+/// Whether the task without text that `item` is is done, `None` when it is
+/// none. Markdown wants text after `- [ ]` and else reads the brackets as
+/// the item's text. The writer escapes brackets that are text, so those are
+/// longer in the source.
+fn empty_task(item: &mdast::ListItem) -> Option<bool> {
+    let Some(mdast::Node::Paragraph(first)) = item.children.first() else {
+        return None;
+    };
+    let [mdast::Node::Text(text)] = first.children.as_slice() else {
+        return None;
+    };
+    let done = match text.value.as_str() {
+        "[ ]" => false,
+        "[x]" | "[X]" => true,
+        _ => return None,
+    };
+    let (start, end) = (
+        &first.position.as_ref()?.start,
+        &text.position.as_ref()?.end,
+    );
+    (end.offset - start.offset == text.value.len()).then_some(done)
 }
 
 // The paragraph attribute a table column's alignment reads and writes.
@@ -1493,22 +1527,17 @@ fn pair_details(items: &[BlockItem<'_>], has_tables: bool) -> Vec<Option<usize>>
     pairs
 }
 
-/// Serializes `detailsSummary` as a single-line `<summary>...</summary>` HTML
-/// element so raw line endings cannot split the CommonMark HTML block.
-fn details_summary_html(summary: &Node) -> String {
-    let html = DomSerializer::from_schema(summary.ty().schema()).serialize_node(summary);
-    if !html.contains(['\r', '\n']) {
-        return html;
+/// A blank line would end the Markdown HTML block. Character references
+/// keep line endings in preformatted text and attributes on a single line.
+fn single_line_html(node: &Node) -> String {
+    let mut html = DomSerializer::from_schema(node.ty().schema()).serialize_node(node);
+    if html.contains('\n') {
+        html = html.replace('\n', LINE_FEED_REFERENCE);
     }
-    let mut out = String::with_capacity(html.len());
-    for c in html.chars() {
-        match c {
-            '\r' => out.push_str("&#13;"),
-            '\n' => out.push_str(LINE_FEED_REFERENCE),
-            _ => out.push(c),
-        }
+    if html.contains('\r') {
+        html = html.replace('\r', "&#13;");
     }
-    out
+    html
 }
 
 // An HTML block holding a table.
@@ -1661,7 +1690,7 @@ impl Writer<'_> {
         } else {
             "<details>"
         };
-        let summary = details_summary_html(node.child(0));
+        let summary = single_line_html(node.child(0));
         let body = self.blocks(node.child(1));
         if body.is_empty() {
             format!("{open_tag}\n{summary}\n\n</details>")
@@ -1675,9 +1704,7 @@ impl Writer<'_> {
     fn table(&self, table: &Node) -> String {
         match self.pipe_table(table) {
             Some(text) => text,
-            None => DomSerializer::from_schema(table.ty().schema())
-                .serialize_node(table)
-                .replace('\n', " "),
+            None => single_line_html(table),
         }
     }
 
@@ -1983,7 +2010,7 @@ impl Writer<'_> {
                 }
             } else if child.ty().name() == n.hard_break {
                 // A hard break needs a following line in the same block.
-                if heading_level.is_some_and(|level| level > 2 || i + 1 == block.child_count()) {
+                if i + 1 == block.child_count() || heading_level.is_some_and(|level| level > 2) {
                     LINE_FEED_REFERENCE.to_string()
                 } else {
                     "\\\n".to_string()
@@ -2391,24 +2418,6 @@ fn code_span(text: &str) -> String {
         ""
     };
     format!("{fence}{pad}{text}{pad}{fence}")
-}
-
-/// Whether the text after an `&` starts a CommonMark character reference.
-fn starts_character_reference(rest: &str) -> bool {
-    // The longest name has 31 bytes. Bound the search even for a URL
-    // with many query parameters and no semicolon.
-    let Some(end) = rest.bytes().take(32).position(|b| b == b';') else {
-        return false;
-    };
-    match &rest.as_bytes()[..end] {
-        [b'#', b'x' | b'X', digits @ ..] => {
-            (1..=6).contains(&digits.len()) && digits.iter().all(u8::is_ascii_hexdigit)
-        }
-        [b'#', digits @ ..] => {
-            (1..=7).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
-        }
-        _ => html5ever::data::NAMED_ENTITIES.contains_key(&rest[..=end]),
-    }
 }
 
 const LINE_FEED_REFERENCE: &str = "&#10;";
@@ -2991,6 +3000,39 @@ mod tests {
             Some(&Value::Bool(false))
         );
         assert!(out.ends_with("- [x] done\n- [ ] todo\n"), "{out:?}");
+    }
+
+    #[test]
+    fn tasks_without_text_stay_tasks() {
+        let checked = |list: &Node| -> Vec<bool> {
+            (0..list.child_count())
+                .map(|i| list.child(i).attrs().get("checked") == Some(&Value::Bool(true)))
+                .collect()
+        };
+        let md = "- [x] done\n- [ ] \n- [x] \n- [ ] todo\n";
+        let (doc, out) = round_trip(md);
+        assert_eq!(out, md);
+        assert_eq!(doc.child_count(), 1);
+        assert_eq!(doc.child(0).ty().name(), "taskList");
+        assert_eq!(checked(doc.child(0)), [true, false, true, false]);
+        assert_eq!(doc.text_content(), "donetodo");
+
+        // With blocks under it, and without the space at the line's end.
+        let (doc, _) = round_trip("- [ ]\n  - nested\n- [ ] \n\n  text\n");
+        let tasks = doc.child(0);
+        assert_eq!(tasks.ty().name(), "taskList");
+        for (i, kind) in ["bulletList", "paragraph"].into_iter().enumerate() {
+            assert_eq!(tasks.child(i).child_count(), 2);
+            assert_eq!(tasks.child(i).child(0).child_count(), 0);
+            assert_eq!(tasks.child(i).child(1).ty().name(), kind);
+        }
+
+        // Brackets that are the text of a bullet are no task.
+        let (doc, out) = round_trip("- \\[ \\]\n- \\[x\\]\n");
+        assert_eq!(out, "- \\[ \\]\n- \\[x\\]\n");
+        assert_eq!(doc.child(0).ty().name(), "bulletList");
+        assert_eq!(round_trip("- \\[ ]\n").1, "- \\[ \\]\n");
+        assert_eq!(round_trip("- [x] [ ]\n").1, "- [x] \\[ \\]\n");
     }
 
     #[test]
@@ -3759,6 +3801,39 @@ mod tests {
     }
 
     #[test]
+    fn hard_breaks_at_the_end_of_a_paragraph_leave_no_backslash() {
+        let schema = starter::schema();
+        let bold = schema.mark("bold", None).unwrap();
+        let one = |marks| schema.text("one", marks);
+        let br = |marks| {
+            schema
+                .node("hardBreak", None, Fragment::empty(), marks)
+                .unwrap()
+        };
+        let f = MarkdownFormat::default();
+        for (children, md) in [
+            (vec![one(vec![]), br(vec![])], "one&#10;\n"),
+            // Only the last one has no line after it.
+            (vec![one(vec![]), br(vec![]), br(vec![])], "one\\\n&#10;\n"),
+            (
+                vec![one(vec![bold.clone()]), br(vec![bold])],
+                "**one&#10;**\n",
+            ),
+        ] {
+            let para = schema
+                .node("paragraph", None, Fragment::from(children), vec![])
+                .unwrap();
+            let doc = schema
+                .node("doc", None, Fragment::from(vec![para]), vec![])
+                .unwrap();
+            assert_eq!(f.serialize(&doc).unwrap(), md);
+            let back = f.parse(&schema, md).unwrap();
+            assert_eq!(back.child_count(), 1);
+            assert_eq!(back.text_content(), doc.text_content(), "{md:?}");
+        }
+    }
+
+    #[test]
     fn paragraph_indentation_does_not_start_a_block() {
         for md in [
             "&#32;# Title",
@@ -3842,6 +3917,16 @@ mod tests {
             "- first &#32;\n  second",
         ] {
             round_trip(md);
+        }
+    }
+
+    #[test]
+    fn a_tab_that_indents_a_line_is_not_its_text() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        for md in ["- a\n\tb", "> a\n>\tb"] {
+            let doc = f.parse(&schema, md).unwrap();
+            assert_eq!(doc.text_content(), "a\nb", "{md:?}");
         }
     }
 
@@ -4261,7 +4346,7 @@ mod tests {
         let br = schema
             .node("hardBreak", None, Fragment::empty(), vec![bold])
             .unwrap();
-        assert_eq!(serialize_para(&schema, vec![br]), "**\\\n**\n");
+        assert_eq!(serialize_para(&schema, vec![br]), "**&#10;**\n");
 
         // 6. Unrendered custom inline nodes do not emit empty mark delimiters.
         let mut spec = starter::schema_spec();
@@ -4461,6 +4546,15 @@ mod tests {
             (large.child_count(), large.child(1).child_count()),
             (1001, 1)
         );
+    }
+
+    #[test]
+    fn markdown_keeps_line_breaks_in_a_table_code_block() {
+        let schema = crate::rich_editor::tables::test_util::schema();
+        let md = "<table><tr><td><pre><code>one&#10;&#10;  two</code></pre></td></tr></table>";
+        let (doc, out) = round_trip_in(schema, md);
+        assert_eq!(doc.text_content(), "one\n\n  two");
+        assert_eq!(out.lines().count(), 1);
     }
 
     #[test]

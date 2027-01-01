@@ -6682,7 +6682,9 @@ class Player {
     const said = p.current || p.hasPopup || p.expanded != null;
     if (button && p.selected && !said) el._toggled = true;
     const toggled = el._toggled && !said ? String(!!p.selected) : null;
-    set("aria-selected", !button && p.selected && "true");
+    // Nor has a radio one: `Radio` says it is checked and selected both, for
+    // the platforms whose screen readers read the latter, and is checked here.
+    set("aria-selected", !button && role !== "radio" && p.selected && "true");
     set("aria-checked", p.checked);
     set("aria-busy", p.busy && "true");
     // `false` too: a collapsed combo box or disclosure says so.
@@ -10520,6 +10522,9 @@ class Player {
       if (!this.barHit(el, e)) continue;
       const h = !!el._horizontal;
       e.preventDefault();
+      // The press also began a drag that selects in the text under the bar
+      // (`textDragPointer`, in the capture phase).
+      this.clearTextDrag();
       el._barHeld = true;
       // Snapping would move the content under the thumb: back once it ends.
       el.style.scrollSnapType = "none";
@@ -11241,7 +11246,7 @@ class Player {
       // it out (`paintTree`).
       if (img && !this.paintable(img)) canvas._tainted = true;
       return img;
-    });
+    }, ratio);
     // A canvas and an image can round a fractional edge differently.
     if (w > 0 && h > 0 && w <= ICON_SIZE && h <= ICON_SIZE && pw * ph <= ICON_PIXELS &&
         Number.isInteger(w) && Number.isInteger(h) && w * ratio === pw && h * ratio === ph &&
@@ -11341,9 +11346,10 @@ class Player {
    * Replays a drawing (`cv`'s operations, `src/canvas.rs`) onto 2D context
    * `cx`, whose transform maps points: `slots` are its animated values
    * (missing ones read 0), `image(uri)` the loaded image a `drawImage`
-   * names, or none (it draws nothing).
+   * names, or none (it draws nothing). `ratio` is the caller's points to
+   * pixels scale (the pixel ratio `draw` set, or `renderCanvas`'s scale).
    */
-  replayCanvas(cx, ops, slots, image) {
+  replayCanvas(cx, ops, slots, image, ratio) {
     cx.save();
     const v = (n) => (Array.isArray(n) && n[0] === "$" ? (slots?.[n[1]] ?? 0) : n);
     const paint = (p) => {
@@ -11398,6 +11404,15 @@ class Player {
           );
         } else if (name === "fillText" || name === "strokeText") {
           cx[name](args[0], ...args.slice(1).map(v));
+        } else if (name === "setTransform") {
+          // A drawing's transform is relative to the view, not the device
+          // (CanvasOp::SetTransform; macOS composes with the layer's base via
+          // `concat_ctm`), so compose it onto the caller's points to pixels
+          // scale instead of replacing it.
+          cx.setTransform(
+            v(args[0]) * ratio, v(args[1]) * ratio, v(args[2]) * ratio,
+            v(args[3]) * ratio, v(args[4]) * ratio, v(args[5]) * ratio,
+          );
         } else if (name === "setLineDash") {
           cx.setLineDash(args[0]);
         } else if (typeof cx[name] === "function") {
@@ -11430,7 +11445,7 @@ class Player {
       const images = new Map(await Promise.all(uris.map(async (uri) => [uri, await this.offscreenImage(uri)])));
       const { canvas, cx } = this.offscreenCanvas(width, height);
       cx.setTransform(scale, 0, 0, scale, 0, 0);
-      this.replayCanvas(cx, ops, null, (uri) => images.get(uri));
+      this.replayCanvas(cx, ops, null, (uri) => images.get(uri), scale);
       let blob;
       try {
         blob = canvas.convertToBlob
@@ -14474,7 +14489,7 @@ class Player {
         break;
       case "mediaSessionMetadata": this.setMediaSessionMetadata(args[0], args[1], args[2]); break;
       case "mediaSessionPlaybackState": this.setMediaSessionPlaybackState(args[0]); break;
-      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2]); break;
+      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2], args[3], args[4]); break;
       case "audioLoad": this.audioLoad(args[0], () => this.audioBytesFromBase64(args[1]), args[3]); break;
       case "audioLoadUrl": this.audioLoad(args[0], () => this.audioFetch(args[1], args[2]), args[3]); break;
       case "audioPlay": this.audioPlay(args[0], args[1], args[2]); break;
@@ -15141,7 +15156,7 @@ class Player {
   }
 
   // `MediaSession` (`navigator.mediaSession`): metadata, playbackState and
-  // transport action handlers (`play`, `pause`, `stop`).
+  // transport action handlers.
   setMediaSessionMetadata(title, artist, album) {
     if (!this.mediaSession || !navigator?.mediaSession) return;
     this.mediaSessionDirty = true;
@@ -15171,11 +15186,14 @@ class Player {
     }
   }
 
-  setMediaSessionActions(play, pause, stop) {
+  setMediaSessionActions(play, pause, stop, nextTrack, previousTrack) {
     if (!this.mediaSession || !navigator?.mediaSession) return;
     this.mediaSessionDirty = true;
     const app = this.app;
-    for (const [action, enabled] of [["play", play], ["pause", pause], ["stop", stop]]) {
+    for (const [action, enabled] of [
+      ["play", play], ["pause", pause], ["stop", stop],
+      ["nexttrack", nextTrack], ["previoustrack", previousTrack],
+    ]) {
       try {
         navigator.mediaSession.setActionHandler(
           action,
@@ -15193,7 +15211,7 @@ class Player {
     if (typeof navigator === "undefined" || !navigator?.mediaSession) return;
     try { navigator.mediaSession.metadata = null; } catch {}
     try { navigator.mediaSession.playbackState = "none"; } catch {}
-    for (const action of ["play", "pause", "stop"]) {
+    for (const action of ["play", "pause", "stop", "nexttrack", "previoustrack"]) {
       try { navigator.mediaSession.setActionHandler(action, null); } catch {}
     }
   }
@@ -16252,24 +16270,61 @@ class Player {
   }
 
   /**
+   * `onMouseDown` of the views under the mouse and the views they are in
+   * (inside out), with the button pressed. They hear its release wherever
+   * it happens (`mouseUp`).
+   */
+  buttonDown(e) {
+    const button = MOUSE_BUTTON_NAMES[e.button];
+    // Pressed again: the browser kept its last release, and no move told.
+    this.buttonsLost(e, button);
+    const target = button && e.target && this.root.contains(e.target) ? this.viewOf(e.target) : null;
+    if (!target) return;
+    const heard = this.ancestors(target).filter((el) => el._events?.has("onMouseDown"));
+    if (!heard.length) return;
+    (this.buttonsDown ??= new Map()).set(button, heard);
+    for (const el of heard) this.tellButton(el, "onMouseDown", button, e);
+  }
+
+  /**
    * `onMouseUp` of the views under the mouse and the views they are in
-   * (inside out), with the button released. A `pointercancel` releases
-   * nothing.
+   * (inside out), and of those that heard the button go down, with the
+   * button released. A `pointercancel` releases only the latter.
    */
   mouseUp(e) {
     // A `button` this build cannot name is no release to report: the engine
     // drops such a payload too, and a real mouse only reports 0-4.
     const button = MOUSE_BUTTON_NAMES[e.button];
     if (!button) return;
+    const held = this.buttonsDown?.get(button);
+    if (held) this.buttonsDown.delete(button);
     const target = document.elementFromPoint(e.clientX, e.clientY);
-    if (!target || !this.root.contains(target)) return;
-    for (const el of this.ancestors(this.viewOf(target))) {
-      if (!el._events?.has("onMouseUp")) continue;
-      const payload = this.mouseEvent(el, e);
-      if (!payload) continue;
-      payload.button = button;
-      this.event(el._id, "onMouseUp", payload);
+    const over = target && this.root.contains(target) ? this.ancestors(this.viewOf(target)) : [];
+    if (held) for (const el of held) {
+      if (!over.includes(el) && this.isLiveAuxView(el)) this.tellButton(el, "onMouseUp", button, e);
     }
+    for (const el of over) this.tellButton(el, "onMouseUp", button, e);
+  }
+
+  /** The buttons that `e` says are no longer held, and the one it says is
+   * `pressed` anew, go up for the views that heard them go down: all of
+   * them on a `pointercancel`. */
+  buttonsLost(e, pressed) {
+    if (!this.buttonsDown?.size) return;
+    for (const [button, views] of [...this.buttonsDown]) {
+      if (button !== pressed && MOUSE_BUTTONS.some(([bit, name]) => name === button && e.buttons & bit)) continue;
+      this.buttonsDown.delete(button);
+      for (const el of views) if (this.isLiveAuxView(el)) this.tellButton(el, "onMouseUp", button, e);
+    }
+  }
+
+  /** `kind` (`onMouseDown`, `onMouseUp`) of `el`, if it listens. */
+  tellButton(el, kind, button, e) {
+    if (!el._events?.has(kind)) return;
+    const payload = this.mouseEvent(el, e);
+    if (!payload) return;
+    payload.button = button;
+    this.event(el._id, kind, payload);
   }
 
   /** The `onAuxClick` button descriptor for DOM `button`, or null for the
@@ -16555,8 +16610,9 @@ class Player {
         if (!this.isMouseButtonHeld(e)) {
           this.mouseUp(e);
           if (e.button > 0) this.auxUp(e);
-        } else if (e.button > 0) {
-          this.auxDown(e);
+        } else {
+          this.buttonDown(e);
+          if (e.button > 0) this.auxDown(e);
         }
       }
       this.hover = [e.clientX, e.clientY];
@@ -18024,6 +18080,11 @@ class Player {
     el._applied++;
     this.settleMirrors();
     if (el._mirrored) x = el._mirrorMax - x;
+    // Zoomable content goes to both; any other view along its axis.
+    if (!this.zooms(el)) {
+      if (el._horizontal) y = el.scrollTop;
+      else x = el.scrollLeft;
+    }
     // A command takes over the view's pan momentum, as the native
     // backends interrupt theirs.
     this.stopPanGlide(el);
@@ -18920,6 +18981,7 @@ class Player {
     // fires no hover move (`modifiersChanged`).
     if (e.pointerType === "mouse") this.hoverButtons = e.buttons;
     Player.active = this;
+    if (e.pointerType === "mouse") this.buttonDown(e);
     if (e.button > 0) {
       if (e.pointerType === "mouse") this.auxDown(e);
       return;
@@ -19194,6 +19256,10 @@ class Player {
       this.auxMove(e);
       if (e.button > 0 && !this.isMouseButtonHeld(e)) this.cancelAuxButton(e.pointerId, e.button);
     }
+    // One of several buttons released outside the app is a move too, which
+    // the root does not hear; a release the browser kept (its own menu was
+    // open, another window had the mouse) shows in the next move.
+    if (this.buttonsDown?.size && e.pointerType === "mouse") this.buttonsLost(e);
     const p = this.pointers.get(e.pointerId);
     if (!p) return;
     if (p.mode === "bar") {
@@ -19481,6 +19547,7 @@ class Player {
         if (e.button > 0) this.auxUp(e);
       } else {
         this.cancelAuxPointer(e.pointerId);
+        this.buttonsLost(e);
       }
     } else if (cancelled) {
       this.cancelAuxPointer(e.pointerId);

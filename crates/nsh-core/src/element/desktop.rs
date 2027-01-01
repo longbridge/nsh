@@ -62,7 +62,7 @@ use crate::{
     },
     geometry::{Bounds, Edges, Point, Points, Size},
     keymap::When,
-    platform::Os,
+    platform::{Idiom, Os},
 };
 
 /// The current window's ([`current_window`]) custom title bar: its height
@@ -152,6 +152,10 @@ pub struct WindowRef {
     /// What a window of the app's own was set to and asked for before its
     /// element was mounted (its content's first render): opened with it.
     early: Option<Signal<Early>>,
+    /// The color scheme of its own of a window of the app's own
+    /// (`WindowAttributes::color_scheme`), known before its content first
+    /// renders ([`crate::element::dark`]); the others' are the core's.
+    scheme: Option<super::ambient::WindowScheme>,
 }
 
 /// What a window's ref was given before its element was mounted.
@@ -163,6 +167,12 @@ struct Early {
     commands: Vec<DesktopCommand>,
     /// It closed: nothing more is kept.
     closed: bool,
+}
+
+impl Early {
+    fn closed(early: Signal<Self>) -> bool {
+        !early.is_live() || early.with_untracked(|e| e.closed)
+    }
 }
 
 impl fmt::Debug for WindowRef {
@@ -197,6 +207,7 @@ pub fn main_window() -> WindowRef {
         close: None,
         close_press: None,
         early: None,
+        scheme: None,
     }
 }
 
@@ -236,6 +247,7 @@ pub(crate) fn js_window(
                 close: None,
                 close_press: Some(super::signal((0, CloseReason::default()))),
                 early: None,
+                scheme: None,
             }
         })
     })
@@ -275,7 +287,29 @@ impl WindowRef {
         }
     }
 
+    /// The color scheme of a window of the app's own, as its attributes
+    /// say; `None` for the others, whose the core keeps.
+    pub(crate) fn scheme(&self) -> Option<super::ambient::WindowScheme> {
+        self.scheme
+    }
+
+    /// The root node of the window (the app root's for [`main_window`]);
+    /// `None` until a window of the app's own is mounted.
+    pub(crate) fn node(&self) -> Option<crate::NodeId> {
+        match &self.target {
+            Target::Main => Some(crate::ROOT_ID),
+            Target::Own(element) | Target::Js(element) => element.node(),
+        }
+    }
+
+    fn closed(&self) -> bool {
+        self.early.is_some_and(Early::closed)
+    }
+
     fn command(&self, command: DesktopCommand) {
+        if self.closed() {
+            return;
+        }
         match self.target {
             Target::Main => {
                 // The host is not a user window: a request would act on the
@@ -296,11 +330,7 @@ impl WindowRef {
             // the other commands follow its opening, in order.
             Target::Own(element) => match self.early {
                 Some(early) if element.node().is_none() => {
-                    if !early.is_live() {
-                        return;
-                    }
                     early.update(|e| match command {
-                        _ if e.closed => {}
                         DesktopCommand::SetAttributes(attributes) => {
                             e.attributes.merge(&attributes)
                         }
@@ -330,6 +360,9 @@ impl WindowRef {
     pub fn set(&self, attributes: WindowAttributes) {
         if attributes.is_empty() {
             return;
+        }
+        if let (Some(scheme), Some(own)) = (self.scheme, attributes.color_scheme) {
+            scheme.set(own);
         }
         self.command(DesktopCommand::SetAttributes(Box::new(attributes)));
     }
@@ -363,6 +396,9 @@ impl WindowRef {
     /// last-window policy decides whether the app ends (an embedding host
     /// decides).
     pub fn close(&self) {
+        if self.closed() {
+            return;
+        }
         match &self.close {
             Some(close) => close(WindowCloseCause::Close),
             None => self.command(DesktopCommand::Request(WindowRequest::Close)),
@@ -761,23 +797,46 @@ impl IntoElement for Window {
         let bound = Rc::new(bound);
         let reactive = Rc::new(reactive);
         super::when(is_open, move || {
-            let (element, state, title_bar, close_press, early) = match &opened {
+            let (element, state, title_bar, close_press, early, scheme) = match &opened {
                 Some(WindowRef {
                     target: Target::Own(element),
                     state: Some(state),
                     title_bar: Some(title_bar),
                     close_press: Some(close_press),
                     early: Some(early),
+                    scheme: Some(scheme),
                     ..
-                }) => (*element, *state, *title_bar, *close_press, *early),
+                }) => (*element, *state, *title_bar, *close_press, *early, *scheme),
                 _ => (
                     super::element_ref(),
                     super::signal(None::<WindowState>),
                     super::signal(Edges::<Points>::default()),
                     super::signal((0u64, CloseReason::default())),
                     super::signal(Early::default()),
+                    super::ambient::WindowScheme::new(None),
                 ),
             };
+            // Its own color scheme as its attributes say, for what renders in
+            // it: set before its content first renders, so it opens in it.
+            let own_scheme = {
+                let options = options.clone();
+                let bound = bound.clone();
+                let reactive = reactive.clone();
+                move || {
+                    let mut attributes = options.attributes.clone();
+                    for b in bound.iter() {
+                        b(&mut attributes);
+                    }
+                    for r in reactive.iter() {
+                        attributes.merge(&r.get());
+                    }
+                    early.with(|e| attributes.merge(&e.attributes));
+                    attributes.color_scheme.flatten()
+                }
+            };
+            // Later changes come back from the core as it takes them
+            // ([`own_window_scheme`]), outside of any run.
+            scheme.set(super::untracked(&own_scheme));
             // Closed, its ref reaches nothing: what it is asked for then is
             // not kept for a later opening.
             super::cleanup(move || {
@@ -806,6 +865,7 @@ impl IntoElement for Window {
                 close: Some(close.clone()),
                 close_press: Some(close_press),
                 early: Some(early),
+                scheme: Some(scheme),
             };
             LiveWindows::add(this.clone());
             super::provide_context(this);
@@ -891,6 +951,16 @@ impl IntoElement for Window {
 #[derive(Default, Clone)]
 struct LiveWindows(Vec<WindowRef>);
 
+/// The color scheme of the open window of the app's own whose root node is
+/// `node`, which its ref keeps.
+pub(crate) fn own_window_scheme(node: crate::NodeId) -> Option<super::ambient::WindowScheme> {
+    super::global::<LiveWindows>().with_untracked(|l| {
+        l.0.iter()
+            .find(|w| matches!(w.target, Target::Own(_)) && w.node() == Some(node))
+            .and_then(|w| w.scheme)
+    })
+}
+
 impl LiveWindows {
     /// Lists `window` until the owner rendering it is disposed (it closes).
     fn add(window: WindowRef) {
@@ -906,11 +976,12 @@ impl LiveWindows {
 
     /// The open window with `id`.
     fn get(id: &str) -> Option<WindowRef> {
-        super::global::<Self>().with_untracked(|l| l.0.iter().find(|w| &*w.id == id).cloned())
+        super::global::<Self>()
+            .with_untracked(|l| l.0.iter().find(|w| &*w.id == id && !w.closed()).cloned())
     }
 
     fn count() -> usize {
-        super::global::<Self>().with_untracked(|l| l.0.len())
+        super::global::<Self>().with_untracked(|l| l.0.iter().filter(|w| !w.closed()).count())
     }
 }
 
@@ -1042,34 +1113,43 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
         }
     }
     let builtin = window.options.builtin;
+    let (owner, early) =
+        Owner::detached().run(|| super::create_root(|| super::signal(Early::default())));
     let user = window.on_open_change.take();
     let on_open_change: OpenChangeFn = {
         let id = id.clone();
         Rc::new(move |change: &OpenChange| {
-            opened.update(|o| o.0.retain(|w| w.id != id));
+            if !opened.is_live() || Early::closed(early) {
+                return;
+            }
+            let pending = LiveWindows::get(&id).is_none();
+            early.update(|e| e.closed = true);
+            opened.update(|o| o.0.retain(|w| w.owner != owner));
+            if pending {
+                owner.dispose();
+            }
             if let Some(f) = &user {
                 f(change);
             }
         })
     };
-    let (owner, this) = Owner::detached().run(|| {
-        super::create_root(|| WindowRef {
-            id: id.clone(),
-            target: Target::Own(super::element_ref()),
-            state: Some(super::signal(None)),
-            title_bar: Some(super::signal(Edges::default())),
-            close: Some({
-                let on_open_change = on_open_change.clone();
-                Rc::new(move |reason| {
-                    on_open_change(&OpenChange {
-                        open: false,
-                        reason,
-                    })
+    let this = owner.run(|| WindowRef {
+        id: id.clone(),
+        target: Target::Own(super::element_ref()),
+        state: Some(super::signal(None)),
+        title_bar: Some(super::signal(Edges::default())),
+        close: Some({
+            let on_open_change = on_open_change.clone();
+            Rc::new(move |reason| {
+                on_open_change(&OpenChange {
+                    open: false,
+                    reason,
                 })
-            }),
-            close_press: Some(super::signal((0, CloseReason::default()))),
-            early: Some(super::signal(Early::default())),
-        })
+            })
+        }),
+        close_press: Some(super::signal((0, CloseReason::default()))),
+        early: Some(early),
+        scheme: Some(super::ambient::WindowScheme::new(None)),
     });
     window.on_open_change = Some(on_open_change);
     window.open = None;
@@ -1096,7 +1176,7 @@ impl super::Component for OpenedWindowsHost {
     fn view(_: (), _: super::Scope<super::NoEvent>) -> impl IntoElement {
         super::each(
             move || super::global::<OpenedWindows>().get().0,
-            |w: &Opened| w.id.clone(),
+            |w: &Opened| w.owner,
             |w, _| {
                 let w = w.get_untracked();
                 // The ref's signals go once the window closes (its row goes).
@@ -1197,43 +1277,57 @@ pub fn application_menu() -> Vec<desktop::MenuItem> {
     if !desktop_os() || super::os() == Os::MacOs {
         return Vec::new();
     }
-    let menu = super::menus::app_menu(&super::view_menus()).get();
-    let Some(items) = menu.items else {
-        return Vec::new();
+    super::menus::app_menu(&super::view_menus())
+        .get()
+        .bar(false)
+}
+
+/// The item of the application menu whose shortcut is `keystroke`, for a
+/// key the bindings pass on, as the platform finds it for one no binding
+/// takes. None on Android and the web, which show no such menu.
+pub(crate) fn application_menu_shortcut(
+    keystroke: crate::keymap::Keystroke,
+) -> Option<desktop::MenuAction> {
+    let pressed = desktop::Shortcut::pressed(keystroke);
+    let (os, terminal) = (super::os(), super::idiom() == Idiom::Terminal);
+    // AppKit and UIKit leave a shortcut to the first item that has it, also
+    // while that one is disabled or edits text.
+    let first_keeps = !terminal && matches!(os, Os::MacOs | Os::Ios);
+    // Each platform leaves out the items of the roles it has no use for.
+    let shown = |item: &desktop::MenuAction| match item.role {
+        Some(role) if terminal => matches!(role, MenuRole::Quit | MenuRole::Close),
+        Some(role) if os == Os::Ios => role == MenuRole::About && item.id != 0,
+        Some(MenuRole::HideOthers | MenuRole::ShowAll) => os == Os::MacOs,
+        _ => true,
     };
-    let mut bar = desktop::menu_bar(&items, false);
-    menu.labels.title_menus(&mut bar);
-    // A role's item shows the label and shortcut the platform gives it.
-    fn roles(items: &mut [desktop::MenuItem], labels: &desktop::MenuLabels) {
-        for item in items {
-            match item {
-                desktop::MenuItem::Action(action) => {
-                    if let Some(role) = action.role {
-                        if action.label.is_empty() {
-                            action.label = labels.label(role).to_owned();
-                        }
-                        if action.shortcut.is_none() {
-                            action.shortcut = role.shortcut(false);
-                        }
-                    }
-                }
-                desktop::MenuItem::Submenu { items, .. } => roles(items, labels),
-                desktop::MenuItem::Separator => {}
-            }
-        }
-    }
-    roles(&mut bar, &menu.labels);
-    bar
+    let find = |items: &[_]| {
+        let (item, chosen) =
+            desktop::MenuItem::find_shortcut_among(items, true, &pressed, &|item, chosen| {
+                (chosen || first_keeps) && shown(item)
+            })?;
+        chosen.then(|| item.clone())
+    };
+    super::menus::app_menu(&super::view_menus()).with_untracked(|menu| match os {
+        // A terminal and iPadOS add nothing to the app's menu.
+        _ if terminal || os == Os::Ios => find(menu.items.as_deref()?),
+        Os::MacOs | Os::Windows | Os::Linux => find(&menu.bar(os == Os::MacOs)),
+        _ => None,
+    })
 }
 
 /// Chooses `item` of [`application_menu`], as the platform's menu bar does:
-/// its role ([`perform_menu_role`]) or its handler (the app's `onSelect`,
-/// in Rust or JS).
+/// its role ([`perform_menu_role`]) and its handler (the app's `onSelect`,
+/// in Rust or JS). In macOS's own menu bar an item with a role runs no
+/// handler.
 pub fn choose_application_menu_item(item: &desktop::MenuAction) {
-    match item.role {
-        Some(role) => perform_menu_role(role),
-        None if item.id != 0 => super::act(super::task::Action::ChooseMenuItem(item.id)),
-        None => {}
+    if let Some(role) = item.role {
+        perform_menu_role(role);
+        if super::os() == Os::MacOs && super::idiom() != Idiom::Terminal {
+            return;
+        }
+    }
+    if item.id != 0 {
+        super::act(super::task::Action::ChooseMenuItem(item.id));
     }
 }
 
@@ -1241,7 +1335,8 @@ pub fn choose_application_menu_item(item: &desktop::MenuAction) {
 /// paste and the other edit roles act on the focused view, window roles on
 /// the focused window, `quit` asks as the Quit item does (TS:
 /// `Menu.perform`). For menus the app draws itself (`MenuBar`). Standalone
-/// apps on macOS, Windows and Linux; elsewhere it does nothing.
+/// apps on macOS, Windows and Linux; in a terminal only `quit` and `close`,
+/// which end the app. Elsewhere it does nothing.
 pub fn perform_menu_role(role: crate::desktop::MenuRole) {
     if desktop_os() {
         super::desktop_command(DesktopCommand::PerformMenuRole(role));
@@ -1389,8 +1484,23 @@ pub(crate) fn add_quit_listener(
 /// asks the user first, then calls this. Standalone apps on macOS, Windows
 /// and Linux; a view embedded in another app leaves the app's lifecycle to
 /// that app, and on other platforms this has no effect.
+/// macOS does not relaunch the app while it is logging out or shutting down.
 pub fn restart() {
     super::desktop_command(DesktopCommand::Restart);
+}
+
+/// [`restart`] for the updater, once an update is installed or a package is
+/// downloaded: needs no `application` capability, as the updater needs none.
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+pub(crate) fn restart_for_updater() {
+    super::ambient::act(super::task::Action::UpdaterRestart);
 }
 
 /// The first launch of this desktop app (TS: `Application.launch()`), in
@@ -1615,7 +1725,8 @@ impl MenuItem {
     }
 
     /// Runs `f` when it is chosen, by a click or its shortcut, under the
-    /// owner that showed the menu.
+    /// owner that showed the menu. An item with a [`role`](Self::role) runs
+    /// the role first; on macOS it runs only the role.
     pub fn on_select(mut self, f: impl Fn() + 'static) -> Self {
         self.on_select = Some(Rc::new(f));
         self
@@ -1680,7 +1791,8 @@ fn decode(
                     Some(f) => {
                         let id = menus.borrow_mut().next_id();
                         let owner = *owner;
-                        handlers.push((id, Rc::new(move || owner.run(&*f))));
+                        handlers
+                            .push((id, Rc::new(move || super::events::run_handler(owner, &*f))));
                         id
                     }
                     None => 0,
@@ -1826,6 +1938,17 @@ fn popup(items: Vec<MenuItem>, at: Option<Point<Points>>) -> Answer<()> {
         &owner,
         &mut handlers,
     ));
+    // Shown by a listener, which runs with no owner: its items read the
+    // color scheme of the window of the listener's view, as it did.
+    if let Some(window) = super::events::event_window().filter(|_| !Owner::exists()) {
+        for (_, handler) in &mut handlers {
+            let run = handler.clone();
+            *handler = Rc::new(move || {
+                let _window = super::events::with_event_window(window);
+                run()
+            });
+        }
+    }
     let generation = {
         let mut m = menus.borrow_mut();
         // One context menu at a time: one shown before is closed by now.
@@ -2012,13 +2135,17 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
     let items = decode(tray.menu, super::os() == Os::MacOs, &owner, &mut handlers);
     let menu_open = tray.on_menu_open.map_or(0, |f| {
         let id = menus.borrow_mut().next_id();
-        handlers.push((id, Rc::new(move || owner.run(|| f()))));
+        handlers.push((
+            id,
+            Rc::new(move || super::events::run_handler(owner, || f())),
+        ));
         id
     });
     let click = tray.on_click.map(|f| {
         let id = menus.borrow_mut().next_id();
-        let handler: super::menus::TrayClickHandler =
-            Rc::new(move |bounds| owner.run(|| f(&TrayClickEvent { bounds })));
+        let handler: super::menus::TrayClickHandler = Rc::new(move |bounds| {
+            super::events::run_handler(owner, || f(&TrayClickEvent { bounds }))
+        });
         (id, handler)
     });
     let command = desktop::Tray {
@@ -2153,7 +2280,7 @@ pub fn register_global_shortcut(keystroke: &str, on_press: impl Fn() + 'static) 
         m.globals.push(super::menus::Global {
             id,
             shortcut,
-            on_press: Rc::new(move || owner.run(&on_press)),
+            on_press: Rc::new(move || super::events::run_handler(owner, &on_press)),
             registered: Some(slot),
         });
         id

@@ -40,7 +40,7 @@ use std::{
 use nsh_core::{
     Affinity, AttributedText, Bounds, Color, DecorationStyle, EllipsizeMode, EventKind, FontFamily,
     NodeId, Points, ResolvedTextStyle, Size, TextAlign, TextEngine, TextLayout, TextLine, TextLink,
-    TextPosition, TextSpan, geometry::px,
+    TextPosition, TextSpan, geometry::px, platform::Locale,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use windows::{
@@ -107,6 +107,10 @@ use crate::{
 
 mod font_set;
 mod grown;
+mod language;
+
+use language::{han_runs, set_language_of};
+pub(crate) use language::{has_han_fonts, locale_name, set_han_language};
 
 /// The line pitch DirectWrite lays lines out on, and the baseline in each
 /// line: any constant works, since lines are stacked again from their
@@ -1460,7 +1464,7 @@ pub(crate) fn fallback_faces(
     family: &ResolvedFamily,
     weight: u16,
     italic: bool,
-    locale: &str,
+    locale: Option<Locale>,
 ) -> Vec<(u32, u32, String)> {
     let mut out: Vec<(u32, u32, String)> = Vec::new();
     // Nothing to fall back for in ASCII (the common case: no COM calls).
@@ -1490,27 +1494,42 @@ pub(crate) fn fallback_faces(
                 system
             }
         };
-        let mut locale_w: Vec<u16> = locale.encode_utf16().collect();
-        locale_w.push(0);
-        let source: IDWriteTextAnalysisSource = FallbackSource {
-            text: text.to_vec(),
-            locale: locale_w,
-            reading_direction: DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+        let source = |locale| -> IDWriteTextAnalysisSource {
+            FallbackSource {
+                text: text.to_vec(),
+                locale: locale_name(locale).iter().copied().chain([0]).collect(),
+                reading_direction: DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+            }
+            .into()
+        };
+        // Its Han characters in the user's language, the rest in the app's.
+        let app = source(locale);
+        let mut parts = Vec::new();
+        let runs = han_runs(text, locale);
+        if !runs.is_empty() {
+            let user = source(Some(crate::system::han_language()));
+            for (start, end) in runs {
+                parts.extend([(start, app.clone()), (end, user.clone())]);
+            }
         }
-        .into();
-        let len = text.len() as u32;
+        parts.push((text.len() as u32, app));
+        let mut parts = parts.iter().peekable();
         let primary = family.name.to_string_lossy().to_lowercase();
         let gdi = family.gdi_name.to_lowercase();
         let mut pos = 0u32;
-        while pos < len {
+        while let Some((end, source)) = parts.peek() {
+            if pos == *end {
+                parts.next();
+                continue;
+            }
             let mut mapped = 0u32;
             let mut font: Option<IDWriteFont> = None;
             let mut scale = 1.0f32;
             if fallback
                 .MapCharacters(
-                    &source,
+                    source,
                     pos,
-                    len - pos,
+                    end - pos,
                     collection.as_ref(),
                     &family.name,
                     DWRITE_FONT_WEIGHT(i32::from(weight)),
@@ -2170,6 +2189,8 @@ struct Block<'a> {
     placeholders: &'a [IDWriteInlineObject],
     /// The leading margins, where they are in [`Self::text`].
     indents: &'a [(u32, IDWriteInlineObject)],
+    /// The runs of the original text in the user's language ([`han_runs`]).
+    han: &'a [(u32, u32)],
 }
 
 /// `text` with a leading margin of `indent` points before every non-empty
@@ -2307,6 +2328,9 @@ struct DWriteState {
     /// Whether spans have different fallback family lists and need per-span
     /// `MapCharacters` resolution instead of a format-wide fallback.
     per_span_fallback: bool,
+    /// The runs of the text in the user's language ([`han_runs`]): a cut
+    /// line keeps the fonts it has in the whole.
+    han: Vec<(u32, u32)>,
 }
 
 /// Shared context for mapping explicit per-span fallback families in `build`.
@@ -2450,6 +2474,17 @@ fn width_bits(w: f32) -> u32 {
     if w == 0.0 { 0 } else { w.to_bits() }
 }
 
+/// A width as a text is broken at: on a grid of 1/1024 point, as Pango's
+/// units put it on Linux. The sums of a layout in `f32` hand a text the
+/// width it measured less its last bits (47.999996 for 48) where a border
+/// or a padding is no whole point, as a pixel is at 150 % or 175 %, and
+/// DirectWrite breaks a line that is as wide as that to the bit: four
+/// ideographs of 12 points, 48 wide, put their last on a second line.
+fn on_grid(width: f32) -> f32 {
+    const GRID: f32 = 1024.0;
+    (width * GRID).round() / GRID
+}
+
 /// What [`DWriteTextEngine::prepare`] makes.
 pub struct Prepared {
     text: Vec<u16>,
@@ -2572,6 +2607,11 @@ fn paragraph_strong_rtl(units: &[u16]) -> Option<bool> {
     for c in char::decode_utf16(units.iter().copied()) {
         // An unpaired surrogate is no strong character.
         let Ok(c) = c else { continue };
+        // Nor is ASCII's space, sign or digit, with which lines of a log often
+        // begin: those need no lookup.
+        if matches!(c, ' '..='@') {
+            continue;
+        }
         match unicode_bidi::bidi_class(c) {
             LRI | RLI | FSI => isolates += 1,
             PDI => isolates = isolates.saturating_sub(1),
@@ -3082,10 +3122,6 @@ impl DWriteTextEngine {
         let base = t.paragraph_strut_or_first();
         let face = self.face(&base);
         let custom = if face.custom { self.custom() } else { None };
-        let locale_name = t
-            .locale
-            .map(|locale| HSTRING::from(locale.as_str()))
-            .unwrap_or_default();
         // SAFETY: COM calls on live objects with valid strings.
         unsafe {
             let format = self
@@ -3097,7 +3133,7 @@ impl DWriteTextEngine {
                     font_style(base.italic),
                     DWRITE_FONT_STRETCH_NORMAL,
                     base.font_size.0.max(0.1),
-                    &locale_name,
+                    &locale_name(t.locale),
                 )
                 .ok()?;
             if format_fallback
@@ -3171,6 +3207,16 @@ impl DWriteTextEngine {
                 .factory
                 .CreateTextLayout(block.text, format, UNBOUNDED_WIDTH, UNBOUNDED)
                 .ok()?;
+            set_language_of(
+                &layout,
+                block.pieces.iter().flat_map(|&(s, e, at)| {
+                    let from = block.han.partition_point(|run| run.1 <= s);
+                    block.han[from..]
+                        .iter()
+                        .take_while(move |run| run.0 < e)
+                        .map(move |run| (at + run.0.max(s) - s, at + run.1.min(e) - s))
+                }),
+            );
             let custom = self.custom();
             let locale: Vec<u16> = if per_span_fallback {
                 t.locale
@@ -3337,6 +3383,7 @@ impl DWriteTextEngine {
             })
             .collect();
         let indents = p.indented.inline_objects();
+        let han = han_runs(&p.text, t.locale);
         let Some(layout) = self.build(
             t,
             &format,
@@ -3346,6 +3393,7 @@ impl DWriteTextEngine {
                 ellipsis: None,
                 placeholders: &placeholders,
                 indents: &indents,
+                han: &han,
             },
             per_span_fallback,
         ) else {
@@ -3363,6 +3411,7 @@ impl DWriteTextEngine {
             indents,
             ellipsis_width,
             per_span_fallback,
+            han,
         });
         true
     }
@@ -3812,6 +3861,7 @@ impl DWriteTextEngine {
                 ellipsis: Some((laid_end, style)),
                 placeholders: &placeholders,
                 indents: &indents,
+                han: &dw.han,
             },
             dw.per_span_fallback,
         )?;
@@ -4020,6 +4070,7 @@ impl DWriteTextEngine {
                     ellipsis: Some((ellipsis_at, ellipsis_style)),
                     placeholders: &placeholders,
                     indents: &indents,
+                    han: &dw.han,
                 },
                 dw.per_span_fallback,
             )?;
@@ -4077,6 +4128,7 @@ impl DWriteTextEngine {
     }
 
     fn layout_inner(&self, p: &Prepared, size: Size<Points>, policy: ReleasePolicy) -> TextLayout {
+        let size = Size::new(Points(on_grid(size.width.0)), size.height);
         let Some(grown) = &p.grown else {
             return TextLayout(Arc::new(self.lay_out(p, size, policy, (0, 0.0))));
         };
@@ -5016,7 +5068,7 @@ impl DWriteTextEngine {
     }
 
     fn measure_exact(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
-        let max_width = max_width.map(|m| m.0);
+        let max_width = max_width.map(|m| on_grid(m.0));
         p.pending_measure_width.set(max_width.map(width_bits));
         // A grown text's lines stack on from its pieces', as when typeset whole.
         let mut height = 0.0;
@@ -7557,7 +7609,7 @@ fn selected_text(view: &NshView) -> Option<String> {
 pub(crate) fn has_selection(surface: &crate::surface::Surface) -> bool {
     SELECTED.with_borrow(|s| {
         s.as_ref().is_some_and(|(key, v)| {
-            *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+            *key == surface.key() && crate::navigation::receives_selection_keys(surface, v)
         })
     })
 }
@@ -7578,7 +7630,7 @@ pub(crate) fn key(
     let Some(view) = SELECTED.with_borrow(|s| {
         s.as_ref()
             .filter(|(key, v)| {
-                *key == surface.key() && crate::navigation::in_input_scope(surface, v)
+                *key == surface.key() && crate::navigation::receives_selection_keys(surface, v)
             })
             .map(|(_, v)| v.clone())
     }) else {
@@ -8194,12 +8246,12 @@ mod tests {
         }
         // 请 (U+8BF7) is not in JIS; 我 is.
         let text: Vec<u16> = "a请b我".encode_utf16().collect();
-        let runs = fallback_faces(&text, &family, 400, false, "zh-CN");
+        let runs = fallback_faces(&text, &family, 400, false, Locale::parse("zh-CN"));
         assert_eq!(runs.len(), 1, "{runs:?}");
         let (start, len, face) = &runs[0];
         assert_eq!((*start, *len), (1, 1), "{runs:?}");
         assert_ne!(face, "MS Gothic");
-        assert!(fallback_faces(&[0x61, 0x62], &family, 400, false, "").is_empty());
+        assert!(fallback_faces(&[0x61, 0x62], &family, 400, false, None).is_empty());
     }
 
     #[test]
@@ -8232,6 +8284,93 @@ mod tests {
             font_size: px(size),
             ..Default::default()
         }
+    }
+
+    /// The fonts of `s` in an app of `app`, by its UTF-16 offsets. The first
+    /// is Segoe UI, as a Windows in Japanese has its own characters in the
+    /// message font.
+    fn fonts_in(s: &str, app: &str) -> Vec<Option<String>> {
+        let mut t = text(&[(s, plain(20.0))]);
+        t.locale = Locale::parse(app);
+        let (_, layout) = layout_of(&DWriteTextEngine::new("Segoe UI".into()), &t, None);
+        let layout = layout.downcast::<WinLayout>().unwrap();
+        (0..s.encode_utf16().count() as u32)
+            .map(|at| family_at_utf16(layout, at))
+            .collect()
+    }
+
+    #[test]
+    fn a_line_of_chinese_has_one_font_in_any_app() {
+        let user = crate::system::han_language();
+        let line = "选还是？直骨";
+        assert_eq!(fonts_in(line, "en"), fonts_in(line, user.as_str()));
+        assert_eq!(fonts_in(line, "zh"), fonts_in(line, "zh-CN"));
+        assert_eq!(
+            fonts_in(line, "zh"),
+            vec![Some("Microsoft YaHei UI".to_owned()); 6]
+        );
+        // Japanese has the Japanese font whatever the user's language is.
+        let line = "東京タワーの直骨";
+        assert_eq!(fonts_in(line, "en"), fonts_in(line, "ja"));
+    }
+
+    /// An input falls back to the fonts `Text` does.
+    #[test]
+    fn an_input_takes_han_characters_in_the_users_language() {
+        let family = resolve_family(Some("Segoe UI"), 400, false);
+        let units: Vec<u16> = "选。还是？直骨".encode_utf16().collect();
+        let face_in = |app| {
+            let runs = fallback_faces(&units, &family, 400, false, app);
+            move |at: u32| {
+                let run = runs
+                    .iter()
+                    .find(|(start, n, _)| (*start..start + n).contains(&at));
+                run.expect("a fallback").2.clone()
+            }
+        };
+        let en = face_in(Locale::parse("en"));
+        let user = face_in(Some(crate::system::han_language()));
+        for at in [0, 2, 3, 4, 5, 6] {
+            assert_eq!(en(at), user(at), "{at}");
+        }
+        assert_eq!(
+            en(1),
+            face_in(Locale::parse("ja"))(1),
+            "the mark is the app's"
+        );
+    }
+
+    /// `Editor` adds up the widths of characters it measures alone.
+    #[test]
+    fn a_character_is_as_wide_alone_as_among_chinese() {
+        let engine = engine();
+        let width = |s: &str| {
+            let mut t = text(&[(s, plain(20.0))]);
+            t.locale = Locale::parse("en");
+            engine.measure_advance(&engine.prepare(&t)).0
+        };
+        for c in ["选", "，", "。", "《", "・", "①", "◆", "“", "A"] {
+            let alone = width(&c.repeat(64)) / 64.0;
+            let among = width(&format!("直{c}直")) - width("直直");
+            assert!((alone - among).abs() < 0.05, "{c}: {alone}, {among}");
+        }
+    }
+
+    /// A cut line keeps the fonts it has in the whole, though what tells its
+    /// language is cut.
+    #[test]
+    fn a_cut_line_keeps_its_fonts() {
+        let engine = engine();
+        let mut t = text(&[("直骨海のタワーのタワーのタワー直骨海", plain(20.0))]);
+        t.locale = Locale::parse("en");
+        t.max_lines = 1;
+        t.ellipsize = EllipsizeMode::Middle;
+        let (_, whole) = layout_of(&engine, &t, None);
+        let (_, cut) = layout_of(&engine, &t, Some(90.0));
+        assert_eq!(drawn(&t, &cut).chars().next(), Some('直'));
+        assert!(!drawn(&t, &cut).contains('タ'), "{}", drawn(&t, &cut));
+        let font = |layout: &TextLayout| family_at_utf16(layout.downcast().unwrap(), 0);
+        assert_eq!(font(&cut), font(&whole));
     }
 
     fn layout_of(
@@ -8921,6 +9060,48 @@ mod tests {
     }
 
     #[test]
+    fn a_width_less_its_last_bits_keeps_the_line() {
+        let engine = engine();
+        for (words, size) in [
+            ("\u{5f39}\u{5e55}\u{8bbe}\u{7f6e}", 12.0),
+            ("\u{64ad}\u{653e}\u{5217}\u{8868}", 14.0),
+            ("Settings", 12.0),
+        ] {
+            let mut t = text(&[(words, plain(size))]);
+            let prepared = engine.prepare(&t);
+            let one = engine.measure(&prepared, None);
+            let whole = one.width.0;
+            // What a box with a border of a pixel at 175 % each side
+            // leaves of the width it was made for, and a bit and two less.
+            let border = 1.0 / 1.75_f32;
+            let outer = whole + 16.0 + border + border;
+            for left in [
+                outer - border - 8.0 - 8.0 - border,
+                f32::from_bits(whole.to_bits() - 1),
+                f32::from_bits(whole.to_bits() - 2),
+            ] {
+                assert_eq!(engine.measure(&prepared, Some(px(left))), one, "{words}");
+                let layout = engine.layout(&prepared, Size::new(px(left), one.height));
+                assert_eq!(engine.lines(&layout).len(), 1, "{words} in {left}");
+                assert_eq!(drawn(&t, &layout), words, "in {left}");
+            }
+            // One line of it is not cut to an ellipsis either.
+            t.max_lines = 1;
+            t.ellipsize = EllipsizeMode::Tail;
+            let prepared = engine.prepare(&t);
+            let left = f32::from_bits(whole.to_bits() - 1);
+            let layout = engine.layout(&prepared, Size::new(px(left), one.height));
+            let signs = layout.downcast::<WinLayout>().unwrap().runs.iter();
+            assert_eq!(signs.filter(|r| r.sign).count(), 0, "{words} in {left}");
+            assert_eq!(drawn(&t, &layout), words, "one line in {left}");
+        }
+        assert_eq!(on_grid(47.999_996), 48.0);
+        assert_eq!(on_grid(48.000_004), 48.0);
+        assert_eq!(on_grid(47.5), 47.5);
+        assert!(on_grid(f32::INFINITY).is_infinite());
+    }
+
+    #[test]
     fn line_heights() {
         let engine = engine();
         let t = text(&[(
@@ -9194,7 +9375,7 @@ mod tests {
         let family = resolve_family(Some("'NSH Test Black', 'NSH Test Variable'"), 400, false);
         let text: Vec<u16> = "HΔ".encode_utf16().collect();
         assert_eq!(
-            fallback_faces(&text, &family, 400, false, ""),
+            fallback_faces(&text, &family, 400, false, None),
             [(1, 1, "NSH Test Variable Text".to_owned())]
         );
     }
@@ -9369,7 +9550,7 @@ mod tests {
         let family = resolve_family(Some("'NSH File Black', 'NSH File Variable'"), 400, false);
         let units: Vec<u16> = "HΔ".encode_utf16().collect();
         assert_eq!(
-            fallback_faces(&units, &family, 400, false, ""),
+            fallback_faces(&units, &family, 400, false, None),
             [(1, 1, "NSH File Variable Text".to_owned())]
         );
     }

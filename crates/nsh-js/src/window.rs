@@ -28,6 +28,7 @@ use nsh_core::{
     },
     element::{JsError, JsOwned, codes},
     geometry::{Edges, Points},
+    platform::ColorScheme,
 };
 use rquickjs::qjs;
 
@@ -142,6 +143,14 @@ pub(crate) struct Windows {
     unopened: RefCell<Vec<JsValue>>,
     /// The windows of the app's own, oldest first.
     list: RefCell<Vec<Own>>,
+    /// The color scheme signal of each window (owned), by its root node: its
+    /// own (`"light"`, `"dark"`) or `null` (the app's). Made as a window gets
+    /// one or something in it reads `colorScheme()`.
+    schemes: RefCell<Vec<(NodeId, JsValue)>>,
+    /// A window has had a color scheme of its own: `colorScheme()`,
+    /// `accentColor()` and `token()` look up the caller's window from then
+    /// on, and until then read only the app's ([`crate::env`]).
+    schemes_used: Cell<bool>,
     listeners: RefCell<Vec<Listener>>,
     next: Cell<u32>,
 }
@@ -157,6 +166,8 @@ impl Default for Windows {
             pending: RefCell::default(),
             unopened: RefCell::default(),
             list: RefCell::default(),
+            schemes: RefCell::default(),
+            schemes_used: Cell::new(false),
             listeners: RefCell::default(),
             next: Cell::new(0),
         }
@@ -185,6 +196,9 @@ impl Windows {
             }
             for l in self.listeners.get_mut().drain(..) {
                 qjs::JS_FreeValue(raw, l.f);
+            }
+            for (_, signal) in self.schemes.get_mut().drain(..) {
+                qjs::JS_FreeValue(raw, signal);
             }
         }
     }
@@ -337,6 +351,13 @@ fn encode<T: nsh_core::element::JsValue>(cx: *mut JsContext, value: &T) -> JsVal
 
 /// Queues `command` for node `id`.
 fn send(cx: *mut JsContext, id: NodeId, command: DesktopCommand) -> Result<(), JsValue> {
+    match &command {
+        DesktopCommand::SetAttributes(attributes) => note_scheme(cx, id, attributes),
+        DesktopCommand::OpenWindow(open) => {
+            set_scheme(cx, id, open.options.attributes.color_scheme.flatten());
+        }
+        _ => {}
+    }
     dom::push_op(
         cx,
         Op::Command {
@@ -344,6 +365,150 @@ fn send(cx: *mut JsContext, id: NodeId, command: DesktopCommand) -> Result<(), J
             command: Command::Desktop(Box::new(command)),
         },
     )
+}
+
+/// What `attributes` set of window `id`'s color scheme, as its content's
+/// `colorScheme()` reads it.
+fn note_scheme(cx: *mut JsContext, id: NodeId, attributes: &WindowAttributes) {
+    if let Some(scheme) = attributes.color_scheme {
+        set_scheme(cx, id, scheme);
+    }
+}
+
+/// Window `id` has a color scheme of its own now, or follows the app's
+/// (`None`): what read `colorScheme()` in it runs again.
+fn set_scheme(cx: *mut JsContext, id: NodeId, scheme: Option<ColorScheme>) {
+    let value = match scheme {
+        Some(ColorScheme::Light) => string(cx, "light"),
+        Some(ColorScheme::Dark) => string(cx, "dark"),
+        None => qjs::JS_NULL,
+    };
+    let existing = windows(cx)
+        .schemes
+        .borrow()
+        .iter()
+        .find(|(node, _)| *node == id)
+        .map(|(_, signal)| *signal);
+    // This runs where the window's attributes are sent, an effect among
+    // them: what changes for readers is written by a job after the run.
+    match existing {
+        Some(signal) => {
+            let mut args = [signal, value];
+            // SAFETY: the job keeps its own references to the arguments.
+            unsafe { qjs::JS_EnqueueJob(cx, Some(write_scheme_job), 2, args.as_mut_ptr()) };
+            free(cx, value);
+        }
+        // Nothing read it yet: the next read finds it.
+        None if scheme.is_none() => {}
+        None => {
+            let signal = reactive::new_signal(cx, value);
+            free(cx, value);
+            windows(cx).schemes.borrow_mut().push((id, signal));
+        }
+    }
+    // The first: what reads next reads its window's, what read the app's
+    // before runs again after the run.
+    let w = windows(cx);
+    if scheme.is_some() && !w.schemes_used.get() && windows_supported(cx) {
+        w.schemes_used.set(true);
+        // SAFETY: a job with no arguments.
+        unsafe { qjs::JS_EnqueueJob(cx, Some(schemes_started_job), 0, ptr::null_mut()) };
+    }
+}
+
+/// Writes a window's color scheme (the second argument) into its signal
+/// (the first) after the run that changed it ([`set_scheme`]).
+unsafe extern "C" fn write_scheme_job(
+    cx: *mut JsContext,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    if argc < 2 {
+        return UNDEFINED;
+    }
+    // SAFETY: the job's two arguments, borrowed for the call.
+    let (signal, value) = unsafe { (*argv, *argv.add(1)) };
+    reactive::set_signal(cx, signal, dup(cx, value));
+    UNDEFINED
+}
+
+/// The first window got a color scheme of its own: what read the app's
+/// runs again ([`crate::env::window_schemes_started`]), after the run.
+unsafe extern "C" fn schemes_started_job(
+    cx: *mut JsContext,
+    _argc: c_int,
+    _argv: *mut JsValue,
+) -> JsValue {
+    crate::env::window_schemes_started(cx);
+    UNDEFINED
+}
+
+/// Whether a window has had a color scheme of its own: from then on,
+/// `colorScheme()` and `accentColor()` answer for the caller's window.
+#[inline]
+pub(crate) fn schemes_used(cx: *mut JsContext) -> bool {
+    windows(cx).schemes_used.get()
+}
+
+/// The color scheme of its own of the window the caller renders in, or for
+/// a handler, which runs with no owner, of the window of the view whose
+/// event it is, as `"light"` or `"dark"` (owned); `None` when it follows the
+/// app's, and off the desktops. Reading subscribes, also to the window's
+/// getting one.
+pub(crate) fn own_scheme(cx: *mut JsContext) -> Option<JsValue> {
+    if !windows(cx).schemes_used.get() || !windows_supported(cx) {
+        return None;
+    }
+    let id = scheme_window(cx)?;
+    let existing = windows(cx)
+        .schemes
+        .borrow()
+        .iter()
+        .find(|(node, _)| *node == id)
+        .map(|(_, signal)| *signal);
+    let signal = existing.unwrap_or_else(|| {
+        let signal = reactive::new_signal(cx, qjs::JS_NULL);
+        windows(cx).schemes.borrow_mut().push((id, signal));
+        signal
+    });
+    let value = reactive::read(cx, signal);
+    if nullish(value) {
+        free(cx, value);
+        return None;
+    }
+    Some(value)
+}
+
+/// The window [`own_scheme`] reads: the one the caller renders in, or in a
+/// handler (no owner) the window of the view whose event runs, as
+/// [`focus_window`] finds it; `"main"`'s for the app root and outside both.
+pub(crate) fn scheme_window(cx: *mut JsContext) -> Option<NodeId> {
+    if !reactive::has_owner(cx) {
+        if let Some(view) = crate::keymap::event_view(cx).filter(|&view| view != ROOT_ID) {
+            let list = windows(cx).list.borrow();
+            let window = dom::closest(cx, view, |id| {
+                id == ROOT_ID || list.iter().any(|w| w.id == id)
+            });
+            drop(list);
+            if let Some(window) = window.filter(|&id| id != ROOT_ID) {
+                return Some(window);
+            }
+        }
+    } else if let Some(handle) = reactive::lookup(cx, context_key(cx)) {
+        // Its window's handle, by identity: no read of its id, as a
+        // component reads it each time.
+        let id = windows(cx)
+            .list
+            .borrow()
+            .iter()
+            // SAFETY: compares two live objects.
+            .find(|w| unsafe { qjs::JS_IsStrictEqual(cx, w.handle, handle) })
+            .map(|w| w.id);
+        let id = id.or_else(|| key_node(cx, handle));
+        free(cx, handle);
+        return id;
+    }
+    current_ref_id(cx)
 }
 
 fn context_key(cx: *mut JsContext) -> JsValue {
@@ -553,11 +718,15 @@ unsafe extern "C" fn ref_call(
             }
             // The implicit first window has not opened yet: what the app
             // sets joins the options it opens with.
-            if let Some((pending, pending_attributes, _)) =
-                windows(cx).pending.borrow_mut().as_mut()
-                && *pending == id
-            {
-                pending_attributes.merge(&attributes);
+            let joined = match windows(cx).pending.borrow_mut().as_mut() {
+                Some((pending, pending_attributes, _)) if *pending == id => {
+                    pending_attributes.merge(&attributes);
+                    true
+                }
+                _ => false,
+            };
+            if joined {
+                note_scheme(cx, id, &attributes);
                 return UNDEFINED;
             }
             match send(cx, id, DesktopCommand::SetAttributes(Box::new(attributes))) {
@@ -968,6 +1137,17 @@ fn unregister(cx: *mut JsContext, id: NodeId) {
     let Some(w) = removed else {
         return;
     };
+    // Its color scheme goes with it.
+    let scheme = {
+        let mut schemes = windows(cx).schemes.borrow_mut();
+        schemes
+            .iter()
+            .position(|(node, _)| *node == id)
+            .map(|i| schemes.remove(i).1)
+    };
+    if let Some(signal) = scheme {
+        free(cx, signal);
+    }
     reactive::batch_with(cx, || {
         reactive::set_signal(cx, w.state, qjs::JS_NULL);
         if w.last_title_bar != Edges::default() {
@@ -2514,7 +2694,7 @@ mod tests {
 
     #[test]
     fn inline_root_and_detached_root_do_not_throw_in_window_accessors() {
-        let context = crate::with_inline_root(nsh_core::element::EngineContext::default());
+        let context = nsh_core::element::EngineContext::default().with_inline_root();
         let _context = context.enter();
         let host = desktop_host();
         host.eval_source(

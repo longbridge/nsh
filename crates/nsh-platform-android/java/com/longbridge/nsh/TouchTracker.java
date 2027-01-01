@@ -91,7 +91,9 @@ final class TouchTracker {
                 if (action == MotionEvent.ACTION_DOWN) {
                     tracked.clear();
                     endGate();
-                    mounter.touchDown(e.getRawX(), e.getRawY(), e.getDownTime());
+                    mounter.touchDown(root, e);
+                    View focus = root.findFocus();
+                    if (focus instanceof Box) ((Box) focus).customTouchDown();
                 } else {
                     // Two fingers may zoom or scroll what is under them: nothing waits for an edge pan then.
                     if (tracked.isEmpty() && gateState == 0) endGate();
@@ -260,8 +262,9 @@ final class TouchTracker {
         if (!(parent instanceof View)) return false;
         View p = (View) parent;
         if (!toRoot(root, p, transform)) return false;
+        if (p instanceof Box) ((Box) p).scaleChild(view, transform);
         transform.preTranslate(view.getLeft() - p.getScrollX(), view.getTop() - p.getScrollY());
-        transform.preConcat(Skew.matrix(view));
+        Skew.preConcat(view, transform);
         return true;
     }
 
@@ -660,7 +663,23 @@ final class TouchTracker {
         for (View v = target(root, x, y); v != null; ) {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
-                if (node == null) node = v;
+                if (node == null) {
+                    node = v;
+                    if (v instanceof TextBox) {
+                        TextBox tb = (TextBox) v;
+                        if (tb.hasLinks()) {
+                            if (into(root, tb, toView)) {
+                                point[0] = x;
+                                point[1] = y;
+                                toView.mapPoints(point);
+                                int link = tb.linkAt(point[0], point[1]);
+                                if (link >= 0 && (tb.linkEvents(link) & (1L << Native.TOUCH)) != 0) {
+                                    path.add(tb.linkNode(link));
+                                }
+                            }
+                        }
+                    }
+                }
                 if (mounter.wants(id, Native.TOUCH)) path.add(id);
             }
             if (v == root) break;
@@ -688,6 +707,35 @@ final class TouchTracker {
         return 0;
     }
 
+    /** Takes ({@code x}, {@code y}) of {@code g} into its child {@code c} ({@code pt}); returns whether it is in it. */
+    private static boolean inChild(ViewGroup g, View c, float x, float y, float[] pt) {
+        pt[0] = x + g.getScrollX() - c.getLeft();
+        pt[1] = y + g.getScrollY() - c.getTop();
+        Matrix m = Skew.matrix(c);
+        if (!m.isIdentity()) {
+            Matrix inverse = new Matrix();
+            if (m.invert(inverse)) inverse.mapPoints(pt);
+        }
+        return pt[0] >= 0 && pt[1] >= 0 && pt[0] < c.getWidth() && pt[1] < c.getHeight();
+    }
+
+    /**
+     * Whether ({@code x}, {@code y}) of {@code v} is on a control Android draws in it (a header's button, a tab):
+     * a clickable view that is no node. Fields and web pages have a selection of their own, and are none.
+     */
+    static boolean onNativeControl(View v, float x, float y) {
+        if (!(v instanceof ViewGroup)) return false;
+        ViewGroup g = (ViewGroup) v;
+        float[] pt = new float[2];
+        for (int i = g.getChildCount() - 1; i >= 0; i--) {
+            View c = g.getChildAt(i);
+            if (c instanceof Node || c.getVisibility() != View.VISIBLE || !inChild(g, c, x, y, pt)) continue;
+            if (c instanceof android.widget.EditText || c instanceof android.webkit.WebView) return false;
+            if (c.isClickable() || onNativeControl(c, pt[0], pt[1])) return true;
+        }
+        return false;
+    }
+
     /**
      * The innermost node view that hears of what the user does at ({@code x}, {@code y}) of {@code root}, the ones
      * around it after it. None on a page on its way out: that takes it ({@link #deepest}) and tells no one.
@@ -706,14 +754,7 @@ final class TouchTracker {
             float[] pt = new float[2];
             for (int i = g.getChildCount() - 1; i >= 0; i--) {
                 View c = g.getChildAt(i);
-                pt[0] = x + g.getScrollX() - c.getLeft();
-                pt[1] = y + g.getScrollY() - c.getTop();
-                Matrix m = Skew.matrix(c);
-                if (!m.isIdentity()) {
-                    Matrix inverse = new Matrix();
-                    if (m.invert(inverse)) inverse.mapPoints(pt);
-                }
-                boolean inside = pt[0] >= 0 && pt[1] >= 0 && pt[0] < c.getWidth() && pt[1] < c.getHeight();
+                boolean inside = inChild(g, c, x, y, pt);
                 // Outside the child, a descendant placed outside it may
                 // still be there (`MountItem::Overflow`).
                 if (!inside && !(c instanceof Box && ((Box) c).overflow != null && !((Box) c).clip
