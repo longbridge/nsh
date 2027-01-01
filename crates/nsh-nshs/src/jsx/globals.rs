@@ -93,17 +93,19 @@ pub fn type_imports(globals: &[Global], text: &str) -> String {
     code.push_str(rest);
     // (Most globals are named nowhere.)
     let words = words_of(&code);
-    let own: HashSet<String> = (code.lines())
-        .flat_map(|line| match stubs::declared_name(line) {
-            Some(name) => vec![name],
-            None => stubs::imported_names(line),
-        })
-        .collect();
+    let own = std::cell::LazyCell::new(|| -> HashSet<String> {
+        (code.lines())
+            .flat_map(|line| match stubs::declared_name(line) {
+                Some(name) => vec![name],
+                None => stubs::imported_names(line),
+            })
+            .collect()
+    });
     globals
         .iter()
         .filter(|g| !g.export.is_empty() && words.contains(&*g.name))
-        .filter(|g| !own.contains(&g.name))
         .filter(|g| names_type(&code, &g.name))
+        .filter(|g| !own.contains(&g.name))
         .map(|g| {
             let module = quote(&g.module);
             let (export, name) = (&g.export, &g.name);
