@@ -2308,6 +2308,11 @@ fn wrap<const ASCII: bool>(
     // The part of x that is space between Chinese and other text: a tab is
     // as wide as without it ([`DisplayMap::row_text`]).
     let mut spaces = 0.0;
+    // An ASCII line has none, and does not add up zeros for each character.
+    let spaced_advance = |space: f32, advance: f32| match ascii {
+        true => advance,
+        false => space + advance,
+    };
     for (at, unit, label) in Units::new(&text[from..], ascii, start + from, &fonts.replaced, true) {
         let at = from + at;
         if at != at_offset {
@@ -2335,7 +2340,11 @@ fn wrap<const ASCII: bool>(
         // `at < text.len()` keeps end-of-line empty-range labels on the last
         // visual row: they never soft-wrap, so a long EOL label overflows the
         // wrap width and triggers horizontal scroll.
-        while at > row_start && at < text.len() && x + space + advance > available && !blank() {
+        while at > row_start
+            && at < text.len()
+            && x + spaced_advance(space, advance) > available
+            && !blank()
+        {
             let found = if ascii {
                 break_at
                     .filter(|&(offset, _)| offset > row_start)
@@ -2371,7 +2380,7 @@ fn wrap<const ASCII: bool>(
             available = width - indent;
             break_at = None;
         }
-        x += space + advance;
+        x += spaced_advance(space, advance);
         if spaced {
             spaces += space;
         }
