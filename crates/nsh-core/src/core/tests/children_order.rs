@@ -1919,35 +1919,22 @@ fn SlotInRows(props: SlottedGroupProps) -> impl IntoElement {
     let rows = each(
         rows,
         |&i| i,
-        move |i, _| {
-            let (label, kids) = (label.clone(), kids.clone());
-            match (i.get_untracked(), shape) {
-                (0, 0) => label.place(|s| s),
-                (0, 1) => when(|| true, move || label.place(|s| s)).into_element(),
-                (0, 2) => when(
-                    || true,
-                    move || {
-                        let label = label.clone();
-                        when(|| true, move || label.place(|s| s))
-                    },
-                )
-                .into_element(),
-                (0, _) => when(
-                    || true,
-                    move || {
-                        vec![
-                            view().test_id("in").into_element(),
-                            label.clone().place(|s| s),
-                        ]
-                    },
-                )
-                .into_element(),
-                (100, _) => when(|| true, move || kids.clone()).into_element(),
-                (i, _) if i % 3 == 0 => {
-                    when(|| true, move || view().test_id(&format!("row-{i}"))).into_element()
-                }
-                (i, _) => view().test_id(&format!("row-{i}")).into_element(),
+        move |i, _| match (i.get_untracked(), shape) {
+            (0, 0) => label.place(|s| s),
+            (0, 1) => when(|| true, move || label.place(|s| s)).into_element(),
+            (0, 2) => {
+                when(|| true, move || when(|| true, move || label.place(|s| s))).into_element()
             }
+            (0, _) => when(
+                || true,
+                move || vec![view().test_id("in").into_element(), label.place(|s| s)],
+            )
+            .into_element(),
+            (100, _) => when(|| true, move || kids).into_element(),
+            (i, _) if i % 3 == 0 => {
+                when(|| true, move || view().test_id(&format!("row-{i}"))).into_element()
+            }
+            (i, _) => view().test_id(&format!("row-{i}")).into_element(),
         },
     );
     let tail = view().test_id("tail");
@@ -2054,10 +2041,9 @@ fn SlotRedrawn(props: SlottedGroupProps) -> impl IntoElement {
             .into_iter()
             .map(|i| row(i).into_element())
             .collect();
-        let (label, kids) = (label.clone(), kids.clone());
-        content.push(when(|| true, move || label.clone().place(|s| s)).into_element());
+        content.push(when(|| true, move || label.place(|s| s)).into_element());
         content.push(view().test_id("between").into_element());
-        content.push(when(|| true, move || kids.clone()).into_element());
+        content.push(when(|| true, move || kids).into_element());
         content.push(view().test_id("tail").into_element());
         vec![if in_shell {
             shell().children(content).into_element()
@@ -2101,6 +2087,57 @@ fn views_before_a_slot_in_a_region_come_and_go() {
             let mut got = within(&c, 2);
             got.retain(|id| id != "row");
             assert_eq!(got, expected, "in_shell {in_shell}, rows {rows:?}");
+        }
+    }
+}
+
+/// The children one by one, each row with the slot after its child: the last
+/// row has what fills it.
+#[component]
+fn SlotAfterEach(props: SlottedGroupProps) -> impl IntoElement {
+    let label = props.label;
+    view().children_each(props.children, move |child, _| {
+        when(
+            || true,
+            move || vec![child.into_element(), label.place(|s| s)],
+        )
+    })
+}
+
+#[component]
+fn FillsSlotAfterEach(props: GroupProps) -> impl IntoElement {
+    view().child(
+        SlotAfterEach::element(SlottedGroupProps::default())
+            .fill("label", pages(1))
+            .child(props.children),
+    )
+}
+
+/// A child JS takes out and puts back where it was, in one commit, shows again
+/// in a row that stays before a slot.
+#[test]
+fn a_child_put_back_shows_in_rows_with_a_slot() {
+    for kids in [&[4, 6][..], &[4]] {
+        for child in kids {
+            let mut c = mount_js::<FillsSlotAfterEach>(kids);
+            let before = kids.iter().copied().find(|k| k > child);
+            for _ in 0..2 {
+                c.apply(Op::Remove {
+                    parent: 2,
+                    child: *child,
+                })
+                .unwrap();
+                c.apply(Op::Insert {
+                    parent: 2,
+                    child: *child,
+                    before,
+                })
+                .unwrap();
+                let _ = c.commit();
+                let mut expected: Vec<String> = kids.iter().map(|k| format!("kid-{k}")).collect();
+                expected.push("page-0".into());
+                assert_eq!(within(&c, 2), expected, "of {kids:?}, {child}");
+            }
         }
     }
 }

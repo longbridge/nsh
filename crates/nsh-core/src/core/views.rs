@@ -20,7 +20,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     Core, NO_KEY,
-    components::{Classes, Expanded, Fill, InItem, Instance, LeftEach, NewChild, Part, Placement},
+    components::{
+        Classes, Expanded, FILLED, Fill, InItem, Instance, LeftEach, NewChild, Part, Placement,
+    },
 };
 use crate::{
     NodeId, Op, Prop, Tag, TextEngine,
@@ -647,7 +649,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Adds what `elements` put in their parent ([`Self::placed`]) to `nodes`
-    /// (0 for a `Children` and for what fills a slot:
+    /// (0 for a `Children`, [`FILLED`] for what fills a slot:
     /// [`Self::placed_with_children`]).
     pub(super) fn add_placed(&self, elements: &[Expanded], nodes: &mut Vec<NodeId>) {
         for mut e in elements {
@@ -713,7 +715,7 @@ impl<M: TextEngine> Core<M> {
     ) -> Vec<NodeId> {
         let nodes = self.region_nodes(region);
         if (inst.placed_together() || inst.fill_placements != 0)
-            && nodes.contains(&0)
+            && stands_for_others(&nodes)
             && let Some(state) = self.components.regions.get(&region)
         {
             return self.placed_with_children(&state.children, host, inst);
@@ -735,9 +737,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether the first `stay` rows of `region`, which stayed, end right
-    /// before `before`: then `nodes` (0 for the JS children and for what fills
-    /// a slot) keeps only what follows them, which is all there is to place.
-    /// (The children may be many, and are not looked at.)
+    /// before `before`: then `nodes` (0 for the JS children) keeps only what
+    /// follows them, which is all there is to place. (The children may be
+    /// many, and are not looked at.)
     #[cold]
     #[inline(never)]
     fn keep_added(
@@ -747,33 +749,21 @@ impl<M: TextEngine> Core<M> {
         before: Option<NodeId>,
         nodes: &mut Vec<NodeId>,
     ) -> bool {
+        // (Not with a slot among them: see `keep_filled`.)
+        if self.components.child_waits && nodes.contains(&FILLED) {
+            return false;
+        }
         let Some(state) = self.components.regions.get(&region) else {
             return false;
         };
-        let mut kept = nodes.len();
-        for e in &state.children[stay..] {
-            kept -= match e.part {
-                Part::Children | Part::Filled(_) => return false,
-                Part::Region(_) | Part::Fill(_) => {
-                    let placed = self.placed(e);
-                    if placed.contains(&0) {
-                        return false;
-                    }
-                    placed.len()
-                }
-                _ => 1,
-            };
-        }
+        let Some(kept) = self.kept(&state.children[stay..], nodes) else {
+            return false;
+        };
         let last = match kept.checked_sub(1).map(|at| nodes[at]) {
             // (Without any, what goes before them may be out of place.)
             Some(0) => {
                 let inst = self.components.instances.get(&state.host);
-                inst.and_then(|inst| {
-                    if inst.fill_placements == 0 {
-                        return inst.js_children.iter().next_back().copied();
-                    }
-                    self.last_node(&state.children[..stay], inst)
-                })
+                inst.and_then(|inst| inst.js_children.iter().next_back().copied())
             }
             last => last,
         };
@@ -793,21 +783,53 @@ impl<M: TextEngine> Core<M> {
         true
     }
 
-    /// The last node `elements` of `inst`'s view put in their parent now.
-    fn last_node(&self, elements: &[Expanded], inst: &Instance) -> Option<NodeId> {
-        elements.iter().rev().find_map(|e| match e.part {
-            Part::Region(region) => {
-                self.last_node(&self.components.regions.get(&region)?.children, inst)
+    /// Leaves out of `nodes` what is there up to the last slot ([`FILLED`])
+    /// among the rows that stayed: they are where they were, and those of
+    /// `added` go after them, so what fills the slot is not looked at. Whether
+    /// one that stands for others ([`stands_for_others`]) is left.
+    #[cold]
+    #[inline(never)]
+    fn keep_filled(&self, added: &[Expanded], nodes: &mut Vec<NodeId>) -> bool {
+        // (A JS child taken out and put back in this commit, a row by itself, is
+        // out of the tree until this places it.)
+        if !self.components.child_waits
+            && let Some(kept) = self.kept(added, nodes)
+        {
+            // (Where the JS children are may have changed.)
+            let children = nodes[..kept].contains(&0);
+            // None of the rows that stayed for a few added ones. Many are
+            // placed in one go with the rows right before them.
+            if !children && nodes.len() - kept <= Self::SMALL_TAIL_APPEND {
+                nodes.drain(..kept);
+                return false;
             }
-            Part::Children if inst.children_are_at(e) => {
-                inst.js_children.iter().next_back().copied()
+            if let Some(at) = nodes[..kept].iter().rposition(|&id| id == FILLED)
+                && !(children && nodes[..at].contains(&0))
+            {
+                nodes.drain(..=at);
             }
-            Part::Filled(name) => self
-                .fill_at(inst, name, e)
-                .and_then(|fill| self.fill_nodes_here(fill, None).pop()),
-            Part::Children | Part::Fill(_) | Part::Tooltip => None,
-            _ => Some(e.id),
-        })
+        }
+        stands_for_others(nodes)
+    }
+
+    /// How many of `nodes` are before those of `added`, the rows at the end.
+    /// `None` if the JS children or what fills a slot are among these.
+    fn kept(&self, added: &[Expanded], nodes: &[NodeId]) -> Option<usize> {
+        let mut kept = nodes.len();
+        for e in added {
+            kept -= match e.part {
+                Part::Children | Part::Filled(_) => return None,
+                Part::Region(_) | Part::Fill(_) => {
+                    let placed = self.placed(e);
+                    if stands_for_others(&placed) {
+                        return None;
+                    }
+                    placed.len()
+                }
+                _ => 1,
+            };
+        }
+        Some(kept)
     }
 
     /// The first node region `region` puts in its parent now, if any,
@@ -1357,10 +1379,12 @@ impl<M: TextEngine> Core<M> {
                 _ => nodes.push(e.id),
             }
         }
-        // (A region that stays has them together, or what fills a slot: 0
-        // stands for them.)
-        let with_children =
-            (inst.placed_together() || inst.fill_placements != 0) && nodes.contains(&0);
+        // (A region that stays has them together, or what fills a slot.)
+        let mut with_children =
+            (inst.placed_together() || inst.fill_placements != 0) && stands_for_others(&nodes);
+        if with_children && inst.fill_placements != 0 {
+            with_children = self.keep_filled(&out[stay..], &mut nodes);
+        }
         self.children_placed(host, &mut inst, old_place);
         self.components.instances.insert(host, inst);
         self.components.regions.insert(
@@ -2143,6 +2167,16 @@ impl<M: TextEngine> Core<M> {
             }
         }
     }
+}
+
+/// Whether one of `nodes` is the JS children (0) or what fills a slot
+/// ([`FILLED`]).
+#[inline]
+fn stands_for_others(nodes: &[NodeId]) -> bool {
+    // (Without an early end, so that several are compared at a time.)
+    nodes
+        .iter()
+        .fold(false, |found, id| found | (id.wrapping_add(1) <= 1))
 }
 
 /// Which of `rows` is the JS children.

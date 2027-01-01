@@ -1073,8 +1073,13 @@ pub(super) struct Expanded {
     pub(super) children: Vec<Expanded>,
 }
 
+/// The id of a `Filled` part, which has no node, as the place of the children
+/// has 0: among nodes it stands for what fills the slot.
+pub(super) const FILLED: NodeId = NodeId::MAX;
+
 impl Expanded {
-    /// A node of JS's in the view (`id` 0: the place of the children).
+    /// A node of JS's in the view (`id` 0: the place of the children,
+    /// [`FILLED`]: of what fills a slot).
     pub(super) fn js(id: NodeId, part: Part) -> Self {
         Self {
             id,
@@ -1288,7 +1293,10 @@ fn is_plain(el: &ElNode) -> bool {
 /// The `tooltip` prop that shows a given tooltip's element
 /// ([`Part::Tooltip`]).
 fn given_tooltip_prop(tooltip: &Expanded) -> Option<Prop> {
-    let e = tooltip.children.first().filter(|e| e.id != 0)?;
+    let e = tooltip
+        .children
+        .first()
+        .filter(|e| e.id != 0 && e.id != FILLED)?;
     Some(Prop::Tooltip(crate::overlay::TooltipContent::Node(e.id)))
 }
 
@@ -6020,7 +6028,7 @@ impl<M: TextEngine> Core<M> {
         // (and the cells it binds are not the view's), new ones join it.
         if self.is_list(parent) {
             // (A region's nodes join it as they come.)
-            for e in out.iter().filter(|e| e.id != 0) {
+            for e in out.iter().filter(|e| e.id != 0 && e.id != FILLED) {
                 let joined = self
                     .key(e.id)
                     .is_ok_and(|k| self.nodes[k as usize].parent != NO_KEY);
@@ -6085,7 +6093,7 @@ impl<M: TextEngine> Core<M> {
     /// The number of trailing detached rows of a long region that can be
     /// inserted directly as an append. More than that is a reorder update's
     /// work, not a small tail change.
-    const SMALL_TAIL_APPEND: usize = 2;
+    pub(super) const SMALL_TAIL_APPEND: usize = 2;
 
     /// Where `ids`' retained prefix ends when the update only appends up to
     /// two detached rows at the region's end. The retained rows must already
@@ -6520,7 +6528,7 @@ impl<M: TextEngine> Core<M> {
                 {
                     old[j] = None;
                 }
-                out.push(Expanded::js(0, Part::Filled(name)));
+                out.push(Expanded::js(FILLED, Part::Filled(name)));
             }
             ElKind::Fill(name) => {
                 // Content of the nested component `parent`, as its children
