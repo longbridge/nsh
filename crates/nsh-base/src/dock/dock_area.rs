@@ -617,7 +617,7 @@ pub fn DockArea(props: DockAreaProps, cx: Scope<DockAreaEvent>) -> impl IntoElem
 pub(crate) fn area_view(a: AreaCx) -> View {
     a.watch();
     super::tab_group::watch_drag(a);
-    let me = element_ref();
+    let me = a.me;
     // Where it is in its root view, in the batch that moves it (also when
     // a container around it moved it without changing its frame).
     watch_measure(
@@ -687,6 +687,7 @@ pub(crate) struct TabDrag {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DropAt {
     pub(crate) group: NodeId,
+    /// The side of the group as it shows, whatever the layout's direction.
     pub(crate) side: Option<Placement>,
     pub(crate) index: Option<usize>,
     /// The group's content frame, in the root view's coordinates.
@@ -809,6 +810,10 @@ pub(crate) struct AreaCx {
     /// presentation's drawers and backdrops, laid out against the root
     /// view, keep inside the area by. Zero until it is laid out.
     pub(crate) insets: Signal<Edges<Points>>,
+    /// The area's view, and whether it lays out right to left
+    /// ([`AreaCx::is_rtl`]).
+    me: ElementRef,
+    rtl: ReadSignal<Option<bool>>,
     dock_drag: Signal<Option<DockDrag>>,
     /// Bumped each time the drop indicator's or the insertion line's
     /// overlay is first laid out (a commit after it opened): the key of the
@@ -890,6 +895,7 @@ impl AreaCx {
             })
         });
         let emit: AreaEmit = Rc::new(emit);
+        let me = element_ref();
         Self {
             props,
             emit: stored(emit),
@@ -905,6 +911,8 @@ impl AreaCx {
             presented: signal(None),
             size,
             insets: signal(Edges::default()),
+            me,
+            rtl: me.layout_rtl(),
             dock_drag: signal(None),
             indicator_shown: signal(0),
             pending: stored(None),
@@ -936,6 +944,13 @@ impl AreaCx {
     pub(crate) fn window_content_size(self) -> Option<Size<Points>> {
         let state = self.window.with(|w| untracked(|| w.state()))?;
         Some(state.content_bounds.size)
+    }
+
+    /// Whether the area lays out right to left: then its layout's order
+    /// (a split's children along a row, a group's tabs) runs from the
+    /// right, while what is measured and dragged stays left to right.
+    pub(crate) fn is_rtl(self) -> bool {
+        self.rtl.get_untracked() == Some(true)
     }
 
     fn dock_bounds(self, placement: DockPlacement) -> SizeBounds {
@@ -1530,14 +1545,19 @@ fn split_view(a: AreaCx, node: NodeId) -> AnyElement {
         .handle_thumb_class(a.props.handle_thumb_class)
         .handle_accessibility_label(a.props.handle_accessibility_label)
         .on_resize(move |sizes: &Vec<Points>| {
-            // The sizes of the visible children, in order: the hidden ones
-            // keep theirs.
+            // The sizes of the visible children as they lie, left to right:
+            // a right-to-left row's first child is the last of them. The
+            // hidden ones keep theirs.
             let slots = slots.get_untracked();
-            let mut sizes = sizes.iter();
+            let mut sizes = sizes.clone();
+            if a.is_rtl() && axis.get_untracked() == Axis::Horizontal {
+                sizes.reverse();
+            }
+            let mut sizes = sizes.into_iter();
             let next: Vec<Option<Points>> = slots
                 .iter()
                 .map(|slot| match slot.visible {
-                    true => sizes.next().copied().or(slot.size),
+                    true => sizes.next().or(slot.size),
                     false => slot.size,
                 })
                 .collect();
