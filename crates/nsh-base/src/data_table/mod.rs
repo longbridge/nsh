@@ -727,8 +727,8 @@ impl DataTableApi {
     }
 
     /// Gives the table the keyboard: the arrow keys, Home, End, Page Up,
-    /// Page Down, Tab, Escape and the copy shortcut act on it until the
-    /// focus moves elsewhere or `blur`.
+    /// Page Down, Tab, Escape and the copy shortcut act on it until another
+    /// press or `blur`.
     pub fn focus(&self) {
         self.dt.take_focus();
     }

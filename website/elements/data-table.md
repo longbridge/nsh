@@ -234,8 +234,8 @@ Style the range with `selectionFill` and `selectionOutline`. The table uses `row
 
 ## Keyboard
 
-Pressing the table, or reaching it with Tab (macOS, the web), gives it the keyboard until the focus moves
-elsewhere or `blur()`; `focus()` gives it from the app. The table is one stop of Tab: when cells select, Tab moves
+Pressing the table, or reaching it with Tab (macOS, the web), gives it the keyboard until another press, the focus
+moving elsewhere or `blur()`; `focus()` gives it from the app. The table is one stop of Tab: when cells select, Tab moves
 through them and leaves the table after the last one (Shift+Tab before the first); otherwise Tab moves on out of the
 table. Escape gives the keyboard and the focus back. Its columns' resize handles take the pointer only, in a terminal too, where a handle shows its line while the pointer is on it and a title's sort is one glyph (`▲`, `▼`, `↕` unsorted).
 

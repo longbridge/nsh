@@ -60,8 +60,8 @@ use std::{
 use dispatch2::{DispatchQueue, DispatchTime};
 use nsh_core::{
     AuxClickButton, AuxClickEvent, Command, Cursor, EventKind, EventPayload, GestureValues,
-    KeyCapture, MouseButton, MouseEvent, NodeId, PayloadValue, PinchEvent, PinchPhase,
-    PointerEvents, ROOT_ID, TouchEvent, TouchPhase, TouchPoint, ViewKind,
+    MouseButton, MouseEvent, NodeId, PayloadValue, PinchEvent, PinchPhase, PointerEvents, ROOT_ID,
+    TouchEvent, TouchPhase, TouchPoint, ViewKind,
     desktop::{ResizeEdge, WindowControl},
     geometry::{Point, Points, point},
     input::{
@@ -5299,14 +5299,10 @@ pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
 }
 
 /// Whether the press AppKit is about to hand `root` leaves the keyboard
-/// focus on the view that has it. AppKit offers the root the focus before the
-/// press reaches it, but [`down`] decides where that goes: a press on a
-/// `focusable` view moves it there, and one on a control or on the page leaves
-/// it. The root takes it for a text to select, whose keys (the copy shortcut,
-/// the arrows) the focused view would keep (#6664). A press elsewhere ends the
-/// focus of a link, as on Windows, and the recording of a `ShortcutInput`
-/// ([`KeyCapture::AllButTab`]), which would take the app's next shortcut as
-/// its value; one in a hosted view ends any.
+/// focus on the control that has it: one on a control, which takes no focus
+/// from a pointer ([`down`]), or in the focused view. AppKit offers the root
+/// the focus before the press reaches it; one elsewhere (a text to select,
+/// the page) still gives it to the root.
 pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEvent) -> bool {
     let Some(focused) = root
         .ns()
@@ -5330,19 +5326,13 @@ pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEve
     if in_hidden_title_bar(surface, root, y) {
         return false;
     }
-    let on_view = crate::links::focused_stop(&focused) == crate::links::Stop::View
-        && focused.state().props().key_capture != KeyCapture::AllButTab;
-    let Some(hit) = pick(root, x, y) else {
-        return on_view;
-    };
-    let selects = crate::selectable_view::target(&hit.view).is_some()
-        || crate::text::selectable(&hit.view.state());
-    hit.native.is_none()
-        && (on_view && !selects
-            || chain(&hit.view).iter().any(|view| {
+    pick(root, x, y).is_some_and(|hit| {
+        hit.native.is_none()
+            && chain(&hit.view).iter().any(|view| {
                 let events = view.state().events;
                 view.ns() == focused.ns() || has_press(events) || events.contains(EventKind::Touch)
-            }))
+            })
+    })
 }
 
 /// Whether `y` (root coordinates) is in `root`'s window's hidden title bar.
