@@ -61,7 +61,8 @@
   window, a locked screen, a hidden tab) the platforms must still get there. The core tells when the next end comes:
   `Animator::deadline(now)` (the graph's: a timing's end; an unbounded decay's rest in closed form; a spring or a
   bounded decay every `CHECK_SECONDS`; `now` for what has to be stepped to start; none for loops without an end,
-  which only frames move), `transition::Live::deadline` (a view's transitions and finite keyframes),
+  which only frames move: the next one goes on at the loop's phase by then, in `Step::advance`),
+  `transition::Live::deadline` (a view's transitions and finite keyframes),
   `navigation::Transitions::deadline` and `scroll::deadline` (a glide's or an eased move's end, a wheel's rest), each
   a millisecond past the end so the step there finds it ended. A backend keeps the earliest with one timer a little
   past it, which steps everything once if no frame ran since it came due, and does nothing while frames come: no
