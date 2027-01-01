@@ -718,6 +718,28 @@ fn a_bound_value_hears_the_edit_on_what_the_app_wrote() {
 }
 
 #[test]
+fn a_draft_typed_and_sent_before_the_apps_first_value_goes_too() {
+    // Keys and Return in one turn: the first value the input is given is the
+    // one that empties it.
+    let mut field = Field::of::<Kept>();
+    for (text, count) in [("o", 1), ("on", 2), ("one", 3)] {
+        assert_eq!(field.core.input_changed(field.input, text, count), None);
+        let text = text.to_owned();
+        let payload = EventPayload::Text { text, count };
+        field
+            .core
+            .component_event(field.input, EventKind::ChangeText, &payload);
+    }
+    field.count = 3;
+    field.write("");
+    let held = field.count;
+    assert_eq!(field.told().as_deref(), Some(""));
+    // The key landed before that value.
+    let moved = field.core.input_changed(field.input, "onet", held + 1);
+    assert_eq!(moved.as_deref(), Some("t"));
+}
+
+#[test]
 fn values_set_one_after_another_are_told_apart() {
     // The input took the first and not the second when the key landed.
     let mut app = Apart::new();

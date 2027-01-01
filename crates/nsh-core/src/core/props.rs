@@ -2887,8 +2887,12 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Value(value) => {
                 if let Some(input) = node.input.as_mut() {
-                    // Its first value takes no text's place.
-                    let shown = std::mem::replace(&mut input.value_set, true) && node.created;
+                    // Its first value takes the place of no text, but of what
+                    // the user typed: a whole draft may be typed and sent
+                    // before the app's first value comes.
+                    let edited = input.count & crate::input_count::EDITS != 0;
+                    let set = std::mem::replace(&mut input.value_set, true);
+                    let shown = (set || edited) && node.created;
                     if input.value != value {
                         let unsent = node.dirty & dirty::INPUT_VALUE != 0;
                         input.replace_value(value, shown, unsent);
