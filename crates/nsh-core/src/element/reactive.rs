@@ -1737,6 +1737,11 @@ impl Owner {
     /// Disposes it: what was made under it, the last made first, then its
     /// cleanups run, which still read and write its values ([`cleanup`]).
     pub fn dispose(&self) {
+        #[cfg(any(panic = "abort", test))]
+        if let Some(h) = self.0 {
+            r::dispose_named(Rust, h.id, h.generation);
+        }
+        #[cfg(not(any(panic = "abort", test)))]
         if let Some(h) = self.0
             && h.live()
         {
