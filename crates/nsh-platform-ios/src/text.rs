@@ -9,12 +9,12 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        CutLine, DeviceScale, LINE_HEIGHT_SLACK, LineExtent, TruncationGrowthCache, background_key,
-        clamped_last_line, decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token,
-        fallback_system_font, fallback_ui_font, first_position, fixed_line_tops,
-        is_near_natural_line_height, left_to_right_extent, line_ends_at_break, line_ends_paragraph,
-        line_metrics, measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent,
-        reaches_past, segment_content_end, slant_fallbacks, space_after, space_before_run,
+        CutLine, DeviceScale, LINE_HEIGHT_SLACK, LineExtent, TruncationGrowthCache,
+        background_boxes, background_key, clamped_last_line, decoration_key, ellipsis_key,
+        ellipsis_reaching_past, ellipsis_token, fallback_system_font, fallback_ui_font,
+        fixed_line_tops, is_near_natural_line_height, left_to_right_extent, line_ends_at_break,
+        line_ends_paragraph, line_metrics, measure_last_line_deficit, paragraph_is_rtl,
+        placed_line_ascent, reaches_past, segment_content_end, slant_fallbacks, space_before_run,
         starts_rtl, strikethrough_key, strut_baseline, styled_face, trailing_whitespace,
         trimmed_line_width, truncated_line_growth, truncated_line_x, truncated_rest, underline_key,
     },
@@ -2356,95 +2356,32 @@ pub(crate) fn draw_backgrounds(
 ) {
     let c = Some(cx);
     let bottom = (content.origin.y.0 + content.size.height.0) as CGFloat;
-    let mut pieces = Vec::new();
     // The color the context fills with, once a box has set it. It holds from
     // line to line: nothing else in here sets one, or restores the context.
     let mut filled = None;
-    for line in &layout.lines {
-        pieces.clear();
-        // SAFETY: the line's own run array (of CTRuns), valid out pointers
-        // and, past the check, runs that have a glyph.
-        let (width, trailing) = unsafe {
-            let runs = line.line.glyph_runs();
-            // The last run with a glyph, and where it ends.
-            let mut before: Option<(&CTRun, CGFloat)> = None;
-            for i in 0..runs.count() {
-                let run = &*runs.value_at_index(i).cast::<CTRun>();
-                if run.glyph_count() == 0 {
-                    continue;
-                }
-                let first = first_position(run);
-                let (mut ascent, mut descent) = (0.0, 0.0);
-                let width =
-                    run.typographic_bounds(WHOLE, &mut ascent, &mut descent, std::ptr::null_mut());
-                let index = run.string_range().location.max(0) as u32;
-                let background = text.background_at(index);
-                // Nothing is drawn at the place of the others.
-                let space = if background.is_some() {
-                    space_after(before, run, first.x, width)
-                } else {
-                    0.0
-                };
-                before = Some((run, first.x + width));
-                // An attachment's placeholder is as tall as it: the text
-                // around it sets the box.
-                if text.attachments.iter().any(|a| a.index == index) {
-                    (ascent, descent) = (0.0, 0.0);
-                } else {
-                    // A shifted run's glyphs (`kCTBaselineOffsetAttributeName`)
-                    // stand above the baseline by their position: its box
-                    // goes with them.
-                    (ascent, descent) = (ascent + first.y, descent - first.y);
-                }
-                pieces.push(nsh_core::LinePiece {
-                    x: Points((line.origin.x + first.x - space) as f32),
-                    width: Points(width as f32),
-                    background,
-                    ascent: Points(ascent as f32),
-                    descent: Points(descent as f32),
-                });
-            }
-            (
-                line.line.typographic_bounds(
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                ),
-                line.line.trailing_whitespace_width(),
-            )
-        };
-        pieces.sort_by(|a, b| a.x.0.total_cmp(&b.x.0));
-        // Whitespace hanging past the line's end: on its left right to left.
-        let x = line.origin.x as f32;
-        let (left, right) = if text.rtl {
-            (x + trailing as f32, x + width as f32)
-        } else {
-            (x, x + (width - trailing) as f32)
-        };
-        let baseline = bottom - line.origin.y;
-        nsh_core::BackgroundBox::join(pieces.iter().copied(), (Points(left), Points(right)), |b| {
-            let rect = CGRect::new(
-                CGPoint::new(
-                    content.origin.x.0 as CGFloat + b.x.0 as CGFloat,
-                    baseline - b.ascent.0 as CGFloat,
-                ),
-                CGSize::new(b.width.0 as CGFloat, (b.ascent + b.descent).0 as CGFloat),
+    let lines = layout.lines.iter().map(|line| (&*line.line, line.origin));
+    background_boxes(text, lines, |y, b| {
+        let rect = CGRect::new(
+            CGPoint::new(
+                content.origin.x.0 as CGFloat + b.x.0 as CGFloat,
+                bottom - y - b.ascent.0 as CGFloat,
+            ),
+            CGSize::new(b.width.0 as CGFloat, (b.ascent + b.descent).0 as CGFloat),
+        );
+        if filled.replace(b.background.color) != Some(b.background.color) {
+            objc2_core_graphics::CGContext::set_fill_color_with_color(
+                c,
+                Some(&cg_color(b.background.color)),
             );
-            if filled.replace(b.background.color) != Some(b.background.color) {
-                objc2_core_graphics::CGContext::set_fill_color_with_color(
-                    c,
-                    Some(&cg_color(b.background.color)),
-                );
-            }
-            // A path costs more to make than a rectangle to fill.
-            if b.radius() <= Points::ZERO {
-                objc2_core_graphics::CGContext::fill_rect(c, rect);
-                return;
-            }
-            crate::decor::add_rounded_to(cx, rect, nsh_core::CornerRadii::all(b.radius()));
-            objc2_core_graphics::CGContext::fill_path(c);
-        });
-    }
+        }
+        // A path costs more to make than a rectangle to fill.
+        if b.radius() <= Points::ZERO {
+            objc2_core_graphics::CGContext::fill_rect(c, rect);
+            return;
+        }
+        crate::decor::add_rounded_to(cx, rect, nsh_core::CornerRadii::all(b.radius()));
+        objc2_core_graphics::CGContext::fill_path(c);
+    });
 }
 
 #[cfg(test)]

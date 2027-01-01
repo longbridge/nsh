@@ -5,9 +5,8 @@ use nsh_core::{
     transition::{Recolor, TextColor},
 };
 use nsh_platform_apple::core_text::{
-    RunUnderline, decoration_key, flush_factor, is_attachment_run, line_underlines,
+    RunSpans, RunUnderline, decoration_key, flush_factor, is_attachment_run, line_underlines,
     paragraph_is_rtl, strikethrough_key, stroke_decoration, stroke_underline, underline_key,
-    whole_run_span,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -62,12 +61,12 @@ struct DecorationPiece {
 /// space).
 fn draw_decorations(cx: &CGContext, line: &LaidLine) {
     let mut pieces = Vec::new();
-    let mut positions = Vec::new();
     // SAFETY: the line's own run array (of CTRuns) and their attribute
     // dictionaries, whose values have the types set by the text engine.
     unsafe {
         let underlines = line_underlines(&line.line);
         let runs = line.line.glyph_runs();
+        let mut spans = RunSpans::new(&runs);
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
             if is_attachment_run(run) {
@@ -118,9 +117,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
             let underline = underlines.get(i as usize).copied().flatten();
             let span = match underline {
                 Some(u) => (u.width > 0.0).then_some((u.left, u.width)),
-                None => {
-                    whole_run_span(&runs, i, &mut positions).map(|(left, width, _)| (left, width))
-                }
+                None => spans.whole(i).map(|(left, width, _)| (left, width)),
             };
             let Some((left, width)) = span else {
                 continue;
@@ -190,17 +187,17 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
 /// hidden run's glyphs are clipped out, with their shadow and decorations.
 fn clip_hidden(cx: &CGContext, line: &LaidLine, text: &AttributedText) -> bool {
     let mut hidden: Vec<(CGFloat, CGFloat)> = Vec::new();
-    let mut positions = Vec::new();
     // SAFETY: the line's own run array (of CTRuns) holds valid `CTRun`s.
     unsafe {
         let runs = line.line.glyph_runs();
+        let mut spans = RunSpans::new(&runs);
         for i in 0..runs.count() {
             let run = &*runs.value_at_index(i).cast::<CTRun>();
             let range = run.string_range();
             if range.length <= 0 || !text.hidden_at(range.location as u32) {
                 continue;
             }
-            let Some((left, width, _)) = whole_run_span(&runs, i, &mut positions) else {
+            let Some((left, width, _)) = spans.whole(i) else {
                 continue;
             };
             let x = line.origin.x + left;
