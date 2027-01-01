@@ -7499,16 +7499,41 @@ fn a_jump_from_short_rows_binds_what_the_estimate_says() {
     }
 }
 
-/// A few short rows at the top do not make cells for a window of them.
+/// A few short rows at the top do not make cells for a window of them, in
+/// view or not.
 #[test]
 fn a_few_short_rows_do_not_bind_a_window_of_them() {
-    let height = |i| if i < 8 { 10.0 } else { 100.0 };
-    let mut l = tall_list(1000, false);
-    l.set_estimated(100.0);
-    l.cost_first = true;
-    let rounds = bind_rounds(&mut l, None, 2, height);
-    assert!(l.viewport_measured(), "{rounds:?}");
-    assert!(l.slots.len() <= 32, "{} cells: {rounds:?}", l.slots.len());
+    for paced in [false, true] {
+        let height = |i| if i < 8 { 10.0 } else { 100.0 };
+        let mut l = tall_list(1000, paced);
+        l.set_estimated(100.0);
+        l.cost_first = true;
+        let rounds = bind_rounds(&mut l, None, 2, height);
+        let case = format!("paced {paced}, {} cells: {rounds:?}", l.slots.len());
+        assert!(l.viewport_measured(), "{case}");
+        assert!(l.slots.len() <= 32, "{case}");
+    }
+}
+
+/// A row of several columns is as tall as its tallest item: short ones
+/// beside it do not make the rows count as short.
+#[test]
+fn short_items_beside_tall_ones_do_not_bind_more_rows() {
+    for paced in [false, true] {
+        let open = |height: fn(u32) -> f32| {
+            let mut l = tall_list(3000, paced);
+            l.set_estimated(100.0);
+            l.set_columns(3);
+            let mut rounds = bind_rounds(&mut l, None, 2, height);
+            for step in [600.0, 600.0, 40.0, 900.0, -300.0] {
+                l.reported(l.offset + step, 0);
+                rounds.extend(bind_rounds(&mut l, None, 2, height));
+            }
+            rounds
+        };
+        let mixed = open(|i| if i % 3 == 0 { 100.0 } else { 10.0 });
+        assert_eq!(mixed, open(|_| 100.0), "paced {paced}");
+    }
 }
 
 /// A row that only touches the end of the window is no burst: it binds, and

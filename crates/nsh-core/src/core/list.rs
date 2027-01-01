@@ -460,12 +460,12 @@ const BURST_VIEWS: f32 = 2.0 * super::pace::PACE_AFTER as f32;
 /// ([`ListState::short_range`]).
 const SHORT: f32 = 1.5;
 /// How many measured rows at an edge that size is the mean of.
-const SHORT_NEAR: usize = 4;
+const SHORT_NEAR: u32 = 4;
 /// The least size rows count at there: a list whose first rows have no
 /// height yet does not make thousands of cells at once.
 const SHORT_MIN: f32 = 8.0;
-/// A round adds at most this many rows there for each one measured: a few
-/// short rows say little about a whole window of them.
+/// A round adds at most this many rows there for each one measured, in view
+/// or not: a few short rows say little about a whole window of them.
 const SHORT_GROWTH: u32 = 3;
 /// And at most this many on a side that a paced list does not show yet:
 /// each cell it binds looks through all those that wait.
@@ -3425,67 +3425,60 @@ impl ListState {
         let mut range = (first, last);
         let mut urgent = None;
         let mut measured = self.sizes.items.range(first..=last);
-        let Some((&above, &size_above)) = measured.next() else {
+        let Some((&above, _)) = measured.next() else {
             return (range, None);
         };
-        let from_above = measured.clone();
-        let (&below, &size_below) = measured.next_back().unwrap_or((&above, &size_above));
+        let below = measured.next_back().map_or(above, |(&i, _)| i);
         if (above, below) == range {
             return (range, None);
         }
-        // The size rows past an edge count at, by the measured ones from it
-        // on; `None` where those are no shorter than the estimate says.
-        let size_of = |(length, count): (f32, f32)| {
-            let size = (length / count).max(self.shown_size).max(SHORT_MIN);
-            (size * SHORT < self.estimated).then(|| size + self.main_gap())
-        };
-        let add =
-            |(length, count): (f32, f32), (_, &size): (&u32, &f32)| (length + size, count + 1.0);
         let cols = self.columns;
-        let mut most = ((below - above) / cols + 1).saturating_mul(SHORT_GROWTH);
+        let (top, bottom) = (above / cols, below / cols);
+        // What the rows past an edge count at, by `rows`, the nearest ones
+        // inside it; `None` where those are no shorter than the estimate says.
+        let size_of = |rows: std::ops::RangeInclusive<u32>| {
+            let count = (rows.end() - rows.start() + 1) as f32;
+            let length: f32 = rows.map(|row| self.row_size(row)).sum();
+            let size = (length / count).max(self.shown_size);
+            (size * SHORT < self.estimated).then(|| (size + self.main_gap()).max(SHORT_MIN))
+        };
+        let most = (bottom - top + 1).saturating_mul(SHORT_GROWTH);
         // Without paced cells nothing is urgent: all bind with the window.
-        let (mut show, mut shown) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut ahead, mut show, mut shown) = (most, f32::INFINITY, f32::NEG_INFINITY);
         if self.paced {
-            most = most.min(SHORT_PACED);
+            ahead = most.min(SHORT_PACED);
             (show, shown) = self.urgent_span(at);
         }
         if below < last
-            && let Some(size) = size_of(
-                measured
-                    .rev()
-                    .take(SHORT_NEAR - 1)
-                    .fold((size_below, 1.0), add),
-            )
+            && let Some(size) = size_of(bottom.saturating_sub(SHORT_NEAR - 1).max(top)..=bottom)
         {
             let row = (below + 1) / cols;
-            let top = self.item_at(row * cols);
+            let from = self.item_at(row * cols);
             // A row that starts right at the end is in, as in `items_in`.
-            let rows_to = |y: f32| ((y - top) / size + 1.0).max(0.0) as u32;
+            let rows_to = |y: f32| ((y - from) / size + 1.0).max(0.0) as u32;
             let through = |rows: u32| {
                 row.saturating_add(rows)
                     .saturating_mul(cols)
                     .min(self.count)
                     - 1
             };
-            let now = rows_to(shown);
-            range.1 = through(rows_to(end).min(most).max(now)).max(last);
+            let now = rows_to(shown).min(most);
+            range.1 = through(rows_to(end).min(ahead).max(now)).max(last);
             if now > 0 {
                 urgent = Some((below + 1, through(now)));
             }
         }
         if above > first
-            && let Some(size) =
-                size_of(from_above.take(SHORT_NEAR - 1).fold((size_above, 1.0), add))
+            && let Some(size) = size_of(top..=(top + SHORT_NEAR - 1).min(bottom))
         {
-            let row = above / cols;
-            let bottom = self.item_at(row * cols);
-            let rows_to = |y: f32| ((bottom - y) / size).ceil().max(0.0) as u32;
-            let now = rows_to(show);
-            let rows = rows_to(start).min(most).max(now);
-            range.0 = (row.saturating_sub(rows) * cols).min(first);
+            let from = self.item_at(top * cols);
+            let rows_to = |y: f32| ((from - y) / size).ceil().max(0.0) as u32;
+            let now = rows_to(show).min(most);
+            let rows = rows_to(start).min(ahead).max(now);
+            range.0 = (top.saturating_sub(rows) * cols).min(first);
             if now > 0 {
                 let to = urgent.map_or(above - 1, |(_, to)| to);
-                urgent = Some((row.saturating_sub(now) * cols, to));
+                urgent = Some((top.saturating_sub(now) * cols, to));
             }
         }
         (range, urgent)
@@ -4113,11 +4106,14 @@ impl ListState {
         }
         // On both sides: the side behind waits for the side ahead.
         let past = self.first_from(bottom);
-        if self.forward {
+        let nearest = if self.forward {
             waiting().filter(|c| c.1 >= past).min_by_key(|c| c.1)
         } else {
             waiting().filter(|c| c.1 < past).max_by_key(|c| c.1)
-        }
+        };
+        // A negative gap can put a row before the one it follows. One of
+        // those that wait comes all the same: the caller asks until none does.
+        nearest.or(Some(low))
     }
 
     /// The first item whose row starts at `y` (natural coordinates) or past
@@ -4126,7 +4122,8 @@ impl ListState {
         let body = self.blocks().body;
         let starts_from = |row: u32| body + self.row_prefix(row) as f32 >= y;
         let mut row = self.find_row(f64::from((y - body).max(0.0)));
-        if !starts_from(row) {
+        // Sizes add up with other rounding than in the search.
+        while !starts_from(row) && row < self.row_count() {
             row += 1;
         }
         while row > 0 && starts_from(row - 1) {
@@ -6257,6 +6254,67 @@ mod tests {
         l.set_columns(9);
         l.set_columns(5);
         assert_eq!(l.offset, 0.0);
+    }
+
+    /// The waiting cell nearest the viewport comes next, the side ahead first,
+    /// wherever the offset is when the cells are asked for: a scroll moves it
+    /// before the window follows. One always comes while any waits.
+    #[test]
+    fn paced_cells_come_nearest_first_at_any_offset() {
+        for (estimated, gap) in [(207.2, 0.0), (33.3, 0.1), (20.0, -25.0)] {
+            for n in 0..2000u32 {
+                let mut l = ListState::new();
+                l.paced = true;
+                l.set_count(4000);
+                l.set_estimated(estimated);
+                l.content.row_gap = crate::geometry::px(gap);
+                l.viewport = 600.0;
+                l.offset = 9_000.0;
+                let mut binds = Vec::new();
+                l.update_window_for_turn(&mut binds, 0, &mut |_| 0);
+                l.forward = n % 2 == 0;
+                l.offset = 8_000.0 + n as f32 * 1.17;
+                if gap >= 0.0 && n % 3 == 0 {
+                    // Where a row starts right at the viewport's end.
+                    let row = (9_000.0 / (estimated + gap)) as u32 + n % 40;
+                    l.offset = l.item_at(row) - 600.0;
+                }
+                binds.clear();
+                loop {
+                    let at = l.natural_offset();
+                    let (top, bottom) = (at, at + l.viewport);
+                    let nearest = (l.slots.iter())
+                        .filter_map(|s| s.index.filter(|&i| s.requested != Some(i)))
+                        .map(|i| {
+                            let start = l.item_at(i);
+                            if start >= bottom {
+                                ((!l.forward, start - bottom), i)
+                            } else {
+                                let end = start + l.row_size(l.row_of(i));
+                                ((l.forward, (top - end).max(0.0)), i)
+                            }
+                        })
+                        .min_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                    let taken = l.take_paced(1, &mut binds);
+                    let Some((key, _)) = nearest else {
+                        assert_eq!(taken, 0);
+                        break;
+                    };
+                    assert_eq!(taken, 1, "none of the waiting cells came");
+                    if gap >= 0.0 {
+                        let (_, i) = binds[binds.len() - 1];
+                        let start = l.item_at(i);
+                        let got = if start >= bottom {
+                            (!l.forward, start - bottom)
+                        } else {
+                            let end = start + l.row_size(l.row_of(i));
+                            (l.forward, (top - end).max(0.0))
+                        };
+                        assert_eq!(got, key, "at {at}, forward {}", l.forward);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -354,6 +354,11 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   other rounds only compare two numbers, and cells bound already are never let go for it. A component's list binds its
   window within the commit and shows no blank rows while it scrolls: it does this only after a jump, and takes its whole
   window at an ordinary step.
+  Where rows are far shorter than the estimate (`SHORT`, by the mean of those shown), a round would add only a few at a
+  time: rows past the measured ones in the window count at the mean of the four next to them instead
+  (`ListState::short_range`), not below the mean of all shown or 8 pt, and a round adds at most three times as many rows
+  as it has measured. In a paced list those the viewport reaches bind at once. A jump has nothing measured where it
+  lands, so its first round still counts at the estimate.
 - **Paced binding** (the runtime's lists): what shows binds in the commit that assigns it (the viewport, sticky items,
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'
