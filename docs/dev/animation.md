@@ -45,8 +45,8 @@
   of a loop. Numbers that still overflow on the way do not reach the views: an easing's frame moves linearly, and
   otherwise the animation ends (a timing or spring at its target, a decay where it started). An overdamped spring is
   two decaying exponentials (`spring`), which do not overflow.
-  Bindable: `opacity`, `backgroundColor`, `borderColor` (all sides), a text's `color` (the whole text: iOS and Android draw
-  it into a layer and paint over it in the color, `SourceIn` / `SRC_IN`), `translate` / `rotate` / `scale` (`[x, y]` per axis) and the steps of a `transform` list (a motion's,
+  Bindable: `opacity`, `backgroundColor`, `borderColor` (all sides), a text's `color` (the whole text: iOS draws its
+  glyphs in that color, Android draws it into a layer and paints over it, `SRC_IN`), `translate` / `rotate` / `scale` (`[x, y]` per axis) and the steps of a `transform` list (a motion's,
   `createMotion`: `{ opacity, transform }`), and where views stick: a sticky view's `top` /
   `left` and a list's `stickyHeaderOffset` (`StickyCell::offset`, `docs/dev/scrolling-and-lists.md`), and a registered native
   component's own props (`AnimationProp::ComponentSlot(slot)`, `docs/dev/embedding.md`: the component is handed the value,

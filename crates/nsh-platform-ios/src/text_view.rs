@@ -1,4 +1,4 @@
-use std::{cell::RefCell, sync::Arc};
+use std::{cell::RefCell, ptr::NonNull, sync::Arc};
 
 use nsh_core::{
     AttributedText, Bounds, Points, TextLayout, TextLink,
@@ -58,9 +58,56 @@ struct DecorationPiece {
     thickness: CGFloat,
 }
 
+/// Draws the glyphs of `line` (y-up text space) in `color`, as `CTLineDraw`
+/// does in the colors the line was typeset with.
+fn draw_glyphs(cx: &CGContext, line: &LaidLine, color: &CGColor) {
+    CGContext::set_fill_color_with_color(Some(cx), Some(color));
+    // Glyph positions are relative to the line's origin. The text matrix
+    // stays the identity: a font draws its glyphs in its own matrix, which
+    // holds a leaning one's shear (`core_text::oblique`).
+    CGContext::set_text_position(Some(cx), line.origin.x, line.origin.y);
+    let (mut glyphs, mut positions) = (Vec::new(), Vec::new());
+    let whole = CFRange {
+        location: 0,
+        length: 0,
+    };
+    // SAFETY: the line's own run array (of CTRuns) and their attribute
+    // dictionaries, whose font value is a CTFont; buffers of one glyph and
+    // one position per glyph.
+    unsafe {
+        let runs = line.line.glyph_runs();
+        for i in 0..runs.count() {
+            let run = &*runs.value_at_index(i).cast::<CTRun>();
+            let count = run.glyph_count();
+            if count <= 0 || is_attachment_run(run) {
+                continue;
+            }
+            let attributes = run.attributes();
+            let attributes: &CFDictionary<CFString, CFType> = attributes.cast_unchecked();
+            let Some(font) = attributes
+                .get(kCTFontAttributeName)
+                .and_then(|f| f.downcast::<CTFont>().ok())
+            else {
+                continue;
+            };
+            glyphs.clear();
+            glyphs.resize(count as usize, 0);
+            positions.clear();
+            positions.resize(count as usize, CGPoint::ZERO);
+            let (glyphs, positions) = (
+                NonNull::from(&mut glyphs[..]).cast(),
+                NonNull::from(&mut positions[..]).cast(),
+            );
+            run.glyphs(whole, glyphs);
+            run.positions(whole, positions);
+            font.draw_glyphs(glyphs, positions, count as usize, cx);
+        }
+    }
+}
+
 /// Draws the decoration lines: strikethroughs and underlines (y-up text
-/// space).
-fn draw_decorations(cx: &CGContext, line: &LaidLine) {
+/// space), in `color` over their own when one is given.
+fn draw_decorations(cx: &CGContext, line: &LaidLine, color: Option<&CGColor>) {
     let mut pieces = Vec::new();
     let mut positions = Vec::new();
     let whole = CFRange {
@@ -167,11 +214,13 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine) {
                 .fold(CGFloat::MIN, CGFloat::max);
             let strike_extent = (extent.0, strike_right - extent.0);
             for p in run {
-                if let Some((color, y)) = &p.strike {
+                if let Some((own, y)) = &p.strike {
                     let (w, t) = (p.width, p.thickness);
+                    let color = color.unwrap_or(own);
                     stroke_decoration(cx, color, p.style, p.x, *y, w, t, strike_extent);
                 }
-                if let Some((color, y, u)) = &p.under {
+                if let Some((own, y, u)) = &p.under {
+                    let color = color.unwrap_or(own);
                     let width = p.width + u.extend;
                     let at = (p.x, *y, width, u.thickness);
                     stroke_underline(cx, color, u.style, at, extent, &line.line, line.origin);
@@ -1103,44 +1152,32 @@ impl TextView {
                 Some(&*unsafe { color.CGColor() }),
             );
         }
-        // An animated color, or a transition of the text's color: the
-        // text (decorations too) drawn as is into a layer, then painted
-        // over in the color where it drew, so its antialiasing stays;
-        // the layer casts the shadow.
+        // An animated color, or a transition of the text's color: all of
+        // the text is drawn in it, decorations too.
         let color = self
             .ivars()
             .color
             .get()
-            .or_else(|| Some(self.ivars().transition.borrow().value()?.0));
-        if color.is_some() {
-            // SAFETY: no auxiliary info.
-            unsafe { CGContext::begin_transparency_layer(c, None) };
-        }
+            .or_else(|| Some(self.ivars().transition.borrow().value()?.0))
+            .map(|color| crate::text::cg_color(nsh_core::Color(color)));
         let attributed = self.ivars().text.borrow();
         let hidden = attributed.as_ref().filter(|t| t.has_hidden());
         for line in &text.lines {
             // Nothing of a hidden run is drawn.
             let clipped = hidden.is_some_and(|t| clip_hidden(cx, line, t));
-            CGContext::set_text_position(c, line.origin.x, line.origin.y);
-            // SAFETY: a valid line and context.
-            unsafe { line.line.draw(cx) };
+            if let Some(color) = &color {
+                draw_glyphs(cx, line, color);
+            } else {
+                CGContext::set_text_position(c, line.origin.x, line.origin.y);
+                // SAFETY: a valid line and context.
+                unsafe { line.line.draw(cx) };
+            }
             if text.strikethrough {
-                draw_decorations(cx, line);
+                draw_decorations(cx, line, color.as_deref());
             }
             if clipped {
                 CGContext::restore_g_state(c);
             }
-        }
-        if let Some(color) = color {
-            CGContext::set_blend_mode(c, objc2_core_graphics::CGBlendMode::SourceIn);
-            CGContext::set_fill_color_with_color(
-                c,
-                crate::decor::cg_color(nsh_core::Color(color)).as_deref(),
-            );
-            // Wherever the text drew (glyphs may reach past the box);
-            // the clip bounds the rest.
-            CGContext::fill_rect(c, CGContext::clip_bounding_box(c));
-            CGContext::end_transparency_layer(c);
         }
         CGContext::restore_g_state(c);
     }
@@ -1204,6 +1241,80 @@ mod tests {
         }
         assert!(passes_pixels(17.0, 50.0 / 3.0, 3.0), "one pixel more");
         assert!(passes_pixels(117.0, 60.0, 3.0));
+    }
+
+    /// A text drawn in a color over its own (an animated `color`, a step of
+    /// `transition-colors`) looks as one that has that color: as see-through,
+    /// whatever its own color's alpha, and its emoji in their own colors.
+    #[test]
+    fn a_text_drawn_in_a_color_looks_as_one_that_has_it() {
+        use nsh_core::{Color, ResolvedTextStyle, TextEngine as _, geometry::point};
+        use nsh_platform_apple::canvas_image::bitmap_context;
+        use objc2_core_graphics::CGBitmapContextGetData;
+        // SAFETY: the views are made, used and dropped on this thread alone,
+        // in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let text = |own: u32| {
+            let style = ResolvedTextStyle {
+                font_size: Points(24.0),
+                color: Color(own),
+                decoration: nsh_core::TextDecoration {
+                    underline: true,
+                    line_through: false,
+                },
+                ..ResolvedTextStyle::default()
+            };
+            let mut text = AttributedText::default();
+            text.push("AVg 中 👍 ", style);
+            text.push(
+                "lean 文",
+                ResolvedTextStyle {
+                    italic: true,
+                    ..style
+                },
+            );
+            let raised = ResolvedTextStyle {
+                baseline_shift: Points(4.0),
+                ..style
+            };
+            text.push("up", raised);
+            text
+        };
+        let picture = |own: u32, color: Option<Color>| {
+            let text = text(own);
+            let engine = crate::text::CoreTextEngine::default();
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let content = Bounds::new(point(Points(0.0), Points(0.0)), size);
+            let (w, h) = (size.width.0 as usize + 8, size.height.0 as usize + 8);
+            let view = TextView::new(mtm);
+            // Room for the underline, which would need the main thread past it.
+            view.setBounds(CGRect::new(
+                CGPoint::ZERO,
+                CGSize::new(w as CGFloat, h as CGFloat),
+            ));
+            view.set_layout(Arc::new(text), layout, content);
+            view.set_color(color);
+            let cx = bitmap_context(w, h).expect("a bitmap");
+            CGContext::translate_ctm(Some(&cx), 4.0, h as f64 - 4.0);
+            CGContext::scale_ctm(Some(&cx), 1.0, -1.0);
+            view.paint(&cx);
+            // SAFETY: the context's `w * h * 4` bytes, copied while it lives.
+            unsafe {
+                let data = CGBitmapContextGetData(Some(&cx)).cast::<u8>();
+                std::slice::from_raw_parts(data, w * h * 4).to_vec()
+            }
+        };
+        for over in [0x0000_00ff, 0x0000_0066] {
+            let expected = picture(over, None);
+            assert!(expected.iter().any(|&b| b != 0), "{over:08x} draws");
+            for own in [0x0000_00ff, 0x0000_0066, 0xff00_0000] {
+                let drawn = picture(own, Some(Color(over)));
+                let apart = drawn.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b));
+                assert!(apart.max() <= Some(1), "{own:08x} in {over:08x}");
+            }
+        }
     }
 
     /// Core Animation asks the overflow layer's delegate for the animation
