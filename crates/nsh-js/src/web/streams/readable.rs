@@ -2488,8 +2488,8 @@ fn byte_tee_error_both(cx: Ctx, t: Raw, e: Raw) -> R<()> {
 
 /// A copy of `chunk` (an ArrayBufferView) as a Uint8Array.
 fn clone_as_uint8(cx: Ctx, chunk: Raw) -> R<V> {
-    let bytes =
-        js::buffer_source(cx, chunk).ok_or_else(|| js::type_error(cx, "not an ArrayBufferView"))?;
+    let bytes = js::buffer_source(cx, chunk)?
+        .ok_or_else(|| js::type_error(cx, "not an ArrayBufferView"))?;
     js::uint8_array(cx, &bytes)
 }
 
@@ -3383,21 +3383,21 @@ fn read_all_step(cx: Ctx, reader: &V, close: &V, reject: &V, state: &Rc<ReadAll>
         move |cx, c, args| {
             let (reader, close, reject) = (&c[0], &c[1], &c[2]);
             let chunk = args.get(0);
-            // SAFETY: the kind is read inline and the bytes copied before running JS.
+            // SAFETY: copied before any JS runs.
             let bytes = unsafe {
-                let kind = rquickjs::qjs::JS_GetTypedArrayType(chunk);
-                (kind == rquickjs::qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as c_int)
-                    .then(|| js::bytes_of(cx, chunk))
-                    .flatten()
-            };
-            let Some(bytes) = bytes else {
-                let e = js::type_error_value(
+                js::chunk_bytes(
                     cx,
+                    chunk,
                     "the body stream gave a chunk that is not a Uint8Array",
-                );
-                let s = common(cx, reader.raw())?.stream.clone_ref();
-                let _ = cancel_stream(cx, s.raw(), e.raw());
-                return js::call(cx, reject.raw(), js::UNDEFINED, &[e.raw()]);
+                )
+            };
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let s = common(cx, reader.raw())?.stream.clone_ref();
+                    let _ = cancel_stream(cx, s.raw(), e.raw());
+                    return js::call(cx, reject.raw(), js::UNDEFINED, &[e.raw()]);
+                }
             };
             let kept = {
                 let mut all = acc.bytes.borrow_mut();
@@ -3409,7 +3409,7 @@ fn read_all_step(cx: Ctx, reader: &V, close: &V, reject: &V, state: &Rc<ReadAll>
                     .is_some_and(|len| len <= limit)
                     && all.try_reserve(bytes.len()).is_ok();
                 if fits {
-                    all.extend_from_slice(bytes);
+                    all.extend_from_slice(&bytes);
                 }
                 fits
             };

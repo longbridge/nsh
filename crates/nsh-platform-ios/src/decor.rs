@@ -277,6 +277,12 @@ impl Decor {
         };
     }
 
+    /// The layer of the image itself, for tests.
+    #[cfg(test)]
+    pub(crate) fn picture_layer(&self) -> &CALayer {
+        self.picture.as_deref().unwrap()
+    }
+
     /// How the image fits the view.
     pub(crate) fn resize_mode(&self) -> ResizeMode {
         self.mode

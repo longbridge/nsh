@@ -303,7 +303,17 @@ impl StubNetwork {
 }
 
 impl Network for StubNetwork {
-    fn fetch(&self, request: HttpRequest, mut events: FetchEvents) -> Box<dyn FetchTask> {
+    fn fetch(&self, mut request: HttpRequest, mut events: FetchEvents) -> Box<dyn FetchTask> {
+        match std::mem::take(&mut request.body).in_memory() {
+            Ok(body) => request.body = body,
+            Err(e) => {
+                events(FetchEvent::Failed(e.to_string()));
+                return Box::new(StubTask {
+                    answer: Arc::default(),
+                    pending: None,
+                });
+            }
+        }
         self.requests
             .lock()
             .expect("requests")

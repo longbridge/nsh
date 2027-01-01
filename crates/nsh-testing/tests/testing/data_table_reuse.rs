@@ -175,7 +175,7 @@ import { DataTable, Input, type DataTableSelection } from "nsh/base";
 const rowCount = signal(100);
 const mode = signal<"main" | "input">("main");
 const pressed = signal("none");
-const selected = signal<DataTableSelection | undefined>({ row: 2 });
+const selected = signal<DataTableSelection | null>({ row: 2 });
 let cleanups = 0;
 
 const allRows = Array.from({ length: 100 }, (_, r) => ({
@@ -490,11 +490,11 @@ mount(() => (
 #[test]
 fn tsx_data_table_cached_elements_stay_intact_across_scroll() {
     let source = r##"
-import { mount, signal, Text, View } from "nsh";
+import { type JSX, mount, signal, Text, View } from "nsh";
 import { DataTable, type DataTableSelection } from "nsh/base";
 
 const cache = new Map<number, JSX.Element>();
-const selected = signal<DataTableSelection | undefined>(undefined);
+const selected = signal<DataTableSelection | null>(null);
 const data = Array.from({ length: 60 }, (_, r) => ({ name: `Cached-${r}` }));
 
 mount(() => (
@@ -558,8 +558,8 @@ mount(() => (
 #[test]
 fn tsx_data_table_an_element_rendered_again_stays_where_it_is() {
     let source = r##"
-import { mount, signal, Text, View } from "nsh";
-import { DataTable, Input } from "nsh/base";
+import { type JSX, mount, signal, Text, View } from "nsh";
+import { DataTable, type DataTableCell, Input } from "nsh/base";
 
 const rev = signal(0);
 const cache = new Map<string, JSX.Element>();
@@ -573,7 +573,7 @@ const column = (key: string, make: (row: number) => JSX.Element) => ({
   key,
   title: key,
   width: 100,
-  renderCell: (c) => {
+  renderCell: (c: DataTableCell) => {
     renders.update((n) => n + 1);
     return cached(`${key}${c.row}`, () => make(c.row));
   },
@@ -1445,7 +1445,7 @@ mount(() => (
     <View testID="to-boom" onPress={() => switchMode("boom")}>
       <Text>ToBoom</Text>
     </View>
-    <ErrorBoundary fallback={(err) => <Text>{`Caught:${err.message}`}</Text>}>
+    <ErrorBoundary fallback={(err) => <Text>{`Caught:${(err as Error).message}`}</Text>}>
       <InlineProbe
         value={`${mode()}:${(rev() ? baseRows[119] : baseRows[0]).a}`}
         renderItem={(v) => {

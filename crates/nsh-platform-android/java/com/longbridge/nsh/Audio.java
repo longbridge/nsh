@@ -34,8 +34,8 @@ import java.util.concurrent.TimeUnit;
  * <p>Sounds are a {@link SoundPool} (up to 32 streams: the oldest goes past them), loaded once from a temporary
  * file of their bytes; {@code SoundPool} reports no duration, so {@link MediaExtractor} reads it first. Sound longer
  * than the core allows is reported {@code truncated} and not loaded ({@code SoundPool} cannot stop short of the
- * end). Players are {@link MediaPlayer}s, made at their first preload or resume, with audio focus handled as
- * {@code VideoBox} does.
+ * end). Players are {@link MediaPlayer}s, made at their first preload or resume, which play with the
+ * audio focus ({@link Player#start}).
  *
  * <p>Reports are {@code Native.AUDIO} events on the root: {@code id}, {@code kind} and that kind's fields
  * ({@code host.rs}'s {@code audio_payload}). Commands are written by {@code encode.rs}'s {@code audio_command}.
@@ -497,7 +497,7 @@ final class Audio {
         /** A seek asked before the player was prepared (-1: none). */
         int pendingSeek = -1;
         float appliedRate = 1f;
-        /** A pause audio focus asked for, to undo when focus comes back. */
+        /** Another app has the focus for a while: this one is paused, and plays on when it comes back. */
         boolean pausedByFocus;
         AudioFocusRequest focusRequest;
         boolean hasFocus;
@@ -526,7 +526,17 @@ final class Audio {
 
         void setPlaying(boolean playing) {
             this.playing = playing;
-            noisy.heard(playing && volume > 0);
+            listenForNoisy();
+        }
+
+        void setPausedByFocus(boolean paused) {
+            pausedByFocus = paused;
+            listenForNoisy();
+        }
+
+        /** One paused by the focus hears it too: it would play on out of the speaker. */
+        private void listenForNoisy() {
+            noisy.heard((playing || pausedByFocus) && volume > 0);
         }
 
         /** The duration, or -1 for a live stream. */
@@ -671,6 +681,12 @@ final class Audio {
 
         void start() {
             if (mp == null || !prepared || closed) return;
+            if (!requestFocus() && !playsWithoutFocus()) {
+                wantsPlay = false;
+                report(id, "paused");
+                return;
+            }
+            pausedByFocus = false;
             try {
                 if (atEnd) {
                     // Without a duration it cannot seek, and starts over by itself.
@@ -678,7 +694,6 @@ final class Audio {
                     atEnd = false;
                 }
                 wantsPlay = false;
-                requestFocus();
                 mp.start();
                 setPlaying(true);
             } catch (IllegalStateException e) {
@@ -702,7 +717,6 @@ final class Audio {
                 failed = false;
                 releasePlayer();
             }
-            pausedByFocus = false;
             if (playing) return;
             wantsPlay = true;
             ensure();
@@ -710,7 +724,6 @@ final class Audio {
         }
 
         void pause() {
-            pausedByFocus = false;
             pause(false);
         }
 
@@ -768,7 +781,7 @@ final class Audio {
             abandonFocus();
         }
 
-        // --- Audio focus, as VideoBox's --------------------------------------------
+        // --- Audio focus -----------------------------------------------------------
 
         AudioAttributes attributes() {
             return new AudioAttributes.Builder()
@@ -777,11 +790,14 @@ final class Audio {
                     .build();
         }
 
-        /** Holds audio focus while the player plays: other apps pause, and resume once it pauses, ends or goes. */
-        void requestFocus() {
-            if (hasFocus) return;
+        /**
+         * Holds audio focus while the player plays: other apps pause, and resume once it pauses, ends or goes. False
+         * when Android refuses it, as it does during a call.
+         */
+        boolean requestFocus() {
+            if (hasFocus) return true;
             AudioManager manager = (AudioManager) mounter.context.getSystemService(Context.AUDIO_SERVICE);
-            if (manager == null) return;
+            if (manager == null) return true;
             if (focusRequest == null) {
                 focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                         .setAudioAttributes(attributes())
@@ -790,9 +806,20 @@ final class Audio {
                         .build();
             }
             hasFocus = manager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            return hasFocus;
+        }
+
+        /**
+         * Whether it plays though refused the focus. From Android 15 an app in the background without a foreground
+         * service is always refused: a playlist there still goes on to its next track. One paused as another app took
+         * the focus for a while waits for it to come back. A view out of its window does not hear its activity stop.
+         */
+        boolean playsWithoutFocus() {
+            return (mounter.host.stopped() || !mounter.host.isAttachedToWindow()) && !pausedByFocus;
         }
 
         void abandonFocus() {
+            setPausedByFocus(false);
             if (focusRequest == null) return;
             hasFocus = false;
             AudioManager manager = (AudioManager) mounter.context.getSystemService(Context.AUDIO_SERVICE);
@@ -803,19 +830,17 @@ final class Audio {
             if (closed) return;
             if (change == AudioManager.AUDIOFOCUS_GAIN) {
                 hasFocus = true;
-                if (pausedByFocus) {
-                    pausedByFocus = false;
-                    start();
-                }
+                if (pausedByFocus) start();
             } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
                 // Gone for good: the app plays it again.
                 hasFocus = false;
-                pausedByFocus = false;
+                setPausedByFocus(false);
                 if (playing) pause();
             } else if (playing) {
-                // Lost for a while (a call, a navigation prompt): back on GAIN.
+                // Lost for a while (a call, a navigation prompt): back on GAIN, which the request still stands for.
+                hasFocus = false;
+                setPausedByFocus(true);
                 pause(true);
-                pausedByFocus = true;
             }
         }
     }
