@@ -2471,6 +2471,42 @@ fn a_lists_markers_come_before_their_items_in_tree_order() {
     );
 }
 
+#[test]
+fn selecting_a_repeated_list_item_keeps_its_own_formatting() {
+    use nsh_base::{TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi};
+
+    #[component]
+    fn RepeatedItems() -> impl IntoElement {
+        let doc = component_ref::<TextView>();
+        let selected = signal(String::new());
+        view()
+            .child(
+                text_view()
+                    .component_ref(&doc)
+                    .selectable(true)
+                    .markdown("1. x\n2. **x**\n3. [x](https://example.com)")
+                    .on_selection_change(move |_: &nsh_base::TextViewSelectionEvent| {
+                        if let Some(api) = doc.api::<TextViewApi>() {
+                            selected.set(api.selected_text(Some(TextSelectionOptions::format(
+                                TextSelectionFormat::Markdown,
+                            ))));
+                        }
+                    }),
+            )
+            .child(text(move || selected.get()))
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<RepeatedItems>());
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    let second = "text:x >> nth=1";
+    app.wait_for(second).unwrap();
+    app.drag(second, point(px(-400.0), px(0.0)), DragOptions::default())
+        .unwrap();
+    app.wait_for("text:2. **x**").unwrap();
+}
+
 const REPRO_LIST_QUOTE: &str = "\
 - **不想辩论、礼貌结束话题版：**
 

@@ -4,9 +4,8 @@
 //!
 //! A platform reports the selected text as a copy gives it, and where it
 //! starts in the copy of the whole view. That text is found again in the
-//! document's own text ([`Document::plain_text`]): the two differ only in
-//! their whitespace (a copy breaks blocks with one line break, the document
-//! with a blank line), so they are compared without it, the start telling
+//! document's own text ([`Document::plain_text`]). Compare without whitespace
+//! and account for list markers in the copy when using its start to tell
 //! repeated text apart. A copy gives a typeset formula as its source
 //! (`$tex$` inline, `$$\ntex\n$$` for a block, via `copyText`), an
 //! un-typesettable formula as its plain TeX without delimiters, and omits
@@ -88,9 +87,11 @@ pub(crate) fn selected(
     debug_assert_eq!(masked.len(), plain.len());
     // A copy has the list items' markers, which the document's text has not.
     let unmarked = without_list_markers(text);
+    let document_start = reported.start.map(|at| plain_start(&plain, &atoms, at));
     let has_inline = atoms.iter().any(|(kind, _)| *kind == Atom::InlineMath);
     let has_block = atoms.iter().any(|(kind, _)| *kind == Atom::BlockMath);
     let has_math = has_inline || has_block;
+    let has_masked = has_math || atoms.iter().any(|(kind, _)| *kind == Atom::Image);
     let has_both_math = has_inline && has_block;
     let math_count = atoms
         .iter()
@@ -99,20 +100,19 @@ pub(crate) fn selected(
     let plain_hay = shown(&plain);
     let find = |text: &str| {
         let has_dollar = text.contains('$');
-        locate(&plain, &plain_hay, text, reported.start)
+        locate(&plain, &plain_hay, text, document_start)
             .or_else(|| {
                 (has_math && has_dollar).then(|| {
                     locate(
                         &plain,
                         &hay_for(&plain, &atoms, Some(1), Some(2), false),
                         text,
-                        reported.start,
+                        document_start,
                     )
                 })?
             })
             .or_else(|| {
-                (!atoms.is_empty())
-                    .then(|| locate(&plain, &shown(&masked), text, reported.start))?
+                has_masked.then(|| locate(&plain, &shown(&masked), text, document_start))?
             })
             .or_else(|| {
                 (math_count >= 2 && has_dollar)
@@ -121,7 +121,7 @@ pub(crate) fn selected(
                             &plain,
                             &hay_for_typeset(&plain, &atoms, text)?,
                             text,
-                            reported.start,
+                            document_start,
                         )
                     })
                     .flatten()
@@ -132,7 +132,7 @@ pub(crate) fn selected(
                         &plain,
                         &hay_for(&plain, &atoms, Some(1), None, false),
                         text,
-                        reported.start,
+                        document_start,
                     )
                 })?
             })
@@ -142,7 +142,7 @@ pub(crate) fn selected(
                         &plain,
                         &hay_for(&plain, &atoms, Some(1), Some(0), false),
                         text,
-                        reported.start,
+                        document_start,
                     )
                 })?
             })
@@ -152,7 +152,7 @@ pub(crate) fn selected(
                         &plain,
                         &hay_for(&plain, &atoms, Some(0), Some(2), false),
                         text,
-                        reported.start,
+                        document_start,
                     )
                 })?
             })
@@ -232,6 +232,31 @@ enum Atom {
     BlockMath,
     /// An image (its `alt`).
     Image,
+    /// A list marker and its following space in a copy. It has no bytes
+    /// in the document text.
+    ListMarker(u8),
+}
+
+/// Map the start in a copy of the whole view to the plain text. A copy
+/// from the start of an item begins before its marker. A copy from
+/// inside the item counts that marker too.
+fn plain_start(plain: &str, atoms: &[(Atom, std::ops::Range<usize>)], mut start: u32) -> u32 {
+    if start == 0 {
+        return 0;
+    }
+    let (mut byte, mut pos) = (0, 0);
+    for (kind, range) in atoms {
+        let Atom::ListMarker(width) = kind else {
+            continue;
+        };
+        pos += plain[byte..range.start].encode_utf16().count() as u32;
+        if pos >= start {
+            break;
+        }
+        start = start.saturating_sub(u32::from(*width)).max(pos);
+        byte = range.start;
+    }
+    start
 }
 
 /// Returns `(masked, spans)`: `masked` is `plain` with every atom's bytes
@@ -316,10 +341,29 @@ fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Rang
                 walk_inlines(content, out, spans)
             }
             Block::Blockquote { children, .. } => walk_blocks(children, "\n\n", out, spans),
-            Block::List { items, .. } => {
+            Block::List {
+                ordered,
+                start,
+                items,
+                ..
+            } => {
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
                         out.push('\n');
+                    }
+                    // As in marker_of, a marker has at most four
+                    // characters. Task boxes are controls, not text.
+                    if item.checked.is_none() && !item.children.is_empty() {
+                        let width = match (*ordered, start.saturating_add(i as u32)) {
+                            (false, _) => 2,
+                            (true, 0..=9) => 3,
+                            (true, 10..=99) => 4,
+                            (true, 100..=999) => 5,
+                            _ => 0,
+                        };
+                        if width > 0 {
+                            spans.push((Atom::ListMarker(width), out.len()..out.len()));
+                        }
                     }
                     walk_blocks(&item.children, "\n", out, spans);
                 }
@@ -469,6 +513,7 @@ fn hay_for(
     images: bool,
 ) -> Vec<Hay> {
     hay_for_with(plain, spans, |kind, _| match kind {
+        Atom::ListMarker(_) => None,
         Atom::Image => images.then_some(0),
         Atom::InlineMath => inline_math,
         Atom::BlockMath => block_math,
@@ -540,7 +585,7 @@ fn hay_for_typeset(
     };
     let mut compact = String::new();
     Some(hay_for_with(plain, spans, |kind, tex| match kind {
-        Atom::Image => None,
+        Atom::Image | Atom::ListMarker(_) => None,
         Atom::InlineMath | Atom::BlockMath => {
             let is_block = kind == Atom::BlockMath;
             let default_wrap = if is_block { 2 } else { 1 };
@@ -2173,6 +2218,62 @@ mod tests {
             locate(&plain, &shown(&plain), "same", Some(0)),
             Some((0, 4))
         );
+    }
+
+    #[test]
+    fn repeated_list_items_use_the_start_in_the_copy() {
+        let d = doc("1. x\n2. **x**\n3. [x](https://example.com)");
+        for text in ["2. x", "2.\tx"] {
+            let reported = Reported {
+                text: text.into(),
+                start: Some(5), // after "1. x\n"
+            };
+            assert_eq!(
+                selected(&d, &Source::None, &reported, TextSelectionFormat::Markdown),
+                "2. **x**"
+            );
+            assert_eq!(
+                selected(&d, &Source::None, &reported, TextSelectionFormat::Html),
+                r#"<ol start="2"><li><strong>x</strong></li></ol>"#
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_list_items_count_markers_before_a_partial_selection() {
+        let d = doc("- 😀x\n- 😀**x**\n- 😀x");
+        let reported = Reported {
+            text: "x".into(),
+            start: Some(10), // after "• 😀x\n• 😀"
+        };
+        assert_eq!(
+            selected(&d, &Source::None, &reported, TextSelectionFormat::Markdown),
+            "- **x**"
+        );
+    }
+
+    #[test]
+    fn repeated_list_items_skip_controls_and_long_numbers() {
+        // Task boxes are views. Four digits plus the period exceed the
+        // marker length accepted by the selection model.
+        for (md, expected) in [
+            ("- [ ] x\n- [x] **x**\n- [ ] x", "- [x] **x**"),
+            ("1000. x\n1001. **x**\n1002. x", "1001. **x**"),
+        ] {
+            let reported = Reported {
+                text: "x".into(),
+                start: Some(2),
+            };
+            assert_eq!(
+                selected(
+                    &doc(md),
+                    &Source::None,
+                    &reported,
+                    TextSelectionFormat::Markdown
+                ),
+                expected
+            );
+        }
     }
 
     // #2121: a copy leaves formulas out, so the reported text lacks them.
