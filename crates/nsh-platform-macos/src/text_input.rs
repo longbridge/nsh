@@ -3800,7 +3800,9 @@ struct FieldOverrides {
     corrections: Option<SpellingSwitches>,
 }
 
-/// Applies a single-line field's spelling and a shown password's corrections.
+/// Applies a single-line field's spelling, and turns the corrections off for
+/// one with `autoCorrect` off and for a shown password. The fields of a window
+/// share the editor: the next one gets AppKit's own settings back.
 fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
     let required = field_spelling(config);
     if let Some(editor) = view.downcast_ref::<FieldEditor>() {
@@ -3808,7 +3810,7 @@ fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
         let mut state = editor.ivars().get();
         let (spelling, write) = state.spelling.plan(current, required);
         state.spelling = spelling;
-        let corrections = if config.visible_password() {
+        let corrections = if config.visible_password() || !config.auto_correct {
             state.corrections.get_or_insert_with(|| SpellingSwitches {
                 spelling: current,
                 correction: view.isAutomaticSpellingCorrectionEnabled(),
@@ -7599,7 +7601,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shown_password_disables_substitutions_only_while_it_has_the_editor() {
+    fn a_field_without_corrections_disables_them_only_while_it_has_the_editor() {
         let _appkit = crate::test_appkit::lock();
         let mtm = crate::test_appkit::marker();
         let frame = ns_rect(0.0, 0.0, 200.0, 30.0);
@@ -7622,21 +7624,31 @@ mod tests {
             ]
         };
         assert_eq!(switches(), [true; 4]);
-        let ordinary = InputConfig {
-            auto_correct: false,
-            ..Default::default()
-        };
+        let ordinary = InputConfig::default();
         apply_field_spelling(&editor, &ordinary);
         assert_eq!(switches(), [true; 4]);
-        let config = InputConfig {
-            auto_correct: false,
+        let password = InputConfig {
             auto_fill: nsh_core::AutoFill::Password,
             ..Default::default()
         };
-        apply_field_spelling(&editor, &config);
+        apply_field_spelling(&editor, &password);
         assert!(!editor.isContinuousSpellCheckingEnabled());
         assert_eq!(switches(), [false; 4]);
-        apply_field_spelling(&editor, &config);
+        apply_field_spelling(&editor, &password);
+        apply_field_spelling(&editor, &ordinary);
+        assert_eq!(switches(), [true; 4]);
+        let code = InputConfig {
+            auto_correct: false,
+            ..Default::default()
+        };
+        let spelling = editor.isContinuousSpellCheckingEnabled();
+        apply_field_spelling(&editor, &code);
+        assert_eq!(switches(), [false; 4]);
+        assert_eq!(editor.isContinuousSpellCheckingEnabled(), spelling);
+        // From one without corrections to another: the saved settings stay.
+        apply_field_spelling(&editor, &password);
+        apply_field_spelling(&editor, &code);
+        assert_eq!(switches(), [false; 4]);
         apply_field_spelling(&editor, &ordinary);
         assert_eq!(switches(), [true; 4]);
         editor.setAutomaticDashSubstitutionEnabled(false);
