@@ -1564,3 +1564,63 @@ fn aux_click_dispatches_after_mouse_up_bubbles_from_common_ancestor_and_honors_c
         super::dock::dump(&terminal)
     );
 }
+
+#[test]
+fn a_view_that_heard_a_button_go_down_hears_it_released_anywhere() {
+    use nsh_platform_tui::{
+        Input,
+        MouseButton::{Middle, Right},
+    };
+    let (mut view, rx) = surface();
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, signal, Text, View } from "nsh";
+        const log = signal("log");
+        const push = (entry: string) => log.set(`${log()} ${entry}`);
+        mount(() => (
+            <View style={{ width: 2400, height: 80 }}>
+                <View
+                    style={{ width: 16, height: 16 }}
+                    onMouseDown={(e) => push(`a:down:${e.button}`)}
+                    onContextMenu={() => push("a:menu")}
+                    onMouseUp={(e) => push(`a:up:${e.button}:${e.position.x}`)}
+                >
+                    <Text>A</Text>
+                </View>
+                <View style={{ width: 16, height: 16 }} onMouseUp={(e) => push(`b:up:${e.button}`)}>
+                    <Text>B</Text>
+                </View>
+                <Text>{log()}</Text>
+            </View>
+        ));
+    "#,
+        &[],
+    )
+    .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(300, 10)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "log");
+
+    // Over the view once; over another view, both; off the surface, still.
+    view.handle(mouse(MouseKind::Down(Middle), 0, 0));
+    view.handle(mouse(MouseKind::Up(Middle), 0, 0));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "log a:down:middle a:up:middle:4",
+    );
+    view.handle(mouse(MouseKind::Down(Right), 0, 0));
+    view.handle(mouse(MouseKind::Down(Middle), 0, 0));
+    view.handle(mouse(MouseKind::Up(Right), 0, 1));
+    view.handle(mouse(MouseKind::Up(Middle), 299, 200));
+    let all = "log a:down:middle a:up:middle:4 a:down:right a:menu a:down:middle \
+               a:up:right:4 b:up:right a:up:middle:2396";
+    draw_until(&mut view, &mut terminal, &rx, all);
+    // Focus lost: the release will not come.
+    view.handle(mouse(MouseKind::Down(Middle), 0, 0));
+    view.handle(Input::Focus(false));
+    let all = format!("{all} a:down:middle a:up:middle:4");
+    draw_until(&mut view, &mut terminal, &rx, &all);
+}

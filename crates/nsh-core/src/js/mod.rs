@@ -61,7 +61,7 @@ pub const ENTRY_CHUNK: &str = "bundle.js";
 /// Whether `id` is a valid extension id: one plain path segment with no
 /// path separators, URL/chunk delimiters (`#`, `?`, `:`, `%`), leading `.`
 /// or control characters.
-fn is_valid_extension_id(id: &str) -> bool {
+pub fn is_valid_extension_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('.')
         && !id.chars().any(|c| c.is_control() || "/\\:?#%".contains(c))
@@ -276,6 +276,7 @@ mod tests {
             ("HostProps", "  onLongPress?: (e: PressEvent) => void;"),
             ("HostProps", "  onPressDown?: (e: PressEvent) => void;"),
             ("HostProps", "  onPressUp?: (e: PressEvent) => void;"),
+            ("HostProps", "  onMouseDown?: (e: MouseEvent) => void;"),
             ("HostProps", "  onMouseUp?: (e: MouseEvent) => void;"),
             ("HostProps", "  onAuxClick?: (e: AuxClickEvent) => void;"),
             ("HostProps", "  onLayout?: (e: { bounds: Bounds }) => void;"),

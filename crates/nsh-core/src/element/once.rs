@@ -60,10 +60,24 @@ impl<E> Scope<E> {
 }
 
 impl<E: Event> Scope<E> {
+    /// Whether a handler is registered for `event`'s variant (its data is
+    /// not looked at), where [`Self::has_listeners`] counts them all. For a
+    /// view's listener that only passes an event on: one that no handler
+    /// hears need not be registered. Ask as the view is made: the answer
+    /// holds for as long as the component does, as one given other handlers
+    /// is made anew, and is not kept. Asked later, any handler counts.
+    #[doc(hidden)]
+    pub fn __hears(&self, event: &E) -> bool {
+        match (super::reactive::heard(self.host), event.__index()) {
+            (Some(heard), Some(index)) => heard & super::component::event_bit(index) != 0,
+            _ => self.has_listeners(),
+        }
+    }
+
     /// Sends `event` to the app (its `on<Event>` handler), or to the
     /// component whose view has this one.
     pub fn emit(&self, event: E) {
-        super::reactive::emit(self.host, Box::new(event));
+        super::reactive::emit(self.host, event.__queued().0);
     }
 
     /// Makes `api` what the component's ref does in JS (its methods) for as

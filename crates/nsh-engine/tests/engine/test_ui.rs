@@ -22,6 +22,7 @@ pub(crate) fn registry() -> Registry {
         .register::<Field>()
         .register::<Group>()
         .register::<ListView>()
+        .register::<Measured>()
         .register::<Pair>()
         .register::<Pick>()
         .register::<Stepper>()
@@ -37,7 +38,11 @@ pub(crate) fn registry() -> Registry {
         .register::<Counts>()
         .register::<Renews>()
         .register::<ReadsRenewed>()
-        .register::<ThemeToggle>();
+        .register::<ThemeToggle>()
+        .register::<ReadsScheme>()
+        .register::<SchemedWindow>()
+        .register::<PressReadsScheme>()
+        .register::<PressInSchemedWindow>();
     registry
 }
 
@@ -513,6 +518,30 @@ pub(crate) fn Pair(props: PairProps, cx: Scope<PairEvent>) -> impl IntoElement {
     text(move || format!("pair {}", seen.get()))
 }
 
+// --- Measured: its layout, reported to the app -----------------------------
+
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct MeasuredProps {}
+
+/// The events of a [`Measured`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub(crate) enum MeasuredEvent {
+    /// Its width was laid out (the width).
+    Size(f64),
+}
+
+/// A box that tells the app the width it was laid out with.
+#[component]
+pub(crate) fn Measured(_props: MeasuredProps, cx: Scope<MeasuredEvent>) -> impl IntoElement {
+    view()
+        .test_id("emitting-box")
+        .w(px(100.3))
+        .h(px(20.0))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            cx.emit(MeasuredEvent::Size(f64::from(bounds.size.width.0)));
+        })
+}
+
 // --- Pick: a value of its own until the app answers ------------------------
 
 /// A value of the app's.
@@ -784,6 +813,94 @@ pub(crate) fn ReadsRenewed(props: ReadsRenewedProps) -> impl IntoElement {
         props.tag.get_untracked(),
         window.id()
     ))
+}
+
+/// `<window id> <dark or light> <the theme's background as #rrggbbaa>` of
+/// the window it renders in, as `dark()` and `theme()` read it.
+#[component]
+pub(crate) fn ReadsScheme() -> impl IntoElement {
+    scheme_text()
+}
+
+/// What [`ReadsScheme`] shows.
+fn scheme_text() -> impl IntoElement {
+    let window = nsh_core::element::desktop::current_window();
+    text(move || {
+        let background = nsh_core::Color::from(color(theme().background));
+        format!(
+            "{} {} #{:08x}",
+            window.id(),
+            if dark() { "dark" } else { "light" },
+            background.0
+        )
+    })
+}
+
+/// What [`SchemedWindow`] opens its window with.
+#[derive(Debug, Clone, PartialEq, Props)]
+pub(crate) struct SchemedWindowProps {
+    /// Its own color scheme is dark; else it follows the app's.
+    #[prop(default)]
+    pub(crate) dark: Prop<bool>,
+}
+
+/// A window of the app's own written in Rust (`"rust"`), with a color
+/// scheme of its own while `dark` is, showing what [`ReadsScheme`] does.
+#[component]
+pub(crate) fn SchemedWindow(props: SchemedWindowProps) -> impl IntoElement {
+    let dark = props.dark;
+    view().child(
+        nsh_core::element::desktop::window()
+            .id("rust")
+            .title("Rust")
+            .attributes(move || {
+                let mut attributes = nsh_core::desktop::WindowAttributes::default();
+                attributes.color_scheme =
+                    Some(dark.get().then_some(nsh_core::platform::ColorScheme::Dark));
+                attributes
+            })
+            .content(scheme_text),
+    )
+}
+
+/// A view that, pressed, shows what `dark()` read in its listener:
+/// `<label> pressed <dark | light>` (`none` before).
+fn scheme_press(label: &'static str) -> impl IntoElement {
+    let read = signal(None::<bool>);
+    view()
+        .on_press(move |_: &()| read.set(Some(dark())))
+        .child(text(move || {
+            let read = match read.get() {
+                Some(true) => "dark",
+                Some(false) => "light",
+                None => "none",
+            };
+            format!("{label} pressed {read}")
+        }))
+}
+
+/// [`scheme_press`] as `"rust"`, where it is placed.
+#[component]
+pub(crate) fn PressReadsScheme() -> impl IntoElement {
+    scheme_press("rust")
+}
+
+/// A window of the app's own written in Rust (`"rust-press"`), dark, with
+/// [`scheme_press`] as `"rust window"`: its listener is the
+/// component's, whose host is in the window it is placed in.
+#[component]
+pub(crate) fn PressInSchemedWindow() -> impl IntoElement {
+    view().child(
+        nsh_core::element::desktop::window()
+            .id("rust-press")
+            .title("Rust")
+            .attributes(|| {
+                let mut attributes = nsh_core::desktop::WindowAttributes::default();
+                attributes.color_scheme = Some(Some(nsh_core::platform::ColorScheme::Dark));
+                attributes
+            })
+            .content(|| scheme_press("rust window")),
+    )
 }
 
 /// Switches the app's appearance from Rust (`set_color_scheme`) when pressed.

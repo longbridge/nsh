@@ -1,7 +1,7 @@
 // Where the user writes: the text, what goes with it, whose answer it is and
 // one button that sends or stops. While a reply is written its state shows
 // at the top, and what is sent meanwhile waits there for its turn.
-import { announce, computed, effect, type InputRef, keymap, Picker, platform, type Point, reduceMotion, Scroll, type ScrollRef, signal, Text, token, untracked, View, type ViewRef } from "nsh";
+import { announce, computed, effect, type InputRef, keymap, linkedSignal, Picker, platform, type Point, reduceMotion, Scroll, type ScrollRef, signal, Text, token, untracked, View, type ViewRef } from "nsh";
 import { Input, Menu, MenuItem } from "nsh/base";
 import { LucideIcon } from "../../icons";
 import { alpha, colors, finish, focusRing, follow, menuIndicator, menuItemGlyph, menuItemLabel, menuItemLook, MenuMark, menuItemSize, menuPopup, motion, popupSurface, Spinner, terminal, TERMINAL_COLUMN, TERMINAL_ROW, Tip } from "../../ui";
@@ -22,8 +22,20 @@ const models: { value: Model; label: string; note: string }[] = [
 
 const sizeOf = (bytes: number) => (bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
 
+/** The commands the draft of the conversation names, and whether their list is open. */
+export function createCommands(store: Store) {
+  const dismissed = signal(false);
+  const matches = computed(() => {
+    const draft = store.current().draft();
+    if (!/^\/\S*$/.test(draft)) return [];
+    const typed = draft.slice(1).toLowerCase();
+    return scenarios.filter((s) => s.command.startsWith(typed));
+  });
+  return { matches, dismissed, listing: () => matches().length > 0 && !dismissed() };
+}
+
 /** `below`: the command list opens under the box, where the empty state has its room. */
-export function Composer(props: { store: Store; slim: boolean; below: boolean; /** The height there is for the command list. */ room: number; /** The command list opens or closes. */ onList: (open: boolean) => void; /** Where the text being written has its caret; `null` with no text. */ onCaret: (at: Point | null) => void }) {
+export function Composer(props: { store: Store; commands: ReturnType<typeof createCommands>; slim: boolean; below: boolean; /** The height there is for the command list. */ room: number; /** Where the text being written has its caret; `null` with no text. */ onCaret: (at: Point | null) => void }) {
   const { store } = props;
   const c = store.current;
   const run = () => c().run();
@@ -33,16 +45,12 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
 
   // --- Commands -----------------------------------------------------------
 
-  const dismissed = signal(false);
-  const commands = computed(() => {
-    const draft = c().draft();
-    if (!/^\/\S*$/.test(draft)) return [];
-    const typed = draft.slice(1).toLowerCase();
-    return scenarios.filter((s) => s.command.startsWith(typed));
+  const { matches: commands, dismissed, listing } = props.commands;
+  /** The chosen one: the first again whenever the list changes. */
+  const at = linkedSignal(() => {
+    commands();
+    return 0;
   });
-  const listing = () => commands().length > 0 && !dismissed();
-  effect(() => props.onList(listing()));
-  const at = signal(0);
   /** All of them where they fit; else a half one at the end says there are more. */
   const listed = () => {
     const fits = Math.max(1, Math.floor((props.room - 24) / COMMAND - 0.5) + 0.5);
@@ -59,7 +67,6 @@ export function Composer(props: { store: Store; slim: boolean; below: boolean; /
   const commandY = follow(() => at() * COMMAND, motion.move);
   effect(() => {
     commands();
-    at.set(0);
     top = 0;
     scroller?.scrollTo({ y: 0, animated: false });
   });

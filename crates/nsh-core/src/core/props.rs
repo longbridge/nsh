@@ -496,8 +496,9 @@ impl<M: TextEngine> Core<M> {
             && !hosts.allows(url)
         {
             return Some(format!(
-                "the download {url} is not granted: the web view's `allowNavigation` does not \
-                 name its host"
+                "the download from {} is not granted: the web view's `allowNavigation` does not \
+                 name its host",
+                crate::access::shown_url(url)
             ));
         }
         let granted = self.access.is_unrestricted()
@@ -505,7 +506,7 @@ impl<M: TextEngine> Core<M> {
                 .access
                 .allows_webview_with(url, props.and_then(|p| p.allow_origin.as_ref()))
             || key.is_some_and(|key| self.serves_web_url(key, url));
-        (!granted).then(|| super::not_granted("the download", url, "webview.hosts"))
+        (!granted).then(|| super::not_granted("the download from", url, "webview.hosts"))
     }
 
     /// Whether the platform's web views serve URL schemes: Android's and
@@ -1842,6 +1843,11 @@ impl<M: TextEngine> Core<M> {
                     list.loads_at_start = loads_at_start;
                     list.unrequest(&take_queued_binds(&mut self.list_binds, node.id));
                     list.reorder(&diff);
+                }
+            }
+            Prop::ListTyped(typed) => {
+                if let Some(list) = node.list.as_mut() {
+                    list.set_typed(typed);
                 }
             }
             Prop::Columns(columns) => {
