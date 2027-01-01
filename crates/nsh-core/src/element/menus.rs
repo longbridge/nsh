@@ -18,8 +18,9 @@ use std::rc::Rc;
 
 use super::task::AnswerSlot;
 use crate::{
-    desktop::{MenuItem, MenuLabels, Shortcut, menu_bar},
+    desktop::{MenuItem, MenuLabels, MenuRole, Shortcut, menu_bar},
     geometry::{Bounds, Points},
+    platform::Os,
 };
 
 /// A menu item's handler.
@@ -76,9 +77,10 @@ pub(crate) struct AppMenu {
 impl AppMenu {
     /// The menu bar the platform shows for it: completed with the standard
     /// menus and titled in the app's language, a role's item with the label
-    /// and shortcut the platform (a Mac with `mac`) gives it. Empty while no
+    /// and shortcut the platform (`os`, in a `terminal` or not) gives it. Empty while no
     /// menu is set.
-    pub(crate) fn bar(&self, mac: bool) -> Vec<MenuItem> {
+    pub(crate) fn bar(&self, os: Os, terminal: bool) -> Vec<MenuItem> {
+        let mac = os == Os::MacOs;
         fn roles(items: &mut [MenuItem], labels: &MenuLabels, mac: bool) {
             for item in items {
                 match item {
@@ -103,6 +105,11 @@ impl AppMenu {
         let mut bar = menu_bar(items, mac);
         self.labels.title_menus(&mut bar);
         roles(&mut bar, &self.labels, mac);
+        if let Some(quit) = MenuRole::quit_shortcut(os, terminal)
+            && MenuItem::lacks_quit(&bar, &quit)
+        {
+            MenuItem::give_quit(&mut bar, quit);
+        }
         bar
     }
 }

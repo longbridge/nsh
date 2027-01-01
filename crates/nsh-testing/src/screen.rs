@@ -4584,13 +4584,13 @@ impl Screen {
         }
     }
 
-    /// The views that hear a mouse button released on `id`: it and every
-    /// view around it listening to `onMouseUp`, inside out, as the
-    /// platforms walk them.
-    pub(crate) fn mouse_up_targets(&self, mut id: NodeId) -> Vec<NodeId> {
+    /// The views that hear a mouse button pressed or released on `id`: it
+    /// and every view around it listening to `kind` (`onMouseDown`,
+    /// `onMouseUp`), inside out, as the platforms walk them.
+    pub(crate) fn mouse_button_targets(&self, mut id: NodeId, kind: EventKind) -> Vec<NodeId> {
         let mut targets = Vec::new();
         while let Some(view) = self.nodes.get(&id) {
-            if view.events.contains(EventKind::MouseUp) {
+            if view.events.contains(kind) {
                 targets.push(id);
             }
             let Some(parent) = view.parent else {
@@ -4631,9 +4631,13 @@ impl Screen {
         let nearest = |kinds: &[EventKind]| {
             self.up_to(id, |v| kinds.iter().any(|&kind| v.events.contains(kind)))
         };
-        nearest(&[EventKind::MouseUp, EventKind::AuxClick])
-            .or_else(|| nearest(&[EventKind::Press]))
-            .unwrap_or(id)
+        nearest(&[
+            EventKind::MouseDown,
+            EventKind::MouseUp,
+            EventKind::AuxClick,
+        ])
+        .or_else(|| nearest(&[EventKind::Press]))
+        .unwrap_or(id)
     }
 
     /// The app's keyboard shortcuts (`nsh/keymap`).
