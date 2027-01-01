@@ -17,6 +17,9 @@ default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot"
 # JS apps (the bundle in the package). Without it the runner runs a Rust
 # app only (`run_rust`) and links no QuickJS.
 js = ["nsh-platform-windows/js", "nsh-engine/js-core"]
+# Apps compiled by nshs (`nsh package --nshs`) in place of `js`, with
+# every part: built with `--no-default-features --features nshs`.
+nshs = ["nsh-platform-windows/nshs", "nsh-engine/nshs", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net", "webview", "media", "webp"]
 # Shaders, on naga and wgpu. Without them, the runner links neither.
 shader = ["nsh-platform-windows/shader"]
 # The large parts of `nsh/base` and the standard JS modules
@@ -43,9 +46,9 @@ webview = ["nsh-platform-windows/webview"]
 media = ["nsh-platform-windows/media"]
 # WebP images decoded by the runtime (image-webp).
 webp = ["nsh-platform-windows/webp"]
-# Route `zlib`, `crypto`, `shader`, `websocket`, and `nsh-extra` through Link
-# Kit aliases so `runner_link` can dead-strip unused modules without recompiling.
-link-gates = ["dep:nsh-js", "nsh-js/link-gates", "nsh-core/websocket-gate", "nsh-engine/link-gates", "dep:nsh-extra"]
+# Route `zlib`, `crypto`, `shader`, `websocket`, `highlight`, `math` and
+# `nsh-extra` through Link Kit aliases so `runner_link` can dead-strip unused modules without recompiling.
+link-gates = ["dep:nsh-js", "nsh-js/link-gates", "nsh-base/link-gates", "nsh-core/websocket-gate", "nsh-engine/link-gates", "dep:nsh-extra"]
 
 [dependencies]
 log.workspace = true

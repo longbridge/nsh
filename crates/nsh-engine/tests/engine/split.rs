@@ -76,7 +76,7 @@ fn bundle(name: &str) -> nsh_bundler::Bundle {
     ] {
         std::fs::write(dir.join(file), code).unwrap();
     }
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry: dir.join("App.tsx"),
         minify: true,
         split: true,
@@ -198,6 +198,9 @@ fn chunk(bundle: &nsh_bundler::Bundle, id: &str) -> Chunk {
 
 #[test]
 fn imported_screens_load_their_chunks_from_the_platform() {
+    if crate::vm::quickjs_only() {
+        return;
+    }
     let split = bundle("platform");
     let ids: Vec<&str> = split.chunks.iter().map(|c| c.id.as_str()).collect();
     // The screens, and what only they share.
@@ -206,7 +209,7 @@ fn imported_screens_load_their_chunks_from_the_platform() {
         ids.contains(&"Screen.js") && ids.contains(&"Settings.js"),
         "{ids:?}"
     );
-    let (engine, rx, requests) = start(Bundle::source(split.code.clone()), true);
+    let (engine, rx, requests) = start(crate::vm::source(split.code.clone()), true);
     let control = engine.control();
     let mut screen = Screen::default();
     screen.drain(&rx);
@@ -251,6 +254,9 @@ fn imported_screens_load_their_chunks_from_the_platform() {
 
 #[test]
 fn chunks_that_come_with_the_bundle_load_without_asking() {
+    if crate::vm::quickjs_only() {
+        return;
+    }
     let split = bundle("given");
     // Bytecode, as a native package would ship it.
     let sources: Vec<(&str, &str)> = split
@@ -261,7 +267,7 @@ fn chunks_that_come_with_the_bundle_load_without_asking() {
     let chunks = nsh_js::compile_chunk_bytecode(&split.code, &sources, true, &[]).unwrap();
     let entry = nsh_js::compile_bytecode(&split.code, true).unwrap();
     // SAFETY: compiled just now by this runtime.
-    let bundle = unsafe { Bundle::bytecode(entry) }.with_chunks(
+    let bundle = unsafe { crate::vm::bytecode(entry) }.with_chunks(
         sources
             .iter()
             .zip(chunks)
@@ -280,8 +286,11 @@ fn chunks_that_come_with_the_bundle_load_without_asking() {
 
 #[test]
 fn an_import_fails_when_the_host_cannot_load_its_chunk() {
+    if crate::vm::quickjs_only() {
+        return;
+    }
     let split = bundle("missing");
-    let (engine, rx, _requests) = start(Bundle::source(split.code.clone()), false);
+    let (engine, rx, _requests) = start(crate::vm::source(split.code.clone()), false);
     let mut screen = Screen::default();
     screen.drain(&rx);
     let control = engine.control();

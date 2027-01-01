@@ -12,6 +12,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
@@ -19,6 +20,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.StyleSpan;
 import android.util.Log;
 
 import java.nio.ByteBuffer;
@@ -107,6 +111,7 @@ final class Notifications {
                 int request = b.getInt();
                 String id = (String) objects[b.getInt()];
                 String title = (String) objects[b.getInt()];
+                String subtitle = (String) objects[b.getInt()];
                 String body = (String) objects[b.getInt()];
                 boolean silent = b.getInt() != 0;
                 String sound = (String) objects[b.getInt()];
@@ -118,7 +123,8 @@ final class Notifications {
                 boolean pixels = b.getInt() != 0;
                 if (icon.isEmpty()) {
                     iconWaits.remove(id);
-                    answerShown(mounter, request, show(context, id, title, body, silent, sound, actions, null));
+                    answerShown(mounter, request,
+                            show(context, id, title, subtitle, body, silent, sound, actions, null));
                     return;
                 }
                 Object wait = new Object();
@@ -126,7 +132,7 @@ final class Notifications {
                 loadIcon(mounter, icon, pixels, bitmap -> {
                     // Shown again or closed since: it counts as shown and replaced.
                     boolean shown = !iconWaits.remove(id, wait)
-                            || show(context, id, title, body, silent, sound, actions, bitmap);
+                            || show(context, id, title, subtitle, body, silent, sound, actions, bitmap);
                     answerShown(mounter, request, shown);
                 });
                 return;
@@ -371,9 +377,21 @@ final class Notifications {
         return launcher != 0 ? launcher : fallback;
     }
 
+    /**
+     * What a notification says under its title: {@code subtitle}, then {@code body} after {@code divider}. The subtitle
+     * is bold up to Android 14; later versions show the text in one style.
+     */
+    private static CharSequence text(String subtitle, String divider, String body) {
+        if (subtitle.isEmpty()) return body;
+        SpannableStringBuilder text = new SpannableStringBuilder();
+        text.append(subtitle, new StyleSpan(Typeface.BOLD), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        if (!body.isEmpty()) text.append(divider).append(body);
+        return text;
+    }
+
     @SuppressWarnings("deprecation")
-    private static boolean show(Context context, String id, String title, String body, boolean silent, String sound,
-            String[][] actions, Bitmap largeIcon) {
+    private static boolean show(Context context, String id, String title, String subtitle, String body, boolean silent,
+            String sound, String[][] actions, Bitmap largeIcon) {
         if (!permission(context).equals("granted")) return false;
         NotificationManager manager = manager(context);
         // The app's sound, a raw resource `nsh package` added; none found plays the default.
@@ -422,9 +440,11 @@ final class Notifications {
                 .setContentTitle(title)
                 .setAutoCancel(true)
                 .setShowWhen(true);
-        if (!body.isEmpty()) {
-            // Without the style the text is cut after a line or two, also when the user expands the notification.
-            builder.setContentText(body).setStyle(new Notification.BigTextStyle().bigText(body));
+        if (!subtitle.isEmpty() || !body.isEmpty()) {
+            // Collapsed, the text is one line: the system's own divider stands for the line break. Without the style
+            // it is cut after a line or two, also when the user expands the notification.
+            builder.setContentText(text(subtitle, " • ", body))
+                    .setStyle(new Notification.BigTextStyle().bigText(text(subtitle, "\n", body)));
         }
         if (largeIcon != null) builder.setLargeIcon(largeIcon);
         if (badge > 0) builder.setNumber(badge);

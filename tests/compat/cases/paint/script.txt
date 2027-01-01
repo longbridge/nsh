@@ -231,6 +231,12 @@ style id:cursor-e-resize cursor e-resize
 style id:cursor-s-resize cursor s-resize
 style id:cursor-w-resize cursor w-resize
 style id:cursor-vertical-text cursor vertical-text
+style id:cursor-context-menu cursor context-menu
+style id:cursor-alias cursor alias
+style id:cursor-copy cursor copy
+style id:cursor-cell cursor cell
+style id:cursor-all-scroll cursor all-scroll
+style id:cursor-no-drop cursor no-drop
 style id:cursor-class-nwse cursor nwse-resize
 style id:cursor-class-nesw cursor nesw-resize
 style id:cursor-dynamic cursor crosshair

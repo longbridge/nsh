@@ -12,7 +12,7 @@
 //! group name and state bits that changed, and walks only the subtrees that
 //! hold such readers (`restyle_group_readers`).
 
-use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes, pointer_bit};
+use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes, pointer_bit, prop_bit};
 use crate::{
     element::JsEvent,
     geometry::{Corners, Points, Size},
@@ -1837,7 +1837,11 @@ impl<M: TextEngine> Core<M> {
         let tracked = node
             .classes
             .as_ref()
-            .map_or(0, |c| c.tracked_states() & REPORTED);
+            .map_or(0, |c| c.tracked_states() & REPORTED)
+            | match node.prop_bits & prop_bit::TRACKS_PRESS {
+                0 => 0,
+                _ => state::PRESSED,
+            };
         if tracked != node.tracked {
             node.tracked = tracked;
             // The platform stops reporting the states it no longer tracks,
@@ -2777,10 +2781,17 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// A child that counts among its siblings (`:last-child`, `first:`):
-    /// not a raw text, a tooltip's overlay or a scroll view's built-in bar.
+    /// not a raw text, a tooltip's overlay, a scroll view's built-in bar or
+    /// a menu's component, which draws nothing.
     pub(super) fn is_element_child(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        node.kind != Kind::RawText && !node.decoration && !self.is_tooltip_overlay(key)
+        node.kind != Kind::RawText
+            && !node.decoration
+            && !self.is_tooltip_overlay(key)
+            && !(node.kind == Kind::Native
+                && node.rare().component.as_ref().is_some_and(|c| {
+                    c.name.as_deref() == Some(crate::platform::CONTEXT_MENU_COMPONENT)
+                }))
     }
 
     /// `parent`'s children changed (`moved` joined it, or one left): the

@@ -197,6 +197,15 @@ and an end that scrolled away cover the lines no row shows. Lines hidden behind 
 not in it. A `DiffView` inside an app's `selectable` view is part of that one area and selects only its mounted rows,
 and so does the web, whose selection is the browser's.
 
+A soft-wrapped line with more than 1,024 wraps on a native side has its own
+`RowWindow` inside the logical row. It follows the scroll with ten extra
+wraps at either end, keeping the full height and the wrap boundaries. It
+cuts the styled spans only for wraps entering the window.
+The line's mounted parts use ids reserved by `SelectionDocument::part_ids`.
+Each names a UTF-16 start in the original line, so repeated text, a wrap's
+trailing space and a selection end outside the window survive scrolling.
+The browser keeps all wraps of a mounted row for DOM selection.
+
 **Navigation.** `nextHunk` / `previousHunk` go on from the change navigated to last until the user drags the view or turns the
 wheel and the view moves (`Dv::user_scrolled` ends the aim, `Dv::scrolled_to` the navigation) or the view leaves the place it reached, the aim alive or not (a key, a bar, the platform:
 `Dv::scrolled_to` clears the navigation, as the base did), or, after a wheel or a drag start, reports another offset than it had (`Nav.seen`; the distance to the target does not decide there); while the view has not reached the target and the aim runs, an offset the scroll view reports ends the navigation only when it is farther than the view is tall from the target and the navigation is not an animation (its own animation starts from where the view was, however far the target is). A new target (`Dv::scroll_to_target`, `setScrollOffset` to the end) ends the navigation before it (`end_nav`, which takes the empty wrappers held); the rows moving aim at the same target again (`aim_at`) and keep them. Otherwise they go on from the top of the view, so a

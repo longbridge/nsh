@@ -246,8 +246,8 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
 
 /// The syntax tree of Markdown `text`, for `RichEditor`: GitHub's Markdown
 /// with the readings of this module that need no option, so a text means the
-/// same in both. Its positions are not to be used: they are offsets in the text
-/// as parsed.
+/// same in both. Its positions are offsets in the text as parsed, not in
+/// `text`: use them for the length of a node only.
 #[cfg(feature = "rich-editor")]
 pub(crate) fn read_tree(text: &str) -> Result<Mdast, String> {
     let mut options = github();
