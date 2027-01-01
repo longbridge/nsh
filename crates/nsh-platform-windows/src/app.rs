@@ -942,6 +942,9 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         .and_then(App::main_window)
         .cloned()
         .unwrap_or_default();
+    // Whether the app says it has a main window: nothing else tells, before
+    // its code ran, an app that opens one from one that only runs a tray icon.
+    let windowed = !options.headless && app.as_ref().is_some_and(|app| app.main_window().is_some());
     let mut options = options;
     if launch.attributes.transparent == Some(true) {
         options.transparent = true;
@@ -1027,6 +1030,12 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         }
         #[cfg(feature = "dev")]
         AppSource::DevServer(url) => crate::dev::start(&view, url),
+    }
+    // This thread has little to do until the app opens its window: the device
+    // that window draws with is made meanwhile. Started any earlier, loading
+    // the driver holds up making the host window.
+    if windowed {
+        crate::gfx::prepare();
     }
     crate::system::environment_applied(view.surface());
     crate::linking::attach(view.surface());

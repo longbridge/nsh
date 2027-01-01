@@ -225,6 +225,9 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   with each: 4 such windows missed 300–500 frames a minute each and recovered fully without the threads, on NVIDIA,
   Intel UHD and AMD Radeon alike. On WARP, which then rasterizes on the calling thread too, 1 and 4 windows improved
   and 8 windows missed about 0.3% more of their frames.
+  A standalone app whose nsh.json has a `window` makes the Direct3D device of its UI thread on a worker thread
+  (`gfx::prepare`), started once the app is loaded, and the first frame takes it. The UI thread makes its own when the
+  worker failed; a headless or forwarded launch and a development host start no worker.
 - **The standalone app** (`run_app`, `app.rs`) runs the window and its message loop on a thread of its own
   (`nsh-ui`, 8 MiB of stack for deep trees) and joins it: the devices, font faces and bitmaps cached in that thread's
   thread-locals are released at a plain thread exit. Released by the main thread's thread-local destructors instead,
