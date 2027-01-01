@@ -236,7 +236,8 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   imports such as `GetWindowSubclass` by name before any code runs.
   The standalone development host links the manifest as a `.res` (`build.rs`, MSVC).
   Cargo limits `rustc-link-arg-bins` to that package's binaries, so the generated `windows-host`
-  links its fallback as `RT_MANIFEST` named `NSH_WINDOWS_DEVELOPMENT_HOST_DEFAULT` on MSVC.
+  and the debug build of `rust-windows`, the program `nsh run` starts for a Rust app, each
+  link a fallback as `RT_MANIFEST` named `NSH_WINDOWS_DEVELOPMENT_HOST_DEFAULT` on MSVC.
   This leaves numeric IDs free for the app. If the app supplies ID 1 in any language, the CLI
   leaves the file untouched. Otherwise it checks the name, neutral language and exact manifest
   bytes before promoting the fallback to ID 1 in the PE resource directory. The usual edit
@@ -380,8 +381,9 @@ type nothing (Return, Escape, Tab, arrows, function keys) keep their bindings.
 **Hardware keys on custom views** (`keyboard.rs`): a view that is a focus stop (`focusable`, or one that takes
 presses, `ViewProps::focus_stop`) takes the keyboard focus with Tab / Shift+Tab — the same traversal as fields, in
 the newest dialog of the window the input is in — a click (the view or its nearest focusable ancestor), `ref.focus()`
-/ `blur()`, or UI Automation's `SetFocus`. A click on no stop (blank space) blurs the field of its window: a
-field is drawn here, not a system control that loses the focus to the click by itself. While it has it, every
+/ `blur()`, or UI Automation's `SetFocus`. A click on no stop (blank space, a plain text, a disabled control)
+leaves the focus on the view or link that has it, as a dialog's background and a static text do, and ends the editing of
+a field; one on a text to select takes it from a view, as a read-only edit control does, but not from a field. While it has it, every
 `WM_KEYDOWN` / `WM_KEYUP` becomes a
 `nsh_core::KeyEvent` (`KeyDown` / `KeyUp`) dispatched at that view, which the engine bubbles to enabled listening
 ancestors within the same window:

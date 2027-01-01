@@ -95,7 +95,7 @@ A web view takes the props of a [view](./view.md) (it has no children) plus:
 platform has no web engine or the app's capabilities do not grant `webview` ([When there is no web
 engine](../docs/web-view-and-video.md#when-there-is-no-web-engine)).
 
-Native download decisions and app-data destinations are available on iOS, macOS, Linux and Windows.
+Native download decisions and app-data destinations are available on iOS, Android, macOS, Linux and Windows.
 
 `WebViewDownload` is `{ state, id, url, filename, path, bytes?, message?, source, code?, reason? }`.
 Its `state` is `"started"`, `"finished"`, `"failed"` or `"cancelled"`.
@@ -105,8 +105,11 @@ Its `state` is `"started"`, `"finished"`, `"failed"` or `"cancelled"`.
 Removing both download listeners cancels in-flight downloads with `reason: "noListener"`; the WebView stays mounted.
 
 `source` describes the available data: `"transfer"` for a live browser download, `"request"` for a request owned by
-NSH, or `"none"` when the browser reported the download after releasing its response. `"page"` is reserved for
-page-provided data. The event's source describes the transfer, not a promise that every engine produces each kind.
+NSH, `"page"` for a file only the page has, which NSH reads from it (a `blob:` URL on Android), or `"none"` when the
+browser reported the download after releasing its response. On Android, a `blob:` URL made in a frame or a worker, or
+before anything listened to downloads, is `"none"`, as is every one before Android 9 or with an old WebView; a page
+that navigates away before its file is read fails the download. The event's source describes the transfer, not a
+promise that every engine produces each kind.
 
 With an `onDownload` listener, owned downloads are saved in the app's data directory as
 `downloads/<id>/<filename>`, where `path` points, and the app reads them with `fs/promises`. The app manages its
