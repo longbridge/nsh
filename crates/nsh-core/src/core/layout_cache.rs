@@ -91,8 +91,10 @@ struct Key {
     known_space: u64,
     /// The parent's size, its sign bits the axes asked for.
     parent: u64,
-    definite: Size<bool>,
-    place: Place,
+    /// The node's [`Place`], and above it whether its width and its height are
+    /// definite: compared at once, as most nodes are looked up several times
+    /// in each layout of what they are in.
+    place: u32,
 }
 
 impl Key {
@@ -105,24 +107,27 @@ impl Key {
         let known = input.known_dimensions;
         let space = input.available_space;
         let parent = input.parent_size;
+        let definite = input.known_dimensions_are_definite;
+        let definite = u32::from(definite.width || known.width.is_none())
+            | u32::from(definite.height || known.height.is_none()) << 1;
         Key {
             known_space: (mixed_key(known.width, space.width) as u64) << 32
                 | mixed_key(known.height, space.height) as u64,
             parent: ((option_key(parent.width) as u64) << 32 | option_key(parent.height) as u64)
                 & NON_SIGN_BITS_MASK
                 | axis,
-            definite: input
-                .known_dimensions_are_definite
-                .zip_map(known, |definite, known| definite || known.is_none()),
-            place,
+            place: definite << 16 | u32::from(place.0.get()),
         }
+    }
+
+    fn place(&self) -> Place {
+        Place::new(self.place as u16 & !Place::SET)
     }
 
     /// Whether a measuring answer stored under this key answers `other`.
     fn answers(&self, other: &Key) -> bool {
         let axes = self.parent & BOTH_SIGN_BITS_MASK;
         self.known_space == other.known_space
-            && self.definite == other.definite
             && self.place == other.place
             && self.parent & X_AXIS_VALUE_MASK & NON_SIGN_BITS_MASK
                 == other.parent & X_AXIS_VALUE_MASK & NON_SIGN_BITS_MASK
@@ -287,7 +292,7 @@ impl LayoutCache {
 
     /// The places its layouts are cached by.
     pub(crate) fn places(&self) -> impl Iterator<Item = Place> {
-        let measured = self.measures.iter().map(|(key, _)| key.place);
+        let measured = self.measures.iter().map(|(key, _)| key.place());
         self.laid_out.into_iter().chain(measured)
     }
 }

@@ -1895,6 +1895,213 @@ fn a_box_moved_to_the_end_of_a_bordered_row_lies_against_its_line() {
     }
 }
 
+/// A box moved over another color is laid out as one made there: a surface
+/// only where its fill differs from what is behind it, and so is a box in it.
+/// It is the same whether it is taken out first, is recolored while it is out
+/// or comes back in a new box.
+#[test]
+fn a_box_moved_over_another_color_is_laid_out_again() {
+    const DARK: &str = "#101010";
+    const LIGHT: &str = "#303030";
+    const CARD: NodeId = 30;
+    let filled = |color| ("backgroundColor", V::Str(color));
+    let card = |color| [filled(color), ("paddingHorizontal", V::Number(4.0))];
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    for wrapped in [false, true] {
+        let colored = if wrapped { 40 } else { CARD };
+        // A filled box and a clear one, the card in the first or the second.
+        let made = |parent, color| {
+            let mut ops = view(10, ROOT_ID, &[filled(DARK)]);
+            ops.extend(view(20, ROOT_ID, &[]));
+            ops.extend(view(CARD, parent, &[]));
+            ops.extend(view(40, CARD, &[]));
+            ops.push(style_op(colored, &card(color)));
+            ops.extend(view(50, 40, &[]));
+            ops.extend(text(52, 50, "cell"));
+            let mut c = core();
+            terminal(&mut c, true);
+            apply(&mut c, ops);
+            c.commit().unwrap();
+            c
+        };
+        let frames = |c: &Core<FakeEngine>| {
+            [CARD, 40, 50, 52].map(|id| c.nodes[c.key(id).unwrap() as usize].frame.size)
+        };
+        // A surface keeps a column each side.
+        assert_ne!(
+            frames(&made(10, DARK)),
+            frames(&made(20, DARK)),
+            "wrapped: {wrapped}"
+        );
+        for (taken_out, recolored, renewed) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let mut c = made(10, DARK);
+            let mut parent = 10;
+            let mut new_box = 70;
+            for to in [20, 10, 10, 20] {
+                let mut color = DARK;
+                if taken_out {
+                    apply(
+                        &mut c,
+                        vec![Op::Remove {
+                            parent,
+                            child: CARD,
+                        }],
+                    );
+                    c.commit();
+                }
+                if recolored {
+                    for next in [LIGHT, DARK, LIGHT] {
+                        color = next;
+                        apply(&mut c, vec![style_op(colored, &card(color))]);
+                    }
+                }
+                parent = to;
+                if renewed {
+                    new_box += 1;
+                    parent = new_box;
+                    let mut ops = view(new_box, to, &[]);
+                    // The card is in it before it is in `to`.
+                    ops.insert(2, insert(new_box, CARD));
+                    apply(&mut c, ops);
+                } else {
+                    apply(&mut c, vec![insert(to, CARD)]);
+                }
+                c.commit();
+                assert_eq!(
+                    frames(&c),
+                    frames(&made(to, color)),
+                    "in {to}, wrapped: {wrapped}, out: {taken_out}, {recolored}, {renewed}"
+                );
+                // As the next one starts.
+                apply(&mut c, vec![style_op(colored, &card(DARK))]);
+                c.commit();
+            }
+        }
+    }
+}
+
+/// A box laid out over one color, recolored while nothing around it is laid
+/// out, is laid out as a new one where it comes back: in a new box that is
+/// filled once it holds it, and in one whose own box is gone.
+#[test]
+fn a_box_recolored_while_it_is_out_is_laid_out_again() {
+    const DARK: &str = "#101010";
+    const LIGHT: &str = "#303030";
+    let fill = |color| ("backgroundColor", V::Str(color));
+    let card = |color| [fill(color), ("paddingHorizontal", V::Number(4.0))];
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    // A filled box (10) and a clear one (20); in `parent` a box (30) with the
+    // card (40), and in the clear one another (60).
+    let made = |parent, around, color| {
+        let mut ops = view(10, ROOT_ID, &[fill(DARK)]);
+        ops.extend(view(20, ROOT_ID, &[]));
+        ops.extend(view(30, parent, &[fill(around)]));
+        ops.extend(view(40, 30, &card(color)));
+        ops.extend(text(42, 40, "cell"));
+        ops.extend(view(60, 20, &[]));
+        let mut c = core();
+        terminal(&mut c, true);
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        c
+    };
+    let frames =
+        |c: &Core<FakeEngine>| [40, 42].map(|id| c.nodes[c.key(id).unwrap() as usize].frame.size);
+    let clear = "transparent";
+    let (surface, none) = (
+        frames(&made(20, clear, LIGHT)),
+        frames(&made(20, LIGHT, LIGHT)),
+    );
+    assert_ne!(surface, none);
+
+    let mut c = made(20, clear, DARK);
+    let mut ops = vec![Op::Remove {
+        parent: 30,
+        child: 40,
+    }];
+    ops.extend([
+        Op::Create {
+            id: 70,
+            tag: Tag::View,
+        },
+        insert(70, 40),
+        style_op(40, &card(LIGHT)),
+        style_op(70, &[fill(LIGHT)]),
+        insert(20, 70),
+    ]);
+    apply(&mut c, ops);
+    c.commit();
+    assert_eq!(frames(&c), none, "filled once it holds the card");
+
+    let mut c = made(10, clear, DARK);
+    let ops = vec![
+        Op::Remove {
+            parent: ROOT_ID,
+            child: 10,
+        },
+        Op::Release { id: 10 },
+        style_op(40, &card(LIGHT)),
+        Op::Remove {
+            parent: 20,
+            child: 60,
+        },
+        insert(30, 60),
+        insert(20, 30),
+    ];
+    apply(&mut c, ops);
+    c.commit();
+    assert_eq!(frames(&c), surface, "out of a box that is gone");
+}
+
+/// The one box of the page's color in a panel of many boxes is a surface while
+/// the panel is filled and none once it is clear, as in a panel made so.
+#[test]
+fn the_one_box_of_the_pages_color_is_laid_out_again() {
+    const PANEL: NodeId = 10;
+    const CARD: NodeId = 20;
+    let panel = |color| [("backgroundColor", V::Str(color))];
+    let made = |color| {
+        let mut ops = view(PANEL, ROOT_ID, &panel(color));
+        let card = [
+            ("backgroundColor", V::Str("#ffffff")),
+            ("paddingHorizontal", V::Number(4.0)),
+        ];
+        ops.extend(view(CARD, PANEL, &card));
+        ops.extend(text(21, CARD, "cell"));
+        for id in 100..300 {
+            ops.extend(view(id, PANEL, &[]));
+        }
+        let mut c = core();
+        terminal(&mut c, true);
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        c
+    };
+    let text = |c: &Core<FakeEngine>| c.nodes[c.key(21).unwrap() as usize].frame;
+    let (filled, clear) = (text(&made("#303030")), text(&made("transparent")));
+    assert_ne!(filled, clear);
+    let mut c = made("#303030");
+    for (color, want) in [("transparent", clear), ("#303030", filled)] {
+        apply(&mut c, vec![style_op(PANEL, &panel(color))]);
+        c.commit();
+        assert_eq!(text(&c), want, "{color}");
+    }
+}
+
 /// What is as wide in a panel with a line as in one that is a surface is laid
 /// out again all the same where it reads which of the two it is in.
 #[test]

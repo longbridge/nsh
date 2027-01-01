@@ -147,7 +147,7 @@ struct LayoutNode<C> {
     /// Its style is a view's that nothing styles ([`unstyled`]); kept for
     /// holders only.
     unstyled: bool,
-    /// What the core marks it as, a bit each ([`mark`]): kept in one byte,
+    /// What the core marks it as, in bits ([`mark`]): kept in one byte,
     /// as a node is large and one more field makes it larger.
     marks: u8,
     /// Its layout, its style or its children changed, or a node's under it
@@ -166,7 +166,7 @@ struct LayoutNode<C> {
     measured: Option<Vec<(LayoutInput, LayoutOutput)>>,
 }
 
-/// What the core marks a layout node as, a bit each (`LayoutNode::marks`).
+/// What the core marks a layout node as, in bits (`LayoutNode::marks`).
 mod mark {
     /// A box of its own even as an unstyled holder of one node
     /// ([`super::LayoutTree::set_boxed`]).
@@ -179,6 +179,22 @@ mod mark {
     /// being one. Its layouts are cached by it, so those it had before stand
     /// again once it flips back.
     pub(super) const OTHER_SURFACE: u8 = 4;
+    /// In a terminal, a root that was laid out.
+    pub(super) const ROOT: u8 = 8;
+    /// In a terminal, for a node that is in no other one and was, or has one in
+    /// it that was: one more than the index of what it left in
+    /// [`super::LayoutTree::taken_out`].
+    pub(super) const TAKEN_OUT: u8 = 0xf0;
+}
+
+/// What the layouts of a node that was taken out of the tree read of where it
+/// was, and are not cached by.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Left {
+    /// The color behind it ([`LayoutTree::backdrop`]).
+    behind: Option<Color>,
+    /// How the node it was in laid it out.
+    lies: terminal_layout::Lies,
 }
 
 /// What the core knows of a node that its style does not say, for a
@@ -290,6 +306,13 @@ pub(crate) struct LayoutTree<C> {
     /// color none of them looks otherwise over moves no box
     /// ([`LayoutTree::set_role`]).
     fills: FxHashMap<u32, usize>,
+    /// In a terminal, what the nodes that are in none now left
+    /// ([`mark::TAKEN_OUT`]), each with how many left it: a layout reads more of
+    /// what it is in than it is cached by, so they are compared once they are
+    /// in one again ([`Self::placed`]). Until then the color behind them is the
+    /// one they were laid out over. Few, as the rows of a table all leave the
+    /// same.
+    taken_out: Vec<(Left, usize)>,
     /// Whether a node was ever given an `aspectRatio`: until then no flex
     /// container looks for items with one.
     ratios: bool,
@@ -358,6 +381,7 @@ impl<C> LayoutTree<C> {
             replaced: |_| false,
             baseline_nodes: 0,
             fills: FxHashMap::default(),
+            taken_out: Vec::new(),
             ratios: false,
             computed: 0,
             lookups: 0,
@@ -455,6 +479,7 @@ impl<C> LayoutTree<C> {
         let id = NodeId::from(self.nodes.insert(node));
         for &child in children {
             self.nodes[key(child)].parent = Link::to(id);
+            self.placed(child);
         }
         if !children.is_empty() && self.baseline_nodes > 0 {
             self.sync_children_aligned(id);
@@ -511,8 +536,10 @@ impl<C> LayoutTree<C> {
             return false;
         }
         self.grid = grid;
+        self.taken_out.clear();
         for (_, n) in self.nodes.iter_mut() {
             n.clear_cache();
+            n.marks &= !(mark::TAKEN_OUT | mark::ROOT);
             n.stale = true;
             n.last = None;
         }
@@ -549,7 +576,8 @@ impl<C> LayoutTree<C> {
             return false;
         }
         n.role = role;
-        let laid_out = n.last.is_some();
+        // A new one may hold a box that was laid out elsewhere.
+        let (laid_out, empty) = (n.last.is_some(), n.children.is_empty());
         if old.fill != role.fill {
             self.add_fill(role.fill);
             self.drop_fill(old.fill);
@@ -557,7 +585,7 @@ impl<C> LayoutTree<C> {
         let Some(grid) = self.grid() else {
             return false;
         };
-        if !laid_out {
+        if !laid_out && empty {
             self.role_changed(node, false);
             return true;
         }
@@ -569,9 +597,9 @@ impl<C> LayoutTree<C> {
         };
         let look = |role| terminal_layout::look(role, &self.nodes[key(node)].style, behind);
         let (looked, looks) = (look(old), look(role));
-        let mut changed = recolored != role || self.moved_by(node, looked, looks);
+        let mut changed = !laid_out || recolored != role || self.moved_by(node, looked, looks);
         if changed {
-            let surface_only = recolored == role && looked.but_for_surface(looks);
+            let surface_only = laid_out && recolored == role && looked.but_for_surface(looks);
             self.role_changed(node, surface_only);
         }
         // An opaque fill is what the boxes in it are told apart from.
@@ -632,11 +660,27 @@ impl<C> LayoutTree<C> {
         !looked.but_for_surface(looks)
             || terminal_layout::surface_moves(n.role(), &n.style)
             || n.cache.places().any(Around::has_edge)
+            || self.near_line(node)
             || n.children.iter().any(|&child| {
                 let n = self.nodes.get(key(self.laid_out(child)));
                 n.is_some_and(|n| n.role().control)
             })
             || (self.layout_parent(node)).is_some_and(|parent| self.reads_surfaces(parent))
+    }
+
+    /// Whether a box around `node` has a line it may reach as a band: what its
+    /// own layouts do not read.
+    fn near_line(&self, node: NodeId) -> bool {
+        let mut at = node;
+        while let Some(parent) = self.layout_parent(at) {
+            let n = &self.nodes[key(parent)];
+            if let Some(line) = n.insets().line(&n.style) {
+                return line;
+            }
+            at = parent;
+        }
+        // Where it is put next is not known yet.
+        self.nodes[key(at)].marks & mark::TAKEN_OUT != 0
     }
 
     /// Whether `node` is laid out by which of its children are surfaces: in a
@@ -701,25 +745,169 @@ impl<C> LayoutTree<C> {
     /// Whether a box with one of the tree's fills may look otherwise over
     /// `now` than over `was`: not told of more than [`MANY_FILLS`].
     fn fills_change(&self, was: Color, now: Color) -> bool {
+        // Alone in its fill, the box that is `now` lies over none. The page is
+        // no box.
+        let page = self.grid().is_some_and(|grid| grid.page == now);
         self.fills.len() > MANY_FILLS
             || (self.fills.iter()).any(|(&fill, &nodes)| {
-                // Alone in its fill, the recolored box lies over none.
-                (fill != now.0 || nodes > 1)
+                (fill != now.0 || nodes > 1 || page)
                     && !terminal_layout::looks_the_same(Color(fill), was, now)
             })
     }
 
-    /// The nearest opaque fill around `node`.
+    /// The nearest opaque fill around `node`, or around where the node it is
+    /// in was taken out.
     fn backdrop(&self, node: NodeId) -> Option<Color> {
-        let mut at = self.parent(node);
-        while let Some(n) = at {
-            let fill = self.nodes[key(n)].role().fill;
+        let mut at = node;
+        while let Some(parent) = self.parent(at) {
+            let fill = self.nodes[key(parent)].role().fill;
             if terminal_layout::opaque(fill) {
                 return Some(fill);
             }
-            at = self.parent(n);
+            at = parent;
         }
-        None
+        self.left(at)?.behind
+    }
+
+    /// The nearest opaque fill from `node` outwards.
+    fn behind_children(&self, node: NodeId) -> Option<Color> {
+        let fill = self.nodes[key(node)].role().fill;
+        if terminal_layout::opaque(fill) {
+            return Some(fill);
+        }
+        self.backdrop(node)
+    }
+
+    /// What `node` left where it was taken out.
+    fn left(&self, node: NodeId) -> Option<Left> {
+        let at = usize::from(self.nodes[key(node)].marks >> mark::TAKEN_OUT.trailing_zeros());
+        let (left, _) = self.taken_out.get(at.checked_sub(1)?)?;
+        Some(*left)
+    }
+
+    /// Notes what `node` left, in place of what it did before. Returns false
+    /// where there is no room for it.
+    fn set_left(&mut self, node: NodeId, left: Option<Left>) -> bool {
+        const SHIFT: u32 = mark::TAKEN_OUT.trailing_zeros();
+        const MOST: usize = (mark::TAKEN_OUT >> SHIFT) as usize;
+        let marks = &mut self.nodes[key(node)].marks;
+        let before = usize::from(*marks >> SHIFT);
+        *marks &= !mark::TAKEN_OUT;
+        if let Some((_, nodes)) = before
+            .checked_sub(1)
+            .and_then(|at| self.taken_out.get_mut(at))
+        {
+            *nodes -= 1;
+        }
+        let Some(left) = left else {
+            return true;
+        };
+        let mut free = None;
+        for (at, (other, nodes)) in self.taken_out.iter().enumerate() {
+            if *nodes > 0 && *other == left {
+                free = Some(at);
+                break;
+            }
+            if *nodes == 0 {
+                free = Some(at);
+            }
+        }
+        let at = free.unwrap_or(self.taken_out.len());
+        if at == MOST {
+            return false;
+        }
+        if at == self.taken_out.len() {
+            self.taken_out.push((left, 0));
+        }
+        let (other, nodes) = &mut self.taken_out[at];
+        *other = left;
+        *nodes += 1;
+        *marks |= (at as u8 + 1) << SHIFT;
+        true
+    }
+
+    /// `node` is about to be taken out of `parent`: notes what it leaves, if it
+    /// or a node in it may have been laid out there.
+    fn note_taken_out(&mut self, node: NodeId, parent: NodeId) {
+        let n = &self.nodes[key(node)];
+        if self.grid().is_none() || (n.last.is_none() && n.children.is_empty()) {
+            return;
+        }
+        let left = Left {
+            behind: self.behind_children(parent),
+            lies: terminal_layout::lies(&n.style, &self.nodes[key(parent)].style),
+        };
+        if !self.set_left(node, Some(left)) {
+            self.forget_layouts(node);
+        }
+    }
+
+    /// `node` is in another one now. In a terminal its layouts read more of
+    /// that than they are cached by: how it lays its children out, and the
+    /// color behind them, which the boxes in them read too. Those that would
+    /// be others here go.
+    fn placed(&mut self, node: NodeId) {
+        let Some(grid) = self.grid() else {
+            return;
+        };
+        let n = &mut self.nodes[key(node)];
+        let Some(to) = n.parent.get() else {
+            return;
+        };
+        let root = n.marks & mark::ROOT != 0;
+        n.marks &= !mark::ROOT;
+        let laid_out = root || n.last.is_some();
+        let Some(left) = self.left(node) else {
+            // Laid out in one that is gone, or as a root.
+            if laid_out {
+                self.forget_layouts(node);
+            }
+            return;
+        };
+        self.set_left(node, None);
+        // What it is in may be new, and be put in another one only now: then
+        // what it has in it was laid out over the page.
+        let mut top = to;
+        while let Some(parent) = self.parent(top) {
+            top = parent;
+        }
+        let n = &self.nodes[key(top)];
+        if n.marks & (mark::TAKEN_OUT | mark::ROOT) == 0
+            && (n.last.is_some() || !self.set_left(top, Some(Left::default())))
+        {
+            // Not known either.
+            self.forget_layouts(top);
+            self.set_left(top, Some(Left::default()));
+            return;
+        }
+        let was = left.behind.unwrap_or(grid.page);
+        let now = self.behind_children(to).unwrap_or(grid.page);
+        let lies = terminal_layout::lies(&self.nodes[key(node)].style, &self.nodes[key(to)].style);
+        let node = self.laid_out(node);
+        let n = &self.nodes[key(node)];
+        let role = n.role();
+        let look = |behind| terminal_layout::look(role, &n.style, behind);
+        if terminal_layout::reads_siblings(role, &n.style)
+            || left.lies.scrolled != lies.scrolled
+            || (left.lies.spans != lies.spans && n.cache.places().any(Around::has_edge))
+            || (was != now && self.moved_by(node, look(was), look(now)))
+        {
+            self.nodes[key(node)].clear_cache();
+        }
+        if was != now && !terminal_layout::opaque(role.fill) {
+            self.backdrop_changed(node, was, now);
+        }
+    }
+
+    /// Clears the cached layouts of `node` and all in it.
+    fn forget_layouts(&mut self, node: NodeId) {
+        let mut nodes = vec![node];
+        while let Some(node) = nodes.pop() {
+            if let Some(n) = self.nodes.get_mut(key(node)) {
+                n.clear_cache();
+                nodes.extend_from_slice(&n.children);
+            }
+        }
     }
 
     /// Records that `node` lays out the core's node `tag`.
@@ -749,6 +937,9 @@ impl<C> LayoutTree<C> {
             self.dirty_boundaries.retain(|&b| b != node);
         }
         let link = Link::to(node);
+        if self.nodes[key(node)].marks & mark::TAKEN_OUT != 0 {
+            self.set_left(node, None);
+        }
         let removed = self.nodes.remove(key(node));
         self.drop_fill(removed.role.fill);
         if has_baseline(&removed.style) {
@@ -1145,6 +1336,7 @@ impl<C> LayoutTree<C> {
         }
         self.mark_dirty(parent);
         self.mark_stale(child);
+        self.placed(child);
     }
 
     /// Replaces `old_child` at `index` in `parent` with detached `new_child`
@@ -1159,6 +1351,7 @@ impl<C> LayoutTree<C> {
         debug_assert!(!self.nodes[key(parent)].detached_children);
         debug_assert_eq!(self.nodes[key(parent)].children[index], old_child);
         let was_through = self.baseline_nodes > 0 && self.through(parent);
+        self.note_taken_out(old_child, parent);
         self.nodes[key(old_child)].parent = Link::NONE;
         self.nodes[key(new_child)].parent = Link::to(parent);
         self.nodes[key(parent)].children[index] = new_child;
@@ -1176,6 +1369,7 @@ impl<C> LayoutTree<C> {
         }
         self.mark_dirty(parent);
         self.mark_stale(new_child);
+        self.placed(new_child);
     }
 
     /// Replaces `parent`'s children with `children`, already the ones it
@@ -1183,8 +1377,14 @@ impl<C> LayoutTree<C> {
     /// covers the reorder; the children joining it are made stale as they
     /// are placed.
     pub(crate) fn replace_children(&mut self, parent: NodeId, children: &[NodeId]) {
+        let mut joining = Vec::new();
+        let terminal = self.grid().is_some();
         for &child in children {
-            self.nodes[key(child)].parent = Link::to(parent);
+            let link = &mut self.nodes[key(child)].parent;
+            if terminal && *link != Link::to(parent) {
+                joining.push(child);
+            }
+            *link = Link::to(parent);
         }
         let node = &mut self.nodes[key(parent)];
         node.detached_children = false;
@@ -1198,6 +1398,9 @@ impl<C> LayoutTree<C> {
             self.sync_children_aligned(parent);
         }
         self.mark_dirty(parent);
+        for child in joining {
+            self.placed(child);
+        }
     }
 
     /// Detaches `child` from `parent`.
@@ -1214,6 +1417,7 @@ impl<C> LayoutTree<C> {
         } else if let Some((at, _)) = super::position_from_ends(children, &child) {
             children.remove(at);
         }
+        self.note_taken_out(child, parent);
         self.nodes[key(child)].parent = Link::NONE;
         if self.nodes[key(child)].aligned == Aligned::Baseline
             || (self.baseline_nodes > 0 && self.through(child))
@@ -1230,6 +1434,7 @@ impl<C> LayoutTree<C> {
     /// vector yet: [`Self::flush_detached`] compacts all detached children in
     /// one linear pass before anything reads `parent`'s children.
     pub(crate) fn detach_child_deferred(&mut self, parent: NodeId, child: NodeId) {
+        self.note_taken_out(child, parent);
         self.nodes[key(child)].parent = Link::NONE;
         if self.nodes[key(child)].aligned == Aligned::Baseline
             || (self.baseline_nodes > 0 && self.through(child))
@@ -1755,7 +1960,7 @@ impl<C> LayoutTree<C> {
             let fill = n.role.fill;
             c.holder = n.holder;
             c.unstyled = n.unstyled;
-            c.marks = n.marks;
+            c.marks = n.marks & !(mark::TAKEN_OUT | mark::ROOT);
             c.aligned = n.aligned;
             // What its parent gave the root: its copy is laid out with it
             // ([`Self::layout_copy`]).
@@ -3416,6 +3621,10 @@ where
     /// In a terminal, what is around `node`, the first one laid out.
     fn around_first(&mut self, node: NodeId) {
         if let Some(grid) = self.tree.grid() {
+            if self.tree.parent(node).is_none() {
+                self.tree.set_left(node, None);
+                self.tree.nodes[key(node)].marks |= mark::ROOT;
+            }
             self.around = terminal_layout::around_at(self, grid, node);
         }
     }
@@ -3924,7 +4133,7 @@ where
         let output = View::compute_child_layout(self, node, inputs, None);
         self.around = around;
         // Those of the layouts it was answered from the cache with too.
-        let reads = self.node(node).reads;
+        let reads = self.node(node).reads.of_child();
         let reads = if held { reads.in_holder() } else { reads };
         self.reads.set(before | reads);
         output
@@ -3947,7 +4156,7 @@ where
     }
 
     fn note(&self, reads: Reads) {
-        self.reads.set(self.reads.get() | reads);
+        self.reads.set(self.reads.get() | reads.of_child());
     }
 
     fn take_reads(&mut self) -> Reads {

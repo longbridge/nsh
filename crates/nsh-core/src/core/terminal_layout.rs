@@ -452,6 +452,23 @@ pub(crate) struct Insets {
     padding: Sides,
 }
 
+impl Insets {
+    /// Whether a band in the box, styled `style`, may reach its line: across
+    /// its padding. The style's border is asked, as a surface's box shows none
+    /// and may be one no more by then. `None` where a side has neither, so that
+    /// a line further out may be reached.
+    pub(crate) fn line(self, style: &Style) -> Option<bool> {
+        let lined = |v: LengthPercentage| length(v.into_raw()).is_some_and(|v| v > 0.0);
+        let (l, r) = (lined(style.border.left), lined(style.border.right));
+        let padding = self.padding;
+        if (l && padding.l > 0) || (r && padding.r > 0) {
+            return Some(true);
+        }
+        let open = (!l && padding.l == 0) || (!r && padding.r == 0);
+        if open { None } else { Some(false) }
+    }
+}
+
 /// `value` in whole units, the nearest, an exact half down; the sign kept.
 fn nearest(value: f32) -> i32 {
     let n = value.abs();
@@ -1027,7 +1044,8 @@ fn insets(
     seen: &Seen,
 ) -> (Sides, Sides) {
     let (border, mut padding) = own_insets(tree, node, kind, parent_width, grid, surface, seen);
-    let ((_, l), (_, r)) = reach(tree, grid, node, parent_width, seen);
+    // A line is only its parent's to read: none of its padding is kept.
+    let ((_, l), (_, r)) = reach(tree, grid, node, parent_width, seen, false);
     padding.l = padding.l.max(l);
     padding.r = padding.r.max(r);
     // The status line occupies a whole row even when Cells are shorter
@@ -1121,9 +1139,7 @@ fn own_insets(
     // A band of its own color around a text (a popup's box, which the
     // painter frames outside it) keeps a column inside its edge from 4pt,
     // as a surface does: its text never touches the band's edge or frame.
-    let band = !role.control
-        && !bordered
-        && self::surface(role, tree.backdrop(node).unwrap_or(grid.page)).is_some();
+    let band = !role.control && !bordered && surface_at(tree, grid, node).is_some();
     // A box against a frame's line with no padding of the frame's own
     // there (a tree's list inside its bordered box) keeps a column from
     // 4pt too: its rows never start or end on the line.
@@ -1242,7 +1258,12 @@ fn band_reach(
     parent_w: Option<f32>,
     seen: &Seen,
 ) -> (i32, i32) {
-    let ((l, _), (r, _)) = reach(tree, grid, node, parent_w, seen);
+    // Most boxes: nothing to reach. What it would have read, its own layout
+    // notes.
+    if !seen.around.has_edges() {
+        return (0, 0);
+    }
+    let ((l, _), (r, _)) = reach(tree, grid, node, parent_w, seen, true);
     (l, r)
 }
 
@@ -1258,6 +1279,7 @@ fn reach(
     node: NodeId,
     parent_w: Option<f32>,
     seen: &Seen,
+    lines: bool,
 ) -> ((i32, i32), (i32, i32)) {
     let none = ((0, 0), (0, 0));
     let root = tree.is_root(node);
@@ -1271,7 +1293,7 @@ fn reach(
         reads = reads | Reads::GROUP;
         // A line is a band's only to reach.
         if shows(role.fill) {
-            reads = reads | Reads::BAND;
+            reads = reads | if lines { Reads::BAND } else { Reads::IS_BAND };
         }
     }
     seen.note(reads);
@@ -1319,8 +1341,7 @@ fn reach_edges(
     if (l, r) == (Edge::None, Edge::None) {
         return none;
     }
-    let band = kind(tree, node).container
-        && surface(role, tree.backdrop(node).unwrap_or(grid.page)).is_some();
+    let band = kind(tree, node).container && surface_at(tree, grid, node).is_some();
     // A row in a popup's panel (a menu's item, a list's option, a
     // command) reaches its panel's line whether it is filled now or not:
     // its fill comes and goes with the pointer, and its text stays where
@@ -1343,10 +1364,8 @@ fn reach_edges(
             count > 0
                 && (0..count).all(|i| {
                     let c = tree.child(node, i);
-                    let r = tree.role(c);
-                    r.control
-                        || (kind(tree, c).container
-                            && surface(r, tree.backdrop(c).unwrap_or(grid.page)).is_some())
+                    tree.role(c).control
+                        || (kind(tree, c).container && surface_at(tree, grid, c).is_some())
                 })
         });
     let side = |edge| {
@@ -1386,17 +1405,46 @@ fn columnar(style: &Style) -> bool {
 
 /// Whether `node` is stretched across a column: a root is not.
 fn spans(tree: &impl Tree, node: NodeId) -> bool {
-    let cs = tree.style(node);
-    if !cs.size.width.is_auto() {
-        return false;
+    tree.parent(node)
+        .is_some_and(|parent| spans_in(tree.style(node), tree.style(parent)))
+}
+
+/// [`spans`] of a box styled `style` in one styled `parent`.
+fn spans_in(style: &Style, parent: &Style) -> bool {
+    style.size.width.is_auto()
+        && columnar(parent)
+        && (parent.display == Display::Block
+            || align(
+                style
+                    .align_self
+                    .map_or(parent.align_items.keyword, |a| a.keyword),
+            ) == Align::Stretch)
+}
+
+/// What a box's layouts read of the style of the one it is in, and are not
+/// cached by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Lies {
+    /// It is stretched across a column ([`spans`]): read where it may reach
+    /// an edge ([`Around::has_edge`]).
+    pub(crate) spans: bool,
+    /// Its height is a share of a scroll view's ([`Kind::honors_height`]).
+    pub(crate) scrolled: bool,
+}
+
+/// How a box styled `style` lies in one styled `parent`.
+pub(crate) fn lies(style: &Style, parent: &Style) -> Lies {
+    Lies {
+        spans: spans_in(style, parent),
+        scrolled: style.size.height.into_raw().tag() == CompactLength::PERCENT_TAG
+            && parent.overflow.y == Overflow::Scroll,
     }
-    let Some(parent) = tree.parent(node) else {
-        return false;
-    };
-    let ps = tree.style(parent);
-    columnar(ps)
-        && (ps.display == Display::Block
-            || align(cs.align_self.map_or(ps.align_items.keyword, |a| a.keyword)) == Align::Stretch)
+}
+
+/// Whether a box is laid out by what is next to it: a dot ([`pin`]) or a
+/// popup's trigger ([`arrow_only`]).
+pub(crate) fn reads_siblings(role: Role, style: &Style) -> bool {
+    role.popup || dot(role, style)
 }
 
 /// Whether `node` is a list or a box holding only lists (a scroll view
@@ -1598,12 +1646,20 @@ impl Reads {
     /// Off a terminal: whether its parent's width was known, whatever it was
     /// (`compute_flex_layout`).
     pub(crate) const PARENT: Reads = Reads(1 << 7);
+    /// In a terminal: that the box is a band, for which the box it is in reads
+    /// the line ([`Reads::BAND`]), not its own layout.
+    const IS_BAND: Reads = Reads(1 << 7);
 
     /// Those that are flags of [`Around`].
     const FLAGS: u8 = 0xf;
 
     pub(crate) fn has(self, any: Reads) -> bool {
         self.0 & any.0 != 0
+    }
+
+    /// What a box read, for the one it is in: where it is a band, its line too.
+    pub(crate) fn of_child(self) -> Reads {
+        Reads((self.0 & !Reads::IS_BAND.0) | (self.0 & Reads::IS_BAND.0) >> 3)
     }
 
     /// What a box laid out in a holder's place read of what is around that:
@@ -1769,7 +1825,7 @@ fn given_around(
             if root {
                 return Edge::None;
             }
-            let (l, r) = reach(tree, grid, node, None, seen);
+            let (l, r) = reach(tree, grid, node, None, seen, true);
             let (reached, _) = if side == Side::Left { l } else { r };
             return if reached > 0 {
                 Edge::Group(p)
@@ -1790,7 +1846,7 @@ fn given_around(
         let stops = style.position.is_out_of_flow()
             || margin_at(style, side, None)
             || !spans(tree, node)
-            || surface(role, tree.backdrop(node).unwrap_or(grid.page)).is_some();
+            || surface_at(tree, grid, node).is_some();
         if stops { Edge::None } else { through }
     };
     let edges = [
@@ -2081,6 +2137,16 @@ pub(crate) fn looks_the_same(fill: Color, was: Color, now: Color) -> bool {
     over(was) == over(now)
 }
 
+/// Whether `node` is a surface over what is behind it: looked for only where
+/// its fill shows, which most boxes' does not.
+fn surface_at(tree: &impl Tree, grid: Grid, node: NodeId) -> Option<Surface> {
+    let role = tree.role(node);
+    if !shows(role.fill) {
+        return None;
+    }
+    surface(role, tree.backdrop(node).unwrap_or(grid.page))
+}
+
 /// Whether a box of role `role` over `backdrop` is a surface.
 fn surface(role: Role, backdrop: Color) -> Option<Surface> {
     if !shows(role.fill) {
@@ -2302,7 +2368,7 @@ fn bar(tree: &impl Tree, node: NodeId, grid: Grid, parent_w: Option<f32>, height
         && role.left_out == LeftOut::No
         && (0..tree.child_count(node)).all(|i| bare(tree, tree.child(node, i)))
         && dim(style.size.width, parent_w).is_none_or(|w| w > height)
-        && (outlined || surface(role, tree.backdrop(node).unwrap_or(grid.page)).is_some())
+        && (outlined || surface_at(tree, grid, node).is_some())
 }
 
 /// `value` within `min` and `max`.
@@ -2378,10 +2444,7 @@ fn lay_out(
     let k = kind(tree, node);
     let parent_w = inputs.parent_size.width;
     let parent_h = inputs.parent_size.height;
-    let surface = k
-        .container
-        .then(|| surface(role, tree.backdrop(node).unwrap_or(grid.page)))
-        .flatten();
+    let surface = (k.container.then(|| surface_at(tree, grid, node))).flatten();
     let (border, padding) = insets(tree, node, k, parent_w, grid, surface, seen);
     let inset = border.add(padding);
     let s = tree.style(node);
@@ -3351,6 +3414,7 @@ fn arrange_flex(
             };
             let (min_main, min_cross) = limits(style.min_size);
             let (max_main, max_cross) = limits(style.max_size);
+            let labels = labels_held(tree, node);
             Item {
                 edges,
                 auto,
@@ -3365,11 +3429,13 @@ fn arrange_flex(
                 stretches: a == Align::Stretch && cross_auto && !cross_auto_margin,
                 content: !k.empty || tree.role(node).splitter != Splitter::No,
                 floor: 0,
-                labels: labels_held(tree, node),
-                short: labels_short(tree, node),
+                labels,
+                short: match labels {
+                    0 => 0,
+                    _ => labels_short(tree, node),
+                },
                 control: tree.role(node).control,
-                filled: surface(tree.role(node), tree.backdrop(node).unwrap_or(grid.page))
-                    .is_some(),
+                filled: surface_at(tree, grid, node).is_some(),
                 overlaps: row && {
                     let negative =
                         |v: LengthPercentageAuto| lpa(v, parent_w).is_some_and(|m| m < 0.0);
@@ -4059,7 +4125,7 @@ fn frames_one_frame(tree: &impl Tree, node: NodeId, grid: Grid, parent_w: Option
         if !k.container || role.control || role.fills {
             return false;
         }
-        let surface = surface(role, tree.backdrop(child).unwrap_or(grid.page));
+        let surface = surface_at(tree, grid, child);
         let seen = Seen::of(in_holders(tree, grid, child, around));
         let (border, padding) = insets(tree, child, k, parent_w, grid, surface, &seen);
         around = given(tree, grid, child, &seen, Insets::default(), false).around;
@@ -4085,10 +4151,7 @@ fn blank_edges(
     seen: &Seen,
 ) -> (i32, i32) {
     let role = tree.role(node);
-    let surface = k
-        .container
-        .then(|| surface(role, tree.backdrop(node).unwrap_or(grid.page)))
-        .flatten();
+    let surface = (k.container.then(|| surface_at(tree, grid, node))).flatten();
     let (b, p) = insets(tree, node, k, parent_w, grid, surface, seen);
     let (l, r) = (b.l + p.l, b.r + p.r + i32::from(trails(tree, node)));
     // An icon shown as its label in an explicit width wider than it (a
