@@ -464,8 +464,8 @@ const SHORT_NEAR: u32 = 4;
 /// The least size rows count at there: a list whose first rows have no
 /// height yet does not make thousands of cells at once.
 const SHORT_MIN: f32 = 8.0;
-/// A round adds at most this many rows there for each one measured, in view
-/// or not: a few short rows say little about a whole window of them.
+/// A round adds at most this many rows there for each one measured: a few
+/// short rows say little about a whole window of them.
 const SHORT_GROWTH: u32 = 3;
 /// And at most this many on a side that a paced list does not show yet:
 /// each cell it binds looks through all those that wait.
@@ -3442,13 +3442,19 @@ impl ListState {
             let size = (length / count).max(self.shown_size);
             (size * SHORT < self.estimated).then(|| (size + self.main_gap()).max(SHORT_MIN))
         };
-        let most = (bottom - top + 1).saturating_mul(SHORT_GROWTH);
-        // Without paced cells nothing is urgent: all bind with the window.
-        let (mut ahead, mut show, mut shown) = (most, f32::INFINITY, f32::NEG_INFINITY);
-        if self.paced {
-            ahead = most.min(SHORT_PACED);
-            (show, shown) = self.urgent_span(at);
-        }
+        let measured = bottom - top + 1;
+        // The rows that the cells there are make beside the measured ones.
+        // More cells come for what shows only, a row for each measured: where
+        // taller rows follow, those of a whole window of short ones cost far
+        // more than the rounds they save.
+        let mut spare = (self.slots.len() as u32 / cols).saturating_sub(measured);
+        let (ahead, show, shown) = if self.paced {
+            let (show, shown) = self.urgent_span(at);
+            (SHORT_PACED, show, shown)
+        } else {
+            (u32::MAX, at, at + self.viewport)
+        };
+        let most = |spare: u32| spare.min(measured.saturating_mul(SHORT_GROWTH));
         if below < last
             && let Some(size) = size_of(bottom.saturating_sub(SHORT_NEAR - 1).max(top)..=bottom)
         {
@@ -3462,8 +3468,10 @@ impl ListState {
                     .min(self.count)
                     - 1
             };
-            let now = rows_to(shown).min(most);
-            range.1 = through(rows_to(end).min(ahead).max(now)).max(last);
+            let most = most(spare);
+            let now = rows_to(shown).min(most.max(measured));
+            range.1 = through(rows_to(end).min(most.min(ahead)).max(now)).max(last);
+            spare = spare.saturating_sub((range.1 - below) / cols);
             if now > 0 {
                 urgent = Some((below + 1, through(now)));
             }
@@ -3473,8 +3481,9 @@ impl ListState {
         {
             let from = self.item_at(top * cols);
             let rows_to = |y: f32| ((from - y) / size).ceil().max(0.0) as u32;
-            let now = rows_to(show).min(most);
-            let rows = rows_to(start).min(ahead).max(now);
+            let most = most(spare);
+            let now = rows_to(show).min(most.max(measured));
+            let rows = rows_to(start).min(most.min(ahead)).max(now);
             range.0 = (top.saturating_sub(rows) * cols).min(first);
             if now > 0 {
                 let to = urgent.map_or(above - 1, |(_, to)| to);

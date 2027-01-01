@@ -7172,9 +7172,13 @@ fn bind_typed_rounds(
 ) -> Vec<Vec<(u32, u32)>> {
     let mut rounds = Vec::new();
     loop {
+        // What the last round asks for is not dropped: nothing asks again.
+        if rounds.len() == 8 {
+            return rounds;
+        }
         let mut binds = Vec::new();
         l.update_window_for_turn(&mut binds, 0, &mut item_type);
-        if binds.is_empty() || rounds.len() == 8 {
+        if binds.is_empty() {
             return rounds;
         }
         for &(slot, index) in &binds {
@@ -7403,9 +7407,10 @@ fn bound(l: &ListState) -> Vec<u32> {
     items
 }
 
-/// Rows far shorter than the estimate fill what a scroll shows in its first
-/// round, in either direction, and the window in a few. The list ends up with
-/// the items, and the cells, of one whose estimate is right.
+/// Rows far shorter than the estimate fill what a scroll shows, and once the
+/// list has the cells of a window its whole window, in a round or two, in
+/// either direction. It ends up with the items, and the cells, of one whose
+/// estimate is right.
 #[test]
 fn rows_far_shorter_than_the_estimate_fill_the_window_in_few_rounds() {
     for paced in [false, true] {
@@ -7414,10 +7419,12 @@ fn rows_far_shorter_than_the_estimate_fill_the_window_in_few_rounds() {
                 let open = |estimated: f32| {
                     let mut l = tall_list(6000, paced);
                     l.set_estimated(estimated);
+                    // No row starts right at the end of the window.
+                    l.viewport = 793.0;
                     l.set_columns(columns);
                     // The overscan of a paced list waits for the budget:
                     // here all of it comes.
-                    for _ in 0..8 {
+                    for _ in 0..40 {
                         bind_rounds(&mut l, None, 2, |_| 20.0);
                         bind_waiting(&mut l, 20.0);
                     }
@@ -7426,7 +7433,8 @@ fn rows_far_shorter_than_the_estimate_fill_the_window_in_few_rounds() {
                 let (mut l, mut right) = (open(estimated), open(20.0));
                 let case = format!("paced {paced}, {columns} columns, estimated {estimated}");
                 assert_eq!(bound(&l), bound(&right), "{case}");
-                for step in [600.0, 600.0, 40.0, 50.0, -300.0, 20_000.0, -600.0, -600.0] {
+                let steps = [600.0, 600.0, 600.0, 40.0, 50.0, -300.0, 20_000.0, -600.0, -600.0];
+                for (n, step) in steps.into_iter().enumerate() {
                     let jump = step > 800.0;
                     // Where the rows before are not measured, the two lists
                     // have them at other offsets.
@@ -7446,10 +7454,11 @@ fn rows_far_shorter_than_the_estimate_fill_the_window_in_few_rounds() {
                     bind_rounds(&mut right, None, 2, |_| 20.0);
                     let case = format!("{case}, by {step}: {rounds:?}");
                     assert!(l.viewport_measured(), "{case}");
-                    if !jump {
+                    // The first two bring the overscan above, and its cells.
+                    if !jump && n > 1 {
                         assert!(rounds.len() <= 2, "{case}");
                     }
-                    for _ in 0..8 {
+                    for _ in 0..40 {
                         bind_waiting(&mut l, 20.0);
                         bind_rounds(&mut l, None, 2, |_| 20.0);
                         bind_waiting(&mut right, 20.0);
@@ -7496,6 +7505,24 @@ fn a_jump_from_short_rows_binds_what_the_estimate_says() {
         let bound = rounds.concat().len();
         assert!(l.viewport_measured(), "paced {paced}: {rounds:?}");
         assert!(bound <= 26, "paced {paced}, {bound} rows: {rounds:?}");
+    }
+}
+
+/// Short rows do not make cells for a window of them that taller ones after
+/// them fill.
+#[test]
+fn short_rows_before_taller_ones_make_no_more_cells_than_fit() {
+    for short in [10, 30, 60, 75] {
+        let height = |i| if i < short { 20.0 } else { 100.0 };
+        let mut l = tall_list(1000, false);
+        l.set_estimated(100.0);
+        for _ in 0..4 {
+            bind_rounds(&mut l, None, 2, height);
+        }
+        let fit = short + (1600 - short * 20).div_ceil(100);
+        let cells = l.slots.len() as u32;
+        // Rows in view count at the size of the short ones.
+        assert!(cells <= fit + 10, "{short} short rows: {cells} cells, {fit} fit");
     }
 }
 
