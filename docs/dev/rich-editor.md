@@ -758,7 +758,9 @@ not.
   regular expression, so both kinds run on `regex` (linear time whatever the app's query, Unicode case folding,
   `^` / `$` per line). Unless `literal`, `\n` `\r` `\t` `\\` in a plain `search` and in `replace` are the
   characters. A replacement expands `$&` (the match), `$1`..`$9` (a regexp's groups) and `$$`, one digit as
-  `prosemirror-search`'s `parseReplacement`. Empty matches (`^`) are found for
+  `prosemirror-search`'s `parseReplacement`. Replacement commands copy the document slices at the captured
+  UTF-16 ranges so the text keeps its marks even when groups change order. Literal text inherits marks
+  as in `Transaction::insert_text`. Empty matches (`^`) are found for
   replacement and get no decoration. The caret selects an empty match at its position. Navigation skips that
   match on both passes, including the scan after wrapping. A nonempty match at the caret remains eligible.
 - State: `apply` rebuilds the matches and decorations when the meta sets a query, and when a transaction changes

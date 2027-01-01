@@ -17,21 +17,22 @@
 //! matching folds Unicode case. Unless the query is `literal`, `\n`, `\r`,
 //! `\t` and `\\` in a plain `search` and in `replace` stand for the
 //! characters. A regular expression's replacement refers to its groups as
-//! JS does: `$1`, `$&` (the whole match) and `$$` (a `$`).
+//! JS does: `$1`, `$&` (the whole match) and `$$` (a `$`). Replacement
+//! commands keep the marks on the text each reference copies.
 //!
 //! `prosemirror-search` draws matches with the CSS classes
 //! `ProseMirror-search-match` and `ProseMirror-active-search-match`; NSH has
 //! no stylesheet, so the plugin's options carry the classes themselves
 //! ([`SearchOptions::match_class`], [`SearchOptions::active_match_class`]).
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
-use regex::{Regex, RegexBuilder};
+use regex::{Captures, Regex, RegexBuilder};
 use serde_json::{Value, json};
 
 use crate::rich_editor::{
     commands::{BoxCommand, CommandRegistry, Dispatch, command},
-    model::{Node, utf16_len},
+    model::{Fragment, Node, utf16_len},
     state::{
         Decoration, DecorationSet, EditorState, EditorStateConfig, Plugin, PluginKey, PluginSpec,
         PluginState, TextSelection, Transaction,
@@ -176,14 +177,36 @@ impl SearchQuery {
     /// The query's matches in `doc` between `from` and `to`, in document
     /// order.
     pub fn find_all(&self, doc: &Node, from: usize, to: usize) -> Vec<SearchResult> {
+        self.collect_matches(doc, from, to, |from, to, captures| SearchResult {
+            from,
+            to,
+            groups: captures
+                .iter()
+                .map(|g| g.map(|g| g.as_str().to_owned()))
+                .collect(),
+        })
+    }
+
+    // Searching needs the captured strings. Replacing needs their exact
+    // positions instead: equal strings can carry different marks.
+    fn collect_matches<T>(
+        &self,
+        doc: &Node,
+        from: usize,
+        to: usize,
+        collect: impl Fn(usize, usize, &Captures<'_>) -> T,
+    ) -> Vec<T> {
         let Ok(Some(regex)) = self.compile() else {
             return Vec::new();
         };
         let mut found = Vec::new();
         for_each_run(doc, from, to, &mut |run| {
-            run.find(&regex, self, from, &mut found)
+            run.find(&regex, self, from, &mut |start, end, captures| {
+                if end <= to {
+                    found.push(collect(start, end, captures));
+                }
+            })
         });
-        found.retain(|m| m.from >= from && m.to <= to);
         found
     }
 
@@ -198,15 +221,30 @@ impl SearchQuery {
         self.find_all(doc, to, from).into_iter().next_back()
     }
 
-    /// What replaces `result`: `replace`, with `$&` (the match), `$1`..`$9`
+    /// The replacement as plain text, with `$&` (the match), `$1`..`$9`
     /// (a regular expression's groups) and `$$` expanded.
     pub fn replacement(&self, result: &SearchResult) -> String {
+        let mut out = String::new();
+        for part in self.replacement_parts(result.groups.len()) {
+            match part {
+                Part::Text(text) => out.push_str(&text),
+                Part::Group(n) => {
+                    if let Some(Some(group)) = result.groups.get(n) {
+                        out.push_str(group);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn replacement_parts(&self, groups: usize) -> Vec<Part> {
         let replace = if self.literal {
             self.replace.clone()
         } else {
             unquote(&self.replace)
         };
-        expand(&replace, &result.groups)
+        parse_replacement(replace, groups)
     }
 }
 
@@ -248,41 +286,46 @@ fn unquote(text: &str) -> String {
     out
 }
 
-/// `replace` with `$&`, `$1`..`$9` and `$$` expanded from `groups`
-/// (`prosemirror-search`'s `parseReplacement`: one digit).
-fn expand(replace: &str, groups: &[Option<String>]) -> String {
-    let mut out = String::with_capacity(replace.len());
-    let bytes = replace.as_bytes();
-    let mut i = 0;
-    while i < replace.len() {
-        if bytes[i] == b'$' && i + 1 < replace.len() {
-            match bytes[i + 1] {
-                b'$' => {
-                    out.push('$');
-                    i += 2;
-                    continue;
+enum Part {
+    Text(String),
+    Group(usize),
+}
+
+/// As in `prosemirror-search`'s `parseReplacement`, a group number takes
+/// one digit. A reference to a group outside the pattern stays literal.
+fn parse_replacement(replace: String, groups: usize) -> Vec<Part> {
+    if !replace.contains('$') {
+        return vec![Part::Text(replace)];
+    }
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut chars = replace.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' {
+            let group = match chars.peek().copied() {
+                Some('$') => {
+                    chars.next();
+                    None
                 }
-                b'&' => {
-                    out.push_str(groups.first().and_then(|g| g.as_deref()).unwrap_or(""));
-                    i += 2;
-                    continue;
+                Some('&') => Some(0),
+                Some(d @ '1'..='9') => Some(d as usize - '0' as usize).filter(|&n| n < groups),
+                _ => None,
+            };
+            if let Some(n) = group {
+                chars.next();
+                if !text.is_empty() {
+                    parts.push(Part::Text(std::mem::take(&mut text)));
                 }
-                b'1'..=b'9' => {
-                    let n = (bytes[i + 1] - b'0') as usize;
-                    if n < groups.len() {
-                        out.push_str(groups[n].as_deref().unwrap_or(""));
-                        i += 2;
-                        continue;
-                    }
-                }
-                _ => {}
+                parts.push(Part::Group(n));
+                continue;
             }
         }
-        let c = replace[i..].chars().next().unwrap_or('$');
-        out.push(c);
-        i += c.len_utf8();
+        text.push(c);
     }
-    out
+    if !text.is_empty() {
+        parts.push(Part::Text(text));
+    }
+    parts
 }
 
 /// Adjacent text nodes occupy consecutive UTF-16 positions even when
@@ -304,7 +347,13 @@ impl Run {
     /// Its matches starting at or after document position `from`: the scan
     /// starts there, so a match starting before `from` does not hide one
     /// overlapping it.
-    fn find(&self, regex: &Regex, query: &SearchQuery, from: usize, found: &mut Vec<SearchResult>) {
+    fn find(
+        &self,
+        regex: &Regex,
+        query: &SearchQuery,
+        from: usize,
+        found: &mut dyn FnMut(usize, usize, &Captures<'_>),
+    ) {
         // Round up a starting position inside a surrogate pair.
         let mut pos = self.start;
         let mut first = 0;
@@ -333,14 +382,7 @@ impl Run {
                 let start = pos + utf16_len(&self.text[last_end.unwrap_or(first)..range.start]);
                 pos = start + utf16_len(m.as_str());
                 last_end = Some(range.end);
-                found.push(SearchResult {
-                    from: start,
-                    to: pos,
-                    groups: captures
-                        .iter()
-                        .map(|g| g.map(|g| g.as_str().to_owned()))
-                        .collect(),
-                });
+                found(start, pos, &captures);
                 at = if range.is_empty() {
                     next_char(&self.text, range.end)
                 } else {
@@ -778,8 +820,64 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
     })
 }
 
+/// The match in document positions and its first nine groups as UTF-16
+/// offsets within the match. A group that did not participate is empty.
+struct ReplaceMatch {
+    from: usize,
+    to: usize,
+    groups: Vec<Range<usize>>,
+}
+
+impl ReplaceMatch {
+    fn new(from: usize, to: usize, captures: &Captures<'_>) -> Self {
+        let matched = captures.get(0).expect("a match has group zero");
+        let groups = captures
+            .iter()
+            .skip(1)
+            .take(9)
+            .map(|group| {
+                let Some(group) = group else { return 0..0 };
+                // Count from this match, never from the start of the run.
+                let offset = group.start() - matched.start();
+                let start = utf16_len(&matched.as_str()[..offset]);
+                start..start + utf16_len(group.as_str())
+            })
+            .collect();
+        Self { from, to, groups }
+    }
+
+    fn insert(&self, tr: &mut Transaction, parts: &[Part]) -> bool {
+        if let [Part::Text(text)] = parts {
+            tr.insert_text(text, Some(self.from), Some(self.to));
+            return true;
+        }
+        let Ok(matched) = tr.doc().slice(self.from, self.to, false) else {
+            return false;
+        };
+        let mut nodes = Vec::new();
+        let marks = tr.insert_marks(self.from, self.to);
+        for part in parts {
+            match part {
+                Part::Text(text) => nodes.push(tr.schema().text(text, marks.clone())),
+                Part::Group(0) => nodes.extend(matched.content.iter().cloned()),
+                Part::Group(n) => {
+                    let range = &self.groups[n - 1];
+                    let group = matched.content.cut(range.start, range.end);
+                    nodes.extend(group.iter().cloned());
+                }
+            }
+        }
+        if nodes.is_empty() {
+            tr.insert_text("", Some(self.from), Some(self.to));
+        } else {
+            tr.insert_inline(self.from, self.to, Fragment::from(nodes));
+        }
+        true
+    }
+}
+
 /// The match the selection is exactly on.
-fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchResult> {
+fn selected_match(state: &EditorState, search: &SearchState) -> Option<ReplaceMatch> {
     let selection = state.selection();
     if selection.empty() {
         // The plugin found the empty matches too: no search for one here.
@@ -791,7 +889,11 @@ fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchRes
             .matches
             .get(i)
             .filter(|m| m.from == at && m.to == at)
-            .cloned();
+            .map(|m| ReplaceMatch {
+                from: at,
+                to: at,
+                groups: vec![0..0; (m.groups.len() - 1).min(9)],
+            });
     }
     if search
         .range
@@ -801,7 +903,14 @@ fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchRes
     }
     search
         .query
-        .find_next(state.doc(), selection.from(), selection.to())
+        .collect_matches(
+            state.doc(),
+            selection.from(),
+            selection.to(),
+            ReplaceMatch::new,
+        )
+        .into_iter()
+        .next()
         .filter(|m| m.from == selection.from() && m.to == selection.to())
 }
 
@@ -820,19 +929,20 @@ fn replace_command(wrap: bool, next: bool) -> BoxCommand {
         let Some(dispatch) = dispatch else {
             return true;
         };
-        let replacement = search.query.replacement(&found);
+        let parts = search.query.replacement_parts(found.groups.len() + 1);
         // The next match, found in the document before the replacement (as
         // `prosemirror-search`) and mapped through it.
         let after = next
             .then(|| adjacent_match(state, &search.query, (from, to), true, wrap))
             .flatten();
         let mut tr = state.tr();
-        tr.insert_text(&replacement, Some(found.from), Some(found.to));
-        let end = found.from + utf16_len(&replacement);
+        if !found.insert(&mut tr, &parts) {
+            return false;
+        }
         let (anchor, head) = match after {
             Some(m) => (tr.mapping.map(m.from, 1), tr.mapping.map(m.to, -1)),
             // No next match, or `replaceCurrent`: the replacement selected.
-            None => (found.from, end),
+            None => (found.from, tr.mapping.map(found.to, 1)),
         };
         let selection = TextSelection::create(tr.doc(), anchor, Some(head));
         tr.set_selection(selection);
@@ -884,15 +994,20 @@ pub fn replace_all() -> BoxCommand {
         let Some((search, from, to)) = active(state) else {
             return false;
         };
-        let matches = search.query.find_all(state.doc(), from, to);
-        if matches.is_empty() {
+        let matches = search
+            .query
+            .collect_matches(state.doc(), from, to, ReplaceMatch::new);
+        let Some(first) = matches.first() else {
             return false;
-        }
+        };
         if let Some(dispatch) = dispatch {
             let mut tr = state.tr();
+            let parts = search.query.replacement_parts(first.groups.len() + 1);
             // From the end, so earlier positions stay valid.
             for m in matches.iter().rev() {
-                tr.insert_text(&search.query.replacement(m), Some(m.from), Some(m.to));
+                if !m.insert(&mut tr, &parts) {
+                    return false;
+                }
             }
             tr.scroll_into_view();
             dispatch(tr);
@@ -1093,9 +1208,99 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(query.replacement(&found[0]), "1-a [a1] $ $9");
         assert_eq!(query.replacement(&found[1]), "22-b [b22] $ $9");
+        let mut empty = found[0].clone();
+        empty.groups.clear();
+        assert_eq!(query.replacement(&empty), "$2-$1 [] $ $9");
         assert!(!SearchQuery::new("(").regexp(true).valid());
         assert!(SearchQuery::new("(").regexp(true).error().is_some());
         assert!(!SearchQuery::new("").valid());
+    }
+
+    #[test]
+    fn replacing_with_only_an_empty_or_unmatched_group_deletes_the_match() {
+        for pattern in ["a()", "a(b)?"] {
+            let mut s = state(&["cat"], SearchOptions::default());
+            set(
+                &mut s,
+                SearchQuery::new(pattern).regexp(true).replace("$1"),
+                None,
+            );
+            assert!(run(&mut s, &*find_next()));
+            assert!(run(&mut s, &*replace_current()));
+            assert_eq!((text(&s), selected(&s)), ("ct".into(), (2, 2)));
+        }
+    }
+
+    #[test]
+    fn replacing_the_whole_match_keeps_marks_and_maps_the_next_selection() {
+        let mut s = state(&["Read more now Read more"], SearchOptions::default());
+        let bold = s.schema().mark("bold", None).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(6, 10, bold.clone()).unwrap();
+        tr.add_mark(20, 24, bold).unwrap();
+        tr.set_add_to_history(false);
+        s = s.apply(tr).unwrap();
+        let original = s.doc().clone();
+        set(&mut s, SearchQuery::new("Read more").replace("[$&]"), None);
+        assert!(run(&mut s, &*find_next()));
+        for (command, selection) in [
+            (replace_current(), (1, 12)),
+            (replace_next(), (17, 26)),
+            (replace_next_no_wrap(), (17, 26)),
+        ] {
+            let mut replaced = s.clone();
+            assert!(run(&mut replaced, &*command));
+            assert_eq!(text(&replaced), "[Read more] now Read more");
+            assert_eq!(selected(&replaced), selection);
+            assert_eq!(
+                replaced.doc().slice(2, 11, false).unwrap(),
+                original.slice(1, 10, false).unwrap()
+            );
+            assert!(replaced.doc().node_at(11).unwrap().marks().is_empty());
+            assert!(run(&mut replaced, &undo));
+            assert_eq!(replaced.doc(), &original);
+        }
+    }
+
+    #[test]
+    fn replace_all_reorders_and_repeats_equal_groups_with_their_own_marks() {
+        let mut s = state(&["x😀😀 x😀😀"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let attrs = [("href".into(), json!("https://example.com"))].into();
+        let link = schema.mark("link", Some(attrs)).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(2, 4, bold.clone()).unwrap();
+        tr.add_mark(4, 6, link.clone()).unwrap();
+        tr.add_mark(10, 12, bold.clone()).unwrap();
+        tr.set_add_to_history(false);
+        s = s.apply(tr).unwrap();
+        let original = s.doc().clone();
+        let query = SearchQuery::new("x(😀)(😀)(!)?")
+            .regexp(true)
+            .replace("$2$$$1$3/$2");
+        let first = query.find_next(&original, 0, 12).unwrap();
+        assert_eq!(query.replacement(&first), "😀$😀/😀");
+        set(&mut s, query, None);
+        assert!(run(&mut s, &*replace_all()));
+        let bold = schema.text("😀", vec![bold]);
+        let linked = schema.text("😀", vec![link]);
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[
+                linked.clone(),
+                schema.text("$", vec![]),
+                bold.clone(),
+                schema.text("/", vec![]),
+                linked,
+                schema.text(" ", vec![]),
+                bold.clone(),
+                schema.text("$😀/", vec![]),
+                bold,
+            ]
+        );
+        assert!(run(&mut s, &undo));
+        assert_eq!(s.doc(), &original);
     }
 
     #[test]

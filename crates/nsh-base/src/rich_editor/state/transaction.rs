@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::{plugin::PluginKey, selection::Selection};
 use crate::rich_editor::{
-    model::{Mark, MarkType, Node, Schema, Slice},
+    model::{Fragment, Mark, MarkType, Node, Schema, Slice},
     transform::Transform,
 };
 
@@ -278,7 +278,13 @@ impl Transaction {
             let _ = self.transform.delete_range(from, to);
             return self;
         }
-        let marks = match self.stored_marks() {
+        let node = self.schema.text(text, self.insert_marks(from, to));
+        self.insert_inline(from, to, Fragment::from(node))
+    }
+
+    /// The marks new text inherits when replacing this range.
+    pub(crate) fn insert_marks(&self, from: usize, to: usize) -> Vec<Mark> {
+        match self.stored_marks() {
             Some(marks) => marks.to_vec(),
             None => match self.transform.doc().resolve(from) {
                 Ok(start) if to == from => start.marks(),
@@ -288,9 +294,14 @@ impl Transaction {
                 },
                 Err(_) => Vec::new(),
             },
-        };
-        let node = self.schema.text(text, marks);
-        let _ = self.transform.replace_range_with(from, to, node);
+        }
+    }
+
+    /// Like `insert_text`, with marks already set on each run of text.
+    pub(crate) fn insert_inline(&mut self, from: usize, to: usize, content: Fragment) -> &mut Self {
+        let _ = self
+            .transform
+            .replace_range(from, to, Slice::new(content, 0, 0));
         let selection = self.selection();
         if !selection.empty() {
             let end = selection.resolved_to().clone();
