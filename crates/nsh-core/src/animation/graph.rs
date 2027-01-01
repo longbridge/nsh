@@ -750,12 +750,7 @@ impl Step {
                             if let Some(values) = initial
                                 && !values.is_empty()
                             {
-                                // A reset also publishes interruptions from earlier
-                                // siblings before the next step is polled.
-                                g.route_leaf_ends(finished, from);
-                                for &(node, value) in values.iter() {
-                                    g.set(node, value, finished);
-                                }
+                                g.reset_values(values, finished, from);
                             }
                             **current = Step::new(template);
                             at = end;
@@ -1365,6 +1360,21 @@ impl Graph {
         }
     }
 
+    // Keep reset work out of the recursive advance path on ordinary frames.
+    #[inline(never)]
+    fn reset_values(
+        &mut self,
+        values: &[(NodeId, f32)],
+        finished: &mut Vec<Finished>,
+        from: usize,
+    ) {
+        // Publish interruptions from earlier siblings before polling the next step.
+        self.route_leaf_ends(finished, from);
+        for &(node, value) in values {
+            self.set(node, value, finished);
+        }
+    }
+
     #[inline(never)]
     fn extract_leaf_ends(&mut self, finished: &mut Vec<Finished>, first: usize) {
         for end in finished.extract_if(first.., |f| f.animation >= LEAF_IDS) {
@@ -1633,6 +1643,11 @@ impl Graph {
 
     fn unlink_program(&mut self, idx: u32, program: &Program) {
         self.programs.unlink_removed(idx, program);
+        // An explicit stop can leave no program to tick. During a pass,
+        // run_programs still needs the starts until it finishes stepping.
+        if !self.advancing && self.programs.is_empty() {
+            self.started = Vec::new();
+        }
         self.drivers_epoch += 1;
     }
 
@@ -1793,6 +1808,11 @@ impl Graph {
         // Removing a reader unlinks it even while its input is missing.
         // The remaining reader ids are live and distinct. Reuse their buffer.
         let mut dependents = self.pending_dependents.remove(&id).unwrap_or_default();
+        // Most waiting readers may have gone away before the input arrived.
+        // Use the same slack as slot compaction when keeping this buffer.
+        if dependents.capacity() > 4 * dependents.len().max(16) {
+            dependents.shrink_to_fit();
+        }
         for reader in &mut dependents {
             *reader = self.index[reader];
         }
@@ -1899,6 +1919,7 @@ impl Graph {
             self.free.shrink_to(live);
             self.index.shrink_to(2 * live);
             self.pending_dependents.shrink_to(live);
+            self.started.shrink_to(live);
         }
     }
 
@@ -2555,20 +2576,24 @@ impl Graph {
             // A step can interrupt another program's leaf. Natural ends
             // from step_node below already go straight to leaf_ends.
             self.route_leaf_ends(finished, from);
-            let started = std::mem::take(&mut self.started);
-            if started.is_empty() {
+            if self.started.is_empty() {
                 break;
             }
-            for node in started {
+            // Stepping a driver cannot start another one. Reuse the buffer
+            // in start order across successive iterations of a loop.
+            for i in 0..self.started.len() {
+                let node = self.started[i];
                 let (moved, done) = self.step_node(node, now, finished);
                 changed |= moved;
                 if done {
                     self.remove_animating(node);
                 }
             }
+            self.started.clear();
         }
         self.advancing = false;
         if self.programs.is_empty() {
+            self.started = Vec::new();
             // Ends of steps no program waits for.
             self.leaf_ends.clear();
             self.pending_first_frame.clear();
@@ -4824,6 +4849,33 @@ mod tests {
     }
 
     #[test]
+    fn stopping_the_last_loop_releases_the_start_buffer_without_another_tick() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        values(&mut g, &mut f, &[1]);
+        g.apply(
+            AnimationOp::StartComposite {
+                animation: 2,
+                key: 2,
+                spec: Composite::Loop {
+                    child: Box::new(Composite::Run {
+                        node: 1,
+                        driver: timing(1.0, 100.0),
+                    }),
+                    iterations: None,
+                    reset: true,
+                },
+            },
+            &mut f,
+        );
+        g.tick(0.0, &mut f);
+        assert!(g.started.is_empty());
+        assert!(g.started.capacity() > 0);
+        g.apply(AnimationOp::StopAnimation { animation: 2 }, &mut f);
+        assert_eq!(g.started.capacity(), 0);
+    }
+
+    #[test]
     fn loops_end_when_their_values_are_released() {
         let mut g = Graph::default();
         let mut f = Vec::new();
@@ -6135,6 +6187,24 @@ mod tests {
         assert!(g.slot(13).unwrap().dirty.get());
         assert!(!g.slot(21).unwrap().dirty.get());
         assert_matches_full_eval(&g, &all);
+    }
+
+    #[test]
+    fn late_inputs_drop_spare_capacity_from_released_readers() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        for node in 3..=302 {
+            g.apply(add(node, 1, Operand::Node(2)), &mut f);
+        }
+        for node in 3..302 {
+            g.apply(AnimationOp::Release { node }, &mut f);
+        }
+        values(&mut g, &mut f, &[1, 2]);
+        for input in [1, 2] {
+            let readers = &g.slot(input).unwrap().dependents;
+            assert_eq!(readers, &[g.index[&302]]);
+            assert!(readers.capacity() < 300);
+        }
     }
 
     #[test]

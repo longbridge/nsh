@@ -43,6 +43,14 @@ struct Gestures {
     start: [f32; 4],
 }
 
+/// A slot can stay bound while its name is temporarily absent. Only
+/// unbinding it forgets the last value handed to the component.
+#[derive(Default, Clone)]
+struct ComponentSlot {
+    name: Option<Arc<str>>,
+    last: Option<AnimatedPropValue>,
+}
+
 /// The graph of one surface, with what binds it to views, gestures and
 /// scroll views.
 #[non_exhaustive]
@@ -87,10 +95,8 @@ pub struct Animator {
     /// A view's canvas slot values while they are written (reused: written
     /// on every frame).
     canvas_args: Vec<(u16, AnimationValue)>,
-    /// Native component view id -> the names of its animated prop slots.
-    component_slots: FxHashMap<u32, Vec<Arc<str>>>,
-    /// (view, slot) -> the value last written to the component.
-    component_values: FxHashMap<(u32, u16), AnimatedPropValue>,
+    /// Native component view id -> its animated prop slots.
+    component_slots: FxHashMap<u32, Vec<ComponentSlot>>,
     /// Reusable scratch buffers for draining dirty nodes and iterating dirty
     /// views without allocating on hot paths.
     scratch_nodes: Vec<NodeId>,
@@ -117,7 +123,6 @@ impl Default for Animator {
             sticky: Vec::new(),
             canvas_args: Vec::new(),
             component_slots: FxHashMap::default(),
-            component_values: FxHashMap::default(),
             scratch_nodes: Vec::new(),
             scratch_views: Vec::new(),
         }
@@ -125,26 +130,37 @@ impl Default for Animator {
 }
 
 impl Animator {
-    fn unlink_view_nodes(
-        &mut self,
-        id: u32,
-        old: &[(AnimationProp, NodeId)],
-        next: &[(AnimationProp, NodeId)],
-    ) {
-        for &(prop, node) in old {
-            // Only bound slots can have a cached value. Keep it across a
-            // rebind, but write the value again after an actual unbind.
-            if let AnimationProp::ComponentSlot(slot) = prop
-                && !next.iter().any(|(p, _)| *p == prop)
-            {
-                self.component_values.remove(&(id, slot));
-            }
+    fn unlink_view_nodes(&mut self, id: u32, old: &[(AnimationProp, NodeId)]) {
+        for &(_, node) in old {
             if let Entry::Occupied(mut entry) = self.node_views.entry(node) {
                 let views = entry.get_mut();
                 super::graph::unlink_reader(views, id);
                 if views.is_empty() {
                     entry.remove();
+                    // Several properties can share this one reverse edge.
+                    if self.node_views.is_empty() {
+                        break;
+                    }
                 }
+            }
+        }
+    }
+
+    fn clear_unbound_slots(
+        &mut self,
+        id: u32,
+        old: &[(AnimationProp, NodeId)],
+        next: &[(AnimationProp, NodeId)],
+    ) {
+        let Some(slots) = self.component_slots.get_mut(&id) else {
+            return;
+        };
+        for &(prop, _) in old {
+            if let AnimationProp::ComponentSlot(i) = prop
+                && let Some(slot) = slots.get_mut(i as usize)
+                && !next.iter().any(|(p, _)| *p == prop)
+            {
+                slot.last = None;
             }
         }
     }
@@ -198,7 +214,14 @@ impl Animator {
                 self.graph.apply(op.clone(), &mut self.finished);
             }
             MountItem::ComponentPropSlots { id, names } => {
-                self.component_slots.insert(*id, names.clone());
+                let slots = self
+                    .component_slots
+                    .entry(*id)
+                    .or_insert_with(|| Vec::with_capacity(names.len()));
+                slots.resize_with(names.len().max(slots.len()), ComponentSlot::default);
+                for (i, slot) in slots.iter_mut().enumerate() {
+                    slot.name = names.get(i).cloned();
+                }
                 if self.bindings.contains_key(id) {
                     self.dirty_component_views.insert(*id);
                 }
@@ -207,7 +230,8 @@ impl Animator {
                 self.invalidate_wants_frames();
                 let old = self.bindings.remove(id);
                 if let Some(ref prev) = old {
-                    self.unlink_view_nodes(*id, prev, bindings);
+                    self.unlink_view_nodes(*id, prev);
+                    self.clear_unbound_slots(*id, prev, bindings);
                 }
                 if bindings.is_empty() {
                     self.dirty_views.remove(id);
@@ -299,7 +323,7 @@ impl Animator {
                 self.component_slots.remove(id);
                 let old = self.bindings.remove(id);
                 if let Some(ref prev) = old {
-                    self.unlink_view_nodes(*id, prev, &[]);
+                    self.unlink_view_nodes(*id, prev);
                 }
                 self.dirty_views.remove(id);
                 self.dirty_component_views.remove(id);
@@ -617,7 +641,7 @@ impl Animator {
             let Some(bindings) = self.bindings.get(&id) else {
                 continue;
             };
-            let Some(names) = self.component_slots.get(&id) else {
+            let Some(slots) = self.component_slots.get_mut(&id) else {
                 continue;
             };
             let mut pending = false;
@@ -625,18 +649,22 @@ impl Animator {
                 let AnimationProp::ComponentSlot(slot) = prop else {
                     continue;
                 };
-                let Some(name) = names.get(slot as usize) else {
+                let Some(ComponentSlot {
+                    name: Some(name),
+                    last,
+                }) = slots.get_mut(slot as usize)
+                else {
                     continue;
                 };
                 let value = AnimatedPropValue::from(self.graph.eval(node));
-                if self.component_values.get(&(id, slot)) == Some(&value) {
+                if *last == Some(value) {
                     continue;
                 }
                 let Some(view) = find(id) else {
                     pending = true;
                     continue;
                 };
-                self.component_values.insert((id, slot), value);
+                *last = Some(value);
                 set(view, name, value);
             }
             if pending {
@@ -649,7 +677,10 @@ impl Animator {
 
 /// Each view occurs at most once. Keep the order seen by the backend.
 fn remove_view(views: &mut Vec<u32>, id: u32) -> bool {
-    if let Some(i) = views.iter().position(|&v| v == id) {
+    if views.last() == Some(&id) {
+        views.pop();
+        true
+    } else if let Some(i) = views.iter().position(|&v| v == id) {
         views.remove(i);
         true
     } else {
@@ -813,6 +844,30 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_without_a_name_skips_writes_until_its_name_returns() {
+        let mut a = Animator::default();
+        bound_component(&mut a, 0.25);
+        assert_eq!(component_writes(&mut a).len(), 1);
+        a.apply(&MountItem::ComponentPropSlots {
+            id: 4,
+            names: vec![],
+        });
+        a.apply(&MountItem::Animation(AnimationOp::Set {
+            node: 2,
+            value: 0.75,
+        }));
+        assert!(component_writes(&mut a).is_empty());
+        a.apply(&MountItem::ComponentPropSlots {
+            id: 4,
+            names: vec!["progress".into()],
+        });
+        assert_eq!(
+            component_writes(&mut a),
+            [(4, "progress".into(), AnimatedPropValue::Number(0.75))]
+        );
+    }
+
+    #[test]
     fn deleted_component_slots_are_dropped() {
         let mut a = Animator::default();
         bound_component(&mut a, 0.25);
@@ -970,6 +1025,27 @@ mod tests {
             bindings: vec![],
         });
         assert!(writes(&mut a).is_empty());
+    }
+
+    #[test]
+    fn deleting_the_newest_and_a_middle_view_preserves_clear_order() {
+        let mut a = Animator::default();
+        for id in 1..=5 {
+            a.apply(&MountItem::AnimationBindings {
+                id,
+                bindings: vec![(AnimationProp::Opacity, 1)],
+            });
+            a.apply(&MountItem::AnimationBindings {
+                id,
+                bindings: vec![],
+            });
+        }
+        for id in [5, 2] {
+            a.apply(&MountItem::Delete { id });
+        }
+        let mut cleared = Vec::new();
+        a.write_dirty(Some, |id, _, _| cleared.push(id));
+        assert_eq!(cleared, [1, 3, 4]);
     }
 
     #[test]

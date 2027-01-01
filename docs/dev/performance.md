@@ -28,15 +28,24 @@ Closing such a table takes about 1.4 M more on the main thread, once, if it was 
 the data changed).
 
 Animation updates and view deletion (`nsh-core` `animation/{graph,animator}.rs`, 2027-01-01,
-Linux x86-64, release without LTO, 16 codegen units, medians of nine alternating pairs against
-`44cf7ec07`). Registering 100 / 300 readers before their input took 4.69 / 15.22 µs before and
-4.05 / 12.51 µs after skipping duplicate checks on distinct inputs. Attaching the input to 2,000
-waiting readers took 92.89 → 5.70 µs. Slots stayed at 160 bytes. Processing only new completions
-reduced 2,000 direct writes with 4,000 completions queued from 1.679 ms to 11 µs.
-Clearing only the component's bound slots on deletion took 1.749 → 0.332 ms for 2,000 components
-sharing one value. Small batches cost slightly more (80 → 90 ns for one, 550 → 570 ns for ten).
-Deleting 100 ordinary views took 1.87 → 1.83 µs. The headless debug counter control
-(`nsh test --trace`) took 726 → 715 µs, both with 50 ops, 50 mount items and 15 nodes.
+Linux x86-64, release with fat LTO and one codegen unit, medians of nine alternating runs per
+revision against `44cf7ec07` on one CPU). Attaching an input to 2,000 waiting readers took
+92.17 → 4.60 µs. Processing only new completions reduced 2,000 direct writes with 4,000 queued
+completions from 2.576 ms to 9.42 µs. Five looping composites over 600 ticks with bound view
+writes ranged from 1.0% faster to 1.5% slower than base. Deleting 50 sticky views newest first
+took 490 → 330 ns.
+
+Caching the last value in each component slot reduced unbinding eight properties sharing one
+value from 66.9 to 34.6 ns and deleting the component from 88.1 to 46.2 ns. Deleting one, ten
+and 2,000 components with one bound property each took 40 → 40 ns, 350 → 260 ns and
+1.680 → 0.275 ms. Deleting 100 ordinary views took 700 → 620 ns.
+
+Each registered slot reserves 16 additional bytes in place of a separate hash entry on write.
+For 2,000 components with eight slots each, live heap after writing all eight fell by 550 KiB.
+Writing only one per component used 150 KiB more. Reusing the start buffer for a single looping
+driver took 16 bytes while active and saved 40 allocations over 600 ticks after warmup.
+The debug counter control (`nsh test --trace`, medians of seven runs on `b7d49a158` and this
+revision) took 747 → 668 µs, both with 50 ops, 50 mount items and 15 nodes.
 
 DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
