@@ -1023,7 +1023,12 @@ impl AttributedText {
         let mut added = 0;
         for s in &mut self.spans {
             s.start += added as u32;
-            while joins.get(added).is_some_and(|&(_, at, _)| at < s.end) {
+            // A joiner goes to the run outside the padding: between two
+            // runs of other styles an engine would shape it on its own.
+            while joins
+                .get(added)
+                .is_some_and(|&(_, at, opens)| at + u32::from(!opens) < s.end + u32::from(opens))
+            {
                 added += 1;
             }
             s.end += added as u32;
