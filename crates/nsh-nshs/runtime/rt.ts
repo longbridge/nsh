@@ -13,7 +13,7 @@ import {
   templateText,
 } from "native:nsh";
 import { Cell, Failure, Owner, batch, boundaryKey, currentOwner, dispose, guarded, memo, onCleanup, provide, recover, root, runWithOwner, sharesReads, track, untracked, write } from "nsh-reactive";
-import { ViewNode, dropPlaceholder, giveRef, growing, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
+import { ViewNode, dropPlaceholder, enterEventOf, giveRef, growing, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
 import type { JSX } from "nsh:types";
 
 export * from "nsh:dom";
@@ -26,8 +26,11 @@ export function font(url: string, family: string): string {
   return family;
 }
 
-// The host stopped the code that ran.
-setRecover(recover);
+// The host stopped the code that ran: no run is left, nor a view's event.
+setRecover((): void => {
+  recover();
+  enterEventOf(0);
+});
 
 /** Display frames: the `requestAnimationFrame` callbacks (`nsh:globals`),
  * with the time the frame began (`ago` ms before now). */

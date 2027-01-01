@@ -438,6 +438,7 @@ const ITEMS_PROPS: string[] = [
   "each",
   "children",
   "keyExtractor",
+  "itemType",
   "estimatedItemSize",
   "stickyHeaderIndices",
   "initialScrollIndex",

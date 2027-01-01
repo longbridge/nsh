@@ -1640,6 +1640,82 @@ mount(App);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `itemType` keeps the cells of each kind of row apart: rows scrolled in
+/// go to cells that showed their kind, whose views stay, where a list
+/// without it makes them anew. A kind is a string, a number or none.
+#[test]
+fn item_type_gives_rows_the_cells_of_their_kind() {
+    let app = |item_type: &str| {
+        r#"
+import { List, mount, Text, View } from "nsh";
+const kinds: (string | number | undefined)[] = ["user", 7, undefined];
+const rows = Array.from({ length: 300 }, (_, i) => ({ i, kind: kinds[i % 3] }));
+mount(() => (
+  <List each={rows} ITEM_TYPE estimatedItemSize={50} style={{ flex: 1 }}>
+    {(row) => (
+      <View style={{ height: 50 }}>
+        <If when={row().kind === "user"}><View><Text>{`user ${row().i}`}</Text></View></If>
+        <If when={row().kind === 7}><View><Text>{`seven ${row().i}`}</Text><Text>detail</Text></View></If>
+        <If when={row().kind === undefined}><Text>{`none ${row().i}`}</Text></If>
+      </View>
+    )}
+  </List>
+));
+"#
+        .replace("ITEM_TYPE", item_type)
+    };
+    // The views deleted as the list scrolls by a row at a time, once each
+    // kind has its cells, and the last rows it showed.
+    let scrolled = |item_type: &str| {
+        let (engine, rx, dir) = start(&app(item_type));
+        let drain = || {
+            std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(150)).ok())
+                .collect::<Vec<_>>()
+        };
+        let opened = drain();
+        let list = (opened.iter().flat_map(|b| &b.items))
+            .find_map(|i| match i {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let mut deleted = 0;
+        let mut shown = Vec::new();
+        for step in 1..=40u32 {
+            engine.control().scroll(
+                list,
+                nsh_core::geometry::point(px(0.0), px(50.0 * step as f32)),
+                u32::MAX,
+            );
+            let batches = drain();
+            if step > 15 {
+                let items = batches.iter().flat_map(|b| &b.items);
+                deleted += items
+                    .filter(|i| matches!(i, MountItem::Delete { .. }))
+                    .count();
+                shown.extend(batches.iter().flat_map(texts));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        (deleted, shown)
+    };
+    let ((untyped, _), (typed, shown)) = std::thread::scope(|s| {
+        let untyped = s.spawn(|| scrolled(""));
+        let typed = scrolled("itemType={(row) => row.kind}");
+        (untyped.join().unwrap(), typed)
+    });
+    assert!(untyped > 20, "rows of other kinds replace views: {untyped}");
+    assert_eq!(typed, 0, "each row finds a cell of its kind");
+    // (Rows that came in on the way, in the cells of theirs.)
+    for row in 45..48 {
+        let text = format!("{} {row}", ["user", "seven", "none"][row % 3]);
+        assert!(shown.contains(&text), "{text}: {shown:?}");
+    }
+}
+
 #[test]
 fn scroll_offsets_do_not_cross_observed_phase_boundaries() {
     use nsh_core::{EventKind, EventPayload, geometry::point};
