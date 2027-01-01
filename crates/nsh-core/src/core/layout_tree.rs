@@ -1727,6 +1727,12 @@ impl<C> LayoutTree<C> {
         Some(restyled)
     }
 
+    /// Whether `node` itself has percentages of the width around it, as
+    /// [`InlineBox::takes_share`] says.
+    pub(crate) fn reads_share(&self, node: NodeId) -> bool {
+        self.nodes[key(node)].reads_parent.width == ReadsWidth::Share
+    }
+
     /// What laying out `node`, a view in a line of text, asks of it.
     #[inline]
     pub(crate) fn inline_box(&self, node: NodeId) -> InlineBox<'_> {

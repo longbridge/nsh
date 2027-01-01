@@ -1018,7 +1018,11 @@ impl<M: TextEngine> Core<M> {
             let (cut, need) = (cx.cut, cx.attachments_need);
             match cut {
                 Cut::Around => (width, need),
-                Cut::Own if self.layout.dirty(l) && self.forget_lost_limit(key, l, keys) => {
+                Cut::Own
+                    if self.layout.dirty(l)
+                        && self.layout.style(l).max_size.width.is_auto()
+                        && self.forget_lost_limit(key, l, keys) =>
+                {
                     (None, f32::INFINITY)
                 }
                 _ => (width, f32::INFINITY),
@@ -1035,6 +1039,8 @@ impl<M: TextEngine> Core<M> {
         // The text's own maximum cuts one, and whether all are as wide as they
         // would be without it.
         let (mut limited, mut fit, mut grew) = (false, true, false);
+        // One that was laid out may have a percentage of the text's width.
+        let mut shares = false;
         // Whether other views are in it than before, or in another order.
         let mut others = old.len() != keys.len();
         for (i, &a) in keys.iter().enumerate() {
@@ -1105,6 +1111,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 need = need.max(laid.needs);
                 anew = true;
+                shares |= laid.takes_share;
                 cut_from = laid.cut_from;
             } else if new {
                 // Laid out for another text, or for none.
@@ -1137,7 +1144,7 @@ impl<M: TextEngine> Core<M> {
                         true => need.max(had_need),
                         false => need,
                     };
-                    let need = if !fit && self.takes_shares(keys) {
+                    let need = if !fit && (shares || stay) && self.takes_shares(keys) {
                         f32::NAN
                     } else {
                         need
@@ -1199,10 +1206,7 @@ impl<M: TextEngine> Core<M> {
     #[inline(never)]
     fn forget_lost_limit(&mut self, key: Key, layout: LayoutId, keys: &[Key]) -> bool {
         let style = self.layout.style(layout);
-        if !style.max_size.width.is_auto()
-            || !style.size.width.is_auto()
-            || !self.layout.width_from_content(layout)
-        {
+        if !style.size.width.is_auto() || !self.layout.width_from_content(layout) {
             return false;
         }
         for &a in keys {
@@ -1221,7 +1225,7 @@ impl<M: TextEngine> Core<M> {
     /// Whether attachment `key`, or the view it only wraps, has a percentage of
     /// the width of its text, as [`Self::layout_attachment`] takes it.
     fn takes_share_of_text(&self, key: Key, layout: LayoutId) -> bool {
-        self.layout.inline_box(layout).takes_share
+        self.layout.reads_share(layout)
             || self
                 .attachment_content(key)
                 .and_then(|content| self.nodes[content as usize].layout)
