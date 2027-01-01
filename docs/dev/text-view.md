@@ -15,6 +15,7 @@ colored with the theme's tokens; the app restyles each part over it.
 | `extension.rs` | `MarkdownOptions`, `MarkdownExtension` (declared syntax), `MarkdownPlugin` / `MarkdownPlugins` (Rust), `Parser` |
 | `markdown/` | Markdown into the model (markdown-rs's mdast); `incremental.rs`: a text that grew at its end read from where it can still change ("Streaming"); `container.rs`: `:::` containers, split out before parsing (markdown-rs has no such syntax); `streaming.rs`: streaming repair; `cjk.rs`: emphasis beside CJK text read as the CJK-friendly amendment to CommonMark reads it (`**涨幅：**5%` is bold), which markdown-rs does not; `autolink.rs`: bare URLs end where CJK text or a curly quote starts (`https://example.com。下一句` links only the URL); `offsets.rs`: what is inserted before parsing taken out of the tree again, so positions (and a plugin's `ParseContext::source`) are the text given; `latex.rs`: TeX's `\(…\)` and `\[…\]` read as formulas, escaped brackets that hold a reference number or CJK words (`\[1\]\[3\]`) kept as text |
 | `html/` | HTML into the model (html5ever, as a reader mode reads a page); `ELEMENTS`: HTML's element names, outside which a tag in Markdown is text (`<US tech>`) |
+| `markup.rs` | What the view and the parsers call for HTML and patterns: `html/` and `common.rs` directly on native, and on the web once their side module arrived |
 | `tex_text.rs` | A formula's TeX as plain text, which a terminal shows when the app has no `renderMath` |
 | `common.rs` | What both parsers share: `pattern` extensions on inline content, headings' anchors |
 | `math.rs` | Formulas without a `renderMath`: RaTeX's parse and layout, drawn on a canvas with the KaTeX fonts (`fonts/katex.pack.zst`; embedded, or fetched on the web: "Formulas on the web"); feature `math`, which the platforms turn on |
@@ -441,6 +442,20 @@ pages without formulas should not pay for. `nsh package` keeps the code in a sid
 module, runs its gate, then hands over the fonts. Until then the formula shows as its TeX; the rows that have one are
 made again afterwards (`text_view/formula.rs`). A page without a `sides` table (the dev host) runs the gate from the
 module, which has everything.
+
+## HTML and patterns on the web
+
+html5ever and `regex` read what most texts do without: HTML (the `html` prop, tags in Markdown) and the `pattern`s of
+extensions. `text_view/markup.rs` is the one way to them. On the web it calls them through a slot that the gate
+`nsh_feature_markup` fills (`markup::install`), and `nsh package` keeps the gate in a side module unless the app's code
+parses itself. A view that meets such a text before the gate ran calls `runtime_data::load("feature:markup")` and shows
+the text with its HTML as text (as `html: false` does) and its patterns unmatched, or nothing for the `html` prop, and
+reads it again once the module is there (`markup::read`). What it read meanwhile stays out of the document cache.
+
+`Parser::markdown`, `Parser::html`, `MarkdownStream::new` and `TextView::parse` answer at once, so they run
+`markup::install` themselves: a Rust app that calls one links the readers where it does. TSX calls `TextView.parse` and
+`TextView.parseHtml` through functions that do not (`view.rs`, `PageFunctions`), as the page registers them with every
+`TextView`; the package plan puts the gate before the code that reads either name.
 
 ## Performance
 

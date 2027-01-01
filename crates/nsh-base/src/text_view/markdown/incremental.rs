@@ -115,6 +115,7 @@ use crate::{
         common::Slugger,
         document::{Block, ColumnAlign, Document, Footnote, ListItem, Table, TableCell},
         extension::ConversionId,
+        markup,
     },
 };
 
@@ -219,6 +220,7 @@ pub struct MarkdownStream {
 impl MarkdownStream {
     /// A stream read with `parser` (its options and plugins).
     pub fn new(parser: Parser) -> Self {
+        markup::install();
         Self {
             parser,
             state: Incremental::default(),

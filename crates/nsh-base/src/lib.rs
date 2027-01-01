@@ -105,6 +105,16 @@ pub mod gates {
     }
 }
 
+/// Lets a `TextView` of a page read HTML and the patterns of extensions: no
+/// app imports this. A published runtime keeps it, with html5ever and `regex`,
+/// in a side module the page loads for the first text that needs it, or before
+/// code that calls `TextView.parse` or `TextView.parseHtml`.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_markup() {
+    crate::text_view::install_markup();
+}
+
 /// `EmojiPicker`'s emoji (`emoji_picker/emoji.tsv`): the native runtimes
 /// embed them; `nsh` publishes them next to a web runtime, which fetches
 /// them for its first picker.
@@ -630,7 +640,11 @@ pub mod parts {
 
     /// `TextView`: Markdown and HTML documents.
     pub fn text_view(registry: &mut Registry) {
-        registry.register::<TextView>().module::<TextView>();
+        registry.register::<TextView>();
+        #[cfg(not(target_arch = "wasm32"))]
+        registry.module::<TextView>();
+        #[cfg(target_arch = "wasm32")]
+        registry.module::<crate::text_view::PageFunctions>();
         // The window of `promptForUpdate`, which shows the notes in a
         // `TextView`. Apps on the web do not update.
         #[cfg(not(target_arch = "wasm32"))]

@@ -1,9 +1,7 @@
 //! Markdown text read into a tree by `markdown-rs`, around its faults.
 
-use std::sync::OnceLock;
-
 use markdown::{ParseOptions, mdast::Node};
-use regex::Regex;
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::{
     mdast_tree::shift,
@@ -20,25 +18,11 @@ pub(crate) fn is_punctuation(c: char) -> bool {
         | '\u{3041}'..='\u{3096}'
         | '\u{30A1}'..='\u{30FA}'
         | '\u{AC00}'..='\u{D7A3}' => false,
-        // The usual marks beside CJK text and all letters and digits (of which
-        // some in a circle or a square are symbols) without the pattern, which
-        // costs as much to compile as reading some hundred bytes of Markdown.
-        '\u{2010}'..='\u{2027}'
-        | '\u{3001}'..='\u{3003}'
-        | '\u{3008}'..='\u{3020}'
-        | '\u{FF01}'..='\u{FF0F}'
-        | '\u{FF1A}'..='\u{FF20}'
-        | '\u{FF3B}'..='\u{FF40}'
-        | '\u{FF5B}'..='\u{FF65}' => true,
-        '\u{24B6}'..='\u{24E9}' | '\u{1F130}'..='\u{1F189}' => is_in_pattern(c),
-        _ => !c.is_alphanumeric() && is_in_pattern(c),
+        _ => matches!(
+            c.general_category_group(),
+            GeneralCategoryGroup::Punctuation | GeneralCategoryGroup::Symbol
+        ),
     }
-}
-
-fn is_in_pattern(c: char) -> bool {
-    static PUNCTUATION: OnceLock<Regex> = OnceLock::new();
-    let regex = PUNCTUATION.get_or_init(|| Regex::new(r"[\p{P}\p{S}]").expect("valid pattern"));
-    regex.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
 /// Whether the text after an `&` starts a CommonMark character reference.
@@ -960,8 +944,15 @@ mod tests {
 
     #[test]
     fn punctuation_is_what_the_pattern_says() {
-        for c in ('\0'..='\u{FFFF}').chain('\u{1F100}'..='\u{1F1FF}') {
-            assert_eq!(is_punctuation(c), is_in_pattern(c), "{c:?}");
+        let pattern = regex::Regex::new(r"[\p{P}\p{S}]").unwrap();
+        // `regex` may know an older Unicode, without the newest characters.
+        let assigned = regex::Regex::new(r"\P{Cn}").unwrap();
+        for c in '\0'..=char::MAX {
+            let mut utf8 = [0; 4];
+            let text = &*c.encode_utf8(&mut utf8);
+            if assigned.is_match(text) {
+                assert_eq!(is_punctuation(c), pattern.is_match(text), "{c:?}");
+            }
         }
     }
 

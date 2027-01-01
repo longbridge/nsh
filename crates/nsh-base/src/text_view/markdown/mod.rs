@@ -50,7 +50,7 @@ use super::{
         ListItem, Table, TableCell, fill_row, inline_text,
     },
     extension::{ConversionId, ParseContext, ReadChildren},
-    html,
+    html, markup,
 };
 use crate::{
     mdast_parse::to_mdast,
@@ -830,7 +830,7 @@ impl<'a> Converter<'a> {
                         });
                     }
                 } else if self.parser.options.html {
-                    out.extend(html::blocks(self.parser, &h.value));
+                    out.extend(markup::blocks(self.parser, &h.value));
                 } else {
                     out.push(Block::Paragraph {
                         content: literal_lines(&h.value),
@@ -963,7 +963,7 @@ impl<'a> Converter<'a> {
         let Node::Html(close_node) = &nodes[close] else {
             return None;
         };
-        let mut element = html::blocks(
+        let mut element = markup::blocks(
             self.parser,
             &format!("{}\n{}", open.value, close_node.value.trim()),
         );
@@ -1003,7 +1003,7 @@ impl<'a> Converter<'a> {
             return None;
         };
         let name = unclosed_element(&open.value).filter(|name| html::is_element(name))?;
-        let align = html::opening_align(self.parser, &open.value);
+        let align = markup::opening_align(self.parser, &open.value);
         if align.is_none() {
             return None;
         }
@@ -1012,7 +1012,7 @@ impl<'a> Converter<'a> {
             return None;
         };
         // What the opening tag's block holds after the tag, aligned by it.
-        out.extend(html::blocks(
+        out.extend(markup::blocks(
             self.parser,
             &format!("{}\n</{name}>", open.value),
         ));
@@ -1021,7 +1021,7 @@ impl<'a> Converter<'a> {
         Block::align_all(&mut inner, align);
         out.extend(inner);
         // What follows the closing tag in its block.
-        out.extend(html::blocks(self.parser, &close_node.value));
+        out.extend(markup::blocks(self.parser, &close_node.value));
         Some(close)
     }
 
@@ -1030,7 +1030,7 @@ impl<'a> Converter<'a> {
     /// The inline content of a block: patterns applied.
     fn content(&mut self, nodes: &[Node]) -> Vec<Inline> {
         let content = self.inlines(nodes);
-        common::apply_patterns(&self.parser.extensions, content)
+        markup::apply_patterns(&self.parser.extensions, content)
     }
 
     fn inlines(&mut self, nodes: &[Node]) -> Vec<Inline> {
@@ -1054,7 +1054,7 @@ impl<'a> Converter<'a> {
             } else if let Some((close, fragment)) = self.inline_element(nodes, i) {
                 match self.formatting_element(nodes, i, close) {
                     Some(inline) => out.push(inline),
-                    None => extend(&mut out, html::inlines(self.parser, fragment)),
+                    None => extend(&mut out, markup::inlines(self.parser, fragment)),
                 }
                 i = close;
             } else {
@@ -1102,7 +1102,7 @@ impl<'a> Converter<'a> {
         if !FORMATTING.contains(&name.as_str()) {
             return None;
         }
-        let read = html::inlines(self.parser, &format!("{}{CONTENT}</{name}>", tag.value));
+        let read = markup::inlines(self.parser, &format!("{}{CONTENT}</{name}>", tag.value));
         let [mut element] = <[Inline; 1]>::try_from(read).ok()?;
         let slot = match &mut element {
             Inline::Strong { content }
@@ -1215,7 +1215,7 @@ impl<'a> Converter<'a> {
             }
             Node::Html(h) => {
                 if self.parser.options.html && self.is_tag(&h.value) {
-                    extend(out, html::inlines(self.parser, &h.value));
+                    extend(out, markup::inlines(self.parser, &h.value));
                 } else {
                     self.push_inline_text(out, &h.value);
                 }

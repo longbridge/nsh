@@ -4220,6 +4220,7 @@ dependencies = [
  "syntect",
  "two-face",
  "unicode-linebreak",
+ "unicode-properties",
  "unicode-segmentation",
  "unicode-width",
  "vte",
