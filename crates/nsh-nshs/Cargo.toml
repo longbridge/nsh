@@ -1,0 +1,53 @@
+[package]
+name = "nsh-nshs"
+description = "nsh's JS runtime on nshs: apps compiled from TypeScript, rendering through the core's ops (experiment)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+log.workspace = true
+# `declarations`: the UI sets' modules are named after them (ui_sets.rs);
+# `svg`: the sizes of imported SVGs (assets.rs).
+nsh-core = { workspace = true, features = ["declarations", "svg"] }
+rustc-hash.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+# `Intl`, and what an app brings for it and `nsh/i18n` (manifest.rs).
+nsh-intl.workspace = true
+nsh-i18n = { workspace = true, features = ["build"] }
+# Blob URLs and form boundaries, from the system's secure source.
+getrandom.workspace = true
+# URLs as `fetch` takes them, `btoa`, and hot updates' code.
+url.workspace = true
+base64.workspace = true
+# Packages as a development server sends them.
+zstd.workspace = true
+# The default theme's design tokens, under the app's (`nsh.json` "theme"):
+# the names `token()` takes (tokens.rs).
+nsh-base.workspace = true
+# Image sizes of asset imports (as the bundler reads them).
+imagesize.workspace = true
+# With the standard modules nsh's runtime does not serve itself (nsh-js's
+# llrt modules). To build with a local checkout, `[patch.crates-io]` with the
+# path of its `nshs`.
+nshs = { workspace = true, features = ["js", "std-path", "std-crypto", "std-zlib"] }
+
+[dev-dependencies]
+# With the components the engine has (its features).
+nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "plot", "rich-editor", "term"] }
+# The example app crate `examples/rust-exports` imports (`one`).
+rust-exports-native = { path = "../../examples/rust-exports/native" }
+# The example app crate `examples/post-editor` imports (`one`).
+post-editor-native = { path = "../../examples/post-editor/native" }
+# The UI set `examples/extra` imports (`one`).
+nsh-extra = { path = "../nsh-extra", features = ["share", "speech"] }
+env_logger.workspace = true
+serde_json.workspace = true

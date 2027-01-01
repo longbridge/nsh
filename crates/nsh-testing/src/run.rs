@@ -608,6 +608,13 @@ fn drive(
         config,
         move || {
             CURRENT.set(Some(vm_session));
+            nsh_core::time::set_performance_now(|| {
+                let now = Session::current().and_then(|session| session.performance_now());
+                now.unwrap_or_else(|error| {
+                    log::error!(target: "js", "{error}");
+                    None
+                })
+            });
             ApproxTextEngine
         },
         sink,
@@ -624,6 +631,11 @@ fn drive(
                             .stack
                             .take()
                             .map(|stack| nsh_engine::symbolicate(map, &stack));
+                    }
+                    #[cfg(feature = "nshs")]
+                    if source_map.is_none() {
+                        let stack = failure.stack.take();
+                        failure.stack = stack.map(|stack| crate::nshs::own_frames(&stack));
                     }
                     if failure.location.is_none() {
                         failure.location = failure.stack.as_deref().and_then(extract_location);
@@ -652,7 +664,7 @@ fn drive(
 /// other members, `timeOrigin` included, stay the system's. It runs after
 /// the test file's top level (the file is imported first), so the file
 /// reads `performance.now()` as its tests run.
-const PERFORMANCE: &str = "{\n  const system = globalThis.performance;\n  const now = () => performanceNow() ?? system.now();\n  globalThis.performance = Object.create(system, { now: { value: now, enumerable: true } });\n}\n";
+pub(crate) const PERFORMANCE: &str = "{\n  const system = globalThis.performance;\n  const now = () => performanceNow() ?? system.now();\n  globalThis.performance = Object.create(system, { now: { value: now, enumerable: true } });\n}\n";
 
 /// The test file bundled under the entry made for it, and compiled: the
 /// VM's app, its source map and the directory its assets are named from.
@@ -727,7 +739,7 @@ fn entry_path(work_dir: &Path, file: &Path) -> PathBuf {
 /// normalized paths (`//...` / `//?/UNC/...`) are treated as external URLs by
 /// Rolldown, so cross-root UNC targets keep native backslash UNC form
 /// (`\\server\share\...`) with any verbatim `\\?\UNC\` prefix stripped.
-fn import_specifier(from_dir: &Path, to_file: &Path) -> String {
+pub(crate) fn import_specifier(from_dir: &Path, to_file: &Path) -> String {
     if let Some(rel) = relative_import(from_dir, to_file) {
         return rel;
     }
@@ -797,8 +809,8 @@ fn relative_import(from_dir: &Path, to_file: &Path) -> Option<String> {
 /// Resolves a relative POSIX import specifier (from [`import_specifier`])
 /// against `base_dir` lexically before canonicalizing, because Win32 verbatim
 /// paths (`\\?\...`) do not normalize `..` or `/` themselves.
-#[cfg(feature = "bundle")]
-fn resolve_import_specifier(base_dir: &Path, spec: &str) -> PathBuf {
+#[cfg(any(feature = "bundle", feature = "nshs"))]
+pub(crate) fn resolve_import_specifier(base_dir: &Path, spec: &str) -> PathBuf {
     if spec.starts_with("./") || spec.starts_with("../") {
         let mut resolved = base_dir.to_path_buf();
         for part in spec.split('/') {

@@ -135,7 +135,7 @@ async function loadSettings(): Promise<string> {
 
 应用运行自己发布的程序（[附带程序和其他文件](../docs/packaging.md#附带程序和其他文件)）不需要授权：`process.run("asset:/worker/worker")`。其他命令须与 `process.execute` 完全一致：`git` 和 `/usr/bin/git` 是两项不同的授权。裸命令通过宿主 `PATH` 中的绝对目录解析；在 Windows 上，裸命令还会在其中匹配 `<name>.com` 和 `<name>.exe`。批处理文件（`.cmd`、`.bat`）通过 `cmd.exe` 运行：授权它的绝对路径（`C:\Windows\System32\cmd.exe`），并把 `/d`、`/c` 和脚本作为参数传入。子进程的环境是宿主的 `PATH`、`HOME`、`USERPROFILE`、`SystemRoot`、`TEMP`、`TMP`、`TMPDIR`、`LANG`、`LC_*`、`APPDATA`、`LOCALAPPDATA`、`PATHEXT`、`ComSpec` 和 `ProgramFiles`（后五项仅 Windows 上存在），加上 `process.env` 授权的变量名（按名称精确匹配，仅在环境变量不区分大小写的 Windows 上忽略大小写）。子进程在应用的数据目录（不存在时创建）中运行，或在 `cwd` 中运行；`cwd` 须是 `fs.write` 根目录内已存在的目录，因为子进程可以在其运行目录中写入。嵌入应用可以进一步缩小授权。
 
-写成 `asset:/<path>` 的命令或参数是应用发布的文件，程序得到的是它的实际路径：`process.run("node", ["asset:/daemon/main.mjs"])` 运行应用自带的脚本。随 [OTA 更新](../docs/ota-updates.md)或扩展下载的程序，以及嵌入的应用要运行的程序，需要授权对应的 URL。应用没有发布的文件以 `ENOENT` 失败；`nsh run` 通过 HTTP 提供应用的文件，也以 `ENOENT` 失败，请运行打包后的应用。
+写成 `asset:/<path>` 的命令或参数是应用发布的文件，程序得到的是它的实际路径：`process.run("node", ["asset:/daemon/main.mjs"])` 运行应用自带的脚本。随 [OTA 更新](../docs/ota-updates.md)或扩展下载的程序，以及嵌入的应用要运行的程序，需要授权对应的 URL。更新或扩展的文件在磁盘上被改动后，其中的文件都不能运行，以 `EACCES` 失败，应用下次启动时会恢复它们。应用没有发布的文件以 `ENOENT` 失败；`nsh run` 通过 HTTP 提供应用的文件，也以 `ENOENT` 失败，请运行打包后的应用。
 
 ```tsx tabs
 import process from "process";
@@ -183,6 +183,31 @@ spawn(async move {
 | 每个 VM 进行中的输出 | 8 MiB；读取端等待 JS 取走 |
 | 每个子进程待写入的 stdin | 1 MiB；超出时 `write` 抛出 `ERR_NSH_QUOTA_EXCEEDED` |
 | 监听器 | 每个子进程每个事件 64 个 |
+
+要向子进程发送超过 1 MiB 的数据，请分段写入，放不下的那一段稍后重试。`write` 抛出 `ERR_NSH_QUOTA_EXCEEDED` 时，这一段完全没有进入队列，所以重新写入同一段既不会丢数据，也不会重复：
+
+```tsx
+import process from "process";
+
+const rows = Array.from({ length: 20_000 }, (_, i) => `${i} ${"x".repeat(1000)}`);
+const child = process.spawn("wc", ["-l"], { stdin: "pipe" });
+child.on("stdout", (text) => console.log(text));
+
+for (const row of rows) {
+  for (;;) {
+    try {
+      child.write(`${row}\n`);
+      break;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ERR_NSH_QUOTA_EXCEEDED") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 4));
+    }
+  }
+}
+child.end();
+```
+
+每段的 UTF-8 大小不要超过 1 MiB，否则永远放不下。其他错误表示子进程不再接收输入，例如它已经退出，请像示例那样继续抛出。
 
 `process.exit(code?)` 请求宿主关闭当前应用界面。在 `capabilities.process` 中设置 `"exit": true` 后，引擎通过平台的应用退出命令转发请求。授权未覆盖的调用抛出 `ERR_ACCESS_DENIED`（`permission` 为 `"process"`，`resource` 为 `"exit"`）。宿主通过其安装的退出处理函数接收退出请求；在其他宿主上，该调用抛出 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`。在 macOS 上，该请求关闭当前界面所在的窗口。在浏览器中，它停止应用并清空其界面，宿主页面保持打开。嵌入宿主决定如何处理其界面的退出请求。Gallery 禁用此权限，让 **Request host exit** 操作展示权限拦截结果，并保持演示界面打开。
 

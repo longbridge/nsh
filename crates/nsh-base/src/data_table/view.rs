@@ -1774,7 +1774,10 @@ fn cell_content(
                 text: render_dt.cell_text(row, def),
                 ..value
             };
-            Some((render, key.clone(), value, row_hash.get()))
+            // Which cell it is: what a view of one holds never goes to
+            // another's.
+            let cell = u64::from(value.row) << 32 | u64::from(value.column);
+            Some((render, key.clone(), cell, value, row_hash.get()))
         })
         .into_element()
     } else {

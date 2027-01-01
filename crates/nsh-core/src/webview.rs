@@ -109,3 +109,81 @@ pub fn reply(id: u64, result: Result<JsonValue, String>) -> EventPayload {
     };
     EventPayload::Json(value)
 }
+
+/// The script that keeps the user from scrolling the page it runs in, or lets
+/// them scroll it again (`scrollable`), in an engine without a setting for it.
+/// The page's own scripts still scroll it.
+///
+/// It leaves the page the sizes it has in a browser. The viewport takes the
+/// `overflow` of the root element, or the body's when the root has none and
+/// neither has containment: then the body is no box of its own, and must not
+/// become one by a rule for the root. In every other page the body is a box
+/// already. No style can tell these pages apart, so the script looks at them
+/// as they are: when the body appears, before it is drawn, once the document
+/// is parsed, and when its style sheets have loaded. It doesn't follow later
+/// changes: each look costs the page two passes over its styles.
+///
+/// Two things hold the page, as it can undo either. A constructed sheet works
+/// while the page loads, whatever its content security policy. In a layer, its
+/// `!important` comes before those in the page's sheets. The `style`
+/// attributes of both elements come before a layer of the page's own too, and
+/// stay when the page sets `adoptedStyleSheets` anew. They get `overflow-inline`
+/// and `overflow-block`, which hardly any page sets there itself: what a page
+/// reads and writes as `overflow` stays its own. Engines older than Chromium 135
+/// and Safari 26 do not know the two, and have the sheet. The attributes wait
+/// for the parser: it drops one of a late `<html>` or `<body>` tag that the
+/// element has already. An `!important` that a script of the page sets there
+/// after the last look lets the user scroll.
+#[doc(hidden)]
+pub fn scroll_script(scrolls: bool) -> String {
+    format!("({SCROLL_SCRIPT})({scrolls});")
+}
+
+const SCROLL_SCRIPT: &str = r"function (scrolls) {
+  const hold = (document.nshNoScroll ??= { sheet: new CSSStyleSheet(), sides: [] });
+  hold.scrolls = scrolls;
+  const set = (element, side, value) => {
+    const style = element?.style;
+    // One that the page sets stays: the sheet holds it.
+    if (!style || style.getPropertyValue(side)) return;
+    style.setProperty(side, value, 'important');
+    hold.sides.push([style, side, value]);
+  };
+  const look = () => {
+    const root = document.documentElement, body = document.body;
+    // First the page as it is without this.
+    const others = document.adoptedStyleSheets.filter((other) => other !== hold.sheet);
+    document.adoptedStyleSheets = others;
+    for (const [style, side, value] of hold.sides.splice(0)) {
+      if (style.getPropertyValue(side) === value) style.removeProperty(side);
+    }
+    if (hold.scrolls) return;
+    const styles = [root, body].map((element) => element && getComputedStyle(element));
+    const taken = !body || styles[0].overflow === 'visible'
+      && styles.every(({ contain, containerType, contentVisibility = 'visible' }) =>
+        contain === 'none' && containerType === 'normal' && contentVisibility === 'visible');
+    const [x, y, inline, block] = ['overflowX', 'overflowY', 'overflowInline', 'overflowBlock']
+      .map((side) => taken ? 'visible' : styles[1][side]?.replace(/auto|scroll/, 'hidden'));
+    if (document.readyState !== 'loading') {
+      set(root, 'overflow-inline', 'hidden');
+      set(root, 'overflow-block', 'hidden');
+      set(body, 'overflow-inline', inline);
+      set(body, 'overflow-block', block);
+    }
+    hold.sheet.replaceSync(`@layer {
+      html { overflow: hidden !important; }
+      body { overflow: ${x} ${y} !important; }
+    }`);
+    document.adoptedStyleSheets = [...others, hold.sheet];
+  };
+  // One listener, though the script runs at each change of `scrollable`.
+  document.removeEventListener('readystatechange', hold.look);
+  document.addEventListener('readystatechange', hold.look = look);
+  // A document of another kind than HTML may have no body.
+  if (document.body || document.readyState !== 'loading') return look();
+  new MutationObserver((_, observer) => {
+    if (!document.body) return;
+    observer.disconnect();
+    look();
+  }).observe(document, { childList: true, subtree: true });
+}";

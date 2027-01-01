@@ -36,6 +36,7 @@
     "weekdayFirst": true,
     "weekdaySep": " ",
     "dateTimeSep": " ",
+    "dateTimeAt": " à ",
     "names": {
       "months": [
         "janvier",

@@ -1,6 +1,7 @@
 //! The app's crates and nsh's: where they come from, their dependencies and how they are retargeted.
 
 use super::*;
+use crate::native_features::AppFeatures;
 
 /// A crate of the app (`nsh.json` `"rust"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,6 +376,15 @@ impl Nsh {
         self.source().map(|dir| nsh_crate(dir, name))
     }
 
+    /// Whether the generated crates run apps on nshs too (`--nshs`): nsh's
+    /// crates are a checkout with it (no published ones have it, and Cargo
+    /// refuses a workspace that asks for a feature a crate lacks).
+    pub(super) fn has_nshs(&self) -> bool {
+        self.crate_dir("nsh-macos-host")
+            .and_then(|dir| std::fs::read_to_string(dir.join("Cargo.toml")).ok())
+            .is_some_and(|manifest| manifest.lines().any(|l| l.starts_with("nshs = ")))
+    }
+
     /// The dependency on nsh's crate `name` for a generated manifest, with
     /// `extra` keys (`, default-features = false`): `{ version = "=0.1.1" }`
     /// or `{ path = "…" }`.
@@ -441,17 +451,37 @@ pub(crate) fn rust_template_platform(platform: &str) -> String {
 /// Cargo resolves a workspace's
 /// dependencies for every target, so a feature named on a crate that lacks
 /// it fails every build of the generated workspace, a web one included.
-pub(crate) fn rust_app_platform(platform: &str) -> String {
+///
+/// Without the features the app's `nsh.json` leaves out of its package
+/// (`app`).
+pub(super) fn rust_app_platform(platform: &str, app: &AppFeatures) -> String {
     let own = match platform {
         "nsh-platform-linux" => ", \"net\", \"sound\", \"webp\"]",
         "nsh-platform-windows" => ", \"net\", \"webp\"]",
-        _ => return RUST_APP_PLATFORM.to_owned(),
+        _ => "]",
     };
-    RUST_APP_PLATFORM.replacen(']', own, 1)
+    let mut keys = RUST_APP_PLATFORM.replacen(']', own, 1);
+    for feature in &app.leave_out {
+        keys = keys.replacen(&format!("{feature:?}, "), "", 1);
+    }
+    keys
 }
+
 /// `nsh-base`'s features the hosts and runners name: they show TextView's
 /// code blocks highlighted, whatever `nsh-base`'s defaults are.
 pub(super) const HIGHLIGHT: &str = ", features = [\"highlight\"]";
+
+/// The keys of a Rust app's runner's dependency on `nsh-base` when the app's
+/// crates do not name it: its defaults and highlighting, or its other
+/// defaults when `nsh.json` leaves that out (`app`).
+pub(super) fn rust_base_defaults(app: &AppFeatures) -> &'static str {
+    match app.leaves_out("highlight") {
+        true => {
+            ", default-features = false, features = [\"editor\", \"plot\", \"rich-editor\", \"term\"]"
+        }
+        false => HIGHLIGHT,
+    }
+}
 
 /// Whether the crate in `dir` depends on `name` (`[dependencies]`, on any
 /// target; not dev or build dependencies), by its key or the table it
@@ -1717,20 +1747,63 @@ pub(super) fn watched(crates: &[AppCrate], source: Option<&Path>) -> Vec<PathBuf
 
 /// The directories of the path dependencies (`path = "../shared"`) of the
 /// crate in `dir`, those it builds with (`[dependencies]`,
-/// `[build-dependencies]`, per target too).
+/// `[build-dependencies]`, per target too), its workspace's among them
+/// (`shared.workspace = true`).
 pub(super) fn path_dependencies(dir: &Path) -> Vec<PathBuf> {
     let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml")) else {
         return Vec::new();
     };
-    toml_tables(&manifest)
-        .filter(|(table, _)| {
-            table
-                .split('.')
-                .any(|part| part == "dependencies" || part == "build-dependencies")
-        })
-        .filter_map(|(_, line)| toml_string(line, "path"))
-        .map(|path| dir.join(path))
-        .collect()
+    let mut found = Vec::new();
+    let mut inherited = HashSet::new();
+    for (table, line) in toml_tables(&manifest) {
+        if !table
+            .split('.')
+            .any(|part| part == "dependencies" || part == "build-dependencies")
+        {
+            continue;
+        }
+        if let Some(path) = toml_string(line, "path") {
+            found.push(dir.join(path));
+        } else if line
+            .split_once("workspace")
+            .is_some_and(|(_, value)| value.trim_start().starts_with('='))
+        {
+            inherited.insert(dependency_key(table, line));
+        }
+    }
+    if inherited.is_empty() {
+        return found;
+    }
+    let workspace = dir.ancestors().find_map(|root| {
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).ok()?;
+        manifest
+            .lines()
+            .any(|line| line.trim_start().starts_with("[workspace"))
+            .then_some((root, manifest))
+    });
+    if let Some((root, manifest)) = workspace {
+        for (table, line) in toml_tables(&manifest) {
+            if table.starts_with("workspace.dependencies")
+                && inherited.contains(dependency_key(table, line))
+                && let Some(path) = toml_string(line, "path")
+            {
+                found.push(root.join(path));
+            }
+        }
+    }
+    found
+}
+
+/// The name of the dependency `line` of the table `table` is about: its key
+/// (`shared = …`, `shared.workspace = …`), or the table's own name
+/// (`[dependencies.shared]`).
+pub(super) fn dependency_key<'a>(table: &'a str, line: &'a str) -> &'a str {
+    let key = if table.ends_with("dependencies") {
+        line.split(['=', '.']).next().unwrap_or_default()
+    } else {
+        table.rsplit('.').next().unwrap_or_default()
+    };
+    key.trim().trim_matches('"')
 }
 
 /// The lines of the TOML document `text` outside table headers, with the
@@ -1996,6 +2069,7 @@ pub(crate) const NSH_CRATES: &[&str] = &[
     "nsh-package",
     "nsh-js",
     "nsh-engine",
+    "nsh-nshs",
     "nsh-gpu",
     "nsh-testing",
     "nsh-bundler",
@@ -2011,6 +2085,7 @@ pub(crate) const NSH_CRATES: &[&str] = &[
     "nsh-gpui-host",
     "nsh-platform-tui",
     "nsh-i18n",
+    "nsh-intl",
     "nsh-updater",
     "nsh-tui-host",
     "nsh-ios-host",
