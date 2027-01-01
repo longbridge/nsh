@@ -5653,14 +5653,14 @@ pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
 }
 
 /// Whether the press AppKit is about to hand `root` leaves the keyboard
-/// focus on the view that has it. AppKit offers the root the focus before the
-/// press reaches it, but [`down`] decides where that goes: a press on a
-/// `focusable` view moves it there, and one on a control or on the page leaves
-/// it. The root takes it for a text to select, whose keys (the copy shortcut,
-/// the arrows) the focused view would keep (#6664). A press elsewhere ends the
-/// focus of a link, as on Windows, and the recording of a `ShortcutInput`
-/// ([`KeyCapture::AllButTab`]), which would take the app's next shortcut as
-/// its value; one in a hosted view ends any.
+/// focus on the view that has it. An `NSWindow` moves the focus only to a
+/// view under the press that accepts it, and offers the root first, which
+/// has to accept it for other reasons: the root refuses, and [`down`] moves
+/// the focus to a `focusable` view. The root takes it for a text to select,
+/// as a selectable `NSTextField` does, or the focused view would keep the
+/// copy shortcut and the arrows (#6664). A press elsewhere also ends the
+/// recording of a `ShortcutInput` ([`KeyCapture::AllButTab`]), which would
+/// take the app's next shortcut as its value; AppKit has no such control.
 pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEvent) -> bool {
     let Some(focused) = root
         .ns()
@@ -5684,15 +5684,14 @@ pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEve
     if in_hidden_title_bar(surface, root, y) {
         return false;
     }
-    let on_view = crate::links::focused_stop(&focused) == crate::links::Stop::View
-        && focused.state().props().key_capture != KeyCapture::AllButTab;
+    let records = focused.state().props().key_capture == KeyCapture::AllButTab;
     let Some(hit) = pick(root, x, y) else {
-        return on_view;
+        return !records;
     };
     let selects = crate::selectable_view::target(&hit.view).is_some()
         || crate::text::selectable(&hit.view.state());
     hit.native.is_none()
-        && (on_view && !selects
+        && (!records && !selects
             || chain(&hit.view).iter().any(|view| {
                 let events = view.state().events;
                 view.ns() == focused.ns() || has_press(events) || events.contains(EventKind::Touch)
