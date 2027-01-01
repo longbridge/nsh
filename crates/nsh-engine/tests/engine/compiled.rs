@@ -2810,15 +2810,11 @@ const results = [
   `captureKeys:${attempt(() => <View focusable captureKeys={huge() as never} />)}`,
 ];
 // A start returns a promise: what it cannot decode rejects it.
-// (On nshs the call throws what is not of the argument's type.)
-const settled = async (start: () => Promise<unknown>) => {
-  try {
-    await start();
-    return "resolved";
-  } catch (e) {
-    return `${e.name}${e.message.includes("cannot be read") ? "" : `(${e.message})`}`;
-  }
-};
+const settled = (start: () => Promise<unknown>) =>
+  start().then(
+    () => "resolved",
+    (e: Error) => `${e.name}${e.message.includes("cannot be read") ? "" : `(${e.message})`}`,
+  );
 Promise.all([
   settled(() => Animated.timing(value, { toValue: 1, easing: huge() as never }).start()),
   settled(() => Animated.decay(value, { velocity: 1, clamp: huge() as never }).start()),
@@ -2840,7 +2836,9 @@ Promise.all([
 fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
     // (An array of nshs's has every element it is long.)
     let (_engine, rx) = start_app(&match crate::vm::nshs() {
-        true => DECODED_VALUES.replace("2 ** 32 - 1", "2 ** 21"),
+        // (The call itself throws what is not of an argument's type.)
+        true => (DECODED_VALUES.replace("2 ** 32 - 1", "2 ** 21"))
+            .replace("  start().then(", "  (async () => await start())().then("),
         false => DECODED_VALUES.to_owned(),
     });
     // The results are mounted once the starts settled: a start that did not

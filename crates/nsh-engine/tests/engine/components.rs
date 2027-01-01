@@ -8881,7 +8881,7 @@ mount(() => (
             "onChange={(e: any) => change(e.value)}",
         ]
         .into_iter()
-        .filter(|given| props.contains(given.split_once('=').unwrap().0))
+        .filter(|given| props.contains(given.split_inclusive('=').next().unwrap()))
         .fold(source.to_owned(), |source, given| source.replace(given, ""))
         .replace("DISABLED", disabled)
         .replace("PROPS", props)
