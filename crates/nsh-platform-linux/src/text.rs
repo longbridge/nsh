@@ -330,17 +330,27 @@ fn drop_space_before_ellipsis(runs: &mut Vec<Run>, first: usize, text: &str, flu
     freed
 }
 
-/// The letter spacing of `analysis`'s run (Pango units), when it is negative:
-/// how much of it Pango took off before each glyph cluster, and after it
+/// The letter spacing of `run` (Pango units), when it is negative: how much
+/// of it Pango took off before each glyph cluster, and after it
 /// (`distribute_letter_spacing` of pango-layout.c).
-fn tightening(analysis: &pango::Analysis) -> Option<(i32, i32)> {
-    let spacing = analysis
-        .extra_attrs()
-        .iter()
-        .filter(|attr| attr.type_() == pango::AttrType::LetterSpacing)
-        .filter_map(|attr| attr.downcast_ref::<pango::AttrInt>())
-        .next_back()?
-        .value();
+///
+/// # Safety
+/// `run` points to a run of a live layout line.
+unsafe fn tightening(run: *const pango::ffi::PangoGlyphItem) -> Option<(i32, i32)> {
+    let mut spacing = 0;
+    // SAFETY: Pango keeps a run's item and its attributes as long as its
+    // line; an attribute of this type is a `PangoAttrInt`. Read in place:
+    // the bindings copy every attribute of every run.
+    unsafe {
+        let mut attrs = (*(*run).item).analysis.extra_attrs;
+        while !attrs.is_null() {
+            let attr = (*attrs).data as *const pango::ffi::PangoAttribute;
+            if (*(*attr).klass).type_ == pango::ffi::PANGO_ATTR_LETTER_SPACING {
+                spacing = (*attr.cast::<pango::ffi::PangoAttrInt>()).value;
+            }
+            attrs = (*attrs).next;
+        }
+    }
     if spacing >= 0 {
         return None;
     }
@@ -357,28 +367,32 @@ fn tightening(analysis: &pango::Analysis) -> Option<(i32, i32)> {
 /// line; CoreText and DirectWrite take all of it off after every cluster, and
 /// so does Pango where it breaks lines.
 fn edge_tightening(line: &pango::LayoutLine) -> (i32, i32) {
-    let runs = line.runs();
-    let of = |run: Option<&pango::GlyphItem>| {
+    // SAFETY: `line` keeps its runs, which are only read here.
+    let of = |run: *const pango::ffi::PangoGlyphItem| unsafe {
         // Pango spaces no ellipsis, and a run without a width (the space a
         // line wraps at) keeps what was taken off it.
-        run.filter(|run| {
-            let glyphs = run.glyph_string();
-            glyphs
-                .glyph_info()
-                .iter()
-                .any(|g| g.geometry().width() != 0)
-        })
-        .and_then(|run| {
-            let item = run.item();
-            let analysis = item.analysis();
-            let ellipsis = analysis.flags() & ANALYSIS_FLAG_IS_ELLIPSIS != 0;
-            (!ellipsis).then(|| tightening(analysis)).flatten()
-        })
+        let glyphs = (*run).glyphs;
+        let spaced = (*(*run).item).analysis.flags & ANALYSIS_FLAG_IS_ELLIPSIS == 0
+            && (0..(*glyphs).num_glyphs as usize)
+                .any(|n| (*(*glyphs).glyphs.add(n)).geometry.width != 0);
+        spaced.then(|| tightening(run)).flatten()
     };
-    (
-        of(runs.first()).map_or(0, |(before, _)| before),
-        of(runs.last()).map_or(0, |(_, after)| after),
-    )
+    // SAFETY: as above.
+    unsafe {
+        let line: *mut pango::ffi::PangoLayoutLine = line.to_glib_none().0;
+        let first = (*line).runs;
+        if first.is_null() {
+            return (0, 0);
+        }
+        let mut last = first;
+        while !(*last).next.is_null() {
+            last = (*last).next;
+        }
+        (
+            of((*first).data as *const _).map_or(0, |(before, _)| before),
+            of((*last).data as *const _).map_or(0, |(_, after)| after),
+        )
+    }
 }
 
 /// Moves what a negative letter spacing took off before each cluster of a
@@ -574,6 +588,9 @@ pub(crate) struct Prepared {
     slack: i32,
     /// A span has a negative letter spacing.
     tight: bool,
+    /// The size last measured of a tight text: the layout's serial, the
+    /// lines that showed, width and height (Pango units). Serials start at 1.
+    tight_size: Cell<(u32, u32, i32, i32)>,
     /// Where lines go in extra width when Pango does not align them (no
     /// width set): 0 left, 0.5 center, 1 right.
     flush: f32,
@@ -1401,7 +1418,7 @@ impl PangoTextEngine {
     /// (left aligned, not justified, all left to right) that each end at
     /// a break opportunity, so a width in the range moves and breaks none
     /// of them.
-    fn same_breaks(layout: &pango::Layout) -> Option<(i32, i32)> {
+    fn same_breaks(layout: &pango::Layout, tight: bool) -> Option<(i32, i32)> {
         if layout.alignment() != pango::Alignment::Left || layout.is_justify() {
             return None;
         }
@@ -1415,6 +1432,14 @@ impl PangoTextEngine {
         let mut right = 0;
         let mut until = i32::MAX;
         let mut prev_right: Option<i32> = None;
+        // A line is measured, and breaks, with these taken off.
+        let edges = |line: &pango::LayoutLine| {
+            if !tight {
+                return 0;
+            }
+            let (first, last) = edge_tightening(line);
+            first + last
+        };
         loop {
             let line = iter.line_readonly()?;
             if line.resolved_direction() != pango::Direction::Ltr {
@@ -1433,7 +1458,7 @@ impl PangoTextEngine {
                 }
                 if at & MANDATORY_BREAK != 0 {
                     let (_, logical) = iter.line_extents();
-                    let r = logical.x() + logical.width();
+                    let r = logical.x() + logical.width() + edges(&line);
                     right = right.max(r);
                     prev_right = Some(r);
                     if !iter.next_line() {
@@ -1456,10 +1481,10 @@ impl PangoTextEngine {
                     }
                 }
                 let word = line.index_to_x(word_end as i32, false);
-                until = until.min(prev + word);
+                until = until.min(prev + word + edges(&line));
             }
             let (_, logical) = iter.line_extents();
-            let r = logical.x() + logical.width();
+            let r = logical.x() + logical.width() + edges(&line);
             right = right.max(r);
             prev_right = Some(r);
             if !iter.next_line() {
@@ -1783,7 +1808,7 @@ impl PangoTextEngine {
         }
         let count = layout.line_count().max(0) as usize;
         if wraps && layout.width() >= 0 && p.same_breaks.get().is_none() {
-            p.same_breaks.set(Self::same_breaks(layout));
+            p.same_breaks.set(Self::same_breaks(layout, p.tight));
         }
         match p.max_lines {
             0 => count,
@@ -1806,6 +1831,12 @@ impl PangoTextEngine {
                 bottom += line.above + line.below;
             }
         } else {
+            if prepared.tight {
+                let (serial, lines, width, bottom) = prepared.tight_size.get();
+                if serial == prepared.layout.serial() && lines == shown as u32 {
+                    return Size::new(Points(from_pango(width)), Points(from_pango(bottom)));
+                }
+            }
             let mut iter = prepared.layout.iter();
             for n in 0..shown {
                 if n > 0 && !iter.next_line() {
@@ -1813,6 +1844,12 @@ impl PangoTextEngine {
                 }
                 width = width.max(line_width(prepared, &mut iter));
                 bottom = iter.line_yrange().1;
+            }
+            if prepared.tight {
+                let serial = prepared.layout.serial();
+                prepared
+                    .tight_size
+                    .set((serial, shown as u32, width, bottom));
             }
         }
         Size::new(Points(from_pango(width)), Points(from_pango(bottom)))
@@ -2183,6 +2220,7 @@ impl TextEngine for PangoTextEngine {
                 .max()
                 .unwrap_or(0),
             tight: text.spans.iter().any(|s| s.style.letter_spacing.0 < 0.0),
+            tight_size: Cell::default(),
             flush,
             pool: pool.clone(),
         }
@@ -2426,7 +2464,11 @@ impl TextEngine for PangoTextEngine {
                     .collect::<Vec<_>>();
                 if prepared.tight
                     && !ellipsis
-                    && let Some((before, _)) = tightening(item.analysis())
+                    && let Some((before, _)) = {
+                        let run: *const pango::ffi::PangoGlyphItem = run.to_glib_none().0;
+                        // SAFETY: a run of `line`, which is alive.
+                        unsafe { tightening(run) }
+                    }
                 {
                     if let Some(glyph) = glyphs.iter_mut().find(|g| g.width != 0) {
                         glyph.width += first_off;
@@ -5575,6 +5617,69 @@ mod tests {
                         TextAlign::Right => assert!(near(right, 0.0), "{width}: {line:?}"),
                         _ => assert!(near(left, 0.0), "{width}: {line:?}"),
                     }
+                }
+            }
+        }
+    }
+
+    /// A tightened text is laid out at the size it measured without breaking
+    /// its lines a second time, and measured again without reading them.
+    #[test]
+    fn a_tight_text_is_broken_once() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let tight = ResolvedTextStyle {
+            font_size: Points(16.0),
+            letter_spacing: Points(-0.4),
+            ..Default::default()
+        };
+        let long = "The quick brown fox jumps over the lazy dog, again and again.";
+        for (s, width) in [("Settings", None), (long, Some(Points(200.0)))] {
+            let prepared = engine.prepare(&text(&[(s, tight)]));
+            let size = engine.measure(&prepared, width);
+            let same_breaks = prepared.same_breaks.get();
+            let layout = engine.layout(&prepared, size);
+            assert_eq!(engine.measure(&prepared, width), size);
+            if width.is_some() {
+                assert!(engine.lines(&layout).len() > 1);
+                let (from, until) = same_breaks.expect("plain left-aligned text");
+                let at = to_pango(size.width.0);
+                assert!(from <= at && at < until, "{from} {at} {until}");
+                assert_eq!(prepared.layout.width(), to_pango(200.0));
+            }
+        }
+    }
+
+    /// From width to width a tightened text breaks as one prepared anew does.
+    #[test]
+    fn a_kept_tight_text_breaks_as_a_new_one() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let plain = ResolvedTextStyle {
+            font_size: Points(16.0),
+            ..Default::default()
+        };
+        for by in [-0.4, -1.0, -3.0] {
+            let tight = ResolvedTextStyle {
+                letter_spacing: Points(by),
+                ..plain
+            };
+            for parts in [
+                &[("The quick brown fox jumps over the lazy dog, again.", tight)][..],
+                &[
+                    ("The quick ", plain),
+                    ("brown fox", tight),
+                    (" jumps over", plain),
+                ],
+            ] {
+                let t = text(parts);
+                let kept = engine.prepare(&t);
+                // Each width, and one a little wider that may keep the lines.
+                for step in 0..1600 {
+                    let width = Points(60.0 + step as f32 * 0.125);
+                    assert_eq!(
+                        engine.measure(&kept, Some(width)),
+                        engine.measure(&engine.prepare(&t), Some(width)),
+                        "{by} at {width:?}"
+                    );
                 }
             }
         }
