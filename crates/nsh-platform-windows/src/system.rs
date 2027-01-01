@@ -147,13 +147,13 @@ use windows::{
             Input::Ime::{CPS_CANCEL, CPS_COMPLETE, ISC_SHOWUICOMPOSITIONWINDOW, NOTIFY_IME_INDEX},
             Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW},
             WindowsAndMessaging::{
-                DefWindowProcW, GA_ROOT, GetAncestor, GetForegroundWindow,
-                GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
-                SPI_GETCLIENTAREAANIMATION, SPI_GETKEYBOARDCUES, SPI_GETSCREENREADER,
-                SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SystemParametersInfoW, WM_CLEAR, WM_CLOSE, WM_IME_COMPOSITION,
-                WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-                WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+                GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETKEYBOARDCUES,
+                SPI_GETSCREENREADER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLEAR, WM_CLOSE,
+                WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+                WM_IME_STARTCOMPOSITION, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MOUSEMOVE,
             },
         },
     },
@@ -3383,7 +3383,7 @@ impl DialogItem {
         if matches!(msg, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
             let _ = self.sync_field_geometry(surface);
         }
-        let (result, handled) = e.send(msg, wparam.0, lparam.0);
+        let answer = e.send(msg, wparam.0, lparam.0);
         if matches!(
             msg,
             WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION
@@ -3391,12 +3391,9 @@ impl DialogItem {
             field.wake_caret();
             self.sync_field(surface);
         }
-        if handled {
-            Some(result)
-        } else {
-            // SAFETY: default handling of the window's IME message.
-            Some(unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
-        }
+        Some(crate::richedit::answer_ime(
+            hwnd, msg, wparam, lparam, answer,
+        ))
     }
 
     fn pointer_in_field(&self, surface: &Rc<Surface>, event: &ItemPointer) -> bool {

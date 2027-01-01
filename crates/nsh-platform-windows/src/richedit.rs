@@ -59,8 +59,9 @@ use windows::{
                 ImmSetCompositionWindow,
             },
             WindowsAndMessaging::{
-                HCURSOR, KillTimer, SetTimer, WM_CHAR, WM_IME_CHAR, WM_IME_ENDCOMPOSITION,
-                WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_PASTE, WM_TIMER, WM_UNICHAR,
+                DefWindowProcW, HCURSOR, KillTimer, SetTimer, WM_CHAR, WM_IME_CHAR,
+                WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
+                WM_KEYDOWN, WM_PASTE, WM_TIMER, WM_UNICHAR,
             },
         },
     },
@@ -3038,6 +3039,27 @@ unsafe extern "system" fn tx_set_timer(this: This, id: u32, ms: u32) -> BOOL {
 /// key the field sent (a commit showed only once another key was typed).
 fn notes_later(host: *const Host) {
     call_later(host, NOTES_LATER);
+}
+
+/// What `hwnd` answers an IME message it sent a field's services first, from
+/// what [`Editor::send`] gave for it.
+///
+/// The thread's IME window shows the candidates of an input method that draws
+/// none itself, and hears when to from the default handling of these two
+/// messages alone. The services know nothing of that window, so their taking
+/// the message does not end it.
+pub(crate) fn answer_ime(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    (result, handled): (LRESULT, bool),
+) -> LRESULT {
+    if handled && !matches!(msg, WM_IME_SETCONTEXT | WM_IME_NOTIFY) {
+        return result;
+    }
+    // SAFETY: default handling of the window's message.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// Tells the input method where the caret is, between compositions.

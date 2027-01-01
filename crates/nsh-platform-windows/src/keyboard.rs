@@ -2181,23 +2181,23 @@ mod tests {
         }
     }
 
-    /// #7574: a listening view leaves `WM_IME_SETCONTEXT` to the default
-    /// handling, which hands it to the thread's IME window (it shows the
-    /// candidates of an IMM32 input method), without the flag for the
-    /// composition window: the app draws the composition.
-    #[test]
-    fn a_listening_view_leaves_the_ime_window_to_the_system() {
+    /// The IME messages the thread's IME window gets while `run` runs: the
+    /// message and its parameters. `None` without input methods in the session.
+    fn heard_by_ime_window(
+        hwnd: windows::Win32::Foundation::HWND,
+        run: impl FnOnce(),
+    ) -> Option<Vec<(u32, usize, isize)>> {
         use windows::Win32::{
             Foundation::{HWND, LPARAM, LRESULT, WPARAM},
             UI::{
-                Input::Ime::{ISC_SHOWUIALL, ISC_SHOWUICOMPOSITIONWINDOW, ImmGetDefaultIMEWnd},
+                Input::Ime::ImmGetDefaultIMEWnd,
                 Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-                WindowsAndMessaging::WM_IME_SETCONTEXT,
+                WindowsAndMessaging::{WM_IME_NOTIFY, WM_IME_SETCONTEXT},
             },
         };
 
         thread_local! {
-            static HEARD: std::cell::RefCell<Vec<(usize, isize)>> =
+            static HEARD: std::cell::RefCell<Vec<(u32, usize, isize)>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
         unsafe extern "system" fn hear(
@@ -2208,12 +2208,42 @@ mod tests {
             _id: usize,
             _data: usize,
         ) -> LRESULT {
-            if msg == WM_IME_SETCONTEXT {
-                HEARD.with_borrow_mut(|heard| heard.push((wparam.0, lparam.0)));
+            if matches!(msg, WM_IME_SETCONTEXT | WM_IME_NOTIFY) {
+                HEARD.with_borrow_mut(|heard| heard.push((msg, wparam.0, lparam.0)));
             }
             // SAFETY: the subclass passes its own message on.
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
+
+        // SAFETY: a plain query on the test's own live window.
+        let ime = unsafe { ImmGetDefaultIMEWnd(hwnd) };
+        if ime.is_invalid() {
+            eprintln!("skipped: no input method support in this session");
+            return None;
+        }
+        // SAFETY: the IME window is this thread's, and the subclass goes
+        // before it does.
+        assert!(unsafe { SetWindowSubclass(ime, Some(hear), 1, 0) }.as_bool());
+        HEARD.take();
+        run();
+        // SAFETY: as above.
+        let _ = unsafe { RemoveWindowSubclass(ime, Some(hear), 1) };
+        Some(HEARD.take())
+    }
+
+    /// #7574: a listening view leaves `WM_IME_SETCONTEXT` to the default
+    /// handling, which hands it to the thread's IME window (it shows the
+    /// candidates of an IMM32 input method), without the flag for the
+    /// composition window: the app draws the composition.
+    #[test]
+    fn a_listening_view_leaves_the_ime_window_to_the_system() {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::{
+                Input::Ime::{ISC_SHOWUIALL, ISC_SHOWUICOMPOSITIONWINDOW},
+                WindowsAndMessaging::WM_IME_SETCONTEXT,
+            },
+        };
 
         let app = crate::AppView::new(None, Default::default()).unwrap();
         let surface = app.surface();
@@ -2222,29 +2252,90 @@ mod tests {
         view.state_mut().events.set(EventKind::TextInput, true);
         focus_control(surface, &view);
         let hwnd = surface.hwnd();
-        // SAFETY: a plain query on the test's own live window.
-        let ime = unsafe { ImmGetDefaultIMEWnd(hwnd) };
-        if ime.is_invalid() {
-            eprintln!("skipped: no input method support in this session");
+        let Some(heard) = heard_by_ime_window(hwnd, || {
+            for shown in [1, 0] {
+                let _ = crate::text_input::ime(
+                    surface,
+                    hwnd,
+                    WM_IME_SETCONTEXT,
+                    WPARAM(shown),
+                    LPARAM(ISC_SHOWUIALL as isize),
+                );
+            }
+        }) else {
             return;
-        }
-        // SAFETY: the IME window is this thread's, and the subclass goes
-        // before it does.
-        assert!(unsafe { SetWindowSubclass(ime, Some(hear), 1, 0) }.as_bool());
-        HEARD.take();
-        for shown in [1, 0] {
-            let _ = crate::text_input::ime(
-                surface,
-                hwnd,
-                WM_IME_SETCONTEXT,
-                WPARAM(shown),
-                LPARAM(ISC_SHOWUIALL as isize),
-            );
-        }
-        // SAFETY: as above.
-        let _ = unsafe { RemoveWindowSubclass(ime, Some(hear), 1) };
+        };
         let flags = (ISC_SHOWUIALL & !ISC_SHOWUICOMPOSITIONWINDOW) as isize;
-        assert_eq!(HEARD.take(), [(1, flags), (0, flags)]);
+        assert_eq!(
+            heard,
+            [(WM_IME_SETCONTEXT, 1, flags), (WM_IME_SETCONTEXT, 0, flags)]
+        );
+    }
+
+    /// #9664: so does a field, also with the notifications about candidates.
+    /// Each message gets there once, whether or not RichEdit took it too.
+    #[test]
+    fn a_field_leaves_the_ime_window_to_the_system() {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::{
+                Input::Ime::{
+                    IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, ISC_SHOWUIALL,
+                    ISC_SHOWUICOMPOSITIONWINDOW,
+                },
+                WindowsAndMessaging::{WM_IME_NOTIFY, WM_IME_SETCONTEXT},
+            },
+        };
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        apply(
+            surface,
+            &[
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: rect(0.0, 0.0, 100.0, 40.0),
+                },
+            ],
+        );
+        let field = surface.view(2).expect("field");
+        crate::text_input::focus(&field);
+        let hwnd = surface.hwnd();
+        assert!(crate::text_input::focused_in(surface, ROOT_ID).is_some());
+        let flags = (ISC_SHOWUIALL & !ISC_SHOWUICOMPOSITIONWINDOW) as isize;
+        let sent = [
+            (WM_IME_SETCONTEXT, 1, ISC_SHOWUIALL as isize),
+            (WM_IME_NOTIFY, IMN_OPENCANDIDATE as usize, 1),
+            (WM_IME_NOTIFY, IMN_CHANGECANDIDATE as usize, 1),
+            (WM_IME_NOTIFY, IMN_CLOSECANDIDATE as usize, 1),
+            (WM_IME_SETCONTEXT, 0, ISC_SHOWUIALL as isize),
+        ];
+        let Some(heard) = heard_by_ime_window(hwnd, || {
+            for (msg, wparam, lparam) in sent {
+                let _ = crate::text_input::ime(surface, hwnd, msg, WPARAM(wparam), LPARAM(lparam));
+            }
+        }) else {
+            return;
+        };
+        let expected = sent.map(|(msg, wparam, lparam)| {
+            let lparam = if msg == WM_IME_SETCONTEXT {
+                flags
+            } else {
+                lparam
+            };
+            (msg, wparam, lparam)
+        });
+        assert_eq!(heard, expected);
     }
 
     /// A focusable view that listens with `onTextInput` holds an input

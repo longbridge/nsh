@@ -4030,7 +4030,7 @@ pub(crate) fn ime(
     if matches!(msg, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
         input.follow(&view);
     }
-    let (result, handled) = input.send(msg, wparam.0, lparam.0);
+    let answer = input.send(msg, wparam.0, lparam.0);
     if matches!(
         msg,
         WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION
@@ -4047,12 +4047,9 @@ pub(crate) fn ime(
             view.changed();
         }
     }
-    if handled {
-        Some(result)
-    } else {
-        // SAFETY: default handling of the window's message.
-        Some(unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
-    }
+    Some(crate::richedit::answer_ime(
+        hwnd, msg, wparam, lparam, answer,
+    ))
 }
 
 // --- Edits and events ----------------------------------------------------------
