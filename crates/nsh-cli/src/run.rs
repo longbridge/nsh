@@ -1129,16 +1129,26 @@ fn run_tui(
     result
 }
 
+/// Starts `command`, a host in a window, with a hidden console of its own
+/// instead of this terminal's. In the terminal's, its text fields lost the
+/// input method's candidate window once Rio had opened another tab (#9664).
+/// A packaged app is in no terminal's console either. Hidden rather than
+/// none: the console programs the app starts inherit it, and open no window.
+///
+/// Ctrl-C does not reach the host there: this command stops it itself, so
+/// that a stop is not taken for the host failing.
+#[cfg(windows)]
+fn own_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt as _;
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+}
+
 /// Runs `command`, a host in a window on this machine, until its window
 /// closes or the session ends; `what` names it when it fails.
 fn run_local(session: &DevSession, command: &mut Command, what: &str) -> anyhow::Result<()> {
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // Out of the console's Ctrl-C: this command stops the host itself,
-        // so that a stop is not taken for the host failing.
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
-    }
+    own_console(command);
     // Its own output is kept for when it fails.
     let (mut child, output) = ui::quiet(command)
         .with_context(|| format!("launch {}", command.get_program().to_string_lossy()))?;
@@ -3084,6 +3094,45 @@ mod tests {
             return Err(format!("the Exec key has {} arguments", arguments.len()));
         }
         Ok(arguments.into_iter().next().unwrap())
+    }
+
+    /// #9664: a host in the terminal's console loses the input method's
+    /// candidate window.
+    #[cfg(windows)]
+    #[test]
+    fn a_host_is_not_in_the_terminals_console() {
+        use std::{
+            io::{BufRead as _, BufReader},
+            process::{Command, Stdio},
+        };
+
+        use windows_sys::Win32::System::Console::GetConsoleProcessList;
+
+        // Whether the child is in this console, and how many processes are.
+        let started = |host: bool| {
+            let mut command = Command::new("cmd");
+            command.args(["/c", "echo ready& pause"]);
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+            if host {
+                super::own_console(&mut command);
+            }
+            let mut child = command.spawn().unwrap();
+            // It has its console once it runs.
+            let mut line = String::new();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            output.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "ready");
+            let mut ids = [0; 64];
+            // SAFETY: `ids` has room for the count it is passed with.
+            let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+            let _ = child.kill();
+            let _ = child.wait();
+            (ids.contains(&child.id()), count)
+        };
+        let (shared, count) = started(false);
+        // A test run without a console has none to share.
+        assert!(shared || count == 0);
+        assert!(!started(true).0);
     }
 
     /// `nsh run --sign` signs a copy of the host, once per build of it

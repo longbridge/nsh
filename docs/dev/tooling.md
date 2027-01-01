@@ -125,6 +125,9 @@ step, the details only when something fails. Every command prints through it:
   runner is a windowed program and what it writes to a console it is not attached to is lost: `ui::forward` reads both
   through a pipe and prints them line by line, in the order they were written; redirected, each through a pipe of its
   own to the stream it came from.
+- On Windows `nsh run` starts a windowed development host with a hidden console of its own (`run::own_console`), not in
+  the terminal's, and reads its output through a pipe: a host in Rio's console lost the candidate window of Microsoft
+  Pinyin once Rio opened another tab.
 - Tools run captured: `element::cargo` (every cargo build: the app's crate, the hosts, `cargo xtask android`) shows the
   crate being compiled in its spinner, counts cargo's warnings into the `✓` line and, when the build fails, returns a
   `element::failure` whose details are cargo's whole output; `element::report` prints `error <message>` and those details (the
