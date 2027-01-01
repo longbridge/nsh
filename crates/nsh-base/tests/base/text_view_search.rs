@@ -8,7 +8,7 @@
 
 use nsh_base::{
     TextView, TextViewApi, TextViewRange, text_view,
-    text_view::{Block, CustomNode, MarkdownExtension},
+    text_view::{Block, CustomNode, MarkdownExtension, MarkdownPlugin, MarkdownPlugins},
 };
 use nsh_core::{Size, prelude::*};
 use nsh_engine::EngineConfig;
@@ -60,6 +60,9 @@ fn Find() -> impl IntoElement {
         }))
         .child(button("Clear", move || ranges.set(Vec::new())))
         .child(button("New text", move || markdown.set(SECOND)))
+        .child(button("Inline code", move || {
+            markdown.set("Try `🦀pre_café_café_post` here.")
+        }))
 }
 
 fn start() -> Headless {
@@ -148,6 +151,101 @@ fn matches_past_multi_byte_text_and_emoji_show_and_the_current_one_moves() {
     assert_eq!(backgrounds(app.screen(), "🦀"), [None]);
     app.press("text:Next").unwrap();
     wait(&mut app, "café", &[Some(0.25), Some(0.55)]);
+}
+
+#[test]
+fn matches_inside_inline_code_keep_the_code_font_and_layout() {
+    let mut app = start();
+    app.press("text:Inline code").unwrap();
+    app.wait_for("text:/pre_café/").unwrap();
+    let before = app.screen().span_style("text:pre_").unwrap();
+    let bounds = app.screen().layout("id:view").unwrap().unwrap().bounds;
+    app.press("text:Find café").unwrap();
+    wait(&mut app, "café", &[Some(0.55), Some(0.25)]);
+    let hit = app
+        .screen()
+        .span_style("id:view >> text:café >> nth=0")
+        .unwrap();
+    assert_eq!(hit.font_family, before.font_family);
+    assert_eq!(hit.font_size, before.font_size);
+    assert_eq!(backgrounds(app.screen(), "pre_"), [Some(0.06)]);
+    assert_eq!(backgrounds(app.screen(), "_post"), [Some(0.06)]);
+    assert_eq!(
+        app.screen().layout("id:view").unwrap().unwrap().bounds,
+        bounds
+    );
+    app.press("text:Next").unwrap();
+    wait(&mut app, "café", &[Some(0.25), Some(0.55)]);
+    app.press("text:Clear").unwrap();
+    wait(&mut app, "café", &[Some(0.06), Some(0.06)]);
+}
+
+#[component]
+fn CodeWithMention() -> impl IntoElement {
+    struct Mentions;
+    impl MarkdownPlugin for Mentions {
+        fn name(&self) -> &str {
+            "mentions"
+        }
+
+        fn render(&self, node: &CustomNode) -> Option<AnyElement> {
+            assert_eq!(node.name, "mention");
+            None
+        }
+    }
+    provide_context(MarkdownPlugins::new().with(Mentions));
+    text_view()
+        .test_id("view")
+        .markdown("`pre_needle_post` @you")
+        .extensions(vec![MarkdownExtension::pattern("mention", "@you")])
+        .search_matches(vec![TextViewRange::new(4, 10)])
+        .render_custom(|node: &CustomNode| text(format!("Hello {}", node.text)))
+}
+
+#[test]
+fn plugins_and_render_custom_only_see_the_apps_own_nodes() {
+    let config = EngineConfig::new(nsh_testing::windowed_root::<CodeWithMention>());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:/Hello @you/").unwrap();
+    wait(&mut app, "needle", &[Some(0.25)]);
+}
+
+#[component]
+fn TablesWithMatches() -> impl IntoElement {
+    use nsh_base::text_view::{Inline, Parser, Table};
+
+    let doc = Parser::new()
+        .extensions(vec![MarkdownExtension::tag("aside", "aside")])
+        .html(concat!(
+            "<table><tr><td><code>cache_one</code></td></tr></table>",
+            "<aside><details open><summary>More</summary><blockquote>",
+            "<ol><li>First</li><li><p>Second</p>",
+            "<table><tr><td><code>cache_two</code></td></tr></table>",
+            "</li></ol></blockquote></details></aside>",
+        ));
+    let ranges = TextView::plain_text(doc.clone())
+        .match_indices("cache")
+        .map(|(at, _)| TextViewRange::new(at as u32, at as u32 + 5))
+        .collect::<Vec<_>>();
+    text_view()
+        .test_id("view")
+        .document(doc)
+        .search_matches(ranges)
+        .render_table_actions(|table: &Table| {
+            let [Inline::Code { code }] = &table.rows[0][0].content[..] else {
+                panic!("expected the original code span, got {table:?}");
+            };
+            text(format!("Export {}", code.trim_start_matches("cache_")))
+        })
+}
+
+#[test]
+fn table_actions_get_the_original_cells_even_in_nested_tables() {
+    let config = EngineConfig::new(nsh_testing::windowed_root::<TablesWithMatches>());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Export one").unwrap();
+    app.wait_for("text:Export two").unwrap();
+    wait(&mut app, "cache", &[Some(0.25), Some(0.25)]);
 }
 
 #[test]
