@@ -12,10 +12,17 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["js", "nshs"]
+# Apps' JS bundles on QuickJS.
+js = ["nsh-platform-tui/js"]
+# Apps compiled by nshs, beside QuickJS's (`--nshs`).
+nshs = ["nsh-platform-tui/nshs"]
+
 [dependencies]
 nsh-core.workspace = true
 base64.workspace = true
-nsh-platform-tui = { workspace = true, features = ["js", "run-app", "dev", "svg"] }
+nsh-platform-tui = { workspace = true, features = ["run-app", "dev", "svg"] }
 nsh-engine.workspace = true
 ratatui-core.workspace = true
 ratatui-crossterm.workspace = true

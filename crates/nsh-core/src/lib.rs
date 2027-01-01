@@ -28,6 +28,8 @@ pub mod detach_batch;
 pub mod drag;
 mod effects;
 pub mod element;
+#[doc(hidden)]
+pub mod extracted;
 pub mod fake;
 pub mod file_dialog;
 pub mod file_type;
@@ -49,6 +51,7 @@ pub mod log_file;
 pub mod main_thread;
 pub mod media_session;
 pub mod mobile;
+pub mod module_url;
 mod mount;
 pub mod navigation;
 pub mod notifications;
@@ -195,6 +198,7 @@ pub mod transition;
 #[doc(hidden)]
 pub mod url_host;
 pub mod url_scheme;
+pub mod web_body;
 pub mod web_resource;
 pub mod websocket;
 pub mod webview;

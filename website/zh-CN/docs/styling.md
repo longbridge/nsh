@@ -378,7 +378,7 @@ view().backdrop_blur(px(30.0)).backdrop_material(BackdropMaterial::Regular)
 玻璃不限于某种容器：任何视图都可以使用，窗口的侧栏可以，`Dialog`、`Sheet`、`Popover`、`HoverCard` 和菜单的面板也可以，
 通过它们的 `class` / `style` 或 `popupClass` / `popupStyle` 设置。超出窗口的弹出框在 macOS 上位于独立的面板中，
 仍然会透出窗口在它背后的内容。类名 `glass`、`glass-clear` 和 `glass-none` 设置 `glassEffect`（`"regular"`、
-`"clear"`、`"none"`）。面板背景保持透明或轻微半透明：不透明的填充画在玻璃之上，会把玻璃遮住。
+`"clear"`、`"none"`）。面板背景保持透明，颜色用 `glassTintColor` 给：填充画在玻璃之上，半透明的填充也会让玻璃变平。
 
 在材质后加上 `interactive`（`"regular interactive"`、`"clear interactive"`），玻璃会在 iOS 26、macOS 27、Android 13 及更高版本上响应按压：按住时向外扩展，高光随手指或指针移动。互动玻璃按自身形状裁剪内容，即使 `overflow` 为 `"visible"` 也如此。在 iOS 和 macOS 上，它还会接收落在上面的触摸；在 Android 上，没有按压或拖动处理的玻璃会把触摸留给外层视图，因此从列表内的玻璃头部开始拖动，列表仍会滚动。其他系统上与普通材质相同。Rust 中传入 `GlassEffect::Regular.interactive()`。
 

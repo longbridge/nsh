@@ -294,12 +294,23 @@ impl RustApp {
         } else {
             Vec::new()
         };
-        let built = ui::cargo(&mut cmd, what);
+        let dev_dylib = extra.contains(&DEV_DYLIB_FEATURE);
+        let mut output = String::new();
+        let built = if dev_dylib {
+            ui::cargo_read(&mut cmd, what, &mut output)
+        } else {
+            ui::cargo(&mut cmd, what)
+        };
         if let Some(dir) = cache_dir {
             crate::rustc_cache::trim(&dir, crate::rustc_cache::LIMIT);
         }
         if let Err(error) = built {
             put_back(&aside);
+            // Before a session waits for a fix below: the app's code may
+            // have none to make.
+            if dev_dylib && undefined_symbols(&output, package) {
+                return Err(error.context(UndefinedInDevDylib));
+            }
             // An nshm built for another nsh fails on mismatched types deep
             // in its build: say which one instead.
             if let Some(message) = workspace_stale_nsh_core(workspace, triple) {
@@ -338,6 +349,15 @@ impl RustApp {
             )
         })?;
         let path = place(root.clone());
+        // Cargo can replace the host on any build. Finish its resources
+        // before recording the binary's stamp and content hash.
+        if package == self.bin("windows-host")
+            && triple.map_or(cfg!(all(windows, target_env = "msvc")), |t| {
+                t.ends_with("-windows-msvc")
+            })
+        {
+            crate::windows::ensure_host_manifest(&path)?;
+        }
         if let Some(once) = once {
             // A cross build runs build scripts and builds proc-macros for
             // the host, in the host's profile directory.
@@ -391,6 +411,100 @@ impl RustApp {
             return self.rust_runner(platform, runner, triple);
         }
         self.host(platform, runner, triple)
+    }
+
+    /// Compiles the app of entry `entry` with nshs and the app's crates
+    /// (`nsh package --nshs`): the bytes its runner reads. `info`: what
+    /// `appInfo()` reports, as JSON (`None`: what `nsh.json` says, as a
+    /// development build).
+    pub(crate) fn nshs_package(&self, entry: &Path, info: Option<&str>) -> anyhow::Result<Vec<u8>> {
+        let (_, bytes) = self.nshs_compile(entry, info.map(std::ffi::OsStr::new))?;
+        Ok(bytes)
+    }
+
+    /// [`Self::nshs_package`] for an update over the air, with the app's
+    /// sources (`nsh_nshs::App::publish`).
+    pub(crate) fn nshs_publish(
+        &self,
+        entry: &Path,
+        info: &str,
+    ) -> anyhow::Result<(Vec<u8>, String)> {
+        let file = self.workspace.join("compile-nshs").join("app.sources");
+        let mut sources = std::ffi::OsString::from("--sources=");
+        sources.push(&file);
+        let (_, bytes) = self.nshs_compile(entry, [std::ffi::OsStr::new(info), &sources])?;
+        let text =
+            std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+        let _ = std::fs::remove_file(&file);
+        Ok((bytes, text))
+    }
+
+    /// Compiles extension `id` with entry module `entry` for apps with this
+    /// one's crates: its code (`nsh_nshs::extensions::ExtensionCode`) and the
+    /// files it was compiled from.
+    pub(crate) fn nshs_extension(
+        &self,
+        entry: &Path,
+        id: &str,
+    ) -> anyhow::Result<(Vec<u8>, Vec<PathBuf>)> {
+        let arg = std::ffi::OsString::from(format!("--extension={id}"));
+        let (said, code) = self.nshs_compile(entry, [&arg])?;
+        Ok((code, said.lines().map(PathBuf::from).collect()))
+    }
+
+    /// Compiles the app of entry `entry` as [`Self::nshs_package`] for a
+    /// development host: whether one running the build before can go on with
+    /// it, and the bytes; `None` when nothing changed since. `restart`: the
+    /// build is no update of the one before.
+    pub(crate) fn nshs_dev_build(
+        &self,
+        entry: &Path,
+        restart: bool,
+    ) -> anyhow::Result<Option<(bool, Vec<u8>)>> {
+        // What the program goes on from.
+        let state = self.workspace.join("compile-nshs").join("app.state");
+        if restart {
+            let _ = std::fs::remove_file(&state);
+        }
+        let mut arg = std::ffi::OsString::from("--hot=");
+        arg.push(&state);
+        let (said, bytes) = self.nshs_compile(entry, Some(&arg))?;
+        Ok(match said.trim() {
+            "unchanged" => None,
+            said => Some((said == "update", bytes)),
+        })
+    }
+
+    /// Runs the app's compiler (`nsh_nshs::package_main`): what it printed and
+    /// wrote.
+    fn nshs_compile(
+        &self,
+        entry: &Path,
+        args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        let program = self.build_profiled(
+            &self.workspace,
+            &self.bin("compile-nshs"),
+            None,
+            true,
+            None,
+            &[],
+            "the app's compiler with nshs",
+        )?;
+        let out = self.workspace.join("compile-nshs").join("app.nshc");
+        let output = std::process::Command::new(&program)
+            .arg(entry)
+            .arg(&out)
+            .args(args)
+            .output()
+            .with_context(|| format!("run {}", program.display()))?;
+        if !output.status.success() {
+            anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim_end());
+        }
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        let bytes = std::fs::read(&out).with_context(|| format!("read {}", out.display()))?;
+        let _ = std::fs::remove_file(&out);
+        Ok((said, bytes))
     }
 
     /// The development host `nsh test --target` runs the app in: a Rust
@@ -479,9 +593,13 @@ impl RustApp {
         };
         let what = format!("{what}{}", crate::runtime::other_triple(platform, triple));
         let profile = runner.then_some(RUNNER_PROFILE);
-        self.build_profiled(
+        let built = self.build_profiled(
             &workspace, &package, triple, release, profile, features, &what,
-        )
+        )?;
+        if runner {
+            self.note_left_out(&package, features, triple);
+        }
+        Ok(built)
     }
 
     /// A Rust app's runner for `platform` (`rust-<platform>`): a release
@@ -516,21 +634,50 @@ impl RustApp {
             if release { "" } else { " (debug)" },
             crate::runtime::other_triple(platform, triple)
         );
-        let mut features = self.rust_runner_args(platform, release);
-        if use_rust_dev_dylib(platform, release, self.shared, triple) {
-            features.push("--features".into());
-            features.push("dev-dylib".into());
+        let package = self.bin(dir);
+        let features = self.rust_runner_args(platform, release);
+        let build = |features: &[String]| {
+            let args: Vec<&str> = features.iter().map(String::as_str).collect();
+            let built = self.build_profiled(
+                &self.workspace,
+                &package,
+                triple,
+                release,
+                release.then_some(RUNNER_PROFILE),
+                &args,
+                &what,
+            )?;
+            if release {
+                self.note_left_out(&package, features, triple.or(platform.triple()));
+            }
+            Ok(built)
+        };
+        let link = StaticLink {
+            workspace: &self.workspace,
+            dir,
+            hack: &self.bin("hack"),
+            features: &features,
+        };
+        if !use_rust_dev_dylib(platform, release, self.shared, triple) || link.remembered() {
+            return build(&features);
         }
-        let features: Vec<&str> = features.iter().map(String::as_str).collect();
-        self.build_profiled(
-            &self.workspace,
-            &self.bin(dir),
-            triple,
-            release,
-            release.then_some(RUNNER_PROFILE),
-            &features,
-            &what,
-        )
+        let mut with_dylib = features.clone();
+        with_dylib.extend(["--features".into(), DEV_DYLIB_FEATURE.into()]);
+        match build(&with_dylib) {
+            Err(error) if error.is::<UndefinedInDevDylib>() => {
+                ui::debug(format!("{what}: {error}"));
+                // Undefined here too: a mistake in the app's code, which
+                // this build reports.
+                let path = build(&features)?;
+                link.remember();
+                ui::note(
+                    "linked without NSH's development library, which hides C code this app \
+                     uses: a change to the Rust code takes longer to link",
+                );
+                Ok(path)
+            }
+            built => built,
+        }
     }
 
     /// The features [`Self::rust_runner`] builds with, as cargo arguments.
@@ -551,31 +698,80 @@ impl RustApp {
     /// app's code, `nsh.json` or the features its crates turn on may each
     /// keep them. True when Cargo cannot say.
     pub(crate) fn windows_runner_links_shaders(&self) -> bool {
+        self.runner_tree(
+            &self.bin("rust-windows"),
+            &self.rust_runner_args(Platform::Windows, true),
+            Platform::Windows.triple(),
+        )
+        .is_none_or(|tree| tree_has_feature(&tree, "nsh-engine", "shader"))
+    }
+
+    /// What Cargo resolves for the runner `package` built with `args`, for
+    /// [`tree_has_feature`]. `None` when it cannot say.
+    fn runner_tree(
+        &self,
+        package: &str,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        triple: Option<&str>,
+    ) -> Option<String> {
         let mut cmd = cargo_command();
         cmd.args(["tree", "--offline", "-e", "normal", "--prefix", "none"])
-            .args(["-f", "{p}|{f}", "-p", &self.bin("rust-windows")])
-            .args(self.rust_runner_args(Platform::Windows, true))
+            .args(["-f", "{p}|{f}", "-p", package])
+            .args(args)
             .arg("--manifest-path")
             .arg(self.workspace.join("Cargo.toml"));
-        if let Some(triple) = Platform::Windows.triple() {
+        if let Some(triple) = triple {
             cmd.args(["--target", triple]);
         }
         match cmd.output() {
-            Ok(output) if output.status.success() => tree_has_feature(
-                &String::from_utf8_lossy(&output.stdout),
-                "nsh-engine",
-                "shader",
-            ),
+            Ok(output) if output.status.success() => {
+                Some(String::from_utf8_lossy(&output.stdout).into_owned())
+            }
             Ok(output) => {
                 ui::debug(format!(
-                    "cargo tree of the Windows runner failed: {}",
+                    "cargo tree of {package} failed: {}",
                     String::from_utf8_lossy(&output.stderr).trim()
                 ));
-                true
+                None
             }
             Err(e) => {
-                ui::debug(format!("cargo tree of the Windows runner did not run: {e}"));
-                true
+                ui::debug(format!("cargo tree of {package} did not run: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Says what the release runner `package`, built already (Cargo answers
+    /// offline then), goes without as `nsh.json` asks, and what a crate of the app keeps in it: Cargo builds
+    /// `nsh-base` once, with every feature any of them turns on.
+    fn note_left_out(
+        &self,
+        package: &str,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        triple: Option<&str>,
+    ) {
+        let left_out = rust_app_features().leave_out;
+        if left_out.is_empty() {
+            return;
+        }
+        let Some(tree) = self.runner_tree(package, args, triple) else {
+            ui::warn(
+                "nsh.json leaves out native features, but Cargo could not say whether a crate \
+                 of the app turns them on again (`-v` shows its error)",
+            );
+            return;
+        };
+        for feature in &left_out {
+            if tree_has_feature(&tree, "nsh-base", feature) {
+                crate::native_features::warn_kept(
+                    feature,
+                    &format!(
+                        "a crate of the app turns it on. Depend on `nsh-base` and the platform \
+                         crates with `default-features = false`, without `{feature}`"
+                    ),
+                );
+            } else {
+                crate::native_features::note_left_out(feature);
             }
         }
     }
@@ -643,7 +839,7 @@ impl RustApp {
         // named by the request (every ABI when it names none) — never
         // listed from a prebuilt lib/ directory, which a dex-only
         // prebuilt does not have.
-        for abi in Self::listed_abis(abis) {
+        for (abi_index, abi) in Self::listed_abis(abis).into_iter().enumerate() {
             let triple = match abi.as_str() {
                 "arm64-v8a" => "aarch64-linux-android",
                 "armeabi-v7a" => "armv7-linux-androideabi",
@@ -662,7 +858,11 @@ impl RustApp {
             };
             let trimmed: Vec<&str> = trimmed.iter().map(String::as_str).collect();
             let features: &[&str] = if dev && !rust {
-                &["--features", "dev"]
+                // Apps run on either VM, where nshs has the ABI.
+                match self.nsh.has_nshs() && crate::android::has_nshs(&abi) {
+                    true => &["--features", "dev,nshs"],
+                    false => &["--features", "dev"],
+                }
             } else {
                 &trimmed
             };
@@ -698,7 +898,15 @@ impl RustApp {
             // The runner profile strips, but `symbols/<abi>` below keeps the
             // symbol table for crash reports: the APK's copy is stripped here.
             cargo.env("CARGO_PROFILE_RUNNER_STRIP", "false");
+            if build.profile == Some(RUNNER_PROFILE) {
+                // Only here: a development session's link would pay for it on
+                // every edit (`templates/android_build.rs`).
+                cargo.env("NSH_FOLD_IDENTICAL_CODE", "1");
+            }
             let lib = self.build_with(cargo, &build)?;
+            if !dev && abi_index == 0 {
+                self.note_left_out(&package, features, Some(triple));
+            }
             let dir = out.join("lib").join(&abi);
             fs::create_dir_all(&dir)?;
             let dest = dir.join("libnsh.so");
@@ -2269,6 +2477,95 @@ pub(super) fn use_rust_dev_dylib_with(
         && !opt_out.is_some_and(|v| v == "0")
 }
 
+/// The generated runners' feature that links `<ws>/rust-dev-dylib`.
+const DEV_DYLIB_FEATURE: &str = "dev-dylib";
+
+/// Context of a failed build with [`DEV_DYLIB_FEATURE`]: the runner's link
+/// left symbols undefined ([`undefined_symbols`]).
+///
+/// A crate the dylib contains is not linked into the runner again, nor is the
+/// C library it bundles, and a dylib exports only Rust symbols. An app's crate
+/// that inlined a generic function of the first (`zstd`'s decoder) then calls
+/// C code nothing gives it. Linked without the dylib, it finds it.
+#[derive(Debug)]
+pub(super) struct UndefinedInDevDylib;
+
+impl std::fmt::Display for UndefinedInDevDylib {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("undefined symbols when linked with NSH's development library")
+    }
+}
+
+/// Whether Cargo's `output` says that linking the program of `package` failed
+/// on undefined symbols, in the words of any linker (`Undefined symbols for
+/// architecture`, `undefined reference to`, `undefined symbol: `).
+pub(super) fn undefined_symbols(output: &str, package: &str) -> bool {
+    let output = ui::strip_ansi(output);
+    let words = output.to_lowercase();
+    output.contains(&format!("could not compile `{package}` (bin"))
+        && output.contains("error: linking with ")
+        && (words.contains("undefined symbol") || words.contains("undefined reference to"))
+}
+
+/// An app's runner that links only without `rust-dev-dylib`
+/// ([`UndefinedInDevDylib`]), remembered in `<ws>/.built` so that later builds
+/// do not try the dylib first. It holds for the crates and features it was
+/// found with: any other may link with the dylib again.
+pub(super) struct StaticLink<'a> {
+    pub(super) workspace: &'a Path,
+    /// The runner's directory in the workspace (`rust-macos`).
+    pub(super) dir: &'a str,
+    /// The package of the workspace hack, which the runner does not use.
+    pub(super) hack: &'a str,
+    /// The cargo arguments naming its features.
+    pub(super) features: &'a [String],
+}
+
+impl StaticLink<'_> {
+    fn record(&self) -> PathBuf {
+        let name = format!("{}-static-link", self.dir);
+        self.workspace.join(".built").join(name)
+    }
+
+    /// A digest of what decides which crates the runner and the dylib share.
+    fn crates(&self) -> Option<String> {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        let lock = fs::read_to_string(self.workspace.join("Cargo.lock")).ok()?;
+        for entry in lock_without_hack(&lock, self.hack) {
+            hash.update(entry);
+        }
+        for file in [
+            Path::new("rust-dev-dylib/Cargo.toml"),
+            &Path::new(self.dir).join("Cargo.toml"),
+        ] {
+            hash.update(fs::read(self.workspace.join(file)).ok()?);
+            hash.update(b"\0");
+        }
+        for feature in self.features {
+            hash.update(feature.as_bytes());
+            hash.update(b"\0");
+        }
+        Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Whether this runner was [remembered](Self::remember) with the crates
+    /// it has now.
+    pub(super) fn remembered(&self) -> bool {
+        // Most apps have no record: nothing is hashed for them.
+        fs::read_to_string(self.record()).is_ok_and(|kept| Some(kept) == self.crates())
+    }
+
+    pub(super) fn remember(&self) {
+        // Not written, the next build only tries the dylib again.
+        if let Some(crates) = self.crates()
+            && fs::create_dir_all(self.workspace.join(".built")).is_ok()
+        {
+            let _ = write(&self.record(), &crates);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionBuildKey {
     workspace: PathBuf,
@@ -2323,7 +2620,9 @@ fn cargo_has_shared_deps_cache(program: &std::ffi::OsStr) -> bool {
 /// caching; set `NSH_RUSTC_CACHE=1` to force-enable). Returns the cache's
 /// directory where it did.
 pub(super) fn apply_rustc_cache(cmd: &mut Command) -> Option<PathBuf> {
-    if env::var_os("RUSTC_WRAPPER").is_some()
+    // The unit test harness replaces main(), including its rustc wrapper dispatch.
+    if cfg!(test)
+        || env::var_os("RUSTC_WRAPPER").is_some()
         || env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "0")
     {
         return None;
@@ -2405,16 +2704,17 @@ pub(super) fn fast_linker_config_linux(
             }
         }
     }
-    if let Some(lld) = bundled_lld.filter(|p| p.is_file()) {
-        let escaped = lld
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        return Some(format!(
-            "target.{host}.rustflags=[\"-C\", \"link-arg=-fuse-ld={escaped}\"]"
-        ));
-    }
-    None
+    // GCC takes only a linker's name in `-fuse-ld` (clang takes a path, too), so
+    // `-B` adds the directory to where both look for it. A rustc that brings its
+    // own `ld.lld` names that directory first, and its linker runs.
+    let dir = bundled_lld.filter(|p| p.is_file())?.parent()?;
+    let dir = dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    Some(format!(
+        "target.{host}.rustflags=[\"-C\", \"link-arg=-B{dir}\", \"-C\", \"link-arg=-fuse-ld=lld\"]"
+    ))
 }
 
 /// Selects `lld-link.exe` on Windows when present on `PATH`.
@@ -2550,6 +2850,26 @@ pub(super) fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'s
 pub(super) const DEV_OPTIMIZED_CRATES: &[&str] =
     &["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"];
 
+/// The same where the hosts have nshs ([`Nsh::has_nshs`]): it compiles an
+/// app from its TypeScript, which takes minutes with an unoptimized compiler.
+/// nsh's own `Cargo.toml` optimizes the same ones (a test checks).
+pub(super) const NSHS_OPTIMIZED_CRATES: &[&str] = &[
+    "nshs",
+    "cranelift-codegen",
+    "cranelift-frontend",
+    "cranelift-entity",
+    "cranelift-bforest",
+    "cranelift-bitset",
+    "cranelift-control",
+    "cranelift-module",
+    "cranelift-jit",
+    "regalloc2",
+    "oxc_parser",
+    "oxc_ast",
+    "oxc_allocator",
+    "oxc_syntax",
+];
+
 /// The profile the generated workspace builds release runners with
 /// (`nsh package`): `release` with fat LTO over one codegen unit and no
 /// symbol table.
@@ -2592,8 +2912,7 @@ pub(super) fn android_lib_profile(dev: bool, development: bool) -> Option<&'stat
 }
 /// The crates whose code runs on loads and one-off events, not every
 /// frame (highlighting a code block, drawing an SVG, decoding an image,
-/// checking a signature, a TLS handshake, parsing HTML, translating a
-/// shader), which nsh's `Cargo.toml` builds for size in its own release
+/// a TLS handshake, parsing HTML, translating a shader), which nsh's `Cargo.toml` builds for size in its own release
 /// runners: an app's own runner ([`RUNNER_PROFILE`]) builds them the
 /// same, or it is larger than the prebuilt one for no speed (#3831).
 pub(super) const SIZE_OPTIMIZED_CRATES: &[&str] = &[
@@ -2623,8 +2942,6 @@ pub(super) const SIZE_OPTIMIZED_CRATES: &[&str] = &[
     "imagesize",
     "wuff",
     "brotli-decompressor",
-    "ed25519-dalek",
-    "curve25519-dalek",
     "sha2",
     "rustls",
     "ring",

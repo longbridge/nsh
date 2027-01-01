@@ -74,6 +74,9 @@ pub struct Notification {
     pub id: String,
     /// Its title.
     pub title: String,
+    /// The line between its title and its text, `""` for none. See
+    /// [`Self::subtitle`].
+    pub subtitle: String,
     /// Its text, `""` for none.
     pub body: String,
     /// Shows it without a sound or vibration, as the web's `silent` does.
@@ -143,11 +146,31 @@ impl Notification {
         Self {
             id: id.into(),
             title: title.into(),
+            subtitle: String::new(),
             body: body.into(),
             silent: false,
             sound: None,
             icon: None,
             actions: Vec::new(),
+        }
+    }
+
+    /// Puts `subtitle` between the title and the text, such as a message's
+    /// subject. macOS and iOS have a place for it, and on Windows it is a line
+    /// of its own. Elsewhere it is the first line of the text, in bold up to
+    /// Android 14 and on a Linux desktop that reads markup.
+    pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = subtitle.into();
+        self
+    }
+
+    /// What it says under its title: [`Self::subtitle`] on a line of its own,
+    /// then [`Self::body`]. For a platform without a place for the subtitle.
+    #[doc(hidden)]
+    pub fn text(&self) -> String {
+        match (&*self.subtitle, &*self.body) {
+            (text, "") | ("", text) => text.to_owned(),
+            (subtitle, body) => format!("{subtitle}\n{body}"),
         }
     }
 
@@ -260,8 +283,8 @@ pub enum NotificationCommand {
     Show {
         /// The request.
         id: u32,
-        /// What to show.
-        notification: Notification,
+        /// What to show, boxed: every op is as large as the largest one.
+        notification: Box<Notification>,
     },
     /// Remove the notification called this, shown or waiting to show.
     Close(String),
@@ -347,6 +370,14 @@ impl WaitingIcons {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_subtitle_is_the_first_line_of_the_text() {
+        let text = |subtitle, body| Notification::new("a", "T", body).subtitle(subtitle).text();
+        assert_eq!(text("S", "B"), "S\nB");
+        assert_eq!(text("S", ""), "S");
+        assert_eq!(text("", "B"), "B");
+    }
 
     #[test]
     fn an_icon_is_an_image_source() {

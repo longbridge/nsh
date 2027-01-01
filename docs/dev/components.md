@@ -224,8 +224,23 @@ design and its reasons: `reactive-components.md`.
     sends nothing) and `JsEvent::Unrender` once none of a (prop, key) is placed any more (its region left, the view
     went, another key took its place). The JS face (`$render` / `$unrender`, the host's native-event handler) calls
     the app's function in a root of its own under the component's owner (so context reaches it), inserts what it
-    returns into a holder view (`componentRender`: the prop, U+001F, the key) and the holder into the host, replacing
-    the key's previous one; the core places the holder as the only child of the key's placeholder (the last one placed
+    returns into a holder view (`componentRender`: the prop, U+001F, the key) and, on first render, inserts the holder
+    into the host; this applies to every `Option<Renderer<T>>` render prop (`$render`), not only `DataTable`. Render #1
+    stays untracked for zero first-mount overhead; a holder whose only child is a raw text node writes a new string,
+    number or `BigInt` return value directly in place (`dom::lone_text`, `dom::update_lone_text`) without detaching the
+    node or running a slot pass; slots whose previous render consisted of `1..=64` plain views alone
+    (`dom::MAX_SLOT_NODES`) arm prop tracking on Render #2 and recycle unreferenced stateless plain views (`View`,
+    `Text`), raw text nodes and intact static templates in place from Render #3 onward (`dom::RecyclePool`, persistent
+    O(1) queues), while slots with non-plain views (event/touch handlers, `hover:` / `group` / `peer` / `transition-*`
+    classes, transitions, `focusable`, `ref`, `Image`, `Input`, `importantForAccessibility` / accessibility relations,
+    Rust-kept callbacks, component nodes, externally retained JS nodes) or `> 64` nodes disarm onto the untracked path
+    with zero tracking overhead. An element the function gives again (the app keeps its elements) stays in the holder
+    (`dom::replace_children`). Detached children defer `touch::terminate` until after the new content is mounted, and
+    throws from either the render function or `onResponderTerminate` route through `ErrorBoundary`. `recycle_flags: u8`
+    packs into existing `NodeData` padding with side-table `recycle_meta` so `NodeData` keeps its size for every view.
+    If an adopted node gains a disqualifying prop mid-render, `disqualify_node` swaps it to a fresh `NodeId`, replays
+    skipped props, and disarms the slot. The core places the
+    holder as the only child of the key's placeholder (the last one placed
     when a view places a key twice; a list shows each row in one cell at most, so a row's key is placed once;
     none placed: it waits out of the tree for the `Unrender`). Until its holder
     arrives a placeholder is empty, so a list cell holding one is not measured (`Core::cells_awaiting_renders`): its
@@ -295,7 +310,11 @@ design and its reasons: `reactive-components.md`.
   the freed slot's id, and
   what is made from then on goes at once: signals and memos are disposed (using them panics, as with any disposed
   signal), effects never run, cleanups run at once (a task spawned there is cancelled), animated values and refs do
-  nothing. An owner put back after a nested run that was disposed meanwhile is `DISPOSED` too
+  nothing. A computation let go while it runs stops at its next read of what went, unwinding unseen; the web, whose
+  panics abort, cannot stop a run in Rust: there it goes on to its end, side effects included. What goes from then on
+  (what it still makes, too) stays readable until the round ends, or the next one if the run began outside any; what went
+  before does not, and `use_context` finds nothing, as under any disposed owner (`reactive::finishes_runs`).
+  An owner put back after a nested run that was disposed meanwhile is `DISPOSED` too
   (`Graph::enter_owner` / `leave_owner` keep its generation).
 - **What comes and goes is a region** (`element/flow.rs`): `when(cond, || el).otherwise(|| el)` (TSX `<If when={..} else={..}>`) makes a branch when the condition flips to it and drops the other; `dynamic(move || ..)` (an element, an `Option`, a `Vec` or an array) is made
   again whenever what it read changes (a component in it is a new one: it runs once per element made, as in TSX);
@@ -859,7 +878,7 @@ region goes in the host view. Besides the component's own props, JS sets a view'
 (`nsh_core::element::HOST_PROPS`, declared as `ComponentHostProps`): classes, styles, `testID`, its
 accessibility, `tooltip`, `focusable`,
 `onLayout`, the desktop file drops (`onFileDragEnter`, `onFileDragOver`, `onFileDragLeave`, `onFileDrop`), the mouse over it
-(`onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseUp`), `onContextMenu`, the keyboard focus coming in and
+(`onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseDown`, `onMouseUp`), `onContextMenu`, the keyboard focus coming in and
 leaving (`onFocusIn`, `onFocusOut`) and the actions assistive
 technologies perform (`onAccessibilityAction`), so a component is a drop
 destination, and hears the mouse, only where the app listens. A component's own prop or event of one of these names
@@ -1314,7 +1333,9 @@ goes back to the trigger as it closes, not once it is gone (`PopupPresence::focu
 desktop menu's; a dropdown's `Presence::back`, a combobox's to its input), unless the choice that closed it moved the
 focus out of the popup in the same turn (`ElementRef::focus_back` yields to a `focus()` outside the popup, or to an
 input made there with `autoFocus`, in its commit, so an item or an `onChange` that focuses the next field keeps it there), and a menu's items neither move the focus nor choose while their level is closed, so a key pressed
-during the exit is the trigger's (Return opens it again, taking it back). Without a look for a state, or while the user asks for less
+during the exit is the trigger's (Return opens it again, taking it back). A key that opens a menu again focuses one of the
+items still there; JS then makes the items anew if what they read changed, and the menu asks once more among the new ones
+(`Items::ask_again`). Without a look for a state, or while the user asks for less
 motion, it skips that state: a popup with no ending look is gone in the turn that closed it, and nothing more is sent
 for one with no looks. The state's classes are important (`!`) over the part's `class` and `style`, as a toast's; its
 style comes after the part's (`Style::then`), applied with `Element::state_inline_style`, which follows the typed

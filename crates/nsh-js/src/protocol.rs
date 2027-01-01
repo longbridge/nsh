@@ -625,12 +625,17 @@ pub(crate) fn decode_prop<'js>(
     // follows Apple's conventions, which this runtime knows from its
     // environment even though it decodes outside the engine's ambient one.
     let decoded = if name == "captureKeys" {
-        let ctx = input.value.ctx();
-        let raw = ctx.as_raw().as_ptr();
-        // SAFETY: the app's state, for this call into JS.
-        let os = unsafe { &(*crate::state::state(raw)).dom }.os();
-        let apple = nsh_core::keymap::apple_keys(os, crate::env::current(raw).apple_keyboard);
-        Some(nsh_core::js::host::decode_capture_keys(&input, &mut cx, apple).map(Prop::KeyCapture))
+        let keys = if input.value.is_undefined() {
+            None
+        } else {
+            let ctx = input.value.ctx();
+            let raw = ctx.as_raw().as_ptr();
+            // SAFETY: the app's state, for this call into JS.
+            let os = unsafe { &(*crate::state::state(raw)).dom }.os();
+            let apple = nsh_core::keymap::apple_keys(os, crate::env::apple_keyboard(raw));
+            nsh_core::js::host::decode_capture_keys(&input, &mut cx, apple)
+        };
+        Some(keys.map(Prop::KeyCapture))
     } else {
         <Prop as HostProps>::decode(name, &input, &mut cx)
     };

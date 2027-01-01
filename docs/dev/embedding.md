@@ -91,7 +91,8 @@
   The merge reads each such file once, including on cache hits, so Java records keep their shared support class.
 - Android's `libnsh.so` uses 16 KB ELF LOAD alignment and a 16 KB-aligned RELRO end, and packs its dynamic relocations
   (`--pack-dyn-relocs=android`, which every supported API level loads), set by `nsh-platform-android/build.rs` and
-  the generated Android runtimes' build scripts. `cargo xtask android` checks every linked library's LOAD alignment
+  the generated Android runtimes' build scripts. `nsh package` also sets `NSH_FOLD_IDENTICAL_CODE` for the library it
+  builds with Cargo, which links it with `--icf=all -O2`. `cargo xtask android` checks every linked library's LOAD alignment
   and packed relocation table with the NDK's `llvm-objdump` before copying it into the runtime; `cargo xtask dist` and
   `cargo xtask android-embed` use the same checked libraries for the APK runtimes and AARs. `android-embed` writes only
   `dist/nsh/embed/android/{nsh,nsh-dev}.aar` (`--no-dev` leaves out `nsh-dev.aar`; `--abi` repeats to build fewer than
@@ -619,7 +620,7 @@ NSH draws (`src/layers.rs`).
   one from `http_store::shared_session`. In a host's process that cache is
   the host's and stays as it is, so a redirect an embedded Rust root gets with credentials may be in its files. NSH's
   own image cache follows the server's caching headers alone. Hosts that want one
-  login pass a token over `nsh/host`.
+  login pass a token over `host`.
 - **Caches.** An app's caches (the images it downloads, `nsh_core::image::DiskCache`, and the above) live in
   `<root>/<app id>/<kind>`, which the engine opens from `EngineConfig::cache` (`nsh_engine::CacheOptions`: a
   `CacheLocation` (`System`, `Dir`, `Off`) and a `CachePolicy` per kind (`Default`, `MaxSize(ByteSize)`, `Off`),

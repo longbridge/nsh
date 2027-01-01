@@ -13,7 +13,7 @@ use nsh_dev::{
     DevClient, DevEvent, HostInfo,
     protocol::{BundleFormat, HostPlatform, shown_url},
 };
-use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
+use nsh_engine::{App, BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, HotUpdate, Limits, Policy};
 use ratatui_core::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
@@ -86,6 +86,7 @@ impl DevSession {
         let mut host = HostInfo::new(HostPlatform::Tui);
         host.device = format!("Terminal ({})", std::env::consts::OS);
         host.bytecode_version = BYTECODE_VERSION.to_owned();
+        host.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
         host.ui_sets = options
             .ui_sets
             .iter()
@@ -146,7 +147,9 @@ impl DevSession {
                     let mut bundle = match format {
                         // SAFETY: the connected developer's server compiled this for the
                         // bytecode version negotiated by DevClient's handshake.
-                        BundleFormat::Bytecode => unsafe { Bundle::bytecode(bytes) },
+                        BundleFormat::Bytecode => {
+                            unsafe { Bundle::compiled(bytes) }.map_err(|e| e.to_string())?
+                        }
                         BundleFormat::Source => {
                             Bundle::source(String::from_utf8(bytes).map_err(|e| e.to_string())?)
                         }

@@ -33,6 +33,7 @@ mod native_features;
 mod nsh_lock;
 mod nshm;
 mod nshm_api;
+mod nshs;
 mod output_dir;
 mod package;
 mod platforms;
@@ -191,6 +192,9 @@ enum Command {
         /// (`Screen.js`, ...), loaded on demand: how web apps are published.
         #[arg(long)]
         split: bool,
+        /// Experimental: check the app's TypeScript with nshs first.
+        #[arg(long)]
+        nshs: bool,
     },
     /// Run an app's tests headless: its test files (`*.test.tsx`,
     /// `*.test.ts`, importing `nsh/test`), each test opening the app on an
@@ -206,6 +210,9 @@ enum Command {
         /// The entry of the app `paths` are part of (set from them).
         #[arg(skip)]
         entry: PathBuf,
+        /// Experimental: run the tests on nshs in place of QuickJS.
+        #[arg(long)]
+        nshs: bool,
         /// Run only the tests whose name contains this substring
         /// (repeatable; multiple filters match any; `cargo test`'s too).
         #[arg(long, value_name = "PATTERN")]
@@ -426,6 +433,9 @@ enum Command {
         /// a host whose address cannot carry the token.
         #[arg(long)]
         without_token: bool,
+        /// Experimental: run the app on nshs in place of QuickJS.
+        #[arg(long)]
+        nshs: bool,
     },
     /// Package an installable app from the prebuilt runtime (no Rust
     /// needed). Metadata comes from `nsh.json` next to the entry, overridden
@@ -508,8 +518,9 @@ enum Command {
         /// window shows (behind the active app's), the keyboard stays with
         /// the app in use, and input sent to its windows still reaches it
         /// (TSX entries). With `--target ios`: the simulator's window does
-        /// not come to the front.
-        #[arg(long)]
+        /// not come to the front. Logs print as without it.
+        // `--background` is the name released versions gave it.
+        #[arg(long = "silent", alias = "background")]
         background: bool,
         /// Nothing of the app shows on this machine's screen: it runs as
         /// `nsh test --target <platform> --headless` runs its apps, for an
@@ -552,6 +563,10 @@ enum Command {
         /// a host whose address cannot carry the token.
         #[arg(long)]
         without_token: bool,
+        /// Experimental: run the app on nshs in place of QuickJS (with
+        /// `--target web`, only check it with nshs).
+        #[arg(long)]
+        nshs: bool,
     },
     /// Create a signing key: `<name>.secret` (keep it offline for a root)
     /// and `<name>.pub` (what apps trust, for a root).
@@ -788,6 +803,9 @@ enum Command {
         /// imports of the extension, and it gives `--host` and `--api`.
         #[arg(long, requires = "extension", value_name = "DIR")]
         app: Option<PathBuf>,
+        /// Experimental: publish for an app packaged with `--nshs`.
+        #[arg(long)]
+        nshs: bool,
     },
     /// Map the positions in a reported error stack (`bundle.js:LINE:COL`)
     /// to the app's sources, with a package's source map.
@@ -936,6 +954,10 @@ struct PackageArgs {
     /// What to build for.
     #[arg(long, value_enum)]
     target: package::PackageTarget,
+    /// Experimental: run the packaged app on nshs in place of QuickJS (with
+    /// `--target web`, only check it with nshs).
+    #[arg(long)]
+    nshs: bool,
     /// Output directory (default: `.nsh/out`).
     #[arg(short, long)]
     out: Option<PathBuf>,
@@ -1058,7 +1080,8 @@ enum CompatAction {
         #[arg(long, value_delimiter = ',')]
         features: Option<Vec<String>>,
         /// What to compare with: a published version (default: the
-        /// highest at or below the crate's), or the directory of a crate.
+        /// highest at or below the crate's), or the directory of a crate
+        /// at or below the version being checked.
         #[arg(long, value_name = "VERSION|PATH")]
         baseline: Option<String>,
         /// `json`: print the result as one JSON document on stdout, with
@@ -1368,6 +1391,16 @@ fn acquire_port(
     }
 }
 
+/// Whether the app of entry `entry` runs on nshs where `--nshs` says `nshs`:
+/// an app of Rust only (`nsh.json` `"root"`) has no code for it.
+fn on_nshs(entry: &std::path::Path, nshs: bool) -> bool {
+    if nshs && rust_app::is_root(entry) {
+        ui::warn("--nshs has no effect: the app is written in Rust only");
+        return false;
+    }
+    nshs
+}
+
 /// Refuses `--limits` for an app of Rust only: they are its JS VM's, and it
 /// runs no JS.
 fn no_limits_for_rust(
@@ -1596,6 +1629,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
             version: args.version.clone(),
             build: args.build,
         });
+        rust_app::set_rust_app_features(package::read_config(&args.entry)?.features);
     }
     // The target whose hosts or runtime the command builds: an nshm the
     // app lists for other targets only (`"targets"`) is not linked. A
@@ -1773,7 +1807,12 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             out,
             release,
             split,
+            nshs,
         } => {
+            if nshs {
+                nshs::check_builds();
+                nshs::announce();
+            }
             check::advise(&entry);
             let out = output_dir::of(out, Path::new(""))?;
             build::build(&entry, &out, release, split)
@@ -1787,6 +1826,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         Command::Test {
             paths,
             entry,
+            nshs,
             filter,
             only_failed,
             bail,
@@ -1811,6 +1851,16 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             attach,
         } => {
             ios_device::set_signing(sign, profile);
+            if nshs {
+                nshs::run_tests();
+                match target {
+                    // The browser runs the app: nshs checks it.
+                    Some(run::Target::Web) => nshs::check_builds(),
+                    Some(_) => nshs::package_apps(),
+                    None => {}
+                }
+                nshs::announce();
+            }
             return test::test(
                 &paths,
                 &entry,
@@ -1847,8 +1897,17 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             server_only,
             auto_reload,
             without_token,
+            nshs,
         } => {
             no_limits_for_rust(&entry, limits)?;
+            if on_nshs(&entry, nshs) {
+                if target == run::Target::Web && !server_only {
+                    nshs::check_builds();
+                } else {
+                    nshs::package_apps();
+                }
+                nshs::announce();
+            }
             dev::set_auto_reload(auto_reload);
             dev::set_without_token(without_token);
             let listen = dev_listen(port, target, server_only, host);
@@ -1879,6 +1938,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             let PackageArgs {
                 entry,
                 target,
+                nshs,
                 out,
                 name,
                 id,
@@ -1899,6 +1959,13 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 asset_url,
                 shared_runtime,
             } = *args;
+            if on_nshs(&entry, nshs) {
+                match target {
+                    package::PackageTarget::Web => nshs::check_builds(),
+                    _ => nshs::package_apps(),
+                }
+                nshs::announce();
+            }
             check::advise(&entry);
             let out = output_dir::of(out, Path::new(""))?;
             let mut config = package::read_config(&entry)?;
@@ -1930,7 +1997,16 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 asset_url: asset_url.as_deref(),
                 shared_runtime,
                 development: false,
-            })
+            })?;
+            // A web page loads them only when it needs them; a terminal's
+            // runner is no release runner.
+            if !matches!(
+                target,
+                package::PackageTarget::Web | package::PackageTarget::Tui
+            ) {
+                rust_app::rust_app_features().warn_unsettled();
+            }
+            Ok(())
         }
         Command::Run {
             app_args,
@@ -1953,13 +2029,24 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             extensions,
             auto_reload,
             without_token,
+            nshs,
         } => {
             no_limits_for_rust(&entry, limits)?;
+            let nshs = on_nshs(&entry, nshs);
             if target == run::Target::Ios {
                 ios_device::set_signing(sign.clone(), profile);
             }
             dev::set_auto_reload(auto_reload);
             dev::set_without_token(without_token);
+            if nshs {
+                if target == run::Target::Web {
+                    nshs::check_builds();
+                } else {
+                    // Its hosts take the app compiled, from the dev server.
+                    nshs::package_apps();
+                }
+                nshs::announce();
+            }
             extension::set_dev_entries(
                 extensions
                     .iter()
@@ -2078,7 +2165,12 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             host,
             api,
             app,
+            nshs,
         } => {
+            if on_nshs(&entry, nshs) {
+                nshs::package_apps();
+                nshs::announce();
+            }
             let mut config = package::read_config(&entry)?;
             config.id = id.or(config.id);
             config.version = version.or(config.version);
@@ -2207,6 +2299,24 @@ mod command_tests {
             "--auto-reload",
             "--server-only"
         ]));
+    }
+
+    /// `--background`, the name released versions gave `--silent`, still
+    /// works, and only the new one is in the help.
+    #[test]
+    fn run_takes_silent_by_both_names() {
+        let silent = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Run { background, .. } => background,
+            _ => panic!("not a run"),
+        };
+        assert!(!silent(&["nsh", "run"]));
+        assert!(silent(&["nsh", "run", "--silent"]));
+        assert!(silent(&["nsh", "run", "--background"]));
+
+        let help = Cli::try_parse_from(["nsh", "run", "--help"]).err().unwrap();
+        let help = help.to_string();
+        assert!(help.contains("--silent"));
+        assert!(!help.contains("--background"));
     }
 
     #[test]

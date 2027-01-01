@@ -64,7 +64,7 @@ A web view takes the props of a [view](./view.md) (it has no children) plus:
 | `injectedJavaScript` | `.injected_java_script(..)` | `string` | | Runs after each page loads. |
 | `injectedJavaScriptBeforeContentLoaded` | `.injected_java_script_before_content(..)` | `string` | | Runs before each page's own scripts. |
 | `userAgent` | `.user_agent(..)` | `string` | | The browser's user agent string. |
-| `javaScriptEnabled` | `.java_script_enabled(..)` | `boolean` | `true` | Pages run scripts. Off, a page's own scripts do not run; the app's (`injectedJavaScript`, `injectJavaScript`) still do on iOS, macOS and Linux, and do not on Android and the web; Windows has not been checked ([running only the app's scripts](../docs/web-view-and-video.md#running-only-the-apps-scripts)). |
+| `javaScriptEnabled` | `.java_script_enabled(..)` | `boolean` | `true` | Pages run scripts. Off, a page's own scripts do not run; the app's (`injectedJavaScript`, `injectJavaScript`) still do on iOS, macOS, Linux and Windows, and do not on Android and the web ([running only the app's scripts](../docs/web-view-and-video.md#running-only-the-apps-scripts)). |
 | `scrollable` | `.scrollable(..)` | `boolean` | `true` | The user can scroll the page. Off, the page still receives its touches, so its own drag handlers (sliders, sortable lists) work, and its scripts still scroll it. Inside a `Scroll`, a drag the page does not use (for its own scroll areas, or claimed with `preventDefault` or `touch-action: none`) scrolls the `Scroll`, as on iOS. |
 | `incognito` | `.incognito(bool)` | `boolean` | `false` | The pages' website data (cookies, storage, the cache) lives only as long as the web view, apart from the app's; on Windows the incognito web views open at the same time share theirs; on Android cookies and storage stay the app's, and the web view only loads without the HTTP cache and saves no form data ([website data](../docs/web-view-and-video.md#website-data)). Read when the web view is made. |
 | `zoomable` | `.zoomable(bool)` | `boolean` | `false` | The person can pinch to zoom the page, also past its viewport's scale limits: built-in zoom without on-screen buttons on Android, the viewport's limits ignored on iOS, magnification on macOS. Off keeps each platform's own behavior (Android and macOS do not zoom, iOS zooms as far as the viewport allows, Windows zooms). Read when the web view is made. |
@@ -83,7 +83,7 @@ A web view takes the props of a [view](./view.md) (it has no children) plus:
 |---|---|---|---|
 | `onLoadStart` | `.on_load_start` | `WebViewNavigation` | A page started loading. |
 | `onLoad` | `.on_load` | `WebViewNavigation` | A page finished loading. |
-| `onError` | `.on_error` | `{ message, code? }` (`&str`, the message) | Loading failed; `code` is `"ERR_ACCESS_DENIED"` for a page, `html` or `baseUrl` the app's capabilities do not grant, `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` where the platform shows no web view (Rust: also `.on_unavailable`, the message), and `"ERR_NSH_WEBVIEW_TERMINATED"` when the page's process ended, until `reload()`, `load()` or a new source (Rust: also `.on_process_terminated`). |
+| `onError` | `.on_error` | `{ message, code?, url? }` (`&str`, the message) | Loading failed; `code` is `"ERR_ACCESS_DENIED"` for a page, `html` or `baseUrl` the app's capabilities do not grant, `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` where the platform shows no web view (Rust: also `.on_unavailable`, the message), and `"ERR_NSH_WEBVIEW_TERMINATED"` when the page's process ended, until `reload()`, `load()` or a new source (Rust: also `.on_process_terminated`). `url` is the address of a navigation that was refused; on Android also of a page that failed to load, without a `code`. |
 | `onNavigationStateChange` | `.on_navigation_state_change` | `WebViewNavigation` | The URL, title, loading state or history changed. |
 | `onMessage` | `.on_message` | `{ data: string }` (`&str`) | The page called `window.nsh.postMessage(data)`; [its frames cannot](../docs/web-view-and-video.md#messaging-between-the-page-and-the-app). |
 | `onDownload` | `.on_download` | `WebViewDownload` (`WebDownload`) | A download started, finished, failed, or was cancelled. |
@@ -95,7 +95,7 @@ A web view takes the props of a [view](./view.md) (it has no children) plus:
 platform has no web engine or the app's capabilities do not grant `webview` ([When there is no web
 engine](../docs/web-view-and-video.md#when-there-is-no-web-engine)).
 
-Native download decisions and app-data destinations are available on iOS, macOS, Linux and Windows.
+Native download decisions and app-data destinations are available on iOS, Android, macOS, Linux and Windows.
 
 `WebViewDownload` is `{ state, id, url, filename, path, bytes?, message?, source, code?, reason? }`.
 Its `state` is `"started"`, `"finished"`, `"failed"` or `"cancelled"`.
@@ -105,8 +105,11 @@ Its `state` is `"started"`, `"finished"`, `"failed"` or `"cancelled"`.
 Removing both download listeners cancels in-flight downloads with `reason: "noListener"`; the WebView stays mounted.
 
 `source` describes the available data: `"transfer"` for a live browser download, `"request"` for a request owned by
-NSH, or `"none"` when the browser reported the download after releasing its response. `"page"` is reserved for
-page-provided data. The event's source describes the transfer, not a promise that every engine produces each kind.
+NSH, `"page"` for a file only the page has, which NSH reads from it (a `blob:` URL on Android), or `"none"` when the
+browser reported the download after releasing its response. On Android, a `blob:` URL made in a frame or a worker, or
+before anything listened to downloads, is `"none"`, as is every one before Android 9 or with an old WebView; a page
+that navigates away before its file is read fails the download. The event's source describes the transfer, not a
+promise that every engine produces each kind.
 
 With an `onDownload` listener, owned downloads are saved in the app's data directory as
 `downloads/<id>/<filename>`, where `path` points, and the app reads them with `fs/promises`. The app manages its
@@ -232,7 +235,8 @@ When the app declares [capabilities](../docs/sandbox-and-capabilities.md) in `ns
 navigates to the hosts listed under `webview`. A `src` on another host, or `html` in an app without `webview`, shows an
 empty view; a `baseUrl` on another host is dropped, and the HTML loads without it; a top-level navigation to another
 host (a link the user taps) is cancelled natively. Each reports
-`onError` with `code` `"ERR_ACCESS_DENIED"`.
+`onError` with `code` `"ERR_ACCESS_DENIED"`. A cancelled navigation also reports its whole `url`; the app's log names
+only the host, as a link may carry a one-time token.
 
 A page's own `blob:` URL (`URL.createObjectURL`, a `<a download>` link) counts as the origin it embeds: it shows
 and downloads when that origin is granted, while an opaque `blob:null/…` is refused.
@@ -257,6 +261,13 @@ download of the page's own content (`data:` and `blob:` URLs) comes from no host
   last web view closes, the next one is made ahead, so a page opened soon after shows sooner. It keeps WebKit's
   processes and their memory, and goes after 10 seconds without a new page, when the app goes to the background or
   when memory runs low.
+- On iOS and macOS a page's `alert()`, `confirm()` and `prompt()` show as the system's alert (on macOS a sheet of the
+  window), with the system's own button labels, titled with the origin of the page that asks (the app's own HTML without
+  a web `baseUrl` has none). One still open when the page is left, reloaded or its web view removed closes, and the page
+  reads it as cancelled. So it reads, without one showing, for a frame without an origin (a sandboxed `data:` one) and
+  for a web view that the app removed (its removal may still animate), that is in no window or, on macOS, whose window
+  is hidden or minimized. After ten in a row, with less than a second between an answer and the next one, a page's
+  dialogs are cancelled too until it pauses or the app loads something. A long message is cut.
 - On macOS `onDownload` saves downloads with WebKit's `WKDownload`.
 - On Android the page's `postMessage` calls arrive on a background thread and are forwarded to the app in order.
 - On Android the page's `prefers-color-scheme` is the appearance the app shows: the system's, or the one

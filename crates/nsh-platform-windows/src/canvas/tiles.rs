@@ -20,12 +20,13 @@
 //! [`SETTLE_MS`]: then, as for a new drawing or an image that loaded, the
 //! tiles are rasterized again while the old ones stand in.
 //!
-//! Under the tiles lies an overview ([`Overview`]): the whole content at a
+//! Where no tile stands in lies an overview ([`Overview`]): the content at a
 //! coarse level, at most [`OVERVIEW_PX`] a side, made in the frames after
 //! the visible tiles and kept apart from the cache's budget, so a tile not
 //! ready (an area a zoom out or a quick pan brings in) shows the content
 //! blurred rather than nothing. While the zoom moves no tile is rasterized
-//! at the level it leaves: the tiles so far scale over the overview.
+//! at the level it leaves: the tiles so far scale beside the overview. Under
+//! them translucent paints would show twice.
 
 use std::{
     rc::Weak,
@@ -52,7 +53,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows_numerics::Matrix3x2;
 
 use super::{CanvasState, TextCache, blocks, record_tile, slot_number};
-use crate::{gfx, render::DrawCx, surface::Surface};
+use crate::{geom::rect, gfx, render::DrawCx, surface::Surface};
 
 /// The bytes of a tile's pixels.
 const TILE_BYTES: usize = (TILE_PX * TILE_PX * 4) as usize;
@@ -140,7 +141,8 @@ fn everywhere() -> Bounds<Points> {
     }
 }
 
-/// The whole content rasterized at one coarse level, drawn under the tiles.
+/// The whole content rasterized at one coarse level, drawn where no tile is
+/// ([`Overview::pieces`]).
 #[derive(Default)]
 struct Overview {
     /// The drawing generation, pixel ratio and device it shows.
@@ -195,6 +197,66 @@ impl Overview {
             tiles: Vec::new(),
             todo,
         })
+    }
+
+    /// What of the overview shows in the tiles `bare`
+    /// ([`nsh_core::canvas::tiles::TilePlan::bare`]), in content points: the
+    /// index of a tile of the overview and the part of it, for each block of
+    /// them ([`blocks_of`]).
+    fn pieces(&self, bare: &[TileKey]) -> Vec<(usize, Bounds<Points>)> {
+        let areas: Vec<_> = self
+            .tiles
+            .iter()
+            .map(|(key, _)| tile_rect(*key, self.pixel_ratio))
+            .collect();
+        let mut pieces = Vec::new();
+        for (first, last) in blocks_of(bare) {
+            let hole = tile_rect(first, self.pixel_ratio);
+            let end = tile_rect(last, self.pixel_ratio);
+            for (i, area) in areas.iter().enumerate() {
+                let x = area.origin.x.0.max(hole.origin.x.0);
+                let y = area.origin.y.0.max(hole.origin.y.0);
+                let w = area.right().0.min(end.right().0) - x;
+                let h = area.bottom().0.min(end.bottom().0) - y;
+                if w > 0.0 && h > 0.0 {
+                    pieces.push((i, rect(x, y, w, h)));
+                }
+            }
+        }
+        pieces
+    }
+}
+
+/// The tiles `keys`, all of one level, joined into rectangles that do not
+/// overlap: the first and the last tile of each. A zoom out leaves a ring of
+/// bare tiles, which is a few blocks rather than a bitmap to draw for each.
+fn blocks_of(keys: &[TileKey]) -> Vec<(TileKey, TileKey)> {
+    let mut keys = keys.to_vec();
+    keys.sort_unstable_by_key(|k| (k.row, k.col));
+    let mut blocks: Vec<(TileKey, TileKey)> = Vec::new();
+    for run in keys.chunk_by(|a, b| a.row == b.row && a.col + 1 == b.col) {
+        let (first, last) = (run[0], run[run.len() - 1]);
+        let above = blocks
+            .iter_mut()
+            .find(|(from, to)| (from.col, to.col, to.row + 1) == (first.col, last.col, first.row));
+        match above {
+            Some((_, to)) => *to = last,
+            None => blocks.push((first, last)),
+        }
+    }
+    blocks
+}
+
+/// The part `piece` of the tile at `area` (both in content points), in the
+/// pixels of its bitmap.
+fn source(area: Bounds<Points>, piece: Bounds<Points>) -> D2D_RECT_F {
+    let scale = TILE_PX as f32 / area.size.width.0;
+    let (x, y) = (area.origin.x.0, area.origin.y.0);
+    D2D_RECT_F {
+        left: (piece.origin.x.0 - x) * scale,
+        top: (piece.origin.y.0 - y) * scale,
+        right: (piece.right().0 - x) * scale,
+        bottom: (piece.bottom().0 - y) * scale,
     }
 }
 
@@ -631,16 +693,7 @@ pub(super) fn draw(
         let aa = cx.dc.GetAntialiasMode();
         cx.dc.SetTransform(&m);
         cx.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-        let overview = t
-            .overview
-            .tiles
-            .iter()
-            .map(|(key, bitmap)| (bitmap.get(), tile_rect(*key, pixel_ratio)));
-        let tiles = plan
-            .draw
-            .iter()
-            .map(|(_, bitmap, area)| (bitmap.get(), *area));
-        for (bitmap, area) in overview.chain(tiles) {
+        let draw = |bitmap: &ID2D1Bitmap1, area: Bounds<Points>, part: Option<D2D_RECT_F>| {
             let dest = D2D_RECT_F {
                 left: area.origin.x.0,
                 top: area.origin.y.0,
@@ -652,9 +705,24 @@ pub(super) fn draw(
                 Some(&dest),
                 1.0,
                 D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
+                part.as_ref().map(std::ptr::from_ref),
                 None,
             );
+        };
+        if plan.draw.is_empty() {
+            // Nothing else shows: all of it, in as few bitmaps as it has.
+            for (key, bitmap) in &t.overview.tiles {
+                draw(bitmap.get(), tile_rect(*key, pixel_ratio), None);
+            }
+        } else if !plan.bare.is_empty() {
+            for (i, piece) in t.overview.pieces(&plan.bare) {
+                let (key, bitmap) = &t.overview.tiles[i];
+                let area = tile_rect(*key, pixel_ratio);
+                draw(bitmap.get(), piece, Some(source(area, piece)));
+            }
+        }
+        for (_, bitmap, area) in &plan.draw {
+            draw(bitmap.get(), *area, None);
         }
         cx.dc.SetAntialiasMode(aa);
         cx.dc.SetTransform(&world);
@@ -983,6 +1051,79 @@ mod tests {
         unfinished(&mut t, 1.0, 2);
         t.show_on(2.0, 2);
         assert!(t.building.is_none(), "another pixel ratio");
+    }
+
+    /// The overview shows only in the tiles nothing stands in for, each part
+    /// of them once: under a tile, translucent paints would show twice.
+    #[test]
+    fn the_overview_fills_only_bare_tiles() {
+        let key = |level, col, row| TileKey { level, col, row };
+        let overview = Overview {
+            pixel_ratio: 1.0,
+            // Two tiles of 512 points side by side.
+            tiles: [key(-2, 0, 0), key(-2, 1, 0)]
+                .map(|k| {
+                    let bitmap = TileBitmap {
+                        bitmap: None,
+                        device: 0,
+                    };
+                    (k, bitmap)
+                })
+                .into(),
+            ..Overview::default()
+        };
+        assert!(overview.pieces(&[]).is_empty(), "every tile is there");
+        // A tile of 256 points in the first, in its bottom right quarter.
+        let pieces = overview.pieces(&[key(0, 1, 1)]);
+        assert_eq!(pieces, [(0, rect(256.0, 256.0, 256.0, 256.0))]);
+        let part = source(rect(0.0, 0.0, 512.0, 512.0), pieces[0].1);
+        assert_eq!(
+            [part.left, part.top, part.right, part.bottom],
+            [128.0, 128.0, 256.0, 256.0]
+        );
+        // One over both, and past the content: the parts meet, and add up to
+        // what of it the overview has.
+        let pieces = overview.pieces(&[key(-3, 0, 0)]);
+        let side = tile_rect(key(-3, 0, 0), 1.0).size.width.0;
+        assert_eq!(
+            pieces,
+            [
+                (0, rect(0.0, 0.0, 512.0, 512.0)),
+                (1, rect(512.0, 0.0, side - 512.0, 512.0)),
+            ]
+        );
+        assert!(overview.pieces(&[key(0, 9, 0)]).is_empty(), "beside it");
+    }
+
+    /// Bare tiles side by side are drawn as one: a zoom out leaves a ring of
+    /// them around the tiles there are, nearest the middle first.
+    #[test]
+    fn bare_tiles_join_into_blocks() {
+        let key = |col, row| TileKey { level: 0, col, row };
+        assert!(blocks_of(&[]).is_empty());
+        let ring = [
+            key(1, 0),
+            key(0, 1),
+            key(2, 1),
+            key(1, 2),
+            key(0, 0),
+            key(2, 0),
+            key(0, 2),
+            key(2, 2),
+        ];
+        assert_eq!(
+            blocks_of(&ring),
+            [
+                (key(0, 0), key(2, 0)),
+                (key(0, 1), key(0, 1)),
+                (key(2, 1), key(2, 1)),
+                (key(0, 2), key(2, 2)),
+            ]
+        );
+        // A full grid is one, in any order.
+        let mut grid = ring.to_vec();
+        grid.push(key(1, 1));
+        assert_eq!(blocks_of(&grid), [(key(0, 0), key(2, 2))]);
     }
 
     /// The spare tile bitmaps go with the device, and when the windows are

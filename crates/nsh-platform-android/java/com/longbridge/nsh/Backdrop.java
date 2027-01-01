@@ -75,6 +75,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     static boolean recording;
     /** The backdrops in windows, which invalidations in the same window mark ({@link #changed}). */
     private static final java.util.ArrayList<Backdrop> attached = new java.util.ArrayList<>();
+    /** The scroll views whose invalidation this frame's recordings took ({@link #owe}). */
+    private static final java.util.ArrayList<ScrollBox> owed = new java.util.ArrayList<>();
     /** The box invalidating for a change inside its bounds ({@link Box#invalidateInside}), or null. */
     static View inside;
     private static final android.graphics.Rect changedRect = new android.graphics.Rect();
@@ -92,8 +94,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private static final float SIGMA = 4;
     private final int[] at = new int[2], rootAt = new int[2];
     private final android.graphics.Rect visible = new android.graphics.Rect();
-    private java.util.Set<WebBox> webViews = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-    private java.util.Set<WebBox> sampledWebViews = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private java.util.ArrayList<WebBox> webViews = new java.util.ArrayList<>();
+    private java.util.ArrayList<WebBox> sampledWebViews = new java.util.ArrayList<>();
     /**
      * What the last recording drew under the view's window, bottom to top:
      * in a modal's dialog window, when nothing in it hides them, the app's
@@ -121,6 +123,23 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private float recordedScale;
     /** Whether the last recording went through a picture (no render nodes of the window in it). */
     private boolean pictured;
+    /**
+     * The group the last recording moves with ({@link #carrier}), or null when it holds something that does not: a card
+     * in a scrolling page moves with what is behind it, so its recording stays as it is while only the page scrolls.
+     */
+    private View carrier;
+    /** What fills the window behind the {@link #carrier}, or 0 when the carrier covers the view itself. */
+    private int fill;
+    /** Where the view was in the {@link #carrier}. */
+    private int carriedX, carriedY;
+    /** Whether something in the {@link #carrier} that may show in the recording changed since. */
+    private boolean carrierChanged;
+    /** Whether the recording was used at another place in the window. */
+    private boolean carried;
+    /** Recordings to go before one that moves with a group is made again, after one that changed before it moved. */
+    private int carryWait;
+    /** How many: twice as many after each that was not used again, so no longer than what is behind kept changing. */
+    private int carryRetry = 1;
     /** Whether something behind it had changed at the pre-draw before (it may be animating). */
     private boolean wasStale;
     /** How long drawing the last picture took, in nanoseconds. */
@@ -234,7 +253,9 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         Box.piecesStale = true;
         view.removeOnAttachStateChangeListener(this);
         view.getViewTreeObserver().removeOnPreDrawListener(this);
+        repayAll();
         node.discardDisplayList();
+        carrier = null;
         releaseWebViews();
         under = java.util.Collections.emptyList();
     }
@@ -251,14 +272,54 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     @Override
     public void onViewDetachedFromWindow(View v) {
         v.getViewTreeObserver().removeOnPreDrawListener(this);
+        repayAll();
         attached.remove(this);
         Box.piecesStale = true;
         window = null;
         path = null;
         early = -1;
         node.discardDisplayList();
+        carrier = null;
         releaseWebViews();
         under = java.util.Collections.emptyList();
+    }
+
+    /**
+     * The scroller of `box` was recorded into the node of a backdrop, which took its invalidation and skipped its
+     * {@code computeScroll()}. {@link #repay} makes up for both once every backdrop of the window has recorded:
+     * before that, each later one would record the scroller anew.
+     */
+    static void owe(ScrollBox box) {
+        if (!owed.contains(box)) owed.add(box);
+    }
+
+    /** Whether its pre-draw is the last of the window's backdrops: they run in the order the views were attached. */
+    private boolean last() {
+        for (int i = attached.size() - 1; i >= 0; i--) {
+            if (attached.get(i).window == window) return attached.get(i) == this;
+        }
+        return false;
+    }
+
+    /**
+     * Runs what the recordings skipped, before the frame draws. Only a scroller still moving is drawn again: at rest,
+     * dragged or held past an end, the frame shows the display list the backdrops recorded.
+     */
+    private void repay() {
+        for (int i = owed.size() - 1; i >= 0; i--) {
+            // A scroll listener may have taken others out.
+            if (i >= owed.size()) continue;
+            ScrollBox box = owed.get(i);
+            // Another window's stay until its own backdrops recorded.
+            if (box.getRootView() != window && box.isAttachedToWindow()) continue;
+            owed.remove(i);
+            if (box.step()) box.scroller().invalidate();
+        }
+    }
+
+    /** One left before the frame drew: it may have been the last of its window. */
+    private static void repayAll() {
+        for (int i = owed.size() - 1; i >= 0; i--) owed.remove(i).scroller().invalidate();
     }
 
     /**
@@ -276,11 +337,14 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     static void changed(View outer, View target) {
         if (attached.isEmpty()) return;
         boolean bounded = target == inside && target.getGlobalVisibleRect(changedRect);
-        if (target == inside && !bounded) return; // Nothing of it is on screen.
+        boolean hidden = target == inside && !bounded; // Nothing of it is on screen.
         View window = outer.getRootView();
         for (int i = 0; i < attached.size(); i++) {
             Backdrop backdrop = attached.get(i);
-            if (backdrop.stale) continue;
+            if (backdrop.carrier != null && !backdrop.carrierChanged && backdrop.window == window) {
+                backdrop.carrierChanged = backdrop.changedInCarrier(target);
+            }
+            if (hidden || backdrop.stale) continue;
             if (backdrop.window != window) {
                 if (backdrop.drawsUnder(window)) {
                     backdrop.stale = true;
@@ -291,6 +355,24 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             if (target != backdrop.view && within(target, backdrop.view, outer)) continue;
             if (!bounded || android.graphics.Rect.intersects(changedRect, backdrop.recorded)) backdrop.stale = true;
         }
+    }
+
+    /**
+     * Whether a change of {@code target} may show in a recording that moves with the {@link #carrier}, on screen or
+     * not: what is off screen now may be scrolled in without another recording.
+     */
+    private boolean changedInCarrier(View target) {
+        // Not behind the view: where it is itself is compared on every frame.
+        if (target == view || within(target, view, null)) return false;
+        if (target != carrier && !within(target, carrier, null)) return false;
+        if (target != inside) return true;
+        for (View v = target; v != carrier; v = (View) v.getParent()) {
+            if (!onlyMoves(v)) return true;
+        }
+        // Both where they are now: the window may have scrolled since the recording.
+        view.getLocationInWindow(at);
+        target.getLocationInWindow(groupAt);
+        return near(target, groupAt[0], groupAt[1], 0);
     }
 
     /** Whether the last recording drew `window` (a root view) under the view's window. */
@@ -309,7 +391,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         return !attached.isEmpty();
     }
 
-    /** Whether `view` is a descendant of `group`, both under `outer`. */
+    /** Whether `view` is a descendant of `group`, both under `outer` (null: anywhere). */
     private static boolean within(View view, View group, View outer) {
         for (android.view.ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
             if (p == group) return true;
@@ -320,17 +402,24 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
 
     @Override
     public boolean onPreDraw() {
+        record();
+        if (!owed.isEmpty() && last()) repay();
+        return true;
+    }
+
+    /** Records what is behind the view, unless what it recorded still holds. */
+    private void record() {
         View root = view.getRootView();
         int w = view.getWidth(), h = view.getHeight();
-        if (recording) return true;
+        if (recording) return;
         if (early != -1) {
             boolean done = early == view.getDrawingTime() && !stale;
             early = -1;
-            if (done) return true;
+            if (done) return;
         }
         if (!(root instanceof ViewGroup) || root == view || w == 0 || h == 0) {
             releaseWebViews();
-            return true;
+            return;
         }
         // The chain from the root down to the view.
         java.util.ArrayList<View> chain = new java.util.ArrayList<>();
@@ -339,17 +428,41 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         }
         if (chain.get(0) != root) {
             releaseWebViews();
-            return true;
+            return;
         }
         // Off screen (a pager's other pages, a drawer slid out), the node would still be drawn into
         // its layer and blurred on every frame.
         if (!view.isShown() || !view.getGlobalVisibleRect(visible)) {
             node.discardDisplayList();
             releaseWebViews();
-            return true;
+            return;
         }
         view.getLocationInWindow(at);
         root.getLocationInWindow(rootAt);
+        int reach = (int) Math.ceil(blurPx) + 1;
+        boolean moved = recordedAt[0] != at[0] || recordedAt[1] != at[1];
+        int carries = -1;
+        if (carrier != null) {
+            if (!carrierChanged && node.hasDisplayList() && scale == recordedScale && recordedAt[2] == w && recordedAt[3] == h) {
+                int fill = this.fill;
+                carries = carrier(chain);
+                if (carries >= 0 && chain.get(carries) == carrier && fill == this.fill && inCarrier()) {
+                    // The page scrolled, and what is behind the view with it.
+                    carried |= moved;
+                    stale = wasStale = false;
+                    retry = RETRY;
+                    costlyFrames = 0;
+                    recordedAt[0] = at[0];
+                    recordedAt[1] = at[1];
+                    recorded.set(visible);
+                    recorded.inset(-reach, -reach);
+                    return;
+                }
+            }
+            if (carried) carryRetry = 1;
+            waitToCarry(!carried);
+            carrier = null;
+        }
         int from = coveredFrom(chain);
         under = from == 0 ? ModalHost.under(chain) : java.util.Collections.emptyList();
         // Nothing that shows in the backdrop changed since it was recorded, which only boxes can tell.
@@ -368,7 +481,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (pictured && observed && this.observed && !stale && node.hasDisplayList() && start == recordedFrom
                 && scale == recordedScale && recordedAt[0] == at[0] && recordedAt[1] == at[1]
                 && recordedAt[2] == w && recordedAt[3] == h) {
-            return true;
+            return;
         }
         int sw = Math.max(1, (int) Math.ceil(w * scale)), sh = Math.max(1, (int) Math.ceil(h * scale));
         node.setPosition(0, 0, sw, sh);
@@ -379,9 +492,10 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         // An older backdrop's pre-draw can build this view's display list before this node has one
         // (#2101): the view drew nothing and stays clean, so redraw it once the node has content.
         boolean had = node.hasDisplayList();
-        int reach = (int) Math.ceil(blurPx) + 1;
         recorded.set(visible);
         recorded.inset(-reach, -reach);
+        // Not what a view just mounted has behind it: the page is still being built.
+        carries = (moved || !had) && recordedAt[2] != 0 && --carryWait < 0 ? carrier(chain) : -1;
         boolean counts = counts();
         if (counts) {
             path = chain.toArray(new View[0]);
@@ -390,11 +504,35 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         recordings++;
         walks = visits = 1;
         flat = false;
-        pictured = !animating && !needsRenderNodes(chain, from);
+        if (carries >= 0) {
+            // All of the view, not only what shows of it now.
+            recorded.set(at[0], at[1], at[0] + w, at[1] + h);
+            recorded.inset(-reach, -reach);
+            whole = true;
+            if (needsRenderNodes(chain, carries) || plays(chain, carries)) {
+                carries = -1;
+                waitToCarry(true);
+                recordings++;
+            }
+            whole = false;
+            recorded.set(visible);
+            recorded.inset(-reach, -reach);
+        }
+        pictured = carries >= 0 || !animating && !needsRenderNodes(chain, from);
+        if (carries >= 0) {
+            carrier = chain.get(carries);
+            carrierChanged = carried = false;
+            under = java.util.Collections.emptyList();
+            carrier.getLocationInWindow(groupAt);
+            carriedX = at[0] - groupAt[0];
+            carriedY = at[1] - groupAt[1];
+        }
         if (pictured) {
             long started = System.nanoTime();
             android.graphics.Picture picture = new android.graphics.Picture();
-            record(picture.beginRecording(sw, sh), chain, from, sw, sh, w, h, null);
+            Canvas own = picture.beginRecording(sw, sh);
+            if (carries >= 0 && fill != 0) own.drawColor(fill);
+            record(own, chain, carries >= 0 ? carries : from, sw, sh, w, h, null);
             picture.endRecording();
             pictureNanos = System.nanoTime() - started;
             RecordingCanvas canvas = node.beginRecording(sw, sh);
@@ -429,12 +567,123 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         for (WebBox web : webViews) {
             if (!sampledWebViews.contains(web)) web.releaseCaptureLayer();
         }
-        java.util.Set<WebBox> previous = webViews;
+        java.util.ArrayList<WebBox> previous = webViews;
         webViews = sampledWebViews;
         sampledWebViews = previous;
         sampledWebViews.clear();
-        if (!had) view.invalidate();
+        if (!had) {
+            // Only what it draws in its bounds: a card scrolled in changes nothing behind the others.
+            if (view instanceof Box) ((Box) view).invalidateInside();
+            else view.invalidate();
+        }
+    }
+
+    /** The next recordings do not move with a group, or from now on may again. */
+    private void waitToCarry(boolean waits) {
+        carryWait = waits ? carryRetry : 0;
+        if (waits) carryRetry = Math.min(carryRetry * 2, RETRY_MAX);
+    }
+
+    /** Whether the view is where it was in the {@link #carrier} when it was recorded. */
+    private boolean inCarrier() {
+        carrier.getLocationInWindow(groupAt);
+        return at[0] - groupAt[0] == carriedX && at[1] - groupAt[1] == carriedY;
+    }
+
+    /**
+     * The group of {@code chain} that all behind the view moves with: the deepest one that hides everything before it,
+     * or the content of a scroll view with nothing but one color behind it where the view is ({@link #fill}). -1: none.
+     */
+    private int carrier(java.util.List<View> chain) {
+        fill = 0;
+        for (View v : chain) {
+            if (!onlyMoves(v)) return -1;
+        }
+        int found = -1;
+        boolean scrolls = false;
+        for (int k = chain.size() - 2; k >= 0 && fill == 0; k--) {
+            ViewGroup group = (ViewGroup) chain.get(k);
+            if (!scrolls && opaque(group)) {
+                group.getLocationInWindow(groupAt);
+                if (at[0] >= groupAt[0] && at[1] >= groupAt[1] && at[0] + view.getWidth() <= groupAt[0] + group.getWidth()
+                        && at[1] + view.getHeight() <= groupAt[1] + group.getHeight()) {
+                    found = k;
+                    break;
+                }
+            }
+            if (group instanceof android.widget.ScrollView || group instanceof android.widget.HorizontalScrollView) {
+                scrolls = true;
+                if (found < 0) found = k + 1;
+            }
+            if (found < 0) continue;
+            int color = color(group);
+            if (color != 0 && fills(group)) fill = color;
+            else if (drawsItself(group)) found = -1;
+            if (found >= 0 && !nothingBefore(group, chain.get(k + 1))) {
+                found = -1;
+                fill = 0;
+            }
+        }
+        if (found < 0 || scrolls && fill == 0) return -1;
+        boolean reported = false;
+        for (int k = 0; k <= found; k++) {
+            // What is around it would show through it.
+            if (chain.get(k).getAlpha() < 1) return -1;
+            // Its own changes are reported by a box around it ({@link #changed}), those in it by itself.
+            if (k < found) reported |= chain.get(k) instanceof Box;
+        }
+        return reported && chain.get(found) instanceof Box ? found : -1;
+    }
+
+    /** Whether {@code group} is behind all that shows of the view or blurs into that, and is in the window. */
+    private boolean fills(View group) {
+        int reach = (int) Math.ceil(blurPx) + 1;
+        nestedRect.set(at[0], at[1], at[0] + view.getWidth(), at[1] + view.getHeight());
+        if (!nestedRect.intersect(visible.left - reach, visible.top - reach, visible.right + reach, visible.bottom + reach)
+                || !nestedRect.intersect(rootAt[0], rootAt[1], rootAt[0] + window.getWidth(), rootAt[1] + window.getHeight())) {
+            return false;
+        }
+        group.getLocationInWindow(groupAt);
+        return nestedRect.left >= groupAt[0] && nestedRect.top >= groupAt[1]
+                && nestedRect.right <= groupAt[0] + group.getWidth() && nestedRect.bottom <= groupAt[1] + group.getHeight();
+    }
+
+    /** Whether no child of {@code group} before {@code next} shows where the view is. */
+    private boolean nothingBefore(ViewGroup group, View next) {
+        if (group.getChildAt(0) == next) return true;
+        group.getLocationInWindow(groupAt);
+        int x = groupAt[0] - group.getScrollX(), y = groupAt[1] - group.getScrollY();
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child == next) break;
+            if (child.getVisibility() == View.VISIBLE && !onlyBlurs(child) && shows(child, x, y)) return false;
+        }
         return true;
+    }
+
+    /** Whether {@code group} draws anything but its children. */
+    private static boolean drawsItself(ViewGroup group) {
+        android.graphics.drawable.Drawable background = Decor.under(group);
+        return background != null && !(background instanceof Decor && !((Decor) background).hasAnyDecoration())
+                || group instanceof Box && ((Box) group).hasShader();
+    }
+
+    /** The one opaque color {@code group} fills its box with, or 0. */
+    private static int color(ViewGroup group) {
+        if (!opaque(group)) return 0;
+        android.graphics.drawable.Drawable background = Decor.under(group);
+        if (background instanceof android.graphics.drawable.ColorDrawable) {
+            return ((android.graphics.drawable.ColorDrawable) background).getColor();
+        }
+        return ((Decor) background).onlyFills() && !((Box) group).hasShader() ? ((Decor) background).fill : 0;
+    }
+
+    /** Whether an animated image plays behind the view in {@code chain[from]}: it changes with no report. */
+    private static boolean plays(java.util.List<View> chain, int from) {
+        for (int depth = from; depth + 1 < chain.size(); depth++) {
+            if (BackdropWatch.playsBefore((ViewGroup) chain.get(depth), chain.get(depth + 1))) return true;
+        }
+        return false;
     }
 
     /**
@@ -591,7 +840,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                     if (!before) continue;
                 }
                 if (i > turn && b.early != frame) {
-                    b.onPreDraw();
+                    b.record();
                     b.early = frame;
                 }
                 if (behind.size() == parts.length) parts = java.util.Arrays.copyOf(parts, parts.length * 2 + 8);
@@ -946,7 +1195,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         }
         if (Effects.layered(v) && overlapsRecorded(v)) return true;
         if (v != view && Decor.under(v) instanceof Decor && Decor.of(v).backdrop != null
-                && overlapsRecorded(v)) {
+                && (whole ? overlapsView(v, 0) : overlapsRecorded(v))) {
             return true;
         }
         // A picture leaves out ripples (`Ripple.draw`): one animating here must show in the blur.
@@ -969,8 +1218,21 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
 
     private final android.graphics.Rect nestedRect = new android.graphics.Rect();
 
+    /** Whether all of the view is looked at, on screen or not, for a recording that moves with the {@link #carrier}. */
+    private boolean whole;
+
+    /** Whether {@code v}, on screen or not, comes within {@code pad} px of the view. */
+    private boolean overlapsView(View v, int pad) {
+        for (View p = v; p != window && p.getParent() instanceof View; p = (View) p.getParent()) {
+            if (!onlyMoves(p)) return true;
+        }
+        v.getLocationInWindow(groupAt);
+        return near(v, groupAt[0], groupAt[1], pad);
+    }
+
     /** Whether `v` shows on screen where this backdrop records. */
     private boolean overlapsRecorded(View v) {
+        if (whole) return overlapsView(v, (int) Math.ceil(blurPx) + 1);
         return v.getGlobalVisibleRect(nestedRect) && android.graphics.Rect.intersects(nestedRect, recorded);
     }
 
@@ -979,10 +1241,27 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (source.getVisibility() != View.VISIBLE) return;
         if (source instanceof WebBox) {
             WebBox web = (WebBox) source;
-            if (sampledWebViews.add(web) && !webViews.contains(web)) web.retainCaptureLayer();
+            if (!sampledWebViews.contains(web)) {
+                sampledWebViews.add(web);
+                if (!webViews.contains(web)) web.retainCaptureLayer();
+            }
+            web.placeCaptureLayer();
         } else if (source instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) source;
             for (int i = 0; i < group.getChildCount(); i++) sampleWebViews(group.getChildAt(i));
+        }
+    }
+
+    /**
+     * Something moved as the window draws, after the pre-draw: a scroll view's content, which an animated scroll may
+     * take several windows at once, or the heroes of a flight that starts. The layers of the web views sampled
+     * ({@link WebLayer}) follow in the same frame.
+     */
+    static void moved() {
+        for (int i = 0; i < attached.size(); i++) {
+            java.util.ArrayList<WebBox> sampled = attached.get(i).webViews;
+            // By index: every step of a scroll comes here.
+            for (int j = 0; j < sampled.size(); j++) sampled.get(j).placeCaptureLayer();
         }
     }
 

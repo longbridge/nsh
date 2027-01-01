@@ -2406,7 +2406,13 @@ pub(crate) fn draw_offscreen(
             dc.SetTransform(&Matrix3x2::identity());
             dc.Clear(Some(&color_f(Color::TRANSPARENT)));
         }
-        match DrawCx::with_dc(&gfx, dc, scale, crate::system::dark(surface), surface.now()) {
+        match DrawCx::with_dc(
+            &gfx,
+            dc,
+            scale,
+            crate::shell::dark(surface, params_hwnd),
+            surface.now(),
+        ) {
             Ok(mut cx) => {
                 // Nothing behind it to read, no window to place items in.
                 cx.offscreen = true;
@@ -3730,7 +3736,7 @@ pub(crate) fn draw_popup(
     let (session, _) =
         DrawSession::begin(gfx, target, scale, hwnd, Some(&color_f(Color::TRANSPARENT)));
     let drawn =
-        DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now()).map(|mut cx| {
+        DrawCx::new(gfx, scale, crate::shell::dark(surface, hwnd), surface.now()).map(|mut cx| {
             // Views outside the window are left out, as in a window's pass.
             cx.window = Some(rect_f(
                 0.0,
@@ -3791,7 +3797,7 @@ pub(crate) fn draw_into(
         hwnd,
         areas.is_none().then_some(&background),
     );
-    let mut cx = DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now())?;
+    let mut cx = DrawCx::new(gfx, scale, crate::shell::dark(surface, hwnd), surface.now())?;
     cx.offscreen = offscreen;
     cx.owner = hwnd;
     cx.opaque_target = opaque_target;
@@ -6618,10 +6624,10 @@ mod tests {
                 {
                     let mut s = icon.state_mut();
                     s.style.tint_color = Some(Color(0xff0000ff));
-                    s.image = Some(crate::image::ImageState::loaded_for_test(
+                    s.image = Some(Box::new(crate::image::ImageState::loaded_for_test(
                         (18.0 * scale).ceil() as u32,
                         18.0,
-                    ));
+                    )));
                 }
                 let into = target(&gfx, size);
                 draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();

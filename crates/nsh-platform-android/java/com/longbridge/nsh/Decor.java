@@ -408,6 +408,11 @@ final class Decor extends Drawable {
                 || outlineWidth > 0;
     }
 
+    /** Whether this decoration draws its fill and nothing else inside its bounds. */
+    boolean onlyFills() {
+        return !clipText && gradients.length == 0 && backdrop == null && masks.length == 0 && boxShadows.length == 0 && !hasBorder();
+    }
+
     /**
      * Whether this decoration draws at most one non-overlapping primitive (only a
      * solid fill, a single gradient, or only a uniform border, with no shadows, outline,

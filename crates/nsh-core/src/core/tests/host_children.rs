@@ -52,6 +52,28 @@ fn UnwrappedEachHost(props: UnwrappedEachHostProps) -> impl IntoElement {
     view().children_each(props.children, |child, _| child)
 }
 
+/// Each JS child in a component of its own, which places its children one
+/// by one too, as a list whose rows are items does.
+#[component]
+fn RowsEachHost(props: EachHostProps) -> impl IntoElement {
+    view().children_each(props.children, |child, _| each_host().child(child))
+}
+
+thread_local! {
+    static ROWS_SHOWN: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+}
+
+/// A [`RowsEachHost`] whose rows can go.
+#[component]
+fn ToggledRowsHost(props: EachHostProps) -> impl IntoElement {
+    let shown = signal(true);
+    ROWS_SHOWN.with(|s| s.set(Some(shown)));
+    let children = props.children;
+    view().child(when(shown, move || {
+        view().children_each(children, |child, _| each_host().child(child))
+    }))
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct LeafProps {
     label: crate::element::Prop<SharedString>,
@@ -1240,5 +1262,78 @@ fn a_js_child_moved_into_a_view_of_js_leaves_its_host() {
         ],
     );
     let _ = c.commit();
+    assert!(c.components.left_each.is_empty());
+}
+
+/// A JS child whose row is a component placing its own children one by one
+/// stays in the view of the app's it moves to: both views let go of it.
+#[test]
+fn a_js_child_leaves_the_rows_of_two_components() {
+    let mut c = core();
+    let mut registry = Registry::new();
+    registry.register::<RowsEachHost>();
+    registry.register::<ToggledRowsHost>();
+    c.set_components(registry);
+    let create = |id: NodeId, component: Option<&'static str>| {
+        let mut ops = vec![Op::Create { id, tag: Tag::View }];
+        ops.extend(component.map(|name| Op::SetProp {
+            id,
+            prop: crate::Prop::Component(name.into()),
+        }));
+        ops
+    };
+    let insert = |parent: NodeId, child: NodeId| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let remove = |parent: NodeId, child: NodeId| Op::Remove { parent, child };
+    let shown = |c: &Core<FakeEngine>, id: NodeId| {
+        let mut at = c.key(id).unwrap();
+        let root = c.key(ROOT_ID).unwrap();
+        while at != root && c.nodes[at as usize].parent != NO_KEY {
+            at = c.nodes[at as usize].parent;
+        }
+        at == root
+    };
+    // Two hosts, a view of the app's, and three children of the first host.
+    let mut ops = create(2, Some(std::any::type_name::<RowsEachHost>()));
+    ops.extend(create(4, Some(std::any::type_name::<ToggledRowsHost>())));
+    ops.extend(create(6, None));
+    ops.extend([2, 4, 6].map(|id| insert(ROOT_ID, id)));
+    for id in [10, 12, 14] {
+        ops.extend(create(id, None));
+        ops.push(insert(2, id));
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+
+    // With a `Remove` and, as an `<If>` moves it, without.
+    apply(&mut c, vec![remove(2, 10), insert(6, 10), insert(6, 12)]);
+    c.commit().unwrap();
+    assert_eq!(logical_children_ids(&c, 6), [10, 12]);
+    assert!([10, 12, 14].iter().all(|&id| shown(&c, id)));
+
+    // Into another host of the kind, then back to a view.
+    apply(&mut c, vec![insert(4, 10), insert(4, 14)]);
+    c.commit().unwrap();
+    assert!([10, 14].iter().all(|&id| shown(&c, id)));
+    apply(&mut c, vec![insert(6, 14)]);
+    c.commit().unwrap();
+    assert_eq!(logical_children_ids(&c, 6), [12, 14]);
+    assert!(shown(&c, 10));
+
+    // Into the other host in the commit in which its rows go: not shown.
+    apply(&mut c, vec![insert(2, 12)]);
+    c.commit().unwrap();
+    assert!(shown(&c, 12));
+    apply(&mut c, vec![insert(4, 12)]);
+    {
+        let _entered = c.components.runtime.enter();
+        ROWS_SHOWN.with(Cell::get).unwrap().set(false);
+    }
+    let _ = c.commit();
+    assert!([10, 12].iter().all(|&id| !shown(&c, id)));
+    assert!(shown(&c, 14));
     assert!(c.components.left_each.is_empty());
 }

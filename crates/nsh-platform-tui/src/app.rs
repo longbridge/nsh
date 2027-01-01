@@ -618,6 +618,9 @@ impl AppView {
                     tree: &mut self.tree,
                     control: &engine.control(),
                 });
+                let control = engine.control();
+                self.pointer
+                    .release_held(None, &self.geometry, &self.tree, &control);
             }
             self.surface.wake.notify();
             self.pointer.cancel(
@@ -751,6 +754,11 @@ impl AppView {
                 || (self.editing_field().is_none() && !self.minibuffer.is_open()))
             && self.diagnostics.handle(&input)
         {
+            if let Some(engine) = &self.surface.engine {
+                let control = engine.control();
+                self.pointer
+                    .release_held(None, &self.geometry, &self.tree, &control);
+            }
             self.pointer.cancel(
                 &mut self.tree,
                 self.surface.engine.as_ref().map(Engine::control).as_ref(),
@@ -773,6 +781,14 @@ impl AppView {
         if let Input::Mouse(mouse) = &input {
             let position = ratatui_core::layout::Position::new(mouse.column, mouse.row);
             self.tree.menus.pointer = Some(position);
+            if let Some(engine) = &self.surface.engine {
+                self.pointer.release_held(
+                    Some((*mouse, self.area, self.options.cells)),
+                    &self.geometry,
+                    &self.tree,
+                    &engine.control(),
+                );
+            }
             // A press on the menu bar is the bar's, open or not.
             let down = matches!(mouse.kind, crate::MouseKind::Down(_));
             menu |= down && self.tree.menus.on_bar(position);
@@ -818,6 +834,19 @@ impl AppView {
             Input::Mouse(mouse) => {
                 if matches!(mouse.kind, crate::MouseKind::Down(_)) {
                     self.pointer.count_click(mouse);
+                    // Before what takes the press (a text field, the
+                    // selection).
+                    if let Some(engine) = &self.surface.engine {
+                        let cx = crate::input::PointerContext {
+                            area: self.area,
+                            cells: self.options.cells,
+                            hits: &self.hits,
+                            geometry: &self.geometry,
+                            tree: &mut self.tree,
+                            control: &engine.control(),
+                        };
+                        self.pointer.mouse_down(mouse, &cx);
+                    }
                 }
                 if let Some(handled) = self.handle_scrollbar(mouse) {
                     return handled;
@@ -1334,7 +1363,7 @@ impl AppView {
             return None;
         }
         let id = key_event::target(&self.tree, self.keyboard.focused)?;
-        if !key_event::listens(&self.tree, id) {
+        if crate::keyboard::focus_disabled(&self.tree, id) || !key_event::listens(&self.tree, id) {
             return None;
         }
         Some((id, key_event::captures(&self.tree, id, stroke)))
@@ -1447,7 +1476,7 @@ impl AppView {
         }
         let id = self.keyboard.focused?;
         let view = self.tree.get(id)?;
-        view.takes_field_input().then_some(id)
+        (view.takes_field_input() && !crate::keyboard::focus_disabled(&self.tree, id)).then_some(id)
     }
 
     /// The focused field whose text can be edited.
@@ -1684,9 +1713,9 @@ impl AppView {
             hit.area.contains(position) && crate::keyboard::contains(&self.tree, scope, hit.node)
         });
         let id = hit.map(|hit| hit.node).filter(|&id| {
-            self.tree
-                .get(id)
-                .is_some_and(crate::view::NshView::takes_field_input)
+            self.tree.get(id).is_some_and(|view| {
+                view.takes_field_input() && !crate::keyboard::disabled_in_tree(&self.tree, id)
+            })
         });
         self.press_focus = None;
         if let Some(id) = id {

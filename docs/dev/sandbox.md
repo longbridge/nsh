@@ -76,7 +76,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
   system notifications and the badge; denied, each function rejects or throws. Also `nsh-extra`'s `Push`, checked in
   each call of its JS face but `available` (`push/mod.rs` `granted`): its token, its hub of deliveries, the
   presentation settings and the delivered notifications are the process's, so a VM without the grant must not reach
-  them, and the system's permission is the whole app's, with none asked for registering or background deliveries), `mediaSession` (`nsh`'s `MediaSession`: publishing Now Playing metadata and playback state and receiving `play` / `pause` / `stop` transport actions; denied, setting `metadata` or `playbackState` or calling `setActionHandler` throws `ERR_ACCESS_DENIED`, while reads still return `null` / `"none"`, and the core also checks `Access::allows_media_session` and `Environment::media_session` before emitting `Command::MediaSession`), `host`
+  them, and the system's permission is the whole app's, with none asked for registering or background deliveries), `mediaSession` (`nsh`'s `MediaSession`: publishing Now Playing metadata and playback state and receiving `play` / `pause` / `stop` / `nexttrack` / `previoustrack` transport actions; denied, setting `metadata` or `playbackState` or calling `setActionHandler` throws `ERR_ACCESS_DENIED`, while reads still return `null` / `"none"`, and the core also checks `Access::allows_media_session` and `Environment::media_session` before emitting `Command::MediaSession`), `host`
   (`nsh`'s `host`: the embedding app's functions `host.call` may call, names or prefixes ending in `*`, `true` for all;
   names and grants are 1 to 128 of `[A-Za-z0-9_.:-]` without `..` (`access::valid_host_name`), and the core refuses
   the call of any other name before it reads the grants, since hosts may put names in paths or URLs;
@@ -134,8 +134,10 @@ trusted: every limit and check is enforced in Rust, never in JS.
   carries `code`, `permission` `"network"` and `resource` the request's or the redirect's URL (`access::Refused`,
   `Host::fetch_refused`). A refused source (image, placeholder, video, web view `src` or `html`) shows nothing (a refused `baseUrl` is dropped and
   the HTML loads without it) and
-  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation. A `javascript:` address
-  is refused as a web view's source and by `load()` for every app, with or without capabilities
+  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation, whose event also has
+  the whole `url`. The log names the page or the download a web view refuses by its scheme and host only
+  (`access::shown_url`): a link may carry a one-time token, and packaged desktop apps keep the log in a file. A
+  `javascript:` address is refused as a web view's source and by `load()` for every app, with or without capabilities
   (`access::is_script_address`): it is a script, no page. What has no caller
   to answer (the status bar, a canvas image) only logs. Rust components' calls keep their Rust types: the core's
   checks answer them as the system would with nothing there (an empty clipboard, no picked files, `open_url` `false`)
@@ -169,7 +171,13 @@ trusted: every limit and check is enforced in Rust, never in JS.
   `${homeDir}` and `${cacheDir}` are resolved from trusted host configuration; `${cacheDir}` is the
   directory `nsh_core::cache_dir()` reports, and is unconfigured (so grants nothing) where the app keeps no disk cache:
   the web, or disk caching off. On Windows the root `/` stands for every local drive (`access::fs_roots`, expanded
-  where roots are walked, not in the signed manifest). Relative roots are anchored at the host plugin
+  where roots are walked, not in the signed manifest), and for the user's WSL distributions: `access::wsl_path` lists
+  them from the registry, for a path that names one only. A path `"/"` grants this way is opened as `\\wsl$\<name>\`, whichever name
+  the path has: `wsl.localhost` is a valid host name, which Windows asks the DNS server for, to log in over SMB to
+  the address in the answer, when no distribution answers. Calls that resolve a path as written on the engine thread (`openPath`,
+  `revealPath`, `moveToTrash`, `System::readable_file`) refuse these paths (`fs::grant_with`). Whatever write roots grant,
+  `updates` in the app's data directory, where NSH keeps installed updates, is read-only to the app, also through a
+  distribution's mount of the drive (`/mnt/c`). Relative roots are anchored at the host plugin
   directory; an unconfigured anchor grants nothing. Read and write grants are separate. Environment visibility
   uses the default metadata-name list in `default-env` (language, time zone, terminal and desktop kind only: no
   identity, paths or proxies, which can carry credentials), plus explicit `process.env` names (matched exactly, ignoring case only on Windows)

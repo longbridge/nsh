@@ -2,8 +2,9 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::Read as _,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -369,29 +370,33 @@ fn check_path(path: &str) -> Result<(), Error> {
 /// Checks the names of the assets in `files`: each a valid path, and no two
 /// that land on the same place when written under one directory (the same
 /// path twice, or a path that is a directory of another: the later write
-/// would replace the earlier file, or fail).
+/// would replace the earlier file, or fail). Only once `files` are signed: a
+/// path takes the square of its length.
 fn check_assets(files: &[FileEntry]) -> Result<(), Error> {
-    let mut seen = BTreeSet::new();
-    for file in files {
-        if file.known_kind() != Some(FileKind::Asset) {
-            continue;
-        }
-        check_path(&file.path)?;
-        if !seen.insert(file.path.as_str()) {
-            return Err(Error::Format(format!(
-                "duplicate file path `{}`",
-                file.path
-            )));
+    let assets = || {
+        let assets = files
+            .iter()
+            .filter(|file| file.known_kind() == Some(FileKind::Asset));
+        assets.map(|file| file.path.as_str())
+    };
+    let mut seen = HashSet::with_capacity(files.len());
+    for path in assets() {
+        check_path(path)?;
+        if !seen.insert(path) {
+            return Err(Error::Format(format!("duplicate file path `{path}`")));
         }
     }
-    for path in &seen {
-        for (at, _) in path.match_indices('/') {
-            if seen.contains(&path[..at]) {
-                return Err(Error::Format(format!(
-                    "file path `{}` is a directory of `{path}`",
-                    &path[..at]
-                )));
-            }
+    // Many files share a directory: each is looked at once, with those it is in.
+    let mut dirs = HashSet::new();
+    for path in assets() {
+        let Some((dir, _)) = path.rsplit_once('/').filter(|(dir, _)| dirs.insert(*dir)) else {
+            continue;
+        };
+        let above = dir.match_indices('/').map(|(at, _)| &dir[..at]);
+        if let Some(file) = above.chain([dir]).find(|dir| seen.contains(dir)) {
+            return Err(Error::Format(format!(
+                "file path `{file}` is a directory of `{path}`"
+            )));
         }
     }
     Ok(())
@@ -783,7 +788,7 @@ fn assemble_as(
     Ok(write(format, 0, &header, &payload, &signature))
 }
 
-/// A package whose certificate, signature and hashes checked out. Only
+/// A package whose certificate and signature checked out. Only
 /// [`crate::TrustStore::verify`] makes one (`non_exhaustive`), so holding
 /// one is proof of verification — the only way to bytecode from a file.
 #[derive(Debug, Clone)]
@@ -829,7 +834,7 @@ pub struct VerifiedPackage {
 
 impl VerifiedPackage {
     /// The bundle's bytecode, compiled for this runtime: safe to load, as
-    /// its signature and hash were verified.
+    /// its signature was verified.
     pub fn bytecode(&self) -> Option<&[u8]> {
         self.bytecode.as_deref()
     }
@@ -1153,15 +1158,49 @@ fn check_tiling(header: &Header, size: usize) -> Result<(), Error> {
 /// The bytes of `file` in the files' bytes `payload`, checked against its
 /// hash.
 fn file_data<'a>(payload: &'a [u8], file: &FileEntry) -> Result<&'a [u8], Error> {
-    let data = usize::try_from(file.offset)
-        .ok()
-        .zip(usize::try_from(file.size).ok())
-        .and_then(|(begin, size)| payload.get(begin..begin.checked_add(size)?))
-        .ok_or_else(|| Error::Format(format!("file `{}` out of range", file.path)))?;
+    let data = file_range(payload, file)?;
     if hex(&Sha256::digest(data)) != file.sha256 {
         return Err(Error::Integrity(file.path.clone()));
     }
     Ok(data)
+}
+
+/// The bytes of `file` in the files' bytes `payload`, not checked.
+fn file_range<'a>(payload: &'a [u8], file: &FileEntry) -> Result<&'a [u8], Error> {
+    usize::try_from(file.offset)
+        .ok()
+        .zip(usize::try_from(file.size).ok())
+        .and_then(|(begin, size)| payload.get(begin..begin.checked_add(size)?))
+        .ok_or_else(|| Error::Format(format!("file `{}` out of range", file.path)))
+}
+
+/// Less than this is hashed faster than threads start.
+const ALONE: usize = 256 * 1024;
+
+/// Whether [`file_data`] accepts every one of `files`, which `threads` hash.
+fn all_match(payload: &[u8], files: &[FileEntry], threads: usize) -> bool {
+    let next = AtomicUsize::new(0);
+    let same = AtomicBool::new(true);
+    let work = || {
+        while same.load(Ordering::Relaxed)
+            && let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed))
+        {
+            if file_data(payload, file).is_err() {
+                same.store(false, Ordering::Relaxed);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        if payload.len() > ALONE {
+            for _ in 1..threads.min(files.len()) {
+                // Without a thread (WebAssembly has none) the others hash
+                // its files.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+            }
+        }
+        work();
+    });
+    same.into_inner()
 }
 
 impl Header {
@@ -1205,6 +1244,8 @@ pub(crate) fn open(
     if revoked_keys.contains(&key_id) {
         return Err(Error::Revoked(format!("release key {key_id}")));
     }
+    // Nothing else goes ahead of it: whoever made the package chose what is in
+    // the header.
     let signed = package.verify(&certified.key)?;
     // Signed: the header can be believed from here on.
     if let Some(field) = header
@@ -1226,6 +1267,10 @@ pub(crate) fn open(
     }
     let payload = package.payload()?;
     check_tiling(header, payload.len())?;
+    // The signature is over these very bytes, unless they were decompressed
+    // again since: only then can a hash still say anything about them. One its
+    // signer got wrong is found before a package ships ([`resign`], the CLI).
+    let checked = !package.compressed() || all_match(&payload, &header.files, 4);
     check_assets(&header.files)?;
     let mut verified = VerifiedPackage {
         app: header.app.clone(),
@@ -1250,7 +1295,12 @@ pub(crate) fn open(
     };
     let mut seen_source = false;
     for file in &header.files {
-        let data = file_data(&payload, file)?;
+        // One that does not match is refused by name, as it is reached.
+        let data = if checked {
+            file_range(&payload, file)?
+        } else {
+            file_data(&payload, file)?
+        };
         let Some(kind) = file.known_kind() else {
             verified.ignored.push(format!("file `{}`", file.path));
             continue;
@@ -1334,6 +1384,90 @@ mod tests {
             store.verify(&stolen, "v"),
             Err(Error::BadSignature)
         ));
+    }
+
+    /// Before the signature is checked anyone may have written the header: its
+    /// paths are not looked at.
+    #[test]
+    fn a_long_path_does_not_hold_up_a_wrong_signature() {
+        let root = SecretKey::generate().unwrap();
+        let release = SecretKey::generate().unwrap();
+        let mut store = TrustStore::new();
+        store.add_root(root.public());
+        let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+        // Put in after signing, which looks at paths itself.
+        let long = vec!["a"; 200_000].join("/");
+        let short = "b".repeat(long.len());
+        let contents = contents("com.example.app")
+            .asset(&short, vec![1; 2 * ALONE])
+            .asset("a.txt", vec![1]);
+        let mut bytes = assemble(&contents, &release, &cert, 1).unwrap();
+        assert!(store.verify(&bytes, "v").is_ok());
+        let at = bytes
+            .windows(short.len())
+            .position(|part| part == short.as_bytes())
+            .unwrap();
+        bytes[at..at + long.len()].copy_from_slice(long.as_bytes());
+        let time = std::time::Instant::now();
+        assert!(matches!(
+            store.verify(&bytes, "v"),
+            Err(Error::BadSignature)
+        ));
+        // Far longer if it took the square.
+        assert!(time.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// A path that is a directory of another is refused wherever the two are,
+    /// one that only starts the same is not.
+    #[test]
+    fn a_path_that_is_a_directory_of_another_is_refused() {
+        let check = |paths: &[&str]| {
+            let files: Vec<FileEntry> = paths
+                .iter()
+                .map(|path| FileEntry {
+                    path: (*path).into(),
+                    kind: Some(FileKind::Asset),
+                    offset: 0,
+                    size: 0,
+                    sha256: String::new(),
+                    unknown: BTreeMap::new(),
+                })
+                .collect();
+            check_assets(&files).map_err(|error| error.to_string())
+        };
+        assert!(check(&["a/b/c", "a/bc", "a/b.c", "ab", "b"]).is_ok());
+        for paths in [["a/b/c", "a/b"], ["a", "a/b/c"], ["x/y", "x/y"]] {
+            assert!(check(&paths).is_err(), "{paths:?}");
+        }
+    }
+
+    /// Files are hashed on several threads: a changed byte in any one is
+    /// found, and the file named.
+    #[test]
+    fn a_change_in_any_of_many_files_is_found() {
+        let files: Vec<FileEntry> = (0..12u8)
+            .map(|i| FileEntry {
+                path: format!("{i}.bin"),
+                kind: Some(FileKind::Asset),
+                offset: u64::from(i) * 100_000,
+                size: 100_000,
+                sha256: hex(&Sha256::digest(vec![i; 100_000])),
+                unknown: BTreeMap::new(),
+            })
+            .collect();
+        let payload: Vec<u8> = (0..12u8).flat_map(|i| vec![i; 100_000]).collect();
+        assert!(all_match(&payload, &files, 4));
+        for (i, file) in files.iter().enumerate() {
+            let mut changed = payload.clone();
+            changed[(i + 1) * 100_000 - 1] ^= 1;
+            assert!(!all_match(&changed, &files, 4), "{}", file.path);
+            assert!(matches!(
+                file_data(&changed, file),
+                Err(Error::Integrity(path)) if path == file.path
+            ));
+        }
+        // One that reaches past the payload.
+        assert!(!all_match(&payload[1..], &files, 4));
     }
 
     /// The app id names directories on the device (its assets, its data):
@@ -1583,7 +1717,9 @@ mod tests {
                 ["header field `future`", "file `extra.bin`"]
             );
 
-            // The new file is still checked against its hash.
+            // The new file's hash is checked before the package ships, and on
+            // devices when it is compressed: what the signature is over is then
+            // not what is used.
             let bad = newer_in(
                 format,
                 &contents("com.example.demo"),
@@ -1604,8 +1740,21 @@ mod tests {
                 },
             );
             assert!(
-                matches!(store.verify(&bad, "v"), Err(Error::Integrity(p)) if p == "extra.bin")
+                matches!(resign(&bad, &key, &cert), Err(Error::Integrity(p)) if p == "extra.bin")
             );
+            if format == FORMAT_2 {
+                let bad = compress(&bad).unwrap();
+                assert!(
+                    matches!(store.verify(&bad, "v"), Err(Error::Integrity(p)) if p == "extra.bin")
+                );
+            }
+            // As it is, the signature is over its bytes: none can change.
+            assert!(store.verify(&bad, "v").is_ok());
+            for i in 0..bad.len() {
+                let mut changed = bad.clone();
+                changed[i] ^= 1;
+                assert!(store.verify(&changed, "v").is_err(), "byte {i}");
+            }
         }
     }
 

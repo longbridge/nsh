@@ -294,6 +294,7 @@ Tailwind 的文字阴影有多层；原生只绘制一层，即最宽的那层�
 | `from-<color>`、`via-<color>`、`to-<color>` | 渐变色标（两端默认透明） |
 | `from-<p>%`、`via-<p>%`、`to-<p>%` | 色标位置：`via-40%`、`from-[15%]` |
 | `bg-none` | 去掉渐变 |
+| `bg-clip-text`、`bg-clip-border` | `backgroundClip: "text"` / `"border-box"`：背景只填充 `<Text>` 的字形，或填满盒子；渐变加上 `bg-clip-text text-transparent`，就成为文字的颜色 |
 
 与 Tailwind CSS 的写法（`in oklab`）一致，渐变工具类在 Oklab 中混合颜色；位置为任意值时（`bg-linear-[25deg]`、`bg-conic-[0.25turn]`）遵循 CSS 的默认规则：使用调色板颜色时在 Oklab 中混合，所有色标都是十六进制、`rgb()`、`hsl()` 或具名颜色时在 sRGB 中混合。
 
@@ -418,6 +419,7 @@ view()
 | `pointer-events-none`、`pointer-events-auto` | `pointerEvents: "none"` / `"auto"`：视图是否接收触摸和指针事件，与 CSS 一样会继承：在 `pointer-events-none` 视图内，`pointer-events-auto` 的视图仍会接收事件 |
 | `pointer-events-box-none` | `pointerEvents: "box-none"`（NSH 扩展，不继承）：让视图本身忽略触摸，子视图照常接收 |
 | `cursor-<name>`、`cursor-[<name>]` | `cursor`：`cursor-pointer`、`cursor-grab`、`cursor-not-allowed` 等（所有 CSS 光标关键字） |
+| `accent-<color>` | `accentColor`，系统控件用来表示状态的颜色；要设在控件自身上 |
 | `select-none`、`select-text`、`select-auto` | 文字选择（见排版） |
 
 ## SVG
@@ -438,11 +440,11 @@ view()
 
 ## 可写但不起作用
 
-以下工具类是渲染提示，或描述的正是每个原生视图本来的样子；它们可以通过解析、不会产生警告，也不改变任何东西：`isolation-auto`、`box-border`、`appearance-none`、`appearance-auto`、`will-change-auto`、`will-change-scroll`、`will-change-contents`、`will-change-transform`、`will-change-[<value>]`、`transform`、`transform-gpu`、`transform-cpu`、`transform-flat`。滚动、吸附和越界滚动是 [scroll](../elements/scroll.md) 的属性。
+以下工具类是渲染提示，或描述的正是每个原生视图本来的样子；它们可以通过解析、不会产生警告，也不改变任何东西：`isolation-auto`、`appearance-none`、`appearance-auto`、`will-change-auto`、`will-change-scroll`、`will-change-contents`、`will-change-transform`、`will-change-[<value>]`、`transform`、`transform-gpu`、`transform-cpu`、`transform-flat`。滚动、吸附和越界滚动是 [scroll](../elements/scroll.md) 的属性。
 
 ## 不支持
 
-`peer-*` 变体、伪元素（`before:`、`after:`）、任意属性（`[prop:value]`）、`overflow-auto` / `overflow-scroll`、`divide-*`、`columns-*`、`float-*`、`container`、容器查询、`order-*`、`transform-3d`、`select-all`、`border-double` / `outline-double`、固有最小/最大尺寸约束（如 `max-w-max`）、`snap-*`、`scroll-*`、`overscroll-*`、`touch-*` 和 `isolate` 都是未知类。`nsh build` 和 `nsh dev` 会对源码中发现的未知类给出警告（`file:line:col: unknown class '...'`），运行时也会对每个未知类记录一次日志。
+`peer-*` 变体、伪元素（`before:`、`after:`）、任意属性（`[prop:value]`）、`overflow-auto` / `overflow-scroll`、`divide-*`、`columns-*`、`float-*`、`container`、`order-*`、`transform-3d`、`select-all`、`border-double` / `outline-double`、固有最小/最大尺寸约束（如 `max-w-max`）、`snap-*`、`scroll-*`、`overscroll-*`、`touch-*` 和 `isolate` 都是未知类。`nsh build` 和 `nsh dev` 会对源码中发现的未知类给出警告（`file:line:col: unknown class '...'`），运行时也会对每个未知类记录一次日志。
 
 ## 变体
 
