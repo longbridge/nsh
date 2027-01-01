@@ -64,13 +64,19 @@ impl InputState {
     pub(super) fn replace_value(&mut self, value: String, shown: bool, unsent: bool) {
         let old = std::mem::replace(&mut self.value, value);
         let c = &self.config;
-        if !shown || !c.editable || c.caret_hidden || unsent {
+        if !shown || unsent {
+            return;
+        }
+        if !c.editable || c.caret_hidden {
+            // Serials come round: none of an older text is left to match.
+            if let Some(typed) = &mut self.typed {
+                typed.replaced.clear();
+            }
             return;
         }
         let typed = self.typed.get_or_insert_default();
         let answer = self.composing.is_some() || typed.echoes(&self.value);
         if answer || old.len() > REPLACED_LEN {
-            // Serials come round: none of an older text is left to match.
             typed.replaced.clear();
             return;
         }
@@ -78,6 +84,19 @@ impl InputState {
             typed.replaced.remove(0);
         }
         typed.replaced.push((self.serial, old));
+    }
+
+    /// The app selects `start..end` of its value. A key would have gone over
+    /// that selection, which the platform drops with a stale value: an edit
+    /// made before is left as typed. A caret at the end is where the edit
+    /// goes anyway.
+    pub(super) fn value_selected(&mut self, start: u32, end: u32) {
+        if let Some(typed) = &mut self.typed
+            && !typed.replaced.is_empty()
+            && (start.min(end) as usize) < self.value.encode_utf16().count()
+        {
+            typed.replaced.clear();
+        }
     }
 }
 
@@ -179,7 +198,8 @@ impl<M: TextEngine> Core<M> {
         let serial = crate::input_count::serial(count);
         let replaced = &input.typed.as_ref()?.replaced;
         let held = replaced.iter().any(|(s, t)| *s == serial && t == text);
-        (held && input.count == count && input.value != text).then(|| input.value.clone())
+        (held && crate::input_count::same_edits(input.count, count) && input.value != text)
+            .then(|| input.value.clone())
     }
 
     /// An input method composes in input `id`: `shown` is what the input

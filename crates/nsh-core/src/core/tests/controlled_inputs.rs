@@ -772,3 +772,36 @@ fn a_text_not_kept_leaves_no_older_one_to_match() {
     let typed = format!("{long}129!");
     assert_eq!(app.edit(&typed), typed);
 }
+
+#[test]
+fn a_value_set_with_a_selection_leaves_the_edit_as_typed() {
+    // A completion, its end selected: the key would have gone over that.
+    let select = |app: &mut Apart, start, end| {
+        let prop = Prop::Selection(start, end);
+        app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    };
+    let mut app = Apart::new();
+    app.edit("he");
+    select(&mut app, 2, 5);
+    app.set("hello").unwrap();
+    assert_eq!(app.edit("hel"), "hel");
+    assert_eq!(app.sent(), None);
+    // A caret at the end is where the key goes.
+    let mut app = Apart::new();
+    app.edit("one");
+    select(&mut app, 3, 3);
+    app.set("").unwrap();
+    assert_eq!(app.edit("onet"), "t");
+}
+
+#[test]
+fn a_second_return_before_a_recalled_draft_is_emptied_sends_nothing() {
+    let mut app = Apart::new();
+    app.edit("o");
+    let (_, count) = app.set("recalled").unwrap();
+    app.take(count);
+    assert_eq!(app.core.input_submitted(2, "recalled", app.count), None);
+    app.set("").unwrap();
+    let submitted = app.core.input_submitted(2, "recalled", app.count);
+    assert_eq!(submitted.as_deref(), Some(""));
+}

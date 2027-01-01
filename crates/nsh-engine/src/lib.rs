@@ -7820,9 +7820,13 @@ fn handle_in_app_points<M: TextEngine>(
             {
                 scroll.dispatch(script, &mut state.core, id, nsh_core::time::now());
             }
-            if matches!(event, EventKind::SubmitEditing | EventKind::Press) {
-                state.may_send = true;
-            }
+            state.may_send |= match (event, &payload) {
+                (EventKind::SubmitEditing | EventKind::Press, _) => true,
+                (EventKind::KeyPress, EventPayload::Map(map)) => map.iter().any(|(name, value)| {
+                    *name == "key" && matches!(value, PayloadValue::Str(key) if key == "Enter")
+                }),
+                _ => false,
+            };
             // The core tracks input text for layout and to recognize stale
             // values (from JS and from Rust components alike).
             // An edit of a text the app replaced meanwhile goes on as one of
