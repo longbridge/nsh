@@ -997,6 +997,19 @@ export function Badge(props: { label: string }) {
 
 导出的标识是包名本身或以它开头（`acme-badge`、`acme-badge/icons`），文件都在仓库之内。应用像导入自己的模块一样导入它，`nsh check` 用它的源码检查应用的 TSX。给版本打标签即发布（`git tag v0.1.0 && git push --tags`），标签的版本必须与 `nsh.json` 里的一致。
 
+`"exports"` 登记的是 nshm 的代码。放在应用目录内（例如 `ext/`）的 nshm 从代码里导出图片、音频、视频和字体，每个一行。它们随应用一起发布，类型与直接导入文件时相同：图片是 `ImageAsset`，其余是字符串。
+
+```tsx
+// src/index.tsx
+export { default as logo } from "./logo.svg";
+export { default as chime } from "./chime.mp3";
+```
+
+```tsx
+// 在应用中
+import { chime, logo } from "acme-badge";
+```
+
 `nsh add` 读取 Git 仓库根目录的 `nsh.json`。如果 nshm 放在大仓库的某个文件夹里，或者一个仓库有多个 nshm，就从各自的文件夹分别发布到 crates.io。在 `nsh.json` 旁放一个 `Cargo.toml` 和一个空的 `src/lib.rs`：
 
 ```toml

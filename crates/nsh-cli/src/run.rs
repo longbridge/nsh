@@ -768,7 +768,11 @@ fn run_rust_app(
         crate::rust_app::current().context("nsh.json: \"root\" needs \"rust\", the app's crate")?;
     let entry = dunce::canonicalize(entry)?;
     let config = crate::package::read_config(&entry)?;
-    crate::rust_app::set_rust_kept_features(config.features.clone());
+    // It keeps what a package leaves out: only the size of a package counts.
+    crate::rust_app::set_rust_app_features(crate::native_features::AppFeatures {
+        leave_out: Vec::new(),
+        ..config.features.clone()
+    });
     let (name, id) = crate::package::name_and_id(&entry, &config);
     let built = crate::build::rust_root();
     // The package's `nsh` directory for the runners that run in place:

@@ -106,9 +106,12 @@ fn base_components_render_and_answer() {
         .collect();
     assert!(rust_props.iter().any(|(_, k)| *k == "disabled"), "{ops:#?}");
     let button = rust_props[0].0;
+    // Of the button's events, `onPress` alone.
+    let press = nsh_core::element::__private::event_bit(0);
     assert!(
-        ops.iter()
-            .any(|op| matches!(op, Op::SetListened { host, listened: true } if *host == button)),
+        ops.iter().any(
+            |op| matches!(op, Op::SetListened { host, events } if *host == button && *events == press)
+        ),
         "{ops:#?}"
     );
     assert!(texts(&ops).iter().any(|t| t == "0"), "{ops:#?}");

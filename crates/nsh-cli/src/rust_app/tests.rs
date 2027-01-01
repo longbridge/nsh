@@ -455,6 +455,116 @@ use std::{
 
 use super::{AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binary_stamp, write};
 
+#[test]
+fn the_generated_windows_host_never_uses_the_test_harness_as_rustc() {
+    let mut cmd = Command::new(env!("CARGO"));
+    assert!(super::apply_rustc_cache(&mut cmd).is_none());
+}
+
+/// Link the generated package with just the app crate. A library's build
+/// script can supply the process manifest to the final link (#9283).
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn the_generated_windows_host_keeps_the_apps_manifest_or_gets_nshs() {
+    let default = include_str!("../windows.manifest");
+    let custom = default.replace(
+        "</windowsSettings>",
+        r#"<activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage></windowsSettings>"#,
+    );
+    for resource in [
+        Some((1000u16, 0u16)),
+        Some((1000, 1033)),
+        Some((1, 1033)),
+        Some((1, 0)),
+        None,
+    ] {
+        let case = resource.map_or("default".to_owned(), |(id, lang)| format!("{id}-{lang}"));
+        let name = format!("manifest-{}-{case}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        let native = dir.join("native");
+        let app = app(&dir, &[(&name, native.clone())], None);
+        app.write_workspace().unwrap();
+        let host = app.workspace.join("windows-host");
+        let cargo = host.join("Cargo.toml");
+        let manifest = fs::read_to_string(&cargo).unwrap();
+        let (package, _) = manifest.split_once("[dependencies]").unwrap();
+        write(
+            &app.workspace.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"windows-host\"]\n",
+        )
+        .unwrap();
+        write(
+            &cargo,
+            &format!("{package}[dependencies]\nnative = {{ path = \"../../../native\" }}\n"),
+        )
+        .unwrap();
+        write(&host.join("main.rs"), "fn main() { native::probe(); }").unwrap();
+        write(
+            &native.join("Cargo.toml"),
+            "[package]\nname = \"native\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        // Import by name, independent of the SDK import library's ordinals.
+        write(
+            &native.join("src/lib.rs"),
+            r#"#[link(name = "comctl32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetWindowSubclass(hwnd: *mut (), callback: *const (), id: usize, data: *mut usize) -> i32;
+}
+unsafe extern "system" {
+    fn GetACP() -> u32;
+    fn FindResourceW(module: *mut (), name: *const u16, kind: *const u16) -> *mut ();
+}
+pub fn probe() {
+    for arg in std::env::args().skip(1) {
+        let id = arg.parse::<u16>().unwrap();
+        // SAFETY: A null module selects this executable. Both keys are integer resources.
+        let res = unsafe { FindResourceW(std::ptr::null_mut(), id as *const u16, 24 as *const u16) };
+        assert!(!res.is_null(), "missing manifest {id}");
+    }
+    std::hint::black_box(GetWindowSubclass as *const ());
+    // SAFETY: GetACP takes no arguments and has no preconditions.
+    println!("{}", unsafe { GetACP() });
+}
+"#,
+        )
+        .unwrap();
+        if let Some((id, lang)) = resource {
+            let res = crate::windows::manifest_res(&[0xffff, id], lang, &custom);
+            fs::write(native.join("own.res"), res).unwrap();
+            write(
+                &native.join("build.rs"),
+                r#"fn main() {
+    println!("cargo:rustc-link-search=native={}", env!("CARGO_MANIFEST_DIR"));
+    println!("cargo:rustc-link-lib=dylib:+verbatim=own.res");
+}
+"#,
+            )
+            .unwrap();
+        }
+        let exe = app.test_host(crate::runtime::Platform::Windows).unwrap();
+        let bytes = fs::read(&exe).unwrap();
+        let has = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+        assert!(has("GetWindowSubclass"));
+        assert!(has(default));
+        assert_eq!(has(&custom), resource.is_some(), "{resource:?}");
+        let mut command = Command::new(&exe);
+        command.arg("1");
+        if let Some((id, _)) = resource
+            && id != 1
+        {
+            command.arg(id.to_string());
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{resource:?}: {output:?}");
+        // The fallback is also in the image. The app's code page must win.
+        if matches!(resource, Some((1, _))) {
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "65001");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
 /// generated Android build script passes the same cdylib link arguments
 /// as `nsh-platform-android`'s, packed relocations among them. The gates of
@@ -728,7 +838,7 @@ fn rust_runners_keep_used_features_in_development_and_packages() {
         );
     }
     // What `nsh.json` keeps, whatever the code spells (dev and release alike).
-    super::set_rust_kept_features(vec!["math".into(), "js".into()]);
+    super::set_rust_app_features(["math", "js"].into());
     for release in [false, true] {
         assert_eq!(
             super::rust_runner_features(Platform::MacOs, release, || (vec![], false)),
@@ -739,7 +849,7 @@ fn rust_runners_keep_used_features_in_development_and_packages() {
         super::rust_web_features(|| vec!["shader", "websocket", "updater"]),
         ["nsh-platform-web/shader", "nsh-platform-web/math"]
     );
-    super::set_rust_kept_features(Vec::new());
+    super::set_rust_app_features(Default::default());
     assert!(super::rust_web_features(Vec::new).is_empty());
     assert_eq!(
         super::rust_web_features(|| vec!["plot", "net", "highlight"]),
@@ -1061,6 +1171,33 @@ fn rust_code_features_read_the_app_s_crates() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A runner that names every feature, for an app whose crates name none,
+/// goes without those `nsh.json` leaves out (#9476).
+#[test]
+fn a_runner_names_no_feature_nsh_json_leaves_out() {
+    let app = serde_json::from_str(r#"{ "highlight": false, "math": false }"#).unwrap();
+    for platform in ["nsh-platform-macos", "nsh-platform-linux"] {
+        let all = super::rust_app_platform(platform, &Default::default());
+        assert_eq!(
+            super::rust_app_platform(platform, &app),
+            all.replace("\"highlight\", \"math\", ", "")
+        );
+        assert!(all.contains("\"highlight\", \"math\", "), "{all}");
+    }
+    assert_eq!(
+        super::rust_base_defaults(&Default::default()),
+        super::HIGHLIGHT
+    );
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nsh-base/Cargo.toml");
+    let manifest = std::fs::read_to_string(manifest).unwrap();
+    let defaults = manifest.lines().find_map(|l| l.strip_prefix("default = "));
+    let others = defaults.unwrap().replace("\"highlight\", ", "");
+    assert_eq!(
+        super::rust_base_defaults(&app),
+        format!(", default-features = false, features = {others}")
+    );
+}
+
 #[test]
 fn rust_app_platforms_name_only_features_they_have() {
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1077,7 +1214,7 @@ fn rust_app_platforms_name_only_features_they_have() {
             .filter(|(table, line)| *table == "features" && !line.starts_with('#'))
             .filter_map(|(_, line)| Some(line.split_once('=')?.0.trim()))
             .collect();
-        let named = super::rust_app_platform(platform);
+        let named = super::rust_app_platform(platform, &Default::default());
         let (_, list) = named.split_once("features = [").unwrap();
         for feature in list.trim_end_matches(']').split(',') {
             let feature = feature.trim().trim_matches('"');
@@ -1108,7 +1245,7 @@ fn rust_app_platforms_name_only_features_they_have() {
         ("nsh-platform-ios", false),
         ("nsh-platform-android", false),
     ] {
-        let named = super::rust_app_platform(platform);
+        let named = super::rust_app_platform(platform, &Default::default());
         assert_eq!(named.contains("\"net\""), net, "{platform}: {named}");
     }
 }
@@ -3337,7 +3474,7 @@ fn a_rust_app_s_runners_take_the_features_its_crates_turn_on() {
     // A platform crate the app does not name keeps all but `js`.
     assert_eq!(
         app.rust_platform_keys("nsh-platform-linux"),
-        super::rust_app_platform("nsh-platform-linux")
+        super::rust_app_platform("nsh-platform-linux", &Default::default())
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

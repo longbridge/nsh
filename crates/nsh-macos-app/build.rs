@@ -52,14 +52,17 @@ fn main() {
                 );
             }
         }
-        if std::env::var_os("CARGO_FEATURE_SHADER").is_some() {
+        for (name, feature) in [
+            ("shader", "SHADER"),
+            ("websocket", "WEBSOCKET"),
+            ("highlight", "HIGHLIGHT"),
+            ("math", "MATH"),
+        ] {
+            if std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_none() {
+                continue;
+            }
             println!(
-                "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_feature_shader,_nsh_feature_shader"
-            );
-        }
-        if std::env::var_os("CARGO_FEATURE_WEBSOCKET").is_some() {
-            println!(
-                "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_feature_websocket,_nsh_feature_websocket"
+                "cargo:rustc-link-arg-bins=-Wl,-alias,_nsh_have_feature_{name},_nsh_feature_{name}"
             );
         }
         println!(
