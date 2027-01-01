@@ -6821,3 +6821,44 @@ fn live_drag_holds_text_frame_size_until_release_then_settles() {
         );
     }
 }
+
+/// The freeze has a bit of its own: a scroll view with its own `smoothWheel`
+/// is not frozen without a drag, and keeps the prop after one.
+#[test]
+fn live_resize_freeze_leaves_a_scroll_views_own_smooth_wheel() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(100.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Scroll(ScrollProp::SmoothWheel(Some(true))),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let key = c.key(2).unwrap() as usize;
+    let own = |c: &Core<FakeEngine>| c.nodes[key].prop_bits & prop_bit::OWN_SMOOTH_WHEEL != 0;
+    assert!(own(&c));
+    assert!(!c.nodes[key].children_frozen());
+
+    c.drag_resizes = 1;
+    c.sync_resizing();
+    assert!(own(&c));
+    assert!(c.nodes[key].children_frozen());
+
+    c.drag_resizes = 0;
+    c.sync_resizing();
+    assert!(own(&c));
+    assert!(!c.nodes[key].children_frozen());
+}

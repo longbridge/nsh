@@ -260,19 +260,20 @@ mod prop_bit {
     /// Views in it wait to be made while it is out of the tree
     /// ([`super::Core::wait_apart`]): they wait again once it is put back.
     pub(super) const WAITS_APART: u8 = 64;
+    /// Its made view holds views a scroll view around it culled, or did
+    /// ([`super::Core::holds_culled`]): moved, they go with it to what is
+    /// around its new place ([`super::Core::culled_moved`]).
+    pub(super) const HOLDS_CULLED: u8 = 128;
     /// A text whose attachments are cut by a maximum width that is a share of
     /// the box around it ([`super::Cut::Own`]): that box, laid out anew, can
-    /// leave them more room though the text comes out as it was.
-    pub(super) const CUT_BY_SHARE: u8 = 128;
+    /// leave them more room though the text comes out as it was. The bit of
+    /// [`OWN_SMOOTH_WHEEL`], which no text has: whoever reads it of any node
+    /// asks for its kind too.
+    pub(super) const CUT_BY_SHARE: u8 = OWN_SMOOTH_WHEEL;
     /// A text whose attachments were fitted to its width in this commit
     /// ([`super::Core::was_fitted`]). The bit of [`BEYOND_PROPS`], which no
     /// text has: a ninth would make every node larger.
     pub(super) const FITTED: u8 = BEYOND_PROPS;
-    /// Children stay frozen while a live resize drag is active
-    /// (`Prop::FreezeOnLiveResize`). The bit of [`CUT_BY_SHARE`], which only a
-    /// text has, and a text is never frozen: a ninth would make every node
-    /// larger. Ask [`super::Node::children_frozen`].
-    pub(super) const CHILDREN_FROZEN: u8 = CUT_BY_SHARE;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -300,6 +301,11 @@ mod pointer_bit {
     /// or it is a dialog a popup opens in (scratch of
     /// `update_pointer_events`).
     pub(super) const AUTO_INSIDE: u8 = 32;
+    /// No pointer value: its children stay frozen while a live resize drag is
+    /// active (`Prop::FreezeOnLiveResize`). Here as [`super::prop_bit`] has no
+    /// bit left, and another byte would make every node larger. Ask
+    /// [`super::Node::children_frozen`].
+    pub(super) const CHILDREN_FROZEN: u8 = 64;
 
     /// The bit of a value of its own.
     pub(super) fn of_value(value: Option<PointerEvents>) -> u8 {
@@ -1559,19 +1565,15 @@ impl Node {
 
     #[inline]
     pub(super) fn children_frozen(&self) -> bool {
-        // On a text the bit is `CUT_BY_SHARE`.
-        self.prop_bits & prop_bit::CHILDREN_FROZEN != 0 && self.kind != Kind::Text
+        self.pointer_bits & pointer_bit::CHILDREN_FROZEN != 0
     }
 
     #[inline]
     pub(super) fn set_children_frozen(&mut self, frozen: bool) {
-        if self.kind == Kind::Text {
-            return;
-        }
         if frozen {
-            self.prop_bits |= prop_bit::CHILDREN_FROZEN;
+            self.pointer_bits |= pointer_bit::CHILDREN_FROZEN;
         } else {
-            self.prop_bits &= !prop_bit::CHILDREN_FROZEN;
+            self.pointer_bits &= !pointer_bit::CHILDREN_FROZEN;
         }
     }
 
@@ -2509,6 +2511,10 @@ pub struct Core<M: TextEngine> {
     cull_settled_epoch: u64,
     cull_settled_reclaim_epoch: u64,
     cull_settled_holders: Vec<Key>,
+    /// By parent, a child that was culled or held culled views when they were
+    /// last gone through ([`Core::hold_none`]). A hint, checked when it is
+    /// read: neither has to be there any more.
+    cull_witness: rustc_hash::FxHashMap<Key, Key>,
     /// [`Core::sync_culled`] is making views: those it makes it notes in
     /// its columns itself.
     cull_walking: bool,
