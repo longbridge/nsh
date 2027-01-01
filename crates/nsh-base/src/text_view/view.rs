@@ -707,6 +707,8 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     });
     let plugins = Rc::new(plugins);
     let row_plugins = plugins.clone();
+    // The footnotes' disclosures, kept as a row keeps its own.
+    let disclosures = Disclosures::default();
     let math_loaded = super::formula::loaded();
     let reported = Rc::new(std::cell::RefCell::new(Reported::default()));
     cx.methods(TextViewApi {
@@ -796,6 +798,8 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 // The runs of a long list this row has shown (`deferred_list`):
                 // kept by the row, so a render of it again keeps them shown.
                 let shown = ShownRuns::default();
+                // Its disclosures the reader opened or closed, likewise.
+                let disclosures = Disclosures::default();
                 // A node as the row's root: an `Each` keeps rows by their
                 // root's key, which a region has none of. The block takes
                 // the row's place among the blocks (`first:`, `last:`).
@@ -856,7 +860,14 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     .element_ref(&root)
                     .child(dynamic(move || {
                         let props = &blocks.props;
-                        let cx = Cx::read(props, cx, plugins.clone(), math_loaded, blocks.clone());
+                        let cx = Cx::read(
+                            props,
+                            cx,
+                            plugins.clone(),
+                            math_loaded,
+                            blocks.clone(),
+                            disclosures.clone(),
+                        );
                         if !is_terminal()
                             && props.options.get().streaming
                             && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
@@ -893,7 +904,14 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             if notes.is_empty() {
                 return Vec::from_iter(menu);
             }
-            let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, blocks.clone());
+            let cx = Cx::read(
+                &props,
+                cx,
+                plugins.clone(),
+                math_loaded,
+                blocks.clone(),
+                disclosures.clone(),
+            );
             cx.task.set(tasks.get());
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
@@ -1036,6 +1054,7 @@ struct Cx {
     context_menu: Prop<Vec<TextViewMenuItem>>,
     link_menus: Prop<Option<Vec<MenuButtonItem>>>,
     rows: Rows,
+    disclosures: Disclosures,
     scope: Scope<TextViewEvent>,
 }
 
@@ -1046,6 +1065,7 @@ impl Cx {
         plugins: Rc<MarkdownPlugins>,
         math_loaded: Option<Signal<bool>>,
         rows: Rows,
+        disclosures: Disclosures,
     ) -> Self {
         Self {
             classes: props.classes.get(),
@@ -1076,6 +1096,7 @@ impl Cx {
             context_menu: props.context_menu,
             link_menus: props.link_menus,
             rows,
+            disclosures,
             scope,
         }
     }
@@ -2799,7 +2820,7 @@ impl Cx {
         key: &str,
         tail: bool,
     ) -> AnyElement {
-        let shown = signal(open);
+        let shown = self.disclosures.shown(key, open);
         let marker = self
             .chrome(text(move || {
                 SharedString::from(if shown.get() { "▾ " } else { "▸ " })
@@ -4073,6 +4094,49 @@ impl ShownRuns {
         self.owner.run(|| {
             request_animation_frame(move |_| run.set(true));
         });
+    }
+}
+
+/// The disclosures of a row (or of the footnotes), by their key: made with
+/// it, outside its renders, as [`ShownRuns`], so a render again (a task ticked
+/// in one, the reply's end, a search match) leaves them as they are.
+#[derive(Clone)]
+struct Disclosures {
+    owner: Owner,
+    made: Rc<std::cell::RefCell<std::collections::HashMap<String, Disclosure>>>,
+}
+
+/// A disclosure of [`Disclosures`].
+#[derive(Clone, Copy)]
+struct Disclosure {
+    /// Whether the document has it open.
+    open: bool,
+    /// Whether it is open.
+    shown: Signal<bool>,
+}
+
+impl Default for Disclosures {
+    fn default() -> Self {
+        Self {
+            owner: Owner::current(),
+            made: Rc::default(),
+        }
+    }
+}
+
+impl Disclosures {
+    /// Whether the disclosure `key` is open: as the document has it (`open`)
+    /// at first and when that changes, else as the reader left it.
+    fn shown(&self, key: &str, open: bool) -> Signal<bool> {
+        let mut made = self.made.borrow_mut();
+        if let Some(disclosure) = made.get(key)
+            && disclosure.open == open
+        {
+            return disclosure.shown;
+        }
+        let shown = self.owner.run(|| signal(open));
+        made.insert(key.to_owned(), Disclosure { open, shown });
+        shown
     }
 }
 

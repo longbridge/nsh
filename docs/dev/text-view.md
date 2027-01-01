@@ -457,7 +457,9 @@ module, which has everything.
   sections in about 0.3 s instead of 2.1 s. Baselines: `performance.md` "`TextView` long text".
 - Rows are made again only when their value changes (`Each` with the position and kind as the key, the row's item as
   the value), and render functions only when their value changes.
-- A disclosure makes its content only while open.
+- A disclosure makes its content only while open. Whether it is open is kept by the row (`Disclosures`, as `ShownRuns`),
+  so a render of it again (a task ticked in it, the reply's end, a search match) leaves it as the reader left it; the
+  document's `open` counts at first and when it changes.
 - Complete non-streaming Markdown documents without Rust plugins (`cache.rs`) share a bounded thread-local LRU parse cache (`nsh_core::pooled_thread_local!`, 256 entries / 8 MiB estimated retained-memory cap, 2 MiB per-entry cap, `Rc<Block>`-backed) keyed by `(source, options, extensions)`. Entries are stored when a `TextView` unmounts so live-editing a non-streaming document does not flush cached documents, growing non-streaming updates skip the lookup while appending, and `TextView.parse` reads from the cache on hits. Documents whose parsed AST exceeds the 2 MiB per-entry limit (for example ~20 KB of dense tables, very short paragraphs/list items, or heavy inline markup) bypass the cache rather than evicting other entries—trading reuse on those worst-case documents for bounded memory.
 - Typeset formulas (`math.rs`) cache RaTeX's em-space display lists (and rejected TeX fragments) in a bounded 512-entry LRU cache keyed by `(tex, display)`, so streaming chunks in an open paragraph or quote, recycled list rows, and theme or size changes skip re-parsing and re-laying out unchanged formulas.
 - Images default to their natural size (one `image_size` read each), at most the width of the text, in a line as on

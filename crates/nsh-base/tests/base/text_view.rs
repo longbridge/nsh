@@ -2449,6 +2449,69 @@ fn a_pressed_task_box_reports_its_place_in_the_document_and_the_state_asked_for(
         .unwrap();
 }
 
+/// A reply with a task in a disclosure, which the app ticks in its Markdown
+/// when its box is pressed; buttons that end the reply and write `open`.
+#[component]
+fn DisclosureWithTask() -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    let done = signal(false);
+    let streaming = signal(true);
+    let open = signal(false);
+    view()
+        .flex_col()
+        .child(text("End").on_press(move || streaming.set(false)))
+        .child(text("Write open").on_press(move || open.set(true)))
+        .child(text(move || {
+            format!(
+                "done {}, streaming {}, open {}",
+                done.get(),
+                streaming.get(),
+                open.get()
+            )
+        }))
+        .child(
+            text_view()
+                .options(move || MarkdownOptions {
+                    streaming: streaming.get(),
+                    ..Default::default()
+                })
+                .markdown(move || {
+                    let open = if open.get() { " open" } else { "" };
+                    let mark = if done.get() { "x" } else { " " };
+                    Some(SharedString::from(format!(
+                        "<details{open}>\n<summary>More</summary>\n\n- [{mark}] hidden\n\n</details>"
+                    )))
+                })
+                .on_task_press(move |e: &TextViewTaskPressEvent| done.set(e.checked)),
+        )
+}
+
+#[test]
+fn a_disclosure_stays_as_the_reader_left_it_when_its_block_is_made_again() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DisclosureWithTask,
+    >()))
+    .unwrap();
+    app.wait_for("More").unwrap();
+    assert!(!app.shows("hidden"));
+    app.press("More").unwrap();
+    app.wait_for("hidden").unwrap();
+    // A task ticked in it changes its block, the reply's end its options.
+    app.press("label:hidden").unwrap();
+    app.wait_for("done true, streaming true, open false")
+        .unwrap();
+    assert!(app.shows("hidden"), "closed by its task");
+    app.press("End").unwrap();
+    app.wait_for("done true, streaming false, open false")
+        .unwrap();
+    assert!(app.shows("hidden"), "closed by the reply's end");
+    // Closed by the reader, it opens when the document says so.
+    app.press("More").unwrap();
+    assert!(!app.shows("hidden"));
+    app.press("Write open").unwrap();
+    app.wait_for("hidden").unwrap();
+}
+
 /// A numbered list with a bulleted one nested in its second item.
 #[component]
 fn NestedLists() -> impl IntoElement {
