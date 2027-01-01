@@ -1319,13 +1319,6 @@ impl<M: TextEngine> Core<M> {
         self.measure_in_root(id).map(|(m, _)| m)
     }
 
-    /// The `testID` of view `id`: what a warning names it by.
-    #[doc(hidden)]
-    pub fn test_id(&self, id: NodeId) -> Option<&str> {
-        let node = &self.nodes[self.key(id).ok()? as usize];
-        node.props.as_ref()?.test_id.as_deref()
-    }
-
     /// The box view `id` takes up in its root view: from where
     /// [`Self::measure`] places it, as large as the zoom of the scroll
     /// views around it shows it (`Measurement::frame` keeps the size it is

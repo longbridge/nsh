@@ -91,7 +91,6 @@ fn public_api_is_typed() {
 }
 
 use std::{
-    hash::BuildHasher as _,
     io,
     mem::ManuallyDrop,
     rc::Rc,
@@ -149,7 +148,7 @@ pub const COMPILED_VERSIONS: &[&str] = &[
 /// Signed packages, release-key certificates, revocations and trust stores.
 #[cfg(feature = "packages")]
 pub use nsh_package as package;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::{FileStorage, resolve_data_dir, support_dir};
 
@@ -2884,8 +2883,14 @@ const MAX_LIST_ROUNDS: usize = 8;
 /// ([`CirclingLayouts`]).
 const MAX_LEFTOVER_TURNS: u32 = 16;
 
+/// Turns in a row with work left over after which [`CirclingLayouts`] looks
+/// for a layout that goes round in circles: about 4,000 rounds, some 8 seconds
+/// at 60 Hz. A chain that comes back to the same frames but does end (a hidden
+/// view that measures one label after another) looks the same until then.
+const CIRCLING_TURNS: u32 = 512;
+
 /// How often a view reports the same frame, once [`CirclingLayouts`] counts,
-/// before it counts as going round in circles.
+/// before its reports of it are held.
 const MAX_SAME_LAYOUTS: u32 = 3;
 
 /// How often letting a view's report go may bring other views back, before
@@ -2893,57 +2898,48 @@ const MAX_SAME_LAYOUTS: u32 = 3;
 /// moves it).
 const MAX_RELEASES: u32 = 8;
 
-/// The frames [`CirclingLayouts`] counts before it starts over (a view that
-/// grows for good reports a new one each time), and the views it awaits.
+/// What a view that comes back itself counts of [`MAX_RELEASES`]: a listener
+/// that gets where it is going in another report or two is not at fault.
+const OWN_RETURN: u32 = 3;
+
+/// The frames [`CirclingLayouts`] counts before it starts over.
 const MAX_LAYOUTS_HEARD: usize = 16 * 1024;
-
-/// One commit in so many is looked at until a frame comes back, from the
-/// middle of the first so many on: a chain that does end pays next to nothing.
-/// Odd, for the looks to move along a circle of 16, 32 ... rounds.
-const COMMITS_A_LOOK: u32 = 31;
-
-/// A view's report of its frame to its layout listener.
-fn layout_event((id, frame): (NodeId, Bounds<Points>)) -> JsEvent {
-    JsEvent::Event(id, EventKind::Layout, EventPayload::Layout(frame))
-}
-
-fn frame_bits(Bounds { origin, size }: Bounds<Points>) -> [u32; 4] {
-    [origin.x, origin.y, size.width, size.height].map(|n| n.0.to_bits())
-}
 
 /// Ends layouts that go round in circles: a layout listener whose change
 /// brings its view back to a frame it reported (#9513: an edge that snaps to
-/// the other device pixel), for good. It exists only while commits follow
-/// [`MAX_LEFTOVER_TURNS`] turns that never settled.
+/// the other device pixel), for good. It exists for a few commits at a time
+/// ([`CirclingLayouts::due`]): a long chain that does end pays next to nothing.
 ///
 /// Views that only move along report the same frames over and over as well,
 /// and their listeners are to hear the last one. So every report that comes
-/// back is held, and once the layout settled without them they are let go
-/// one by one. A view that comes back itself after that is moved by its own
-/// listener: its next report is not let go, with a warning. Frames that do
-/// not come back (a size fitted a step a report) are never held: they may
-/// settle.
-///
-/// Until the first frame comes back it keeps a hash of one frame of each view,
-/// in one commit of [`COMMITS_A_LOOK`]: a chain that does end may report
-/// thousands of frames on its way.
-#[derive(Default)]
+/// back is held, and once the layout settled without them they are let go:
+/// all at once, and when that brings views back, half as many. A view that
+/// comes back itself when only its report went, three times, is moved by its
+/// own listener: its next report is not let go, with a warning. Frames that do not come back
+/// (a size fitted a step a report) are never held: they may settle.
 struct CirclingLayouts {
-    /// Commits begun.
-    commits: u32,
-    /// The hash of the frame of each view that may come back, and how many
-    /// reports of the view were looked at.
-    awaited: FxHashMap<NodeId, (u32, u32)>,
-    /// One did: from then on every report counts, in `heard`.
-    counting: bool,
+    /// The turn it gives up at, unless the layout settled by then.
+    until: u32,
+    /// Only the views stopped before count ([`State::stopped_layouts`]).
+    stopped_only: bool,
     /// How often each view reported a frame (the bits of its numbers).
     heard: FxHashMap<(NodeId, [u32; 4]), u32>,
-    /// The reports held, the last one of each view.
-    held: Vec<(NodeId, Bounds<Points>)>,
-    /// The view whose report was let go last, until the layout settles.
-    released: Option<NodeId>,
-    /// How often letting a view's report go brought others back;
-    /// [`MAX_RELEASES`] once it came back itself.
+    /// The views held so far in the order they first were, with the report
+    /// held now.
+    held: Vec<(NodeId, Option<Bounds<Points>>)>,
+    /// Where a view is in `held`.
+    places: FxHashMap<NodeId, usize>,
+    /// How many of `held` have a report.
+    holding: usize,
+    /// How many reports the next release lets go at most.
+    batch: usize,
+    /// How many the last one let go, and the view if it was one; 0 before the
+    /// first and once it brought a view back.
+    released: (usize, Option<NodeId>),
+    /// How often a release of several brought views back.
+    splits: usize,
+    /// How often letting a view's report go alone brought others back, or
+    /// itself ([`OWN_RETURN`]).
     brought_back: FxHashMap<NodeId, u32>,
     /// The layout settled in this commit, and reports are let go.
     settled: bool,
@@ -2952,91 +2948,151 @@ struct CirclingLayouts {
 // `commit` calls the cold ones. Out of line, they leave its code as it is
 // without them.
 impl CirclingLayouts {
-    /// Another commit follows. If the last one never settled, something else
-    /// goes on: the reports it held go out, once a commit.
+    /// Whether to look for circles from the commit after `turns` turns with
+    /// work left on: at 512, 1024, 2048 ..., for a 32nd as many commits, so
+    /// that a longer circle is found later. A view that was stopped before
+    /// is looked for earlier.
     #[cold]
     #[inline(never)]
-    fn begin_commit(&mut self, events: &mut Vec<JsEvent>) {
-        self.commits = self.commits.wrapping_add(1);
-        // An app may make new views for good.
-        if self.awaited.len() > MAX_LAYOUTS_HEARD {
-            self.awaited.clear();
+    fn due(turns: u32, stopped_before: bool) -> Option<Box<Self>> {
+        let stopped_only = turns < CIRCLING_TURNS;
+        if !turns.is_power_of_two() || (stopped_only && !stopped_before) {
+            return None;
         }
-        if !std::mem::take(&mut self.settled) {
-            self.released = None;
-            events.extend(self.held.drain(..).map(layout_event));
+        Some(Box::new(Self {
+            until: turns.saturating_add((turns / 32).max(16)),
+            stopped_only,
+            heard: FxHashMap::default(),
+            held: Vec::new(),
+            places: FxHashMap::default(),
+            holding: 0,
+            batch: usize::MAX,
+            released: (0, None),
+            splits: 0,
+            brought_back: FxHashMap::default(),
+            settled: false,
+        }))
+    }
+
+    /// Another commit follows. If the last one never settled, something else
+    /// goes on: the reports it held go out, once a commit. False when it is
+    /// time to give up.
+    #[cold]
+    #[inline(never)]
+    fn begin_commit(&mut self, turns: u32, events: &mut Vec<JsEvent>) -> bool {
+        if std::mem::take(&mut self.settled) {
+            return true;
         }
+        self.released = (0, None);
+        self.let_go(usize::MAX, |_| true, events);
+        turns < self.until
     }
 
     /// Takes the reports that come back out of those a round made.
     #[cold]
     #[inline(never)]
-    fn sift(&mut self, events: &mut Vec<JsEvent>) {
-        if !self.counting {
-            if self.commits % COMMITS_A_LOOK == COMMITS_A_LOOK / 2 {
-                self.counting = events.iter().any(|event| match event {
-                    JsEvent::Event(id, EventKind::Layout, EventPayload::Layout(frame)) => {
-                        self.came_back(*id, *frame)
-                    }
-                    _ => false,
-                });
-            }
-            return;
-        }
+    fn sift(&mut self, stopped: &FxHashSet<NodeId>, events: &mut Vec<JsEvent>) {
         let (mut any, mut own) = (false, false);
         events.retain(|event| {
             let JsEvent::Event(id, EventKind::Layout, EventPayload::Layout(frame)) = event else {
                 return true;
             };
             let (id, frame) = (*id, *frame);
-            self.held.retain(|(held, _)| *held != id);
-            if !self.comes_back(id, frame) {
+            if self.stopped_only && !stopped.contains(&id) {
                 return true;
             }
-            any = true;
-            own |= self.released == Some(id);
-            self.held.push((id, frame));
-            false
+            let back = self.comes_back(id, frame);
+            any |= back;
+            own |= back && self.released.1 == Some(id);
+            self.hold(id, back.then_some(frame));
+            !back
         });
-        if let Some(released) = self.released.filter(|_| any) {
-            let times = self.brought_back.entry(released).or_default();
-            *times = if own { MAX_RELEASES } else { *times + 1 };
+        if !any {
+            return;
+        }
+        match std::mem::take(&mut self.released) {
+            (0, _) => {}
+            (_, Some(id)) => {
+                let times = self.brought_back.entry(id).or_default();
+                *times += if own { OWN_RETURN } else { 1 };
+                // What it moved is still now: the others start over.
+                if *times >= MAX_RELEASES {
+                    self.brought_back.retain(|_, n| *n >= MAX_RELEASES);
+                }
+                self.batch = 1;
+            }
+            (several, None) => {
+                self.splits += 1;
+                self.batch = several / 2;
+            }
         }
     }
 
-    /// The layout settled: lets the next report go, if one is left that may
+    /// Holds a view's report in place of the one held, or none.
+    fn hold(&mut self, id: NodeId, report: Option<Bounds<Points>>) {
+        let place = match self.places.get(&id) {
+            Some(place) => *place,
+            None if report.is_none() => return,
+            None => {
+                self.places.insert(id, self.held.len());
+                self.held.push((id, None));
+                self.held.len() - 1
+            }
+        };
+        let held = &mut self.held[place].1;
+        self.holding -= usize::from(held.is_some());
+        self.holding += usize::from(report.is_some());
+        *held = report;
+    }
+
+    /// Lets the first `most` reports of the views that `may_go` go; how many
+    /// did, and the last view of them.
+    fn let_go(
+        &mut self,
+        most: usize,
+        may_go: impl Fn(&NodeId) -> bool,
+        events: &mut Vec<JsEvent>,
+    ) -> (usize, Option<NodeId>) {
+        let (mut count, mut last) = (0, None);
+        if self.holding == 0 {
+            return (count, last);
+        }
+        for (id, held) in &mut self.held {
+            if count == most {
+                break;
+            }
+            if held.is_some() && may_go(id) {
+                events.extend(held.take().map(|frame| {
+                    JsEvent::Event(*id, EventKind::Layout, EventPayload::Layout(frame))
+                }));
+                (count, last) = (count + 1, Some(*id));
+            }
+        }
+        self.holding -= count;
+        (count, last)
+    }
+
+    /// The layout settled: lets the next reports go, if any are left that may
     /// be.
     #[cold]
     #[inline(never)]
     fn release(&mut self, events: &mut Vec<JsEvent>) -> bool {
         self.settled = true;
-        self.released = None;
-        let may_go = |(id, _): &(NodeId, Bounds<Points>)| {
-            self.brought_back.get(id).is_none_or(|n| *n < MAX_RELEASES)
-        };
-        let Some(next) = self.held.iter().position(may_go) else {
-            return false;
-        };
-        let report = self.held.remove(next);
-        self.released = Some(report.0);
-        events.push(layout_event(report));
-        true
-    }
-
-    /// Whether the view is back at the frame awaited of it: its 1st, 2nd, 4th,
-    /// 8th ... report, to get past the length of the circle.
-    fn came_back(&mut self, id: NodeId, frame: Bounds<Points>) -> bool {
-        // As a tuple, which hashes number by number: an array does as bytes.
-        let hash = FxBuildHasher.hash_one(<(_, _, _, _)>::from(frame_bits(frame))) as u32;
-        let (awaited, reports) = self.awaited.entry(id).or_default();
-        if *reports > 0 && *awaited == hash {
-            return true;
+        // The last release brought nothing back: twice as many go.
+        if self.released.0 > 0 {
+            self.batch = self.batch.saturating_mul(2);
         }
-        *reports = reports.wrapping_add(1);
-        if reports.is_power_of_two() {
-            *awaited = hash;
+        // Views that bring each other back only when let go together would
+        // go on for good: after as many splits as views, one at a time.
+        if self.splits > self.held.len() {
+            self.batch = 1;
         }
-        false
+        let brought_back = std::mem::take(&mut self.brought_back);
+        let may_go = |id: &NodeId| brought_back.get(id).is_none_or(|n| *n < MAX_RELEASES);
+        let (count, last) = self.let_go(self.batch, may_go, events);
+        self.brought_back = brought_back;
+        self.released = (count, last.filter(|_| count == 1));
+        count > 0
     }
 
     /// Counts a report; whether the view made it more than
@@ -3045,27 +3101,31 @@ impl CirclingLayouts {
         if self.heard.len() == MAX_LAYOUTS_HEARD {
             self.heard.clear();
         }
-        let times = self.heard.entry((id, frame_bits(frame))).or_default();
+        let Bounds { origin, size } = frame;
+        let bits = [origin.x, origin.y, size.width, size.height].map(|n| n.0.to_bits());
+        let times = self.heard.entry((id, bits)).or_default();
         *times += 1;
         *times > MAX_SAME_LAYOUTS
     }
 
-    /// The layout settled for good: names the views whose reports it took to
-    /// hold.
+    /// The layout settled for good: warns of the views whose reports it took
+    /// to hold, and notes them.
     #[cold]
     #[inline(never)]
-    fn warn<M: TextEngine>(&self, core: &Core<M>) {
+    fn finish<M: TextEngine>(&self, core: &Core<M>, stopped: &mut FxHashSet<NodeId>) {
+        if self.holding == 0 {
+            return;
+        }
+        stopped.retain(|id| core.measure(*id).is_some());
         for (id, frame) in &self.held {
             // Removed meanwhile.
-            if core.measure(*id).is_none() {
+            let Some(frame) = frame.filter(|_| core.measure(*id).is_some()) else {
                 continue;
-            }
-            let name = core
-                .test_id(*id)
-                .map_or_else(|| "a view".to_owned(), |id| format!("the view `{id}`"));
+            };
+            stopped.insert(*id);
             log::warn!(
                 target: "js",
-                "onLayout of {name} kept changing the layout it reports, and is not called for \
+                "onLayout of a view kept changing the layout it reports, and is not called for \
                  the last change: the view stays at {} x {}, at ({}, {}) in its parent. Its size \
                  or position should not depend on what its own onLayout reports",
                 frame.size.width.0,
@@ -4713,6 +4773,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             area_waits: AreaWaits::default(),
             leftover_turns: 0,
             circling: None,
+            stopped_layouts: FxHashSet::default(),
             frame_turn: false,
             frames_seen: false,
             ops: Vec::new(),
@@ -6181,8 +6242,12 @@ struct State<M: TextEngine> {
     /// Commits in a row that ended with work left over
     /// ([`State::work_left_over`]); 0 once one ends with none.
     leftover_turns: u32,
-    /// Ends layouts that go round in circles, past [`MAX_LEFTOVER_TURNS`].
+    /// Ends layouts that go round in circles, long past
+    /// [`MAX_LEFTOVER_TURNS`].
     circling: Option<Box<CirclingLayouts>>,
+    /// The views it stopped, which soon go round again once something else
+    /// changes their layout.
+    stopped_layouts: FxHashSet<NodeId>,
     /// This turn handled a display frame: it makes a slice of the paced
     /// remainder (views and overscan binds waiting), other turns leave it.
     frame_turn: bool,
@@ -6959,7 +7024,7 @@ impl<M: TextEngine> State<M> {
             || script.is_some_and(Script::has_posted)
             // Reports held in a commit that ran out of rounds for something
             // else (a list's rows).
-            || self.circling.as_ref().is_some_and(|c| !c.held.is_empty())
+            || self.circling.as_ref().is_some_and(|c| c.holding > 0)
     }
 
     /// Asks the platform for a frame when JS or a component's task waits
@@ -7114,9 +7179,15 @@ impl<M: TextEngine> State<M> {
         // Past the turns that may go on at once, whatever still changes the
         // layout may be going round in circles.
         if self.leftover_turns >= MAX_LEFTOVER_TURNS {
-            self.circling
-                .get_or_insert_default()
-                .begin_commit(&mut self.events);
+            let turns = self.leftover_turns;
+            if let Some(circling) = &mut self.circling
+                && !circling.begin_commit(turns, &mut self.events)
+            {
+                self.circling = None;
+            }
+            if self.circling.is_none() {
+                self.circling = CirclingLayouts::due(turns, !self.stopped_layouts.is_empty());
+            }
         }
         for _ in 0..MAX_LIST_ROUNDS {
             // Requests from the previous round (or frame) first.
@@ -7232,7 +7303,7 @@ impl<M: TextEngine> State<M> {
                 self.circling = None;
             }
             if let Some(circling) = &mut self.circling {
-                circling.sift(&mut self.events);
+                circling.sift(&self.stopped_layouts, &mut self.events);
             }
             // URLs the platform opens go out in another round.
             let urls = self.open_urls();
@@ -7321,7 +7392,7 @@ impl<M: TextEngine> State<M> {
                 };
                 if !released {
                     if let Some(circling) = self.circling.take() {
-                        circling.warn(&self.core);
+                        circling.finish(&self.core, &mut self.stopped_layouts);
                     }
                     break;
                 }

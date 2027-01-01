@@ -612,6 +612,7 @@ const measure = (width: number) => {
   reports += 1;
   measured.set(width);
 };
+console.log("NAME starts");
 setInterval(() => shown.set(`${performance.now()} ${reports} ${outer} ${follower}`), 500);
 mount(() => (
   <View>
@@ -642,7 +643,7 @@ const CIRCLING_BOX: &str = r#"<View
         />"#;
 
 /// Runs [`CIRCLING`] as `name` at `pixel_ratio`: the reports the box's
-/// listener has heard after half a second and after two. The others must
+/// listener has heard after ten seconds and after eleven. The others must
 /// have heard the frames their views ended with.
 fn circling_reports(name: &str, circling: &str, pixel_ratio: f32) -> (u32, u32) {
     let (engine, rx) = start_app(
@@ -681,20 +682,27 @@ fn circling_reports(name: &str, circling: &str, pixel_ratio: f32) -> (u32, u32) 
         assert!((heard[3] - follower).abs() < 0.01, "{last}: at {follower}");
         heard[1] as u32
     };
-    (reports(500, "500"), reports(1500, "2000"))
+    (reports(10_000, "10000"), reports(1000, "11000"))
 }
 
-/// The box stops, with one warning that names it and none for the views it
-/// moves along.
+/// The warnings of layouts that go round in circles, of the engine that
+/// logged `marker`.
+fn warnings(marker: &str) -> Vec<String> {
+    crate::logs::lines_containing_on_thread_of(marker, "onLayout of a view")
+}
+
+/// The box stops, with one warning that has its size and none for the views
+/// it moves along.
 fn assert_stops(name: &str, circling: &str) {
     crate::logs::capture();
     let (early, late) = circling_reports(name, circling, 1.25);
-    assert!(early > 8, "it goes back and forth at 1.25: {early} reports");
-    assert!(early < 300, "{early} reports");
+    // Not before a long chain that ends would have: some 4,000 rounds, of
+    // which the component's reports take two each.
+    assert!((2000..5000).contains(&early), "{early} reports");
     assert_eq!(early, late, "no report once it stopped");
-    let warnings = crate::logs::lines_containing(&format!("`{name}-"));
+    let warnings = warnings(&format!("{name} starts"));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains(&format!("{name}-box")), "{warnings:?}");
+    assert!(warnings[0].contains(" x 20, "), "{warnings:?}");
 }
 
 #[test]
@@ -750,10 +758,11 @@ fn start_root<M: nsh_core::element::Component<Props = ()>>() -> (Engine, Receive
 /// layout, and the last one is to hear where it ends.
 #[component]
 fn Toggling() -> impl IntoElement {
-    let toggling = |id: &'static str| {
+    log::debug!(target: "js", "toggling starts");
+    let toggling = |width: f32| {
         let height = signal(10.0f32);
         view()
-            .test_id(id)
+            .w(px(width))
             .h(move || px(height.get()))
             .on_layout(move |bounds: &Bounds<Points>| {
                 height.set(if bounds.size.height.0 < 10.5 {
@@ -765,11 +774,10 @@ fn Toggling() -> impl IntoElement {
     };
     let follower = signal(0.0f32);
     view()
-        .child(toggling("toggling-one"))
-        .child(toggling("toggling-two"))
+        .child(toggling(71.0))
+        .child(toggling(72.0))
         .child(
             view()
-                .test_id("toggling-follower")
                 .h(px(60.0))
                 .on_layout(move |bounds: &Bounds<Points>| follower.set(bounds.origin.y.0)),
         )
@@ -780,28 +788,27 @@ fn Toggling() -> impl IntoElement {
 fn several_layouts_that_go_round_in_circles_all_stop() {
     crate::logs::capture();
     let (engine, rx) = start_root::<Toggling>();
-    advance(&engine, 1000);
+    advance(&engine, 10_000);
     let (heard, frame) = text_and_frame(&rx, 60.0);
     assert_eq!(heard, frame.origin.y.0.to_string());
     advance(&engine, 1000);
     assert_eq!(rx.try_iter().count(), 0, "it stopped");
-    let mut warnings = crate::logs::lines_containing("`toggling-");
+    let mut warnings = warnings("toggling starts");
     warnings.sort();
     assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(warnings[0].contains("toggling-one") && warnings[1].contains("toggling-two"));
+    assert!(warnings[0].contains(" 71 x ") && warnings[1].contains(" 72 x "));
 }
 
-/// A view that shrinks for 360 reports, longer than the turns at once, and
-/// then goes through the same 30 heights over and over, above one that shows
+/// A view that shrinks for 360 reports, and then goes through the same 30 heights over and over, above one that shows
 /// where it is.
 #[component]
 fn Cycling() -> impl IntoElement {
+    log::debug!(target: "js", "cycling starts");
     let height = signal(400.0f32);
     let follower = signal(0.0f32);
     view()
         .child(
             view()
-                .test_id("cycling")
                 .h(move || px(height.get()))
                 .on_layout(move |bounds: &Bounds<Points>| {
                     height.set(if bounds.size.height.0 > 10.5 {
@@ -823,12 +830,12 @@ fn Cycling() -> impl IntoElement {
 fn a_layout_that_comes_back_after_many_others_stops_too() {
     crate::logs::capture();
     let (engine, rx) = start_root::<Cycling>();
-    advance(&engine, 10_000);
+    advance(&engine, 20_000);
     let (heard, frame) = text_and_frame(&rx, 60.0);
     assert_eq!(heard, frame.origin.y.0.to_string());
     advance(&engine, 1000);
     assert_eq!(rx.try_iter().count(), 0, "it stopped");
-    let warnings = crate::logs::lines_containing("`cycling`");
+    let warnings = warnings("cycling starts");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
 }
 
@@ -836,28 +843,24 @@ fn a_layout_that_comes_back_after_many_others_stops_too() {
 /// by the height it hears: only the first keeps the layout going.
 #[component]
 fn Placing() -> impl IntoElement {
+    log::debug!(target: "js", "placing starts");
     let (height, place) = (signal(10.0f32), signal(0.0f32));
     view()
         .child(
             view()
-                .test_id("placing-outer")
                 .on_layout(move |bounds: &Bounds<Points>| place.set(bounds.size.height.0))
-                .child(
-                    view()
-                        .test_id("placing-toggle")
-                        .h(move || px(height.get()))
-                        .on_layout(move |bounds: &Bounds<Points>| {
-                            height.set(if bounds.size.height.0 < 10.5 {
-                                11.0
-                            } else {
-                                10.0
-                            });
-                        }),
-                ),
+                .child(view().w(px(73.0)).h(move || px(height.get())).on_layout(
+                    move |bounds: &Bounds<Points>| {
+                        height.set(if bounds.size.height.0 < 10.5 {
+                            11.0
+                        } else {
+                            10.0
+                        });
+                    },
+                )),
         )
         .child(
             view()
-                .test_id("placing-placed")
                 .w(move || px(place.get()))
                 .h(px(60.0))
                 .on_layout(|_: &Bounds<Points>| {}),
@@ -869,52 +872,236 @@ fn Placing() -> impl IntoElement {
 fn a_view_that_places_another_by_a_layout_that_circles_hears_its_last() {
     crate::logs::capture();
     let (engine, rx) = start_root::<Placing>();
-    advance(&engine, 1000);
+    advance(&engine, 10_000);
     // Below the outer view, as wide as that is tall.
     let (_, placed) = text_and_frame(&rx, 60.0);
     assert_eq!(placed.origin.y, placed.size.width);
     advance(&engine, 1000);
     assert_eq!(rx.try_iter().count(), 0, "it stopped");
-    let warnings = crate::logs::lines_containing("`placing-");
+    let warnings = warnings("placing starts");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains("placing-toggle"), "{warnings:?}");
+    assert!(warnings[0].contains(" 73 x "), "{warnings:?}");
 }
 
-/// The steps [`Fitting`] takes: some follow the first look for a circle, after
-/// about 250 rounds.
-const FITS: u32 = 301;
-
 /// A view its listener makes taller a step a report until it fits, beside
-/// one that goes between two heights meanwhile and only shows its own.
+/// `VIEWS` that go between three widths meanwhile and only note their own.
+/// The steps take it past where layouts that go round in circles are looked
+/// for, by a commit or so.
+const FITS: u32 = 4_150;
+const VIEWS: usize = 40;
+
 #[component]
 fn Fitting() -> impl IntoElement {
+    log::debug!(target: "js", "fitting starts");
     let steps = signal(1u32);
-    let beside = signal(0.0f32);
+    let beside = signal([0.0f32; VIEWS]);
+    let mut root = view().child(view().h(move || px(100.0 + steps.get() as f32)).on_layout(
+        move |_: &Bounds<Points>| {
+            steps.update(|n| *n = FITS.min(*n + 1));
+        },
+    ));
+    for i in 0..VIEWS {
+        root = root.child(
+            view()
+                .w(move || px(20.0 + (steps.get() % 3) as f32))
+                .h(px(60.0))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    beside.update(|widths| widths[i] = bounds.size.width.0);
+                }),
+        );
+    }
+    root.child(text(move || {
+        let widths = beside.get();
+        let last = 20.0 + (FITS % 3) as f32;
+        let heard = widths.iter().filter(|width| **width == last).count();
+        format!("{} {heard}", steps.get())
+    }))
+}
+
+#[test]
+fn views_beside_a_long_chain_hear_their_last_layout_as_it_ends() {
+    crate::logs::capture();
+    let (engine, rx) = start_root::<Fitting>();
+    let mut last = String::new();
+    for _ in 0..1000 {
+        advance(&engine, 16);
+        let heard = shown(&rx, &mut last);
+        if let Some(heard) = heard.strip_prefix(&format!("{FITS} ")) {
+            // Within the frame, not one a round.
+            assert_eq!(heard, VIEWS.to_string());
+            assert!(warnings("fitting starts").is_empty());
+            return;
+        }
+    }
+    panic!("the steps never came to their end: {last}");
+}
+
+/// How many labels [`MeasuringAll`] measures.
+const LABELS: u32 = 1000;
+
+/// One view measures labels one after another: its listener shows the next.
+/// Their widths come back, as those of a layout that goes round in circles.
+#[component]
+fn MeasuringAll() -> impl IntoElement {
+    log::debug!(target: "js", "measuring starts");
+    let label = signal(0u32);
+    let measured = signal(0u32);
     view()
-        .child(view().h(move || px(100.0 + steps.get() as f32)).on_layout(
+        .child(
+            view()
+                .w(move || px(30.0 + (label.get() % 3) as f32))
+                .on_layout(move |_: &Bounds<Points>| {
+                    measured.update(|n| *n += 1);
+                    label.update(|n| *n = (LABELS - 1).min(*n + 1));
+                }),
+        )
+        .child(text(move || measured.get().to_string()))
+}
+
+#[test]
+fn a_view_that_measures_labels_one_after_another_gets_through_them() {
+    crate::logs::capture();
+    let (engine, rx) = start_root::<MeasuringAll>();
+    advance(&engine, 5000);
+    assert_eq!(shown(&rx, &mut String::new()), LABELS.to_string());
+    assert!(warnings("measuring starts").is_empty());
+}
+
+/// A view that toggles its own height, and starts again after 15 seconds.
+#[component]
+fn Restarting() -> impl IntoElement {
+    log::debug!(target: "js", "restarting starts");
+    let (height, base) = (signal(10.0f32), signal(0.0f32));
+    let reports = signal(0u32);
+    spawn(async move {
+        timer(Duration::from_secs(15)).await;
+        base.set(100.0);
+    });
+    view()
+        .child(view().h(move || px(base.get() + height.get())).on_layout(
             move |_: &Bounds<Points>| {
-                steps.update(|n| *n = FITS.min(*n + 1));
+                reports.update(|n| *n += 1);
+                height.update(|h| *h = if *h < 10.5 { 11.0 } else { 10.0 });
+            },
+        ))
+        .child(text(move || reports.get().to_string()))
+}
+
+#[test]
+fn a_layout_that_was_stopped_stops_sooner_the_next_time() {
+    crate::logs::capture();
+    let (engine, rx) = start_root::<Restarting>();
+    let mut last = String::new();
+    advance(&engine, 14_000);
+    let first: u32 = shown(&rx, &mut last).parse().unwrap();
+    assert!((4000..5000).contains(&first), "{first} reports");
+    advance(&engine, 2000);
+    let again = shown(&rx, &mut last).parse::<u32>().unwrap() - first;
+    assert!((8..300).contains(&again), "{again} more reports");
+    assert_eq!(warnings("restarting starts").len(), 2);
+}
+
+/// Two views that toggle their heights for good, in a view that is as tall as
+/// both, whose listener makes it as wide as that: it takes a report or two
+/// more to get there, and is not at fault.
+#[component]
+fn Following() -> impl IntoElement {
+    log::debug!(target: "js", "following starts");
+    let toggling = |width: f32| {
+        let height = signal(10.0f32);
+        view()
+            .w(px(width))
+            .h(move || px(height.get()))
+            .on_layout(move |bounds: &Bounds<Points>| {
+                height.set(if bounds.size.height.0 < 10.5 {
+                    11.0
+                } else {
+                    10.0
+                });
+            })
+    };
+    let (width, heard) = (signal(100.0f32), signal(0.0f32));
+    view()
+        .items_start()
+        .child(
+            view()
+                .w(move || px(width.get()))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    width.set(80.0 + bounds.size.height.0);
+                    heard.set(bounds.size.width.0);
+                })
+                .child(toggling(71.0))
+                .child(toggling(72.0)),
+        )
+        .child(
+            view()
+                .w(move || px(heard.get()))
+                .h(px(60.0))
+                .on_layout(|_: &Bounds<Points>| {}),
+        )
+        .child(text("following"))
+}
+
+#[test]
+fn a_view_that_follows_layouts_that_circle_is_not_stopped() {
+    crate::logs::capture();
+    let (engine, rx) = start_root::<Following>();
+    advance(&engine, 10_000);
+    let (_, last) = text_and_frame(&rx, 60.0);
+    // It heard its last width, which is that of its last height.
+    assert_eq!(last.size.width.0, 80.0 + last.origin.y.0);
+    advance(&engine, 1000);
+    assert_eq!(rx.try_iter().count(), 0, "it stopped");
+    let mut warnings = warnings("following starts");
+    warnings.sort();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains(" 71 x ") && warnings[1].contains(" 72 x "));
+}
+
+/// Two views whose listeners each size the other, so neither comes back by
+/// its own report alone, above one that shows where it is.
+#[component]
+fn Mutual() -> impl IntoElement {
+    log::debug!(target: "js", "mutual starts");
+    let (one, two) = (signal(10.0f32), signal(10.0f32));
+    let follower = signal(0.0f32);
+    view()
+        .child(
+            view()
+                .w(px(71.0))
+                .h(move || px(one.get()))
+                .on_layout(move |bounds: &Bounds<Points>| two.set(bounds.size.height.0)),
+        )
+        .child(view().w(px(72.0)).h(move || px(two.get())).on_layout(
+            move |bounds: &Bounds<Points>| {
+                one.set(if bounds.size.height.0 < 10.5 {
+                    11.0
+                } else {
+                    10.0
+                });
             },
         ))
         .child(
             view()
-                .test_id("fitting-beside")
-                .w(move || px(20.0 + (steps.get() % 2) as f32))
                 .h(px(60.0))
-                .on_layout(move |bounds: &Bounds<Points>| beside.set(bounds.size.width.0)),
+                .on_layout(move |bounds: &Bounds<Points>| follower.set(bounds.origin.y.0)),
         )
-        .child(text(move || beside.get().to_string()))
+        .child(text(move || follower.get().to_string()))
 }
 
 #[test]
-fn a_view_beside_a_slow_chain_hears_its_last_layout() {
+fn two_views_that_move_each_other_stop() {
     crate::logs::capture();
-    let (engine, rx) = start_root::<Fitting>();
-    advance(&engine, 1000);
+    let (engine, rx) = start_root::<Mutual>();
+    advance(&engine, 10_000);
     let (heard, frame) = text_and_frame(&rx, 60.0);
-    // The steps came to their end.
-    assert_eq!(frame.origin.y.0, 100.0 + FITS as f32);
-    assert_eq!(heard, frame.size.width.0.to_string());
-    assert_eq!(heard, "21");
-    assert!(crate::logs::lines_containing("`fitting-").is_empty());
+    assert_eq!(heard, frame.origin.y.0.to_string());
+    advance(&engine, 1000);
+    assert_eq!(rx.try_iter().count(), 0, "it stopped");
+    let warnings = warnings("mutual starts");
+    assert!(matches!(warnings.len(), 1 | 2), "{warnings:?}");
+    assert!(
+        warnings.iter().all(|w| !w.contains(" x 60, ")),
+        "{warnings:?}"
+    );
 }
