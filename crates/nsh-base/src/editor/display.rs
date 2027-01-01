@@ -36,7 +36,7 @@ use nsh_core::{
 };
 use ropey::Rope;
 use rustc_hash::FxHashMap;
-use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
+use unicode_segmentation::{GraphemeCursor, GraphemeIndices, UnicodeSegmentation};
 
 use super::{
     buffer::{Bias, Buffer, Change, LineSpan, map_offset},
@@ -1703,54 +1703,39 @@ impl DisplayMap {
     ) -> Option<usize> {
         let row = &self.rows[index];
         let start = row.range.start;
-        let mut starts: Vec<usize> = units(text, start, &[], false)
-            .map(|(at, ..)| start + at)
-            .collect();
         let wraps = self
             .rows
             .get(index + 1)
             .is_some_and(|next| next.line == row.line && !next.first);
-        starts.push(start + text.len());
-        // Near the one the platform finds there: asked in the middle first, a
-        // long row would be read all over.
-        let near = placed.nearest(shown, target);
-        let near = starts.partition_point(|&at| shown.display_offset(at) <= near);
         let mut lost = false;
         let room = self.room_of(row);
-        let mut x = |at: usize| match placed.x(shown, at) {
+        let mut x = |at: usize| match placed.x(shown, start + at) {
             Some(x) => x.min(room),
             None => {
                 lost = true;
                 0.0
             }
         };
-        // The first character whose middle is right of `target`.
-        let units = starts.len() - 1;
-        let (mut low, mut high) = (0, units);
-        let (mut next, mut step) = (near.saturating_sub(1).min(units), 1);
-        while low < high {
-            let at = next.clamp(low, high - 1);
-            if target < f32::midpoint(x(starts[at]), x(starts[at + 1])) {
-                high = at;
-                next = at.saturating_sub(step);
-            } else {
-                low = at + 1;
-                next = at + step;
-            }
-            // Further off each time, and in the middle once both ends are
-            // known.
-            step *= 2;
-            if low > 0 && high < units {
-                next = usize::midpoint(low, high);
-            }
+        // Near the one the platform finds there: a long row is not taken
+        // apart, nor asked about all over.
+        let near = shown.buffer_offset(placed.nearest(shown, target)) - start;
+        let mut starts = starts_near(text, near);
+        let mut low = first_right_of(target, &starts, near, &mut x);
+        // At an end of these that is not the text's, it can be further off.
+        let (first, last) = (starts[0], starts[starts.len() - 1]);
+        if (low == 0 && first > 0) || (low == starts.len() - 1 && last < text.len()) {
+            starts = units(text, start, &[], false).map(|(at, ..)| at).collect();
+            starts.push(text.len());
+            low = first_right_of(target, &starts, near, &mut x);
         }
+        let units = starts.len() - 1;
         if lost {
             return None;
         }
         // The end of a soft-wrapped row is where the next row starts.
         Some(match low == units && wraps && units > 0 {
-            true => starts[units - 1],
-            false => starts[low],
+            true => start + starts[units - 1],
+            false => start + starts[low],
         })
     }
 
@@ -1970,7 +1955,6 @@ impl RowText {
 
     /// Offset `display` of [`Self::text`] as a buffer offset (inside a
     /// tab's spaces: the tab's start; at a label: the start of its range).
-    #[cfg(test)]
     pub(crate) fn buffer_offset(&self, display: usize) -> usize {
         let display = display.min(self.text.len());
         let before = self
@@ -2856,6 +2840,59 @@ fn changed_bytes(old: &[FontRun], old_fonts: &[Font], fonts: &Fonts) -> Option<R
         .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
 }
 
+/// Where the graphemes of `text` within three of byte `at` start, and the one
+/// after them or the text's end.
+fn starts_near(text: &str, at: usize) -> Vec<usize> {
+    const EACH_WAY: usize = 3;
+    let mut cursor = GraphemeCursor::new(at, text.len(), true);
+    for _ in 0..EACH_WAY {
+        // The whole text is at hand: the cursor asks for no more.
+        if !matches!(cursor.prev_boundary(text, 0), Ok(Some(_))) {
+            break;
+        }
+    }
+    let mut starts = Vec::with_capacity(2 * EACH_WAY + 1);
+    // A text starts and ends a grapheme; `at` itself may be inside one.
+    starts.push(cursor.cur_cursor());
+    while starts.len() <= 2 * EACH_WAY
+        && let Ok(Some(next)) = cursor.next_boundary(text, 0)
+    {
+        starts.push(next);
+    }
+    starts
+}
+
+/// The first of the units starting at `starts` (the last of these is where
+/// they end) whose middle is right of `target`, the last one's index when
+/// none is: `x` rises with the offset. Looks at the unit at `near` first.
+fn first_right_of(
+    target: f32,
+    starts: &[usize],
+    near: usize,
+    mut x: impl FnMut(usize) -> f32,
+) -> usize {
+    let units = starts.len() - 1;
+    let near = starts.partition_point(|&at| at <= near);
+    let (mut low, mut high) = (0, units);
+    let (mut next, mut step) = (near.saturating_sub(1).min(units), 1);
+    while low < high {
+        let at = next.clamp(low, high - 1);
+        if target < f32::midpoint(x(starts[at]), x(starts[at + 1])) {
+            high = at;
+            next = at.saturating_sub(step);
+        } else {
+            low = at + 1;
+            next = at + step;
+        }
+        // Further off each time, and in the middle once both ends are known.
+        step *= 2;
+        if low > 0 && high < units {
+            next = usize::midpoint(low, high);
+        }
+    }
+    low
+}
+
 /// The graphemes of `text` with their byte offsets; ASCII text (where each
 /// byte is one) skips segmentation.
 fn graphemes(text: &str) -> Graphemes<'_> {
@@ -3714,6 +3751,43 @@ mod tests {
         let layout = map.layout(&buffer);
         assert_eq!(layout.locate(12), (2, Points::ZERO));
         assert_eq!(layout.offset_at(1, px(15.0)), 8);
+    }
+
+    #[test]
+    fn starts_near_an_offset_are_the_graphemes_around_it() {
+        for text in [
+            "",
+            "a",
+            "let value = 1;",
+            "用户点击「保存」后，应用会写入配置（见文档）。",
+            "e\u{301}用👩‍👩‍👧🇨🇳🇯🇵🇫🇷한국어 x\u{200d}y",
+        ] {
+            let mut all: Vec<usize> = graphemes(text).map(|(at, _)| at).collect();
+            all.push(text.len());
+            for (at, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                let near = starts_near(text, at);
+                let first = all.iter().position(|a| *a == near[0]).expect("a start");
+                assert_eq!(near, all[first..first + near.len()], "{text:?} at {at}");
+                // Three before it and the one after it, where there are.
+                let unit = all.partition_point(|a| *a <= at) - 1;
+                assert!(first <= unit.saturating_sub(2), "{text:?} at {at}");
+                assert!(first + near.len() > (unit + 1).min(all.len() - 1));
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_unit_right_of_a_point_is_found_from_anywhere() {
+        // Units 0, 10 and 20 wide.
+        let starts: Vec<usize> = (0..40).map(|i| i * 3).collect();
+        let x = |at: usize| (0..at / 3).map(|i| (i % 3 * 10) as f32).sum::<f32>();
+        for target in (-5..430).map(|t| t as f32) {
+            let middle = |i: &usize| f32::midpoint(x(starts[*i]), x(starts[*i + 1]));
+            let expected = (0..39).find(|i| target < middle(i)).unwrap_or(39);
+            for near in [0, 1, 30, 60, 116, 117] {
+                assert_eq!(first_right_of(target, &starts, near, x), expected);
+            }
+        }
     }
 
     #[test]
