@@ -200,7 +200,7 @@ view.load(Bundle::source(std::fs::read_to_string("app/bundle.js")?).into());
 
 各宿主视图都提供这些能力：
 
-- **与应用通信**：通过 `nsh/host` 在宿主与应用间传递启动参数、调用和事件（[iOS](./ios.md#talking-to-the-app)、[Android](./android.md#talking-to-the-app)）。
+- **与应用通信**：通过 `nsh` 的 `host` 在宿主与应用间传递启动参数、调用和事件（[iOS](./ios.md#talking-to-the-app)、[Android](./android.md#talking-to-the-app)）。
 - **原生组件**：宿主注册自己的视图（地图、图表）供应用使用（[原生组件](./native-components.md)）。
 - **主题**：宿主用自己的品牌 token 覆盖应用主题（[iOS](./ios.md#theme-overrides)、[Android](./android.md#theme-overrides)）；语言和字号跟随宿主设置（[设备与环境](./device-and-environment.md#in-an-embedding-app)）。
 - **限制与能力**：每个视图中的应用能使用什么（[沙箱与能力](./sandbox-and-capabilities.md)）。

@@ -63,7 +63,7 @@ impl<M: TextEngine> Core<M> {
             self.release_parted();
         }
         self.measure_cache.commit_seq += 1;
-        self.attachments_fitted.clear();
+        self.forget_fitted();
         self.flush_detached_all();
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).

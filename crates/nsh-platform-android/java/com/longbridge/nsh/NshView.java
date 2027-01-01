@@ -1178,7 +1178,8 @@ public class NshView extends FrameLayout {
     private int lifecycle;
     /**
      * The activity's state: 0 resumed, 1 paused or started again, 2 stopped. Resumed until the activity says
-     * otherwise.
+     * otherwise. Without an activity (a view in a service's window, such as a custom keyboard's), its window's: 0
+     * shown, 2 hidden.
      */
     private int activityLifecycle;
     /** The videos, which hear when the activity stops and starts again ({@link VideoBox#stoppedChanged}). */
@@ -1463,7 +1464,11 @@ public class NshView extends FrameLayout {
 
     /** The view's activity reported `state` (`lifecycle()`'s values). */
     private void activityState(Activity activity, int state) {
-        if (activity != activity(getContext())) return;
+        if (activity == activity(getContext())) hostState(state);
+    }
+
+    /** What shows the view, its activity or a service's window, went to `state` ({@link #activityLifecycle}). */
+    private void hostState(int state) {
         boolean wasStopped = stopped();
         activityLifecycle = state;
         if (stopped() != wasStopped) {
@@ -1514,12 +1519,23 @@ public class NshView extends FrameLayout {
 
     /** `lifecycle()` from the activity's state and the app's windows' focus. */
     private void updateLifecycle() {
-        int next = WindowFocus.lifecycle(activityLifecycle, AppFocus.FOCUS.has());
+        int next = WindowFocus.lifecycle(activityLifecycle, AppFocus.FOCUS.has() || usedWithoutFocus());
         if (next == lifecycle) return;
         lifecycle = next;
         // Out of the background: the next stay there trims the caches again.
         if (next != 2) Caches.shown();
         publishEnvironment(getRootWindowInsets());
+    }
+
+    /**
+     * Whether the view is in use without the focus: in a service's window that never takes it, as a keyboard's
+     * leaves it to the app being typed into.
+     */
+    private boolean usedWithoutFocus() {
+        if (activity(getContext()) != null) return false;
+        android.view.ViewGroup.LayoutParams params = getRootView().getLayoutParams();
+        return params instanceof WindowManager.LayoutParams
+                && (((WindowManager.LayoutParams) params).flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0;
     }
 
     /**
@@ -1750,6 +1766,9 @@ public class NshView extends FrameLayout {
             // What the activity did while the view was detached.
             Integer state = lifecycles.state(activity);
             if (state != null) activityState(activity, state);
+        } else {
+            // A window hidden from the start reports no visibility.
+            hostState(getWindowVisibility() == VISIBLE ? 0 : 2);
         }
         AppFocus.FOCUS.listen(appFocusChanged);
         if (hasWindowFocus()) {
@@ -1907,6 +1926,8 @@ public class NshView extends FrameLayout {
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
         windowShown = visibility == VISIBLE;
+        // No activity says when the app is in use: the window does.
+        if (activity(getContext()) == null) hostState(windowShown ? 0 : 2);
         if (!windowShown) return;
         if (framesParked) {
             framesParked = false;

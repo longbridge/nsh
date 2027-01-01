@@ -629,6 +629,10 @@ pub(super) struct Instance {
     pub(super) handlers: Handlers,
     /// The events of nested components, by their host.
     pub(super) event_handlers: EventHandlers,
+    /// Which of its own events have a handler, a bit each
+    /// ([`crate::element::component::event_bit`]), for its view as it is
+    /// made ([`crate::element::Scope::__hears`]).
+    heard: u16,
     /// The view's parts in the touch responder, by node.
     pub(super) responders: Responders,
     /// The app's `style` on the host, applied after the root's own inline
@@ -899,6 +903,7 @@ impl Instance {
             slots: Vec::new(),
             handlers: Handlers::default(),
             event_handlers: EventHandlers::default(),
+            heard: 0,
             responders: Responders::default(),
             app_style,
             dirty: false,
@@ -2373,7 +2378,7 @@ impl<M: TextEngine> Core<M> {
     /// by its registered name ([`crate::element::ComponentElement::by_name`]).
     fn create_instance_for(&mut self, host: NodeId, c: &crate::element::builder::ComponentEl) {
         let Some(type_id) = c.by_name else {
-            self.create_instance_of(host, c.name, c.make, c.spec, c.caller);
+            self.create_instance_of(host, c.name, c.make, c.spec, c.caller, c.heard);
             return;
         };
         let id = type_id();
@@ -2382,10 +2387,11 @@ impl<M: TextEngine> Core<M> {
         }
         match self.components.registry.make_type(id) {
             Some((spec, inner)) => {
-                self.insert_instance(host, Some(spec), Inner::Component(inner), c.caller)
+                let inner = Inner::Component(inner);
+                self.insert_instance(host, Some(spec), inner, c.caller, c.heard)
             }
             None => {
-                self.insert_instance(host, None, Inner::Missing, c.caller);
+                self.insert_instance(host, None, Inner::Missing, c.caller, c.heard);
                 self.components.by_name.insert(
                     host,
                     ByName {
@@ -3828,7 +3834,7 @@ impl<M: TextEngine> Core<M> {
                 (None, Inner::Missing)
             }
         };
-        self.insert_instance(host, spec, inner, crate::element::Owner::detached());
+        self.insert_instance(host, spec, inner, crate::element::Owner::detached(), 0);
     }
 
     /// View `host` becomes the host of the component `make` creates (a
@@ -3840,6 +3846,7 @@ impl<M: TextEngine> Core<M> {
         make: fn() -> Box<dyn AnyInstance>,
         spec: fn() -> ComponentSpec,
         caller: crate::element::Owner,
+        heard: u16,
     ) {
         if self.is_host(host) {
             return;
@@ -3850,17 +3857,20 @@ impl<M: TextEngine> Core<M> {
             .entry(name)
             .or_insert_with(|| Arc::new(spec()))
             .clone();
-        self.insert_instance(host, Some(spec), Inner::Component(make()), caller);
+        self.insert_instance(host, Some(spec), Inner::Component(make()), caller, heard);
     }
 
     /// `caller`: where a Rust element of the component was built (none for
-    /// JS's), whose context it reads after its own.
+    /// JS's), whose context it reads after its own. `heard`: which of its
+    /// events that element has a handler of (JS's come after:
+    /// [`Self::set_heard_by_js`]).
     fn insert_instance(
         &mut self,
         host: NodeId,
         spec: Option<Arc<ComponentSpec>>,
         mut inner: Inner,
         caller: crate::element::Owner,
+        heard: u16,
     ) {
         // A style JS set before the component prop.
         let app_style = self
@@ -3874,7 +3884,8 @@ impl<M: TextEngine> Core<M> {
         if let Inner::Component(c) = &mut inner {
             c.place(host, crate::element::Owner::current(), caller);
         }
-        let instance = Instance::new(inner, spec, Vec::new(), app_style);
+        let mut instance = Instance::new(inner, spec, Vec::new(), app_style);
+        instance.heard = heard;
         self.components.instances.insert(host, Box::new(instance));
         self.components.mark(host);
         // No box of its own while its view styles none of its layout and
@@ -4812,6 +4823,7 @@ impl<M: TextEngine> Core<M> {
                     return None;
                 }
                 inner.adopt(self.find_above(host, inst.above));
+                crate::element::reactive::making(host, inst.heard);
                 // A view that fails shows nothing.
                 caught(|| inner.view()).unwrap_or_else(|message| {
                     failure = Some(message);
@@ -12345,6 +12357,15 @@ impl<M: TextEngine> Core<M> {
         };
         if listened != was_listened {
             self.components.runtime.set_listened(id, listened);
+        }
+    }
+
+    /// JS has a handler of `events` of the component on `host`, a bit each,
+    /// sent once the component is there and before its view is made.
+    pub(super) fn set_heard_by_js(&mut self, host: NodeId, events: u16) {
+        self.components.runtime.set_listened(host, events != 0);
+        if let Some(inst) = self.components.instances.get_mut(&host) {
+            inst.heard = events;
         }
     }
 
