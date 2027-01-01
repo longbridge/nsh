@@ -41,6 +41,25 @@ final class Pictures {
     private ImageReader reader;
     private int width, height;
 
+    /** Sizes up to this fit every GPU that runs API 29 or later. */
+    private static final int ALWAYS_FITS = 4096;
+
+    /**
+     * Whether `width` × `height` px are more than the GPU's largest texture holds. Such a picture must not be taken: a
+     * WebView drawn into it cannot make its surface and ends the process, and no shader could read it anyway. Asks for
+     * the limit only where it matters: HWUI ends the process when asked before the first window has its surface.
+     */
+    static boolean tooLarge(int width, int height) {
+        if (width <= ALWAYS_FITS && height <= ALWAYS_FITS) return false;
+        RenderNode probe = new RenderNode("nsh-limits");
+        Canvas canvas = probe.beginRecording(1, 1);
+        try {
+            return width > canvas.getMaximumBitmapWidth() || height > canvas.getMaximumBitmapHeight();
+        } finally {
+            probe.endRecording();
+        }
+    }
+
     /** `drawing` at `width` × `height` px, handed to `sink`; false where it could not be taken. */
     boolean take(int width, int height, Drawing drawing, Sink sink) {
         if (width <= 0 || height <= 0) return false;

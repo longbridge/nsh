@@ -67,6 +67,10 @@ pub(crate) struct RustData {
     /// this in step with its handler lists; see
     /// [`super::Scope::has_listeners`]).
     pub(super) listened: rustc_hash::FxHashSet<crate::NodeId>,
+    /// The component whose view was made last, and which of its events have
+    /// a handler, a bit each ([`super::component::event_bit`]). Asked only
+    /// while a view is made ([`super::Scope::__hears`]).
+    made: (crate::NodeId, u16),
     /// What components read of the core (the free functions of [`super`]).
     pub(crate) ambient: super::Ambient,
     /// The APIs views registered, by host ([`super::Scope::methods`]).
@@ -185,6 +189,19 @@ pub(crate) fn try_with_data<R>(f: impl FnOnce(&mut RustData) -> R) -> Option<R> 
 /// Queues `event` of the component on `host` for the core.
 pub(crate) fn emit(host: crate::NodeId, event: Box<dyn super::builder::AnyEvent>) {
     graph().data.emits.push((host, event));
+}
+
+/// The view of the component on `host` is made next: `heard` of its events
+/// have a handler, a bit each.
+pub(crate) fn making(host: crate::NodeId, heard: u16) {
+    graph().data.made = (host, heard);
+}
+
+/// The events of the component on `host` with a handler, a bit each, while
+/// its view is made.
+pub(crate) fn heard(host: crate::NodeId) -> Option<u16> {
+    let (made, heard) = graph().data.made;
+    (made == host).then_some(heard)
 }
 
 /// Whether any handler is registered for the component on `host` (the core

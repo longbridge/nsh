@@ -1347,6 +1347,12 @@ impl Surface {
         false
     }
 
+    /// A nested AppKit run loop can run a queued block before the batch
+    /// that queued it has finished mounting the view tree.
+    pub(crate) fn applying_batch(&self) -> bool {
+        self.applying.get()
+    }
+
     fn apply(self: &Rc<Self>, batch: &MountBatch) {
         self.applying.set(true);
         self.apply_batch(batch);
@@ -2242,7 +2248,11 @@ impl Surface {
         // inputs ([`Self::leaves_inputs`]) (T-H0195).
         let written = self.values_written.replace(false);
         if applied || called || moved || written || self.inputs_lifted.get() {
-            crate::text_input::sync(self);
+            // Synchronous sets, gestures and the final driver sample need
+            // exact native geometry even if there is no following frame.
+            let sampling =
+                changed && written && !applied && !finished && self.anim.borrow().animating();
+            crate::text_input::sync_frame(self, sampling);
         }
     }
 
