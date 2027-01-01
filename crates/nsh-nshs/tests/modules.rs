@@ -157,13 +157,13 @@ pub fn Input(props: OwnProps, cx: Scope<NoEvent>) -> impl IntoElement {
     cx.methods(InputApi {
         field: field.clone(),
     });
-    div().element_ref(&field).child(props.children)
+    view().element_ref(&field).child(props.children)
 }
 
 /// A component named like a type of the web's.
 #[component]
 pub fn Body(props: OwnProps, _cx: Scope<NoEvent>) -> impl IntoElement {
-    div().child(props.children)
+    view().child(props.children)
 }
 
 /// A set may name its components as nsh and the web name types of theirs.
