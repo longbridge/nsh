@@ -316,11 +316,16 @@ impl Marker {
         }
     }
 
-    /// Skips ranges ending at or before `pos`.
-    fn advance_to(&mut self, pos: u32) {
-        while self.next < self.ranges.len() && self.ranges[self.next].1 <= pos {
+    /// Skips ranges ending at or before `pos` and returns the next start.
+    /// No nonempty range can start at `u32::MAX`.
+    fn advance_to(&mut self, pos: u32) -> u32 {
+        while let Some(&(start, end, _)) = self.ranges.get(self.next) {
+            if end > pos {
+                return start;
+            }
             self.next += 1;
         }
+        u32::MAX
     }
 
     /// Whether a range meets the `len` units at the cursor (after `advance_to`).
@@ -432,14 +437,13 @@ impl Marker {
                     // Keep one code span and override the background
                     // only on the matching characters.
                     let len = units(code);
-                    self.advance_to(self.cursor);
-                    if len > 0 && self.touches(len) {
+                    if len > 0 && self.advance_to(self.cursor) < self.cursor + len {
                         let mut node = CustomNode::new(MARKED_CODE);
                         self.text(std::mem::take(code), &mut node.content);
-                        inline = Inline::Custom(node);
-                    } else {
-                        self.cursor += len;
+                        out.push(Inline::Custom(node));
+                        continue;
                     }
+                    self.cursor += len;
                 }
                 // Keycaps, formulas, images, breaks and footnote numbers count, unmarked.
                 other => self.cursor += inline_units(other),
@@ -461,9 +465,8 @@ impl Marker {
             text.encode_utf16().count()
         } as u32;
         let from = self.cursor;
-        self.advance_to(from);
-        let touched = self.touches(len);
         let to = from + len;
+        let touched = self.advance_to(from) < to;
         self.cursor = to;
         if !touched {
             out.push(Inline::Text { text });

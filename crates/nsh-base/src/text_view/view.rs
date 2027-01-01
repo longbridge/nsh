@@ -407,6 +407,7 @@ pub(super) type Rows = Rc<RowsShown>;
 /// block keeps this one pointer.
 pub(super) struct RowsShown {
     props: TextViewProps,
+    document: Memo<Parsed>,
     os: Os,
     /// The texts holding each search match the view draws, by the match's
     /// place: what `revealRange` brings into view.
@@ -627,6 +628,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let os = os();
     let blocks: Rows = Rc::new(RowsShown {
         props,
+        document,
         os,
         found: Default::default(),
         roots: Default::default(),
@@ -2229,6 +2231,23 @@ impl Cx {
         })
     }
 
+    fn table_actions(&self, table: &Table, key: &str) -> Option<View> {
+        let render = self.render_table_actions.get()?;
+        // The app gets the original cells. The view's search marks are
+        // private, and cannot be serialized for a JS renderer.
+        let table = if self.rows.props.search_matches.with_untracked(Vec::is_empty) {
+            table.clone()
+        } else {
+            self.rows
+                .document
+                .with_untracked(|doc| source_table(doc, key).cloned())?
+        };
+        Some(
+            self.chrome(view())
+                .child(render.render(format!("table:{key}"), table)),
+        )
+    }
+
     /// A table in a terminal: its rows one after the other, each column as
     /// many Cells wide as its widest cell's text, ruled in box drawing
     /// (`┌─┬─┐` above, `│` between the cells, `├─┼─┤` under the header,
@@ -2307,10 +2326,7 @@ impl Cx {
             }
         }
         lines.push(ruled(['└', '┴', '┘']));
-        let actions = self.render_table_actions.get().map(|r| {
-            self.chrome(view())
-                .child(r.render(format!("table:{key}"), table.clone()))
-        });
+        let actions = self.table_actions(table, key);
         let table_view = view().flex_col().on_layout(move |frame: &Bounds<Points>| {
             let n = crate::terminal::columns_in(frame.size.width, cell);
             if room.get_untracked() != n {
@@ -2448,10 +2464,7 @@ impl Cx {
                     .into_element()
             }));
         }
-        let actions = self.render_table_actions.get().map(|r| {
-            self.chrome(view())
-                .child(r.render(format!("table:{key}"), table.clone()))
-        });
+        let actions = self.table_actions(table, key);
         self.grid_frame(
             tracks,
             Length::from(rems(floors.iter().sum())),
@@ -4137,6 +4150,35 @@ impl Heading {
             Before::Block | Before::Alert => self.above,
         };
         (self.size * above - BLOCK_GAP).max(0.0)
+    }
+}
+
+/// Marking changes inlines, not block positions. Follow the same key as
+/// `blocks` and `list_rows` in the document before marking.
+fn source_table<'a>(doc: &'a Parsed, key: &str) -> Option<&'a Table> {
+    let mut path = key.split('.');
+    let root = path.next()?;
+    let mut path = path.map(str::parse::<usize>);
+    let mut block: &Block = if let Some(number) = root.strip_prefix('f') {
+        let index = number.parse::<u32>().ok()?;
+        let note = doc.footnotes.iter().find(|note| note.index == index)?;
+        note.children.get(path.next()?.ok()?)?
+    } else {
+        doc.blocks.get(root.parse::<usize>().ok()?)?
+    };
+    while let Some(index) = path.next() {
+        let index = index.ok()?;
+        block = match block {
+            Block::Blockquote { children, .. }
+            | Block::Details { children, .. }
+            | Block::Custom(CustomNode { children, .. }) => children.get(index)?,
+            Block::List { items, .. } => items.get(index)?.children.get(path.next()?.ok()?)?,
+            _ => return None,
+        };
+    }
+    match block {
+        Block::Table(table) => Some(table),
+        _ => None,
     }
 }
 

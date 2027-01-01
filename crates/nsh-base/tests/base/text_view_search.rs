@@ -173,6 +173,44 @@ fn plugins_and_render_custom_only_see_the_apps_own_nodes() {
     wait(&mut app, "needle", &[Some(0.25)]);
 }
 
+#[component]
+fn TablesWithMatches() -> impl IntoElement {
+    use nsh_base::text_view::{Inline, Parser, Table};
+
+    let doc = Parser::new()
+        .extensions(vec![MarkdownExtension::tag("aside", "aside")])
+        .html(concat!(
+            "<table><tr><td><code>cache_one</code></td></tr></table>",
+            "<aside><details open><summary>More</summary><blockquote>",
+            "<ol><li>First</li><li><p>Second</p>",
+            "<table><tr><td><code>cache_two</code></td></tr></table>",
+            "</li></ol></blockquote></details></aside>",
+        ));
+    let ranges = TextView::plain_text(doc.clone())
+        .match_indices("cache")
+        .map(|(at, _)| TextViewRange::new(at as u32, at as u32 + 5))
+        .collect::<Vec<_>>();
+    text_view()
+        .test_id("view")
+        .document(doc)
+        .search_matches(ranges)
+        .render_table_actions(|table: &Table| {
+            let [Inline::Code { code }] = &table.rows[0][0].content[..] else {
+                panic!("expected the original code span, got {table:?}");
+            };
+            text(format!("Export {}", code.trim_start_matches("cache_")))
+        })
+}
+
+#[test]
+fn table_actions_get_the_original_cells_even_in_nested_tables() {
+    let config = EngineConfig::new(nsh_testing::windowed_root::<TablesWithMatches>());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Export one").unwrap();
+    app.wait_for("text:Export two").unwrap();
+    wait(&mut app, "cache", &[Some(0.25), Some(0.25)]);
+}
+
 #[test]
 fn a_match_across_a_line_wrap_changes_no_layout() {
     let mut app = start();
