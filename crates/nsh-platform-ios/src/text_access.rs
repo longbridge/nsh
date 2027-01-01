@@ -282,6 +282,7 @@ impl TextView {
             modifiers: 0,
             clicks: 1,
         };
+        target.correct_before_press(self);
         for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
             target.link_event(&link, kind, self.id(), at);
         }
