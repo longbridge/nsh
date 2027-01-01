@@ -7,7 +7,10 @@
 
 use std::time::Duration;
 
-use nsh_base::rich_editor::state::{TextSelection, TransactionOrigin};
+use nsh_base::rich_editor::{
+    extensions::suggestion::{SUGGESTION_KEY, SuggestionOptions, set_suggestion_open, suggestion},
+    state::{TextSelection, TransactionOrigin},
+};
 
 use super::*;
 
@@ -1531,6 +1534,69 @@ fn a_code_blocks_text_is_typed_as_is() {
     keys(&mut app, &["left"]);
     see(&mut app, "Sel 6-6");
     assert_eq!(asks(&mut app, &seen), (true, AutoCapitalize::Sentences));
+}
+
+/// [`Corrected`] of `session` on iOS with the focus in it, and whether a press
+/// has its last word corrected first, once the editor has settled.
+fn start_pressed(session: &EditorSession) -> (Headless, impl Fn(&mut Headless) -> bool + use<>) {
+    let shown = session.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Corrected>(move || {
+            CorrectedProps {
+                session: Some(shown.clone()),
+                auto_correct: Some(true),
+                auto_capitalize: None,
+            }
+        }))
+    };
+    config.environment.os = Os::Ios;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let corrects = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = corrects.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let nsh_core::MountItem::Input { config, .. } = item {
+                *seen.lock().unwrap() = Some(config.correct_on_press);
+            }
+        }
+    });
+    app.first_render().unwrap();
+    focus(&mut app);
+    (app, move |app| {
+        app.wait(Duration::from_millis(50)).unwrap();
+        corrects.lock().unwrap().expect("the sink is configured")
+    })
+}
+
+/// While the app's list for a suggestion shows, a press has no word corrected
+/// first: it may choose from the list, which the corrected word would filter.
+#[test]
+fn a_press_corrects_nothing_while_a_suggestion_list_shows() {
+    let session = session(text_doc(json!([plain("Hi ")])));
+    let (mut app, corrects) = start_pressed(&session);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    assert!(corrects(&mut app));
+    // The plugin comes to an editor that shows already.
+    let mut plugins = session.state().plugins().to_vec();
+    plugins.push(suggestion(SuggestionOptions::default()));
+    session.update_state(session.state().reconfigure(plugins).unwrap());
+    sink_text(&mut app, "Hi @an");
+    see(&mut app, "Sel 7-7");
+    assert!(!corrects(&mut app));
+    // The app has nothing to show for it.
+    assert!(session.run(&set_suggestion_open(SUGGESTION_KEY, false)));
+    assert!(corrects(&mut app));
+    sink_text(&mut app, "Hi @ann");
+    see(&mut app, "Sel 8-8");
+    assert!(!corrects(&mut app));
+    // The editor shows in another view with the list open.
+    let (mut again, corrects_again) = start_pressed(&session);
+    assert!(!corrects_again(&mut again));
+    sink_text(&mut app, "Hi @ann ");
+    see(&mut app, "Sel 9-9");
+    assert!(corrects(&mut app), "the suggestion ended");
 }
 
 /// A word the keyboard corrects whole keeps its marks: a bold word stays

@@ -53,7 +53,7 @@ use crate::{
         commands::base_keymap,
         extensions::{
             HistoryOptions, Keymap, KeymapOptions, clear_document::replace_document, history, link,
-            starter,
+            starter, suggestion::SuggestionState,
         },
         formats::{DomSerializer, slice_to_text},
         js::{RichClipboardContent, SliceJson, paste_hooks, take_key_answer},
@@ -347,6 +347,9 @@ struct Sink {
     /// the new text before that text is the replacement's own, not a move
     /// to follow (`sink_selection`). Kept as `deletion` is.
     replacement: Option<((usize, usize), String)>,
+    /// It was told that the app's list for a suggestion shows
+    /// (`sync_suggesting`).
+    suggesting: bool,
 }
 
 /// A composition the app's change ended, which the platform may commit after.
@@ -1350,6 +1353,7 @@ impl Rv {
         if self.sync_decorations(&state) {
             self.deco_rev.update(|r| *r += 1);
         }
+        self.sync_suggesting(&state);
         let selection_changed = doc_changed || !same_selection(&old, &state);
         let own = self
             .own_state
@@ -1650,6 +1654,20 @@ impl Rv {
         }
         *current = all;
         true
+    }
+
+    /// Tells the sink when the app's list for a suggestion opens or closes.
+    /// On iOS a touch has the last word corrected, and while the list shows
+    /// the touch may choose from it: the corrected word is another query,
+    /// and the row under the finger may be gone.
+    fn sync_suggesting(&self, state: &EditorState) {
+        if os() != Os::Ios {
+            return;
+        }
+        let shows = state.any_plugin_state(|suggestion: &SuggestionState| suggestion.open);
+        if std::mem::replace(&mut self.sink.borrow_mut().suggesting, shows) != shows {
+            self.input.__correct_on_press(!shows);
+        }
     }
 
     /// Tells node views a node selection took or left their node.
@@ -5369,7 +5387,10 @@ impl Rv {
         } else {
             RichEditorEvent::Blur
         });
-        if !focused {
+        if focused {
+            // The list may show already in an editor that is mounted again.
+            self.sync_suggesting(&self.st.borrow());
+        } else {
             self.held_press.forget();
             self.drag.borrow_mut().take();
             self.drop_at.set(None);
