@@ -4256,7 +4256,7 @@ fn the_registry_s_methods_are_those_the_macro_splits_at() {
 
 #[test]
 fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
-    let dir = std::env::temp_dir().join(format!("nsh-rust-parts-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nsh-rust's-parts-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let app = app(&dir, &[("app-native", dir.clone())], None);
     let write = |file: std::path::PathBuf, text: &str| {
@@ -4299,12 +4299,13 @@ fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
             &app.bin("rust-macos"),
             &format!(
                 "[features]\napp-parts = []\n\n[[bin]]\nname = \"runner\"\npath = \"main.rs\"\n\n\
-                 [dependencies]\napp-native = {{ path = '{}' }}\n",
-                dir.display()
+                 [dependencies]\napp-native = {{ path = {:?} }}\n",
+                dir
             ),
         ),
     );
     let main = ws.join("rust-macos/main.rs");
+    // The path above has an apostrophe.
     write(main.clone(), "// __nsh_native_module_split\nfn main() {}\n");
     let record = ws.join(".built/rust-macos-parts");
     let args = || app.app_parts_args("rust-macos", &[] as &[&str], None);

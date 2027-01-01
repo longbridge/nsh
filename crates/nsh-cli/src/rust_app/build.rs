@@ -758,8 +758,9 @@ impl RustApp {
 
     /// A digest of what decides, beside the lock file, which features Cargo
     /// gives the runner `dir` built with `args`: this `nsh`, `args`, Cargo's
-    /// variables, and every manifest the runner's and the workspace's name
-    /// by path, with the workspace each inherits from.
+    /// variables and configuration, and every manifest those, the runner's
+    /// and the workspace's name by path, with the workspace each inherits
+    /// from.
     fn runner_resolution(&self, dir: &str, args: &[impl AsRef<std::ffi::OsStr>]) -> String {
         use sha2::Digest as _;
         let mut hash = sha2::Sha256::new();
@@ -773,29 +774,52 @@ impl RustApp {
             add(arg.as_ref().as_encoded_bytes());
         }
         let mut vars: Vec<_> = env::vars_os()
-            .filter(|(name, _)| name.as_encoded_bytes().starts_with(b"CARGO"))
+            .filter(|(name, _)| {
+                let name = name.as_encoded_bytes();
+                name.starts_with(b"CARGO") || name.starts_with(b"RUST")
+            })
             .collect();
         vars.sort();
         for (name, value) in vars {
             add(name.as_encoded_bytes());
             add(value.as_encoded_bytes());
         }
-        let mut seen = std::collections::HashSet::new();
         let mut queue = vec![self.workspace.join(dir), self.workspace.clone()];
+        for (dir, text) in cargo_configs() {
+            add(dir.as_os_str().as_encoded_bytes());
+            add(text.as_bytes());
+            // A `[patch]` or `paths` in it may name a crate: any string is
+            // tried, and one that is no crate's directory has no manifest.
+            let strings = text.split('"').chain(text.split('\''));
+            queue.extend(strings.map(|path| resolve_path(&dir, path)));
+        }
+        // Each manifest is read once; None where there is none.
+        let mut texts = std::collections::HashMap::<PathBuf, Option<String>>::new();
+        let mut seen = std::collections::HashSet::new();
         while let Some(dir) = queue.pop() {
-            if seen.contains(&dir) {
+            if !seen.insert(dir.clone()) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+            let mut read = |dir: &Path| {
+                texts
+                    .entry(dir.to_path_buf())
+                    .or_insert_with(|| fs::read_to_string(dir.join("Cargo.toml")).ok())
+                    .clone()
+            };
+            let Some(text) = read(&dir) else {
                 continue;
             };
             add(dir.as_os_str().as_encoded_bytes());
             add(text.as_bytes());
-            // TOML takes a path in single quotes too.
-            let paths = toml_paths(&text.replace('\'', "\""));
+            // TOML takes a path in single quotes too. One in double quotes
+            // may hold an apostrophe, so both readings are followed.
+            let mut paths = toml_paths(&text);
+            paths.extend(toml_paths(&text.replace('\'', "\"")));
             queue.extend(paths.iter().map(|path| resolve_path(&dir, path)));
-            queue.extend(owning_workspace_root(&dir));
-            seen.insert(dir);
+            let root = dir.ancestors().find(|ancestor| {
+                read(ancestor).is_some_and(|text| manifest_declares_workspace(&text))
+            });
+            queue.extend(root.map(Path::to_path_buf));
         }
         hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -2367,6 +2391,28 @@ fn retargeted_source_dir(text: &str) -> Option<PathBuf> {
     let manifest = rest.strip_suffix(": do not edit.")?;
     let dir = Path::new(manifest).parent()?;
     dir.is_dir().then(|| dir.to_path_buf())
+}
+
+/// The configuration files Cargo reads when run here, each with the
+/// directory its relative paths are resolved against: those in `.cargo` of
+/// this directory and its ancestors, then that of Cargo's home.
+fn cargo_configs() -> Vec<(PathBuf, String)> {
+    let here = env::current_dir().unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = here.ancestors().map(|dir| dir.join(".cargo")).collect();
+    dirs.extend(
+        env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::home_dir().map(|home| home.join(".cargo"))),
+    );
+    let mut configs = Vec::new();
+    for dir in dirs {
+        for name in ["config", "config.toml"] {
+            if let Ok(text) = fs::read_to_string(dir.join(name)) {
+                configs.push((dir.parent().unwrap_or(&dir).to_path_buf(), text));
+            }
+        }
+    }
+    configs
 }
 
 /// The `path = "…"` values of a manifest.
