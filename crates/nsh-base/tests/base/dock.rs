@@ -1680,10 +1680,11 @@ fn DockEdges() -> impl IntoElement {
     let sizes = signal(String::from("Initial"));
     let changes = signal(0);
     view()
+        .flex_1()
         .child(
             view()
-                .w(px(800.0))
-                .h(px(600.0))
+                .test_id("dock-frame")
+                .flex_1()
                 .direction(move || {
                     if rtl.get() {
                         LayoutDirection::Rtl
@@ -1775,6 +1776,57 @@ fn dock_arrows_follow_a_local_direction_change_while_focused() {
 }
 
 #[test]
+fn resizing_the_window_keeps_the_dock_edge_properties() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use nsh_core::{AccessibilityRole, MountItem};
+
+    let mut app = edges(Os::Windows);
+    app.first_render().unwrap();
+    assert_eq!(app.screen().count("role:splitter").unwrap(), 3);
+    let updates = Arc::new(AtomicUsize::new(0));
+    let observed = updates.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewProps { props, .. } = item
+                && props.accessibility.role == AccessibilityRole::Splitter
+            {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    let size = |app: &Headless| {
+        app.screen()
+            .layout("id:dock-frame")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+    };
+    let before = size(&app);
+    for step in 1..=200 {
+        app.set_viewport(Size::new(px(900.0 - step as f32), px(700.0 - step as f32)))
+            .unwrap();
+    }
+    let after = size(&app);
+    assert_eq!(before.width - after.width, px(200.0));
+    assert_eq!(before.height - after.height, px(200.0));
+    assert_eq!(updates.load(Ordering::Relaxed), 0);
+
+    // The available width still limits steps: 700 - 200 opposite - 100 center.
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    for _ in 0..21 {
+        app.press_key("right").unwrap();
+    }
+    app.wait_for("Sizes 400 200 200 (20)").unwrap();
+    assert!(updates.load(Ordering::Relaxed) > 0);
+}
+
+#[test]
 fn screen_reader_steps_resize_each_dock_in_its_range() {
     use std::sync::{Arc, Mutex};
 
@@ -1803,19 +1855,11 @@ fn screen_reader_steps_resize_each_dock_in_its_range() {
             }
         }
     });
-    app.wait_until(
-        "dock bounds after layout",
-        std::time::Duration::from_secs(3),
-        |_| {
-            let handles = handles.lock().unwrap();
-            handles.len() == 3 && handles.iter().all(|(_, _, _, max)| *max == Some(500.0))
-        },
-    )
-    .unwrap();
+    app.first_render().unwrap();
     let initial = handles.lock().unwrap().clone();
     assert_eq!(initial.len(), 3);
     for &(id, min, now, max) in &initial {
-        assert_eq!((min, now, max), (Some(100.0), Some(200.0), Some(500.0)));
+        assert_eq!((min, now, max), (Some(100.0), Some(200.0), None));
         let payload =
             EventPayload::Map(vec![("actionName", PayloadValue::Str("increment".into()))]);
         app.engine()
@@ -1824,13 +1868,10 @@ fn screen_reader_steps_resize_each_dock_in_its_range() {
     }
     app.wait_for("Sizes 210 210 210 (3)").unwrap();
     let changed = handles.lock().unwrap().clone();
-    assert!(changed.iter().all(|(_, _, now, _)| *now == Some(210.0)));
-    assert_eq!(
+    assert!(
         changed
             .iter()
-            .filter(|(_, _, _, max)| *max == Some(490.0))
-            .count(),
-        2
+            .all(|(_, _, now, max)| *now == Some(210.0) && max.is_none())
     );
     for (id, _, _, _) in changed {
         let payload =

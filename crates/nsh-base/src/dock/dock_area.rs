@@ -1693,13 +1693,12 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
                     })
                     .optional_label(a.props.handle_accessibility_label)
                     .accessibility_value(move || {
-                        let sizing = dock_sizing(a, placement);
-                        // Report committed sizes, not a pointer's transient drag below the minimum.
-                        let now = sizing.clamp(info.get()?.size);
+                        // Only a step needs the room left by the window and the other dock.
+                        let bounds = a.dock_bounds(placement);
                         Some(AccessibilityValue {
-                            min: Some(sizing.clamp(Points::ZERO).0),
-                            max: Some(sizing.clamp(px(f32::MAX)).0),
-                            now: Some(now.0),
+                            min: Some(bounds.min.0),
+                            max: bounds.max.map(|max| max.0),
+                            now: Some(info.get()?.size.0),
                             ..Default::default()
                         })
                     })
