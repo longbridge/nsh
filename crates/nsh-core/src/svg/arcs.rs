@@ -16,7 +16,7 @@ use lots::Powers;
 /// The largest radius of an arc, in points: an ellipse of it takes 300 curves,
 /// one of a common size four. In 28 000 SVGs of icons, flags, logos and diagrams
 /// the largest is 570 000.
-const MAX_RADIUS: f64 = 1e14;
+pub(super) const MAX_RADIUS: f64 = 1e14;
 
 /// The points of the longest unit, an inch.
 const INCH: f64 = 96.0;

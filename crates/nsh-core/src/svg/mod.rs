@@ -538,7 +538,12 @@ fn parse_tree(
     };
     let completed = side.completed(text, given);
     let doc = xml_checked(&completed)?;
-    check_text(&doc, css.as_ref())?;
+    // A percentage may be of the side that was missing. It can be written as an entity.
+    let has = |byte| arcs::find::<0>(completed.as_bytes(), byte).is_some();
+    match has(b'%') || has(b'&') {
+        true => check_drawn(&doc, css.as_ref())?,
+        false => check_text(&doc, css.as_ref())?,
+    };
     convert(&doc, options, resolvers)
 }
 
@@ -780,6 +785,12 @@ impl Expansion {
         Ok(())
     }
 
+    /// Whether what is in a resource may lay out text, where rules may name it: it does, or
+    /// it holds another resource, whose text may be counted where that was found first.
+    fn may_have_text(&self) -> bool {
+        self.layout > 0 || u64::from(self.again) > u64::from(self.nodes) + 1
+    }
+
     /// How much it is `again`, with laying out its text.
     fn with_layout(&self) -> u32 {
         let all = u64::from(self.again) + self.layout_again();
@@ -916,25 +927,9 @@ impl Load {
             draws: self.draws.with(other.draws, 1),
         }
     }
-
-    fn round(self, rounds: Rounds) -> Self {
-        if rounds.vertices == 1 {
-            return self;
-        }
-        Self {
-            draws: self.draws.round(rounds),
-            ..self.times(rounds.all)
-        }
-    }
 }
 
 impl Drawn {
-    fn round(self, rounds: Rounds) -> Self {
-        let mut all = Self::default().with(self, rounds.all);
-        all.markers = all.markers.saturating_mul(rounds.vertices);
-        all
-    }
-
     /// How often it may have a resource of a [`ResourceKind`].
     fn of(&self, kind: usize) -> u64 {
         if kind == ResourceKind::Marker as usize {
@@ -1061,7 +1056,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
     ) -> Option<Result<bool, Error>> {
         self.counts_resources = matches!(styled, Styled::Drawn { .. });
         // A rule may be for a marker at each vertex.
-        self.references.has_middle = self.counts_resources;
+        self.references.has_middle = self.counts_resources && self.references.has_markers;
         let total = match self.document(doc) {
             Ok(total) => total,
             // It may add up more than is drawn, which matters only here.
@@ -1136,9 +1131,6 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let mut rounds = self.references.rounds(false);
         for is_told in [false, true] {
             if is_told {
-                if self.references.has_read_radii() {
-                    break;
-                }
                 let told = self.references.rounds(true);
                 if told == rounds {
                     break;
@@ -1162,16 +1154,18 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 if is_little(rounds, added, made) {
                     // It needs fonts only if what is left has text.
                     let mut left = self.references.resources.len();
-                    let mut has_text = total.layout > 0;
-                    while !has_text && left > 0 {
+                    let mut is_left = total.layout > 0;
+                    while has_text && !is_left && left > 0 {
                         left -= 1;
-                        has_text = self.references.resources[left].named > 0
-                            && self.resource_body(left, 0).ok()?.layout > 0;
+                        is_left = self.references.resources[left].named > 0
+                            && self.resource_body(left, 0).ok()?.may_have_text();
                     }
-                    return Some(Ok(has_text));
+                    return Some(Ok(has_text && is_left));
                 }
             }
-            (added, has_text) = self.matched(&total, rules, sheets, rounds);
+            let may_have_text;
+            (added, may_have_text) = self.matched(&total, rules, sheets, rounds);
+            has_text &= may_have_text;
         } else if count > 0 {
             return None;
         }
@@ -1196,7 +1190,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // Each leads into a resource, and usvg may draw one in itself again, but not
         // a third time.
         let loads = self.loads(rounds);
-        let drawn = self.drawn(total, None).round(rounds);
+        let drawn = self.drawn(total, None, rounds);
+        let drawn = Drawn::default().with(drawn, rounds.all);
         let next = added.add(drawn, &loads);
         let limit = layers::MAX_VISITS.into();
         Self::spread(next, added, &loads, 2 * count - 1, limit)
@@ -1235,10 +1230,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let all = Drawn {
             elements: total.nodes.into(),
             paints: 2 * target.paints,
-            markers: self.markers(target.vertices, target.shapes),
-        }
-        .round(rounds);
-        let mut last = (u32::MAX, Load::default());
+            markers: self.markers(target.vertices, target.shapes, rounds),
+        };
+        let all = Drawn::default().with(all, rounds.all);
+        let mut last = (u32::MAX, Load::default(), false);
         // A rule, and what its filters add up to: a value can name several.
         let mut filters = (u32::MAX, Load::default());
         for name in names.iter().filter(|name| name.reach >= Reach::Outside) {
@@ -1249,12 +1244,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
             let index = name.resource as usize;
             let kind = self.references.resources[index].kind;
             if last.0 != name.resource {
-                last = (
-                    name.resource,
-                    self.load(index, kind, is_own, Some(few)).round(rounds),
-                );
+                let (load, may_have_text) = self.load(index, kind, is_own, Some(few), rounds);
+                last = (name.resource, load, may_have_text);
             }
-            let load = last.1;
+            let (_, load, may_have_text) = last;
             let mut in_rule = load;
             if kind == ResourceKind::Filter {
                 if filters.0 == name.rule {
@@ -1264,21 +1257,21 @@ impl<'a, 'input> TextScan<'a, 'input> {
             }
             let kind = kind as usize;
             if name.reach >= Reach::Drawn {
-                has_text |= load.layout > 0;
+                has_text |= may_have_text;
                 loads[kind] = loads[kind].most(in_rule);
                 continue;
             }
             let of = name.matched;
-            has_text |= of.elements > 0 && load.layout > 0;
+            has_text |= of.elements > 0 && may_have_text;
             let of = Drawn {
                 elements: of.elements.into(),
                 // A piece of text has more than an element.
                 paints: u64::from(of.around)
                     .saturating_add(4 * u64::from(total.chars))
                     .saturating_mul(2),
-                markers: self.markers(of.vertices.into(), of.around.into()),
-            }
-            .round(rounds);
+                markers: self.markers(of.vertices.into(), of.around.into(), rounds),
+            };
+            let of = Drawn::default().with(of, rounds.all);
             outside[kind] = outside[kind].with(load.times(of.of(kind).min(all.of(kind))));
             most[kind] = most[kind].most(in_rule);
         }
@@ -1292,11 +1285,12 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if nested == 0 {
             return (added, has_text);
         }
-        let mut drawn = self.drawn(total, None);
+        let mut drawn = self.drawn(total, None, rounds);
         if total.again == total.nodes {
             drawn.elements = drawn.elements.min(few);
         }
-        draws = draws.with(added.add(drawn.round(rounds), &loads), 1);
+        let drawn = Drawn::default().with(drawn, rounds.all);
+        draws = draws.with(added.add(drawn, &loads), 1);
         let added = Self::spread(draws, added, &loads, 2 * nested, exact::MAX_REPEATED);
         (added, has_text)
     }
@@ -1317,17 +1311,26 @@ impl<'a, 'input> TextScan<'a, 'input> {
     /// How often rules may add a resource to what `out` draws, with what its
     /// resources draw. If it is what a `resource` holds, that counts as one of the
     /// elements.
-    fn drawn(&self, out: &Expansion, resource: Option<ResourceKind>) -> Drawn {
+    fn drawn(&self, out: &Expansion, resource: Option<usize>, rounds: Rounds) -> Drawn {
         let own = u64::from(resource.is_some());
         // An element counts one there, and one that is in a resource more. The
         // shapes in an image are not among those of the filter.
-        let has_shapes = resource != Some(ResourceKind::Filter);
+        let is_filter =
+            |index: usize| self.references.resources[index].kind == ResourceKind::Filter;
         let again = u64::from(out.again);
-        let markers = if has_shapes && again - own == u64::from(out.nodes) {
-            self.markers(out.vertices, out.shapes.into())
+        let markers = if !resource.is_some_and(is_filter) && again - own == u64::from(out.nodes) {
+            // A marker is a few paths in most documents. It is only looked at if that
+            // matters.
+            let is_round = |index| self.references.may_be_round(index);
+            let has_rounds = self.has_middle && rounds.vertices > 1;
+            let rounds = match has_rounds && resource.is_none_or(is_round) {
+                true => rounds,
+                false => Rounds::NONE,
+            };
+            self.markers(out.vertices, out.shapes.into(), rounds)
         } else {
             let most = u64::from(self.references.most_vertices);
-            let most = self.markers(most, 1);
+            let most = self.markers(most, 1, rounds);
             again.saturating_mul(most)
         };
         Drawn {
@@ -1338,9 +1341,16 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
     }
 
-    /// How many markers rules may add to so many shapes, with all their vertices.
-    fn markers(&self, vertices: u64, shapes: u64) -> u64 {
-        let middle = if self.has_middle { vertices } else { 0 };
+    /// How many markers rules may add to so many shapes, with all their vertices: those
+    /// that were counted, and what the `rounds` make more.
+    fn markers(&self, vertices: u64, shapes: u64, rounds: Rounds) -> u64 {
+        let more = vertices.min(rounds.counted);
+        let more = more.saturating_mul(rounds.vertices - 1);
+        let middle = if self.has_middle {
+            vertices.saturating_add(more)
+        } else {
+            0
+        };
         shapes.saturating_mul(2).saturating_add(middle)
     }
 
@@ -1353,24 +1363,31 @@ impl<'a, 'input> TextScan<'a, 'input> {
             if named == 0 {
                 continue;
             }
-            let load = self.load(index, kind, true, None);
+            let (load, _) = self.load(index, kind, true, None, rounds);
             let most = &mut most[kind as usize];
             *most = match kind {
                 ResourceKind::Filter => most.with(load.times(named.into())),
                 _ => most.most(load),
             };
         }
-        most.map(|load| load.round(rounds))
+        most
     }
 
     /// What the resource at `index` is once more. `is_own` says that a rule may be
     /// for a resource. `few` is the most elements that rules for what resources draw
     /// may be for, if each is drawn once: with it, this looks for what is made each
-    /// time.
-    fn load(&mut self, index: usize, kind: ResourceKind, is_own: bool, few: Option<u64>) -> Load {
+    /// time. Returns too whether it [may have text](Expansion::may_have_text).
+    fn load(
+        &mut self,
+        index: usize,
+        kind: ResourceKind,
+        is_own: bool,
+        few: Option<u64>,
+        rounds: Rounds,
+    ) -> (Load, bool) {
         // It is known, so this does not fail.
         let Ok(body) = self.resource_body(index, 0) else {
-            return Load::default();
+            return Default::default();
         };
         let mut load = Load {
             again: body.again.into(),
@@ -1390,7 +1407,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // What is in a filter is no element that has any, but for an image. It is
         // not looked for in each filter, as there may be many.
         if kind != ResourceKind::Filter || self.references.has_images {
-            load.draws = self.drawn(&body, Some(kind));
+            load.draws = self.drawn(&body, Some(index), rounds);
             // Only these two may have one themselves.
             let may_have = matches!(kind, ResourceKind::ClipPath | ResourceKind::Mask);
             if !may_have || !is_own {
@@ -1403,7 +1420,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 load.draws.elements = load.draws.elements.min(few);
             }
         }
-        load
+        (load.times(rounds.all), body.may_have_text())
     }
 
     fn document(&mut self, doc: &'a roxmltree::Document<'input>) -> Result<Expansion, Error> {

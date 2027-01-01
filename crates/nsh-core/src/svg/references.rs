@@ -14,7 +14,7 @@ use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
 use super::{
     Expansion, SVG_NS, XLINK_NS,
-    arcs::{Arcs, Curves},
+    arcs::{Arcs, Curves, MAX_RADIUS},
     href,
     limits::{count, is_known, style_text},
     matching::{Random, Sheets, class_bit, contains, few_bytes, has_entities},
@@ -240,18 +240,22 @@ pub(super) enum Reach {
 }
 
 /// How many times more a document may take than was counted.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Rounds {
     /// The vertices of a shape.
     pub(super) vertices: u64,
     /// What is drawn, without what rules add.
     pub(super) all: u64,
+    /// The most vertices that were counted of the shapes with so many, in the document
+    /// and in each resource.
+    pub(super) counted: u64,
 }
 
 impl Rounds {
-    const NONE: Self = Self {
+    pub(super) const NONE: Self = Self {
         vertices: 1,
         all: 1,
+        counted: 0,
     };
 }
 
@@ -263,12 +267,18 @@ struct Radii {
     any: f64,
     /// As a percentage.
     percent: f64,
+    /// The shapes with a radius that is not small.
+    shapes: u64,
 }
 
 impl Radii {
     /// Reads those of `node` that are not small, for the most of all. One that is not
     /// more than `any` changes nothing.
     fn read(&mut self, node: Node<'_, '_>) {
+        if !is_round(node.tag_name().name()) {
+            return;
+        }
+        let mut is_small = true;
         for attribute in node.attributes() {
             let (name, value) = (attribute.name().as_bytes(), attribute.value());
             if !matches!(name, [b'r'] | [b'r', b'x' | b'y']) {
@@ -276,14 +286,17 @@ impl Radii {
             }
             let is_circle = name.len() == 1;
             match whole(value) {
-                Some((_, most)) if f64::from(most) <= self.any.max(SMALL.into()) => {}
+                Some((_, most)) if most <= SMALL => continue,
+                Some((_, most)) if f64::from(most) <= self.any => {}
                 Some((least, most)) if is_circle && is_near(node, least.into()) => {
                     self.even = self.even.max(most.into());
                 }
                 Some((_, most)) => self.any = self.any.max(most.into()),
                 None => self.read_odd(node, value, is_circle),
             }
+            is_small = false;
         }
+        self.shapes += u64::from(!is_small);
     }
 
     #[inline(never)]
@@ -463,7 +476,7 @@ pub(super) struct References<'a, 'input> {
     has_styles: bool,
     /// The resources that have an id, in document order.
     pub(super) resources: Vec<Resource<'a, 'input>>,
-    has_markers: bool,
+    pub(super) has_markers: bool,
     has_patterns: bool,
     /// The most vertices of an element that was read.
     pub(super) most_vertices: u32,
@@ -477,15 +490,9 @@ pub(super) struct References<'a, 'input> {
     /// Whether a marker is drawn at middle vertices, as far as that is known. Only
     /// then the radii matter.
     pub(super) has_middle: bool,
-    /// The most characters of a radius that was read and is a plain number, and of a
-    /// percentage.
+    /// The most [`whole_digits`] of a radius, 0 if there is none. [`UNKNOWN`] if one is
+    /// no plain number, or was read before there was such a marker.
     digits: u32,
-    percent_digits: u32,
-    /// The last element whose radii may not have been read, as there was no such
-    /// marker before or one is written in an odd way.
-    unread: usize,
-    /// The last element that was read, in a document with markers.
-    last_read: usize,
     /// Whether an element inherits a value by the word.
     inherits: bool,
     /// Whether it is a clip path, a mask or a filter.
@@ -553,9 +560,6 @@ impl<'a, 'input> References<'a, 'input> {
             svgs: 0,
             has_middle: false,
             digits: 0,
-            percent_digits: 0,
-            unread: 0,
-            last_read: 0,
             inherits: false,
             inherits_group: false,
             has_uses: false,
@@ -1325,16 +1329,10 @@ impl<'a, 'input> References<'a, 'input> {
         !self.unsure && !(self.inherits && self.has_uses)
     }
 
-    /// Whether [`Self::rounds`] looks at each radius already.
-    pub(super) fn has_read_radii(&self) -> bool {
-        let mut left = self.doc.descendants().skip(self.unread + 1);
-        self.digits == 0 && self.percent_digits == 0 && !left.any(|node| node.is_element())
-    }
-
-    /// What large round shapes make more than was counted: by the largest radius
-    /// if that is known, or by each of them if it `is_told` to look.
+    /// What large round shapes make more than was counted: by the most digits of a
+    /// radius, or by each of them if it `is_told` to look.
     pub(super) fn rounds(&self, is_told: bool) -> Rounds {
-        if !self.marks_round {
+        if !self.marks_round || self.digits == 0 {
             return Rounds::NONE;
         }
         let mut radii = Radii::default();
@@ -1343,16 +1341,14 @@ impl<'a, 'input> References<'a, 'input> {
                 radii.read(node);
             }
         } else {
-            let above = |digits: u32| 10f64.powi(digits as i32);
-            radii.any = above(self.digits);
-            if self.percent_digits > 0 {
-                radii.percent = above(self.percent_digits);
-            }
-            for node in self.doc.descendants().take(self.unread + 1) {
-                radii.read(node);
-            }
+            radii.any = 10f64.powi(self.digits as i32);
         }
-        let Radii { even, any, percent } = radii;
+        let Radii {
+            even,
+            any,
+            percent,
+            shapes,
+        } = radii;
         let of_side = if percent > 0.0 {
             percent / 100.0 * self.most_side()
         } else {
@@ -1361,14 +1357,44 @@ impl<'a, 'input> References<'a, 'input> {
         // `vertex_bound` has two for each quarter.
         let most = curves(even, true).max(curves(any.max(of_side), false));
         let vertices = u64::from(most.div_ceil(2));
-        let mut all = 1;
-        if vertices > 1 && self.links.iter().any(|link| link.middle) {
-            // Again for each marker, as one may be drawn on a shape in another.
-            let resources = self.resources.iter();
-            let markers = resources.filter(|of| of.kind == ResourceKind::Marker);
-            all = vertices.saturating_pow(markers.count() as u32);
+        if vertices == 1 {
+            return Rounds::NONE;
         }
-        Rounds { vertices, all }
+        let mut all = 1;
+        if self.links.iter().any(|link| link.middle) {
+            // Again for each marker, as one may be drawn on a shape in another, but only
+            // in the document and in each resource that may hold such a shape.
+            let markers = self.resources.iter();
+            let markers = markers.filter(|of| of.kind == ResourceKind::Marker).count();
+            let holders = (0..self.resources.len()).filter(|&index| self.may_be_round(index));
+            let more = holders.take(markers.saturating_sub(1)).count();
+            all = vertices.saturating_pow(1 + more as u32);
+        }
+        // A copy has the vertices of its shapes once more.
+        let counted = match is_told && !self.has_uses {
+            true => shapes * u64::from(ROUND_VERTICES),
+            false => u64::MAX,
+        };
+        Rounds {
+            vertices,
+            all,
+            counted,
+        }
+    }
+
+    /// Whether the resource at `index` may hold a shape that is round, or a copy of one,
+    /// without what it refers to for how it looks. One that holds more nodes than an arrow
+    /// head may: this is asked for each rule, and for each resource in another.
+    pub(super) fn may_be_round(&self, index: usize) -> bool {
+        const MAX_NODES: usize = 64;
+
+        let of = &self.resources[index];
+        let nodes = of.node.descendants();
+        let is_one = |node: Node<'_, '_>| {
+            let tag = node.tag_name().name();
+            is_round(tag) || matches!(tag, "use" | "feImage")
+        };
+        nodes.len() > MAX_NODES || href(of.node, "use").is_some() || { nodes }.any(is_one)
     }
 
     /// See [`most_side`]. In most documents, all is in one `<svg>`.
@@ -1559,9 +1585,6 @@ impl<'a, 'input> References<'a, 'input> {
     #[inline(always)]
     fn read_own(&mut self, node: Node<'a, 'input>, tag: &str, mut element: Element) -> Element {
         let start = self.value_links.len();
-        if self.has_markers {
-            self.last_read = self.last_read.max(node.id().get_usize());
-        }
         let length = self.read_values(node, None);
         if self.has_markers {
             element.vertices = vertex_bound(tag, length);
@@ -1574,29 +1597,11 @@ impl<'a, 'input> References<'a, 'input> {
         element
     }
 
-    /// Reads a radius of `node`, for the largest one.
+    /// Reads a radius, for the largest one.
     #[inline(always)]
-    fn read_radius(&mut self, node: Node<'_, '_>, value: &str) {
-        if is_plain_number(value.as_bytes()) {
-            self.digits = self.digits.max(value.len() as u32);
-        } else {
-            self.read_odd_radius(node, value);
-        }
-    }
-
-    #[inline(never)]
-    fn read_odd_radius(&mut self, node: Node<'_, '_>, value: &str) {
-        let plain = |unit| {
-            let number = value.strip_suffix(unit)?;
-            is_plain_number(number.as_bytes()).then_some(number.len() as u32)
-        };
-        if let Some(digits) = plain("%") {
-            self.percent_digits = self.percent_digits.max(digits);
-        } else if let Some(digits) = plain("px") {
-            self.digits = self.digits.max(digits);
-        } else {
-            self.unread = self.unread.max(node.id().get_usize());
-        }
+    fn read_radius(&mut self, value: &str) {
+        let digits = whole_digits(value.as_bytes());
+        self.digits = self.digits.max(digits.unwrap_or(UNKNOWN));
     }
 
     #[inline(always)]
@@ -1627,19 +1632,25 @@ impl<'a, 'input> References<'a, 'input> {
         let mut length = 0;
         for attribute in node.attributes() {
             let name = attribute.name();
+            // No property has so short a name, and the first byte tells these.
+            if let [first] | [first, _] = *name.as_bytes() {
+                if first == b'r' {
+                    if self.has_middle {
+                        self.read_radius(attribute.value());
+                    } else {
+                        self.digits = UNKNOWN;
+                    }
+                } else if name == "d" {
+                    length = length.max(attribute.value().len());
+                }
+                continue;
+            }
             // As bytes, what a name is is found by its length.
             let property = match name.as_bytes() {
-                b"d" | b"points" => {
+                b"points" => {
                     length = length.max(attribute.value().len());
                     continue;
                 }
-                b"r" | b"rx" | b"ry" => {
-                    if self.has_middle && self.has_markers {
-                        self.read_radius(node, attribute.value());
-                    }
-                    continue;
-                }
-                b"cx" | b"cy" => continue,
                 b"style" => {
                     styled = true;
                     continue;
@@ -1742,10 +1753,7 @@ impl<'a, 'input> References<'a, 'input> {
     }
 
     fn link(&mut self, id: &str, property: Property) {
-        if property == Property::MarkerMid && !self.has_middle {
-            self.has_middle = true;
-            self.unread = self.last_read;
-        }
+        self.has_middle |= property == Property::MarkerMid;
         if let Some(resource) = self.resource(id, property.kind()) {
             self.links.push(Link {
                 resource,
@@ -1830,13 +1838,39 @@ pub(super) fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
 /// overrun the number of vertices. 0 for an element no marker is drawn on. One
 /// with a large radius can have more: see [`References::rounds`].
 fn vertex_bound(tag: &str, length: usize) -> u32 {
-    match tag.as_bytes() {
-        b"path" | b"polyline" | b"polygon" => length.max(1) as u32,
-        b"line" => 2,
-        b"rect" => ROUND_VERTICES,
-        b"circle" | b"ellipse" => ROUND_VERTICES - 4,
+    match (tag.len(), start(tag)) {
+        (4, PATH) | (7 | 8, POLY) => length.max(1) as u32,
+        (4, LINE) => 2,
+        (4, RECT) => ROUND_VERTICES,
+        (6, CIRCLE) | (7, ELLIPSE) => ROUND_VERTICES - 4,
         _ => 0,
     }
+}
+
+/// The first bytes of a tag, 0 for a shorter one. With its length they tell the shapes
+/// from all other elements of an SVG, which takes less than to compare each byte.
+#[inline(always)]
+fn start(tag: &str) -> u32 {
+    tag.as_bytes()
+        .first_chunk()
+        .map_or(0, |&first| u32::from_le_bytes(first))
+}
+
+const PATH: u32 = u32::from_le_bytes(*b"path");
+const POLY: u32 = u32::from_le_bytes(*b"poly");
+const LINE: u32 = u32::from_le_bytes(*b"line");
+const RECT: u32 = u32::from_le_bytes(*b"rect");
+const CIRCLE: u32 = u32::from_le_bytes(*b"circ");
+const ELLIPSE: u32 = u32::from_le_bytes(*b"elli");
+
+/// Whether an element with the `tag` is a round shape, or a rectangle that can have round
+/// corners.
+#[inline(always)]
+fn is_round(tag: &str) -> bool {
+    matches!(
+        (tag.len(), start(tag)),
+        (4, RECT) | (6, CIRCLE) | (7, ELLIPSE)
+    )
 }
 
 /// The most vertices of a round shape that is not large: two curves for each
@@ -1846,23 +1880,35 @@ pub(super) const ROUND_VERTICES: u32 = 12;
 /// The radius up to which [`curves`] says two for any shape.
 const SMALL: u32 = 180;
 
-/// Whether `value` surely is less than a power of ten with so many zeros as it has
-/// characters, or no number at all: it has few, none of them of a unit or an
-/// exponent. Most radii of a document with middle markers are read by this alone.
+/// For [`References::digits`]: more than any number has that is taken for plain.
+const UNKNOWN: u32 = 99;
+
+/// How many digits `value` has before the point, or a few more, if it has up to eight
+/// characters, none of them of a unit or an exponent: it surely is less than a power of
+/// ten with so many zeros, or no number at all. Most radii of a document with middle
+/// markers are read by this alone.
 #[inline(always)]
-fn is_plain_number(value: &[u8]) -> bool {
-    let all = match *value {
-        [a] => a.into(),
-        [a, b] => (a | b).into(),
-        [a, b, c] => (a | b | c).into(),
-        [a, b, c, d, ..] if value.len() <= 8 => {
-            let last = value.last_chunk().copied().unwrap_or_default();
-            u32::from_le_bytes([a, b, c, d]) | u32::from_le_bytes(last)
+fn whole_digits(value: &[u8]) -> Option<u32> {
+    let mut digits = value.len() as u32;
+    let all = if (4..=8).contains(&value.len())
+        && let Some(&[a, b, c, d]) = value.first_chunk()
+        && let Some(&last) = value.last_chunk()
+    {
+        if (b == b'.') | (c == b'.') | (d == b'.') {
+            digits = 3;
         }
-        _ => return false,
+        u32::from_le_bytes([a, b, c, d]) | u32::from_le_bytes(last)
+    } else {
+        match *value {
+            [a] => a.into(),
+            [a, b] => (a | b).into(),
+            [a, b, c] => (a | b | c).into(),
+            _ => return None,
+        }
     };
     // Letters have these bits. A `%`, or a space after it, is below the point.
-    all & 0xc0c0_c0c0 == 0 && value.last().is_some_and(|&last| last >= b'.')
+    let is_plain = all & 0xc0c0_c0c0 == 0 && value.last().is_some_and(|&last| last >= b'.');
+    is_plain.then_some(digits)
 }
 
 /// The whole numbers around `value`, if it is a few digits, maybe with a fraction
@@ -1907,7 +1953,8 @@ fn curves(radius: f64, is_even: bool) -> u32 {
     if radius <= if is_even { 21_000.0 } else { SMALL.into() } {
         return 2;
     }
-    let radius = radius.min(f32::MAX.into());
+    // usvg makes no curves of a larger one: see `check_drawn`.
+    let radius = radius.min(MAX_RADIUS);
     let (radius, of_parts) = if is_even {
         (1.01 * radius, 1.01 / 4.0)
     } else {
@@ -3380,32 +3427,35 @@ mod tests {
 
     #[test]
     fn svg_references_read_radii() {
-        for (value, is_plain, around) in [
-            ("0", true, Some((0, 0))),
-            ("7", true, Some((7, 7))),
-            ("42", true, Some((42, 42))),
-            (".5", true, Some((0, 1))),
-            ("5.", true, Some((5, 6))),
-            ("120.5", true, Some((120, 121))),
-            ("12345678", true, Some((12_345_678, 12_345_678))),
-            ("120.12345678", false, Some((120, 121))),
-            ("4px", false, Some((4, 4))),
-            ("999999999", false, Some((999_999_999, 999_999_999))),
-            ("1234567890", false, None),
+        let digits = |value: &str| whole_digits(value.as_bytes());
+        for (value, plain, around) in [
+            ("0", Some(1), Some((0, 0))),
+            ("7", Some(1), Some((7, 7))),
+            ("42", Some(2), Some((42, 42))),
+            (".5", Some(2), Some((0, 1))),
+            ("5.", Some(2), Some((5, 6))),
+            ("120.5", Some(3), Some((120, 121))),
+            ("1200.5", Some(6), Some((1200, 1201))),
+            ("1.234567", Some(3), Some((1, 2))),
+            ("12345678", Some(8), Some((12_345_678, 12_345_678))),
+            ("120.12345678", None, Some((120, 121))),
+            ("4px", None, Some((4, 4))),
+            ("999999999", None, Some((999_999_999, 999_999_999))),
+            ("1234567890", None, None),
         ] {
-            assert_eq!(is_plain_number(value.as_bytes()), is_plain, "{value}");
+            assert_eq!(digits(value), plain, "{value}");
             assert_eq!(whole(value), around, "{value}");
         }
         // Each of these may be more than its digits say, or is no number.
         for value in [
             "", "9%", "9% ", "1e9", "1e30", "-1e9", "5em", "\u{b2}", "9in", "px",
         ] {
-            assert!(!is_plain_number(value.as_bytes()), "{value}");
+            assert_eq!(digits(value), None, "{value}");
             assert_eq!(whole(value), None, "{value}");
         }
         // With a sign it is as long, and others are no number.
         for value in ["-5", "+5", ".", "1.2.3", "1 2", "1/2"] {
-            assert!(is_plain_number(value.as_bytes()), "{value}");
+            assert!(digits(value).is_some(), "{value}");
             assert_eq!(whole(value), None, "{value}");
         }
         // Each byte at each place.
@@ -3415,9 +3465,11 @@ mod tests {
                     let mut value = [b'7'; 8];
                     value[at] = byte;
                     let is_last = at == length - 1;
-                    let expected = byte < b'@' && (byte >= b'.' || !is_last);
-                    let is_plain = is_plain_number(&value[..length]);
-                    assert_eq!(is_plain, expected, "{byte} {at} {length}");
+                    let is_plain = byte < b'@' && (byte >= b'.' || !is_last);
+                    let has_point = byte == b'.' && length > 3 && (1..4).contains(&at);
+                    let most = if has_point { 3 } else { length as u32 };
+                    let found = whole_digits(&value[..length]);
+                    assert_eq!(found, is_plain.then_some(most), "{byte} {at} {length}");
                 }
             }
         }
@@ -3447,10 +3499,32 @@ mod tests {
                 assert_eq!(references.rounds(true).vertices, vertices, "{shape}");
                 // Without a look at each it may be more, but not less.
                 let first = references.rounds(false).vertices;
-                assert!(
-                    first >= vertices && first <= 4 * vertices,
-                    "{shape} {first}"
-                );
+                assert!(first >= vertices && first <= 91, "{shape} {first}");
+            });
+        }
+        // Which of them are large, and how often one may be drawn in another.
+        let (path, circle) = (r#"<path d="M0 0"/>"#, r#"<circle r="9"/>"#);
+        let shapes = r#"<path marker-mid="url(#a)"/><circle r="4"/><ellipse rx="4000"/>"#;
+        for (first, second, all, counted) in [
+            (path, path, 2, 12),
+            (path, circle, 4, 12),
+            (circle, circle, 4, 12),
+            (path, r##"<use href="#x"/>"##, 4, u64::MAX),
+            // So many that they are not looked at.
+            (path, &path.repeat(64), 4, 12),
+        ] {
+            let doc = format!(
+                r#"<marker id="a">{first}</marker><marker id="b">{second}</marker>{shapes}"#
+            );
+            read(&doc, |references| {
+                references.marks_round = true;
+                let rounds = references.rounds(true);
+                let expected = Rounds {
+                    vertices: 2,
+                    all,
+                    counted,
+                };
+                assert_eq!(rounds, expected, "{doc}");
             });
         }
     }

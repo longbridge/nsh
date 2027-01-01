@@ -1151,8 +1151,8 @@ fn svg_safety_text_in_markers_on_large_circles_is_bounded() {
         assert_eq!(check(&doc(shape)), Ok(true), "{shape}");
     }
     // So is a marker without text, and one with text that usvg does not keep.
-    let paths = r#"<path d="M0 0L1 1"/>"#.repeat(300);
-    let hidden = "\u{a0}".repeat(2000);
+    let paths = r#"<path d="M0 0L1 1"/>"#.repeat(5000);
+    let hidden = "\u{a0}".repeat(8000);
     let mask = r#"<rect mask="url(#t)" width="1" height="1"/>"#;
     for (before, content) in [
         (String::new(), &paths[..]),
@@ -1168,8 +1168,9 @@ fn svg_safety_text_in_markers_on_large_circles_is_bounded() {
                 r#"{OPEN}{before}<marker id="m">{content}</marker><circle r="{radius}" marker-mid="url(#m)"/></svg>"#
             )
         };
-        assert_eq!(check(&doc("9e30")), Err(Error::TooManyNodes), "{content}");
-        assert!(check(&doc("100")).is_ok(), "{content}");
+        let large = check(&doc("9e13"));
+        assert!(matches!(large, Err(Error::TooManyNodes)), "{large:?}");
+        assert!(check(&doc("100")).is_ok());
     }
     // The same where a stylesheet names the marker.
     let styled = |shape: &str| {
@@ -1179,6 +1180,21 @@ fn svg_safety_text_in_markers_on_large_circles_is_bounded() {
     };
     assert_eq!(check(&styled(r#"circle r="9e9""#)), Err(Error::TooMuchText));
     assert_eq!(check(&styled(r#"circle r="100""#)), Ok(true));
+}
+
+#[test]
+fn svg_safety_radii_of_a_side_that_was_missing_are_bounded() {
+    // usvg takes no side from this `viewBox`, but the missing one is made from it.
+    for radius in ["50%", "50&#37;"] {
+        let doc = |height: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="a 0 0 1 {height}" width="9"><marker id="m"><path d="M0 0h1"/></marker><ellipse rx="9" ry="{radius}" marker-mid="url(#m)"/></svg>"#
+            )
+        };
+        let drawn = |height| parse_drawing(&doc(height), None).map(|_| ());
+        assert_eq!(drawn("1e30"), Err(Error::TooManyNodes), "{radius}");
+        assert_eq!(drawn("2"), Ok(()), "{radius}");
+    }
 }
 
 #[test]
@@ -1246,6 +1262,31 @@ fn svg_safety_spans_of_a_text_are_bounded() {
         rects("clip-path", 9)
     );
     assert_eq!(check(&doc(&once)), Ok(true));
+}
+
+#[test]
+fn svg_text_in_a_resource_of_a_rule_that_is_for_nothing_is_found() {
+    // What is counted once is counted where the first of the two markers has it, but
+    // only the second is drawn. Its text needs the fonts.
+    let doc = |rule: &str, kind: &str, content: &str| {
+        format!(
+            r#"{OPEN}<style>{rule}.a{{marker-mid:url(#m)}}</style><{kind} id="p" width="9" height="9">{content}</{kind}><marker id="n"><path d="M0 0h1v1" fill="url(#p)" mask="url(#p)"/></marker><marker id="m"><path d="M0 0h1v1" fill="url(#p)" mask="url(#p)"/></marker><circle r="9" class="a"/></svg>"#
+        )
+    };
+    for rule in [
+        "",
+        // Another takes its place.
+        ".a{marker-mid:url(#n)}",
+        // No element has the class.
+        ".b{marker-mid:url(#n)}",
+    ] {
+        for kind in ["pattern", "mask"] {
+            let text = doc(rule, kind, "<text>ab</text>");
+            assert_eq!(check(&text), Ok(true), "{rule} {kind}");
+            let path = doc(rule, kind, r#"<path d="M0 0h1"/>"#);
+            assert_eq!(check(&path), Ok(false), "{rule} {kind}");
+        }
+    }
 }
 
 #[test]
