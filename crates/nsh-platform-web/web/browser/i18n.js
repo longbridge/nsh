@@ -214,10 +214,16 @@ export function createI18n(reactive, invoke, env, wake = () => {}, apart) {
         forget();
         last = shown();
       } else {
-        const tables = Object.entries(parsed.translations ?? {}).filter(([, table]) => table && typeof table === "object");
-        translations = merged({}, tables.map(([locale, table]) => [locale, texts(table)]));
+        const next = Object.create(null);
         languages = Object.create(null);
-        for (const tag of Object.keys(translations)) languages[tag] = true;
+        for (const [locale, table] of Object.entries(parsed.translations ?? {})) {
+          if (!table || typeof table !== "object") continue;
+          const texts = Object.create(null);
+          for (const [key, value] of Object.entries(table)) if (typeof value === "string") texts[key] = value;
+          next[locale] = texts;
+          languages[locale] = true;
+        }
+        translations = next;
         forget();
       }
       version.update(value => value + 1);
