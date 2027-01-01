@@ -205,6 +205,7 @@ fn inline_units(inline: &Inline) -> u32 {
         | Inline::Underline { content }
         | Inline::Highlight { content, .. }
         | Inline::SearchMatch { content, .. }
+        | Inline::MarkedCode { content }
         | Inline::TextStyle { content, .. }
         | Inline::Superscript { content }
         | Inline::Subscript { content }
@@ -417,8 +418,20 @@ impl Marker {
                 | Inline::Small { content }
                 | Inline::Link { content, .. } => self.inlines(content),
                 Inline::Custom(node) => self.custom(node),
-                // Code spans, formulas, images, breaks and footnote numbers
-                // count, unmarked.
+                Inline::Code { code } => {
+                    // Keep one code span and override the background
+                    // only on the matching characters.
+                    let len = units(code);
+                    self.advance_to(self.cursor);
+                    if self.touches(len) {
+                        let mut content = Vec::new();
+                        self.text(std::mem::take(code), &mut content);
+                        inline = Inline::MarkedCode { content };
+                    } else {
+                        self.cursor += len;
+                    }
+                }
+                // Keycaps, formulas, images, breaks and footnote numbers count, unmarked.
                 other => self.cursor += inline_units(other),
             }
             out.push(inline);
@@ -521,6 +534,7 @@ mod tests {
                     }
                     Inline::Strong { content }
                     | Inline::Emphasis { content }
+                    | Inline::MarkedCode { content }
                     | Inline::Link { content, .. }
                     | Inline::Custom(CustomNode { content, .. }) => walk(content, out),
                     _ => {}
@@ -579,6 +593,21 @@ mod tests {
             assert_eq!(text, "café");
         }
         // The text the view shows and copies is the same.
+        assert_eq!(marked.document().plain_text(), doc.document().plain_text());
+    }
+
+    #[test]
+    fn a_match_can_cross_into_and_out_of_inline_code() {
+        let doc = parsed("See the `🦀.rs` file.");
+        let marked = mark(&doc, &find(&doc, "the 🦀.rs file"), Some(0));
+        assert_eq!(
+            matches(&marked),
+            [
+                (0, true, "the ".into()),
+                (0, true, "🦀.rs".into()),
+                (0, true, " file".into()),
+            ]
+        );
         assert_eq!(marked.document().plain_text(), doc.document().plain_text());
     }
 

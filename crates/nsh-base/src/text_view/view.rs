@@ -1245,6 +1245,7 @@ impl Cx {
                     | Inline::Strikethrough { content }
                     | Inline::Underline { content }
                     | Inline::Highlight { content, .. }
+                    | Inline::MarkedCode { content }
                     | Inline::TextStyle { content, .. }
                     | Inline::Superscript { content }
                     | Inline::Subscript { content }
@@ -2950,6 +2951,9 @@ impl Cx {
             Inline::Code { code } => self
                 .part(code_span(text(code.clone())), Part::Code)
                 .into_element(),
+            Inline::MarkedCode { content } => self
+                .part(code_span(self.span(content, key)), Part::Code)
+                .into_element(),
             Inline::Keyboard { text: keys } => self
                 .part(code_span(text(keys.clone())), Part::Keyboard)
                 .into_element(),
@@ -4004,6 +4008,7 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         | Inline::Underline { content }
         | Inline::Highlight { content, .. }
         | Inline::SearchMatch { content, .. }
+        | Inline::MarkedCode { content }
         | Inline::TextStyle { content, .. }
         | Inline::Superscript { content }
         | Inline::Subscript { content }

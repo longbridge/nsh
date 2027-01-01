@@ -337,6 +337,13 @@ pub enum Inline {
         /// Its content.
         content: Vec<Inline>,
     },
+    /// A code span with search matches inside it. Only made for display.
+    #[doc(hidden)]
+    #[serde(skip)]
+    MarkedCode {
+        /// Plain text and search matches.
+        content: Vec<Inline>,
+    },
     /// Text in styles the document gives it (`<span style="color: …">`,
     /// `<font color="…">`; the `textStyle` of `RichEditor` and Tiptap).
     TextStyle {
@@ -434,6 +441,7 @@ fn has_links(inlines: &[Inline]) -> bool {
         }
         Inline::Text { .. }
         | Inline::Code { .. }
+        | Inline::MarkedCode { .. }
         | Inline::Keyboard { .. }
         | Inline::Image(_)
         | Inline::Math { .. }
@@ -455,6 +463,7 @@ pub(crate) fn inline_text(inlines: &[Inline], out: &mut String) {
             | Inline::Underline { content }
             | Inline::Highlight { content, .. }
             | Inline::SearchMatch { content, .. }
+            | Inline::MarkedCode { content }
             | Inline::TextStyle { content, .. }
             | Inline::Superscript { content }
             | Inline::Subscript { content }
