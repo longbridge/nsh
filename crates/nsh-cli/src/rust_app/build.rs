@@ -349,6 +349,15 @@ impl RustApp {
             )
         })?;
         let path = place(root.clone());
+        // Cargo can replace the host on any build. Finish its resources
+        // before recording the binary's stamp and content hash.
+        if package == self.bin("windows-host")
+            && triple.map_or(cfg!(all(windows, target_env = "msvc")), |t| {
+                t.ends_with("-windows-msvc")
+            })
+        {
+            crate::windows::ensure_host_manifest(&path)?;
+        }
         if let Some(once) = once {
             // A cross build runs build scripts and builds proc-macros for
             // the host, in the host's profile directory.
@@ -792,7 +801,11 @@ impl RustApp {
             };
             let trimmed: Vec<&str> = trimmed.iter().map(String::as_str).collect();
             let features: &[&str] = if dev && !rust {
-                &["--features", "dev"]
+                // Apps run on either VM, where nshs has the ABI.
+                match self.nsh.has_nshs() && crate::android::has_nshs(&abi) {
+                    true => &["--features", "dev,nshs"],
+                    false => &["--features", "dev"],
+                }
             } else {
                 &trimmed
             };
@@ -2547,7 +2560,9 @@ fn cargo_has_shared_deps_cache(program: &std::ffi::OsStr) -> bool {
 /// caching; set `NSH_RUSTC_CACHE=1` to force-enable). Returns the cache's
 /// directory where it did.
 pub(super) fn apply_rustc_cache(cmd: &mut Command) -> Option<PathBuf> {
-    if env::var_os("RUSTC_WRAPPER").is_some()
+    // The unit test harness replaces main(), including its rustc wrapper dispatch.
+    if cfg!(test)
+        || env::var_os("RUSTC_WRAPPER").is_some()
         || env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "0")
     {
         return None;
@@ -2837,8 +2852,7 @@ pub(super) fn android_lib_profile(dev: bool, development: bool) -> Option<&'stat
 }
 /// The crates whose code runs on loads and one-off events, not every
 /// frame (highlighting a code block, drawing an SVG, decoding an image,
-/// checking a signature, a TLS handshake, parsing HTML, translating a
-/// shader), which nsh's `Cargo.toml` builds for size in its own release
+/// a TLS handshake, parsing HTML, translating a shader), which nsh's `Cargo.toml` builds for size in its own release
 /// runners: an app's own runner ([`RUNNER_PROFILE`]) builds them the
 /// same, or it is larger than the prebuilt one for no speed (#3831).
 pub(super) const SIZE_OPTIMIZED_CRATES: &[&str] = &[
@@ -2868,8 +2882,6 @@ pub(super) const SIZE_OPTIMIZED_CRATES: &[&str] = &[
     "imagesize",
     "wuff",
     "brotli-decompressor",
-    "ed25519-dalek",
-    "curve25519-dalek",
     "sha2",
     "rustls",
     "ring",

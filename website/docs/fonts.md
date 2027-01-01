@@ -67,6 +67,8 @@ text("Brand 品牌").font_family("Brand, 'Noto Sans SC', sans-serif")
 
 Each platform keeps the list's order with its own font machinery: a cascade list on iOS and macOS, a font fallback on Windows (one per paragraph: its first style's list), a Pango family list on Linux, the browser's on the web, GPUI's fallbacks. On Android, text is set in the first family it has; when that one is a font the app registers, the registered fonts after it in the list are its fallbacks (Android 10 and later).
 
+Chinese, Japanese and Korean share characters that each draws a little differently. The system's fonts for them follow the language the app shows in. When that language has none of these characters, as with a Chinese name in an English app, they follow the first of the user's languages that does. GPUI's text system picks them itself.
+
 ## Registering a font while the app runs
 
 A font that is not known when the app ships (one a user picks from a catalog, one a server sends with a document, one the app makes) is registered while the app runs: `register_font(data)` in Rust, `registerFont(source)` in TSX. It takes TrueType, OpenType, WOFF or WOFF2 data (in TSX a `Uint8Array`, or the URL of the file: one of the app's, `asset:/...`, or one on the network, read as `fetch` reads it, so the `network` capability applies) and resolves to the font's family name (in TSX as `{ family }`). Text that names the family is laid out with it from then on, and text shown before the font arrived is laid out again:

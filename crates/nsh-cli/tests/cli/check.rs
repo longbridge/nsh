@@ -140,6 +140,42 @@ mount(() => <Text>{valid.join(" ")}</Text>);
     assert!(output.status.success(), "{stderr}\n{stdout}");
 }
 
+/// A `tsconfig.json` that only extends nsh's settings inherits the `files` in
+/// them, and TypeScript then includes no others by itself.
+#[test]
+fn check_reads_the_app_of_a_tsconfig_without_include() {
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Directory(
+        std::env::temp_dir().join(format!("nsh-cli-check-include-{}", std::process::id())),
+    );
+    let root = &dir.0;
+    fs::create_dir_all(root.join("node_modules/other")).unwrap();
+    fs::write(root.join("nsh.json"), "{}").unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{ "extends": "./.nsh/tsconfig.json" }"#,
+    )
+    .unwrap();
+    let wrong = "export const count: number = 'one';\n";
+    for file in ["App.tsx", "node_modules/other/index.ts"] {
+        fs::write(root.join(file), wrong).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
+        .arg("check")
+        .arg(root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{stdout}");
+    assert!(stdout.contains("App.tsx(1,14): error TS2322"), "{stdout}");
+    assert!(!stdout.contains("node_modules"), "{stdout}");
+}
+
 /// `computed` is a value or, for an `async` function, a resource, and each
 /// call keeps its types: `previous` and the literals of one whose type is
 /// given, the value and the load's info of an `async` one.

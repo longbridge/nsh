@@ -1726,20 +1726,63 @@ pub(super) fn watched(crates: &[AppCrate], source: Option<&Path>) -> Vec<PathBuf
 
 /// The directories of the path dependencies (`path = "../shared"`) of the
 /// crate in `dir`, those it builds with (`[dependencies]`,
-/// `[build-dependencies]`, per target too).
+/// `[build-dependencies]`, per target too), its workspace's among them
+/// (`shared.workspace = true`).
 pub(super) fn path_dependencies(dir: &Path) -> Vec<PathBuf> {
     let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml")) else {
         return Vec::new();
     };
-    toml_tables(&manifest)
-        .filter(|(table, _)| {
-            table
-                .split('.')
-                .any(|part| part == "dependencies" || part == "build-dependencies")
-        })
-        .filter_map(|(_, line)| toml_string(line, "path"))
-        .map(|path| dir.join(path))
-        .collect()
+    let mut found = Vec::new();
+    let mut inherited = HashSet::new();
+    for (table, line) in toml_tables(&manifest) {
+        if !table
+            .split('.')
+            .any(|part| part == "dependencies" || part == "build-dependencies")
+        {
+            continue;
+        }
+        if let Some(path) = toml_string(line, "path") {
+            found.push(dir.join(path));
+        } else if line
+            .split_once("workspace")
+            .is_some_and(|(_, value)| value.trim_start().starts_with('='))
+        {
+            inherited.insert(dependency_key(table, line));
+        }
+    }
+    if inherited.is_empty() {
+        return found;
+    }
+    let workspace = dir.ancestors().find_map(|root| {
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).ok()?;
+        manifest
+            .lines()
+            .any(|line| line.trim_start().starts_with("[workspace"))
+            .then_some((root, manifest))
+    });
+    if let Some((root, manifest)) = workspace {
+        for (table, line) in toml_tables(&manifest) {
+            if table.starts_with("workspace.dependencies")
+                && inherited.contains(dependency_key(table, line))
+                && let Some(path) = toml_string(line, "path")
+            {
+                found.push(root.join(path));
+            }
+        }
+    }
+    found
+}
+
+/// The name of the dependency `line` of the table `table` is about: its key
+/// (`shared = …`, `shared.workspace = …`), or the table's own name
+/// (`[dependencies.shared]`).
+pub(super) fn dependency_key<'a>(table: &'a str, line: &'a str) -> &'a str {
+    let key = if table.ends_with("dependencies") {
+        line.split(['=', '.']).next().unwrap_or_default()
+    } else {
+        table.rsplit('.').next().unwrap_or_default()
+    };
+    key.trim().trim_matches('"')
 }
 
 /// The lines of the TOML document `text` outside table headers, with the

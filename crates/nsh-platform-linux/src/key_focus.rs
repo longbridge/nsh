@@ -3169,6 +3169,7 @@ mod tests {
                     }),
                 });
                 apply(&surface, &items);
+                surface.mounter.borrow_mut().end_batch(&surface);
                 let window = show(&surface);
                 let first = view(&surface, 2);
                 let second = view(&surface, 3);
