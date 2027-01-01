@@ -411,6 +411,10 @@ impl JsHost for Bindings {
         let n = invoke(11, id(value), 0, 0, 0.0);
         (!n.is_nan()).then_some(n)
     }
+    fn chunk_puller(&self, value: JsRaw) -> Result<Option<JsRaw>, PropError> {
+        let pull = Value::checked(invoke(59, id(value), 0, 0, 0.0))?;
+        Ok((self.kind(raw(pull.0)) == JsKind::Function).then(|| owned(pull)))
+    }
     fn to_json(&self, value: JsRaw) -> Result<nsh_core::JsonValue, PropError> {
         protocol::to_json(&compat::Value::new(Value::borrowed(id(value))))
     }

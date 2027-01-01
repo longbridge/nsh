@@ -1254,15 +1254,17 @@ impl NshView {
         let Some(control) = self.ivars().control.borrow().clone() else {
             return false;
         };
-        if self.has_action("activate") {
+        let own = self.has_action("activate");
+        if !own && !self.ivars().pressable.get() {
+            return false;
+        }
+        crate::input::correct_before_press(self);
+        if own {
             action(&control, id, "activate");
-            return true;
-        }
-        if self.ivars().pressable.get() {
+        } else {
             control.dispatch_event(id, EventKind::Press, EventPayload::None);
-            return true;
         }
-        false
+        true
     }
 }
 
