@@ -41,7 +41,10 @@ pub(super) struct Typed {
 impl Typed {
     fn mark(text: &str) -> u64 {
         let bytes = text.as_bytes();
-        let end = (bytes.iter().rev().take(4)).fold(0, |end, b| end << 8 | u64::from(*b));
+        let end = match bytes.last_chunk::<4>() {
+            Some(end) => u64::from(u32::from_le_bytes(*end)),
+            None => bytes.iter().fold(0, |end, b| end << 8 | u64::from(*b)),
+        };
         (bytes.len() as u64) << 32 | end
     }
 

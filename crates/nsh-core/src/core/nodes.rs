@@ -780,23 +780,36 @@ impl<M: TextEngine> Core<M> {
         let shown = input.composing.as_deref().unwrap_or(&input.value);
         let placeholder = shown.is_empty() && !input.config.placeholder.is_empty();
         let multiline = input.config.multiline;
-        let text = self.input_text(
-            key,
-            if placeholder {
-                &input.config.placeholder
-            } else {
-                shown
-            },
-            placeholder,
-        );
-        let field = self.input_text(key, FIELD_SAMPLE, false);
+        let content = if placeholder {
+            &input.config.placeholder
+        } else {
+            shown
+        };
+        // Every key comes here: the style is resolved once for both texts, and
+        // the sample is built again only in another style.
+        let style = self.input_style(key, placeholder);
+        let text = self.input_text_in(style, multiline, content);
+        let field_style = if placeholder {
+            self.input_style(key, false)
+        } else {
+            style
+        };
+        let locale = Some(self.components.shaping_locale);
+        let max_lines = text.max_lines;
+        let field_stands = self.text_cx(layout).field.as_ref().is_some_and(|field| {
+            let field = &field.text;
+            field.paragraph_strut == Some(field_style)
+                && field.max_lines == max_lines
+                && field.locale == locale
+        });
+        let field =
+            (!field_stands).then(|| self.input_text_in(field_style, multiline, FIELD_SAMPLE));
         let merge_paint_spans = self.merge_paint_spans();
         let cx = self.text_cx(layout);
         let same = cx.text.layout_eq_for(&text, merge_paint_spans);
-        let same_field = cx
-            .field
-            .as_ref()
-            .is_some_and(|f| f.text.layout_eq_for(&field, merge_paint_spans));
+        let same_field = field.as_ref().is_none_or(|field| {
+            (cx.field.as_ref()).is_some_and(|f| f.text.layout_eq_for(field, merge_paint_spans))
+        });
         let was_held = cx.held;
         let input = self.nodes[key as usize]
             .input
@@ -814,7 +827,7 @@ impl<M: TextEngine> Core<M> {
             *cx = TextContext::new_for(Arc::new(text), merge_paint_spans);
             cx.field = kept;
         }
-        if !same_field {
+        if let Some(field) = field.filter(|_| !same_field) {
             cx.field = Some(Box::new(TextContext::new_for(
                 Arc::new(field),
                 merge_paint_spans,
@@ -859,13 +872,15 @@ impl<M: TextEngine> Core<M> {
 
     /// `content` in the text style of input `key`, as it is measured.
     pub(super) fn input_text(&self, key: Key, content: &str, placeholder: bool) -> AttributedText {
+        let input = self.nodes[key as usize].input.as_ref();
+        let multiline = input.is_some_and(|i| i.config.multiline);
+        self.input_text_in(self.input_style(key, placeholder), multiline, content)
+    }
+
+    /// The text style of input `key`, or of its placeholder.
+    fn input_style(&self, key: Key, placeholder: bool) -> ResolvedTextStyle {
         let node = &self.nodes[key as usize];
         let multiline = node.input.as_ref().is_some_and(|i| i.config.multiline);
-        let mut text = AttributedText {
-            max_lines: if multiline { 0 } else { 1 },
-            locale: Some(self.components.shaping_locale),
-            ..AttributedText::default()
-        };
         let style = self.inherited_text_style(key).inherit(&node.text_style);
         let multiplier = node
             .rare()
@@ -879,6 +894,21 @@ impl<M: TextEngine> Core<M> {
             style.font_feature_settings = Default::default();
             style.font_variation_settings = Default::default();
         }
+        style
+    }
+
+    /// `content` in an input's text `style` ([`Self::input_style`]).
+    fn input_text_in(
+        &self,
+        style: ResolvedTextStyle,
+        multiline: bool,
+        content: &str,
+    ) -> AttributedText {
+        let mut text = AttributedText {
+            max_lines: if multiline { 0 } else { 1 },
+            locale: Some(self.components.shaping_locale),
+            ..AttributedText::default()
+        };
         text.paragraph_strut = Some(style);
         if multiline {
             text.push(&broken_runs(content), style);
