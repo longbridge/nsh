@@ -437,7 +437,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   `kCAGravityBottomLeft`, the visual top left under the flipped host layer); a picture drawn in a layer smaller than its
   box (`DrawnText::cut`), whether still waiting to be placed or at the start of a `LayoutAnimation`, draws again as it
   grows. If the frame alone shrinks below the picture still on the layer, `set_content_frame` clips it until
-  it fits again or is replaced. The raster and a drawing in Core Animation's backing store both use
+  it fits again or is replaced. During a batch the clip waits until `Mounter::end_batch`, after drawing:
+  a new picture in the same batch never needs the old one's clip. Outside a batch it takes effect at once.
+  The raster and a drawing in Core Animation's backing store both use
   `CoreTextLayout::paint_size`: a short label's picture can fit even when the old box does not.
   For a single line without a tight measure (centered or right-aligned, for example), the
   Core Animation draw uses the line's actual position and width plus the paint margin.

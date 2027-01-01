@@ -92,7 +92,7 @@ pub(crate) struct Raster {
     /// ([`stepped`]); `None` when it is all of its own surface.
     place: Option<Place>,
     /// The layer size (points) and density it was painted for.
-    size: CGSize,
+    pub(super) size: CGSize,
     scale: CGFloat,
     /// What it shows: the item's text and layout, to tell it from another
     /// item of the same view in the batch.
@@ -3481,6 +3481,94 @@ mod tests {
         let b = &rasters.0.get(&b).expect("the second raster").surface;
         assert!(std::ptr::eq(&**a, &**b), "the texts share an atlas");
         &**a as *const IOSurfaceRef
+    }
+
+    #[test]
+    fn a_batch_replacing_the_picture_as_it_narrows_never_switches_the_clip() {
+        use objc2::{AnyThread, DefinedClass, runtime::AnyObject};
+        use objc2_foundation::{
+            NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration, NSString,
+            ns_string,
+        };
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[name = "NshClipChanges"]
+            #[ivars = std::cell::Cell<usize>]
+            struct Changes;
+
+            impl Changes {
+                #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+                fn changed(
+                    &self,
+                    _key: Option<&NSString>,
+                    _layer: Option<&AnyObject>,
+                    _change: Option<&AnyObject>,
+                    _context: *mut std::ffi::c_void,
+                ) {
+                    self.ivars().set(self.ivars().get() + 1);
+                }
+            }
+        );
+
+        let _guard = detached_views_lock();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let mut items = Vec::from(create_and_insert(707, 0.0, 0.0, 180.0, 32.0));
+        items.push(positioned_text_item(&engine, 707, "wide", 96.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let layer = mounted_view(&surface, 707).shown_layer().unwrap();
+        let old = layer_contents(&layer).unwrap();
+        let items = vec![
+            frame_item(707, 0.0, 0.0, 80.0, 32.0),
+            positioned_text_item(&engine, 707, "new", 4.0),
+        ];
+        let changes = Changes::alloc().set_ivars(Default::default());
+        // SAFETY: NSObject's initializer.
+        let changes: Retained<Changes> = unsafe { msg_send![super(changes), init] };
+        let key = ns_string!("masksToBounds");
+        // SAFETY: the observer lives through the batch and is removed below.
+        unsafe {
+            layer.addObserver_forKeyPath_options_context(
+                &changes,
+                key,
+                NSKeyValueObservingOptions::New,
+                std::ptr::null_mut(),
+            );
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+        // SAFETY: the same observer and key were registered above.
+        unsafe { layer.removeObserver_forKeyPath(&changes, key) };
+        assert_ne!(layer_contents(&layer).unwrap(), old);
+        assert!(!layer.masksToBounds());
+        assert_eq!(changes.ivars().get(), 0);
+    }
+
+    #[test]
+    fn a_shrink_outside_a_batch_clips_at_once_and_a_deleted_text_needs_no_clip() {
+        let _guard = detached_views_lock();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let mut items = Vec::from(create_and_insert(708, 0.0, 0.0, 180.0, 32.0));
+        items.push(positioned_text_item(&engine, 708, "wide", 96.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let layer = mounted_view(&surface, 708).shown_layer().unwrap();
+        let narrow = frame_item(708, 0.0, 0.0, 80.0, 32.0);
+        let wide = frame_item(708, 0.0, 0.0, 180.0, 32.0);
+        surface.mounter.borrow_mut().apply(&surface, &narrow);
+        assert!(layer.masksToBounds());
+        surface.mounter.borrow_mut().apply(&surface, &wide);
+        assert!(!layer.masksToBounds());
+        let items = vec![
+            narrow,
+            MountItem::Remove { id: 708 },
+            MountItem::Delete { id: 708 },
+        ];
+        submit(&surface, &MountBatch { items }, &mut state);
+        assert!(!surface.mounter.borrow().views.contains_key(&708));
+        assert!(!layer.masksToBounds());
     }
 
     #[test]

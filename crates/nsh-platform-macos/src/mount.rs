@@ -838,6 +838,7 @@ impl Mounter {
         self.show_moved(rasters);
         self.draw_shown();
         crate::view::dress_shown_leaves();
+        crate::view::clip_retained_pictures(|view| self.alive(view));
         // The engine thread may still paint the pictures just shown: they
         // are done before anything below, or Core Animation's commit, reads
         // them. A text it could not paint draws here.

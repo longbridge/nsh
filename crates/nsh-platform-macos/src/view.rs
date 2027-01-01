@@ -733,6 +733,13 @@ struct LeafChildren {
     kids_order: Vec<Retained<ViewObj>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PictureClip {
+    None,
+    Pending,
+    Applied,
+}
+
 /// Ivars of [`ViewObj`].
 pub(crate) struct Ivars {
     state: RefCell<ViewState>,
@@ -766,6 +773,7 @@ pub(crate) struct Ivars {
     /// ([`crate::text::show_raster`]), not a backing store of Core
     /// Animation's, which a partial redraw would start empty.
     rastered: Cell<bool>,
+    picture_clip: Cell<PictureClip>,
     /// Deferred drawing and placement marks in this subtree, including
     /// this view. Only their transforms can reveal deferred work.
     waiting: Cell<u32>,
@@ -923,6 +931,7 @@ impl Ivars {
             foreign: Cell::new(true),
             dropped_draw: Cell::new(false),
             rastered: Cell::new(false),
+            picture_clip: Cell::new(PictureClip::None),
             waiting: Cell::new(0),
             scrolls: Cell::new(Scrolls::own(id, kind)),
             sharpened: Cell::new(0.0),
@@ -961,6 +970,7 @@ impl Ivars {
             foreign,
             dropped_draw,
             rastered,
+            picture_clip,
             waiting,
             scrolls,
             sharpened,
@@ -993,6 +1003,7 @@ impl Ivars {
         self.foreign.replace(foreign.into_inner());
         self.dropped_draw.replace(dropped_draw.into_inner());
         self.rastered.replace(rastered.into_inner());
+        self.picture_clip.replace(picture_clip.into_inner());
         self.waiting.replace(waiting.into_inner());
         self.scrolls.replace(scrolls.into_inner());
         self.sharpened.replace(sharpened.into_inner());
@@ -1140,8 +1151,8 @@ define_class!(
                 if desired != asynchronous {
                     layer.setDrawsAsynchronously(desired);
                 }
-            } else if state.text.is_some() && layer.masksToBounds() {
-                layer.setMasksToBounds(false);
+            } else if state.text.is_some() {
+                view.clear_picture_clip(layer);
             }
         }
 
@@ -2663,6 +2674,12 @@ define_class!(
 );
 
 impl ViewObj {
+    pub(crate) fn clear_picture_clip(&self, layer: &CALayer) {
+        if self.ivars().picture_clip.replace(PictureClip::None) == PictureClip::Applied {
+            layer.setMasksToBounds(false);
+        }
+    }
+
     // Only the root stores a surface. A focused child (a Tab stop) uses its
     // ancestors for keyboard handling; drawing and pointer hooks stay root-only.
     fn keyboard_surface(&self) -> Option<std::rc::Rc<Surface>> {
@@ -3533,6 +3550,22 @@ thread_local! {
     /// ([`NshView::insert_leaf`]); `None` outside one, when each gets its
     /// layer as it goes in.
     static BARE_LEAVES: RefCell<Option<Vec<NshView>>> = const { RefCell::new(None) };
+    static PENDING_CLIPS: RefCell<Vec<NshView>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A frame may precede a new picture in the same batch. Clip only the old
+/// pictures left after drawing, not those the batch replaced.
+pub(crate) fn clip_retained_pictures(mounted: impl Fn(&NshView) -> bool) {
+    for view in PENDING_CLIPS.take() {
+        let ivars = view.ivars();
+        if ivars.picture_clip.get() == PictureClip::Pending
+            && mounted(&view)
+            && let Some((layer, _)) = ivars.content.borrow().as_deref()
+        {
+            ivars.picture_clip.set(PictureClip::Applied);
+            layer.setMasksToBounds(true);
+        }
+    }
 }
 
 /// A batch starts: its new texts may go in with no layer until
@@ -4578,8 +4611,17 @@ impl NshView {
         if let Some(text) = &self.state().text {
             let picture = text.picture.get();
             let clip = picture.width > bounds.size.width || picture.height > bounds.size.height;
-            if layer.masksToBounds() != clip {
-                layer.setMasksToBounds(clip);
+            let state = &self.ivars().picture_clip;
+            if !clip {
+                self.clear_picture_clip(layer);
+            } else if state.get() == PictureClip::None {
+                if BARE_LEAVES.with_borrow(Option::is_some) {
+                    state.set(PictureClip::Pending);
+                    PENDING_CLIPS.with_borrow_mut(|views| views.push(self.clone()));
+                } else {
+                    state.set(PictureClip::Applied);
+                    layer.setMasksToBounds(true);
+                }
             }
         }
         if self.is_leaf_layer() {
@@ -4734,8 +4776,8 @@ impl NshView {
         self.ivars().rastered.set(false);
         if let Some(text) = &self.state().text {
             text.picture.set(CGSize::ZERO);
-            if let Some((layer, _)) = self.ivars().content.borrow().as_deref()
-                && layer.masksToBounds()
+            if self.ivars().picture_clip.replace(PictureClip::None) == PictureClip::Applied
+                && let Some((layer, _)) = self.ivars().content.borrow().as_deref()
             {
                 layer.setMasksToBounds(false);
             }

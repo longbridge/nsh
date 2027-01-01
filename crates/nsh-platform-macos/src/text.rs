@@ -3227,10 +3227,8 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
         return false;
     }
     drawn.picture.set(raster.picture_size());
-    if layer.masksToBounds() {
-        layer.setMasksToBounds(false);
-    }
-    drawn.cut.set(cut(drawn.content, layer.bounds().size));
+    view.clear_picture_clip(layer);
+    drawn.cut.set(cut(drawn.content, raster.size));
     true
 }
 
