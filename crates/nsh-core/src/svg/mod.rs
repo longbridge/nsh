@@ -1362,8 +1362,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let rules = self.references.rules(&texts);
         // An element that says `inherit` has what the one around it has.
         let may_have_plain = !self.is_matched && !inherits && !has_copies && are_few(made, plain);
-        if may_have_plain && !self.references.may_rules_reach_pattern(&rules)
-            || of_gradients && !self.references.may_pattern_be_around(Some(&rules))
+        if of_gradients && !self.references.may_pattern_be_around(Some(&rules))
+            || may_have_plain && !self.references.may_rules_reach_pattern(&rules)
         {
             return true;
         }
@@ -1820,7 +1820,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
             b"text" => self.expand_text(node, depth),
             b"tref" => self.expand_tref(node, depth),
             b"use" => self.expand_use(node, in_text, depth),
-            _ => self.expand_children(node, tag, in_text, depth),
+            _ if self.references.has_context => self.expand_holder(node, tag, in_text, depth),
+            _ => self.expand_children::<false>(node, tag, in_text, depth),
         }
     }
 
@@ -1881,7 +1882,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let values = element.values.range();
         if !values.is_empty() {
             if self.references.says_more(node.id(), values.len()) {
-                self.references.add_linked(element, Some(node.id()));
+                self.references.add_linked(element, node.id());
             }
             let mut own = Expansion::of(element.vertices);
             let target = own.marker_target();
@@ -1933,6 +1934,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
         out.layout = layout.clamp(1, u32::MAX.into()) as u32;
         let element = self.element(node, "text");
+        if self.references.has_context {
+            self.references.add_around(node, element);
+        }
         self.add_references(&mut out, element, None, depth)?;
         Ok(out)
     }
@@ -2043,6 +2047,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
         depth: u32,
     ) -> Result<Expansion, Error> {
         let element = self.element(node, "tref");
+        if self.references.has_context {
+            self.references.add_around(node, element);
+        }
         let target = match element.target {
             Target::None => return Ok(Expansion::default()),
             Target::Missing => None,
@@ -2068,6 +2075,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
         depth: u32,
     ) -> Result<Expansion, Error> {
         let element = self.element(node, "use");
+        if self.references.has_context {
+            self.references.add_around(node, element);
+        }
         if let Target::None = element.target {
             return Ok(Expansion::default());
         }
@@ -2082,19 +2092,37 @@ impl<'a, 'input> TextScan<'a, 'input> {
         Ok(out)
     }
 
-    fn expand_children(
+    /// As [`Self::expand_children`], which also keeps what is in `node` then.
+    #[inline(never)]
+    fn expand_holder(
         &mut self,
         node: roxmltree::Node<'a, 'input>,
         tag: &str,
         in_text: bool,
         depth: u32,
     ) -> Result<Expansion, Error> {
+        self.expand_children::<true>(node, tag, in_text, depth)
+    }
+
+    /// `CONTEXT` is [`References::has_context`].
+    fn expand_children<const CONTEXT: bool>(
+        &mut self,
+        node: roxmltree::Node<'a, 'input>,
+        tag: &str,
+        in_text: bool,
+        depth: u32,
+    ) -> Result<Expansion, Error> {
+        let before = CONTEXT.then(|| self.references.seen());
         let element = self.element(node, tag);
         let mut out = Expansion::of(element.vertices);
         if in_text {
             self.add_text(&mut out, node, depth + 1)?;
         } else {
             self.add_children(&mut out, node, false, false, depth)?;
+        }
+        if let Some(before) = before {
+            let repeats = !self.visiting.is_empty();
+            (self.references).add_holder(node, element, before, repeats);
         }
         let mut target = None;
         // Only an `<feImage>` has a target here.
@@ -2129,9 +2157,6 @@ impl<'a, 'input> TextScan<'a, 'input> {
     ) -> Result<(), Error> {
         if element.values.range().is_empty() {
             return Ok(());
-        }
-        if self.references.has_context {
-            self.references.add_linked(element, None);
         }
         let target = target.unwrap_or_else(|| out.marker_target());
         self.add_values(out, element, target, depth)
@@ -2227,6 +2252,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
             // mask another mask in `mask`; usvg converts the linked resource
             // too.
             let element = scan.element(node, node.tag_name().name());
+            if scan.references.has_context {
+                scan.references.add_around(node, element);
+            }
             scan.add_references(&mut body, element, None, depth)?;
             Ok(body)
         })
