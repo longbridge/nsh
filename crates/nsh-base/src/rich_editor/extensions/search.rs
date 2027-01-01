@@ -894,6 +894,9 @@ impl ReplaceMatch {
         let marks = tr.replacement_marks(&start, &end);
         let parent = start.parent().content();
         let mut pieces = Pieces::new(tr.schema(), &marks);
+        // What `$&` copies, with text before and after it.
+        let copied = end.index(end.depth) - start.index(start.depth) + 1;
+        pieces.nodes.reserve(copied + 2);
         for part in parts {
             let (group, range) = match part {
                 Part::Text(literal) => {
@@ -925,18 +928,17 @@ impl ReplaceMatch {
                 offset = end;
             }
         }
-        let nodes = pieces.finish();
-        if nodes.is_empty() {
+        let content = pieces.finish();
+        if content.size() == 0 {
             tr.insert_text("", Some(self.from), Some(self.to));
         } else {
-            tr.insert_inline(&start, &end, Fragment::from(nodes));
+            tr.insert_inline(&start, &end, content);
         }
         true
     }
 }
 
 /// The text nodes of a replacement: one for each stretch of equal marks.
-/// `Fragment::from` joins those whose marks only came in another order.
 struct Pieces<'a> {
     schema: &'a Schema,
     nodes: Vec<Node>,
@@ -945,6 +947,9 @@ struct Pieces<'a> {
     node: Option<&'a Node>,
     text: String,
     marks: &'a [Mark],
+    // Marks came in another order than before: texts made of them are sorted
+    // and may still join.
+    reordered: bool,
 }
 
 impl<'a> Pieces<'a> {
@@ -955,10 +960,14 @@ impl<'a> Pieces<'a> {
             node: None,
             text: String::new(),
             marks,
+            reordered: false,
         }
     }
 
     fn push(&mut self, text: &str, marks: &'a [Mark]) {
+        if text.is_empty() {
+            return;
+        }
         self.start(marks);
         if let Some(node) = self.node.take() {
             self.text.push_str(node.text().unwrap_or_default());
@@ -979,6 +988,9 @@ impl<'a> Pieces<'a> {
     fn start(&mut self, marks: &'a [Mark]) {
         if self.marks != marks {
             self.end();
+            self.reordered |= marks.len() > 1
+                && marks.len() == self.marks.len()
+                && marks.iter().all(|mark| self.marks.contains(mark));
             self.marks = marks;
         }
     }
@@ -993,9 +1005,13 @@ impl<'a> Pieces<'a> {
         }
     }
 
-    fn finish(mut self) -> Vec<Node> {
+    fn finish(mut self) -> Fragment {
         self.end();
-        self.nodes
+        if self.reordered {
+            Fragment::from(self.nodes)
+        } else {
+            Fragment::from_joined(self.nodes)
+        }
     }
 }
 
@@ -1411,12 +1427,12 @@ mod tests {
             "nodes": [
                 ["doc", {"content": "block+"}],
                 ["paragraph", {"content": "text*", "group": "block"}],
-                ["title", {"content": "text+", "group": "block"}],
+                ["title", {"content": "(break | text)+", "group": "block"}],
+                ["break", {"inline": true}],
                 ["text", {}],
             ],
         });
-        let schema = Schema::new(crate::rich_editor::model::SchemaSpec::from_json(&spec).unwrap());
-        let schema = schema.unwrap();
+        let schema = crate::rich_editor::model::SchemaSpec::from_json(&spec).unwrap();
         let doc = json!({"type": "doc", "content": [
             {"type": "title", "content": [{"type": "text", "text": "abc"}]},
             {"type": "paragraph", "content": [{"type": "text", "text": "def"}]},

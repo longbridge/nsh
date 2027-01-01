@@ -495,8 +495,9 @@ impl Node {
         if !two.valid_end() {
             return false;
         }
-        (start..end.min(replacement.child_count()))
-            .all(|i| self.ty().allows_marks(replacement.child(i).marks()))
+        let nodes = replacement.nodes();
+        let added = nodes.get(start..end.min(nodes.len())).unwrap_or_default();
+        self.ty().allows_marks_of(added)
     }
 
     /// Whether replacing the children `from..to` with a node of `ty` (and
