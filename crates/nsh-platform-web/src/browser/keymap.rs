@@ -54,8 +54,7 @@ struct Actions {
     /// not worked out since the last `load`. Registering an action only looks
     /// here, not through every default binding.
     roots: Option<Vec<(Keystroke, String)>>,
-    /// The keystrokes sent for actions so far, by `id - ACTION_IDS`: one has
-    /// the same id in every table.
+    /// The keystrokes sent for actions, by `id - ACTION_IDS`.
     keys: Vec<Keystroke>,
 }
 
@@ -108,7 +107,9 @@ impl Actions {
                     .transpose()
                     .and_then(|action| keymap.bind(&keystroke, action, context.as_deref()))
                     .map_err(error)?;
-                // The newest binding at the root decides.
+                // The newest binding at the root decides. A key stays where it
+                // is: a press matched before the new table is mounted still
+                // comes with its old index.
                 if context.is_none()
                     && let Some(roots) = roots
                 {
@@ -148,22 +149,21 @@ impl Actions {
                     };
                     keymap.keystrokes().into_iter().filter_map(named).collect()
                 });
-                let bindings = roots
+                let handled: Vec<Keystroke> = roots
                     .iter()
                     .filter(|(_, action)| {
                         names
                             .binary_search_by(|n| n.name().cmp(action.as_str()))
                             .is_ok()
                     })
-                    .map(|&(key, _)| {
-                        let at = keys.iter().position(|&k| k == key).unwrap_or_else(|| {
-                            keys.push(key);
-                            keys.len() - 1
-                        });
-                        KeyBinding::new(ACTION_IDS + at as u32, key, When::Auto, false)
-                    })
+                    .map(|(key, _)| *key)
+                    .collect();
+                let bindings = (ACTION_IDS..)
+                    .zip(&handled)
+                    .map(|(id, key)| KeyBinding::new(id, *key, When::Auto, false))
                     .collect();
                 send(host, bindings, args.index(1)?, args.index(3)?.truthy())?;
+                *keys = handled;
             }
             // What the `i`th of them runs now: `[action, args, keystroke]`.
             _ => {

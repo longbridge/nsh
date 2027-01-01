@@ -11,6 +11,7 @@
 
 use std::rc::Rc;
 
+use super::SharedString;
 use crate::keymap::{KeyBinding, KeyBindings};
 
 /// A view's shortcut handler: it gets the keystroke as written.
@@ -22,6 +23,8 @@ pub(crate) const FIRST_ID: u32 = 1 << 31;
 /// Who made a view's binding, and where it fires.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ViewKey {
+    /// The owner it was bound under.
+    pub(crate) owner: super::Owner,
     /// The dialog root of the Rust `window()` whose tree bound it; `None`
     /// outside one, also in a window JS opened (the window is then where
     /// its owner's component is: [`ViewKeys::bindings`]).
@@ -29,8 +32,6 @@ pub(crate) struct ViewKey {
     /// It is the app's (`KeyScope::App`): every window's, wherever it is
     /// bound; `window` is not resolved.
     pub(crate) app: bool,
-    /// The owner it was bound under.
-    pub(crate) owner: super::Owner,
     /// It takes typed characters ([`super::on_key_char`]), not its
     /// keystroke; its handler gets the text typed.
     pub(crate) typed: bool,
@@ -39,9 +40,7 @@ pub(crate) struct ViewKey {
 /// The views' bindings, oldest first (the newest that may fire wins).
 pub(crate) struct ViewKeys {
     /// Each runs its handler with the keystroke as written.
-    pub(crate) list: KeyBindings<ViewKey, (Rc<str>, KeyHandler)>,
-    /// The core makes the table again, even with the same `list`.
-    pub(crate) changed: bool,
+    pub(crate) list: KeyBindings<ViewKey, (SharedString, KeyHandler)>,
     /// The tree topology changed while bindings exist; re-check attached owners.
     pub(crate) tree_changed: bool,
     /// The last table left out a binding whose window was not mounted
@@ -59,7 +58,6 @@ impl Default for ViewKeys {
     fn default() -> Self {
         ViewKeys {
             list: KeyBindings::after(FIRST_ID - 1),
-            changed: false,
             tree_changed: false,
             unplaced: false,
             host_windows: Vec::new(),
@@ -132,7 +130,8 @@ impl ViewKeys {
             }
             Some((typed, binding.in_window(window)))
         });
-        let (mut keys, mut typed) = (Vec::with_capacity(self.list.len()), Vec::new());
+        let most = bindings.size_hint().1.unwrap_or_default();
+        let (mut keys, mut typed) = (Vec::with_capacity(most), Vec::new());
         for (is_typed, binding) in bindings {
             if is_typed { &mut typed } else { &mut keys }.push(binding);
         }
@@ -193,7 +192,7 @@ mod tests {
                     typed: false,
                 },
                 KeyBinding::new(0, key, When::Always, false).focus_keys(for_focus),
-                (Rc::from("backspace"), Rc::new(|_| {})),
+                ("backspace".into(), Rc::new(|_| {})),
             );
             let (published, _) = keys.bindings(desktop, |_| (Some(1), Some(crate::ROOT_ID)));
             let found = Keymap::new(published).find_with(window, key, KeyFocus::default(), false);

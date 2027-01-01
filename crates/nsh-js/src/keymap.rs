@@ -32,12 +32,15 @@ use crate::{
 
 /// What a binding runs.
 struct Handler {
-    /// The keystroke as the app wrote it (what the handler gets).
-    text: String,
+    /// The keystroke as the app wrote it (what the handler gets): its own
+    /// string, so that none is copied.
+    text: V,
     /// The implicit first window a `forFocus` binding was made in while it
     /// rendered: the one it fires in once it opens ([`first_window_opened`]).
     first_window: Option<NodeId>,
     handler: V,
+    /// The binding made before it in the same call.
+    before: Option<u32>,
 }
 
 /// How a binding fires: `keymap.bind`'s options.
@@ -81,8 +84,8 @@ pub(crate) struct Keymap {
     actions: RefCell<Option<ActionKeymap>>,
     /// `onAction` handlers, oldest first.
     handlers: RefCell<Vec<ActionHandler>>,
-    /// The keystrokes sent for actions so far, by `id - ACTION_IDS`: one has
-    /// the same id in every table.
+    /// The keystrokes of the action keymap at the last table, by `id -
+    /// ACTION_IDS`. It only grows, so one has the same id in every table.
     action_keys: RefCell<Vec<Keystroke>>,
 }
 
@@ -303,17 +306,15 @@ native! {
             return bind_action(cx, first, second, args.get(2));
         }
         let (pairs, options) = if js::is_object(first) && !js::is_function(cx, first) {
-            (js::record(cx, first)?, args.get(1))
+            (js::entries(cx, first, Ok)?, args.get(1))
+        } else if js::is_nullish(first) {
+            return Err(type_error(
+                cx,
+                "keymap.bind: expected a keystroke (\"mod+k\") or an object of keystrokes and handlers",
+            ));
         } else {
-            let text = match js::opt_string(cx, first)? {
-                Some(text) if !js::is_nullish(first) => text,
-                _ => {
-                    return Err(type_error(
-                        cx,
-                        "keymap.bind: expected a keystroke (\"mod+k\") or an object of keystrokes and handlers",
-                    ));
-                }
-            };
+            // SAFETY: a live value; the result is checked, then owned.
+            let text = V::checked(cx, unsafe { qjs::JS_ToString(cx, first) })?;
             (vec![(text, V::dup(cx, args.get(1)))], args.get(2))
         };
         let options = parse_options(cx, options)?;
@@ -343,28 +344,17 @@ native! {
             .then(|| crate::window::rendering_first_window(cx))
             .flatten();
         let (os, apple) = (os(cx), apple(cx));
-        // Every binding is checked before any is made.
-        let mut parsed = Vec::with_capacity(pairs.len());
-        for (text, handler) in pairs {
-            let keystroke = Keystroke::parse_with(&text, apple)
-                .map_err(|e| type_error(cx, &format!("keymap.bind: {e}")))?;
-            if let Some(why) = keystroke.reserved(os) {
-                return Err(type_error(
-                    cx,
-                    &format!("keymap.bind: {text:?} cannot be bound: {why}"),
-                ));
-            }
-            if !js::is_function(cx, handler.raw()) {
-                return Err(type_error(
-                    cx,
-                    &format!("keymap.bind: the handler of {text:?} is not a function"),
-                ));
-            }
-            parsed.push((text, keystroke, handler));
-        }
         let by = maker(cx);
-        let mut bindings = keymap(cx).bindings.borrow_mut();
-        let ids = parsed.into_iter().map(|(text, keystroke, handler)| {
+        let bindings = &keymap(cx).bindings;
+        let mut last = None;
+        for (text, handler) in pairs {
+            // With one that cannot be bound none of them is.
+            let keystroke = js::with_usv_str(cx, text.raw(), |text| {
+                bindable(cx, text, handler.raw(), os, apple)
+            });
+            let keystroke = keystroke
+                .unwrap_or(Err(js::Throw))
+                .inspect_err(|_| unbind(cx, last))?;
             let binding = KeyBinding {
                 window,
                 ..KeyBinding::new(0, keystroke, options.when, options.repeat)
@@ -372,21 +362,45 @@ native! {
                     .focus_keys(options.for_focus)
                     .over_focused(options.over_focused)
             };
-            let runs = Handler { text, first_window, handler };
-            bindings.bind(by, binding, runs)
-        });
+            let runs = Handler { text, first_window, handler, before: last };
+            last = Some(bindings.borrow_mut().bind(by, binding, runs));
+        }
+        changed(cx);
         // Taken as they are undone: the same ids come back when their owner
         // binds these again.
-        let ids = RefCell::new(ids.collect::<Vec<u32>>());
-        drop(bindings);
-        changed(cx);
+        let last = Cell::new(last);
         let unbind = closure(cx, Vec::new(), move |cx, _, _| {
-            unbind(cx, ids.take());
+            unbind(cx, last.take());
             Ok(V::undefined())
         })?;
         undo_with_owner(cx, &unbind);
         Ok(unbind)
     }
+}
+
+/// The keystroke `text` that runs `handler`, if it can be bound.
+fn bindable(
+    cx: Ctx,
+    text: &str,
+    handler: Raw,
+    os: nsh_core::platform::Os,
+    apple: bool,
+) -> R<Keystroke> {
+    let keystroke = Keystroke::parse_with(text, apple)
+        .map_err(|e| type_error(cx, &format!("keymap.bind: {e}")))?;
+    if let Some(why) = keystroke.reserved(os) {
+        return Err(type_error(
+            cx,
+            &format!("keymap.bind: {text:?} cannot be bound: {why}"),
+        ));
+    }
+    if !js::is_function(cx, handler) {
+        return Err(type_error(
+            cx,
+            &format!("keymap.bind: the handler of {text:?} is not a function"),
+        ));
+    }
+    Ok(keystroke)
 }
 
 /// The implicit first window `id` opened: the `forFocus` bindings made in it
@@ -500,12 +514,13 @@ fn maker(cx: Ctx) -> (u32, u32) {
     (NONE_OWNER, k.next.get())
 }
 
-/// Undoes the bindings `ids`.
-fn unbind(cx: Ctx, ids: Vec<u32>) {
-    for id in ids {
-        let undone = keymap(cx).bindings.borrow_mut().undo(id);
+/// Undoes binding `last` and those made before it in the same call.
+fn unbind(cx: Ctx, mut last: Option<u32>) {
+    let bindings = &keymap(cx).bindings;
+    while let Some(id) = last {
         // The handler is freed with no borrow held.
-        drop(undone);
+        let undone = bindings.borrow_mut().undo(id);
+        last = undone.and_then(|runs| runs.before);
     }
     changed(cx);
 }
@@ -542,37 +557,28 @@ pub(crate) fn send(cx: Ctx) -> R<()> {
     if !(k.bindings.borrow_mut().settle() | k.actions_changed.take()) {
         return Ok(());
     }
+    let bindings = k.bindings.borrow();
+    let own = bindings.iter().map(|(&binding, ..)| binding);
+    let mut table = Vec::with_capacity(own.size_hint().1.unwrap_or_default());
     // The keystrokes whose root action has a handler. Contexts come from
     // the focus chain; until elements carry them, only root bindings (no
     // context) fire here.
     let handlers = k.handlers.borrow();
-    let handled: Vec<Keystroke> = if handlers.is_empty() {
-        Vec::new()
-    } else {
+    if !handlers.is_empty() {
         with_actions(cx, |a| {
-            a.keystrokes()
-                .into_iter()
-                .filter(|key| {
-                    a.resolve(key, &[])
-                        .is_some_and(|action| handlers.iter().any(|h| h.name == action.name()))
-                })
-                .collect()
-        })
-    };
-    let mut sent = k.action_keys.borrow_mut();
-    let actions = handled.into_iter().map(|key| {
-        let at = sent.iter().position(|&k| k == key).unwrap_or_else(|| {
-            sent.push(key);
-            sent.len() - 1
+            let keys = a.keystrokes();
+            for (id, &key) in (ACTION_IDS..).zip(&keys) {
+                let action = a.resolve(&key, &[]);
+                if action.is_some_and(|action| handlers.iter().any(|h| h.name == action.name())) {
+                    table.push(KeyBinding::new(id, key, When::Auto, false));
+                }
+            }
+            k.action_keys.replace(keys);
         });
-        KeyBinding::new(ACTION_IDS + at as u32, key, When::Auto, false)
-    });
-    let bindings = k.bindings.borrow();
-    let mut table = Vec::with_capacity(actions.len() + bindings.len());
-    table.extend(actions);
-    table.extend(bindings.iter().map(|(&b, ..)| b));
-    let listening = !bindings.is_empty() || !handlers.is_empty();
-    drop((handlers, sent, bindings));
+    }
+    table.extend(own);
+    let listening = !table.is_empty() || !handlers.is_empty();
+    drop((handlers, bindings));
     if listening != k.listening.replace(listening) {
         let on = if listening {
             js::function(cx, c"onKeyCommand", on_key_command, 1)?
@@ -608,7 +614,11 @@ unsafe extern "C" fn on_key_command(
             let bindings = keymap(cx).bindings.borrow();
             let found = bindings.get(id);
             found.map(|(binding, _, runs)| {
-                (runs.handler.clone_ref(), runs.text.clone(), binding.window)
+                (
+                    runs.handler.clone_ref(),
+                    runs.text.clone_ref(),
+                    binding.window,
+                )
             })
         };
         // A binding removed since the platform matched it.
@@ -616,7 +626,7 @@ unsafe extern "C" fn on_key_command(
             return Ok(V::undefined());
         };
         let event = js::new_object(cx)?;
-        js::define(cx, event.raw(), "keystroke", js::string(cx, &text)?, true)?;
+        js::define(cx, event.raw(), "keystroke", text, true)?;
         // The root's event: the handler reads the scheme of the window the
         // binding fires in, the focused one for one of every window's.
         in_window_of(cx, window, || {
@@ -889,5 +899,26 @@ mod tests {
         press(&host, 4);
         host.eval_source(r#"if (heard.join() !== "1,2,other") throw Error(`heard ${heard}`);"#)
             .unwrap();
+    }
+
+    #[test]
+    fn an_object_bound_again_keeps_its_ids() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { effect, keymap, signal } from "nsh";
+            const count = signal(0);
+            keymap.bind("f1", () => count.set(count() + 1));
+            effect(() => {
+                count();
+                const digits = Array.from("0123456789", (key) => [`ctrl+${key}`, () => {}]);
+                keymap.bind(Object.fromEntries(digits));
+            });
+            "#,
+        )
+        .unwrap();
+        assert_eq!(table(&host), Some((1..=11).collect()));
+        press(&host, 1);
+        assert_eq!(table(&host), None, "the platform has this table");
     }
 }

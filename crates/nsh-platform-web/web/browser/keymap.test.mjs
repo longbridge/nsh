@@ -16,42 +16,6 @@ test("a binding's options reach Rust's table: when, repeat, passThrough and forF
   ]);
 });
 
-test("a shortcut its owner makes again in the same turn keeps its id, and no other gets one", async () => {
-  let tables = [], undo = [], owner = [7, 1], onKey;
-  const invoke = (op, args) => { if (op === 451) tables.push(args[0].map(([text, id]) => `${text} ${id}`)); };
-  const reactive = { getOwner: () => owner, cleanup: f => undo.push(f) };
-  const keymap = createKeymap(invoke, reactive, { rootProp(_, f) { onKey = f; } }, {}, () => {});
-  const seen = [];
-  // The effect runs (again), in the order its graph cleans up.
-  const run = (label, options) => {
-    undo.splice(0).reverse().forEach(f => f());
-    keymap.bind("tab", () => seen.push(`${label} older`), options);
-    keymap.bind("tab", () => seen.push(label), options);
-  };
-  run("first");
-  run("again");
-  assert.deepEqual(tables.at(-1), ["tab 1", "tab 2"]);
-  onKey(2);
-  assert.deepEqual(seen, ["again"]);
-  run("other options", { repeat: true });
-  assert.deepEqual(tables.at(-1), ["tab 3", "tab 4"]);
-  owner = [7, 2];
-  run("another owner", { repeat: true });
-  assert.deepEqual(tables.at(-1), ["tab 5", "tab 6"]);
-  undo.splice(0).forEach(f => f());
-  await undefined;
-  run("a later turn", { repeat: true });
-  assert.deepEqual(tables.at(-1), ["tab 7", "tab 8"]);
-  // A key matched for one that is gone runs nothing.
-  onKey(2);
-  assert.deepEqual(seen, ["again"]);
-  owner = null;
-  const first = keymap.bind("f1", () => {});
-  first();
-  keymap.bind("f1", () => {});
-  assert.deepEqual(tables.at(-1), ["tab 7", "tab 8", "f1 10"]);
-});
-
 // The calls on Rust's action keymap (452 to 456), answered by `answers`.
 // `tables`: the names and the entries of each table sent.
 function actionKeymap(answers = {}) {

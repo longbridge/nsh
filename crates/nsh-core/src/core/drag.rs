@@ -357,7 +357,7 @@ impl<M: TextEngine> Core<M> {
         self.set_drag_flag(key, DRAGGING, true);
         self.show_drag_preview(source, Some(at));
         // Escape cancels it.
-        self.components.executor.keys.borrow_mut().changed = true;
+        self.components.executor.keys.borrow_mut().list.changes += 1;
         self.schedule_drag_tick(session);
         self.resolve_drag();
     }
@@ -420,7 +420,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.show_drag_preview(drag.source, None);
         self.block_native(Side::Drag, None);
-        self.components.executor.keys.borrow_mut().changed = true;
+        self.components.executor.keys.borrow_mut().list.changes += 1;
     }
 
     /// Escape in `window`: cancels the drag going on there (true).

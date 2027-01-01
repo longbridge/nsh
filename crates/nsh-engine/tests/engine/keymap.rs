@@ -134,6 +134,8 @@ const errors: string[] = [];
 for (const k of ["cmd+kk", "mod+q"]) {
   try { keymap.bind(k, () => {}); } catch (e) { errors.push(String(e.message)); }
 }
+// Of an object with one that cannot be bound none is.
+try { keymap.bind({ "mod+y": () => {}, "mod+q": () => {} }); } catch (e) { errors.push("none"); }
 say(errors.join(" | "));
 
 keymap.bind("mod+k", ({ keystroke: k }) => say(`k ${k}`));
@@ -162,6 +164,7 @@ fn key_commands_run_their_handlers() {
     let errors = seen.texts.iter().find(|t| t.starts_with("log ")).unwrap();
     assert!(errors.contains("invalid keystroke \"cmd+kk\": unknown key \"kk\""));
     assert!(errors.contains("\"mod+q\" cannot be bound: it quits the app"));
+    assert!(errors.ends_with(" | none"));
     let keymap = seen.keymap.expect("a table");
     // mod+k, mod+s, escape (always), alt+down (repeats), Mod+Shift+J,
     // mod+p (the panel's).

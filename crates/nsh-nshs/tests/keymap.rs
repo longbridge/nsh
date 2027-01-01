@@ -163,7 +163,8 @@ fn keymap_binds_runs_and_unbinds() {
     assert_eq!(log(&ops), "");
 }
 
-/// F2 makes an effect bind Tab again, and F3's action goes once it ran.
+/// F2 makes an effect bind Tab and ten digits again, and F3's action goes once
+/// it ran.
 const AGAIN: &str = r#"import { effect, keymap, mount, signal, Text } from "nsh";
 
 const count = signal(0);
@@ -172,6 +173,9 @@ keymap.bind("f2", (): void => count.set(count() + 1));
 effect(() => {
   const n = count();
   keymap.bind("tab", (): void => log.set(`tab ${n}`));
+  const digits: Record<string, () => void> = {};
+  for (let i = 0; i < 10; i++) digits[`ctrl+${i}`] = (): void => log.set(`digit ${i} ${n}`);
+  keymap.bind(digits);
 });
 keymap.load([{ bindings: { f3: "app::Close", f4: "app::Save" } }]);
 const close = keymap.onAction("app::Close", (): void => close());
@@ -183,11 +187,15 @@ mount(() => <Text>{log()}</Text>);
 fn a_key_matched_before_a_shortcut_was_bound_again_runs_it() {
     let mut app = start("Again.tsx", AGAIN);
     let first = table(&take(&mut app)).expect("a table");
-    let id = |key| find(&first, key).expect(key).id;
+    let id = |key: &str| find(&first, key).expect(key).id;
     for n in 1..=2 {
         let ops = press(&mut app, id("f2"));
         assert!(table(&ops).is_none(), "the platform has this table");
         assert_eq!(log(&press(&mut app, id("tab"))), format!("tab {n}"));
+        for i in [0, 9] {
+            let ops = press(&mut app, id(&format!("ctrl+{i}")));
+            assert_eq!(log(&ops), format!("digit {i} {n}"));
+        }
     }
     let ops = press(&mut app, id("f3"));
     assert!(find(&table(&ops).expect("a table"), "f3").is_none());

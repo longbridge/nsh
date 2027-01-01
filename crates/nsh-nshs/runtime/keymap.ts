@@ -27,11 +27,9 @@ type KeyHandler = (e: { keystroke: string }) => void;
 
 /** A binding's handler, with its keystroke as written. */
 class Binding {
-  id: number;
   keystroke: string;
   handler: KeyHandler;
-  constructor(id: number, keystroke: string, handler: KeyHandler) {
-    this.id = id;
+  constructor(keystroke: string, handler: KeyHandler) {
     this.keystroke = keystroke;
     this.handler = handler;
   }
@@ -141,11 +139,11 @@ function bindAny(first: any, second: any, third: any): (() => void) | null {
     }
   }
   const focus = options !== undefined && options !== null && !!options.forFocus && (options.scope === undefined || options.scope === null);
-  const ids = bindKeys(JSON.stringify(keys), json, focus ? focusWindow() : currentWindowNode(), maker());
+  const ids = bindKeys(keys, json, focus ? focusWindow() : currentWindowNode(), maker());
   // (Bound as the implicit first window renders, before it is one: the keys
   // of a focus are of that window once it opens.)
   if (focus) whenFirstWindowOpens((id: number): void => scopeTo(ids, id));
-  for (let i = 0; i < ids.length; i++) bindings.set(ids[i], new Binding(ids[i], keys[i], handlers[i]));
+  for (let i = 0; i < ids.length; i++) bindings.set(ids[i], new Binding(keys[i], handlers[i]));
   listen();
   let done = false;
   const remove = (): void => {

@@ -20,7 +20,8 @@ use std::{
 use rustc_hash::FxHashMap;
 
 use super::{
-    AdaptiveColor, Environment, Memo, Owner, Signal, SignalEquals, Tokens, cleanup, computed,
+    AdaptiveColor, Environment, Memo, Owner, SharedString, Signal, SignalEquals, Tokens, cleanup,
+    computed,
     reactive::with_data,
     signal_with,
     task::{
@@ -2470,15 +2471,15 @@ pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) 
 /// [`on_key_with`] for a component's whole table of keys, as a terminal
 /// binds each time it takes the focus: one `handler`, told the keystroke as
 /// written, and one cleanup, so that a key costs little more than its place
-/// in the table.
+/// in the table. The keystrokes are static, so that none is copied.
 ///
 /// # Panics
 ///
 /// As [`on_key`].
 #[doc(hidden)]
 #[track_caller]
-pub fn on_keys<'a>(
-    keystrokes: impl IntoIterator<Item = &'a str>,
+pub fn on_keys(
+    keystrokes: impl IntoIterator<Item = &'static str>,
     options: KeyOptions,
     handler: impl Fn(&str) + 'static,
 ) {
@@ -2493,7 +2494,8 @@ pub fn on_keys<'a>(
         ),
     };
     let keys = executor().keys.clone();
-    let mut ids = Vec::new();
+    let keystrokes = keystrokes.into_iter();
+    let mut ids = Vec::with_capacity(keystrokes.size_hint().0);
     for keystroke in keystrokes {
         let parsed = crate::keymap::Keystroke::parse_with(keystroke, apple)
             .unwrap_or_else(|e| panic!("on_key: {e}"));
@@ -2512,18 +2514,20 @@ pub fn on_keys<'a>(
                     .passing_through(options.pass_through)
                     .focus_keys(options.for_focus)
                     .over_focused(options.over_focused),
-                (keystroke.into(), handler.clone()),
+                (SharedString::new_static(keystroke), handler.clone()),
             ),
         );
     }
     let weak = Rc::downgrade(&keys);
     cleanup(move || {
         if let Some(keys) = weak.upgrade() {
+            let list = &mut keys.borrow_mut().list;
             for id in ids.into_iter().rev() {
-                let removed = keys.borrow_mut().list.undo(id);
-                drop(removed);
+                list.undo(id);
             }
         }
+        // The last of it, with no borrow held: what it owns may bind or undo.
+        drop(handler);
     });
 }
 
@@ -2597,7 +2601,7 @@ pub fn on_key_with_handle(
             .passing_through(options.pass_through)
             .focus_keys(options.for_focus)
             .over_focused(options.over_focused),
-        (keystroke.into(), handler),
+        (Arc::<str>::from(keystroke).into(), handler),
     );
     let weak = Rc::downgrade(&keys);
     let handle = KeyBindingHandle {
@@ -2625,14 +2629,14 @@ pub fn suspend_shortcuts() {
     {
         let mut keys = keys.borrow_mut();
         keys.suspended += 1;
-        keys.changed = true;
+        keys.list.changes += 1;
     }
     let weak = Rc::downgrade(&keys);
     cleanup(move || {
         if let Some(keys) = weak.upgrade() {
             let mut keys = keys.borrow_mut();
             keys.suspended -= 1;
-            keys.changed = true;
+            keys.list.changes += 1;
         }
     });
 }
@@ -2691,7 +2695,7 @@ pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
             typed: true,
         },
         crate::keymap::KeyBinding::new(0, stroke, when, options.repeat),
-        ("".into(), handler),
+        (SharedString::default(), handler),
     );
     let weak = Rc::downgrade(&keys);
     cleanup(move || {

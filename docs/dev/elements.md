@@ -681,7 +681,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   Linux pages' "Keyboard"). An effect that binds a shortcut binds it again each time it runs, also while that key is
   on its way to the app. Made again by the same owner in the same turn, a binding keeps its id
   (`nsh_core::keymap::KeyBindings`): the key runs the new handler, and the platform keeps its table. No other binding
-  gets that id, and an action's id stays with its keystroke. A binding that passes its key through (`passThrough`, Rust's
+  gets that id, and an action's id stays with its keystroke. In the browser a key comes on the app's own thread: before
+  the player matches one, it mounts the changes that wait. A binding that passes its key through (`passThrough`, Rust's
   `KeyOptions::pass_through`; `KeyMatch::Notify`) is reported and the key goes on as if nothing were bound: Tab
   still moves the focus, which is how `Select` and `Combobox` close an open list on Tab. iOS and Android match a hardware keyboard's keys: iOS in `pressesBegan:` of a focused
   focusable view (before its raw keys), of its text inputs (before UIKit's text system) and of the root view

@@ -16813,6 +16813,10 @@ class Player {
   shortcut(e, editing, control = false) {
     const code = composes(e) ? -1 : keyCode(e);
     if (code < 0) return -1;
+    // Shortcuts the app's code changed outside a call (after an `await`)
+    // are mounted by the pump it asked for, which browsers run after the
+    // keys that wait. The mounted ones would fire a binding that is gone.
+    if (this.pumpRequested) this.call((w) => w.nsh_pump());
     const mods = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
     return this.wasm.nsh_key(code, mods, (editing ? 1 : 0) | (control ? 2 : 0), e.repeat ? 1 : 0);
   }

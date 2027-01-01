@@ -1614,7 +1614,7 @@ impl<M: TextEngine> Core<M> {
             if cancel != self.overlay_state.cancel {
                 self.overlay_state.cancel = cancel;
                 // The root's table is made again.
-                self.components.executor.keys.borrow_mut().changed = true;
+                self.components.executor.keys.borrow_mut().list.changes += 1;
             }
             back.sort_unstable();
             back.dedup();

@@ -3352,7 +3352,8 @@ impl<M: TextEngine> Core<M> {
                 enabled,
             } => {
                 self.components.js_keys = enabled;
-                let rust = !self.components.executor.keys.borrow().list.is_empty();
+                let keys = self.components.executor.keys.borrow();
+                let rust = keys.list.iter().next().is_some();
                 Ok(Some(Op::Listen {
                     id: crate::ROOT_ID,
                     event: EventKind::KeyCommand,
@@ -9885,7 +9886,7 @@ impl<M: TextEngine> Core<M> {
         };
         // A binding removed since the platform matched it.
         if let Some((text, handler, app)) = found {
-            let text = typed.map_or(text, Rc::from);
+            let text = typed.map_or(text, SharedString::from);
             // One of every window's reads the focused window's scheme; a
             // window's own runs under its owner, in that window.
             let _window = app.then(|| self.app_window()).flatten();
@@ -11805,11 +11806,11 @@ impl<M: TextEngine> Core<M> {
         let escape_to_focus = self.focus_takes_escape();
         if escape_to_focus != self.overlay_state.escape_to_focus {
             self.overlay_state.escape_to_focus = escape_to_focus;
-            self.components.executor.keys.borrow_mut().changed = true;
+            self.components.executor.keys.borrow_mut().list.changes += 1;
         }
         let needs_update = {
             let mut keys = self.components.executor.keys.borrow_mut();
-            let changed = keys.list.settle() | std::mem::take(&mut keys.changed);
+            let changed = keys.list.settle();
             let tree_changed = std::mem::take(&mut keys.tree_changed);
             // A binding of a window that was not mounted yet is placed
             // once it is; a tracked host detached/re-inserted updates its
@@ -11847,7 +11848,7 @@ impl<M: TextEngine> Core<M> {
             // apart from a popup's Escape and a drag's.
             return Arc::new(crate::keymap::Keymap::new(overlay));
         }
-        if keys.list.is_empty() && overlay.is_empty() {
+        if keys.list.iter().next().is_none() && overlay.is_empty() {
             keys.unplaced = false;
             keys.clear_host_windows();
             return self.components.js_keymap.clone();

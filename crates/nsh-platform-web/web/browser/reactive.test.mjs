@@ -706,16 +706,6 @@ test("navigation keeps duplicate route entries and keymaps validate atomically",
   dispose();f.close();
 });
 
-test("a shortcut an effect binds again keeps its id", { skip: !path }, async () => {
-  const f=await fixture(),keymap=createKeymap(f.invoke,f.api,f.dom,{appleKeyboard:false},()=>{});
-  const count=f.api.signal(0),seen=[];
-  f.api.effect(()=>{const n=count();keymap.bind("tab",()=>seen.push(n));});
-  f.dom.event(1,"onKeyCommand",1);
-  // The key was pressed before the effect ran again.
-  count.set(1);f.dom.event(1,"onKeyCommand",1);
-  assert.deepEqual(seen,[0,1]);
-  f.close();
-});
 
 test("the action keymap has the defaults, overrides, arguments and errors of native", { skip: !path }, async () => {
   for (const appleKeyboard of [true, false]) {

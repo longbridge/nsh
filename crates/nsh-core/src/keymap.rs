@@ -576,6 +576,10 @@ fn modifier<'a>(
 }
 
 pub(crate) fn parse_key(text: &str, key: &str) -> Result<Key, KeystrokeError> {
+    // Most keys: none of these is a name, nor typed with Shift.
+    if let [c @ (b'a'..=b'z' | b'0'..=b'9')] = *key.as_bytes() {
+        return Ok(Key::Char(c.into()));
+    }
     if let Some(&(_, named)) = NAMED.iter().find(|(name, _)| *name == key) {
         return Ok(named);
     }
@@ -1222,23 +1226,36 @@ pub struct KeyBindings<B, T> {
     list: Vec<Bound<B, T>>,
     /// The last id given.
     last: u32,
-    /// How many of `list` are undone.
-    undone: usize,
-    /// None before this place in `list` is undone: [`Self::find_undone`]
-    /// looks from here.
-    first_undone: usize,
-    /// The table is another than at the last [`Self::settle`].
-    changed: bool,
+    /// Those undone in this turn, the one undone last at the end.
+    undone: Vec<Undone>,
+    /// How many were made in a row since, and are none of these.
+    others: usize,
+    /// How many changes the table took since the last [`Self::settle`]. One
+    /// that is undone and made again in its place takes its own back.
+    pub(crate) changes: u32,
 }
 
 /// One of [`KeyBindings`].
 #[derive(Debug)]
 struct Bound<B, T> {
-    binding: KeyBinding,
     by: B,
+    binding: KeyBinding,
     /// `None` once undone: it goes with the turn.
     runs: Option<T>,
 }
+
+/// Where one that is undone is in the list.
+#[derive(Debug, Clone, Copy)]
+struct Undone {
+    at: usize,
+    /// Up to here all behind it is undone too.
+    behind: usize,
+}
+
+/// An effect makes its bindings again in the order they had, but for a few
+/// that come and go. So one is looked for among this many of those undone last,
+/// and after this many others in a row no more.
+const NEAR: usize = 8;
 
 impl<B, T> Default for KeyBindings<B, T> {
     fn default() -> Self {
@@ -1248,27 +1265,18 @@ impl<B, T> Default for KeyBindings<B, T> {
 
 impl<B, T> KeyBindings<B, T> {
     /// None yet; their ids come after `id`.
-    pub fn after(id: u32) -> Self {
+    pub(crate) fn after(id: u32) -> Self {
         KeyBindings {
             list: Vec::new(),
             last: id,
-            undone: 0,
-            first_undone: 0,
-            changed: false,
+            undone: Vec::new(),
+            others: 0,
+            changes: 0,
         }
     }
 
-    /// How many there are.
-    pub fn len(&self) -> usize {
-        self.list.len() - self.undone
-    }
-
-    /// Whether there are none.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// The bindings, oldest first, with who made each and what it runs.
+    /// The bindings, those of a keystroke oldest first, with who made each and
+    /// what it runs.
     pub fn iter(&self) -> impl Iterator<Item = (&KeyBinding, &B, &T)> {
         let bound = self.list.iter();
         bound.filter_map(|b| Some((&b.binding, &b.by, b.runs.as_ref()?)))
@@ -1282,15 +1290,17 @@ impl<B, T> KeyBindings<B, T> {
 
     /// Where binding `id` is in `list`.
     fn position(&self, id: u32) -> Option<usize> {
-        let is_it = |at: &usize| self.list.get(*at).is_some_and(|b| b.binding.id == id);
-        // Those bound together are undone together, one after the other.
-        let next = self.first_undone + self.undone;
-        // Their ids ascend, but for one that moved behind a newer one.
-        let sorted = || self.list.partition_point(|b| b.binding.id < id);
-        Some(next)
-            .filter(is_it)
-            .or_else(|| Some(sorted()).filter(is_it))
-            .or_else(|| (0..self.list.len()).find(is_it))
+        let list = &self.list;
+        let is_it = |at: &usize| list.get(*at).is_some_and(|b| b.binding.id == id);
+        // An owner's are neighbours, and undone from the newest on.
+        let end = self.undone.last().map_or(list.len(), |last| last.at);
+        let first = list.first()?.binding.id;
+        (Some(end.wrapping_sub(1)).filter(is_it))
+            // Where it is if none before it is gone.
+            .or_else(|| Some(id.wrapping_sub(first) as usize).filter(is_it))
+            // Their ids ascend, but for those that changed places.
+            .or_else(|| Some(list.partition_point(|b| b.binding.id < id)).filter(is_it))
+            .or_else(|| (0..list.len()).find(is_it))
     }
 
     /// Adds `binding`, whose id is given here, as the newest of its
@@ -1299,52 +1309,69 @@ impl<B, T> KeyBindings<B, T> {
     where
         B: PartialEq,
     {
-        let Some(at) = self.find_undone(&by, &binding) else {
-            self.last += 1;
-            self.list.push(Bound {
-                binding: KeyBinding {
-                    id: self.last,
-                    ..binding
-                },
-                by,
-                runs: Some(runs),
-            });
-            self.changed = true;
-            return self.last;
-        };
-        self.list[at].runs = Some(runs);
-        self.undone -= 1;
-        if at == self.first_undone {
-            self.first_undone += 1;
+        if let Some(undone) = self.take_undone(&by, &binding) {
+            return self.bind_again(undone, runs);
         }
-        let id = self.list[at].binding.id;
-        // Behind it may be only undone ones, as while an effect that made
-        // many makes them again.
-        let newest = self.undone == self.list.len() - self.first_undone;
-        let same_key =
-            |b: &Bound<B, T>| b.runs.is_some() && b.binding.keystroke == binding.keystroke;
-        if !newest && self.list[at + 1..].iter().any(same_key) {
-            self.list[at..].rotate_left(1);
-            self.first_undone = self.first_undone.min(at);
-            self.changed = true;
+        self.last += 1;
+        let id = self.last;
+        self.list.push(Bound {
+            by,
+            binding: KeyBinding { id, ..binding },
+            runs: Some(runs),
+        });
+        self.changes += 1;
+        id
+    }
+
+    fn bind_again(&mut self, Undone { mut at, behind }: Undone, runs: T) -> u32 {
+        let bound = &mut self.list[at];
+        bound.runs = Some(runs);
+        let KeyBinding { id, keystroke, .. } = bound.binding;
+        self.changes -= 1;
+        // The newer ones of its keystroke each move a place down.
+        for i in behind..self.list.len() {
+            let newer = &self.list[i];
+            if newer.runs.is_some() && newer.binding.keystroke == keystroke {
+                self.list.swap(at, i);
+                at = i;
+                self.changes += 1;
+            }
         }
         id
     }
 
-    /// Where `binding` of `by` still is, undone in this turn.
-    fn find_undone(&self, by: &B, binding: &KeyBinding) -> Option<usize>
+    /// Takes `binding` of `by` from those undone in this turn.
+    fn take_undone(&mut self, by: &B, binding: &KeyBinding) -> Option<Undone>
     where
         B: PartialEq,
     {
-        if self.undone == 0 {
+        // An owner that runs again has undone its own just before. Another's
+        // here are not worth going through: this owner undid none.
+        let newest = self.undone.last()?;
+        if self.list[newest.at].by != *by {
             return None;
         }
-        let same = |b: &Bound<B, T>| {
-            let id = b.binding.id;
-            b.runs.is_none() && b.by == *by && b.binding == KeyBinding { id, ..*binding }
+        let key = binding.keystroke.key;
+        let first = self.undone.len().saturating_sub(NEAR);
+        let found = self.undone[first..].iter().rposition(|undone| {
+            let bound = &self.list[undone.at];
+            bound.binding.keystroke.key == key && bound.is(by, binding)
+        });
+        let Some(found) = found else {
+            self.others += 1;
+            if self.others == NEAR {
+                self.drop_undone();
+            }
+            return None;
         };
-        let at = self.list[self.first_undone..].iter().position(same)?;
-        Some(self.first_undone + at)
+        self.others = 0;
+        let undone = self.undone.remove(first + found);
+        for later in &mut self.undone[first + found..] {
+            if later.at < undone.at {
+                later.behind = later.behind.min(undone.at);
+            }
+        }
+        Some(undone)
     }
 
     /// Undoes binding `id`. Returns what it ran, to be dropped with no
@@ -1352,10 +1379,13 @@ impl<B, T> KeyBindings<B, T> {
     pub fn undo(&mut self, id: u32) -> Option<T> {
         let at = self.position(id)?;
         let runs = self.list[at].runs.take()?;
-        if self.undone == 0 || at < self.first_undone {
-            self.first_undone = at;
-        }
-        self.undone += 1;
+        let behind = match self.undone.last() {
+            Some(last) if last.at == at + 1 => last.behind,
+            _ => at + 1,
+        };
+        self.undone.push(Undone { at, behind });
+        self.others = 0;
+        self.changes += 1;
         Some(runs)
     }
 
@@ -1364,24 +1394,44 @@ impl<B, T> KeyBindings<B, T> {
         let Some(at) = self.position(id) else {
             return;
         };
-        let bound = &mut self.list[at];
-        let new = change(bound.binding);
-        self.changed |= bound.runs.is_some() && new != bound.binding;
-        bound.binding = new;
+        let binding = &mut self.list[at].binding;
+        let new = change(*binding);
+        self.changes += u32::from(new != *binding);
+        *binding = new;
     }
 
     /// The turn is over: what was undone in it is gone. Returns whether the
     /// table is another than at the last call.
     pub fn settle(&mut self) -> bool {
-        if self.undone > 0 {
-            let undone = self
-                .list
-                .extract_if(self.first_undone.., |b| b.runs.is_none());
-            undone.for_each(drop);
-            self.undone = 0;
-            self.changed = true;
+        if std::mem::take(&mut self.changes) == 0 {
+            return false;
         }
-        std::mem::take(&mut self.changed)
+        self.drop_undone();
+        true
+    }
+
+    fn drop_undone(&mut self) {
+        let Some(&Undone { at, behind }) = self.undone.last() else {
+            return;
+        };
+        if behind - at < self.undone.len() {
+            self.list.retain(|bound| bound.runs.is_some());
+        } else if behind < self.list.len() {
+            self.list.drain(at..behind);
+        } else {
+            self.list.truncate(at);
+        }
+        self.undone.clear();
+    }
+}
+
+impl<B: PartialEq, T> Bound<B, T> {
+    /// Whether it is `binding` of `by`, whatever their ids. (Not inlined: few
+    /// of those asked get here, and it has much to compare.)
+    #[inline(never)]
+    fn is(&self, by: &B, binding: &KeyBinding) -> bool {
+        let id = self.binding.id;
+        self.binding == KeyBinding { id, ..*binding } && self.by == *by
     }
 }
 
@@ -1437,12 +1487,62 @@ mod tests {
         for id in ids {
             assert!(keys.undo(id).is_some());
         }
-        assert!(keys.is_empty());
+        assert_eq!(listed(&keys), []);
         for (key, id) in [("f1", 3), ("tab", 1), ("enter", 2)] {
             assert_eq!(keys.bind("effect", on(key), 3), id);
         }
         assert_eq!(listed(&keys), [(1, 3), (2, 3), (3, 3)]);
         assert!(!keys.settle());
+        // One of them is not: the others keep theirs.
+        for id in ids.into_iter().rev() {
+            keys.undo(id);
+        }
+        for (key, id) in [("tab", 1), ("f1", 3)] {
+            assert_eq!(keys.bind("effect", on(key), 4), id);
+        }
+        assert!(keys.settle());
+        assert_eq!(listed(&keys), [(1, 4), (3, 4)]);
+        // New ones come before them: they keep theirs.
+        for id in [3, 1] {
+            keys.undo(id);
+        }
+        for (key, id) in [("f2", 4), ("f3", 5), ("tab", 1), ("f1", 3)] {
+            assert_eq!(keys.bind("effect", on(key), 5), id);
+        }
+        assert!(keys.settle());
+        assert_eq!(listed(&keys), [(1, 5), (3, 5), (4, 5), (5, 5)]);
+    }
+
+    /// As a panel that shows another page's shortcuts.
+    #[test]
+    fn an_owner_that_binds_many_others_gives_up_what_it_undid() {
+        let mut keys = KeyBindings::default();
+        let tab = keys.bind("panel", on("tab"), 1);
+        keys.bind("page", on("escape"), 1);
+        assert!(keys.settle());
+        keys.undo(tab);
+        let others = (1..=NEAR as u32).map(|f| keys.bind("panel", on(&format!("f{f}")), 2));
+        let last = others.last().unwrap();
+        assert_eq!(keys.bind("panel", on("tab"), 3), last + 1);
+        assert!(keys.settle());
+        let mut want = vec![(2, 1)];
+        want.extend((3..=last).map(|id| (id, 2)));
+        want.push((last + 1, 3));
+        assert_eq!(listed(&keys), want);
+    }
+
+    #[test]
+    fn a_binding_made_again_is_found_beside_another_ones_that_is_gone() {
+        let mut keys = KeyBindings::default();
+        let ids = ["first", "second", "third"].map(|by| keys.bind(by, on("tab"), 1));
+        assert!(keys.settle());
+        // The effects run one after the other, and only the second binds again.
+        assert_eq!(keys.undo(ids[0]), Some(1));
+        assert_eq!(keys.undo(ids[1]), Some(1));
+        assert_eq!(keys.bind("second", on("tab"), 2), ids[1]);
+        assert_eq!(keys.undo(ids[2]), Some(1));
+        assert!(keys.settle());
+        assert_eq!(listed(&keys), [(ids[1], 2)]);
     }
 
     #[test]
@@ -1474,7 +1574,7 @@ mod tests {
         assert!(keys.settle());
         keys.undo(old);
         assert_eq!(keys.bind("page", on("escape"), 2), old);
-        assert_eq!(listed(&keys), [(2, 1), (3, 1), (old, 2)]);
+        assert_eq!(listed(&keys), [(3, 1), (2, 1), (old, 2)]);
         assert!(keys.settle(), "the newest that may fire wins");
         assert_eq!(keys.undo(old), Some(2));
     }
@@ -1489,6 +1589,11 @@ mod tests {
         keys.update(id, |b| b.passing_through(true));
         assert!(keys.settle());
         assert!(keys.get(id).unwrap().0.pass_through);
+        // Also one that is undone then, and made again as it is now.
+        keys.undo(id);
+        keys.update(id, |b| b.passing_through(false));
+        assert_eq!(keys.bind("effect", on("escape"), 2), id);
+        assert!(keys.settle());
     }
 
     fn typed_table() -> Keymap {
