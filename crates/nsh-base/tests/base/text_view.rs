@@ -6275,3 +6275,56 @@ fn streamed_code_in_texts_takes_the_room_of_one_text() {
         app.press("Grow").unwrap();
     }
 }
+
+/// Code whose tokens take long to get is colored also when the block is done
+/// and something comes after it before they are there.
+#[test]
+fn streamed_code_is_colored_when_it_ends_before_its_tokens_come() {
+    use nsh_base::text_view::MarkdownOptions;
+
+    #[component]
+    fn Reply() -> impl IntoElement {
+        let after = signal(0usize);
+        let code: String = (0..400)
+            .map(|n| format!("let late{n} = (\"text{n}\", {n}); // note {n}\n"))
+            .collect();
+        scroll()
+            .child(text("Next").on_press(move || after.update(|n| *n += 1)))
+            .child(
+                text_view()
+                    .markdown(move || {
+                        let after = match after.get() {
+                            0 => String::new(),
+                            n => format!("```\n\nAfter {n}"),
+                        };
+                        Some(SharedString::from(format!("```rust\n{code}{after}")))
+                    })
+                    .options(MarkdownOptions {
+                        streaming: true,
+                        ..Default::default()
+                    }),
+            )
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<Reply>());
+    config.viewport = Size::new(px(800.0), px(20_000.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Next").unwrap();
+    app.press("Next").unwrap();
+    let colored = |app: &Headless| {
+        let style = app.screen().span_style("text:\"text399\"");
+        let plain = app.screen().span_style("text:After 1");
+        style.is_ok_and(|style| plain.is_ok_and(|plain| style.color != plain.color))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !colored(&app) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the code stays plain: {:?}",
+            app.screen().span_style("text:\"text399\"")
+        );
+        // Lets the tasks that are done be heard of.
+        drop(app.wait_for("After 1"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}

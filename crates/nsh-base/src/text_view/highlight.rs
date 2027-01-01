@@ -339,8 +339,9 @@ fn part_ends(code: &str) -> [usize; 2] {
 #[cfg(feature = "highlight")]
 mod syntect_highlighter {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         ops::Range,
+        rc::Rc,
         sync::{Mutex, MutexGuard},
         time::Duration,
     };
@@ -439,25 +440,32 @@ mod syntect_highlighter {
         };
         let source = code.code.clone();
         let highlighted = signal(SharedTokens::from(partial));
-        later(language.to_owned(), source.clone(), highlighted);
+        later(language.to_owned(), source.clone(), move |_, tokens| {
+            highlighted.set(tokens);
+        });
         Some(vec![dynamic(move || {
             highlighted.with(|tokens| spans(&source, tokens))
         })])
     }
 
     /// The tokens of a streamed code block (`Cx::streaming_code`), those that
-    /// take long to get made off the engine thread as `built_in`'s are.
+    /// take long to get made off the engine thread as `built_in`'s are, one
+    /// version of the code at a time.
     pub(in crate::text_view) struct HighlightedLater {
-        /// The code last asked for, and its tokens once they are there.
-        code: RefCell<Option<String>>,
-        tokens: Signal<SharedTokens>,
+        /// What the tasks are of: what asks for the tokens is made again
+        /// before they are there, which would end them.
+        owner: Owner,
+        busy: Rc<Cell<bool>>,
+        /// The tokens made last, with the language and the code they are of.
+        made: Signal<Option<(String, String, SharedTokens)>>,
     }
 
     impl HighlightedLater {
         pub(in crate::text_view) fn new() -> Self {
             Self {
-                code: RefCell::new(None),
-                tokens: signal(Tokens::new().into()),
+                owner: Owner::current(),
+                busy: Rc::default(),
+                made: signal(None),
             }
         }
 
@@ -482,14 +490,29 @@ mod syntect_highlighter {
             } else {
                 Tokens::new()
             };
-            let made = self.tokens.get();
-            let mut asked = self.code.borrow_mut();
-            if asked.as_deref() != Some(code.code.as_str()) {
-                *asked = Some(code.code.clone());
-                later(language.to_owned(), code.code.clone(), self.tokens);
-            } else if !made.is_empty() {
-                // The cache let go of them already.
-                return Some((made, true));
+            // The cache may have let go of them already.
+            let made = self.made.with(|made| {
+                let (of, source, tokens) = made.as_ref()?;
+                (of == language && *source == code.code).then(|| tokens.clone())
+            });
+            if let Some(tokens) = made {
+                return Some((tokens, true));
+            }
+            // Those of an older version, when they are there, leave less to
+            // do for this one, which is then asked for again.
+            if !self.busy.replace(true) {
+                let (busy, made) = (self.busy.clone(), self.made);
+                let of = language.to_owned();
+                self.owner.run(|| {
+                    later(
+                        language.to_owned(),
+                        code.code.clone(),
+                        move |code, tokens| {
+                            busy.set(false);
+                            made.set(Some((of, code, tokens)));
+                        },
+                    );
+                });
             }
             Some((partial.into(), false))
         }
@@ -529,12 +552,17 @@ mod syntect_highlighter {
         Ok(lock().finish(job))
     }
 
-    /// Highlights `code` off the engine thread and sets `highlighted`.
+    /// Highlights `code` off the engine thread and hands it and its tokens to
+    /// `done`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn later(language: String, code: String, highlighted: Signal<SharedTokens>) {
+    fn later(language: String, code: String, done: impl FnOnce(String, SharedTokens) + 'static) {
         spawn(async move {
-            if let Ok(tokens) = blocking(move || tokens(&language, &code)).await {
-                highlighted.set(tokens);
+            let made = blocking(move || {
+                let tokens = tokens(&language, &code);
+                (code, tokens)
+            });
+            if let Ok((code, tokens)) = made.await {
+                done(code, tokens);
             }
         });
     }
@@ -543,10 +571,11 @@ mod syntect_highlighter {
     /// frame that shows it plain, once the syntaxes have come from the
     /// page; without them it stays plain.
     #[cfg(target_arch = "wasm32")]
-    fn later(language: String, code: String, highlighted: Signal<SharedTokens>) {
+    fn later(language: String, code: String, done: impl FnOnce(String, SharedTokens) + 'static) {
         spawn(async move {
             if crate::syntax::load_async().await {
-                highlighted.set(tokens(&language, &code));
+                let tokens = tokens(&language, &code);
+                done(code, tokens);
             }
         });
     }
