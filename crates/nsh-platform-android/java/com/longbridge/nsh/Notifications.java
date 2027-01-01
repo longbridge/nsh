@@ -466,17 +466,27 @@ final class Notifications {
     }
 
     /**
+     * The app's launcher activity as a press in the system's shade opens it, null for an app without one. The press
+     * leads to the app, and its activity hears of one only on top of its task. What is above that of an app on its own
+     * is another app's page, which closes; an embedding app's own pages stay.
+     */
+    static Intent launch(Mounter mounter) {
+        Context context = mounter.context;
+        Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+        if (launch == null) return null;
+        launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (mounter.ownsSystemBars) launch.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        return launch;
+    }
+
+    /**
      * What a press of the notification {@code id}, or of its button {@code action}, sends: the app's launcher activity
      * with both in its extras, null for an app without one.
      */
     private static PendingIntent pressIntent(Mounter mounter, String id, String action) {
         Context context = mounter.context;
-        Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+        Intent launch = launch(mounter);
         if (launch == null) return null;
-        launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        // The activity hears of the press only on top of its task. What is above that of an app on its own is another
-        // app's page, which closes; an embedding app's own pages stay.
-        if (mounter.ownsSystemBars) launch.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
         launch.putExtra(EXTRA, id);
         launch.putExtra(MARK_EXTRA, mark(context));
         if (action != null) launch.putExtra(ACTION_EXTRA, action);

@@ -731,9 +731,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, what is above the app's activity**: in the launch mode `singleTask` the system closes it whenever
   something starts the activity, also the app's icon: a sign-in page or a file picker was gone when the user came
   back. So `AppActivity` and `DevActivity` are `singleTop`, and `OpenActivity` takes the links, shares and files, in a
-  task of its own, and hands them on. The icon only brings a task to the front that started with the icon's own intent;
-  for another one (`nsh run`'s, an SDK's) the system starts a second activity above the page, which leaves the app to
-  the first (`OpenActivity.leavesToFirst`). `tests/recents/run.py` checks it on a device or emulator.
+  task of its own, and hands them on. Those close what is above, and so does a press in the system's shade, on a
+  notification or the media controls (`Notifications.launch`). The icon only brings a task to the front that started
+  with the icon's own intent; for another one (`nsh run`'s, an SDK's) the system starts a second activity above the
+  page, which leaves the app to the first (`OpenActivity.leavesToFirst`). `tests/recents/run.py` checks it on a device
+  or emulator.
 - **Android, bold text** (Android 12+, `Configuration.fontWeightAdjustment`): only `TextView` follows it by itself, and it
   adds to the weight of whatever typeface it is given. `TextLayouts.typeface` adds the same for NSH's own texts,
   canvases and measuring; a `TextView` (an input's `EditText`, a tab's label) is given `plainTypeface` or `weighted`, or
