@@ -996,7 +996,7 @@ impl<'a, 'input> References<'a, 'input> {
     /// that have one may pass it on. This takes little, and is so for most drawings. `named`
     /// has the [`kind_bit`]s of what rules name for a class.
     fn are_paints_apart(&self, named: impl Fn(&str) -> u8) -> bool {
-        if self.has_uses || self.has_images || self.inherits || self.passes_paint {
+        if self.has_images || self.inherits || self.passes_paint {
             return false;
         }
         // Several in a row are often of the same class.
@@ -1010,7 +1010,9 @@ impl<'a, 'input> References<'a, 'input> {
         if !self.linked_classes.iter().all(is_apart) {
             return false;
         }
-        let holds = |&id: &NodeId| self.doc.get_node(id).is_none_or(|it| it.has_children());
+        // What a `<use>` copies has what is around the `<use>`, not what is around itself.
+        let passes_on = |node: Node<'_, '_>| node.has_children() || node.tag_name().name() == "use";
+        let holds = |&id: &NodeId| self.doc.get_node(id).is_none_or(passes_on);
         for (place, (class, first, others)) in self.classes.iter().enumerate() {
             let named = named(class);
             if named == 0 {
@@ -1057,8 +1059,12 @@ impl<'a, 'input> References<'a, 'input> {
         for node in doc.descendants().filter(Node::is_element) {
             let mut has = 0;
             for attribute in node.attributes() {
-                let value = attribute.value();
-                match attribute.name() {
+                let (name, value) = (attribute.name(), attribute.value());
+                // Most are a part of a shape or a color: these are too short to name one.
+                if name.len() < "fill".len() || value.len() < "url(#)".len() && name != "class" {
+                    continue;
+                }
+                match name {
                     "class" => {
                         if class.0 != value {
                             class = (value, named(value));

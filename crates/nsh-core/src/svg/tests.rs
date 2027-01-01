@@ -4110,6 +4110,10 @@ fn svg_context_paints_beside_many_patterns_are_not_counted_exactly() {
         format!("{arrow}{}", group("class='h'", &many(""))),
         format!("{}{filled}", group("class='l'", &many(""))),
         format!("{}{hatch}", group("marker-end='url(#m)'", &many(""))),
+        // The paint is not around what is copied.
+        format!(
+            "{line}{hatch}<defs class='h'><path id='g' class='l' d='M1 1h9'/></defs><use href='#g'/>"
+        ),
         // These name no pattern.
         format!("{line}{}", many("class='l' fill='url(#none)'")),
     ] {
@@ -4149,6 +4153,11 @@ fn svg_context_paints_beside_many_patterns_are_not_counted_exactly() {
         (
             "",
             "<defs><path id='g' d='M1 1h9'/></defs><use href='#g' class='h'/>".to_owned(),
+        ),
+        (
+            "",
+            "<defs><path id='g' class='l' d='M1 1h9'/></defs><use href='#g' fill='url(#p)'/>"
+                .to_owned(),
         ),
     ] {
         let doc = format!("{head}{all}{more}");
