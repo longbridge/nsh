@@ -149,6 +149,11 @@ jobs:
       - name: Test
         run: cargo test $PACKAGES
 
+      # The prebuilt runners reach highlighting and formulas only through gates
+      # (`link-gates`), which open once per process: a test program of its own.
+      - name: Test the link gates
+        run: cargo test -p nsh-base --features link-gates,highlight,math --test link_gates
+
       # The web runtime compiles the core and `nsh/base` for wasm32, where
       # nsh-core leaves out its native-only dependencies (the disk cache's
       # crc32fast, httpdate). A misplaced `cfg` broke every web build once

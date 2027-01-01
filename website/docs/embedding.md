@@ -226,7 +226,7 @@ view.load(Bundle::source(std::fs::read_to_string("app/bundle.js")?).into());
 
 The same features are on every host view:
 
-- **Talk to the app**: launch parameters, calls and events between host and app through `nsh/host`
+- **Talk to the app**: launch parameters, calls and events between host and app through `host` from `nsh`
   ([iOS](./ios.md#talking-to-the-app), [Android](./android.md#talking-to-the-app)).
 - **Native components**: the host registers its own views (a map, a chart) for the app to use
   ([Native components](./native-components.md)).

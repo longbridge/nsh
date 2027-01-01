@@ -635,6 +635,14 @@ fn a_held_download_from_a_host_the_grant_does_not_allow_is_refused() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].state, WebDownloadState::Failed);
     assert_eq!(events[0].url, secret);
+    // Logged too, so without the path.
+    assert_eq!(
+        events[0].message.as_deref(),
+        Some(
+            "the download from http://127.0.0.1:18732 is not granted: \
+             add `127.0.0.1` to capabilities.webview.hosts in nsh.json"
+        )
+    );
     assert_eq!(
         events[0].code.as_deref(),
         Some(crate::element::codes::ACCESS_DENIED)

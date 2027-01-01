@@ -632,7 +632,7 @@ export interface PressEvent {
   clickCount: number;
 }
 
-/** Where the mouse is over a view, or where a button was released over it: the payload of `onMouseEnter`, `onMouseMove`, `onMouseLeave` and `onMouseUp` (GPUI's `MouseMoveEvent`). */
+/** Where the mouse is over a view, or where a button was pressed or released: the payload of `onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseDown` and `onMouseUp` (GPUI's `MouseMoveEvent`). */
 export interface MouseEvent {
   /** Position in the view (its transforms undone). */
   position: Point;
@@ -641,7 +641,7 @@ export interface MouseEvent {
   modifiers: Modifiers;
   /** The button held down (a drag), or `null`. */
   pressedButton: MouseButton | null;
-  /** The button that changed at this event: the released one on `onMouseUp`, `null` on a move. */
+  /** The button that changed at this event: the pressed one on `onMouseDown`, the released one on `onMouseUp`, `null` on a move. */
   button: MouseButton | null;
   /** `"mouse"`, or `"pen"` for a pen over a tablet; `"touch"` for a hover Android reports with a finger. */
   pointerType: PointerType;
@@ -850,10 +850,16 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "A touchpad pinch over the view (or a view inside it); macOS, Linux, the GPUI backend and Safari (Windows and the other browsers report a touchpad pinch as Control + wheel: `onWheel`). The nearest listener hears it; a listener nearer than any view that pinches natively takes it, and nothing zooms natively. A pinch stays on the view its start went to. Fingers pinching a touchscreen are `onPinchStart`'s.",
     ),
     (
+        EventKind::MouseDown,
+        on::ALL,
+        "(e: MouseEvent) => void",
+        "A mouse button went down over the view (or a view inside it): which button (`e.button`), where, and with the modifiers; before the `onPressDown` or `onContextMenu` of the same press. The view then hears that button's `onMouseUp` wherever it is released, outside the view and the window too. Desktops, the terminal and the web; fingers report `onPressDown` and `onTouch`.",
+    ),
+    (
         EventKind::MouseUp,
         on::ALL,
         "(e: MouseEvent) => void",
-        "A mouse button was released over the view (or a view inside it): which button (`e.button`), where, and with the modifiers. The primary button's release also reports `onPressUp`. Desktops, the terminal and the web; a release outside the view is not reported.",
+        "A mouse button was released over the view (or a view inside it): which button (`e.button`), where, and with the modifiers. The primary button's release also reports `onPressUp`. Desktops, the terminal and the web; a release outside the view is reported only to a view whose `onMouseDown` heard the press.",
     ),
     (
         EventKind::AuxClick,
@@ -1008,9 +1014,15 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
     ),
     (
         EventKind::Error,
-        on::IMAGE | on::WEBVIEW | on::VIDEO,
+        on::IMAGE | on::VIDEO,
         "(e: { message: string; code?: string }) => void",
-        "The source failed to load. `code` is `\"ERR_ACCESS_DENIED\"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `\"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM\"` for a web view where the platform shows none (`WebView.available()`), and `\"ERR_NSH_WEBVIEW_TERMINATED\"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source).",
+        "The source failed to load. `code` is `\"ERR_ACCESS_DENIED\"` when the app's capabilities do not grant its URL (`network`).",
+    ),
+    (
+        EventKind::Error,
+        on::WEBVIEW,
+        "(e: { message: string; code?: string; url?: string }) => void",
+        "The page failed to load. `code` is `\"ERR_ACCESS_DENIED\"` when the app's capabilities (`webview`) or `allowNavigation` do not grant it, `\"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM\"` where the platform shows no web view (`WebView.available()`), and `\"ERR_NSH_WEBVIEW_TERMINATED\"` when the page's process ended (it shows no page until `reload()`, `load()` or a new source). `url` is the address of a navigation that was refused; on Android also of a page that failed to load, without a `code`.",
     ),
     (
         EventKind::Error,

@@ -14,6 +14,7 @@ pub mod audio;
 // compatible.
 #[doc(hidden)]
 pub mod background_clip;
+pub mod body_stream;
 // The sides of borders that differ, for the backends' decorations, no API of
 // apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
