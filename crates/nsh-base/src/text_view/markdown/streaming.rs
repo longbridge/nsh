@@ -2,12 +2,12 @@
 //! token), repaired so syntax it leaves open shows as it will once closed:
 //! `**bold` as bold, `` `code `` as code, `[text](htt` as its text, a
 //! table's header as a table, instead of the markers as text until the
-//! rest arrives. Only the last block is touched: the blocks before it are
-//! complete. A last line whose meaning the next characters decide (a list
-//! marker or an item's task box alone, a heading's `#` markers alone, a `-`
-//! or `=` line that may underline a heading, a fence being opened or closed)
-//! is held back until what follows settles it or its line ends; a finished
-//! document is parsed as written.
+//! rest arrives. Only the last block is touched (of a list its last item, of
+//! a table its last cell): what is before it is complete. A last line whose
+//! meaning the next characters decide (a list marker or an item's task box
+//! alone, a heading's `#` markers alone, a `-` or `=` line that may underline
+//! a heading, a fence being opened or closed) is held back until what follows
+//! settles it or its line ends; a finished document is parsed as written.
 
 use std::borrow::Cow;
 
@@ -287,8 +287,9 @@ fn cells(row: &str) -> Vec<&str> {
     out
 }
 
-/// The inline syntax the last block leaves open, closed.
-fn inline(tail: &str) -> Cow<'_, str> {
+/// The inline syntax the end of `block` leaves open, closed.
+fn inline(block: &str) -> Cow<'_, str> {
+    let (before, tail) = block.split_at(last_run(block));
     let mut text = Cow::Borrowed(tail);
     if let Some(next) = tex(&text) {
         text = Cow::Owned(next);
@@ -302,12 +303,111 @@ fn inline(tail: &str) -> Cow<'_, str> {
     if let Some(next) = close(&text) {
         text = Cow::Owned(next);
     }
-    if let Cow::Owned(owned) = &mut text
-        && owned.as_str() != tail
-    {
-        owned.truncate(owned.trim_end().len());
+    match text {
+        Cow::Owned(run) if run != tail => {
+            let mut out = [before, &run].concat();
+            out.truncate(out.trim_end().len());
+            Cow::Owned(out)
+        }
+        _ => Cow::Borrowed(block),
     }
-    text
+}
+
+/// Where the last run of inline content of `block` starts. Lines with no
+/// blank line between them can be several blocks (the items of a list, the
+/// rows of a table, a heading and its text), and emphasis, code, formulas
+/// and links end with the one they are in.
+fn last_run(block: &str) -> usize {
+    let mut start = 0;
+    let mut at = 0;
+    // Where the content of the last item starts in its line.
+    let mut item = 0;
+    // The content of the line before, and whether its block ended with it.
+    let mut before = "";
+    let mut ended = true;
+    let mut table = false;
+    let mut formula = false;
+    for line in block.split('\n') {
+        let content = strip_containers(line);
+        let marked = line.trim_start_matches(['>', ' ', '\t']);
+        let indent = line.len() - marked.len();
+        if formula {
+            // A line of a display formula may look like an item (`+ x`).
+            formula = !content.contains("\\]");
+        } else if !is_blank_line(content) {
+            // Four columns past an item's content a line goes on with the
+            // text above; an item numbered other than 1 interrupts no text.
+            let starts = ended || indent < item + 4;
+            let rule = starts && is_rule(marked);
+            let starts_item = starts
+                && !rule
+                && content.len() < marked.len()
+                && (ended
+                    || indent < item
+                    || !marked.starts_with(|c: char| c.is_ascii_digit())
+                    || marked.starts_with("1.")
+                    || marked.starts_with("1)"));
+            let heading = starts && is_heading(content);
+            let delimiter = !ended && is_delimiter(before, content);
+            if starts_item {
+                item = line.len() - content.len();
+            } else if heading || rule {
+                item = item.min(indent);
+            }
+            if ended || starts_item || heading || table || delimiter {
+                start = at;
+            }
+            table = delimiter || table && !(starts_item || heading || rule);
+            ended = heading || rule;
+            formula = content.starts_with("\\[") && !content.contains("\\]");
+            before = content;
+        }
+        at += line.len() + 1;
+    }
+    if table {
+        start += last_cell(&block[start..]);
+    }
+    start
+}
+
+/// Whether `line` is a rule or a heading's underline.
+fn is_rule(line: &str) -> bool {
+    let Some(mark) = line.bytes().next() else {
+        return false;
+    };
+    matches!(mark, b'-' | b'=' | b'*' | b'_')
+        && line.bytes().all(|b| b == mark || matches!(b, b' ' | b'\t'))
+        && (matches!(mark, b'-' | b'=') || line.bytes().filter(|&b| b == mark).count() >= 3)
+}
+
+/// Whether `line` is a heading with its `#` markers.
+fn is_heading(line: &str) -> bool {
+    let level = line.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&level) && matches!(line.as_bytes().get(level), None | Some(b' ' | b'\t'))
+}
+
+/// Whether `line` is the delimiter row of a table whose header is `header`.
+fn is_delimiter(header: &str, line: &str) -> bool {
+    header.contains('|')
+        && line.contains('-')
+        && line
+            .bytes()
+            .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+        && cells(header).len() == cells(line).len()
+}
+
+/// Where the last cell of the table row `row` starts: after its last
+/// unescaped `|`.
+fn last_cell(row: &str) -> usize {
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, b) in row.bytes().enumerate() {
+        if b == b'|' && !escaped {
+            start = i + 1;
+        }
+        escaped = b == b'\\' && !escaped;
+    }
+    start
 }
 
 /// First occurrence of a fixed pattern at or after a non-decreasing offset.
@@ -864,6 +964,43 @@ mod tests {
         // Earlier blocks are complete.
         check("**a\n\nb", "**a\n\nb");
         check("```\n**x\n```\n**y", "```\n**x\n```\n**y**");
+    }
+
+    /// Emphasis, code and links end with their item, cell or heading: a
+    /// mark a finished one leaves open is text, and closes nothing after it.
+    #[test]
+    fn marks_stay_in_their_own_block() {
+        for text in [
+            "- _id: the document id\n- name: a str",
+            "- Use *args here\n- Then **kwargs\n- last ite",
+            "- Press the ` key\n- Then ru",
+            "- The range [0, 1) is half open\n- Then the nex",
+            "1. **a\n   - b\n2. c",
+            "> 1. _a\n> 2. b",
+            "## Notes on *args\nThe text go",
+            "Notes on *args\n---\nThe text go",
+            "| Key | Type |\n|---|---|\n| _id | ObjectId |\n| name | Str",
+            "- Keys:\n  | Key | Type |\n  |---|:-:|\n  | _id | Str",
+        ] {
+            check(text, text);
+        }
+        check("- Use *args\n- a **bold", "- Use *args\n- a **bold**");
+        check("## *args\n[text](htt", "## *args\ntext");
+        check(
+            "| a |\n|---|\n| *b |\n| x\\|**c",
+            "| a |\n|---|\n| *b |\n| x\\|**c**",
+        );
+        // Lines that go on with the text above.
+        check("- **one\n  two", "- **one\n  two**");
+        check("- **one\ntwo", "- **one\ntwo**");
+        check("> **one\n> two", "> **one\n> two**");
+        check("**In May\n2026. And", "**In May\n2026. And**");
+        check("- **one\n  2. two", "- **one\n  2. two**");
+        check("**one\n    - two", "**one\n    - two**");
+        check("**one\n| two", "**one\n| two**");
+        // Lines of a formula, whatever they look like.
+        check("\\[\na\n- b^*c\n\\] is **d", "\\[\na\n- b^*c\n\\] is **d**");
+        check("\\[\na\n\\] is _b\n- c", "\\[\na\n\\] is _b\n- c");
     }
 
     #[test]
