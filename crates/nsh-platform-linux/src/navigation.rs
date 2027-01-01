@@ -1195,20 +1195,23 @@ impl Nav {
         }
     }
 
-    /// Going back: the root view in front hears it first when it listens
-    /// (the newest modal's for the overlays in it, the app's for its own
-    /// and `onBackPress`; `Command::Back` comes when none takes it). Else
-    /// a stack inside the newest modal pops, else the modal asks to close;
-    /// without a modal the innermost stack pops. Whether something took it.
-    fn go_back(&mut self, surface: &Rc<Surface>) -> bool {
-        let modal = self.newest_in(surface, ROOT_ID);
-        let front = modal.and_then(|id| self.modals.get(&id)?.view.as_ref());
-        let front = front.unwrap_or(&surface.root);
+    /// Going back in window `window` (the main one or one of the app's
+    /// own): the root view in front hears it first when it listens (the
+    /// newest modal's or the window's for the overlays in it, the main
+    /// window's for `onBackPress` too; `Command::Back` comes when none
+    /// takes it). Else a stack inside the newest modal pops, else the modal
+    /// asks to close; without a modal the innermost stack pops. Whether
+    /// something took it.
+    fn go_back(&mut self, surface: &Rc<Surface>, window: NodeId) -> bool {
+        let modal = self.newest_in(surface, window);
+        let front = modal
+            .and_then(|id| self.modals.get(&id)?.view.clone())
+            .unwrap_or_else(|| crate::window::host_root(surface, window));
         if front.state().events.contains(EventKind::BackPress) {
             surface.event(front.id(), EventKind::BackPress, EventPayload::None);
             return true;
         }
-        self.back_in(surface, ROOT_ID)
+        self.back_in(surface, window)
     }
 
     /// Going back in window `window` (the main one or one of the app's
@@ -1412,7 +1415,7 @@ impl Nav {
         let weak: Weak<Surface> = Rc::downgrade(surface);
         click.connect_pressed(move |gesture, _, _, _| {
             if let Some(surface) = weak.upgrade()
-                && go_back(&surface)
+                && go_back_in(&surface, ROOT_ID)
             {
                 crate::input::cancel_aux_surface_button(
                     &surface,
@@ -1440,15 +1443,6 @@ pub(crate) fn in_focus_scope(surface: &Surface, view: &NshView) -> bool {
         .and_then(|id| nav.modals.get(&id))
         .and_then(|modal| modal.view.as_ref());
     scope.is_none_or(|scope| view == scope || view.is_ancestor(scope))
-}
-
-/// Goes back (the newest modal, the innermost stack or the app's
-/// `onBackPress`): whether something took it.
-pub(crate) fn go_back(surface: &Rc<Surface>) -> bool {
-    match surface.nav.try_borrow_mut() {
-        Ok(mut nav) => nav.go_back(surface),
-        Err(_) => false,
-    }
 }
 
 /// `Command::Back`: goes back as without the app's listeners in window
@@ -1554,14 +1548,11 @@ fn focus_in_modal(surface: &Surface, window: NodeId, root: &gtk::Root) -> bool {
 }
 
 /// Goes back in window `window` (the main one, with the app's
-/// `onBackPress`, or one of the app's own: its newest modal, else its
-/// innermost stack): whether something took it.
+/// `onBackPress`, or one of the app's own: an overlay in front, its newest
+/// modal or its innermost stack): whether something took it.
 pub(crate) fn go_back_in(surface: &Rc<Surface>, window: NodeId) -> bool {
-    if window == ROOT_ID {
-        return go_back(surface);
-    }
     match surface.nav.try_borrow_mut() {
-        Ok(mut nav) => nav.back_in(surface, window),
+        Ok(mut nav) => nav.go_back(surface, window),
         Err(_) => false,
     }
 }

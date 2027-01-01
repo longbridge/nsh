@@ -21,7 +21,7 @@ js = ["js-core", "zlib", "crypto"]
 # `crypto`): a runtime for apps that use neither (the web's lite runtime).
 js-core = ["packages", "dep:nsh-js", "dep:oxc_sourcemap"]
 # Signed packages of an app's code and its extensions, for either VM.
-packages = ["dep:nsh-package", "dep:nsh-updater"]
+packages = ["dep:nsh-package", "dep:nsh-updater", "dep:sha2"]
 # The standard modules on their own, for a runtime that picks them.
 zlib = ["js-core", "nsh-js/zlib"]
 crypto = ["js-core", "nsh-js/crypto"]
@@ -54,11 +54,12 @@ updater = ["nsh-core/updater"]
 rustc-hash.workspace = true
 log.workspace = true
 oxc_sourcemap = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 nsh-core.workspace = true
 nsh-package = { workspace = true, optional = true }
 serde_json.workspace = true
 nsh-js = { workspace = true, optional = true }
-nsh-nshs = { path = "../nsh-nshs", optional = true }
+nsh-nshs = { workspace = true, optional = true }
 crossbeam-channel.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 ureq = { workspace = true, optional = true }

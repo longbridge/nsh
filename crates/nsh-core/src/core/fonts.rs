@@ -149,7 +149,7 @@ impl<M: TextEngine> Core<M> {
             cx.min_content = None;
             cx.min_content_walk = None;
             cx.cache = None;
-            cx.baseline = None;
+            cx.baseline = NO_BASELINE;
             cx.same_lines = None;
             cx.whole = 0.0;
             cx.no_ahead = false;
@@ -217,7 +217,10 @@ impl<M: TextEngine> Core<M> {
             // Replay pixel-based sticky state without clearing the lists'
             // bookkeeping (which would restack their existing cells).
             // If layout changes the logical ranges, its later item wins.
-            let ranges = self.sticky_ranges(key);
+            let ranges = match scrolls {
+                true => self.sticky_ranges(key),
+                false => Vec::new(),
+            };
             if !ranges.is_empty() {
                 self.mount.push(MountItem::StickyCells {
                     id,

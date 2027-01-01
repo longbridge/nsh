@@ -588,6 +588,10 @@ pub(super) struct Instance {
     pub(super) handlers: Handlers,
     /// The events of nested components, by their host.
     pub(super) event_handlers: EventHandlers,
+    /// Which of its own events have a handler, a bit each
+    /// ([`crate::element::component::event_bit`]), for its view as it is
+    /// made ([`crate::element::Scope::__hears`]).
+    heard: u16,
     /// The view's parts in the touch responder, by node.
     pub(super) responders: Responders,
     /// The app's `style` on the host, applied after the root's own inline
@@ -858,6 +862,7 @@ impl Instance {
             slots: Vec::new(),
             handlers: Handlers::default(),
             event_handlers: EventHandlers::default(),
+            heard: 0,
             responders: Responders::default(),
             app_style,
             dirty: false,
@@ -1293,8 +1298,8 @@ type MediaActionSlot = (u64, Rc<dyn Fn()>);
 struct MediaSessionState {
     /// Shared snapshot read synchronously by JS and Rust.
     cell: crate::media_session::MediaSessionCell,
-    /// Registered handlers for `Play`, `Pause` and `Stop`.
-    handlers: [Option<MediaActionSlot>; 3],
+    /// Registered handlers in action index order.
+    handlers: [Option<MediaActionSlot>; crate::media_session::MediaSessionAction::ALL.len()],
     /// What was last sent to the platform backend.
     sent_metadata: Option<crate::media_session::MediaMetadata>,
     sent_state: crate::media_session::MediaSessionPlaybackState,
@@ -1303,11 +1308,11 @@ struct MediaSessionState {
 
 impl MediaSessionState {
     fn actions(&self) -> crate::media_session::MediaSessionActions {
-        crate::media_session::MediaSessionActions::new(
-            self.handlers[0].is_some(),
-            self.handlers[1].is_some(),
-            self.handlers[2].is_some(),
-        )
+        let mut actions = crate::media_session::MediaSessionActions::default();
+        for &action in crate::media_session::MediaSessionAction::ALL {
+            actions.set(action, self.handlers[action.index()].is_some());
+        }
+        actions
     }
 }
 
@@ -1485,6 +1490,18 @@ struct SecondInstances {
     next: Option<AnswerSlot<crate::single_instance::SecondInstance>>,
 }
 
+/// Whether what is matched is an item's content ([`Region::Item`]).
+///
+/// [`Region::Item`]: crate::element::flow::Region::Item
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InItem {
+    No,
+    /// The item shown, drawn again.
+    Same,
+    /// Another one than shown.
+    New,
+}
+
 /// The core's component state.
 pub(super) struct Components {
     pub(super) web_evaluations: super::web_evaluation::Evaluations,
@@ -1630,6 +1647,23 @@ pub(super) struct Components {
     /// they take over: a view with a shared element key, old or new, takes
     /// part in no matching ([`Core::match_child`]).
     pub(super) flipping: bool,
+    /// While an item's content is matched ([`Region::Item`]), down through
+    /// its nodes: what is pressable there reports a press going in and out,
+    /// listened to or not, and what hears one end of a pan, a pinch or a
+    /// rotation the other too, so the core knows of one in progress
+    /// ([`Core::item_held`]). (Regions in it are made anew with the next
+    /// item.)
+    ///
+    /// [`Region::Item`]: crate::element::flow::Region::Item
+    pub(super) in_item: InItem,
+    /// The views whose content took another item's in this commit
+    /// ([`Core::show_new_items`]).
+    pub(super) new_items: Vec<NodeId>,
+    /// The texts that changed color and have a transition for it: in a view
+    /// of `new_items`, or `prop_bit::STILL`.
+    pub(super) recolored: Vec<NodeId>,
+    /// Whether any node was ever `prop_bit::STILL`.
+    pub(super) still: bool,
     /// The parents nodes moved out of and into since the order watches
     /// last looked (`core/watch.rs`), as an app's keyed reorder moves its
     /// rows: only a watch whose elements share one of them (or an ancestor
@@ -1928,6 +1962,10 @@ impl Default for Components {
             merges: FxHashMap::default(),
             filling: None,
             flipping: false,
+            in_item: InItem::No,
+            new_items: Vec::new(),
+            recolored: Vec::new(),
+            still: false,
             moved: Vec::new(),
             relinked: Vec::new(),
             placement_counts,
@@ -2260,7 +2298,7 @@ impl<M: TextEngine> Core<M> {
     /// by its registered name ([`crate::element::ComponentElement::by_name`]).
     fn create_instance_for(&mut self, host: NodeId, c: &crate::element::builder::ComponentEl) {
         let Some(type_id) = c.by_name else {
-            self.create_instance_of(host, c.name, c.make, c.spec, c.caller);
+            self.create_instance_of(host, c.name, c.make, c.spec, c.caller, c.heard);
             return;
         };
         let id = type_id();
@@ -2269,10 +2307,11 @@ impl<M: TextEngine> Core<M> {
         }
         match self.components.registry.make_type(id) {
             Some((spec, inner)) => {
-                self.insert_instance(host, Some(spec), Inner::Component(inner), c.caller)
+                let inner = Inner::Component(inner);
+                self.insert_instance(host, Some(spec), inner, c.caller, c.heard)
             }
             None => {
-                self.insert_instance(host, None, Inner::Missing, c.caller);
+                self.insert_instance(host, None, Inner::Missing, c.caller, c.heard);
                 self.components.by_name.insert(
                     host,
                     ByName {
@@ -3693,7 +3732,7 @@ impl<M: TextEngine> Core<M> {
                 (None, Inner::Missing)
             }
         };
-        self.insert_instance(host, spec, inner, crate::element::Owner::detached());
+        self.insert_instance(host, spec, inner, crate::element::Owner::detached(), 0);
     }
 
     /// View `host` becomes the host of the component `make` creates (a
@@ -3705,6 +3744,7 @@ impl<M: TextEngine> Core<M> {
         make: fn() -> Box<dyn AnyInstance>,
         spec: fn() -> ComponentSpec,
         caller: crate::element::Owner,
+        heard: u16,
     ) {
         if self.is_host(host) {
             return;
@@ -3715,17 +3755,20 @@ impl<M: TextEngine> Core<M> {
             .entry(name)
             .or_insert_with(|| Arc::new(spec()))
             .clone();
-        self.insert_instance(host, Some(spec), Inner::Component(make()), caller);
+        self.insert_instance(host, Some(spec), Inner::Component(make()), caller, heard);
     }
 
     /// `caller`: where a Rust element of the component was built (none for
-    /// JS's), whose context it reads after its own.
+    /// JS's), whose context it reads after its own. `heard`: which of its
+    /// events that element has a handler of (JS's come after:
+    /// [`Self::set_heard_by_js`]).
     fn insert_instance(
         &mut self,
         host: NodeId,
         spec: Option<Arc<ComponentSpec>>,
         mut inner: Inner,
         caller: crate::element::Owner,
+        heard: u16,
     ) {
         // A style JS set before the component prop.
         let app_style = self
@@ -3739,7 +3782,8 @@ impl<M: TextEngine> Core<M> {
         if let Inner::Component(c) = &mut inner {
             c.place(host, crate::element::Owner::current(), caller);
         }
-        let instance = Instance::new(inner, spec, Vec::new(), app_style);
+        let mut instance = Instance::new(inner, spec, Vec::new(), app_style);
+        instance.heard = heard;
         self.components.instances.insert(host, Box::new(instance));
         self.components.mark(host);
         // No box of its own while its view styles none of its layout and
@@ -4597,6 +4641,7 @@ impl<M: TextEngine> Core<M> {
                     return None;
                 }
                 inner.adopt(self.find_above(host, inst.above));
+                crate::element::reactive::making(host, inst.heard);
                 // A view that fails shows nothing.
                 caught(|| inner.view()).unwrap_or_else(|message| {
                     failure = Some(message);
@@ -5325,6 +5370,9 @@ impl<M: TextEngine> Core<M> {
             let _ = self.apply_op(Op::SetProp { id, prop });
         }
         self.components.props = props;
+        if self.components.in_item == InItem::New {
+            self.take_initial_text(id, new, old);
+        }
         let animated_changed = has_rare && new.animated() != old.animated();
         if new.inline != old.inline || animated_changed {
             let _ = self.apply_op(inline_style(id, new.inline.as_deref(), new.animated(), app));
@@ -5374,6 +5422,30 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+        }
+    }
+
+    /// Input `id`, unedited, is another item's now: it starts from that
+    /// one's text (a `defaultValue` is only read by a new input).
+    fn take_initial_text(&mut self, id: NodeId, new: &Attrs, old: &Attrs) {
+        let value = |attrs: &Attrs| attrs.props.iter().any(|p| matches!(p, Prop::Value(_)));
+        let initial = |attrs: &Attrs| {
+            attrs.props.iter().find_map(|p| match p {
+                Prop::DefaultValue(text) => Some(text.clone()),
+                _ => None,
+            })
+        };
+        let text = initial(new);
+        if value(new) || text.is_none() && !value(old) && initial(old).is_none() {
+            return;
+        }
+        let text = text.unwrap_or_default();
+        let shown = (self.key(id).ok())
+            .and_then(|key| self.nodes[key as usize].input.as_ref())
+            .is_some_and(|input| input.value == text);
+        if !shown {
+            let prop = Prop::Value(text);
+            let _ = self.apply_op(Op::SetProp { id, prop });
         }
     }
 
@@ -5583,6 +5655,25 @@ impl<M: TextEngine> Core<M> {
         for (kind, handler) in &el.handlers {
             mask.set(*kind, true);
             inst.handlers.push(id, *kind, handler.clone());
+        }
+        if self.components.in_item != InItem::No {
+            if crate::input::has_tap(mask) {
+                mask.set(EventKind::PressDown, true);
+                mask.set(EventKind::PressUp, true);
+            } else if mask.contains(EventKind::LongPress) {
+                // (`onPressDown` would make it take the taps meant for what
+                // is around it.)
+                if let Ok(key) = self.key(id) {
+                    self.nodes[key as usize].prop_bits |= super::prop_bit::TRACKS_PRESS;
+                    self.update_tracking(key);
+                }
+            }
+            for (start, end) in super::touch::GESTURES {
+                if mask.contains(start) || mask.contains(end) {
+                    mask.set(start, true);
+                    mask.set(end, true);
+                }
+            }
         }
         // The responder hears the touches the platform reports.
         if let Some(responder) = &el.responder {
@@ -8450,8 +8541,11 @@ impl<M: TextEngine> Core<M> {
             // the host before (detached then): JS may have put it in a
             // view of its own since (#5306).
             Part::JsChild => {
+                // The entry stays until the commit ends: when the row is a
+                // component that places its children one by one too, both
+                // views have an element for the child.
                 if self.components.left_each.is_empty()
-                    || self.components.left_each.remove(&e.id).is_none()
+                    || !self.components.left_each.contains_key(&e.id)
                 {
                     self.leave_released(e.id, deleted);
                 }
@@ -8973,6 +9067,7 @@ impl<M: TextEngine> Core<M> {
         // Before a cancelled press's release is dropped: it still ends the
         // span's press.
         self.span_state(id, kind);
+        self.note_gesture(id, kind);
         // A cancelled press's release reaches no one, JS included.
         if self.drop_cancelled_press(id, kind, payload) {
             return true;
@@ -10015,6 +10110,22 @@ impl<M: TextEngine> Core<M> {
                     self.note_reached(id);
                 }
                 let _ = self.apply_op(Op::Command { id, command });
+            }
+            #[cfg(all(
+                feature = "updater",
+                any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                )
+            ))]
+            Action::UpdaterRestart => {
+                // Only where the check would take it.
+                self.updater_restart = !self.access.allows_application();
+                let _ = self.apply_op(Op::Command {
+                    id: crate::ROOT_ID,
+                    command: Command::Desktop(Box::new(crate::desktop::DesktopCommand::Restart)),
+                });
             }
             Action::Listen {
                 id,
@@ -11265,8 +11376,8 @@ impl<M: TextEngine> Core<M> {
             }
             EventKind::BackPress => {
                 // The top overlay listening to it in the root view that
-                // heard it takes it first: the surface's, or a dialog's,
-                // which listens for its overlays alone.
+                // heard it takes it first: the surface's, another window's
+                // or a dialog's, which listen for their overlays alone.
                 if self.overlay_cancel(id, true) {
                     return true;
                 }
@@ -11283,10 +11394,13 @@ impl<M: TextEngine> Core<M> {
                         return false;
                     }
                 }
-                let _ = self.apply_op(Op::Command {
-                    id: crate::ROOT_ID,
-                    command: Command::Back,
-                });
+                // In the window it was pressed in, unless that has closed.
+                if let Ok(key) = self.key(id) {
+                    let _ = self.apply_op(Op::Command {
+                        id: self.key_window(key),
+                        command: Command::Back,
+                    });
+                }
                 true
             }
             EventKind::BackProgress if id == crate::ROOT_ID => {
@@ -11960,6 +12074,15 @@ impl<M: TextEngine> Core<M> {
         };
         if listened != was_listened {
             self.components.runtime.set_listened(id, listened);
+        }
+    }
+
+    /// JS has a handler of `events` of the component on `host`, a bit each,
+    /// sent once the component is there and before its view is made.
+    pub(super) fn set_heard_by_js(&mut self, host: NodeId, events: u16) {
+        self.components.runtime.set_listened(host, events != 0);
+        if let Some(inst) = self.components.instances.get_mut(&host) {
+            inst.heard = events;
         }
     }
 

@@ -878,6 +878,9 @@ impl EventTarget {
     /// down, a hardware key): told before it acts, so the focus it moves
     /// shows or not (`focus-visible:`).
     pub(crate) fn input_with(&self, modality: nsh_core::platform::InputModality) {
+        if modality == nsh_core::platform::InputModality::Pointer {
+            self.ivars().keyboard.end_word();
+        }
         self.ivars().control.set_input_modality(modality);
     }
 
@@ -1329,6 +1332,13 @@ impl EventTarget {
             let id = view.id();
             self.with_mounter(move |m| m.file_drag(id, false));
         }
+    }
+
+    /// [`crate::mount::Mounter::has_web`]; true while a batch is applied,
+    /// whose end closes the dialogs of what it took out.
+    pub(crate) fn has_web(&self, id: NodeId, web: &UIView) -> bool {
+        let mounter = self.ivars().mounter.get(self.mtm()).try_borrow();
+        mounter.map_or(true, |m| m.as_ref().is_some_and(|m| m.has_web(id, web)))
     }
 
     /// Runs `f` on the mounter. UIKit can call back synchronously while the

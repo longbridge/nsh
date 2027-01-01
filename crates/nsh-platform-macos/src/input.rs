@@ -60,8 +60,8 @@ use std::{
 use dispatch2::{DispatchQueue, DispatchTime};
 use nsh_core::{
     AuxClickButton, AuxClickEvent, Command, Cursor, EventKind, EventPayload, GestureValues,
-    MouseButton, MouseEvent, NodeId, PayloadValue, PinchEvent, PinchPhase, PointerEvents, ROOT_ID,
-    TouchEvent, TouchPhase, TouchPoint, ViewKind,
+    KeyCapture, MouseButton, MouseEvent, NodeId, PayloadValue, PinchEvent, PinchPhase,
+    PointerEvents, ROOT_ID, TouchEvent, TouchPhase, TouchPoint, ViewKind,
     desktop::{ResizeEdge, WindowControl},
     geometry::{Point, Points, point},
     input::{
@@ -693,12 +693,15 @@ fn ns_cursor(cursor: Cursor) -> Retained<NSCursor> {
     }
     match cursor {
         Cursor::Pointer => NSCursor::pointingHandCursor(),
+        Cursor::ContextMenu => NSCursor::contextualMenuCursor(),
+        Cursor::Alias => NSCursor::dragLinkCursor(),
+        Cursor::Copy => NSCursor::dragCopyCursor(),
         Cursor::Text => NSCursor::IBeamCursor(),
         Cursor::VerticalText => NSCursor::IBeamCursorForVerticalLayout(),
         Cursor::Crosshair => NSCursor::crosshairCursor(),
-        Cursor::Move | Cursor::Grab => NSCursor::openHandCursor(),
+        Cursor::Move | Cursor::AllScroll | Cursor::Grab => NSCursor::openHandCursor(),
         Cursor::Grabbing => NSCursor::closedHandCursor(),
-        Cursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
+        Cursor::NotAllowed | Cursor::NoDrop => NSCursor::operationNotAllowedCursor(),
         Cursor::ZoomIn if supported(sel!(zoomInCursor)) => NSCursor::zoomInCursor(),
         Cursor::ZoomOut if supported(sel!(zoomOutCursor)) => NSCursor::zoomOutCursor(),
         // The dividers' cursors (arrows on both sides of a bar); their
@@ -1969,10 +1972,10 @@ pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
 /// the root of the window takes it. A view of an overlay shown in a panel
 /// leaves it to the panel itself instead, which stays the key window, and
 /// the panel hands its keys to the root view. Handing the focus to the
-/// root would make the window key again, and AppKit draws the panel's
-/// glass as an inactive window's while it is not key: a menu greyed and
-/// brightened as the pointer crossed its items, each of which takes the
-/// focus and gives it back (#6943). The focus leaves the panel when a view
+/// root would make the window key again, back and forth as the pointer
+/// crosses a menu's items, each of which takes the focus and gives it back
+/// (#6943: its glass greyed and brightened with it, when the panel looked
+/// active only while it was key). The focus leaves the panel when a view
 /// outside it takes the focus, or as the overlay closes.
 pub(crate) fn release_focus(surface: &Surface, window: &objc2_app_kit::NSWindow) {
     if crate::popup::focus_in_panel(window) {
@@ -5296,10 +5299,14 @@ pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
 }
 
 /// Whether the press AppKit is about to hand `root` leaves the keyboard
-/// focus on the control that has it: one on a control, which takes no focus
-/// from a pointer ([`down`]), or in the focused view. AppKit offers the root
-/// the focus before the press reaches it; one elsewhere (a text to select,
-/// the page) still gives it to the root.
+/// focus on the view that has it. AppKit offers the root the focus before the
+/// press reaches it, but [`down`] decides where that goes: a press on a
+/// `focusable` view moves it there, and one on a control or on the page leaves
+/// it. The root takes it for a text to select, whose keys (the copy shortcut,
+/// the arrows) the focused view would keep (#6664). A press elsewhere ends the
+/// focus of a link, as on Windows, and the recording of a `ShortcutInput`
+/// ([`KeyCapture::AllButTab`]), which would take the app's next shortcut as
+/// its value; one in a hosted view ends any.
 pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEvent) -> bool {
     let Some(focused) = root
         .ns()
@@ -5323,13 +5330,19 @@ pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEve
     if in_hidden_title_bar(surface, root, y) {
         return false;
     }
-    pick(root, x, y).is_some_and(|hit| {
-        hit.native.is_none()
-            && chain(&hit.view).iter().any(|view| {
+    let on_view = crate::links::focused_stop(&focused) == crate::links::Stop::View
+        && focused.state().props().key_capture != KeyCapture::AllButTab;
+    let Some(hit) = pick(root, x, y) else {
+        return on_view;
+    };
+    let selects = crate::selectable_view::target(&hit.view).is_some()
+        || crate::text::selectable(&hit.view.state());
+    hit.native.is_none()
+        && (on_view && !selects
+            || chain(&hit.view).iter().any(|view| {
                 let events = view.state().events;
                 view.ns() == focused.ns() || has_press(events) || events.contains(EventKind::Touch)
-            })
-    })
+            }))
 }
 
 /// Whether `y` (root coordinates) is in `root`'s window's hidden title bar.
