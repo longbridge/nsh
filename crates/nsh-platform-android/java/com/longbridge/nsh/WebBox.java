@@ -510,7 +510,7 @@ final class WebBox extends WidgetBox {
 
     private void refused(String url) {
         if (url.equals(refused)) return;
-        android.util.Log.w("nsh", "web view navigation to " + url + " is not granted");
+        android.util.Log.w("nsh", "web view navigation to " + shown(url) + " is not granted");
         mounter.eventMap(id, Native.ERROR, new String[] {"message", "code", "url"},
                 new Object[] {"navigation to " + url + " is not granted", "ERR_ACCESS_DENIED", url});
     }
@@ -523,6 +523,12 @@ final class WebBox extends WidgetBox {
         if (!scheme.equals("http") && !scheme.equals("https")) return null;
         int port = uri.getPort() == (scheme.equals("https") ? 443 : 80) ? -1 : uri.getPort();
         return scheme + "://" + uri.getHost().toLowerCase(java.util.Locale.ROOT) + (port < 0 ? "" : ":" + port);
+    }
+
+    /** {@code url} as the log names it, by its site or only its scheme: the rest may be a link's one-time token. */
+    private static String shown(String url) {
+        String site = siteOf(url);
+        return site != null ? site : Uri.parse(url).getScheme() + ":";
     }
 
     /** Whether the web view may show a document of {@code url}: one the page may go to, or of a site the app opened. */
@@ -585,7 +591,7 @@ final class WebBox extends WidgetBox {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } catch (java.util.concurrent.ExecutionException e) {
-                android.util.Log.w("nsh", "web view navigation to " + url, e);
+                android.util.Log.w("nsh", "web view navigation to " + shown(url), e);
             }
             // An answer without content: the page shown stays.
             return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content",

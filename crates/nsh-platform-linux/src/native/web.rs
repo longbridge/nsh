@@ -680,7 +680,8 @@ fn decide_policy(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
                 return false;
             }
             decision.ignore();
-            log::warn!(target: "js", "web view navigation to {url} is not granted");
+            let shown = nsh_core::access::shown_url(&url);
+            log::warn!(target: "js", "web view navigation to {shown} is not granted");
             let message = format!("navigation to {url} is not granted");
             shared.emit(EventKind::Error, || {
                 EventPayload::Map(vec![
