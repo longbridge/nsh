@@ -402,76 +402,115 @@ impl Marker {
             self.blocks(&mut node.children, 2);
         } else {
             // A node of text alone shows as content of that text.
-            self.text(node.text.clone(), &mut node.content);
+            node.content.push(Inline::text(node.text.clone()));
+            self.inlines(&mut node.content);
         }
     }
 
-    /// Marks `inlines`, as `inline_text` counts them.
+    /// Marks `inlines`, as `inline_text` counts them. They are rebuilt
+    /// only when a range meets a text or code span right in them, and
+    /// those before it are only counted.
     fn inlines(&mut self, inlines: &mut Vec<Inline>) {
-        let mut out = Vec::with_capacity(inlines.len());
-        for mut inline in inlines.drain(..) {
-            if let Inline::Text { text } = inline {
-                self.text(text, &mut out);
-                continue;
+        let mut len = 0;
+        let first = inlines.iter_mut().position(|inline| {
+            match inline {
+                // Left out below.
+                Inline::Text { text } if text.is_empty() => return true,
+                Inline::Text { text } | Inline::Code { code: text } => len = self.count(text),
+                other => self.inside(other),
             }
-            match &mut inline {
-                Inline::Strong { content }
-                | Inline::Emphasis { content }
-                | Inline::Strikethrough { content }
-                | Inline::Underline { content }
-                | Inline::Highlight { content, .. }
-                | Inline::TextStyle { content, .. }
-                | Inline::Superscript { content }
-                | Inline::Subscript { content }
-                | Inline::Small { content }
-                | Inline::Link { content, .. } => self.inlines(content),
-                Inline::Custom(node) => {
-                    // A node shown as its content can gain matches too.
-                    // Keep it distinct without changing what renderers get.
-                    if self.custom && node.name == MARKED_CODE {
-                        node.name.clear();
-                    }
-                    self.custom(node);
-                }
-                Inline::Code { code } => {
-                    // Keep one code span and override the background
-                    // only on the matching characters.
-                    let len = units(code);
-                    if len > 0 && self.advance_to(self.cursor) < self.cursor + len {
-                        let mut node = CustomNode::new(MARKED_CODE);
-                        self.text(std::mem::take(code), &mut node.content);
-                        out.push(Inline::Custom(node));
-                        continue;
-                    }
-                    self.cursor += len;
-                }
-                // Keycaps, formulas, images, breaks and footnote numbers count, unmarked.
-                other => self.cursor += inline_units(other),
+            len > 0
+        });
+        let Some(first) = first else { return };
+        // A text in parts needs more room: what growing would end at.
+        let to = self.cursor + len;
+        let room = match (&inlines[first], self.ranges.get(self.next)) {
+            (Inline::Text { .. }, Some(&(start, end, _))) if start > self.cursor || end < to => {
+                (2 * inlines.len()).max(4)
             }
-            out.push(inline);
+            _ => inlines.len(),
+        };
+        let mut out = Vec::with_capacity(room);
+        let mut rest = std::mem::take(inlines).into_iter();
+        out.extend(rest.by_ref().take(first));
+        match rest.next() {
+            Some(Inline::Text { text }) if len > 0 => self.text(text, len, &mut out),
+            Some(Inline::Code { code }) => self.code(code, len, &mut out),
+            _ => {}
+        }
+        for mut inline in rest {
+            match inline {
+                Inline::Text { text } => match self.count(&text) {
+                    0 if text.is_empty() => {}
+                    0 => out.push(Inline::Text { text }),
+                    len => self.text(text, len, &mut out),
+                },
+                Inline::Code { code } => match self.count(&code) {
+                    0 => out.push(Inline::Code { code }),
+                    len => self.code(code, len, &mut out),
+                },
+                _ => {
+                    self.inside(&mut inline);
+                    out.push(inline);
+                }
+            }
         }
         *inlines = out;
     }
 
-    /// `text` into `out`, the parts the ranges cover as matches.
-    fn text(&mut self, text: String, out: &mut Vec<Inline>) {
-        if text.is_empty() {
-            return;
+    /// Marks what `inline`, no text or code span, holds.
+    fn inside(&mut self, inline: &mut Inline) {
+        match inline {
+            Inline::Strong { content }
+            | Inline::Emphasis { content }
+            | Inline::Strikethrough { content }
+            | Inline::Underline { content }
+            | Inline::Highlight { content, .. }
+            | Inline::TextStyle { content, .. }
+            | Inline::Superscript { content }
+            | Inline::Subscript { content }
+            | Inline::Small { content }
+            | Inline::Link { content, .. } => self.inlines(content),
+            Inline::Custom(node) => {
+                // A node shown as its content can gain matches too.
+                // Keep it distinct without changing what renderers get.
+                if self.custom && node.name == MARKED_CODE {
+                    node.name.clear();
+                }
+                self.custom(node);
+            }
+            // Keycaps, formulas, images, breaks and footnote numbers count, unmarked.
+            other => self.cursor += inline_units(other),
         }
-        let ascii = text.is_ascii();
-        let len = if ascii {
-            text.len()
-        } else {
-            text.encode_utf16().count()
-        } as u32;
+    }
+
+    /// The length of `text` if a range meets it at the cursor; 0 if none
+    /// does, with the cursor moved past it.
+    fn count(&mut self, text: &str) -> u32 {
+        let len = units(text);
+        if len > 0 && self.advance_to(self.cursor) < self.cursor + len {
+            return len;
+        }
+        self.cursor += len;
+        0
+    }
+
+    /// `code`, which a range meets, into `out`: one code span still, with
+    /// the background changed only on the matching characters.
+    fn code(&mut self, code: String, len: u32, out: &mut Vec<Inline>) {
+        let mut node = CustomNode::new(MARKED_CODE);
+        self.text(code, len, &mut node.content);
+        out.push(Inline::Custom(node));
+    }
+
+    /// `text` of `len` units, which a range meets, into `out`, the parts
+    /// the ranges cover as matches.
+    fn text(&mut self, mut text: String, len: u32, out: &mut Vec<Inline>) {
+        // Any character but an ASCII one has fewer units than bytes.
+        let ascii = len as usize == text.len();
         let from = self.cursor;
         let to = from + len;
-        let touched = self.advance_to(from) < to;
         self.cursor = to;
-        if !touched {
-            out.push(Inline::Text { text });
-            return;
-        }
         let (mut done, mut bytes) = (0, ByteCursor::default());
         while let Some(&(start, end, index)) = self.ranges.get(self.next) {
             if start >= to {
@@ -493,12 +532,15 @@ impl Marker {
                         text: text[done..a].to_owned(),
                     });
                 }
+                let part = if b - a == text.len() {
+                    std::mem::take(&mut text)
+                } else {
+                    text[a..b].to_owned()
+                };
                 out.push(Inline::SearchMatch {
                     index,
                     current: self.current == Some(index),
-                    content: vec![Inline::Text {
-                        text: text[a..b].to_owned(),
-                    }],
+                    content: vec![Inline::Text { text: part }],
                 });
                 done = b;
             }
@@ -606,6 +648,16 @@ mod tests {
         }
         // The text the view shows and copies is the same.
         assert_eq!(marked.document().plain_text(), doc.document().plain_text());
+    }
+
+    #[test]
+    fn halves_of_one_emoji_mark_it_once() {
+        for doc in [parsed("🦀"), parsed("`🦀`")] {
+            let halves = [TextViewRange::new(0, 1), TextViewRange::new(1, 2)];
+            let marked = mark(&doc, &halves, Some(1));
+            assert_eq!(matches(&marked), [(0, false, "🦀".into())]);
+            assert_eq!(marked.document().plain_text(), doc.document().plain_text());
+        }
     }
 
     #[test]
