@@ -291,6 +291,29 @@ fn a_grids_items_span_their_columns_and_rows() {
 }
 
 #[test]
+fn grid_spans_include_gaps_between_fixed_content_and_fill_tracks() {
+    let mut ops = view(
+        2,
+        ROOT_ID,
+        &[
+            ("width", V::Number(240.0)),
+            ("display", V::Str("grid")),
+            ("gridTemplateColumns", V::Str("40px auto 1fr")),
+            ("gap", V::Number(16.0)),
+        ],
+    );
+    ops.extend(text(3, 2, "a"));
+    ops.extend(text(5, 2, "Name"));
+    ops.extend(text(7, 2, "b"));
+    ops.extend(view(9, 2, &[("gridColumn", V::Str("span 2"))]));
+    ops.extend(text(10, 9, "wide"));
+    ops.extend(text(12, 2, "c"));
+    let batch = laid_out(ops);
+    assert_eq!(frame_of(&batch, 9), Some(rect(0.0, 32.0, 80.0, 16.0)));
+    assert_eq!(frame_of(&batch, 12), Some(rect(88.0, 32.0, 152.0, 16.0)));
+}
+
+#[test]
 fn a_charts_margins_are_gutters_of_their_size() {
     // A chart (a box of layers) keeping 58pt at its right and 21pt
     // below for its axes' labels, in a bordered card as wide as the
@@ -3722,6 +3745,29 @@ fn a_ball_the_user_drags_stays_when_its_dot_is_left_out() {
 }
 
 #[test]
+fn nested_icon_backings_leave_no_gap_before_the_label() {
+    let mut ops = view(
+        2,
+        ROOT_ID,
+        &[("flexDirection", V::Str("row")), ("gap", V::Number(8.0))],
+    );
+    let size = [("width", V::Number(24.0)), ("height", V::Number(24.0))];
+    // Each layer holds the icon first, then a bare absolute backing.
+    // Trying hollow before backing revisits the entire chain at each level.
+    for id in 3..=26 {
+        ops.extend(view(id, id - 1, &size));
+    }
+    ops.extend(node(27, Tag::Canvas, 26, &size));
+    for id in 3..=26 {
+        ops.extend(view(id + 25, id, &[("position", V::Str("absolute"))]));
+    }
+    ops.extend(text(52, 2, "Save"));
+    let batch = laid_out(ops);
+    assert!(left_out(&batch, 3));
+    assert_eq!(frame_of(&batch, 52).unwrap().origin.x, Points::ZERO);
+}
+
+#[test]
 fn an_icons_lit_backing_goes_with_its_icon() {
     // A quick settings tile's 32pt circle: a lit layer over it (absolute,
     // nothing in it, filled) and its 16pt icon centered on it. Without
@@ -4645,6 +4691,42 @@ fn a_menus_rows_reach_its_line_and_keep_their_text_a_column_in() {
             );
         }
     }
+}
+
+#[test]
+fn nested_menu_bands_keep_the_two_sides_separate() {
+    let mut ops = node(2, Tag::Overlay, ROOT_ID, &[]);
+    ops.extend(view(
+        3,
+        2,
+        &[
+            ("width", V::Number(240.0)),
+            ("padding", V::Number(8.0)),
+            ("borderWidth", V::Number(1.0)),
+            ("borderColor", V::Str("#36383c")),
+        ],
+    ));
+    // A margin interrupts the right edge at the second band. The left
+    // edge still reaches the panel through every nested band.
+    for id in 4..=11 {
+        let fill = if id % 2 == 0 { "#303040" } else { "#505060" };
+        ops.extend(view(
+            id,
+            id - 1,
+            &[
+                ("paddingHorizontal", V::Number(8.0)),
+                ("backgroundColor", V::Str(fill)),
+                ("marginRight", V::Number(if id == 5 { 8.0 } else { 0.0 })),
+            ],
+        ));
+    }
+    ops.extend(pressable(12, 11, &[], None));
+    ops.extend(text(13, 12, "Open"));
+    let batch = laid_out_on_surfaces(ops);
+    assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 240.0, 16.0)));
+    assert_eq!(frame_of(&batch, 5), Some(rect(0.0, 0.0, 224.0, 16.0)));
+    assert_eq!(frame_of(&batch, 12), Some(rect(0.0, 0.0, 168.0, 16.0)));
+    assert_eq!(frame_of(&batch, 13).unwrap().origin.x, Points(8.0));
 }
 
 #[test]
