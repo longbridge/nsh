@@ -564,6 +564,18 @@ impl Apart {
         Self { core, count: 0 }
     }
 
+    fn listen(&mut self, enabled: bool) {
+        let event = EventKind::CompositionChange;
+        let id = 2;
+        self.core.apply(Op::Listen { id, event, enabled }).unwrap();
+    }
+
+    /// An input method composes, and the app listens.
+    fn composes(&mut self) {
+        self.listen(true);
+        self.core.input_composition_told(2, true);
+    }
+
     /// The user's edit leaves `text` in the platform; what the app hears.
     fn edit(&mut self, text: &str) -> String {
         self.count += 1;
@@ -844,11 +856,11 @@ fn a_value_that_answers_a_composition_the_app_was_told_of_is_dropped() {
     // the app only.
     let mut app = Apart::new();
     app.edit("abcd");
-    app.core.input_composition_told(2, true);
+    app.composes();
     let (_, held) = app.set("held").unwrap();
     app.core.input_composition_told(2, false);
     app.take(held);
-    app.core.input_composition_told(2, true);
+    app.composes();
     app.set("stale").unwrap();
     assert_eq!(app.edit("held\u{597d}"), "held\u{597d}");
     app.core.input_composition_told(2, false);
@@ -862,7 +874,7 @@ fn a_composition_the_app_was_told_of_after_it_emptied_the_input_loses_the_old_te
     let mut app = Apart::new();
     app.edit("one");
     app.set("").unwrap();
-    app.core.input_composition_told(2, true);
+    app.composes();
     assert_eq!(app.edit("one\u{4f60}"), "\u{4f60}");
 }
 
@@ -872,7 +884,7 @@ fn an_input_emptied_while_a_keyboard_composes_loses_the_old_text() {
     for told in [true, false] {
         let mut app = Apart::new();
         if told {
-            app.core.input_composition_told(2, true);
+            app.composes();
         } else {
             app.core.input_composing(2, Some("one"));
         }
@@ -884,18 +896,18 @@ fn an_input_emptied_while_a_keyboard_composes_loses_the_old_text() {
 
 #[test]
 fn a_composition_nobody_is_told_of_any_more_answers_nothing() {
-    let mut app = Apart::new();
-    let listen = |enabled| Op::Listen {
-        id: 2,
-        event: EventKind::CompositionChange,
-        enabled,
-    };
-    app.core.apply(listen(true)).unwrap();
-    app.core.input_composition_told(2, true);
-    app.edit("one");
-    app.core.apply(listen(false)).unwrap();
-    app.set("/").unwrap();
-    assert_eq!(app.edit("onet"), "/t");
+    // `late`: it was on its way as the app stopped listening.
+    for late in [false, true] {
+        let mut app = Apart::new();
+        app.composes();
+        app.edit("one");
+        app.listen(false);
+        if late {
+            app.core.input_composition_told(2, true);
+        }
+        app.set("/").unwrap();
+        assert_eq!(app.edit("onet"), "/t", "{late}");
+    }
 }
 
 #[test]

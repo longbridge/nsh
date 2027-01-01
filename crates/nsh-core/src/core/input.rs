@@ -333,7 +333,11 @@ impl<M: TextEngine> Core<M> {
     #[doc(hidden)]
     pub fn input_composition_told(&mut self, id: NodeId, composing: bool) {
         let Ok(key) = self.key(id) else { return };
-        let Some(input) = self.nodes[key as usize].input.as_mut() else {
+        let node = &mut self.nodes[key as usize];
+        // Its end is told to a listener only: one on its way as the app
+        // stopped listening would last.
+        let composing = composing && node.events.contains(EventKind::CompositionChange);
+        let Some(input) = node.input.as_mut() else {
             return;
         };
         if composing {
