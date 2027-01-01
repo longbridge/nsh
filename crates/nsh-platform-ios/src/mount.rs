@@ -4494,7 +4494,6 @@ impl Mounter {
         let keyframes_changed = s.style.animation != style.animation;
         let blend_changed = s.style.blend_mode != style.blend_mode;
         let cursor_changed = s.style.cursor != style.cursor;
-        let clip_changed = s.style.overflow_hidden != style.overflow_hidden;
         // Transitions apply to changes of a view already on screen, not to
         // its first style: there is nothing to transition from (`nsh_core`'s
         // `transition::restyle` and Android's mounter skip it the same way).
@@ -4543,9 +4542,6 @@ impl Mounter {
             }
         }
         let Some(s) = self.slot_mut(id) else { return };
-        if clip_changed && let Native::Text(text) = &s.native {
-            text.clip_changed();
-        }
         if keyframes_changed {
             let height = view.bounds().size.height;
             crate::interaction::keyframes(&layer, s.style.animation.as_ref(), height);
@@ -4628,6 +4624,9 @@ impl Mounter {
         );
         if bound.is_some() {
             apply_bound_decor(s, animator);
+        }
+        if let Native::Text(text) = &s.native {
+            text.decorated();
         }
         s.applied.background = None;
         s.applied.border_color = None;
@@ -4881,6 +4880,9 @@ impl Mounter {
         );
         if bound.is_some() {
             apply_bound_decor(s, animator);
+        }
+        if let Native::Text(text) = &s.native {
+            text.decorated();
         }
         s.applied.background = None;
         s.applied.border_color = None;

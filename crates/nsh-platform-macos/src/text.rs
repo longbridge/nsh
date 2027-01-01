@@ -11921,6 +11921,26 @@ mod selection_layer_tests {
         }
     }
 
+    /// A view that grows past the size its layer has room for a shadow in
+    /// keeps its glyphs where they are, and back.
+    #[test]
+    fn a_kept_picture_stays_in_place() {
+        let _lock = lock_detached();
+        let mut shown = Shown::new();
+        let item = || shadowed("MgM", Some((0.0, 4.0, 8.0)), (0.0, 0.0)).0;
+        let height = shadowed("MgM", None, (0.0, 0.0)).1.height.0;
+        shown.mount((AT.0, AT.1, 2000.0, height), true, item());
+        let glyphs = |shown: &Shown| {
+            let red = |px: &[u8; 4]| px[2] > 128;
+            shown.pixels().iter().map(red).collect::<Vec<_>>()
+        };
+        let before = glyphs(&shown);
+        for width in [2045.0, 2000.0] {
+            shown.submit(vec![frame_item(10, AT.0, AT.1, width, height)]);
+            assert!(before == glyphs(&shown), "{width} points wide");
+        }
+    }
+
     /// A text just out of sight still shows the part of its shadow that is
     /// in sight.
     #[test]

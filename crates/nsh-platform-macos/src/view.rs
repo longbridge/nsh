@@ -5961,9 +5961,14 @@ impl NshView {
         let had_layer = content
             .as_ref()
             .is_some_and(|l| l.bounds().size.width > 0.0 && l.bounds().size.height > 0.0);
+        let mut shifted = false;
         let resized = match content {
             Some(layer) => {
-                let changed = self.content_frame(&layer) != bounds;
+                let old = self.content_frame(&layer);
+                let changed = old != bounds;
+                // Its picture is pinned to the layer's top left, which a
+                // text's shadow can move.
+                shifted = old.origin != bounds.origin;
                 if changed {
                     self.set_content_frame(&layer, bounds);
                 }
@@ -5982,7 +5987,8 @@ impl NshView {
         // picture at all: a text that got its content while its box was still
         // empty (a new view whose frame a live resize holds back, `unplaced`)
         // drew nothing then, and its `MountItem::Text` will not come again.
-        let keeps = had_layer && self.state().text.as_ref().is_some_and(|t| !t.cut.get());
+        let keeps =
+            had_layer && !shifted && self.state().text.as_ref().is_some_and(|t| !t.cut.get());
         if !keeps {
             self.content_resized();
         }

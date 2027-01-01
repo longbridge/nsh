@@ -262,6 +262,8 @@ pub(crate) struct TextViewIvars {
     /// The size of the layer the text draws in, or would without its
     /// shadow: nothing but the shadow shows past it.
     plain: std::cell::Cell<CGSize>,
+    /// Whether the view clipped when its text's shadow was last given room.
+    clipped: std::cell::Cell<bool>,
 }
 
 define_class!(
@@ -863,8 +865,10 @@ impl TextView {
                 CGSize::new(width.ceil().max(size.width), size.height.max(height.ceil()))
             });
         // A shadow falls past the box on any side.
+        let clipped = self.has_shadow() && self.clips();
+        self.ivars().clipped.set(clipped);
         let frame = match (&*self.ivars().text.borrow(), &*self.ivars().layout.borrow()) {
-            (Some(text), Some((_, content))) if text.shadow.is_some() && !self.clips() => {
+            (Some(text), Some((_, content))) if !clipped => {
                 shadowed_box(text, *content, None, under, plain)
             }
             _ => CGRect::new(CGPoint::new(0.0, 0.0), plain),
@@ -915,10 +919,10 @@ impl TextView {
         layer.masksToBounds() || layer.mask().is_some()
     }
 
-    /// The view started or stopped clipping: its text's shadow is cut at the
-    /// box, or shows past it.
-    pub(crate) fn clip_changed(&self) {
-        if self.has_shadow() {
+    /// Its decoration was applied, which may have started or stopped clipping
+    /// it: its text's shadow is cut at the box, or shows past it.
+    pub(crate) fn decorated(&self) {
+        if self.has_shadow() && self.clips() != self.ivars().clipped.get() {
             self.sync_overflow();
             self.setNeedsDisplay();
         }
