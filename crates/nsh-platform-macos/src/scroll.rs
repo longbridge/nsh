@@ -2401,8 +2401,36 @@ define_class!(
         fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
             None
         }
+
+        // Holds only Core Animation sublayers (indicator thumb and refresh
+        // spinner), never subviews or tracking areas: resizing it must not
+        // trigger AppKit layout or window-wide tracking-area rebuilds.
+        #[unsafe(method(setNeedsLayout:))]
+        fn set_needs_layout(&self, flag: bool) {
+            if flag {
+                return;
+            }
+            // SAFETY: NSView's own setter, on the main thread.
+            unsafe { msg_send![super(self), setNeedsLayout: flag] }
+        }
+
+        #[unsafe(method(_setTrackingAreasDirty:))]
+        fn set_tracking_areas_dirty(&self, dirty: usize) {
+            if dirty != 0 {
+                return;
+            }
+            // SAFETY: NSView's own internal tracking-area dirty setter, on the
+            // main thread.
+            unsafe { msg_send![super(self), _setTrackingAreasDirty: dirty] }
+        }
     }
 );
+
+/// Whether `view` is a scroll view's layer-only indicator overlay (`Overlay`),
+/// which holds no subviews or tracking areas.
+pub(crate) fn is_overlay(view: &NSView) -> bool {
+    view.downcast_ref::<Overlay>().is_some()
+}
 
 define_class!(
     // SAFETY: CALayer asks nothing of its subclasses here, and there is
