@@ -338,7 +338,8 @@ impl<M: TextEngine> Core<M> {
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
         self.needs_layout = true;
 
-        self.remove_node(old_key);
+        let style = self.nodes.remove(old_key as usize).view_style;
+        self.release_view_style(style);
         self.slots.remove(old_id as usize);
         self.layout.remove(old_layout);
         self.components.owners.remove(&old_id);
@@ -1184,12 +1185,14 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    fn remove_node(&mut self, key: Key) -> Node {
-        let node = self.nodes.remove(key as usize);
-        if !node.view_style.transform.ops().is_empty() {
+    /// Drop the view style here so a view with the shared default
+    /// needs no separate check for a transform on release.
+    fn release_view_style(&mut self, style: Sparse<ViewStyle>) {
+        if let Some(style) = style.0
+            && !style.transform.ops().is_empty()
+        {
             self.overlay_state.transformed -= 1;
         }
-        node
     }
 
     pub(super) fn release(&mut self, id: NodeId) -> Result<(), ApplyError> {
@@ -1269,7 +1272,7 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_column(key);
         self.invalidate_parent_column(key);
         self.forget_child_order(key);
-        let node = self.remove_node(key);
+        let node = self.nodes.remove(key as usize);
         // Its children, orphaned below, keep what it kept.
         let kept_scheme = if self.taken_out_schemes.is_empty() {
             None
@@ -1385,6 +1388,7 @@ impl<M: TextEngine> Core<M> {
         if node.created {
             self.mount.push(MountItem::Delete { id });
         }
+        self.release_view_style(node.view_style);
         Ok(())
     }
 }

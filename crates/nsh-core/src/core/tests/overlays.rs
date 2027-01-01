@@ -2351,27 +2351,66 @@ fn an_open_overlay_follows_translations_added_changed_and_removed() {
 }
 
 #[test]
+fn an_open_overlay_follows_a_translation_bound_to_a_signal() {
+    use crate::{element::Root, overlay::OverlayAnchor, prelude::*};
+
+    #[component]
+    fn Trigger() -> impl IntoElement {
+        let moved = signal(false);
+        view()
+            .w(px(40.0))
+            .h(px(20.0))
+            .style_when(moved, |s| s.translate_x(px(8.0)))
+            .on_press(move || moved.update(|v| *v = !*v))
+    }
+
+    let mut c = core();
+    c.mount_root(&Root::of::<Trigger>());
+    let id = super::views::root_host(&c.commit().unwrap());
+    popup_below(&mut c, OverlayAnchor::Node(id));
+    for x in [8.0, 0.0] {
+        assert!(c.component_event(id, EventKind::Press, &EventPayload::None));
+        c.commit();
+        assert_eq!(shown_at(&c, 90).origin, point(px(x), px(20.0)));
+    }
+}
+
+#[test]
 fn an_overlay_counts_each_translation_at_its_own_zoom() {
     use crate::overlay::OverlayAnchor;
-    for zoom in [0.5, 1.0, 2.0] {
-        let c = beside_a_zoomed_anchor(zoom, OverlayAnchor::Content(4), |c| {
-            add(c, 4, Tag::View, 2, &at(20.0, 30.0, 48.0, 24.0));
+    for anchor in [
+        OverlayAnchor::Node(4),
+        OverlayAnchor::Content(4),
+        OverlayAnchor::Beside { node: 4, edges: 2 },
+    ] {
+        let mut c = beside_a_zoomed_anchor(1.0, anchor, |c| {
+            add(c, 6, Tag::View, 2, &at(20.0, 30.0, 48.0, 24.0));
+            add(c, 4, Tag::View, 6, &at(0.0, 0.0, 48.0, 24.0));
             apply(
                 c,
-                vec![class_op(2, "translate-x-2"), class_op(4, "translate-x-2")],
+                vec![
+                    class_op(2, "translate-x-2 translate-y-2"),
+                    class_op(6, "translate-x-2"),
+                    class_op(4, "translate-x-2"),
+                ],
             );
         });
-        // The scroll view moves 8 points. Its trigger moves 8 content points.
-        let anchor = c.overlay(c.key(8).unwrap()).unwrap().native_anchor.unwrap();
-        assert_eq!(
-            anchor.bounds,
-            rect(
-                38.0 + 28.0 * zoom,
-                50.0 + 30.0 * zoom,
-                48.0 * zoom,
-                24.0 * zoom
-            )
-        );
+        // The scroll view moves 8 points. The two views inside it each
+        // move 8 content points, even as its zoom changes under the popup.
+        for zoom in [1.0, 2.0, 0.5] {
+            c.set_zoom(2, zoom);
+            c.commit();
+            // Beside takes the vertical edges from the scroll view itself.
+            let (y, height) = match anchor {
+                OverlayAnchor::Beside { .. } => (68.0, 300.0),
+                _ => (58.0 + 30.0 * zoom, 24.0 * zoom),
+            };
+            let placed = c.overlay(c.key(8).unwrap()).unwrap().native_anchor.unwrap();
+            assert_eq!(
+                placed.bounds,
+                rect(38.0 + 36.0 * zoom, y, 48.0 * zoom, height)
+            );
+        }
     }
 }
 
@@ -2414,7 +2453,7 @@ fn an_overlay_combines_translations_with_a_sticky_shift() {
     apply(
         &mut c,
         vec![
-            class_op(8, "translate-x-2 translate-y-3"),
+            class_op(6, "translate-x-2 translate-y-3"),
             class_op(10, "translate-x-1 translate-y-4"),
         ],
     );
@@ -2792,12 +2831,15 @@ fn a_layout_that_leaves_a_stuck_anchor_in_place_tells_the_platform_no_other_anch
 #[test]
 fn what_was_around_an_anchor_is_forgotten_once_no_overlay_is_shown() {
     let mut c = sectioned_page();
+    apply(&mut c, vec![class_op(12, "translate-x-2")]);
     popup_below(&mut c, crate::overlay::OverlayAnchor::Node(8));
     let (parent, child, before) = (ROOT_ID, 90, None);
     apply(&mut c, vec![Op::Remove { parent, child }]);
     c.commit();
-    // A view that is not around the anchor goes.
+    // The last transformed view goes while the overlay is closed.
+    assert_eq!(c.overlay_state.transformed, 1);
     apply(&mut c, vec![Op::Release { id: 12 }]);
+    assert_eq!(c.overlay_state.transformed, 0);
     assert!(c.anchor_paths.borrow().is_empty());
     let insert = Op::Insert {
         parent,
@@ -3060,7 +3102,7 @@ fn an_open_overlay_keeps_no_stale_sticky_ancestors() {
                 let anchor = c.key(TRIGGER).unwrap();
                 let mut around = Vec::new();
                 c.anchor_path(anchor, |_, pin| around.extend(pin));
-                held += usize::from(c.pinned_shift(&around).is_some());
+                held += usize::from(c.pinned_shift(&around, None).is_some());
             }
         }
     }
@@ -3298,6 +3340,18 @@ fn an_open_overlay_stays_beside_a_sticky_list_row_while_it_sticks() {
 }
 
 #[test]
+fn a_translated_trigger_in_a_sticky_list_row_keeps_both_shifts() {
+    let (mut c, _, _) = list_with_sticky_rows(&[5, 15]);
+    let cell = cell_showing(&c, 2, 5);
+    add(&mut c, 80, Tag::View, cell, &at(0.0, 0.0, 60.0, 20.0));
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(80));
+    apply(&mut c, vec![class_op(80, "translate-x-2")]);
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 500.0), (8.0, 20.0));
+    apply(&mut c, vec![class_op(80, "rotate-45")]);
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 510.0), (0.0, 20.0));
+}
+
+#[test]
 fn an_open_overlay_follows_changes_to_its_lists_sticky_indices() {
     use StyleValue::Number;
 
@@ -3365,6 +3419,8 @@ fn an_overlay_follows_a_sticky_view_in_a_scroll_inside_a_mirrored_list() {
     c.commit();
     popup_below(&mut c, OverlayAnchor::Node(8));
     assert_eq!(popup_after_scroll(&mut c, 4, 90.0, 0.0), (30.0, 30.0));
+    apply(&mut c, vec![class_op(8, "translate-x-2")]);
+    assert_eq!(popup_after_scroll(&mut c, 4, 100.0, 0.0), (38.0, 30.0));
 }
 
 #[test]
@@ -3651,6 +3707,84 @@ fn bench_steps(name: &str, c: &mut Core<FakeEngine>, step: impl Fn(&mut Core<Fak
     let mut runs: Vec<_> = (0..25).map(|_| run(c)).collect();
     runs.sort_unstable();
     eprintln!("{name}: {:?} a step", runs[runs.len() / 2]);
+}
+
+/// Measure placement after a scroll or layout, and the cost of tracking
+/// transforms when there is no popup. Run with `--release -- --ignored
+/// --nocapture --test-threads=1`.
+#[test]
+#[ignore]
+fn bench_overlay_anchor_translations() {
+    use StyleValue::Number;
+
+    use crate::overlay::OverlayAnchor;
+
+    let scroll = |c: &mut Core<FakeEngine>, i: u32| {
+        c.set_scroll_offset(2, point(px(0.0), px(100.0 + (i % 40) as f32)), u32::MAX);
+        std::hint::black_box(c.commit());
+    };
+    let mut c = sectioned_page();
+    popup_below(&mut c, OverlayAnchor::Node(10));
+    bench_steps("sticky", &mut c, scroll);
+
+    let mut c = core();
+    bench_steps("insert and release", &mut c, |c, _| {
+        add(c, 2, Tag::View, ROOT_ID, &[]);
+        std::hint::black_box(c.commit());
+        apply(c, vec![Op::Release { id: 2 }]);
+        std::hint::black_box(c.commit());
+    });
+
+    for (case, depth, translated) in [
+        ("elsewhere", 1, 0),
+        ("one translation", 1, 1),
+        ("five translations", 20, 5),
+    ] {
+        let mut c = core();
+        add(
+            &mut c,
+            2,
+            Tag::Scroll,
+            ROOT_ID,
+            &[("height", Number(400.0))],
+        );
+        add(&mut c, 4, Tag::View, 2, &[("height", Number(200.0))]);
+        let mut parent = 2;
+        for i in 0..depth {
+            let id = 10 + i * 2;
+            add(&mut c, id, Tag::View, parent, &[]);
+            if i < translated {
+                apply(&mut c, vec![class_op(id, "translate-x-2")]);
+            }
+            parent = id;
+        }
+        add(
+            &mut c,
+            80,
+            Tag::View,
+            parent,
+            &[("height", Number(20.0)), ("width", Number(40.0))],
+        );
+        add(&mut c, 82, Tag::View, 2, &[("height", Number(2000.0))]);
+        add(&mut c, 96, Tag::View, ROOT_ID, &[]);
+        if translated == 0 {
+            apply(&mut c, vec![class_op(96, "translate-x-2")]);
+        }
+        popup_below(&mut c, OverlayAnchor::Node(80));
+        let first = popup_after_scroll(&mut c, 2, 0.0, 100.0);
+        let next = popup_after_scroll(&mut c, 2, 0.0, 101.0);
+        assert_eq!(next.1, first.1 - 1.0);
+        bench_steps(case, &mut c, scroll);
+        if depth == 20 {
+            bench_steps("five translations, layout", &mut c, |c, i| {
+                apply(
+                    c,
+                    vec![style_op(96, &[("height", Number(10.0 + (i % 2) as f32))])],
+                );
+                std::hint::black_box(c.commit());
+            });
+        }
+    }
 }
 
 /// What one step of a list's scroll costs with a popup open.

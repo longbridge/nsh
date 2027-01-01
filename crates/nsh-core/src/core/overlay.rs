@@ -3285,6 +3285,7 @@ impl<M: TextEngine> Core<M> {
         &self,
         state: &OverlayState,
         around: [NodeId; 2],
+        scales: [Option<f32>; 2],
         placement: Placement,
     ) -> Option<Point<Points>> {
         let mut held = state.anchor_held.0.take();
@@ -3295,12 +3296,12 @@ impl<M: TextEngine> Core<M> {
         }
         let mut held = held?;
         let (n, e) = held.pins();
-        let n = self.pinned_shift(n).unwrap_or_default();
+        let n = self.pinned_shift(n, scales[0]).unwrap_or_default();
         let shift = if around[1] == NO_ID {
             n
         } else {
             // Between two views, as the anchor's bounds take a side from each.
-            let e = self.pinned_shift(e).unwrap_or_default();
+            let e = self.pinned_shift(e, scales[1]).unwrap_or_default();
             if placement.is_horizontal() {
                 point(e.x, n.y)
             } else {
@@ -3429,6 +3430,9 @@ impl<M: TextEngine> Core<M> {
             .then(|| state.native_anchor.map(|anchor| anchor.bounds))
             .flatten();
         let mut around = [NO_ID; 2];
+        // The anchor and its pins share the scale we already need for
+        // its bounds, up to the first scroll view around it.
+        let mut scales = [None; 2];
         let mut anchor = match resolved_anchor {
             OverlayAnchor::None => None,
             // In a terminal the pointer is on a Cell, not a point: the
@@ -3449,7 +3453,7 @@ impl<M: TextEngine> Core<M> {
             OverlayAnchor::Bounds(bounds) => Some(bounds),
             OverlayAnchor::Node(id) => {
                 around[0] = id;
-                self.shown_bounds(id)
+                self.shown_bounds(id, &mut scales[0])
             }
             OverlayAnchor::Content(id) => {
                 // The holder measures the slot, but the element taking
@@ -3459,7 +3463,9 @@ impl<M: TextEngine> Core<M> {
             }
             OverlayAnchor::Beside { node, edges } => {
                 around[0] = node;
-                match (self.shown_bounds(node), self.shown_bounds(edges)) {
+                let n = self.shown_bounds(node, &mut scales[0]);
+                let e = self.shown_bounds(edges, &mut scales[1]);
+                match (n, e) {
                     (Some(n), Some(e)) => {
                         around[1] = edges;
                         Some(if config.placement.is_horizontal() {
@@ -3479,8 +3485,12 @@ impl<M: TextEngine> Core<M> {
             && around[0] != NO_ID
             && let Some(bounds) = &mut anchor
         {
-            let last = state.anchor_held.with(|held| held.map(|held| held.shift));
-            let shift = match last.filter(|_| during_layout && state.placed.is_some()) {
+            let last = if during_layout && state.placed.is_some() {
+                state.anchor_held.with(|held| held.map(|held| held.shift))
+            } else {
+                None
+            };
+            let shift = match last {
                 // The sticky ranges of this layout come after it, and it is
                 // placed against them then ([`Self::place_overlays`]). Until
                 // then one whose anchor is held stays where it is, unless
@@ -3503,7 +3513,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     last
                 }
-                None => self.anchor_shift(state, around, config.placement),
+                None => self.anchor_shift(state, around, scales, config.placement),
             };
             if let Some(shift) = shift {
                 bounds.origin += shift;
@@ -3554,10 +3564,7 @@ impl<M: TextEngine> Core<M> {
             rtl: self.nodes[key as usize].rtl,
         };
         let mut keeps_place = false;
-        if !closing
-            && self.overlay_bounds.is_empty()
-            && let Some(state) = self.overlay(key)
-        {
+        if !closing && self.overlay_bounds.is_empty() {
             let same_anchor = (state.native_anchor)
                 .is_some_and(|at| at.bounds == anchor && at.node == anchor_node);
             if same_anchor

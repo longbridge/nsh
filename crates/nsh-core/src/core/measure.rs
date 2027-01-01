@@ -346,6 +346,10 @@ pub(super) struct Pin {
     pub(super) key: Key,
     cell: NodeId,
     view: Key,
+    transformed: bool,
+    /// A scroll view between the previous pin (or anchor) and this one
+    /// may change the scale, even if it is at 1 when we walk the path.
+    crosses_scroll: bool,
 }
 
 impl std::ops::Deref for Nodes {
@@ -1322,34 +1326,44 @@ impl<M: TextEngine> Core<M> {
     /// The box view `id` takes up in its root view: from where
     /// [`Self::measure`] places it, as large as the zoom of the scroll
     /// views around it shows it (`Measurement::frame` keeps the size it is
-    /// laid out at). What is placed against the view goes by this.
-    pub(super) fn shown_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        self.shown(self.key(id).ok()?).map(|(bounds, _)| bounds)
+    /// laid out at). Keep that zoom for the pins around the anchor.
+    pub(super) fn shown_bounds(
+        &self,
+        id: NodeId,
+        scale: &mut Option<f32>,
+    ) -> Option<Bounds<Points>> {
+        let (bounds, zoom) = self.shown(self.key(id).ok()?)?;
+        *scale = Some(zoom);
+        Some(bounds)
     }
 
     /// Calls `f` with `key` and the views around it up to its root view, and
     /// the [`Pin`] of one with a transform or that a scroll view may hold.
     pub(super) fn anchor_path(&self, mut key: Key, mut f: impl FnMut(Key, Option<Pin>)) {
+        let anchor = key;
+        let mut crosses_scroll = false;
         loop {
             let node = &self.nodes[key as usize];
             let last = node.parent == NO_KEY || node.is_overlay() || self.own_root_view(key);
-            let row = node.kind == Kind::Cell;
-            let sticky = || (node.rare.as_ref()).is_some_and(|rare| rare.sticky.is_some());
-            let pin = if !last && (row || sticky()) {
-                let view = (self.pin_range(key))
+            // The scroll view's own transform is outside its zoom.
+            crosses_scroll |= key != anchor && node.scroll.is_some();
+            let row = !last && node.kind == Kind::Cell;
+            let sticky =
+                !last && !row && node.rare.as_ref().is_some_and(|rare| rare.sticky.is_some());
+            let view = if sticky || row {
+                (self.pin_range(key))
                     .and_then(|(view, ..)| self.key(view.id).ok())
-                    .unwrap_or(NO_KEY);
-                let cell = node.id;
-                (!row || view != NO_KEY).then_some(Pin { key, cell, view })
+                    .unwrap_or(NO_KEY)
             } else {
-                None
+                NO_KEY
             };
-            let pin = pin.or_else(|| {
-                (!node.view_style.transform.ops().is_empty()).then_some(Pin {
-                    key,
-                    cell: node.id,
-                    view: NO_KEY,
-                })
+            let transformed = !node.view_style.transform.ops().is_empty();
+            let pin = (transformed || sticky || view != NO_KEY).then(|| Pin {
+                key,
+                cell: node.id,
+                view,
+                transformed,
+                crosses_scroll: std::mem::take(&mut crosses_scroll),
             });
             f(key, pin);
             if last {
@@ -1395,31 +1409,43 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// How far the views on the anchor path move it in its root view.
+    /// Start with the anchor's scale when measured directly. A content
+    /// anchor can be measured by a different view, so start it without one.
     /// If a transform is not a known translation, keep only sticky shifts.
     #[inline]
-    pub(super) fn pinned_shift(&self, may_stick: &[Pin]) -> Option<Point<Points>> {
+    pub(super) fn pinned_shift(
+        &self,
+        may_stick: &[Pin],
+        mut scale: Option<f32>,
+    ) -> Option<Point<Points>> {
         if may_stick.is_empty() {
             return None;
         }
         let mut shift = Point::<Points>::default();
         let mut translation = Some(Point::<Points>::default());
         for pin in may_stick {
-            let node = &self.nodes[pin.key as usize];
-            if !node.view_style.transform.ops().is_empty()
+            if pin.crosses_scroll {
+                scale = None;
+            }
+            let mut scale_for_pin =
+                || *scale.get_or_insert_with(|| self.page_origin(pin.key).scale);
+            if pin.transformed
                 && let Some(by) = translation
             {
+                let node = &self.nodes[pin.key as usize];
                 translation = self.translation_of(node).map(|(x, y)| {
-                    let scale = self.page_origin(pin.key).scale;
+                    let scale = scale_for_pin();
                     by + point(Points(x * scale), Points(y * scale))
                 });
             }
-            if let Some(view) = self.nodes.get(pin.view as usize)
+            if pin.view != NO_KEY
+                && let Some(view) = self.nodes.get(pin.view as usize)
                 && let Some(scroll) = view.scroll.as_deref()
                 && let Some(range) = scroll.page_sticky.iter().find(|r| r.cell == pin.cell)
                 && let Some((x, y)) = self.range_shift(view, scroll, range)
                 && (x, y) != (0.0, 0.0)
             {
-                let scale = self.page_origin(pin.key).scale;
+                let scale = scale_for_pin();
                 shift.x += Points(x * scale);
                 shift.y += Points(y * scale);
             }
