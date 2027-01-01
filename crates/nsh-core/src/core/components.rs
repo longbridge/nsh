@@ -6405,6 +6405,9 @@ impl<M: TextEngine> Core<M> {
                         after_kept = at + 1;
                         old[at].take()
                     }) {
+                        Some(e) if e.part == Part::Slot && self.slot_left(&e) => {
+                            out.push(self.empty_slot_row(e));
+                        }
                         Some(e) => out.push(e),
                         None => {
                             #[cfg(test)]
@@ -6520,7 +6523,10 @@ impl<M: TextEngine> Core<M> {
                 {
                     old[j] = None;
                 }
-                out.push(Expanded::js(0, Part::Filled(name)));
+                let mut e = Expanded::js(0, Part::Filled(name));
+                // (A row that is the slot, as with `JsChild` below.)
+                e.key = el.key;
+                out.push(e);
             }
             ElKind::Fill(name) => {
                 // Content of the nested component `parent`, as its children
@@ -7744,7 +7750,8 @@ impl<M: TextEngine> Core<M> {
         Expanded {
             id: node,
             tag: Tag::View,
-            key: None,
+            // (A row that is the slot, as with `JsChild`.)
+            key: el.key,
             text: None,
             attrs: el.attrs,
             style: self.components.kept_style(el.style),
@@ -7776,6 +7783,25 @@ impl<M: TextEngine> Core<M> {
             crate::element::host::set_in(&mut el.attrs.props, prop);
         }
         tooltip.into_iter().collect()
+    }
+
+    /// Whether the node of `e`, a `Part::Slot`, is no longer where `e` put it:
+    /// JS took it out, or a newer element placed it.
+    fn slot_left(&self, e: &Expanded) -> bool {
+        e.filled_placement != 0
+            && self.components.slot_placements.get(&e.id).copied() != Some(e.filled_placement)
+    }
+
+    /// What is left of `e`, a row that stays and was a slot whose node has
+    /// left it ([`Self::slot_left`]): its key, and a slot nothing fills.
+    #[cold]
+    #[inline(never)]
+    fn empty_slot_row(&mut self, mut e: Expanded) -> Expanded {
+        let mut row = Expanded::js(0, Part::Filled(""));
+        row.key = e.key.take();
+        // (The node is not its own to take away: only the tooltip it gave.)
+        self.release_expanded(e);
+        row
     }
 
     /// Stamps the placement version of a `Part::Slot` node: a placeholder
@@ -8866,9 +8892,7 @@ impl<M: TextEngine> Core<M> {
                 // it is where that put it, not this one's to take away
                 // (the order two sibling regions of one commit run in is
                 // not the order of the rows they render).
-                let stale = e.filled_placement != 0
-                    && self.components.slot_placements.get(&e.id).copied()
-                        != Some(e.filled_placement);
+                let stale = self.slot_left(&e);
                 if !stale {
                     let outer = self.outer_holder(e.id);
                     self.components.slot_placements.remove(&e.id);

@@ -1901,3 +1901,187 @@ fn lazy_children_one_by_one_go_as_their_region_closes() {
     let _ = c.commit();
     assert_eq!(within(&c, 2), ["kid-6"]);
 }
+
+/// How the row of [`RowsAroundSlot`] with key 0 places the slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlacedAs {
+    /// The slot's own element, with nothing set on it.
+    Plain,
+    /// With a style.
+    Styled,
+    /// In a region of the row's own.
+    When,
+    /// By [`crate::element::Prop::place`], which makes a region.
+    Place,
+}
+
+thread_local! {
+    /// How the slot is placed, and whether in another component's content.
+    static PLACED_AS: Cell<(PlacedAs, bool)> = const { Cell::new((PlacedAs::Plain, false)) };
+}
+
+/// Rows by [`KIDS`], none at first: the one with key 0 is the slot, as
+/// [`PLACED_AS`] says, the one with key 20 is [`pages`], and the others are a
+/// view of their own.
+#[component]
+fn RowsAroundSlot(props: LabeledProps) -> impl IntoElement {
+    let (placed_as, in_shell) = PLACED_AS.with(Cell::get);
+    let rows = signal(Vec::<u32>::new());
+    KIDS.with(|s| s.set(Some(rows)));
+    let label = props.label;
+    let slot = move || label.get_untracked().expect("a slot").element();
+    let rows = each(
+        rows,
+        |&i| i,
+        move |i, _| match (i.get_untracked(), placed_as) {
+            (0, PlacedAs::Plain) => slot().into_element(),
+            (0, PlacedAs::Styled) => slot().p_2().into_element(),
+            (0, PlacedAs::When) => when(|| true, slot).into_element(),
+            (0, PlacedAs::Place) => label.place(|s| s),
+            (20, _) => pages(0),
+            (i, _) => view().test_id(&format!("row-{i}")).into_element(),
+        },
+    );
+    let tail = view().test_id("tail");
+    if in_shell {
+        shell().child(rows).child(tail).into_element()
+    } else {
+        view().child(rows).child(tail).into_element()
+    }
+}
+
+/// Fills the slot of a [`RowsAroundSlot`] with pages.
+#[component]
+fn FillsRowsAroundSlot(_props: GroupProps) -> impl IntoElement {
+    view().child(RowsAroundSlot::element(LabeledProps::default()).fill("label", pages(1)))
+}
+
+/// A [`RowsAroundSlot`], whose slot JS fills (holder 4, with `page-0` in it)
+/// or Rust.
+fn mount_rows_around_slot(by_js: bool, placed_as: PlacedAs, in_shell: bool) -> Core<FakeEngine> {
+    PLACED_AS.with(|s| s.set((placed_as, in_shell)));
+    if !by_js {
+        return mount_js::<FillsRowsAroundSlot>(&[]);
+    }
+    let mut c = mount_js::<RowsAroundSlot>(&[]);
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let set = |id, prop| Op::SetProp { id, prop };
+    let ops = vec![
+        create(4),
+        set(4, crate::Prop::ComponentSlot("label".into())),
+        create(6),
+        set(6, crate::Prop::TestId(Some("page-0".into()))),
+        insert(4, 6),
+        insert(2, 4),
+    ];
+    apply(&mut c, ops);
+    let _ = c.commit();
+    c
+}
+
+/// What a [`RowsAroundSlot`] shows, and how many rows that stayed it lost.
+fn around_slot(c: &Core<FakeEngine>) -> (String, usize) {
+    let mut ids = within(c, 2);
+    ids.retain(|id| id != "row");
+    (ids.join(" "), c.components.kept_rows_gone.take())
+}
+
+/// What it should show with `rows` and `count` pages in the slot.
+fn expected_around_slot(rows: &[u32], count: u32) -> String {
+    let mut ids = Vec::new();
+    for &i in rows {
+        match i {
+            0 => ids.extend((0..count).map(|i| format!("page-{i}"))),
+            _ => ids.push(format!("row-{i}")),
+        }
+    }
+    ids.push("tail".into());
+    ids.join(" ")
+}
+
+/// The row of an `each` that is a slot itself keeps what fills the slot, and
+/// its place, as rows come, go and move around it.
+#[test]
+fn a_slot_stays_in_a_row_that_stays() {
+    let mut wrong = Vec::new();
+    for (by_js, placed_as, in_shell) in [
+        (false, PlacedAs::Plain, false),
+        (false, PlacedAs::Plain, true),
+        (false, PlacedAs::Styled, false),
+        (false, PlacedAs::Styled, true),
+        (true, PlacedAs::Plain, false),
+        (true, PlacedAs::Styled, false),
+        (true, PlacedAs::When, false),
+        (true, PlacedAs::Place, false),
+    ] {
+        let mut c = mount_rows_around_slot(by_js, placed_as, in_shell);
+        let mut check = |c: &Core<FakeEngine>, step: &str, expected: String| {
+            let (got, gone) = around_slot(c);
+            if got != expected || gone != 0 {
+                wrong.push(format!(
+                    "by_js {by_js}, {placed_as:?}, in_shell {in_shell}: {step}, {gone} kept rows \
+                     gone\n  got      {got}\n  expected {expected}"
+                ));
+            }
+        };
+        let steps: [&[u32]; 10] = [
+            &[0],
+            &[0, 1],
+            &[2, 0, 1],
+            &[3, 2, 0, 1, 5],
+            &[0, 3, 2, 1, 5],
+            &[1, 5, 3, 0],
+            &[7, 0],
+            &[0],
+            &[8, 9, 0, 10],
+            &[10, 0, 8],
+        ];
+        for (step, rows) in steps.into_iter().enumerate() {
+            write(&mut c, || set_kids(rows));
+            // What fills it grows and shrinks in its place.
+            let count = if by_js { 1 } else { [1, 3, 0, 2][step % 4] };
+            if !by_js {
+                write(&mut c, || set_pages(count));
+            }
+            check(&c, &format!("{rows:?}"), expected_around_slot(rows, count));
+        }
+        // (A region in the row that has the slot is not told that it left.)
+        if by_js && matches!(placed_as, PlacedAs::Plain | PlacedAs::Styled) {
+            // Taken out by JS, the slot's node is not put back by the row it
+            // was in, and nothing goes before it.
+            write(&mut c, || set_kids(&[11, 20, 0, 12]));
+            apply(&mut c, vec![js_removes(4)]);
+            let _ = c.commit();
+            check(&c, "taken out", "row-11 row-12 tail".into());
+            write(&mut c, || set_kids(&[13, 11, 20, 0, 12]));
+            check(&c, "rows after", "row-13 row-11 row-12 tail".into());
+            write(&mut c, || set_pages(2));
+            let pages = "row-13 row-11 page-0 page-1 row-12 tail";
+            check(&c, "pages after", pages.into());
+            // Put back, it shows in a row made since, and goes with that one.
+            let back = Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            };
+            apply(&mut c, vec![back]);
+            let _ = c.commit();
+            write(&mut c, || set_kids(&[12]));
+            write(&mut c, || set_kids(&[12, 0]));
+            check(&c, "put back", "row-12 page-0 tail".into());
+            write(&mut c, || set_kids(&[12]));
+            check(&c, "gone", "row-12 tail".into());
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
