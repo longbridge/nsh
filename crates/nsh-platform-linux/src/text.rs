@@ -170,6 +170,18 @@ pub(crate) fn font_description(
 
 thread_local! {
     static UI_FAMILY: OnceCell<Arc<str>> = const { OnceCell::new() };
+    /// The selectable texts with a selection (`Selection::watch_outside`).
+    static SELECTING: RefCell<Vec<glib::WeakRef<NshView>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether a selectable text in the window `root` has a selection.
+pub(crate) fn selects_in(root: Option<&gtk::Root>) -> bool {
+    SELECTING.with_borrow(|texts| {
+        texts
+            .iter()
+            .filter_map(glib::WeakRef::upgrade)
+            .any(|text| text.root().as_ref() == root)
+    })
 }
 
 /// [`font_description`] on the main thread, with the desktop's UI family.
@@ -3973,6 +3985,12 @@ impl Selection {
             window.remove_controller(&controller);
             window.disconnect(handler);
         }
+        SELECTING.with_borrow_mut(|texts| {
+            texts.retain(|text| text.upgrade().is_some_and(|text| text != *view));
+            if on {
+                texts.push(view.downgrade());
+            }
+        });
         if !on {
             return;
         }
