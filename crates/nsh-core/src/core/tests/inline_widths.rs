@@ -963,7 +963,30 @@ fn a_share_of_a_text_changes_with_the_room_of_it() {
     // The window, the text's style, the view's, and its label.
     type Step = (f32, &'static str, &'static str, &'static str);
     let long = LABELS[4];
-    let sequences: [&[Step]; 7] = [
+    let label = "hello world and more";
+    let sequences: [&[Step]; 12] = [
+        &[
+            (160.0, "", "w-1/2", "world"),
+            (160.0, "max-w-[60px] px-1", "w-1/2", label),
+        ],
+        &[
+            (100.0, "max-w-[60px] px-1", "w-[150%]", label),
+            (100.0, "max-w-1/2", "max-w-1/2 py-1", label),
+        ],
+        &[
+            (160.0, "max-w-[60px]", "w-1/2", label),
+            (160.0, "", "max-w-1/2", label),
+        ],
+        &[
+            (160.0, "max-w-[60px]", "w-1/2", label),
+            (160.0, "max-w-[60px]", "max-w-1/2", label),
+            (160.0, "", "max-w-1/2", label),
+        ],
+        &[
+            (180.0, "max-w-1/3", "w-1/2", long),
+            (180.0, "max-w-1/3", "w-1/2 py-1", long),
+            (240.0, "max-w-1/3", "w-1/2 py-1", long),
+        ],
         &[
             (100.0, "max-w-full", "", long),
             (100.0, "max-w-full", "w-full", long),
@@ -1032,6 +1055,22 @@ fn a_share_of_a_text_changes_with_the_room_of_it() {
             }
         }
     }
+}
+
+/// A text that was as wide as its box, and then is as wide as its view.
+#[test]
+fn a_share_of_a_text_that_stops_filling_its_box() {
+    let mounted = |around, view| paragraph_in(160.0, LongestLine, around, "", "", view, "hi");
+    let (mut c, mut sent) = mounted("", "w-1/2");
+    let ops = vec![class_op(1000, "items-start"), class_op(VIEW, "max-w-1/2")];
+    apply(&mut c, ops);
+    while let Some(next) = c.commit() {
+        sent.items.extend(next.items);
+    }
+    assert_eq!(
+        frames(&sent),
+        frames(&mounted("items-start", "max-w-1/2").1)
+    );
 }
 
 /// The view that stays of two that shared a text takes its share of that alone.

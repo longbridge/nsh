@@ -1178,7 +1178,10 @@ impl<M: TextEngine> Core<M> {
                             laid.insert(none).cut_from
                         });
                         if width.is_some_and(|w| {
-                            settles && w < had && w < cut_from && self.own_limit(l) == w
+                            settles
+                                && w < had
+                                && w < cut_from
+                                && self.is_limit(self.own_limit(l), w)
                         }) {
                             // The text's maximum cut it, and does: it is as wide.
                             settles_as = Cut::Told;
@@ -1413,10 +1416,10 @@ impl<M: TextEngine> Core<M> {
         let limit = self.own_limit(text);
         if view > width {
             // Its maximum cut it.
-            return limit == width;
+            return self.is_limit(limit, width);
         }
         if self.is_one_view(text) {
-            return width <= limit;
+            return width == view && width <= limit;
         }
         if view < width
             && let Some(parent) = self.layout.parent(text)
@@ -1425,6 +1428,12 @@ impl<M: TextEngine> Core<M> {
             return width <= self.room_in_parent(text, parent).min(limit);
         }
         self.width_around(text, view) == Some(width)
+    }
+
+    /// Whether `width`, what a text's views were laid out in, is the most that
+    /// the text may be, which is `limit`: to the pixel, as its box ends on one.
+    fn is_limit(&self, limit: f32, width: f32) -> bool {
+        (limit - width).abs() * self.measure_cache.pixel_ratio() < 1.0
     }
 
     /// Whether text `layout` is a view and nothing else.
@@ -1555,7 +1564,7 @@ impl<M: TextEngine> Core<M> {
                 return true;
             }
             if !fit {
-                self.find_cut(key, l);
+                self.find_cut(key, l, true);
             }
             return false;
         }
@@ -1573,7 +1582,7 @@ impl<M: TextEngine> Core<M> {
                 } else {
                     // Cut by the limit they were laid out in, not by the text,
                     // which is as wide as their longest lines.
-                    self.find_cut(key, l);
+                    self.find_cut(key, l, false);
                     self.text_cx(l).attachment_width = self.attachment_room(l, last, width);
                 }
                 return false;
@@ -1603,6 +1612,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         let (mut fit, mut shares, mut need) = (true, false, 0.0f32);
+        let mut share = false;
         let (mut resized, mut moved) = (false, false);
         // Most texts with views have one: looked up once for that.
         let attached = &self.nodes[key as usize].rare().attached;
@@ -1617,7 +1627,7 @@ impl<M: TextEngine> Core<M> {
             };
             if self.layout.fills(layout, width) {
                 // As it was laid out in no width, or in this one.
-                (shares, need) = (true, f32::INFINITY);
+                (shares, share, need) = (true, true, f32::INFINITY);
                 cut_from = if i == 1 { cut_from } else { f32::NAN };
                 fit &= !is_cut(cut_from, width);
                 if self.nodes[a as usize].created && self.layout.stale(layout) {
@@ -1638,6 +1648,7 @@ impl<M: TextEngine> Core<M> {
             fit &= !is_cut(laid.natural_width, now.1.width)
                 && !(laid.takes_share && is_cut(cut_from, width));
             shares |= laid.shares;
+            share = laid.takes_share;
             need = need.max(laid.needs);
             let size = |(at, size): (_, _), ratio| rounded_size(at, size, ratio);
             if laid.margins_changed
@@ -1671,7 +1682,7 @@ impl<M: TextEngine> Core<M> {
             cx.cut = Cut::Around;
             cx.attachments_need = need;
             if !fit {
-                self.find_cut(key, l);
+                self.find_cut(key, l, share && count == 1);
             }
         }
         resized = resized || moved && self.baselines_moved(key, l);
@@ -1704,7 +1715,7 @@ impl<M: TextEngine> Core<M> {
     /// Finds what cuts the attachments of text `layout`, which do not fit in it
     /// ([`TextContext::cut`]).
     #[inline(never)]
-    fn find_cut(&mut self, key: Key, layout: LayoutId) {
+    fn find_cut(&mut self, key: Key, layout: LayoutId, one_share: bool) {
         let tree = &self.layout;
         let style = tree.style(layout);
         let max = style.max_size.width;
@@ -1721,6 +1732,7 @@ impl<M: TextEngine> Core<M> {
             let limit = self.content_limit(layout);
             let cx = self.text_cx(layout);
             (cx.cut, cx.attachments_need) = (Cut::Own, limit);
+            cx.cut_share = one_share;
         } else {
             self.text_cx(layout).cut = Cut::Around;
         }
@@ -1858,7 +1870,7 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.text_cx(l).attachments_fit = !squeezed;
             if squeezed {
-                self.find_cut(key, l);
+                self.find_cut(key, l, false);
             }
         }
         resized
@@ -1888,7 +1900,7 @@ impl<M: TextEngine> Core<M> {
         (cx.cut, cx.attachments_fit) = (Cut::Told, false);
         (cx.attachment_width, cx.attachment_cut_from) = (width, cut_from);
         if placed(self) == before {
-            self.find_cut(key, l);
+            self.find_cut(key, l, true);
             return Some(false);
         }
         self.text_cx(l).attached_width = f32::NAN;
@@ -1923,16 +1935,20 @@ impl<M: TextEngine> Core<M> {
             // text not with it yet, or it came out as it was.
             cut @ (Cut::Settles | Cut::Told) => {
                 let width = cx.attachment_width;
-                let cut_from = cx.attachment_cut_from;
-                if !is_cut(cut_from, width) || limit == width || limit.is_infinite() {
+                if !is_cut(cx.attachment_cut_from, width) || self.is_limit(limit, width) {
                     return;
                 }
-                self.find_cut(key, layout);
-                cx = self.text_cx(layout);
-                if cx.cut != Cut::Own {
-                    cx.cut = cut;
-                    return;
+                if limit.is_finite() {
+                    self.find_cut(key, layout, true);
+                    cx = self.text_cx(layout);
+                    if cx.cut != Cut::Own {
+                        cx.cut = cut;
+                        return;
+                    }
+                } else {
+                    cx = self.text_cx(layout);
                 }
+                cx.cut = Cut::Widens;
                 width
             }
             Cut::Own | Cut::Widens => std::mem::replace(&mut cx.attachments_need, limit),
@@ -1942,7 +1958,7 @@ impl<M: TextEngine> Core<M> {
         // was: but for a view that takes a share of it, which takes less of less.
         let more = limit > had;
         if cx.cut == Cut::Widens
-            || more == (limit > cx.attachment_width) && (more || self.takes_less(key, layout, had))
+            || more == (limit > cx.attachment_width) && (more || self.takes_less(layout, had))
         {
             let cx = self.text_cx(layout);
             (cx.cut, cx.attachments_need) = (Cut::Widens, limit);
@@ -1952,17 +1968,14 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Whether the one view of text block `key` takes a share of the most that the
+    /// Whether the one view of text `layout` takes a share of the most that the
     /// text may be, which was `had` and got less, and the text has room for it still:
     /// one that has not gets another width, and it is fitted to that.
     #[inline(never)]
-    fn takes_less(&mut self, key: Key, layout: LayoutId, had: f32) -> bool {
+    fn takes_less(&mut self, layout: LayoutId, had: f32) -> bool {
         let cx = self.text_cx(layout);
         let limit = cx.attachments_need;
-        limit < had
-            && limit < cx.attachment_width
-            && cx.attached_width <= limit
-            && self.only_share(key)
+        limit < had && limit < cx.attachment_width && cx.attached_width <= limit && cx.cut_share
     }
 
     /// The width to lay out the attachments of text `layout` in from now on,

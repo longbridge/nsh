@@ -1880,6 +1880,9 @@ struct TextContext<P> {
     /// be with more room: one that is not later may be cut by a width that came
     /// from them ([`Core::update_attachments`]).
     attachments_fit: bool,
+    /// Where its own limit cuts them ([`Cut::Own`]): it has one, which takes a
+    /// share of its width.
+    cut_share: bool,
     /// The width from which on its attachments are as they are laid out now
     /// ([`LaidOut::needs`]): they need not be fitted to one that is no less.
     /// Where something of its own cuts them ([`Self::cut`]) the width its style
@@ -2065,6 +2068,7 @@ impl<P> TextContext<P> {
             attachment_width: f32::NAN,
             attached_width: f32::NAN,
             attachments_fit: false,
+            cut_share: false,
             attachments_need: f32::INFINITY,
             attachment_cut_from: f32::NAN,
             cut: Cut::Around,
@@ -2101,6 +2105,7 @@ impl<P> TextContext<P> {
             attachment_width: self.attachment_width,
             attached_width: self.attached_width,
             attachments_fit: self.attachments_fit,
+            cut_share: self.cut_share,
             attachments_need: if self.cut == Cut::Around {
                 self.attachments_need
             } else {
