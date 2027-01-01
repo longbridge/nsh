@@ -58,7 +58,7 @@ fn reexported_names(line: &str) -> Option<impl Iterator<Item = String> + '_> {
 }
 
 /// The name a top-level `export` statement starting `line` declares.
-fn declared_name(line: &str) -> Option<String> {
+pub(crate) fn declared_name(line: &str) -> Option<String> {
     let mut rest = line.strip_prefix("export ")?;
     for word in ["declare ", "default ", "abstract ", "async "] {
         rest = rest.strip_prefix(word).unwrap_or(rest);

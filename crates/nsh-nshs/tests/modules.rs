@@ -129,3 +129,56 @@ mount(() => <Text>{`${Table.columns(rows)}|${Table.columns(live)} ${runs}|${Tabl
         ]
     );
 }
+
+/// The ref's methods of [`Input`].
+pub struct InputApi {
+    field: ElementRef,
+}
+
+#[methods]
+impl InputApi {
+    /// Takes the keyboard focus.
+    pub fn focus(&self) {
+        self.field.focus();
+    }
+}
+
+/// The props of [`Input`] and [`Body`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct OwnProps {
+    /// What it shows.
+    pub children: Prop<Children>,
+}
+
+/// A component whose ref's type is named like the runtime's (`InputRef`).
+#[component(methods = InputApi)]
+pub fn Input(props: OwnProps, cx: Scope<NoEvent>) -> impl IntoElement {
+    let field = element_ref();
+    cx.methods(InputApi {
+        field: field.clone(),
+    });
+    div().element_ref(&field).child(props.children)
+}
+
+/// A component named like a type of the web's.
+#[component]
+pub fn Body(props: OwnProps, _cx: Scope<NoEvent>) -> impl IntoElement {
+    div().child(props.children)
+}
+
+/// A set may name its components as nsh and the web name types of theirs.
+#[test]
+fn a_sets_names_are_its_own() {
+    let source = r#"
+import { mount, Text } from "nsh";
+import { Body, Input, type InputRef } from "test/names";
+let field: InputRef | undefined;
+mount(() => <Body><Input ref={(r: InputRef) => { field = r; }}><Text>{"in both"}</Text></Input></Body>);
+field?.focus();
+"#;
+    let mut ui = Registry::ui_set("test/names");
+    ui.register::<Input>().register::<Body>();
+    let app = nsh_nshs::App::start_with("Names.tsx", source, &[ui], &Environment::default());
+    let mut app = app.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(texts(&take(&mut app)), ["in both"]);
+}
