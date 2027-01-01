@@ -273,35 +273,90 @@ struct PageOrigin {
     in_tree: bool,
 }
 
-/// Parent origins used during one scan of destinations or scroll views.
-/// Keep the storage for the drag, but measure again on every scan.
+/// Origins shared by the destinations and scroll views of one drag.
+/// A wrapper with a single child is on just one path. Remember branch
+/// points, scroll views that clip and the parents needed again by the
+/// hit test after scrolling.
 #[derive(Default)]
 pub(super) struct DragOrigins {
-    /// The page epoch in this private table identifies the scan. A
-    /// scroll invalidates every entry without clearing the whole table.
-    scan: u64,
-    parents: Vec<DragOrigin>,
-    walk: Vec<Key>,
+    at: (u64, u64),
+    parents: rustc_hash::FxHashMap<Key, DragOrigin>,
+    /// Most drags share just a few ancestors. Index them directly, spilling
+    /// collisions into `parents` so interleaved branches stay cheap too.
+    recent: [Option<(Key, DragOrigin)>; 8],
+    walk: Vec<DragStep>,
+    /// A pointer away from every scroll edge stays so until it or a
+    /// view moves.
+    pub(super) no_edge_at: Option<Point<Points>>,
 }
 
 impl DragOrigins {
-    pub(super) fn begin(&mut self) {
-        self.scan += 1;
+    pub(super) fn begin(&mut self, at: (u64, u64)) {
+        if self.at != at {
+            self.at = at;
+            self.parents.clear();
+            self.recent.fill(None);
+            self.no_edge_at = None;
+        }
+    }
+
+    #[inline]
+    fn recent(&self, key: Key) -> Option<DragOrigin> {
+        if let Some((last, origin)) = self.recent[key as usize % self.recent.len()]
+            && key == last
+        {
+            return Some(origin);
+        }
+        None
     }
 
     #[inline]
     fn get(&self, key: Key) -> Option<DragOrigin> {
-        let origin = self.parents.get(key as usize)?;
-        (origin.page.epoch == self.scan).then_some(*origin)
+        self.recent(key).or_else(|| self.parents.get(&key).copied())
     }
+
+    #[inline]
+    fn remember(&mut self, key: Key, origin: DragOrigin) {
+        let slot = key as usize % self.recent.len();
+        if let Some((last, previous)) = self.recent[slot].replace((key, origin)) {
+            self.parents.insert(last, previous);
+        }
+    }
+}
+
+/// Keep just the offset of a plain wrapper, so going back down needs no
+/// second lookup of the view. Apply them in tree order even under zoom.
+enum DragStep {
+    Offset((f32, f32)),
+    View { key: Key, shared: bool },
 }
 
 /// Keep the unshifted origin too: an unknown transform anywhere on the
 /// path leaves the whole hit box at its layout position.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct DragOrigin {
-    page: PageOrigin,
+    offset: (f32, f32),
+    scale: f32,
+    in_tree: bool,
     shift: Option<(f32, f32)>,
+}
+
+impl DragOrigin {
+    fn page(self) -> PageOrigin {
+        PageOrigin {
+            epoch: 0,
+            offset: self.offset,
+            scale: self.scale,
+            in_tree: self.in_tree,
+        }
+    }
+
+    #[inline]
+    fn moved(mut self, (x, y): (f32, f32)) -> Self {
+        self.offset.0 += self.scale * x;
+        self.offset.1 += self.scale * y;
+        self
+    }
 }
 
 impl Nodes {
@@ -538,16 +593,22 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// Whether a pointer at `page` (in the root view `key` is in) is where
-    /// view `key` shows, with the last layout: no view around it cuts it off
-    /// there ([`super::Node::cuts_off`]), nor its own `clipPath`. Whether
-    /// the pointer is in `key`'s frame is the caller's to check. What is
-    /// around a root view or an overlay does not clip it.
+    /// Whether view `key` shows in `root` at `page` with the last layout:
+    /// neither a view around it ([`super::Node::cuts_off`]) nor its own
+    /// `clipPath` cuts it off there. The caller checks the pointer is in
+    /// `key`'s frame. What is around a root view or an overlay does not
+    /// clip it.
     ///
     /// A view clips where it is drawn: one whose place on screen the core
     /// does not know ([`Self::drawn_shift`]) is taken to cut nothing off,
     /// rather than to refuse a pointer over what the user sees.
-    pub(super) fn shows_at(&self, key: Key, page: Point<Points>) -> bool {
+    pub(super) fn shows_at(
+        &self,
+        key: Key,
+        page: Point<Points>,
+        root: Key,
+        origins: &DragOrigins,
+    ) -> bool {
         let mut k = key;
         loop {
             let node = &self.nodes[k as usize];
@@ -556,7 +617,11 @@ impl<M: TextEngine> Core<M> {
                 && valid(&node.frame)
                 && let Some((dx, dy)) = self.drawn_shift(k)
             {
-                let PageOrigin { scale, offset, .. } = self.page_origin(k);
+                // The drag has usually just measured the enclosing scroll view.
+                let PageOrigin { scale, offset, .. } = origins
+                    .get(k)
+                    .map(DragOrigin::page)
+                    .unwrap_or_else(|| self.page_origin(k));
                 let p = point(
                     Points((page.x.0 - dx - offset.0) / scale),
                     Points((page.y.0 - dy - offset.1) / scale),
@@ -565,8 +630,11 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 }
             }
-            if node.parent == NO_KEY || node.is_overlay() || self.is_own_root_view(node) {
-                return true;
+            if node.is_overlay() {
+                return self.root_view_of(k) == root;
+            }
+            if node.parent == NO_KEY || self.is_own_root_view(node) {
+                return k == root;
             }
             k = node.parent;
         }
@@ -1475,76 +1543,140 @@ impl<M: TextEngine> Core<M> {
         }
         let up = (node.parent != NO_KEY).then(|| {
             let k = node.parent;
-            let origin = origins
-                .get(k)
-                .unwrap_or_else(|| self.find_drag_origin(k, origins));
-            (&self.nodes[k as usize], origin)
+            let parent = &self.nodes[k as usize];
+            let origin = if let Some(origin) = origins.recent(k) {
+                origin
+            } else if parent.children.len() == 1
+                && let Some(origin) = origins.recent(parent.parent)
+            {
+                // A single wrapper under the shared parent needs no
+                // walk or table entry (e.g. a scroll view in each row).
+                let up = (&self.nodes[parent.parent as usize], origin);
+                self.drag_origin_in(k, parent, Some(up))
+            } else if !node.children.is_empty()
+                && let Some(origin) = origins.parents.get(&k)
+            {
+                *origin
+            } else {
+                self.find_drag_origin(k, origins)
+            };
+            (parent, origin)
         });
-        let DragOrigin { page, shift } = self.drag_origin_in(key, node, up);
-        if !page.in_tree {
+        let origin = self.drag_origin_in(key, node, up);
+        if !origin.in_tree {
             return None;
         }
-        let (dx, dy) = shift.unwrap_or_default();
-        let origin = point(Points(page.offset.0 + dx), Points(page.offset.1 + dy));
+        let (dx, dy) = origin.shift.unwrap_or_default();
+        let (x, y) = origin.offset;
         Some((
             Bounds {
-                origin,
-                size: node.frame.size * page.scale,
+                origin: point(Points(x + dx), Points(y + dy)),
+                size: node.frame.size * origin.scale,
             },
-            page.scale,
+            origin.scale,
         ))
     }
 
     /// Walk only as far as the first shared ancestor, in any target order.
     /// Compute the page origin and the shift together on the way back down.
-    fn find_drag_origin(&self, key: Key, origins: &mut DragOrigins) -> DragOrigin {
-        let mut k = key;
-        origins.walk.clear();
-        let mut up = loop {
-            if k == NO_KEY {
-                break None;
+    fn find_drag_origin(&self, mut key: Key, origins: &mut DragOrigins) -> DragOrigin {
+        let mut node = &self.nodes[key as usize];
+        let mut parent_of_target = false;
+        let mut origin = loop {
+            let shared = parent_of_target || node.children.len() > 1 || node.scroll.is_some();
+            if shared && let Some(origin) = origins.get(key) {
+                break origin;
             }
-            let node = &self.nodes[k as usize];
-            match origins.parents.get(k as usize) {
-                Some(origin) if origin.page.epoch == origins.scan => break Some((node, *origin)),
-                Some(_) => {}
-                None => origins
-                    .parents
-                    .resize(k as usize + 1, DragOrigin::default()),
+            if node.parent == NO_KEY {
+                let origin = self.drag_origin_in(key, node, None);
+                if shared {
+                    origins.remember(key, origin);
+                }
+                break origin;
             }
-            origins.walk.push(k);
-            k = node.parent;
+            let parent = &self.nodes[node.parent as usize];
+            let step = if !shared && Self::inherits_page(parent, node) && Self::inherits_shift(node)
+            {
+                DragStep::Offset(own_origin(node))
+            } else {
+                DragStep::View { key, shared }
+            };
+            origins.walk.push(step);
+            // A scroll view inside a drop target and the target itself
+            // share the path up from the target's parent, even with no siblings.
+            parent_of_target = node.events.contains(crate::EventKind::Drop);
+            key = node.parent;
+            node = parent;
         };
-        for &k in origins.walk.iter().rev() {
-            let node = &self.nodes[k as usize];
-            let mut origin = self.drag_origin_in(k, node, up);
-            origin.page.epoch = origins.scan;
-            origins.parents[k as usize] = origin;
-            up = Some((node, origin));
+        while let Some(step) = origins.walk.pop() {
+            match step {
+                DragStep::Offset(by) => origin = origin.moved(by),
+                DragStep::View { key, shared } => {
+                    let node = &self.nodes[key as usize];
+                    let parent = &self.nodes[node.parent as usize];
+                    origin = self.drag_origin_in(key, node, Some((parent, origin)));
+                    if shared {
+                        origins.remember(key, origin);
+                    }
+                }
+            }
         }
-        up.expect("walk started at a parent").1
+        origin
+    }
+
+    #[inline]
+    fn inherits_page(parent: &Node, node: &Node) -> bool {
+        parent.scroll.is_none()
+            && !node.fixed_view
+            && !matches!(
+                node.kind,
+                Kind::Modal | Kind::InputAccessory | Kind::HeaderItem | Kind::Overlay
+            )
+    }
+
+    #[inline]
+    fn inherits_shift(node: &Node) -> bool {
+        node.view_style.transform.ops().is_empty()
+            && node.kind != Kind::Cell
+            && node.rare.as_ref().is_none_or(|r| r.sticky.is_none())
     }
 
     /// One step of [`Self::page_origin_in`] and [`Self::drawn_shift`].
     #[inline(always)]
     fn drag_origin_in(&self, key: Key, node: &Node, up: Option<(&Node, DragOrigin)>) -> DragOrigin {
-        let page = self.page_origin_in(key, node, up.map(|(n, origin)| (n, origin.page)));
-        let shift = match up {
-            Some((parent, up)) if !node.is_overlay() && !self.is_own_root_view(node) => {
-                if parent
-                    .list
-                    .as_ref()
-                    .is_some_and(|l| l.horizontal && l.mirrored)
-                {
-                    None
-                } else {
-                    up.shift
+        // A view in another view inherits scale and shift. Apply any
+        // translation or sticky pinning of its own below.
+        let mut origin = if let Some((parent, origin)) = up
+            && Self::inherits_page(parent, node)
+        {
+            origin.moved(own_origin(node))
+        } else {
+            let page = self.page_origin_in(key, node, up.map(|(parent, o)| (parent, o.page())));
+            let shift = match up {
+                Some((parent, up)) if !node.is_overlay() && !self.is_own_root_view(node) => {
+                    if parent
+                        .list
+                        .as_ref()
+                        .is_some_and(|l| l.horizontal && l.mirrored)
+                    {
+                        None
+                    } else {
+                        up.shift
+                    }
                 }
+                _ => Some((0.0, 0.0)),
+            };
+            DragOrigin {
+                offset: page.offset,
+                scale: page.scale,
+                in_tree: page.in_tree,
+                shift,
             }
-            _ => Some((0.0, 0.0)),
         };
-        let shift = shift.and_then(|by| self.add_drawn_shift(key, node, by, || page.scale));
-        DragOrigin { page, shift }
+        origin.shift = origin
+            .shift
+            .and_then(|by| self.add_drawn_shift(key, node, by, || origin.scale));
+        origin
     }
 
     /// [`Self::shown_bounds`] of node `key`, with the scale it shows at.
@@ -2194,6 +2326,38 @@ mod tests {
             k = n.parent;
         }
         Some((x, y))
+    }
+
+    #[test]
+    fn a_drag_measuring_one_parent_does_not_allocate_for_unrelated_views() {
+        let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 480.0));
+        // Measure either the low or high key, then a common second branch
+        // so the first one goes into the table.
+        for id in 2..=4103 {
+            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+            if matches!(id, 7 | 15 | 4103) {
+                for child in [id - 1, id] {
+                    c.apply(Op::Insert {
+                        parent: id - 2,
+                        child,
+                        before: None,
+                    })
+                    .unwrap();
+                }
+            }
+        }
+        let capacity = |id| {
+            let mut origins = super::DragOrigins::default();
+            origins.begin(c.drag_geometry_epoch());
+            let key = c.key(id).unwrap();
+            let _ = c.find_drag_origin(key, &mut origins);
+            assert_eq!(origins.parents.capacity(), 0);
+            let _ = c.find_drag_origin(c.key(13).unwrap(), &mut origins);
+            assert_eq!(origins.parents.len(), 1);
+            assert!(origins.parents.contains_key(&key));
+            origins.parents.capacity()
+        };
+        assert_eq!(capacity(5), capacity(4101));
     }
 
     /// Remembered page origins answer as the walk does after every kind of

@@ -1149,6 +1149,49 @@ fn a_popup_in_a_scroll_view_is_not_clipped_by_it() {
 }
 
 #[test]
+fn a_destination_and_scroll_edge_moved_into_another_root_stop_taking_a_drag() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(0.0, 0.0, 20.0, 20.0));
+    add(
+        &mut c,
+        4,
+        Tag::Scroll,
+        ROOT_ID,
+        &at(100.0, 100.0, 100.0, 100.0),
+    );
+    add(
+        &mut c,
+        6,
+        Tag::View,
+        4,
+        &[("width", Number(100.0)), ("height", Number(1000.0))],
+    );
+    apply(&mut c, listen(6, &DESTINATION));
+    hold(&mut c, 2, (15.0, 10.0));
+    assert_eq!(over(&mut c, 2, 150.0, 196.0), Some((6, 50.0, 96.0)));
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(4));
+    let boxes = [4, 6].map(|id| c.shown(c.key(id).unwrap()).unwrap());
+    let session = c.drag.session().unwrap();
+
+    // Same boxes and same drag, but the pointer is outside this modal's page.
+    add(&mut c, 8, Tag::Modal, ROOT_ID, &[]);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 8,
+            child: 4,
+            before: None,
+        }],
+    );
+    c.commit();
+    assert_eq!([4, 6].map(|id| c.shown(c.key(id).unwrap()).unwrap()), boxes);
+    assert_eq!(over(&mut c, 2, 150.0, 196.0), None);
+    assert_eq!(c.drag.session(), Some(session));
+    assert_eq!(c.auto_scroll(), None);
+}
+
+#[test]
 fn a_clipped_scroll_view_does_not_step_where_it_does_not_show() {
     use StyleValue::Number;
     // An outer scroll view (4) 200 high; the one in it (8) is laid out from
@@ -1504,6 +1547,47 @@ fn a_destination_translated_under_zoom_moves_away_before_release() {
 }
 
 #[test]
+fn a_scroll_edge_can_move_under_a_resting_drag() {
+    let mut c = zoomed(1.0);
+    hears(&mut c, TouchPhase::Move, 100.0, 176.0);
+    assert!(c.auto_scroll().is_none());
+    // A new scroll view ends four points below the pointer.
+    add(&mut c, 8, Tag::Scroll, 4, &at(20.0, 60.0, 120.0, 80.0));
+    add(
+        &mut c,
+        10,
+        Tag::View,
+        8,
+        &[("height", StyleValue::Number(1000.0))],
+    );
+    c.commit();
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(8));
+    // Its edge scrolls away and back without a pointer move.
+    c.set_scroll_offset(4, point(px(0.0), px(40.0)), u32::MAX);
+    assert!(c.auto_scroll().is_none());
+    c.set_scroll_offset(4, point(px(0.0), px(0.0)), u32::MAX);
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(8));
+
+    // A different scroll view takes its place between ticks. There are
+    // just as many nodes, but the replacement is near the pointer.
+    hears(&mut c, TouchPhase::Move, 100.0, 216.0);
+    assert!(c.auto_scroll().is_none());
+    let count = c.nodes.len();
+    apply(&mut c, vec![Op::Release { id: 10 }, Op::Release { id: 8 }]);
+    add(&mut c, 12, Tag::Scroll, 4, &at(20.0, 100.0, 120.0, 80.0));
+    add(
+        &mut c,
+        14,
+        Tag::View,
+        12,
+        &[("height", StyleValue::Number(1000.0))],
+    );
+    c.commit();
+    assert_eq!(c.nodes.len(), count);
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(12));
+}
+
+#[test]
 fn a_translated_scroll_view_steps_at_its_drawn_edge() {
     use StyleValue::{Number, Str};
     let mut c = zoomed(2.0);
@@ -1715,7 +1799,7 @@ fn per_frame_cost_of_a_drag_on_a_dense_page() {
     }
 }
 
-fn drag_on_a_dense_page(rows: u32, style: &str) {
+fn dense_page(rows: u32, wrappers: u32, style: &str) -> Core<FakeEngine> {
     use StyleValue::Number;
     let mut c = core();
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
@@ -1738,6 +1822,18 @@ fn drag_on_a_dense_page(rows: u32, style: &str) {
         id
     };
     for row in 0..rows {
+        let mut parent = 6;
+        for _ in 0..wrappers {
+            let id = alloc();
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(style_op(id, &[("height", Number(40.0))]));
+            ops.push(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+            parent = id;
+        }
         let target = alloc();
         ops.push(Op::Create {
             id: target,
@@ -1751,7 +1847,7 @@ fn drag_on_a_dense_page(rows: u32, style: &str) {
             ],
         ));
         ops.push(Op::Insert {
-            parent: 6,
+            parent,
             child: target,
             before: None,
         });
@@ -1801,6 +1897,58 @@ fn drag_on_a_dense_page(rows: u32, style: &str) {
     }
     apply(&mut c, ops);
     c.commit();
+    c
+}
+
+/// Measure a tick with the pointer still, first without movement and then
+/// just after a scroll report, before a pointer move can refresh any boxes.
+#[test]
+#[ignore]
+fn per_tick_cost_of_a_drag() {
+    for (rows, wrappers, style) in [
+        (2000, 0, "plain"),
+        (2000, 0, "translated"),
+        (2000, 0, "sticky"),
+        (50, 0, "plain"),
+        (3, 20, "plain"),
+    ] {
+        let mut c = dense_page(rows, wrappers, style);
+        hold(&mut c, 2, (300.0, 10.0));
+        let hit = over(&mut c, 2, 150.0, 100.0).expect("over a destination");
+        let session = c.drag.session().unwrap();
+        assert!(c.auto_scroll().is_none());
+        let mut events = Vec::new();
+        for scrolling in [false, true] {
+            let mut times = [0.0; 11];
+            for time in &mut times {
+                let mut elapsed = std::time::Duration::ZERO;
+                for i in 0..32 {
+                    if scrolling {
+                        c.set_scroll_offset(4, point(px(0.0), px(1.0 + (i % 2) as f32)), u32::MAX);
+                    }
+                    let start = std::time::Instant::now();
+                    c.drag_tick(session);
+                    elapsed += start.elapsed();
+                    c.take_events(&mut events);
+                    events.clear();
+                }
+                *time = elapsed.as_secs_f64() * 1e9 / 32.0;
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "tick {style}, {rows} rows, {wrappers} wrappers, scrolling={scrolling}: {:.1} ns/tick",
+                times[times.len() / 2]
+            );
+        }
+        assert_eq!(
+            over(&mut c, 2, 150.0, 100.0),
+            Some((hit.0, hit.1, hit.2 + 2.0))
+        );
+    }
+}
+
+fn drag_on_a_dense_page(rows: u32, style: &str) {
+    let mut c = dense_page(rows, 0, style);
     let nodes = c.nodes.len();
     let at = |y: f32| {
         touch(

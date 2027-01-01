@@ -78,8 +78,9 @@ view or list near whose edge the pointer is and repeats the hit test if the tree
 the accepting destinations' boxes until the geometry or the answers change. Moving `data-drag-over` between rows
 keeps the boxes unless a style reacts to it. Hit testing and auto-scroll both skip what
 the views around the pointer clip (`Core::shows_at`). The hit box and scroll edges (`Core::drag_bounds`) follow
-scroll zoom, translations and sticky pinning. Each scan works out an ancestor's layout origin and displacement
-together and reuses them across branches in any order. `onDragOver`
+scroll zoom, translations and sticky pinning. The drag measures an ancestor's layout origin and displacement
+together. Scroll views and destinations share the results at branch points until the geometry changes. A tick
+away from all scroll edges needs no new scan while the pointer and views stay put. `onDragOver`
 and `onDrop` measure from the hit box's top left corner in the destination's unzoomed points. When the core cannot
 tell the displacement (a scale, a rotation, an animated value, a mirrored list's rows), the clip cuts nothing off
 and both hits and positions use the layout box.

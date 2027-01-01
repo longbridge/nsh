@@ -211,7 +211,7 @@ struct Drag {
     /// Boxes accepting the drag at `resolved_at`. Moving the pointer alone
     /// only tests them again, even if it crosses into another destination.
     destinations: std::cell::Cell<Vec<Destination>>,
-    /// Scratch space for one scan of the destinations or scroll views.
+    /// The origins the scroll views and destinations share while they stay put.
     origins: std::cell::RefCell<DragOrigins>,
     /// Each destination asked: the number of the asking, and whether it
     /// takes the value (`None`: its JS function has not answered yet).
@@ -469,7 +469,7 @@ impl<M: TextEngine> Core<M> {
         if drag.resolved_at != resolved_at {
             destinations.clear();
             let mut origins = drag.origins.borrow_mut();
-            origins.begin();
+            origins.begin(resolved_at);
             for (&id, &(_, takes)) in &drag.answers {
                 if takes == Some(true)
                     && let Some(on) = self.destination(id, &mut origins)
@@ -480,7 +480,7 @@ impl<M: TextEngine> Core<M> {
         }
         let mut best: Option<(NodeId, &Destination)> = None;
         for on in &destinations {
-            if !on.shown.contains(&at) || self.root_view_of(on.key) != root {
+            if !on.shown.contains(&at) {
                 continue;
             }
             let id = self.nodes[on.key as usize].id;
@@ -494,7 +494,7 @@ impl<M: TextEngine> Core<M> {
             };
             // Asked last, as it walks up the tree: the best so far always
             // shows, so one that loses to it need not be asked.
-            if wins && self.shows_at(on.key, at) {
+            if wins && self.shows_at(on.key, at, root, &drag.origins.borrow()) {
                 best = Some((id, on));
             }
         }
@@ -706,7 +706,10 @@ impl<M: TextEngine> Core<M> {
         // ticks find none.
         let mut near = Vec::new();
         let mut origins = drag.origins.borrow_mut();
-        origins.begin();
+        origins.begin(self.drag_geometry_epoch());
+        if origins.no_edge_at == Some(at) {
+            return None;
+        }
         for &id in &drag.scrollers {
             let Ok(key) = self.key(id) else {
                 continue;
@@ -719,8 +722,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             if !(inside(at.x, shown.origin.x, shown.size.width)
-                && inside(at.y, shown.origin.y, shown.size.height)
-                && self.root_view_of(key) == root)
+                && inside(at.y, shown.origin.y, shown.size.height))
             {
                 continue;
             }
@@ -734,6 +736,7 @@ impl<M: TextEngine> Core<M> {
             near.push((key, id, step, self.tree_depth(key)));
         }
         if near.is_empty() {
+            origins.no_edge_at = Some(at);
             return None;
         }
         // The deepest first.
@@ -782,7 +785,7 @@ impl<M: TextEngine> Core<M> {
             // Only the way of the edge: a view past the range the core knows
             // (under a navigation bar on iOS) is not taken back into it.
             let moves = (to - now) * step.signum() >= 0.5;
-            if !moves || !self.shows_at(key, at) {
+            if !moves || !self.shows_at(key, at, root, &origins) {
                 return None;
             }
             let (x, y) = if scroll.horizontal {
@@ -951,6 +954,9 @@ impl<M: TextEngine> Core<M> {
         let Some(drag) = self.drag.active.as_mut() else {
             return;
         };
+        // Even a plain view can be replaced by a scroll view before the
+        // next tick, leaving the node count unchanged.
+        drag.listed_at = usize::MAX;
         if drag.source == id {
             self.end_drag();
         } else if target {
