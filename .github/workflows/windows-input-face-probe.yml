@@ -50,6 +50,22 @@ jobs:
           }
           "== a process for each"
           Show ($plans | ForEach-Object { $env:NSH_PROBE = $_; .\t.exe text_input::tests::zz_probe --nocapture --test-threads 1 2>&1 | Where-Object { $_ -match 'PROBE' } })
+      - name: Two threads at once
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        working-directory: probe
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:NSH_PROBE = $null
+          $env:NSH_RACE_SECONDS = '10'
+          foreach ($plan in 'EZt', 'EEt', 'ZEt', 'ZZt', 'EZi', 'EZc', 'EEc', 'ZEc') {
+            $env:NSH_RACE = $plan
+            .\t.exe text_input::tests::zz_race --nocapture --test-threads 1 *> c.txt
+            "$plan exit $LASTEXITCODE"
+            (Select-String -Path c.txt -Pattern 'RACE|panicked').Line
+          }
+          $env:NSH_RACE = $null
+          exit 0
       - name: Rates
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -74,8 +90,11 @@ jobs:
           }
           Batch 'alone' 40 @($cjk)
           Batch 'with the Chinese keyboard test' 60 @('typed_latin_keeps', '--test-threads', '4')
-          Batch 'text_input' 120 @('text_input::', '--test-threads', '4')
-          Batch 'text_input without the Chinese keyboard test' 120 @('text_input::', '--test-threads', '4', '--skip', $keys)
-          Batch 'text_input without the font reload tests' 90 @('text_input::', '--test-threads', '4', '--skip', 'font_reload', '--skip', 'format_reload')
+          Batch 'text_input' 240 @('text_input::', '--test-threads', '4')
+          Batch 'text_input without the Chinese keyboard test' 180 @('text_input::', '--test-threads', '4', '--skip', $keys)
           Batch 'text_input, one thread' 60 @('text_input::', '--test-threads', '1')
-          Batch 'all tests' 360 @('--test-threads', '4')
+          Batch 'all tests' 420 @('--test-threads', '4')
+          $env:NSH_ISOLATE = '1'
+          Batch 'text_input, the test in its own process' 240 @('text_input::', '--test-threads', '4')
+          Batch 'all tests, the test in its own process' 420 @('--test-threads', '4')
+          exit 0

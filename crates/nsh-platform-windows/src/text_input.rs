@@ -10915,6 +10915,132 @@ mod tests {
         stopped(&surface);
     }
 
+    /// T-J1497 scratch: types in two threads at once. `NSH_RACE` is a list of
+    /// <this thread's keyboard><the other's><i: the other one only holds it, t: it types too>.
+    #[test]
+    fn zz_race_typed_face() {
+        use windows::{
+            Win32::UI::{
+                Controls::RichEdit::{CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION},
+                Input::KeyboardAndMouse::{KLF_ACTIVATE, LoadKeyboardLayoutW},
+            },
+            core::w,
+        };
+        let Ok(plans) = std::env::var("NSH_RACE") else {
+            return;
+        };
+        let keyboard = |k: char| unsafe {
+            let _ = LoadKeyboardLayoutW(
+                if k == 'Z' { w!("00000804") } else { w!("00000409") },
+                KLF_ACTIVATE,
+            );
+        };
+        let seconds: f32 = std::env::var("NSH_RACE_SECONDS").unwrap().parse().unwrap();
+        for plan in plans.split(' ') {
+            let p: Vec<char> = plan.chars().collect();
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (ready, wait) = std::sync::mpsc::channel();
+            // c: three threads lay out text in many fonts and sizes. g: the same in GDI mode. d: half each.
+            let others: Vec<_> = (0..if p[2] == 'i' || p[2] == 't' { 1 } else { 3 })
+                .map(|worker: usize| {
+                    let (done, p, ready) = (done.clone(), p.clone(), ready.clone());
+                    std::thread::spawn(move || {
+                        keyboard(p[1]);
+                        let surface = Surface::new(Default::default());
+                        let (view, input, mut cfg) =
+                            make_input_with_family(&surface, 92000, "SimSun", "ab");
+                        input.send(EM_SETSEL, 2, 2);
+                        ready.send(()).unwrap();
+                        let mut keys = 0u64;
+                        let families = [
+                            "Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Consolas", "Segoe UI",
+                            "Yu Gothic UI", "Malgun Gothic", "Calibri", "Arial", "Cascadia Mono",
+                            "Times New Roman", "Microsoft JhengHei UI",
+                        ];
+                        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                            match p[2] {
+                                'i' => std::thread::sleep(std::time::Duration::from_millis(1)),
+                                't' => {
+                                    input.send(WM_CHAR, 'i' as usize, 1);
+                                    keys += 1;
+                                    if keys % 50 == 0 {
+                                        input.with_editor(|e| e.set_text("ab"));
+                                        input.send(EM_SETSEL, 2, 2);
+                                    }
+                                }
+                                mode => {
+                                    keys += 1;
+                                    let k = keys as usize * 7 + worker * 5;
+                                    cfg.style.font_family =
+                                        Some(nsh_core::FontFamily::new(families[k % families.len()]));
+                                    cfg.style.font_size = Points(9.0 + (k % 23) as f32);
+                                    let _ = config(&surface, &view, &cfg);
+                                    let gdi = mode == 'g' || (mode == 'd' && worker % 2 == 1);
+                                    input.ensure_editor_mode(gdi);
+                                    input.with_editor(|e| {
+                                        e.set_text("ab中 1");
+                                        e.ensure_layout();
+                                        e.position(3);
+                                    });
+                                    input.send(WM_CHAR, '!' as usize, 1);
+                                }
+                            }
+                        }
+                        keys
+                    })
+                })
+                .collect();
+            for _ in &others {
+                wait.recv().unwrap();
+            }
+            keyboard(p[0]);
+            let surface = Surface::new(Default::default());
+            let start = std::time::Instant::now();
+            let (mut fields, mut wrong, mut id) = (0, 0, 91000);
+            let mut seen = std::collections::BTreeMap::<String, usize>::new();
+            while start.elapsed().as_secs_f32() < seconds {
+                id += 1;
+                fields += 1;
+                let (view, input, mut cfg) =
+                    make_input_with_family(&surface, id, "Microsoft YaHei UI", "");
+                view.insert_before(&surface.root, None);
+                cfg.multiline = false;
+                cfg.style.font_size = Points(14.0);
+                cfg.locale = nsh_core::platform::Locale::parse("zh-CN");
+                config(&surface, &view, &cfg);
+                focus(&view);
+                char_input(&surface, "a");
+                char_input(&surface, "b");
+                let ab = input.text();
+                value(&view, "Deep Dive", input.count.get());
+                char_input(&surface, "!");
+                let mut bad = vec![];
+                for i in 0..10usize {
+                    input.send(EM_SETSEL, i, i as isize + 1);
+                    let mut cf = CHARFORMAT2W::default();
+                    cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+                    input.send(EM_GETCHARFORMAT, SCF_SELECTION as usize, &mut cf as *mut _ as isize);
+                    let n = cf.Base.szFaceName.iter().position(|&u| u == 0).unwrap_or(32);
+                    let face = String::from_utf16_lossy(&cf.Base.szFaceName[..n]);
+                    if face != "Microsoft YaHei UI" {
+                        bad.push(format!("{i}:{face}/{}/{:x}", cf.Base.bCharSet.0, cf.lcid));
+                    }
+                }
+                assert_eq!(ab, "ab");
+                if !bad.is_empty() {
+                    wrong += 1;
+                    *seen.entry(bad.join("+")).or_default() += 1;
+                }
+                blur(&view);
+                removed(&surface, &view);
+                surface.take_events();
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let keys: u64 = others.into_iter().map(|o| o.join().unwrap()).sum();
+            println!("RACE {plan}: {wrong} wrong of {fields} fields; the other thread typed {keys}; {seen:?}");
+        }
+    }
+
     // T-J1497 scratch probe, never committed.
     #[test]
     fn zz_probe_typed_face() {
@@ -11085,6 +11211,15 @@ mod tests {
                 .collect()
         };
 
+        // The candidate fix, switched on for the runs that compare it.
+        if std::env::var_os("NSH_ISOLATE").is_some()
+            && run_in_own_process(
+                "NSH_CJK_FACE_ALONE",
+                "text_input::tests::typed_latin_keeps_cjk_ui_face_after_applying_cjk_locale",
+            )
+        {
+            return;
+        }
         let surface = Surface::new(Default::default());
         let (view, input, mut cfg) =
             make_input_with_family(&surface, 6071, "Microsoft YaHei UI", "");
