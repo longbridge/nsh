@@ -8,7 +8,9 @@
 //! past its start notes the first view it shows; after the layout it scrolls
 //! by as much as that view moved, in the same batch. Lists anchor their own
 //! rows (`ListState::measured`), and so do the lists virtualized against a
-//! scroll view.
+//! scroll view. A row keeps its start there, so a vertical list also notes the
+//! first view it shows inside the row its viewport's start cuts
+//! ([`RowAnchor`]): in a row taller than the viewport, that is what is read.
 //!
 //! A separate window or a modal that changes size does so for its own scroll
 //! views only, each noted as the layout reaches it.
@@ -38,6 +40,17 @@ pub(super) struct ResizeAnchor {
     /// before the layout, and the offset at the new scale.
     ids: (NodeId, NodeId),
     pub(super) offset: (f32, f32),
+}
+
+/// The view a list keeps in place inside the row its viewport's start cuts.
+pub(super) struct RowAnchor {
+    list: Key,
+    cell: Key,
+    anchor: Key,
+    /// The anchor's id: its key can go to another view before the layout.
+    id: NodeId,
+    /// Where it was in the cell.
+    at: f32,
 }
 
 impl ResizeAnchor {
@@ -94,6 +107,94 @@ impl<M: TextEngine> Core<M> {
         {
             self.resized_anchors.push(anchor);
         }
+        if self.nodes[key as usize].list.is_some()
+            && self.in_resized_root(key)
+            && self.row_anchors.iter().all(|a| a.list != key)
+            && let Some(anchor) = self.note_row_anchor(key)
+        {
+            self.row_anchors.push(anchor);
+        }
+    }
+
+    /// What the lists show inside their cut rows, before a resize's layout.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_row_anchors(&mut self) {
+        let lists = self.lists.iter();
+        self.row_anchors = lists.filter_map(|&key| self.note_row_anchor(key)).collect();
+    }
+
+    fn note_row_anchor(&self, key: Key) -> Option<RowAnchor> {
+        let node = &self.nodes[key as usize];
+        // The lists virtualized against it, in its rows, scroll it by what
+        // they measure.
+        if !node.scroll.as_ref()?.dependents.is_empty() {
+            return None;
+        }
+        let (cell, into) = node.list.as_ref()?.cut_cell()?;
+        let (anchor, _) = self.first_shown(cell, node, into)?;
+        Some(RowAnchor {
+            list: key,
+            cell,
+            anchor,
+            id: self.nodes[anchor as usize].id,
+            at: self.laid_out_y(cell, anchor)?,
+        })
+    }
+
+    /// The cell list `key` keeps a view of in place, if it is one of `cells`,
+    /// and how far that view moved in it with this layout.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn row_anchor_moved(
+        &mut self,
+        key: Key,
+        mut cells: impl Iterator<Item = Key>,
+    ) -> Option<(Key, f32)> {
+        let i = self.row_anchors.iter().position(|a| a.list == key)?;
+        let RowAnchor {
+            cell,
+            anchor,
+            id,
+            at,
+            ..
+        } = self.row_anchors[i];
+        // Waiting for its render, the cell is not measured in this round.
+        if self.awaiting_renders.binary_search(&cell).is_ok() || !cells.any(|c| c == cell) {
+            return None;
+        }
+        let y = (self.nodes.get(anchor as usize))
+            .filter(|node| node.id == id)
+            .and_then(|_| self.laid_out_y(cell, anchor));
+        let Some(y) = y else {
+            self.row_anchors.swap_remove(i);
+            return None;
+        };
+        // A later round of the commit goes on from here.
+        self.row_anchors[i].at = y;
+        Some((cell, y - at))
+    }
+
+    /// The app scrolled list `key`: it no longer keeps what it showed.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn forget_row_anchor(&mut self, key: Key) {
+        self.row_anchors.retain(|a| a.list != key);
+    }
+
+    /// Where the last layout put view `key` in `cell`, if it is still inside.
+    /// A list measures its cells before their views get their frames.
+    fn laid_out_y(&self, cell: Key, mut key: Key) -> Option<f32> {
+        let mut y = 0.0;
+        while key != cell {
+            let node = self.nodes.get(key as usize)?;
+            if node.parent == NO_KEY {
+                return None;
+            }
+            y += self.rounded_layout(node.layout?).location.y;
+            key = node.parent;
+        }
+        Some(y)
     }
 
     /// Whether an earlier round of this commit sent the view an app's scroll:

@@ -2428,6 +2428,9 @@ pub struct Core<M: TextEngine> {
     resized_roots: Vec<Key>,
     /// What their scroll views showed before that (`resize_anchor`).
     resized_anchors: Vec<resize_anchor::ResizeAnchor>,
+    /// What the lists showed inside the row their viewport's start cuts,
+    /// before the layout of a resize, until the commit ends.
+    row_anchors: Vec<resize_anchor::RowAnchor>,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
     /// The time of the commit under way by phase ([`Core::set_phase_timing`]).

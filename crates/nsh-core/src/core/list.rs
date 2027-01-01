@@ -1665,6 +1665,33 @@ impl ListState {
         Some((index, top - self.item_at(index)))
     }
 
+    /// The cell of the row the viewport's start cuts, and how far into it the
+    /// viewport starts: for what a resize keeps in place inside that row
+    /// (`resize_anchor.rs`). `None` where the row's start is not what a
+    /// measurement keeps, or a scroll command still moves the list.
+    pub(super) fn cut_cell(&self) -> Option<(u32, f32)> {
+        if self.horizontal || self.inverted || self.parent || self.columns != 1 || self.pinned() {
+            return None;
+        }
+        let (index, into) = self.scroll_position()?;
+        // Items that changed since keep another row in place.
+        if into <= PIN_SLACK || self.splice_anchor != 0.0 || !self.sizes.items.contains_key(&index)
+        {
+            return None;
+        }
+        let mut slots = self.slots.iter();
+        let slot = slots.find(|slot| slot.ready() == Some(index))?;
+        Some((slot.cell, into))
+    }
+
+    /// What shows in the row the viewport's start cuts moved by `by` in it
+    /// ([`Self::cut_cell`]): returns how far to scroll, as
+    /// [`Self::measured`] does.
+    pub(super) fn moved_in_row(&mut self, by: f32) -> f32 {
+        self.measured_scroll += by;
+        by
+    }
+
     /// Scrolls so item `index` starts `from_top` below the viewport's start
     /// again (a list that is not inverted).
     fn keep_in_place(&mut self, index: u32, from_top: f32) {

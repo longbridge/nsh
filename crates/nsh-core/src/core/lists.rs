@@ -497,12 +497,25 @@ impl<M: TextEngine> Core<M> {
             }
         }
 
+        // The row the viewport's start cuts keeps its start as it is measured:
+        // what shows in it keeps its place instead (`resize_anchor.rs`).
+        let keeps_in_row = !self.row_anchors.is_empty();
+        let mut in_row = None;
+        if keeps_in_row {
+            let cells = ready.iter().flatten();
+            in_row = self.row_anchor_moved(key, cells.map(|row| row.cell));
+        }
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         for row in ready.iter().flatten() {
             // A cell waiting for JS keeps its estimate until the holder
             // arrives, even when the cell already has a layout.
             if self.awaiting_renders.binary_search(&row.cell).is_err() {
                 anchor += list.measured(row.index, main_of(row.size));
+                if let Some((cell, moved)) = in_row
+                    && cell == row.cell
+                {
+                    anchor += list.moved_in_row(moved);
+                }
             }
         }
 
@@ -729,6 +742,10 @@ impl<M: TextEngine> Core<M> {
                 animated: true,
             };
             self.commands.push((id, command));
+        }
+
+        if keeps_in_row && (outer_to.is_some() || !scrolls_to.is_empty()) {
+            self.forget_row_anchor(key);
         }
 
         // Before new rows are bound: a row that changed is not measured yet.

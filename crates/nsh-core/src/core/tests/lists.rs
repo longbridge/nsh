@@ -8148,3 +8148,105 @@ fn virtual_list_item_type_can_appear_change_and_go_away_between_renders() {
         "disabling item_type must clear Slot::item_type"
     );
 }
+
+/// A row taller than the viewport keeps the paragraph at the top of the
+/// viewport in place through a resize, as a scroll view does: while far
+/// paragraphs wait with their old height, when they catch up, and for one
+/// resize outside any burst (#9607).
+#[test]
+fn a_list_keeps_what_it_shows_inside_a_tall_row_through_a_resize() {
+    // Rows before and after the tall one change height with it.
+    for (rows, tall) in [(1, 0), (3, 0), (3, 1)] {
+        let mut c = Core::any(
+            WordsEngine {
+                greedy: true,
+                ..WordsEngine::default()
+            },
+            size_pt(200.0, 100.0),
+        );
+        c.set_content_culling(false);
+        list_of_labels(&mut c, rows, &|_| "aaaaaaaaaa bbbbbbbbbb".into());
+        // The cell of row `tall` gets 60 more paragraphs of one height.
+        let cell = |c: &Core<_>, row: u32| {
+            let list = &c.nodes[c.key(2).unwrap() as usize];
+            let slots = &list.list.as_ref().unwrap().slots;
+            let slot = slots.iter().find(|s| s.ready() == Some(row)).unwrap();
+            c.nodes[slot.cell as usize].id
+        };
+        let tall = cell(&c, tall);
+        for i in 0..60 {
+            let (text, leaf) = (1000 + i * 2, 1001 + i * 2);
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: text,
+                        tag: Tag::Text,
+                    },
+                    Op::CreateText {
+                        id: leaf,
+                        text: "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd".into(),
+                    },
+                    Op::Insert {
+                        parent: text,
+                        child: leaf,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: tall,
+                        child: text,
+                        before: None,
+                    },
+                ],
+            );
+        }
+        c.commit();
+        let read = 1000 + 40 * 2;
+        let mut at = c.measure(read).unwrap().page.y.0 + 5.0;
+        c.set_scroll_offset(2, point(px(0.0), px(at)), 0);
+        c.commit();
+        assert_eq!(c.measure(read).unwrap().page.y, px(-5.0));
+        let mut applied = 0;
+        for (width, live) in [
+            (190.0, false),
+            (150.0, true),
+            (90.0, true),
+            (60.0, true),
+            (60.0, false),
+            (200.0, false),
+            (90.0, false),
+        ] {
+            c.set_resizing(live);
+            c.set_viewport(size_pt(width, 100.0));
+            for item in c.commit().into_iter().flat_map(|batch| batch.items) {
+                if let MountItem::ScrollBy { id: 2, dy, .. } = item {
+                    at += dy.0;
+                    applied += 1;
+                }
+            }
+            c.set_scroll_offset(2, point(px(0.0), px(at)), applied);
+            let y = c.measure(read).unwrap().page.y;
+            assert_eq!(y, px(-5.0), "{rows} rows, {width} wide, live: {live}");
+            c.commit();
+        }
+        // A scroll of the app in the commit of a resize wins.
+        c.set_viewport(size_pt(150.0, 100.0));
+        let command = Command::ScrollTo {
+            x: px(0.0),
+            y: px(100.0),
+            animated: false,
+        };
+        c.apply(Op::Command { id: 2, command }).unwrap();
+        for item in c.commit().into_iter().flat_map(|batch| batch.items) {
+            match item {
+                MountItem::ScrollBy { id: 2, dy, .. } => at += dy.0,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { y, .. },
+                } => at = y.0,
+                _ => {}
+            }
+        }
+        assert_eq!(at, 100.0, "{rows} rows, scrolled by the app");
+    }
+}
