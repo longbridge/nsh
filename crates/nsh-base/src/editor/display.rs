@@ -1708,62 +1708,8 @@ impl DisplayMap {
         {
             return Points(row.indent.0 + x);
         }
-        if row.cjk_punct != Some(false) && self.can_cache_cjk_row(&drawn) {
-            let prefix_len = end - start;
-            if let Some(known) = self.cjk_row_cache.borrow().entries.get(&index)
-                && prefix_len <= known.upto
-            {
-                let text = slice_text(rope, start..end);
-                let mut x = self.fonts.base.run_width_plain(&text);
-                for &(off, delta) in known.deltas.iter() {
-                    if (off as usize) < prefix_len {
-                        x += delta;
-                    } else {
-                        break;
-                    }
-                }
-                return Points(row.indent.0 + x.max(0.0));
-            }
-            // Slice only up to `end` plus minimal trailing context on long
-            // unwrapped rows so a miss near the start never copies the whole
-            // row.
-            let mut probe = slice_text(rope, start..end);
-            if end < drawn.end {
-                if drawn.end - end <= 64 {
-                    for chunk in rope.byte_slice(end..drawn.end).chunks() {
-                        probe.push_str(chunk);
-                    }
-                } else {
-                    let mut quotes = 0usize;
-                    let mut trailing = 0usize;
-                    for c in rope.byte_slice(end..drawn.end).chars() {
-                        if trailing == 0 && is_ambiguous_quote(c) {
-                            if quotes < 2 {
-                                probe.push(c);
-                                quotes += 1;
-                            }
-                        } else {
-                            probe.push(c);
-                            trailing += 1;
-                            if trailing == 2 {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some((deltas, x)) = self
-                .fonts
-                .base
-                .compute_row_cjk_deltas_and_x(&probe, prefix_len)
-            {
-                if !self.fonts.base.cjk_table().isolated_differs.get() {
-                    self.insert_cjk_row_cache(index, deltas);
-                }
-                return Points(row.indent.0 + x);
-            }
-        }
-        let mut text = slice_text(rope, start..end);
+        let mut text = String::with_capacity(end - start + 16);
+        read_into(rope, start..end, &mut text);
         let prefix_len = text.len();
         // If the prefix ends on a CJK punctuation mark or curly quote, include
         // trailing context on the same row so pair compression and quote-run
@@ -1775,8 +1721,13 @@ impl DisplayMap {
             && self.fonts.has_cjk_chws()
         {
             if is_cjk_punctuation(last) {
-                for c in rope.byte_slice(end..drawn.end).chars().take(2) {
-                    text.push(c);
+                let (chunk, chunk_start, _, _) = rope.chunk_at_byte(end);
+                let here = &chunk[end - chunk_start..];
+                if here.len() >= 8 || chunk_start + chunk.len() >= drawn.end {
+                    let here = &here[..here.len().min(drawn.end - end)];
+                    text.extend(here.chars().take(2));
+                } else {
+                    text.extend(rope.byte_slice(end..drawn.end).chars().take(2));
                 }
             } else {
                 // Push at most 2 quotes (for `next_cjk_punct` + combining mark),
@@ -1801,7 +1752,12 @@ impl DisplayMap {
                 }
             }
         }
-        Points(row.indent.0 + self.fonts.prefix_width(start, &text, prefix_len, row.cjk_punct))
+        Points(
+            row.indent.0
+                + self
+                    .fonts
+                    .prefix_width(start, &text, prefix_len, row.cjk_punct),
+        )
     }
 
     /// The x of `offset` in row `row` (its indent left out), whose `drawn`
@@ -1841,7 +1797,10 @@ impl DisplayMap {
                 }
                 x
             }
-            let x = if self.fonts.needs_cjk_spacing(self.rows[row].cjk_punct, &text) {
+            let x = if self
+                .fonts
+                .needs_cjk_spacing(self.rows[row].cjk_punct, &text)
+            {
                 fill_long_row(
                     &self.fonts,
                     &text,
@@ -1887,9 +1846,7 @@ impl DisplayMap {
             let mut x = 0.0;
             // The previous grapheme was a space: a space extends its run.
             let mut after_space = false;
-            for (at, unit, label) in
-                units(text, info.range.start, &fonts.replaced, include_end)
-            {
+            for (at, unit, label) in units(text, info.range.start, &fonts.replaced, include_end) {
                 if let Some(label) = label {
                     walker.break_run();
                     after_space = false;
@@ -2422,7 +2379,12 @@ fn wrap<const ASCII: bool, const CJK: bool>(
                 };
                 let cf = cjk_faced.as_mut().expect("CJK wrap constructs CjkFaced");
                 let prev_adjusted = cf.adjusted;
-                push(row_start..end, row_indent, pushed_x, prev_adjusted || end_cjk_punct);
+                push(
+                    row_start..end,
+                    row_indent,
+                    pushed_x,
+                    prev_adjusted || end_cjk_punct,
+                );
                 if stop(end) {
                     return;
                 }
@@ -2984,6 +2946,23 @@ fn cjk_punct_grapheme_index(grapheme: &str) -> Option<u8> {
     cjk_punct_index_3bytes(b[0], b[1], b[2])
 }
 
+/// Whether a line may have marks a font sets closer, by lead bytes: Han, Hangul and Latin
+/// have none of them, and quotes alone need a closer look.
+#[inline]
+fn needs_marks(text: &str) -> bool {
+    let (mut mark, mut quote) = (0u8, 0u8);
+    for chunk in text.as_bytes().chunks(256) {
+        for &b in chunk {
+            mark |= u8::from((b == 0xE3) | (b == 0xEF));
+            quote |= u8::from(b == 0xE2);
+        }
+        if mark != 0 {
+            return true;
+        }
+    }
+    quote != 0 && has_cjk_punctuation(text)
+}
+
 /// Whether `grapheme` can be a CJK mark or curly quote by its UTF-8 bytes:
 /// ASCII, accented Latin, Han, Kana, and Hangul skip `advance_wrap` directly.
 #[inline(always)]
@@ -3235,8 +3214,7 @@ impl Metrics {
     /// introduce at most 1/64 pt error.
     fn measure_cjk_repeated(&self, text: &str) -> f32 {
         const COPIES: usize = 64;
-        let mut separated =
-            String::with_capacity(("中".len() + text.len()) * COPIES + "中".len());
+        let mut separated = String::with_capacity(("中".len() + text.len()) * COPIES + "中".len());
         for _ in 0..COPIES {
             separated.push('中');
             separated.push_str(text);
@@ -3562,14 +3540,7 @@ impl Metrics {
         quote_run_cjk: &mut Option<(usize, bool)>,
     ) -> f32 {
         let next = next_cjk_punct_idx(text, at + 3, limit);
-        if !quote_in_cjk_context(
-            text,
-            at,
-            limit,
-            *prev_idx != NO_PUNCT,
-            next,
-            quote_run_cjk,
-        ) {
+        if !quote_in_cjk_context(text, at, limit, *prev_idx != NO_PUNCT, next, quote_run_cjk) {
             *seen_non_blank = true;
             *prev_idx = NO_PUNCT;
             return self.width(grapheme);
@@ -3584,24 +3555,6 @@ impl Metrics {
         *seen_non_blank = true;
         *prev_idx = idx;
         w.max(0.0)
-    }
-
-    /// Single-pass contextual walk over `text` (without font runs or replaced
-    /// ranges) that stops at `prefix_end`, computes the sparse per-row deltas
-    /// up to that point, and returns `None` if a tab is encountered.
-    fn compute_row_cjk_deltas_and_x(
-        &self,
-        text: &str,
-        prefix_end: usize,
-    ) -> Option<(RowCjkDeltas, f32)> {
-        let mut x = 0.0f32;
-        let deltas = self.walk_row_cjk_deltas(text, |at, w| {
-            if at < prefix_end {
-                x += w;
-            }
-            at < prefix_end
-        })?;
-        Some((deltas, x.max(0.0)))
     }
 
     /// Single-pass contextual walk over `text` (without font runs or replaced
@@ -3847,27 +3800,22 @@ impl Fonts {
     fn should_wrap_cjk(&self, tail: &str) -> bool {
         if self.faces.is_empty() {
             match self.base.cjk_chws.get() {
-                Some(true) => return true,
                 Some(false) => return false,
+                Some(true) => return needs_marks(tail),
                 None => {
-                    // Single byte scan: skip `has_cjk_punctuation` for accented
-                    // Latin (all bytes < 0xE2), probe the font once at the
-                    // first CJK/3-byte-plus scalar (>= 0xE3), and only scan for
-                    // `0xE2` marks (em-dash / ellipsis / curly quotes).
-                    let mut has_e2 = false;
-                    for &b in tail.as_bytes() {
-                        if b >= 0xE3 {
-                            return self.has_cjk_chws();
-                        }
-                        if b == 0xE2 {
-                            has_e2 = true;
-                        }
-                    }
-                    return has_e2 && has_cjk_punctuation(tail) && self.has_cjk_chws();
+                    return tail
+                        .as_bytes()
+                        .chunks(256)
+                        .any(|c| c.iter().fold(false, |f, &b| f | (b >= 0xE2)))
+                        && self.has_cjk_chws()
+                        && needs_marks(tail);
                 }
             }
         } else if self.base.cjk_chws.get() == Some(false)
-            && self.faces.iter().all(|f| f.metrics.cjk_chws.get() == Some(false))
+            && self
+                .faces
+                .iter()
+                .all(|f| f.metrics.cjk_chws.get() == Some(false))
         {
             return false;
         }
@@ -3932,7 +3880,13 @@ impl Fonts {
                 CjkFaced::new(self, start, text),
             )
         } else {
-            walk_slice(self, &text[..prefix_end], start, include_end, self.from(start))
+            walk_slice(
+                self,
+                &text[..prefix_end],
+                start,
+                include_end,
+                self.from(start),
+            )
         }
     }
 
@@ -4241,14 +4195,17 @@ impl<'a> CjkFaced<'a> {
             let next_buf = at + 3;
             let mut buf_limit = self.font_limit(at);
             if !fonts.replaced.is_empty() {
-                let r = fonts
-                    .replaced
-                    .partition_point(|m| m.range.start < next_buf);
+                let r = fonts.replaced.partition_point(|m| m.range.start < next_buf);
                 if let Some(m) = fonts.replaced.get(r) {
                     buf_limit = buf_limit.min(m.range.start);
                 }
             }
-            (m, t, tag, buf_limit.saturating_sub(self.base).min(self.text.len()))
+            (
+                m,
+                t,
+                tag,
+                buf_limit.saturating_sub(self.base).min(self.text.len()),
+            )
         };
         let prev = if self.prev_idx != NO_PUNCT
             && (simple || (self.prev_end == at && self.prev_span == span_tag))
@@ -6703,7 +6660,8 @@ mod tests {
             }
             px(w)
         };
-        for sample in ["’“’“，", "“”‘’。", "don’t “say” it’s", "中“”‘’a"] {
+        for sample in ["’“’“，", "“”‘’。", "don’t “say” it’s", "中“”‘’a"]
+        {
             let buf = Buffer::new(sample);
             let mut map = DisplayMap::new(Rc::new(quote_measure), 4);
             map.rebuild(&buf);
