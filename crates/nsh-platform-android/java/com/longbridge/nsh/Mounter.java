@@ -2097,6 +2097,8 @@ final class Mounter {
             a.addListener(new AnimatorListenerAdapter() {
                 @Override
                 public void onAnimationEnd(Animator animation) {
+                    // Left there, it would keep the view after its delete, and `finishMotion` would move it back.
+                    if (layoutAnimators.get(id) == animation) layoutAnimators.remove(id);
                     if (f.mover == animation) f.mover = null;
                     if (v instanceof Box) ((Box) v).followEnded(animation);
                 }
@@ -6266,6 +6268,14 @@ final class Mounter {
     /** Whether event mask {@code events} holds a tap listener ({@link #handlesTap}). */
     static boolean hasTap(long events) {
         return (events & (1L << Native.PRESS | 1L << Native.PRESS_IN | 1L << Native.PRESS_OUT)) != 0;
+    }
+
+    /** Whether {@code id} is a link view carrying a touch link context menu ({@code TextView} linked image). */
+    boolean isLinkMenuBox(int id) {
+        A11y a = a11y.get(id);
+        return a != null && a.role == A11y.ROLE_LINK
+                && wants(id, Native.LONG_PRESS)
+                && wants(id, Native.CONTEXT_MENU);
     }
 
     boolean hasPan(int id) {

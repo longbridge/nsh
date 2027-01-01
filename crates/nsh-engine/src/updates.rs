@@ -1105,6 +1105,7 @@ pub fn verify_download(
         ));
     }
     crate::runs_on(&package, host).map_err(|e| e.to_string())?;
+    crate::runs_code(&package)?;
     Ok(package.app)
 }
 
@@ -1146,6 +1147,7 @@ pub fn verify_extension_download(
         roots,
         policy: policy.clone(),
         profile: host.clone(),
+        code: EXTENSION_CODE,
     };
     let trust = host.trust(dir)?;
     let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -1352,7 +1354,26 @@ pub(crate) struct ExtensionHost {
     policy: Policy,
     /// What the app offers packages: an extension needs at most this.
     profile: HostProfile,
+    /// The version of the code its VM takes ([`code_version`]).
+    code: &'static str,
 }
+
+/// The version of the code of extensions an app of `bundle` runs: QuickJS's
+/// bytecode (or the source, for another version's), nshs's sources.
+fn code_version(bundle: &Bundle) -> &'static str {
+    #[cfg(feature = "nshs")]
+    if bundle.is_nshs() {
+        return nsh_nshs::extensions::EXTENSION_VERSION;
+    }
+    let _ = bundle;
+    EXTENSION_CODE
+}
+
+/// [`code_version`] of an app of no bundle at hand: the VM there is.
+#[cfg(feature = "js-core")]
+const EXTENSION_CODE: &str = crate::BYTECODE_VERSION;
+#[cfg(not(feature = "js-core"))]
+const EXTENSION_CODE: &str = nsh_nshs::extensions::EXTENSION_VERSION;
 
 type Host = ExtensionHost;
 
@@ -1394,6 +1415,7 @@ impl ExtensionHost {
                 .collect(),
             policy: bundle.policy.clone(),
             profile: profile.clone(),
+            code: code_version(bundle),
         })
     }
 
@@ -1469,7 +1491,7 @@ fn verify_extension(
             reason,
         })
     };
-    let package = match trust.verify(bytes, crate::BYTECODE_VERSION) {
+    let package = match trust.verify(bytes, host.code) {
         Ok(package) => package,
         Err(err @ nsh_package::Error::RuntimeTooOld { .. }) => {
             return Err(incompatible(err.to_string()));
@@ -1510,6 +1532,14 @@ fn verify_extension(
     }
     if let Err(unmet) = crate::runs_on(&package, &host.profile) {
         return Err(incompatible(unmet.to_string()));
+    }
+    #[cfg(feature = "nshs")]
+    if host.code == nsh_nshs::extensions::EXTENSION_VERSION && package.bytecode().is_none() {
+        return Err(incompatible(
+            "it was published for apps on QuickJS (`nsh publish --extension --nshs` makes one \
+             for apps on either)"
+                .into(),
+        ));
     }
     if let Some(json) = &package.capabilities {
         let (declared, dropped) = nsh_core::access::Capabilities::from_json_lenient(json)
@@ -1650,7 +1680,7 @@ fn choose_extension(
                 remove(&next);
             }
             // Its assets first: a trial that cannot have them does not start.
-            Ok((package, raw)) => match unpack_extension(&package, dir) {
+            Ok((mut package, raw)) => match unpack_extension(&mut package, dir) {
                 Ok(assets) => match install(&raw, &next, &trying) {
                     Ok(()) => chosen = Some((package, assets)),
                     Err(err) => log::error!("extensions: cannot start {id}'s trial: {err}"),
@@ -1675,7 +1705,7 @@ fn choose_extension(
     let on_trial = chosen.is_some();
     let (package, assets) = match (chosen, installed) {
         (Some(chosen), _) => chosen,
-        (None, Some(Ok(package))) => match unpack_extension(&package, dir) {
+        (None, Some(Ok(mut package))) => match unpack_extension(&mut package, dir) {
             Ok(assets) => {
                 record_installed(trust, updates, &host.roots, &package.receipt());
                 (package, assets)
@@ -1722,7 +1752,7 @@ fn choose_installed_extension(
     if !current.exists() {
         return None;
     }
-    let package = match open_extension(&current, id, trust, host) {
+    let mut package = match open_extension(&current, id, trust, host) {
         Ok((package, _)) => package,
         Err(Refused::Incompatible(unloaded)) => return Some(Err(unloaded)),
         Err(Refused::Invalid(err) | Refused::Unavailable(err)) => {
@@ -1730,7 +1760,7 @@ fn choose_installed_extension(
             return None;
         }
     };
-    match unpack_extension(&package, dir) {
+    match unpack_extension(&mut package, dir) {
         Ok(assets) => Some(Ok(launched_extension(&package, assets, None))),
         Err(err) => {
             log::error!("extensions: cannot write {id}'s assets: {err}");
@@ -1975,7 +2005,7 @@ pub(crate) fn read_confined_asset(base: &Path, rel: &str) -> Result<Vec<u8>, Str
     read_confined_file(
         base,
         &segments,
-        nsh_js::runtime_extensions::MAX_PACKAGE_BYTES,
+        nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES,
     )
 }
 
@@ -1983,9 +2013,11 @@ pub(crate) fn read_confined_asset(base: &Path, rel: &str) -> Result<Vec<u8>, Str
 /// `dir/assets/<package identity>/ext/<id>/` via a fresh staging directory,
 /// enforcing symlink confinement, case-collision rejection, file count and
 /// total byte bounds. Partial extractions are deleted on any error, which is
-/// [`Refused::Unavailable`] when writing them failed.
+/// [`Refused::Unavailable`] when writing them failed. Those written before are
+/// used, and compared with the package's on a thread. Takes the assets out of
+/// `package`.
 fn unpack_extension(
-    package: &VerifiedPackage,
+    package: &mut VerifiedPackage,
     dir: &Path,
 ) -> Result<Option<PathBuf>, Refused<String>> {
     if package.assets.is_empty() {
@@ -2018,24 +2050,22 @@ fn unpack_extension(
     let assets_root = ensure_confined_dir(dir, &[ASSETS]).map_err(Refused::Unavailable)?;
     let base = assets_root.join(&package.sha256);
     reject_symlink(&base).map_err(Refused::Unavailable)?;
-    let done = base.join(crate::COMPLETE);
-    if let Ok(meta) = std::fs::symlink_metadata(&done)
-        && meta.file_type().is_file()
-        && !meta.file_type().is_symlink()
-    {
+    let at = [EXTENSIONS_URL, &package.app.id.clone()];
+    let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stage_name = format!(".stage-{}-{}-{nonce}", package.sha256, std::process::id());
+    let package = crate::package_assets::Package::take(package);
+    if crate::package_assets::complete(&base) {
+        crate::package_assets::check(&base, &at, &base, package);
         return Ok(Some(base));
     }
 
-    let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
-    let stage_name = format!(".stage-{}-{}-{nonce}", package.sha256, std::process::id());
     let stage = assets_root.join(&stage_name);
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir(&stage)
         .map_err(|e| Refused::Unavailable(format!("{}: {e}", stage.display())))?;
 
     let write_res = (|| -> Result<(), Refused<String>> {
-        let into = ensure_confined_dir(&stage, &[EXTENSIONS_URL, &package.app.id])
-            .map_err(Refused::Unavailable)?;
+        let into = ensure_confined_dir(&stage, &at).map_err(Refused::Unavailable)?;
         for (path, data) in &package.assets {
             let parts: Vec<&str> = path.split('/').collect();
             let (file_name, parents) = parts
@@ -2064,13 +2094,11 @@ fn unpack_extension(
             std::io::Write::write_all(&mut file, data)
                 .map_err(|e| Refused::Unavailable(format!("{}: {e}", dest.display())))?;
         }
-        let mut marker = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(stage.join(crate::COMPLETE))
             .map_err(|e| Refused::Unavailable(format!("{}: {e}", stage.display())))?;
-        std::io::Write::write_all(&mut marker, b"")
-            .map_err(|e| Refused::Unavailable(e.to_string()))?;
         Ok(())
     })();
 
@@ -2087,6 +2115,7 @@ fn unpack_extension(
         let _ = std::fs::remove_dir_all(&stage);
         return Err(Refused::Unavailable(format!("{}: {err}", base.display())));
     }
+    nsh_core::extracted::written(&base);
     Ok(Some(base))
 }
 
@@ -2171,7 +2200,7 @@ impl ExtensionTrial {
         let bytes = read_confined_file(
             &self.dir,
             &[&self.trying_file],
-            nsh_js::runtime_extensions::MAX_PACKAGE_BYTES,
+            nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES,
         )?;
         {
             let _trust = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2233,6 +2262,8 @@ pub(crate) struct RuntimeExtensionInstall {
     pub(crate) info: nsh_core::runtime::ExtensionInfo,
     pub(crate) source: String,
     pub(crate) bytecode: Option<Vec<u8>>,
+    /// (nshs's stacks need none.)
+    #[cfg_attr(not(feature = "js-core"), allow(dead_code))]
     pub(crate) source_map: Option<Arc<str>>,
     pub(crate) assets: Option<PathBuf>,
     pub(crate) trial: Arc<ExtensionTrial>,
@@ -2250,7 +2281,7 @@ fn current_extension_info(
     let bytes = read_confined_file(
         dir,
         &[CURRENT],
-        nsh_js::runtime_extensions::MAX_PACKAGE_BYTES,
+        nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES,
     )
     .ok()?;
     let package = verify_extension(trust, &bytes, Some(id), host).ok()?;
@@ -2305,7 +2336,7 @@ fn write_atomic_confined(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(),
 /// app id, API compatibility, host profile, capability ceiling, and bounded
 /// sizes) before touching disk or the running VM.
 pub(crate) fn install_extension_runtime(
-    source: nsh_js::runtime_extensions::Source,
+    source: nsh_core::runtime::extension_requests::Source,
     updates: &Path,
     host: &ExtensionHost,
     running_builds: &std::collections::HashMap<String, u64>,
@@ -2316,20 +2347,20 @@ pub(crate) fn install_extension_runtime(
     let extensions_root = ensure_confined_dir(updates, &[EXTENSIONS])?;
 
     let (bytes, staged_id) = match source {
-        nsh_js::runtime_extensions::Source::Bytes(bytes) => {
+        nsh_core::runtime::extension_requests::Source::Bytes(bytes) => {
             if bytes.is_empty() {
                 return Err("extension package is empty".into());
             }
-            if bytes.len() > nsh_js::runtime_extensions::MAX_PACKAGE_BYTES {
+            if bytes.len() > nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES {
                 return Err(format!(
                     "extension package size {} exceeds limit of {} bytes",
                     bytes.len(),
-                    nsh_js::runtime_extensions::MAX_PACKAGE_BYTES
+                    nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES
                 ));
             }
             (bytes, None)
         }
-        nsh_js::runtime_extensions::Source::Staged(id) => {
+        nsh_core::runtime::extension_requests::Source::Staged(id) => {
             if !is_valid_extension_id(&id) {
                 return Err(format!("{id:?} is no extension id"));
             }
@@ -2340,7 +2371,7 @@ pub(crate) fn install_extension_runtime(
             let bytes = read_confined_file(
                 &extensions_root,
                 &[&id, NEXT],
-                nsh_js::runtime_extensions::MAX_PACKAGE_BYTES,
+                nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES,
             )
             .map_err(|e| format!("no staged package for extension {id:?}: {e}"))?;
             (bytes, Some(id))
@@ -2398,7 +2429,7 @@ pub(crate) fn install_extension_runtime(
 
     // Extract assets FIRST before touching staged package files so a failed
     // extraction never consumes `next.nshpkg` or disturbs active trials.
-    let assets = unpack_extension(&package, &dir)
+    let assets = unpack_extension(&mut package, &dir)
         .map_err(|err| format!("cannot unpack assets for {id}: {err}"))?;
     let trying_file = format!("{TRYING_PREFIX}{}.nshpkg", package.sha256);
     if let Err(err) = write_atomic_confined(&dir, &trying_file, stored_bytes) {
@@ -2408,8 +2439,12 @@ pub(crate) fn install_extension_runtime(
         return Err(err);
     }
     if staged_id.is_some()
-        && read_confined_file(&dir, &[NEXT], nsh_js::runtime_extensions::MAX_PACKAGE_BYTES)
-            .is_ok_and(|next_bytes| next_bytes == bytes)
+        && read_confined_file(
+            &dir,
+            &[NEXT],
+            nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES,
+        )
+        .is_ok_and(|next_bytes| next_bytes == bytes)
     {
         remove(&dir.join(NEXT));
     }
@@ -2517,6 +2552,21 @@ mod tests {
     }
 
     impl Keys {
+        /// Build `build_number` of [`ID`] with an asset no disk takes: its name
+        /// is too long.
+        fn unwritable_package(&self, build_number: u64) -> Vec<u8> {
+            let app = nsh_package::App {
+                id: ID.into(),
+                name: "App".into(),
+                version: format!("1.0.{build_number}"),
+                build: build_number,
+            };
+            let contents = Contents::new(app, "0;")
+                .asset("a.txt", b"a".to_vec())
+                .asset("x".repeat(300), b"b".to_vec());
+            nsh_package::build(&contents, &self.release, &self.cert).unwrap()
+        }
+
         fn new() -> Keys {
             let root = SecretKey::generate().unwrap();
             let release = SecretKey::generate().unwrap();
@@ -3366,6 +3416,7 @@ mod tests {
                     ..Policy::default()
                 },
                 profile: any_host(),
+                code: crate::BYTECODE_VERSION,
             }
         }
     }
@@ -3911,33 +3962,131 @@ mod tests {
         assert!(dir.join(CURRENT).exists() && dir.join(NEXT).exists());
         assert!(!dir.join(TRYING).exists());
         remove(&dir.join(PACKAGES));
-        // Some are written and one is not: a directory is where it goes.
+        // Some are written and one is not.
+        let downloaded = std::fs::read(dir.join(NEXT)).unwrap();
         let trust = keys.shipped(1).trust(&dir).unwrap();
-        let bytes = std::fs::read(dir.join(NEXT)).unwrap();
+        let bytes = keys.unwritable_package(3);
         let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
         let next = dir.join(PACKAGES).join(ID).join(&package.sha256);
-        std::fs::create_dir_all(next.join("assets/a.txt/x")).unwrap();
+        put(&dir, NEXT, &bytes);
         let chosen = choose(&dir, &keys.shipped(1), &any_host());
         // The installed one runs, and what was written is gone.
         assert_eq!(chosen_build(&chosen), Some(2));
         assert!(dir.join(NEXT).exists() && !next.exists());
+        put(&dir, NEXT, &downloaded);
         let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
         assert_eq!((chosen.loaded.app.build, chosen.trial.is_some()), (3, true));
+    }
+
+    /// The launch goes on while they are compared: it deletes the packages
+    /// before, which it holds the lock for that marking them takes.
+    #[test]
+    fn a_launch_does_not_wait_for_its_assets_to_be_compared() {
+        let (keys, dir) = (Keys::new(), temp("compared"));
+        put(&dir, CURRENT, &keys.package(ID, 2));
+        let launch = || {
+            choose(&dir, &keys.shipped(1), &any_host())
+                .unwrap()
+                .loaded
+                .assets
+        };
+        let assets = launch();
+        let old = dir.join(PACKAGES).join(ID).join("old");
+        for (change, found) in [(false, false), (true, true), (false, false)] {
+            std::fs::create_dir_all(old.join("assets")).unwrap();
+            put(&old, "assets/a.txt", b"old");
+            put(&old, crate::COMPLETE, b"");
+            if change {
+                put(&assets, "a.txt", b"3");
+            }
+            assert_eq!(launch(), assets);
+            assert!(!old.exists());
+            assert_eq!(nsh_core::extracted::changed(&assets).is_some(), found);
+        }
+        assert_eq!(std::fs::read(assets.join("a.txt")).unwrap(), b"2");
     }
 
     #[test]
     fn a_failed_unpacking_deletes_nothing_others_may_be_writing() {
         let (keys, dir) = (Keys::new(), temp("unpacking"));
         let trust = keys.shipped(1).trust(&dir).unwrap();
-        let bytes = keys.package(ID, 2);
+        // One of its assets cannot be written.
+        let bytes = keys.unwritable_package(2);
         let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
         let unpacked = dir.join(ID).join(&package.sha256);
-        // An asset another process wrote, and one that cannot be written.
-        std::fs::create_dir_all(unpacked.join("assets/a.txt/x")).unwrap();
+        // Written by another process.
+        std::fs::create_dir_all(unpacked.join("assets")).unwrap();
         put(&unpacked, "assets/b.txt", b"b");
         assert!(crate::verify_package(&trust, &bytes, &dir, &any_host()).is_err());
         assert!(unpacked.join("assets/b.txt").exists());
         assert!(!unpacked.join(crate::COMPLETE).exists());
+    }
+
+    #[test]
+    fn an_extensions_extracted_assets_are_checked_against_its_package() {
+        let keys = extension_keys(&["com.example.app.*"]);
+        let dir = temp("ext-assets");
+        let trust = keys.host((1, 4), None).trust(&dir).unwrap();
+        let bytes = keys.extension(Ext::default());
+        let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
+        let unpack = || {
+            unpack_extension(&mut package.clone(), &dir)
+                .unwrap_or_else(|_| panic!("refused"))
+                .unwrap()
+        };
+        let changed = |base: &Path| nsh_core::extracted::changed(base);
+        let base = unpack();
+        assert!(changed(&base).is_none());
+        assert_eq!(unpack(), base);
+        assert!(changed(&base).is_none());
+        let (_, data) = &package.assets[0];
+        let files = base.join(EXTENSIONS_URL).join(EXT);
+        put(&files, "a.txt", b"other");
+        put(&files, "more.txt", b"more");
+        // Found while it runs, and written again the next time.
+        assert_eq!(unpack(), base);
+        let found = changed(&base).unwrap();
+        assert!(found.may_have(&format!("ext/{EXT}/a.txt")) && !found.may_have("a.txt"));
+        assert_eq!(unpack(), base);
+        assert!(changed(&base).is_none());
+        assert_eq!(&std::fs::read(files.join("a.txt")).unwrap(), data);
+        assert!(!files.join("more.txt").exists());
+    }
+
+    /// A disk that ignores case has both in one directory: they are still
+    /// what the package holds, and are not extracted again.
+    #[test]
+    fn an_extensions_directories_may_differ_in_case_only() {
+        let keys = extension_keys(&["com.example.app.*"]);
+        let dir = temp("ext-case");
+        let trust = keys.host((1, 4), None).trust(&dir).unwrap();
+        let app = nsh_package::App {
+            id: EXT.into(),
+            name: "Tools".into(),
+            version: "0.1.2".into(),
+            build: 2,
+        };
+        let contents = Contents::new(app, "export default () => {};")
+            .asset("Img/a.png", b"a".to_vec())
+            .asset("img/b.png", b"b".to_vec())
+            .extension(nsh_package::Extension::new(ID, ApiVersion::new(1, 2)));
+        let bytes = nsh_package::build(&contents, &keys.release, &keys.cert).unwrap();
+        let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
+        let unpack = || {
+            unpack_extension(&mut package.clone(), &dir)
+                .unwrap_or_else(|_| panic!("refused"))
+                .unwrap()
+        };
+        let base = unpack();
+        // Outside the assets, so it stays only while the directory does.
+        put(&base, "kept", b"");
+        assert_eq!(unpack(), base);
+        assert!(nsh_core::extracted::changed(&base).is_none());
+        assert_eq!(unpack(), base);
+        assert!(base.join("kept").exists());
+        let files = base.join(EXTENSIONS_URL).join(EXT);
+        assert_eq!(std::fs::read(files.join("Img/a.png")).unwrap(), b"a");
+        assert_eq!(std::fs::read(files.join("img/b.png")).unwrap(), b"b");
     }
 
     #[test]
@@ -4134,15 +4283,19 @@ mod tests {
         }
     }
 
-    /// Every file and directory under `dir`, with the files' contents.
+    /// Every file and directory under `dir`, with the files' contents. Not what
+    /// marks extracted assets says of them: a launch's thread writes that,
+    /// once they are no longer new.
     fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
+            let (path, name) = (entry.path(), entry.file_name());
             if path.is_dir() {
                 found.extend(tree(&path));
                 found.push((path, Vec::new()));
-            } else if entry.file_name() != "lock" {
+            } else if name == crate::COMPLETE {
+                found.push((path, Vec::new()));
+            } else if name != "lock" && !name.to_string_lossy().starts_with(".part-") {
                 let bytes = std::fs::read(&path).unwrap();
                 found.push((path, bytes));
             }
@@ -4319,7 +4472,7 @@ mod tests {
 
         // Activate staged package -> writes trying-<sha256>.nshpkg and unpacks assets.
         let v2_install = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Staged(EXT.into()),
+            nsh_core::runtime::extension_requests::Source::Staged(EXT.into()),
             &updates,
             &host,
             &empty_running,
@@ -4381,7 +4534,7 @@ mod tests {
             ("same_build", same_build),
         ] {
             let err = install_extension_runtime(
-                nsh_js::runtime_extensions::Source::Bytes(bytes),
+                nsh_core::runtime::extension_requests::Source::Bytes(bytes),
                 &updates,
                 &host,
                 &empty_running,
@@ -4392,7 +4545,7 @@ mod tests {
         for bad_id in ["", ".", "..", "../escape", "a/b", "ext#1"] {
             assert!(
                 install_extension_runtime(
-                    nsh_js::runtime_extensions::Source::Staged(bad_id.into()),
+                    nsh_core::runtime::extension_requests::Source::Staged(bad_id.into()),
                     &updates,
                     &host,
                     &empty_running,
@@ -4410,7 +4563,7 @@ mod tests {
             ..Ext::default()
         });
         let v3_fail = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v3),
+            nsh_core::runtime::extension_requests::Source::Bytes(v3),
             &updates,
             &host,
             &empty_running,
@@ -4432,7 +4585,7 @@ mod tests {
             ..Ext::default()
         });
         let v4_ok = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v4.clone()),
+            nsh_core::runtime::extension_requests::Source::Bytes(v4.clone()),
             &updates,
             &host,
             &empty_running,
@@ -4454,7 +4607,7 @@ mod tests {
         uninstall_extension_runtime(EXT, &updates).unwrap();
         assert!(
             install_extension_runtime(
-                nsh_js::runtime_extensions::Source::Bytes(ext_keys.extension(Ext {
+                nsh_core::runtime::extension_requests::Source::Bytes(ext_keys.extension(Ext {
                     build: 3,
                     ..Ext::default()
                 })),
@@ -4466,7 +4619,7 @@ mod tests {
             "rollback below accepted build 4 must stay blocked after uninstall"
         );
         let reinstalled = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v4),
+            nsh_core::runtime::extension_requests::Source::Bytes(v4),
             &updates,
             &host,
             &empty_running,
@@ -4571,14 +4724,14 @@ mod tests {
             ..Ext::default()
         });
         let r2 = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v2.clone()),
+            nsh_core::runtime::extension_requests::Source::Bytes(v2.clone()),
             &updates,
             &host,
             &empty_running,
         )
         .unwrap();
         let r3 = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v3.clone()),
+            nsh_core::runtime::extension_requests::Source::Bytes(v3.clone()),
             &updates,
             &host,
             &empty_running,
@@ -4624,7 +4777,7 @@ mod tests {
             ..Ext::default()
         });
         let r1 = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v1),
+            nsh_core::runtime::extension_requests::Source::Bytes(v1),
             &updates,
             &host,
             &empty_running,
@@ -4640,7 +4793,7 @@ mod tests {
         });
         assert!(
             install_extension_runtime(
-                nsh_js::runtime_extensions::Source::Bytes(alias),
+                nsh_core::runtime::extension_requests::Source::Bytes(alias),
                 &updates,
                 &host,
                 &empty_running,
@@ -4674,7 +4827,7 @@ mod tests {
             });
             assert!(
                 install_extension_runtime(
-                    nsh_js::runtime_extensions::Source::Bytes(sym_pkg),
+                    nsh_core::runtime::extension_requests::Source::Bytes(sym_pkg),
                     &updates,
                     &host,
                     &empty_running,
@@ -4710,11 +4863,11 @@ mod tests {
         std::fs::create_dir_all(&ext_dir).unwrap();
         let oversized = std::fs::File::create(ext_dir.join(NEXT)).unwrap();
         oversized
-            .set_len((nsh_js::runtime_extensions::MAX_PACKAGE_BYTES + 1) as u64)
+            .set_len((nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES + 1) as u64)
             .unwrap();
         assert!(
             install_extension_runtime(
-                nsh_js::runtime_extensions::Source::Staged(EXT.into()),
+                nsh_core::runtime::extension_requests::Source::Staged(EXT.into()),
                 &updates,
                 &host,
                 &empty_running,
@@ -4740,7 +4893,7 @@ mod tests {
         let colliding = build(&contents, &ext_keys.release, &ext_keys.cert).unwrap();
         assert!(
             install_extension_runtime(
-                nsh_js::runtime_extensions::Source::Bytes(colliding),
+                nsh_core::runtime::extension_requests::Source::Bytes(colliding),
                 &updates,
                 &host,
                 &empty_running,
@@ -4782,7 +4935,7 @@ mod tests {
         assert!(raw.len() > compressed.len());
 
         let ready = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(compressed),
+            nsh_core::runtime::extension_requests::Source::Bytes(compressed),
             &updates,
             &host,
             &empty_running,

@@ -1365,6 +1365,8 @@ mod tests {
                         EventPayload::Map(vec![
                             ("composing", PayloadValue::Bool(true)),
                             ("text", PayloadValue::Str("ni".into())),
+                            // Only the first event says where the text starts.
+                            ("at", PayloadValue::Number(0.0)),
                         ])
                     ),
                     (

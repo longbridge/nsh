@@ -1693,6 +1693,13 @@ impl<'a, 'input> Sheets<'a, 'input> {
         *self.classes.get_or_init(|| class_bits(doc))
     }
 
+    /// Takes the next element of the document, which is neither a `<style>` nor a
+    /// `<use>`.
+    #[inline(always)]
+    pub(super) fn add_other(&mut self) {
+        self.elements += 1;
+    }
+
     /// Takes the next element of the document.
     pub(super) fn add(&mut self, node: Node<'a, 'input>) {
         self.elements += 1;
@@ -1828,7 +1835,7 @@ mod tests {
         });
         added.unwrap();
         let mut sheets = Sheets::default();
-        let mut references = References::of(&doc, &mut sheets);
+        let mut references = References::of(&doc, &mut sheets, None);
         let all = Copies::new(&sheets, |id: &str| references.first(id)).all(&sheets.uses);
         assert!(all.is_none_or(|all| all >= real), "{all:?} {real} {body}");
         let most = sheets.most_copies(|id| references.first(id));

@@ -43,6 +43,41 @@ use resvg::{tiny_skia, usvg};
 
 use crate::geometry::{DevicePixels, Points, Size};
 
+/// Makes a function `$name` that calls `$inner` with what the processor has: of
+/// x86-64 only 16 bytes at a time are certain, and nearly all have 32, which takes
+/// half as many instructions or fewer. Those have the two for single bits too. `$inner`
+/// has to be inlined, with all in it that goes through many bytes. With `::<WIDE>` it is
+/// told whether the processor has them.
+macro_rules! with_avx2 {
+    ($name:ident, $inner:ident($($arg:ident: $type:ty),*) -> $result:ty) => {
+        with_avx2!($name, $inner, $inner, ($($arg: $type),*) -> $result);
+    };
+    ($name:ident, $inner:ident::<WIDE>($($arg:ident: $type:ty),*) -> $result:ty) => {
+        with_avx2!($name, $inner::<true>, $inner::<false>, ($($arg: $type),*) -> $result);
+    };
+    ($name:ident, $wide:expr, $plain:expr, ($($arg:ident: $type:ty),*) -> $result:ty) => {
+        #[inline(always)]
+        fn $name($($arg: $type),*) -> $result {
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "avx2,bmi1,popcnt")]
+            fn wide($($arg: $type),*) -> $result {
+                $wide($($arg),*)
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("bmi1")
+                && is_x86_feature_detected!("popcnt")
+            {
+                // SAFETY: the processor has them.
+                return unsafe { wide($($arg),*) };
+            }
+            $plain($($arg),*)
+        }
+    };
+}
+
+mod arcs;
 mod drawing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod drawings;
@@ -166,8 +201,9 @@ pub enum Error {
     /// lead: a `<use>` target counts at each use, and shared patterns, masks
     /// and clip paths count each time they are drawn. Also an element of more
     /// than 1024 attributes, more or longer namespaces than a drawing needs,
-    /// and styles that take the CSS parser seconds. Its [`drawing`] may also
-    /// exceed the limit on path segments stored or replayed.
+    /// styles that take the CSS parser seconds, and an arc of a radius that
+    /// makes it a very large number of curves. Its [`drawing`] may also exceed
+    /// the limit on path segments stored or replayed.
     TooManyNodes,
     /// The parser or the renderer panicked on it.
     Panicked,
@@ -202,7 +238,7 @@ impl fmt::Display for Error {
                 f,
                 "walking or drawing the SVG would visit more than {} nodes or too many path \
                  segments, or nest more than {MAX_DEPTH} elements deep, or its attributes, \
-                 namespaces or styles take too long to read",
+                 namespaces or styles take too long to read, or an arc is too large",
                 layers::MAX_VISITS
             ),
             Error::Panicked => write!(f, "the SVG renderer panicked on this document"),
@@ -270,10 +306,14 @@ fn guarded_nesting<T: Send>(
     }
     caught(|| {
         let text = &*text_of(bytes)?;
-        let checked = checked(text)?;
-        let nesting = Nesting::of(&checked.doc)
+        let (mut checked, has_sheets) = checked(text)?;
+        let nesting = Nesting::of(&checked.doc, has_sheets)
             .filter(|nesting| nesting.levels <= MAX_LEVELS)
             .ok_or(Error::TooManyNodes)?;
+        // A short document has few styles, but a `<use>` may copy them many times.
+        if nesting.uses && limits::is_short(text) {
+            (checked.css, _) = limits::check_css(&checked.doc)?;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if nesting.cyclic || nesting.levels > MAX_INLINE_LEVELS {
             return std::thread::scope(|scope| {
@@ -407,7 +447,7 @@ fn resolvers<'a>() -> usvg::Resolvers<'a> {
 /// Parses the SVG `checked`, whose text is `text`, loading the system fonts
 /// only when the document actually lays out text.
 fn parse(checked: Checked<'_>, text: &str) -> Result<usvg::Tree, Error> {
-    let has_text = check_text(&checked.doc, checked.css.as_ref())?;
+    let has_text = check_drawn(&checked.doc, checked.css.as_ref())?;
     let fonts = fonts::DocumentFonts::new(&FONTS);
     let mut resolvers = resolvers();
     // Loading the system fonts maps every font file; a document with no text
@@ -423,7 +463,7 @@ fn parse(checked: Checked<'_>, text: &str) -> Result<usvg::Tree, Error> {
 /// and `css` what that read.
 fn parse_drawing(text: &str, css: Option<CssRead>) -> Result<usvg::Tree, Error> {
     let doc = xml_checked(text)?;
-    check_text(&doc, css.as_ref())?;
+    check_drawn(&doc, css.as_ref())?;
     let checked = Checked { doc, css };
     parse_tree(checked, text, &usvg::Options::default(), &resolvers())
 }
@@ -438,9 +478,29 @@ fn text_of(bytes: &[u8]) -> Result<Cow<'_, str>, Error> {
     if bytes.len() > MAX_BYTES {
         return Err(Error::TooLarge);
     }
-    std::str::from_utf8(bytes)
-        .map(Cow::Borrowed)
-        .map_err(|_| Error::Invalid("not UTF-8".into()))
+    if !is_utf8(bytes) {
+        return Err(Error::Invalid("not UTF-8".into()));
+    }
+    // SAFETY: it was just looked at.
+    Ok(Cow::Borrowed(unsafe {
+        std::str::from_utf8_unchecked(bytes)
+    }))
+}
+
+/// Whether `bytes` are UTF-8. Nearly all pictures are ASCII, which the compiler makes
+/// this tell several times as fast as what the standard library has: that only looks
+/// at what follows.
+fn is_utf8(bytes: &[u8]) -> bool {
+    const LOT: usize = 256;
+
+    let is_ascii = |bytes: &[u8]| bytes.iter().fold(0, |all, byte| all | byte) < 0x80;
+    let mut rest = bytes;
+    while let Some((lot, after)) = rest.split_first_chunk::<LOT>()
+        && is_ascii(lot)
+    {
+        rest = after;
+    }
+    (rest.len() < LOT && is_ascii(rest)) || std::str::from_utf8(rest).is_ok()
 }
 
 #[cfg(test)]
@@ -450,7 +510,7 @@ fn parse_with(
     resolvers: &usvg::Resolvers<'_>,
 ) -> Result<usvg::Tree, Error> {
     let text = &*text_of(bytes)?;
-    let checked = checked(text)?;
+    let (checked, _) = checked(text)?;
     check_text(&checked.doc, checked.css.as_ref())?;
     parse_tree(checked, text, options, resolvers)
 }
@@ -514,8 +574,42 @@ fn parse_tree(
 /// their characters has a position, which begins a new chunk: see [`spans`].
 fn check_text(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bool, Error> {
     let mut sheets = matching::Sheets::default();
-    let mut references = References::of(doc, &mut sheets);
-    matching::check(doc, &sheets, css, |id| references.first(id))?;
+    let references = References::of(doc, &mut sheets, None);
+    check_references(doc, css, &sheets, references)
+}
+
+/// [`check_text`] for a document that usvg makes the curves of: it has no arc of
+/// a large radius either.
+fn check_drawn(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bool, Error> {
+    let mut sheets = matching::Sheets::default();
+    let mut arcs = arcs::Arcs::default();
+    let references = References::of(doc, &mut sheets, Some(&mut arcs));
+    arcs.check(doc)?;
+    check_references(doc, css, &sheets, references)
+}
+
+fn check_references<'a, 'input>(
+    doc: &'a roxmltree::Document<'input>,
+    css: Option<&CssRead>,
+    sheets: &matching::Sheets<'a, 'input>,
+    mut references: References<'a, 'input>,
+) -> Result<bool, Error> {
+    matching::check(doc, sheets, css, |id| references.first(id))?;
+    // The walk would find no text.
+    match references.plain_resource() {
+        Some(false) if is_small(doc) => return Ok(false),
+        Some(true) if sheets.styles.is_empty() && is_tiny(doc) => return Ok(false),
+        _ => {}
+    }
+    walk_text(doc, sheets, references)
+}
+
+/// Goes through what is drawn, with each reference to it.
+fn walk_text<'a, 'input>(
+    doc: &'a roxmltree::Document<'input>,
+    sheets: &matching::Sheets<'a, 'input>,
+    references: References<'a, 'input>,
+) -> Result<bool, Error> {
     let mut scan = TextScan::of(references);
     scan.has_styles = !sheets.styles.is_empty();
     scan.style = sheets
@@ -524,9 +618,6 @@ fn check_text(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bo
         .copied()
         .filter(|_| sheets.styles.len() == 1);
     let references = &mut scan.references;
-    if references.is_plain() {
-        return Ok(false);
-    }
     if references.resources.is_empty() {
         let total = scan.document(doc)?;
         if u64::from(total.layout) <= MAX_LAYOUT {
@@ -541,12 +632,50 @@ fn check_text(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bo
         references.styled(&sheets.styles)
     };
     if !matches!(styled, Styled::Unknown)
-        && let Some(result) = scan.bound(doc, &sheets, styled)
+        && let Some(result) = scan.bound(doc, sheets, styled)
     {
         return result;
     }
     drop(scan);
     exact::check_text(doc)
+}
+
+/// Whether `doc` has no more nodes, and none nested deeper, than [`check_text`]
+/// may walk through.
+fn is_small(doc: &roxmltree::Document<'_>) -> bool {
+    let count = doc.descendants().len();
+    // It is no deeper than it has nodes.
+    count <= MAX_DEPTH as usize
+        || (count <= layers::MAX_VISITS as usize
+            && limits::levels(doc).all(|(_, level)| level <= MAX_DEPTH + 1))
+}
+
+/// Whether `doc`, which has one resource and no stylesheet, is an icon that
+/// [`check_text`] may walk through, whatever refers to the resource.
+fn is_tiny(doc: &roxmltree::Document<'_>) -> bool {
+    let text = doc.input_text();
+    let count = doc.descendants().len();
+    // An element may inherit all references, and each leads to all elements at most.
+    let is_few = |references: usize| {
+        let visits = count.saturating_mul(count).saturating_mul(1 + references);
+        visits <= layers::MAX_VISITS as usize / 8
+    };
+    // An entity could hold any number of references. Without one, a reference
+    // takes six bytes at least, one of them a `#`. A resource that refers to itself
+    // is cut there, so nothing is more than about twice as deep as there are nodes.
+    text.starts_with("<svg")
+        && is_few(0)
+        && (is_few(text.len() / 6) || (text.len() <= 64 << 10 && is_few(hashes(text))))
+}
+
+/// How many `#` are in `text`. The compiler makes a few instructions of each part.
+fn hashes(text: &str) -> usize {
+    let parts = text.as_bytes().chunks(128);
+    let count = |part: &[u8]| {
+        part.iter()
+            .fold(0, |sum, byte| sum + u8::from(*byte == b'#'))
+    };
+    parts.map(|part| usize::from(count(part))).sum()
 }
 
 /// The most steps [`check_text`] takes: nodes of any kind (comments and text
@@ -1904,21 +2033,26 @@ struct Checked<'a> {
 }
 
 /// Parses the document's XML. What simplecss would take for its styles is
-/// checked here, as [`Nesting`] reads them before usvg does.
-fn checked(text: &str) -> Result<Checked<'_>, Error> {
-    if limits::is_short(text) {
-        let doc = xml_checked(text)?;
-        return Ok(Checked { doc, css: None });
+/// checked here, as [`Nesting`] reads them before usvg does. Those of a short
+/// document are not: only the copies of a `<use>` could take long, and
+/// [`Nesting::uses`] tells whether there are any. Returns false too if the document is
+/// known to have no stylesheet.
+fn checked(text: &str) -> Result<(Checked<'_>, bool), Error> {
+    let is_short = limits::is_short(text);
+    if !is_short {
+        limits::check_xml(text)?;
     }
-    limits::check_xml(text)?;
     let doc = xml_checked(text)?;
-    let css = limits::check_css(&doc)?;
-    Ok(Checked { doc, css })
+    let (css, has_sheets) = match is_short {
+        true => (None, true),
+        false => limits::check_css(&doc)?,
+    };
+    Ok((Checked { doc, css }, has_sheets))
 }
 
 #[cfg(test)]
 fn xml(text: &str) -> Result<roxmltree::Document<'_>, Error> {
-    checked(text).map(|checked| checked.doc)
+    checked(text).map(|(checked, _)| checked.doc)
 }
 
 /// Parses XML whose text [`checked`] checked, before an attribute was added to
@@ -2074,7 +2208,8 @@ pub fn size(bytes: &[u8]) -> Result<Size<Points>, Error> {
         let Some(root) = root_alone(&checked.doc, text, nesting) else {
             return Ok(points(parse(checked, text)?.size()));
         };
-        // What is too much to draw has no size either.
+        // What is too much to draw has no size either, but for a large arc: usvg
+        // makes no curves of it here, and to look for one takes longer than this.
         check_text(&checked.doc, checked.css.as_ref())?;
         // Not held beside the next one, which has no stylesheet.
         drop(checked);

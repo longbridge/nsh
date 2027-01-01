@@ -10,7 +10,7 @@ use std::{
 
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, MountBatch, Size, platform::Os};
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
+use nsh_engine::{Engine, EngineConfig, Environment};
 
 use crate::{ChannelSink, rust_classes::shown};
 
@@ -51,15 +51,15 @@ impl App {
                 r#"import {{ mount, signal, Text }} from "nsh";
 import process from "process";
 const shown = signal("waiting");
-const show = (text) => shown.set(text);
-const report = (text) => shown.set(`done ${{text}}`);
+const show = (text: string) => shown.set(text);
+const report = (text: string) => shown.set(`done ${{text}}`);
 {body}
 mount(() => <Text>{{shown()}}</Text>);
 "#
             ),
         )
         .unwrap();
-        let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        let bundled = crate::vm::bundle(&nsh_bundler::BundleOptions {
             entry,
             minify: false,
             split: false,
@@ -67,7 +67,7 @@ mount(() => <Text>{{shown()}}</Text>);
             ..Default::default()
         })
         .unwrap();
-        let bundle = Bundle::source(bundled.code)
+        let bundle = crate::vm::source(bundled.code)
             .with_app_id(Some("com.example.process"))
             .with_system_paths(paths(&root))
             .with_capabilities_json(Some(&capabilities.to_string()))
@@ -168,7 +168,7 @@ fn assert_stopped(pid: u32) {
 #[test]
 fn output_arrives_before_a_stdin_round_trip_and_the_exit_comes_last() {
     let app = App::start(
-        r#"const events = [];
+        r#"const events: (string | number | null | undefined)[][] = [];
 const child = process.spawn("/bin/sh", ["-c", 'printf ready; read line; printf "%s" "$line"; printf err >&2'], { stdin: "pipe" });
 if (child.on("stdout", (text) => {
   events.push(["out", text]);
@@ -231,14 +231,14 @@ fn run_names_every_common_signal_that_ends_the_child() {
 fn a_refused_command_and_a_failed_launch_throw_and_run_rejects_both() {
     let app = App::start(
         r#"(async () => {
-  const lines = [];
-  const shape = (e) => `${e.constructor.name} ${e.code} ${e.syscall} ${e.path}`;
-  const denial = (e) => `${e.constructor.name} ${e.code} ${e.permission} ${e.resource}`;
-  try { process.spawn("definitely-not-granted"); lines.push("spawned"); } catch (e) { lines.push(denial(e)); }
-  try { process.spawn("/nonexistent/nsh-fixture"); lines.push("spawned"); } catch (e) { lines.push(shape(e)); }
-  let refused;
+  const lines: string[] = [];
+  const shape = (e: any) => `${e.constructor.name} ${e.code} ${e.syscall} ${e.path}`;
+  const denial = (e: any) => `${e.constructor.name} ${e.code} ${e.permission} ${e.resource}`;
+  try { process.spawn("definitely-not-granted"); lines.push("spawned"); } catch (e: any) { lines.push(denial(e)); }
+  try { process.spawn("/nonexistent/nsh-fixture"); lines.push("spawned"); } catch (e: any) { lines.push(shape(e)); }
+  let refused: ReturnType<typeof process.run> | undefined;
   try { refused = process.run("not-granted"); } catch { lines.push("threw"); }
-  lines.push(await refused.then(() => "ran", denial));
+  lines.push(await refused!.then(() => "ran", denial));
   lines.push(await process.run("/nonexistent/nsh-fixture").then(() => "ran", shape));
   report(lines.join("|"));
 })().catch((e) => report(String(e)));"#,
@@ -256,7 +256,7 @@ fn a_refused_command_and_a_failed_launch_throw_and_run_rejects_both() {
 #[test]
 fn kill_ends_the_descendants_and_the_exit_comes_once_after_the_output() {
     let app = App::start(
-        r#"const events = [];
+        r#"const events: string[] = [];
 const child = process.spawn("/bin/sh", ["-c", "sleep 30 & echo $! > descendant.pid; printf ready; wait"]);
 child.on("stdout", (text) => { events.push(text); child.kill(); });
 child.on("exit", (r) => { events.push(`${r.code} ${r.signal}`); setTimeout(() => report(events.join("|")), 50); });"#,
@@ -276,6 +276,33 @@ child.write("x".repeat(900000));"#,
     let pid = pid_in(&app.data.join("vm-child.pid"));
     assert!(app.drop_engine() < Duration::from_secs(2));
     assert_stopped(pid);
+}
+
+/// The child lives on without its stdin while the queue is full: a retry
+/// after `ERR_NSH_QUOTA_EXCEEDED` ends with `EPIPE`, not with the child.
+#[test]
+fn a_full_queue_reports_a_stdin_the_child_closed() {
+    let app = App::start(
+        r#"const child = process.spawn("/bin/sh", ["-c", "while [ ! -e full ]; do sleep 0.01; done; exec 0<&-; sleep 30"], { stdin: "pipe" });
+let exited = false, told = false;
+child.on("exit", () => { exited = true; });
+const codes = [];
+const fill = () => {
+  try {
+    for (;;) child.write("x".repeat(65536));
+  } catch (e) {
+    if (codes.at(-1) !== e.code) codes.push(e.code);
+    // The child closes its stdin once the queue is full.
+    if (codes.length === 1 && !told) { told = true; process.run("/bin/sh", ["-c", ": > full"]); }
+    if (e.code === "ERR_NSH_QUOTA_EXCEEDED" && !exited) return void setTimeout(fill, 5);
+    report(`${codes.join(" ")} ${exited}`);
+    child.kill();
+  }
+};
+fill();"#,
+        shell(),
+    );
+    assert_eq!(app.shown("done"), "done ERR_NSH_QUOTA_EXCEEDED EPIPE false");
 }
 
 #[test]
@@ -302,9 +329,9 @@ fn dropping_the_engine_kills_every_child_at_once_even_when_they_ignore_sigterm()
 fn run_rejects_a_timeout_and_output_past_its_limit() {
     let app = App::start(
         r#"Promise.all([
-  process.run("/bin/sh", ["-c", "sleep 30"], { timeoutMs: 25 }).then(() => "ran", (e) => `${e.constructor.name}:${e.code}`),
+  process.run("/bin/sh", ["-c", "sleep 30"], { timeoutMs: 25 }).then(() => "ran", (e: any) => `${e.constructor.name}:${e.code}`),
   // `head` is found on the child's PATH, which the host passes on.
-  process.run("/bin/sh", ["-c", "head -c 9437184 /dev/zero"]).then(() => "ran", (e) => `${e.constructor.name}:${e.code}`),
+  process.run("/bin/sh", ["-c", "head -c 9437184 /dev/zero"]).then(() => "ran", (e: any) => `${e.constructor.name}:${e.code}`),
 ]).then((r) => report(r.join("|")));"#,
         shell(),
     );
@@ -340,7 +367,7 @@ fn detached_inherited_pipes_hold_back_neither_the_exit_nor_the_engine() {
         let mut app = App::start(
             r#"const child = process.spawn("/bin/sh", ["-c", `setsid /bin/sh -c 'echo $$ > detached.pid; exec sleep 30' <&0 & while [ ! -s detached.pid ]; do sleep 0.01; done; printf ready`], { stdin: "pipe" });
 child.write("x".repeat(900000));
-const out = [];
+const out: string[] = [];
 child.on("stdout", (t) => out.push(t));
 child.on("exit", (r) => report(`${out.join("")} ${r.code}`));"#,
             shell(),
@@ -366,7 +393,7 @@ child.on("exit", (r) => report(`${out.join("")} ${r.code}`));"#,
 #[test]
 fn lines_and_a_minimal_child_environment() {
     let app = App::start(
-        r#"const output = [];
+        r#"const output: string[][] = [];
 const child = process.spawn("/bin/sh", ["-c", "printf 'a\\r\\nb\\nlast'; printf err >&2"], { lines: true });
 child.on("stdout", (line) => output.push(["out", line]));
 child.on("stderr", (line) => output.push(["err", line]));
@@ -419,8 +446,8 @@ fn the_cwd_is_the_data_directory_or_one_within_a_write_grant() {
   const pwd = (await process.run("/bin/sh", ["-c", "pwd"])).stdout.trim();
   const lines = [String(pwd === process.dataDir)];
   for (const cwd of ["${pluginDir}", "${homeDir}", "${pluginDir}/escape"]) {
-    try { lines.push((await process.run("/bin/sh", ["-c", "pwd"], { cwd })).stdout.trim().split("/").pop()); }
-    catch (e) { lines.push(e.code === "ERR_ACCESS_DENIED" && e.permission === "fs" && e.resource === cwd ? "refused" : e.message); }
+    try { lines.push((await process.run("/bin/sh", ["-c", "pwd"], { cwd })).stdout.trim().split("/").pop()!); }
+    catch (e: any) { lines.push(e.code === "ERR_ACCESS_DENIED" && e.permission === "fs" && e.resource === cwd ? "refused" : e.message); }
   }
   report(lines.join("|"));
 })().catch((e) => report(String(e)));"#,
@@ -462,7 +489,7 @@ fn capture_is_per_stream_and_an_overlong_line_ends_the_child() {
     let app = App::start(
         r#"Promise.all([
   process.run("/bin/sh", ["-c", "head -c 5242880 /dev/zero; head -c 5242880 /dev/zero >&2"]).then((r) => `${r.code} ${r.stdout.length} ${r.stderr.length}`),
-  new Promise((resolve) => process.spawn("/bin/sh", ["-c", "head -c 9437184 /dev/zero"], { lines: true }).on("exit", (r) => resolve(String(r.error)))),
+  new Promise<string>((resolve) => process.spawn("/bin/sh", ["-c", "head -c 9437184 /dev/zero"], { lines: true }).on("exit", (r) => resolve(String(r.error)))),
 ]).then((r) => report(r.join("|")));"#,
         shell(),
     );
@@ -480,7 +507,7 @@ fn a_late_exit_listener_hears_the_exit_and_children_free_their_place() {
   for (let i = 0; i < 40; i++) {
     const child = process.spawn("/bin/sh", ["-c", "exit 17"]);
     await new Promise((resolve) => child.on("exit", resolve));
-    let late;
+    let late: number | null | undefined;
     child.on("exit", (r) => { late = r.code; });
     if (late !== 17) throw Error(`late exit listener heard ${late}`);
   }
@@ -498,8 +525,8 @@ fn past_the_children_limit_spawn_throws_and_run_rejects_a_quota_error() {
   const children = [];
   for (let i = 0; i < 32; i++) children.push(process.spawn("/bin/sh", ["-c", "sleep 5"]));
   let thrown = "";
-  try { process.spawn("/bin/sh", ["-c", "exit 0"]); } catch (e) { thrown = `${e.constructor.name}:${e.code}`; }
-  const rejected = await process.run("/bin/sh", ["-c", "exit 0"]).then(() => "ran", (e) => `${e.constructor.name}:${e.code}`);
+  try { process.spawn("/bin/sh", ["-c", "exit 0"]); } catch (e: any) { thrown = `${e.constructor.name}:${e.code}`; }
+  const rejected = await process.run("/bin/sh", ["-c", "exit 0"]).then(() => "ran", (e: any) => `${e.constructor.name}:${e.code}`);
   for (const child of children) child.kill();
   report(`${thrown} ${rejected}`);
 })().catch((e) => report(String(e)));"#,
