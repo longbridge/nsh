@@ -28,6 +28,29 @@ On `bench_cull_local_invalidation` (5 alternating pairs, `codegen-units = 1`, re
 `unrelated_relayout_and_scroll_20k` showed +3.0% (+152 ns) sensitivity, which settled to +0.84% under
 `codegen-units = 1`.
 
+Reuse plain views in render props and `DataTable` custom cells (`nsh-js` `{animated,components,dom,host,reactive,touch}.rs`,
+2026-12-31, Mac mini arm64, a real window, release build, against `1800740c2`). A cell that returns a string writes into the
+text node it has (`dom::update_lone_text`). Slots of up to 64 plain views (`MAX_SLOT_NODES`) are tracked from their second
+render and reused from the third (`dom::RecyclePool`); all others stay on the untracked path. A table of 400 rows and 8
+columns, millions of instructions, main thread + engine thread, 5 processes of each build (`main` against itself differs by
+0.7% at most in these steps, 1.4% for the main thread of the slow scrolls):
+
+| Cell | Step | Before | After |
+|---|---|---:|---:|
+| a string | update | 0.0 + 13.3 | 0.0 + 11.6 |
+| a string | scroll | 25.1 + 78.5 | 25.0 + 73.6 |
+| `<Text>` | update | 52.3 + 30.7 | 52.1 + 29.1 |
+| `<Text>` | scroll | 234.0 + 125.9 | 134.6 + 100.0 |
+| `<Text>` | slow scroll, 10 points a step | 167.9 + 242.6 | 120.8 + 226.1 |
+| a view, a dot and a text | scroll | 411.0 + 173.8 | 170.9 + 135.3 |
+| a view, a dot and a text | slow scroll, 10 points a step | 249.8 + 266.6 | 136.6 + 243.2 |
+| a view, a dot and a text | close after the scrolls | 65.1 + 17.2 | 66.5 + 16.9 |
+| `onPress` (not reused) | scroll | 633.8 + 146.7 | 634.1 + 141.8 |
+| about 1,000 views (not reused) | open | 583.0 + 290.2 | 581.6 + 290.1 |
+
+Closing such a table takes about 1.4 M more on the main thread, once, if it was scrolled away and back (0.5% or less after
+the data changed).
+
 DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
 table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.
@@ -3457,6 +3480,68 @@ drawn every frame and 40 rows updated each second) resumes at the same CPU after
 bytes are the GPU driver's writable image sections (`nvwgf2umx.dll`, `nvgpucomp64.dll`), which any Direct3D device
 brings; the app's own private regions are about 22 MB committed. The TSX build of the same app (`nsh package
 examples/tasks --target windows`) reads 15.8 MB private working set shown, QuickJS included.
+
+## A window's color scheme (desktops)
+
+A window's own color scheme (`colorScheme`) costs nothing until a window has one: the core resolves classes in the
+app's environment after one check, inlined where each resolution makes it (`Core::class_env_for`; taking a view out of
+the tree, inserting it and dispatching an event check the same map, also inlined), Rust's `dark()` reads the
+environment's memo of it as `main` does (the environment is written once a change, as in `main`), and JS's
+`colorScheme()` and `accentColor()` are callable objects of their own class that read the app's accessor as calling it
+did (a class call, no native function's frame; one flag more). From the first window with one, `dark()` reads one memo
+of the caller's window, class resolution walks up to the nearest window, and the JS accessors look up the caller's
+window (its handle by identity). Reading a window's scheme and the app's dark in turn in one computation made two
+edges per read (the graph merges only repeated reads of the same source in a row): 100,000 theme reads took 84% longer
+and 3 MiB more, which is why `dark()` reads one source in each case. A native function in place of the accessor made
+`colorScheme()` and `accentColor()` 10% slower without any window scheme, which is why they are objects of a callable
+class.
+
+`cargo test --release -p nsh-engine --test engine window_scheme_bench::one -- --ignored --exact --nocapture` (and
+`::second`, `::own`) runs a desktop app (macOS environment, the core and the app's JS on one thread, nothing drawn)
+with 1,000 rows styled by classes with `dark:` variants and a Rust component reading `color(theme().background)`:
+in the app's one window, in a second window that follows the app, or in a second window with a scheme of its own.
+It times creating the rows, switching the app's scheme with them shown, 100,000 theme reads in the component, and
+100,000 reads each of TSX's `colorScheme()`, `accentColor()` and `token("background")` in a text of the window's
+content; and gives the process's peak memory before the TSX reads. Apple M4, macOS 27.2: 20 rounds, each running
+`main` twice (A and B, the same build: how far `main` differs from itself) and this change, each case in a process
+of its own, who goes first rotating; each run reports the median of 20 turns, the table the median of the rounds
+(their range in brackets), `main` A / `main` B / this change:
+
+| Case | 1,000 rows (core) | Switch the app's scheme | 100,000 theme reads | Peak memory |
+| --- | --- | --- | --- | --- |
+| One window | 3.846 / 3.866 / 3.844 ms (3.230 / 3.241 / 3.225) | 521.8 / 525.3 / 525.7 µs (515–570) | 2.378 / 2.393 / 2.370 ms | 40.2 / 40.2 / 40.1 MiB (39.8–42.9) |
+| A second window | 3.847 / 3.845 / 3.842 ms (3.235 / 3.235 / 3.231) | 526.2 / 527.0 / 527.6 µs (517–556) | 2.378 / 2.391 / 2.380 ms | 40.2 / 40.2 / 40.2 MiB (39.9–42.6) |
+| A second window with its own scheme | 4.100 ms (3.482) | 173.5 µs | 3.640 ms | 40.2 MiB |
+
+| Case, 100,000 reads | `colorScheme()` | `accentColor()` | `token("background")` |
+| --- | --- | --- | --- |
+| One window | 2.404 / 2.425 / 2.399 ms (2.350–2.513) | 2.840 / 2.862 / 2.821 ms (2.716–2.950) | 7.976 / 8.018 / 7.965 ms (7.715–8.856) |
+| A second window | 2.410 / 2.418 / 2.381 ms (2.342–2.570) | 2.827 / 2.871 / 2.802 ms (2.721–2.957) | 8.034 / 7.983 / 7.927 ms (7.661–8.521) |
+| A second window with its own scheme | 4.056 ms | 8.266 ms | 10.100 ms |
+
+Without the attribute this change differs from `main` A by −1.3% to +0.8%, as `main` B does by −0.6% to +1.6%. In a
+window with its own scheme, the rows' classes resolve through the walk up to the window (+7%), a switch of the app's
+scheme leaves them as they are, a theme read looks up its window and reads its memo (about 13 ns more a read), and a
+TSX read looks up its window's handle (`colorScheme()` about 17 ns more; `accentColor()` and `token()` also take the
+shade of the window's scheme, about 54 and 21 ns more).
+
+x86-64 Linux (Intel Core i9-12900K, a KVM guest; Rust 1.99.0 in Ubuntu 24.04) in the shipping release profile (fat
+LTO, one codegen unit), the cases without a window scheme: 15 rounds twice, as above, pinned to two cores, the medians
+of the 30 rounds; and the instructions of a turn under callgrind (`::one_turns`, `::second_turns`: 10 of each), with
+the range of six runs of `main`. `main` A / `main` B / this change:
+
+| Case | 1,000 rows (core) | Switch the app's scheme | Instructions: 1,000 rows | Instructions: switch |
+| --- | --- | --- | --- | --- |
+| One window | 5.777 / 5.771 / 5.771 ms (4.816 / 4.815 / 4.810) | 932.9 / 936.5 / 940.9 µs | 97.40 M (`main` 97.18–97.66 M) | 13.574 M (`main` 13.560–13.579 M) |
+| A second window | 5.778 / 5.772 / 5.777 ms (4.819 / 4.820 / 4.814) | 934.2 / 934.6 / 942.0 µs | 97.46 M (`main` 97.37–97.59 M) | 13.612 M (`main` 13.611–13.625 M) |
+
+The instructions are `main`'s, within its own spread (the reallocations of the app's JS heap vary from run to run).
+The times follow where the linker places the code: four builds of this change gave −0.4% to +0.5% on the rows and
+−0.4% to +0.9% on the switch, and `main` built with every function aligned to 64 bytes made its rows 1.1% faster.
+Callgrind's cache simulation of the switch gives the same instructions, data reads and branches, and twice the
+instruction cache misses, in functions this change does not touch (text runs, view styles). Before it was measured
+here, `dark()` read a signal of the app's dark written with the environment (a second write each switch) and the
+check for a window scheme was a call (fat LTO did not inline it): a switch took 0.5% more instructions.
 
 ## Plot data updates
 

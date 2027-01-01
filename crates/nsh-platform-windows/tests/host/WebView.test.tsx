@@ -33,3 +33,22 @@ test("a page without scripts runs the app's, and does not scroll", async () => {
   const app = await open("./ScriptsOff.tsx");
   await app.waitFor("Heard: before, after, hidden", { timeout: 10_000 });
 });
+
+test("a page the user cannot scroll keeps its size", async () => {
+  const app = await open("./Unscrollable.tsx");
+  await app.waitFor("plain, 800 × 900", { timeout: 10_000 });
+  await app.waitFor("body scrolls, 800 × 900", { timeout: 10_000 });
+  await app.waitFor("both scroll, 200 × 80", { timeout: 10_000 });
+  await app.waitFor("html scrolls, 800 × 900", { timeout: 10_000 });
+});
+
+test("HTML of any length shows without a base URL", async () => {
+  const app = await open("./LongHtml.tsx");
+  await app.waitFor("Shown: Long, about:blank", { timeout: 10_000 });
+  // NSH answers what its relative URLs ask for, with nothing.
+  await app.waitFor("Beside it: script 404, frame blank");
+  // A relative link leads nowhere, and is no error.
+  await app.press("Follow");
+  await app.waitFor("Shown: Long, still", { timeout: 10_000 });
+  await app.waitFor("Error: none");
+});

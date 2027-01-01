@@ -853,7 +853,7 @@ mod syntect_lines {
     use syntect::parsing::{ScopeStack, SyntaxReference, SyntaxSet};
 
     use super::{EditorHighlighter, EditorText, EditorTextEdit, EditorTokens, Tokens, splice};
-    use crate::syntax::{Parse, find_syntax, loaded, plain, scope_token, syntaxes};
+    use crate::syntax::{Parse, find_syntax, loaded, parse_line, plain, scope_token, syntaxes};
 
     /// The parser and the scopes open at a line's start.
     type State = Parse;
@@ -1205,7 +1205,7 @@ mod syntect_lines {
         } = state;
         // A line syntect cannot parse keeps the scopes it started with;
         // the next line starts over from them.
-        let Ok(operations) = parser.parse_line(line, set) else {
+        let Some(operations) = parse_line(parser, line, set) else {
             return tokens;
         };
         let mut cursor = 0;

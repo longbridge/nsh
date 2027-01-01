@@ -303,6 +303,11 @@ Things that were found the hard way. Read the section of the area you change bef
   Preserve those faces at the standard weights; only intermediate weights and explicitly named variable
   families need the OpenType coordinate. Use the face's selection through a generic family, not its private
   family name, to distinguish the two.
+- **Set a font's axes with a descriptor that has only those axes** (macOS and iOS): the system font takes its
+  optical size (`opsz`) from the font size, and a copy of its own descriptor with another `opsz`
+  (`CTFontDescriptorCreateCopyWithVariation`) comes back at the first one, without an error. A descriptor with
+  nothing but `kCTFontVariationAttribute`, passed to `CTFontCreateCopyWithAttributes`, sets it, and keeps the
+  weight, features, cascade list and CJK metrics (`with_axes` in `core_text.rs`).
 - **A CoreText truncation token can be taller than the source text**: a last line consisting of CJK fallback
   glyphs can have less ascent or descent than its Latin ellipsis, even in one style. A measurement that skips
   truncating must bound both the rest of the source line and the marked token. A font containing U+2026 can
@@ -391,7 +396,12 @@ Things that were found the hard way. Read the section of the area you change bef
   a character comes by the private `insertFilteredText:`, an input method's text by
   `setAttributedMarkedText:selectedRange:`, and neither calls those. `UIControlEventEditingChanged` follows every edit
   of the user's. The hidden field of a view that listens with `onTextInput` (`input.rs`, `CustomImeField`) reads its
-  text there and empties itself. It has no undo manager, as undoing text that has left crashes the app like above.
+  text there. It has no undo manager, as undoing text that has left crashes the app like above. The on-screen Return
+  asks the field's delegate. UIKit takes a hardware Backspace and Return the same ways, when the press goes on to it.
+- **Many iOS keyboards change letters they have typed, and mark nothing** (iOS 27.3): Korean, Vietnamese and Tamil Anjal
+  with the next key, a transliteration keyboard (Hindi, Bangla) the whole Latin word when it ends. They can do so only
+  while the word is in the field. So the hidden field above keeps the word until it ends, a key that types nothing goes
+  down or the app hears a touch, and reports what the keyboard takes away as Backspace.
 - **An input method's marked range and caret are drawn in the input's tint whatever its colors**: an editor's sink
   (transparent text, `caret={false}`, whose `caretRectForPosition:` is empty) showed UIKit's blue marked range and
   caret at the editor's caret while composing pinyin. An input that draws no caret and no text is tinted clear
@@ -478,7 +488,11 @@ Things that were found the hard way. Read the section of the area you change bef
   launch). When a method is missing after using a new API, enable the header feature named in its `#[cfg(feature = ...)]`; check
   `otool -L` on a release `nsh-ios-app` afterwards (only UIKit, Foundation, CoreFoundation, CoreGraphics, CoreText, QuartzCore, ImageIO).
 - **`TextView` uses `UIViewContentMode::Redraw`**: list cells can get their text before their frame; without redrawing on
-  resize the text stays drawn at zero size.
+  resize the text stays drawn at zero size. It also stretches the picture over the box, and a layout animation draws a
+  text once, at the size it ends with: its letters were out of shape on the way. So a text that an animation resizes
+  keeps its picture in its own size, at the side its lines are flush with (`TextView::pin`). Only then: doing that for
+  every text on every update costs several times the rest of `set_layout`. Setting a content mode turns
+  `needsDisplayOnBoundsChange` off, so it is set again after it. `tests/text_resize` checks it.
 - **UINavigationController breaks transitions started during another one**: stack changes that arrive while
   `transitionCoordinator()` is set wait for the transition's end (`didShow`, or the coordinator's completion: a modal
   presented or dismissed over the stack sets the coordinator too and never reaches `didShow`) and are applied on the next
@@ -853,6 +867,8 @@ Things that were found the hard way. Read the section of the area you change bef
   So the removal of a new map goes in `Mounter.forget`, which both share. What is held outside those maps goes in
   `forgetViews` itself: the sticky cells a list finds by id, the root's listeners, the dialogs' touch trackers, the
   focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
+- **Android, an animation left in its map as it ends**: it keeps its view after the `DELETE`, and `Mounter.finishMotion`
+  plays it to its end again. Each takes itself out in `onAnimationEnd`; `tests/layout-move-forgets/run.py` checks a move.
 - **Android, a view moved among its siblings**: `removeView` cancels the touch the view is under, at 0, 0. A card whose
   `zIndex` rises as its drag starts lost the drag there. `Mounter.insert` moves a view under a finger with
   `Box.moveChild`, which changes the order with `bringChildToFront` and keeps the view in the window. The other views
@@ -1387,7 +1403,8 @@ Things that were found the hard way. Read the section of the area you change bef
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
-  `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+  `audioSession` says it is to be heard there; Android can refuse the audio focus (in a call, and from Android 15 to an app in the
+  background), so `VideoBox` asks for it before `start` (`play`), checked by `tests/video-focus/run.py`; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
 - **Android, native component views clip to their box**: ordinary boxes do not clip their children, so a view whose
   `onDraw` calls `Canvas.drawColor` would fill the window, not its own bounds. A registered component's `ComponentBox`
   clips its view to the box bounds like any Android parent unless the element's explicit `overflow: "visible"`
@@ -1617,6 +1634,10 @@ Things that were found the hard way. Read the section of the area you change bef
 
 ## macOS, AppKit
 
+- **A view can drop after NSH's thread locals**: a Rust host that keeps its `AppView` in a thread local and exits with
+  it alive drops it while the main thread's locals are destroyed, last registered first, so NSH's are gone. `with`
+  panics then, and a panic there aborts the process (exit 134). Code a drop reaches uses `try_with`
+  (`tests/native/host_exit.rs`).
 - **AppKit clears the shadow of a view's own layer when the appearance changes**: a `setAppearance:` on the window or the application
   (a theme change) sets `shadowOpacity` to 0 on every view under it. `drop-shadow()` lives there, so each view sets it again in
   `viewDidChangeEffectiveAppearance` (`decor::apply_drop_shadow`, `tests/native/image_drop_shadow.rs`). Box shadows have layers of their
@@ -1665,9 +1686,9 @@ Things that were found the hard way. Read the section of the area you change bef
 
 - **AppKit offers a window's root the keyboard focus on every press, before the press reaches a view**: `hitTest:`
   answers with the root and the root accepts it (a hidden title bar's drag region needs that), so the focused control
-  lost the focus to a press on itself. The root refuses it while a press on a control is on its way
-  (`input::press_keeps_focus`), and only then: the press stays `NSApp.currentEvent` afterwards, when AppKit asks again
-  to work out the drag region. `tests/host/PressFocus.test.tsx` checks it.
+  lost the focus to a press on itself or on the page. The root refuses it while a press that selects no text is on its
+  way (`input::press_keeps_focus`), and only then: the press stays `NSApp.currentEvent` afterwards, when AppKit asks
+  again to work out the drag region. `tests/host/PressFocus.test.tsx` checks it.
 
 - **From macOS 27 AppKit decides whether a menu item shows its image, and typically hides it**: `setImage:` alone
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's
@@ -1686,6 +1707,9 @@ Things that were found the hard way. Read the section of the area you change bef
   candidates at the screen's bottom-left corner (macOS 27.2, a standalone probe). A point-wide input, as the editors'
   sinks, wraps a line per character and soon holds such text. `TextArea` answers its visible part instead
   (`text_input.rs`).
+- **Pinyin keeps its candidates where its first question put them**: `NSTextView` calls
+  `invalidateCharacterCoordinates` on every `setMarkedText:`, and with the right answer from the second key on the
+  window still stayed at the first one's (macOS 27.2, Pinyin - Simplified, up to the fourth key). The first answer has to be right.
 
 - **`NSTextView::setDefaultParagraphStyle:` updates neither `typingAttributes` nor existing `textStorage` attributes**:
   a multiline input sets all three so typing into an empty view or at index 0 keeps its line height. Undo and redo

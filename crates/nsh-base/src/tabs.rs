@@ -65,6 +65,12 @@ pub enum TabEvent {
     /// before anything changes: the tab shows the `selected` the app passes
     /// back.
     Press,
+    /// A press went down on it (for the app's own press feedback, such as
+    /// an indicator that grows while the selected tab is held). The arrow
+    /// keys, Home and End press nothing down.
+    PressDown,
+    /// The press ended: released, moved away or cancelled.
+    PressUp,
 }
 
 /// One tab of a tab list (a section of a page, a view of a document), in
@@ -73,8 +79,10 @@ pub enum TabEvent {
 /// screen readers) and leaves its look to the app: no colors, sizes,
 /// indicator or label of its own. The app's `class` and `style` style it,
 /// `selected:` and `disabled:` classes (or `selectedStyle` and
-/// `disabledStyle`) its states, and its children are its content, whose
-/// `group-selected:` classes follow the tab under `group` in its `class`.
+/// `disabledStyle`) its states, `active:` the press in progress
+/// (`onPressDown` and `onPressUp` for feedback the state styles do not
+/// express), and its children are its content, whose `group-selected:`
+/// classes follow the tab under `group` in its `class`.
 /// In a [`Tabs`], it is a stop of the keyboard focus only while it is the
 /// tab Tab enters the list at (see [`Tabs`]).
 #[component]
@@ -85,7 +93,25 @@ pub fn Tab(props: TabProps, cx: Scope<TabEvent>) -> impl IntoElement {
             cx.emit(TabEvent::Press);
         })
     });
-    member(view(), &node, list)
+    // Few tabs have a handler of these two: the platform reports them for
+    // those only. Asked before the view is built, as adding them to a built
+    // one would move all of it, in every tab.
+    let (down, up) = (
+        cx.__hears(&TabEvent::PressDown),
+        cx.__hears(&TabEvent::PressUp),
+    );
+    let tab = if down || up {
+        view()
+            .when(down, |tab| {
+                tab.on_press_down(move |_: &()| cx.emit(TabEvent::PressDown))
+            })
+            .when(up, |tab| {
+                tab.on_press_up(move |_: &()| cx.emit(TabEvent::PressUp))
+            })
+    } else {
+        view()
+    };
+    member(tab, &node, list)
         .disabled(props.disabled)
         .role(AccessibilityRole::Tab)
         .optional_label(props.accessibility_label)

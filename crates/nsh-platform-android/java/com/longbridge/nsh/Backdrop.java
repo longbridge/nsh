@@ -94,8 +94,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private static final float SIGMA = 4;
     private final int[] at = new int[2], rootAt = new int[2];
     private final android.graphics.Rect visible = new android.graphics.Rect();
-    private java.util.Set<WebBox> webViews = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-    private java.util.Set<WebBox> sampledWebViews = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private java.util.ArrayList<WebBox> webViews = new java.util.ArrayList<>();
+    private java.util.ArrayList<WebBox> sampledWebViews = new java.util.ArrayList<>();
     /**
      * What the last recording drew under the view's window, bottom to top:
      * in a modal's dialog window, when nothing in it hides them, the app's
@@ -567,7 +567,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         for (WebBox web : webViews) {
             if (!sampledWebViews.contains(web)) web.releaseCaptureLayer();
         }
-        java.util.Set<WebBox> previous = webViews;
+        java.util.ArrayList<WebBox> previous = webViews;
         webViews = sampledWebViews;
         sampledWebViews = previous;
         sampledWebViews.clear();
@@ -1241,10 +1241,27 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (source.getVisibility() != View.VISIBLE) return;
         if (source instanceof WebBox) {
             WebBox web = (WebBox) source;
-            if (sampledWebViews.add(web) && !webViews.contains(web)) web.retainCaptureLayer();
+            if (!sampledWebViews.contains(web)) {
+                sampledWebViews.add(web);
+                if (!webViews.contains(web)) web.retainCaptureLayer();
+            }
+            web.placeCaptureLayer();
         } else if (source instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) source;
             for (int i = 0; i < group.getChildCount(); i++) sampleWebViews(group.getChildAt(i));
+        }
+    }
+
+    /**
+     * Something moved as the window draws, after the pre-draw: a scroll view's content, which an animated scroll may
+     * take several windows at once, or the heroes of a flight that starts. The layers of the web views sampled
+     * ({@link WebLayer}) follow in the same frame.
+     */
+    static void moved() {
+        for (int i = 0; i < attached.size(); i++) {
+            java.util.ArrayList<WebBox> sampled = attached.get(i).webViews;
+            // By index: every step of a scroll comes here.
+            for (int j = 0; j < sampled.size(); j++) sampled.get(j).placeCaptureLayer();
         }
     }
 

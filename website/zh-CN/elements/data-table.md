@@ -189,7 +189,7 @@ const page = signal({ start: 0, rows: load(0) });
 
 ## 键盘
 
-按下表格，或用 Tab 移到表格上（macOS、Web），会让它获得键盘，直到再次按下别处、焦点移走或调用 `blur()`；应用可以用 `focus()` 让它获得键盘。整张表格是 Tab 的一个停靠点：可以选择单元格时，Tab 在单元格之间移动，过了最后一格就离开表格（Shift+Tab 在第一格之前离开）；否则 Tab 直接移出表格。Escape 交出键盘和焦点。列的调整宽度手柄只接受指针，在终端里也是如此；在终端里，指针移到手柄上时它才显示分隔线，标题的排序用一个字符表示（`▲`、`▼`，未排序时为 `↕`）。
+按下表格，或用 Tab 移到表格上（macOS、Web），会让它获得键盘，直到焦点移走或调用 `blur()`；应用可以用 `focus()` 让它获得键盘。整张表格是 Tab 的一个停靠点：可以选择单元格时，Tab 在单元格之间移动，过了最后一格就离开表格（Shift+Tab 在第一格之前离开）；否则 Tab 直接移出表格。Escape 交出键盘和焦点。列的调整宽度手柄只接受指针，在终端里也是如此；在终端里，指针移到手柄上时它才显示分隔线，标题的排序用一个字符表示（`▲`、`▼`，未排序时为 `↕`）。
 
 | 按键 | 作用 |
 |---|---|
@@ -339,7 +339,7 @@ const columns: DataTableColumn[] = [
 
 原生文本单元格把连续的换行符显示为一个空格，包括 Unicode 行分隔符和段落分隔符。`autoFit` 和 `fitColumn` 按显示的单行文字测量列宽。`copy`、`dump` 和 `renderCell` 保留原文。
 
-当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（单元格原文）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
+当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（单元格原文）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。视图自身保存的内容（`Input` 中输入的文字、焦点）属于所在的行，这一行离开视野几行之后就会丢弃；需要保留的内容按 `row` 存进应用自己的数据。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
 
 ```tsx
 const status: DataTableColumn = {
@@ -358,6 +358,8 @@ const status: DataTableColumn = {
 列自己的 `renderCell` 只绘制这一列；其他列保留原生文本、对齐、字体和正负号样式，也不调用 JavaScript。表格的 `renderCell` 绘制所有没有自己 `renderCell` 的列。Rust 中设置 `column.render_cell = Some(Renderer::new(|cell: &DataTableCell| ...))`。`autoFit`、复制和 `dump()` 使用单元格原文，不使用渲染出的内容。
 
 单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。指针按在它上面时，它的 `active:` 类和其中的 `group-active:` 类生效；滚动或拖选接管指针时，按下样式随即取消。
+
+[滚动视图](./scroll.md#缩放)缩放表格后，按钮在屏幕上显示的位置响应按下和悬停。放大到 2 倍时，在距按钮左边缘 10 点处按下，得到的 `position.x` 为 5。`pagePosition` 仍以根视图的坐标为准。
 
 `fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。列的 `cellClass`、`positiveClass`、`negativeClass` 和 `cellClasses` 改变文字样式时（例如 `tabular-nums`、`font-bold`），按改变后的样式测量；这些类的内边距用 `fitPadding` 补上。
 

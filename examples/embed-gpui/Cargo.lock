@@ -6196,14 +6196,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "nsh-js"
+name = "nsh-intl"
 version = "0.12.0"
 dependencies = [
  "icu_normalizer",
- "libc",
  "log",
  "nsh-core",
  "nsh-i18n",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nsh-js"
+version = "0.12.0"
+dependencies = [
+ "libc",
+ "log",
+ "nsh-core",
+ "nsh-intl",
  "percent-encoding",
  "quickjs-jit",
  "quickjs-jit-stdlib",

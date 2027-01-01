@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 
 use super::{
     Children, IntoElement, PropError, Slot, TsType, TsTypes,
-    builder::{ComponentElement, ElNode},
+    builder::{AnyEvent, ComponentElement, ElNode},
     call::{AnyValue, JsResult, MethodCall},
     class::{Class, ClassDef, ClassSpec, MemberKind, Thrown},
     js::{JsHost, JsIn, JsOwned},
@@ -169,28 +169,8 @@ fn specs_of<A: Api>(types: &mut TsTypes) -> Vec<MethodSpec> {
         .map(|m| MethodSpec {
             name: m.name,
             doc: m.doc,
-            params: m
-                .params
-                .iter()
-                .map(|(n, ts, optional)| {
-                    (
-                        *n,
-                        if super::DECLARATIONS {
-                            ts(types)
-                        } else {
-                            String::new()
-                        },
-                        *optional,
-                    )
-                })
-                .collect(),
-            returns: m.returns.map(|ts| {
-                if super::DECLARATIONS {
-                    ts(types)
-                } else {
-                    String::new()
-                }
-            }),
+            params: types.params(m.params),
+            returns: m.returns.map(|ts| types.text(ts)),
             call: m.call,
         })
         .collect()
@@ -371,6 +351,73 @@ pub trait Event: 'static {
 
     /// Its data as a JS value of `host` (converted when JS hears it).
     fn data_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError>;
+
+    /// Where its variant is in [`Self::spec`] (`#[derive(Event)]` gives it);
+    /// `None` when that is not known.
+    #[doc(hidden)]
+    fn __index(&self) -> Option<usize> {
+        None
+    }
+
+    /// It as the core queues it: `#[derive(Event)]` gives a variant without
+    /// data as a [`Queued::constant`], which allocates nothing.
+    #[doc(hidden)]
+    fn __queued(self) -> Queued
+    where
+        Self: Sized,
+    {
+        Queued::new(self)
+    }
+}
+
+/// An event on its way to its listeners.
+#[doc(hidden)]
+pub struct Queued(pub(crate) Box<dyn AnyEvent>);
+
+impl Queued {
+    /// `event`, moved to the heap.
+    pub fn new(event: impl Event) -> Self {
+        Self(Box::new(event))
+    }
+
+    /// The event `get` returns. Nothing is allocated for a function that
+    /// captures nothing: it has no size.
+    pub fn constant<E: Event>(get: impl Fn() -> &'static E + 'static) -> Self {
+        Self(Box::new(Constant(get)))
+    }
+}
+
+impl fmt::Debug for Queued {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Queued").field(&self.0.name()).finish()
+    }
+}
+
+/// See [`Queued::constant`].
+struct Constant<F>(F);
+
+impl<E: Event, F: Fn() -> &'static E> super::EventToJs for Constant<F> {
+    fn name(&self) -> &'static str {
+        (self.0)().name()
+    }
+
+    fn data_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        (self.0)().data_js(host)
+    }
+}
+
+impl<E: Event, F: Fn() -> &'static E> AnyEvent for Constant<F> {
+    fn as_any(&self) -> &dyn Any {
+        (self.0)()
+    }
+}
+
+/// The bit of the event at `index` of a component's spec in the record of
+/// which of its events have a handler ([`super::Scope::__hears`]). The
+/// events past the last bit share it: each counts as heard while one is.
+#[doc(hidden)]
+pub fn event_bit(index: usize) -> u16 {
+    1 << index.min(u16::BITS as usize - 1)
 }
 
 /// The events of a component that has none.
@@ -460,6 +507,7 @@ pub const HOST_PROPS: &[&str] = &[
     "onMouseEnter",
     "onMouseMove",
     "onMouseLeave",
+    "onMouseDown",
     "onMouseUp",
     "onContextMenu",
     "onFocusIn",
@@ -487,14 +535,15 @@ impl ComponentSpec {
     /// itself. Its own prop or event of a host prop's name is the one apps
     /// get (`DataTable`'s `onContextMenu` reports a row and column).
     pub fn host_props(&self) -> impl Iterator<Item = &'static str> + '_ {
-        HOST_PROPS.iter().copied().filter(|&name| {
-            !self.props.iter().any(|p| p.name == name)
-                && !self.events.iter().any(|e| handler_name(e.name) == name)
+        let handlers: Vec<_> = self.events.iter().map(|e| handler_name(e.name)).collect();
+        HOST_PROPS.iter().copied().filter(move |&name| {
+            !self.props.iter().any(|p| p.name == name) && !handlers.iter().any(|h| *h == name)
         })
     }
 
-    pub(crate) fn of<C: Component>() -> Self {
+    pub(crate) fn of<C: Component>(types: TsTypes) -> Self {
         Self::build(
+            types,
             name_of::<C>(),
             C::DOC,
             (C::Props::spec, C::Event::spec, C::METHODS.specs),
@@ -506,13 +555,13 @@ impl ComponentSpec {
     /// [`Self::of`] past what depends on the component's type.
     #[inline(never)]
     fn build(
+        mut types: TsTypes,
         name: &'static str,
         doc: &'static str,
         (props, events, methods): Specs,
         lazy_children: bool,
         generic: bool,
     ) -> Self {
-        let mut types = TsTypes::default();
         let props = props(&mut types);
         let events = events(&mut types);
         let methods = methods(&mut types);
@@ -1041,6 +1090,8 @@ pub(crate) fn make_instance<C: Component>() -> Box<dyn AnyInstance> {
 #[derive(Clone)]
 struct ComponentType {
     spec: Arc<ComponentSpec>,
+    /// Makes the spec, with its TypeScript or not ([`Registry::described`]).
+    describe: fn(TsTypes) -> ComponentSpec,
     make: fn() -> Box<dyn AnyInstance>,
     /// Tells two types of the same name apart (two versions of a crate)
     /// ([`component_type_id`]).
@@ -1050,6 +1101,8 @@ struct ComponentType {
 #[derive(Clone)]
 struct ModuleType {
     spec: Arc<ModuleSpec>,
+    /// As [`ComponentType::describe`].
+    describe: fn(TsTypes) -> ModuleSpec,
     /// The type that implements it.
     type_name: &'static str,
 }
@@ -1220,7 +1273,7 @@ impl Registry {
     /// same export: a mistake in the code, caught by the app's first run.
     #[track_caller]
     pub fn register<C: Component>(&mut self) -> &mut Self {
-        let spec = ComponentSpec::of::<C>();
+        let spec = ComponentSpec::of::<C>;
         let mut refs = Vec::new();
         (C::METHODS.refs)(&mut refs);
         self.register_erased(spec, make_instance::<C>, component_type_id::<C>, refs)
@@ -1232,11 +1285,12 @@ impl Registry {
     #[inline(never)]
     fn register_erased(
         &mut self,
-        spec: ComponentSpec,
+        describe: fn(TsTypes) -> ComponentSpec,
         make: fn() -> Box<dyn AnyInstance>,
         id: fn() -> TypeId,
         refs: Vec<&'static ClassDef>,
     ) -> &mut Self {
+        let spec = describe(TsTypes::left_out());
         let types = Arc::make_mut(&mut self.types);
         if let Some(old) = types.get(spec.name) {
             let set = self.ui_set.or(self.namespace);
@@ -1263,6 +1317,7 @@ impl Registry {
             spec.name,
             ComponentType {
                 spec: Arc::new(spec),
+                describe,
                 make,
                 id,
             },
@@ -1302,7 +1357,8 @@ impl Registry {
         modules.insert(
             M::NAME,
             ModuleType {
-                spec: Arc::new(ModuleSpec::of::<M>()),
+                spec: Arc::new(ModuleSpec::of::<M>(TsTypes::left_out())),
+                describe: ModuleSpec::of::<M>,
                 type_name,
             },
         );
@@ -1362,7 +1418,7 @@ impl Registry {
         Arc::make_mut(&mut self.classes).insert(
             (set, def.name),
             ClassType {
-                spec: Arc::new(ClassSpec::of(def)),
+                spec: Arc::new(ClassSpec::of(def, TsTypes::left_out())),
                 type_name,
             },
         );
@@ -1770,6 +1826,25 @@ impl Registry {
             .flatten()
     }
 
+    /// The set with the TypeScript of its specs: the types of props,
+    /// parameters and results, overloads, the members of classes, and the
+    /// named types they use, which [`declarations`] is made of. (Made each
+    /// time: apps run without it. Not its submodules', which
+    /// [`Registry::sets`] lists.)
+    pub fn described(&self) -> Self {
+        let mut out = self.clone();
+        for ty in Arc::make_mut(&mut out.types).values_mut() {
+            ty.spec = Arc::new((ty.describe)(TsTypes::default()));
+        }
+        for module in Arc::make_mut(&mut out.modules).values_mut() {
+            module.spec = Arc::new((module.describe)(TsTypes::default()));
+        }
+        for class in Arc::make_mut(&mut out.classes).values_mut() {
+            class.spec = Arc::new(ClassSpec::of(class.spec.def, TsTypes::default()));
+        }
+        out
+    }
+
     /// The registered components, by export.
     pub fn specs(&self) -> Vec<Arc<ComponentSpec>> {
         let mut specs: Vec<_> = self.types.values().map(|t| t.spec.clone()).collect();
@@ -1790,7 +1865,8 @@ impl Registry {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let specs = self.specs();
+        let described = self.described();
+        let specs = described.specs();
         for c in &specs {
             if c.doc.is_empty() {
                 out.push(c.export.clone());
@@ -1805,7 +1881,7 @@ impl Registry {
                 out.push(format!("{}.{}", c.export, m.name));
             }
         }
-        for m in self.module_specs() {
+        for m in described.module_specs() {
             let merged = specs.iter().any(|c| c.export == m.name)
                 || (!m.flat && self.function_members(m.name).is_some());
             if m.doc.is_empty() && !merged && !m.flat {
@@ -1828,7 +1904,7 @@ impl Registry {
                 });
             }
         }
-        for c in self.class_specs() {
+        for c in described.class_specs() {
             if c.doc.is_empty() {
                 out.push(c.name.to_owned());
             }
@@ -1919,6 +1995,7 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
     if !super::DECLARATIONS {
         return String::new();
     }
+    let registry = &registry.described();
     let specs = registry.specs();
     let modules = registry.module_specs();
     let classes = registry.class_specs();
@@ -2017,10 +2094,11 @@ pub fn declarations(registry: &Registry, omit: &[&str]) -> String {
         };
         // A component with methods: its ref is an object of them. Host
         // props it declares itself are its own.
+        let own: Vec<_> = spec.host_props().collect();
         let mut hidden: Vec<&str> = HOST_PROPS
             .iter()
             .copied()
-            .filter(|&h| !spec.host_props().any(|p| p == h))
+            .filter(|&h| !own.contains(&h))
             .collect();
         if !spec.methods.is_empty() {
             hidden.insert(0, "ref");

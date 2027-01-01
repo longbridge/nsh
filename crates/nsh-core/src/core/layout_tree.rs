@@ -132,7 +132,7 @@ struct LayoutNode<C> {
     /// Whether its style reads its parent's width and height
     /// ([`reads_parent`]): its cached layouts are keyed by those it reads
     /// only.
-    reads_parent: Size<bool>,
+    reads_parent: ReadsParent,
     /// Whether a layout of it since its cache was last cleared depended on
     /// its parent's width being known, whatever it was: its cached layouts
     /// are keyed by that too (`compute_flex_layout`).
@@ -1818,6 +1818,17 @@ impl<C> LayoutTree<C> {
         self.restore_style(restyled);
     }
 
+    /// Whether the view that the boxes of `node` show has percentages of the
+    /// width around them ([`Self::fix_percentages`]).
+    pub(crate) fn has_shares(&self, node: NodeId) -> bool {
+        let n = &self.nodes[key(self.laid_out(node))];
+        // Most have none: what it reads of its parent says so, but for its
+        // inset.
+        n.reads_parent.width == ReadsWidth::Share && has_shares(&n.style)
+            || is_percent(n.style.inset.left.into_raw())
+            || is_percent(n.style.inset.right.into_raw())
+    }
+
     /// Lays the box of `node` out with its percentages of a width being of
     /// what the boxes it is in leave of `width`, the one around them all,
     /// until [`Self::restore_style`]. These boxes take their width from
@@ -1861,7 +1872,8 @@ impl<C> LayoutTree<C> {
         InlineBox {
             style: &n.style,
             has_margin: margined.style.margin != Rect::zero(),
-            reads_width: n.reads_parent.width,
+            reads_width: n.reads_parent.width(),
+            takes_share: n.reads_parent.width == ReadsWidth::Share,
         }
     }
 
@@ -1902,6 +1914,13 @@ impl<C> LayoutTree<C> {
         }
         // Both sides together are rounded once: two half pixels take one.
         let sides = |before: f32, after: f32, ratio: f32| {
+            let whole = |side: f32| {
+                let side = side * ratio;
+                side == side as i32 as f32
+            };
+            if whole(before) && whole(after) {
+                return (before, after);
+            }
             let first = super::text_measure::round(before, ratio);
             (
                 first,
@@ -1927,12 +1946,66 @@ impl<C> LayoutTree<C> {
     /// is then as large as the view it shows, without that one's margins.
     #[inline(never)]
     pub(crate) fn set_inline_margin(&mut self, node: NodeId, margin: InlineMargin) {
-        let mut layout = *self.unrounded_layout(node);
-        layout.margin = margin.kept;
-        if margin.inside {
-            layout.size = self.unrounded_layout(self.laid_out(node)).size;
+        let size = if margin.inside {
+            self.unrounded_layout(self.laid_out(node)).size
+        } else {
+            self.unrounded_layout(node).size
+        };
+        let layout = &mut self.nodes[key(node)].unrounded;
+        if layout.margin != margin.kept || layout.size != size {
+            (layout.margin, layout.size) = (margin.kept, size);
+            self.mark_stale(node);
         }
-        self.set_unrounded(node, layout);
+    }
+
+    /// Whether the width of the box of `node` can come from what is in it: it,
+    /// or a box around it that it takes its width from, is as wide as its
+    /// content. In a grid, whose columns seldom are, it is taken not to be.
+    pub(crate) fn width_from_content(&self, node: NodeId) -> bool {
+        // A root with no width of its own (a view in a line of text, a popup)
+        // is laid out to fit its content.
+        self.sized_by_content(node, true, false)
+    }
+
+    /// Whether what is in the box of `node` changes nothing in its width.
+    pub(crate) fn width_from_outside(&self, node: NodeId) -> bool {
+        !self.sized_by_content(node, true, true)
+    }
+
+    /// Whether the box of `node`, or one it takes its width from, is as wide as
+    /// its content; `root` and `grid` where that is a root with no width of its
+    /// own or an item of a grid.
+    fn sized_by_content(&self, node: NodeId, root: bool, grid: bool) -> bool {
+        let mut n = &self.nodes[key(node)];
+        while !is_length(n.style.size.width.into_raw()) {
+            let Some(parent) = n.parent.get() else {
+                return root;
+            };
+            let parent = &self.nodes[key(parent)];
+            if grid && parent.style.display == Display::Grid {
+                return true;
+            }
+            // Stretched also where nothing is said of it, but not between
+            // margins that take what is left.
+            let stretched = !is_row(parent.style.flex_direction)
+                && !n.style.margin.left.is_auto()
+                && !n.style.margin.right.is_auto()
+                && !n.style.position.is_out_of_flow()
+                && is_stretch(n.style.align_self.unwrap_or(parent.style.align_items));
+            if !stretched && hugs(&n.style, &parent.style) {
+                return true;
+            }
+            n = parent;
+        }
+        false
+    }
+
+    /// Whether the box of `node`, or one it takes its width from, is as wide as
+    /// its content whatever is around it, up to its maximum: unlike for
+    /// [`Self::width_from_content`], not where it is stretched by default, nor
+    /// where it is as wide as its root.
+    pub(crate) fn hugs_content(&self, node: NodeId) -> bool {
+        self.sized_by_content(node, false, false)
     }
 
     /// Whether the maximum width of the box of `node` is a percentage that
@@ -2038,6 +2111,9 @@ pub(crate) struct InlineBox<'a> {
     pub(crate) has_margin: bool,
     /// It has percentages of the width around it.
     pub(crate) reads_width: bool,
+    /// They make it another size also where its content fits in that width:
+    /// not a maximum of all of it.
+    pub(crate) takes_share: bool,
 }
 
 /// A node that is laid out with another style than its own, which is kept
@@ -2046,7 +2122,7 @@ pub(crate) struct InlineBox<'a> {
 pub(crate) struct Restyled {
     node: NodeId,
     style: Rc<Style>,
-    reads_parent: Size<bool>,
+    reads_parent: ReadsParent,
 }
 
 /// Whether `style` has percentages of a width that boxes which take theirs
@@ -3456,29 +3532,74 @@ impl Images {
     }
 }
 
+/// What a node reads of its parent's size ([`reads_parent`]): in two bytes, as
+/// every node has one.
+#[derive(Clone, Copy)]
+struct ReadsParent {
+    width: ReadsWidth,
+    height: bool,
+}
+
+/// Whether a node reads its parent's width.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadsWidth {
+    No,
+    /// Only as a maximum of all of it, which changes nothing where its content
+    /// fits in that.
+    AtMost,
+    /// Any other way.
+    Share,
+}
+
+impl ReadsParent {
+    #[inline]
+    fn width(self) -> bool {
+        self.width != ReadsWidth::No
+    }
+}
+
 /// Whether a node styled `style` reads its parent's width and its parent's
 /// height: a percentage (or `calc`) in its size, minimum or maximum size
 /// that way, and for the width in its padding, border or margins, which
 /// resolve against the parent's width. Nothing else in a node's own layout
 /// reads its parent's size: what it holds is laid out in its own, and where
 /// it goes, its own inset included, its parent works out.
-fn reads_parent(style: &Style) -> Size<bool> {
-    use taffy::CompactLength;
-    let reads =
-        |v: CompactLength| !matches!(v.tag(), CompactLength::LENGTH_TAG | CompactLength::AUTO_TAG);
-    let sides =
-        |r: taffy::Rect<CompactLength>| [r.left, r.right, r.top, r.bottom].into_iter().any(reads);
-    Size {
-        width: reads(style.size.width.into_raw())
-            || reads(style.min_size.width.into_raw())
-            || reads(style.max_size.width.into_raw())
-            || sides(style.padding.map(|v| v.into_raw()))
-            || sides(style.border.map(|v| v.into_raw()))
-            || sides(style.margin.map(|v| v.into_raw())),
-        height: reads(style.size.height.into_raw())
-            || reads(style.min_size.height.into_raw())
-            || reads(style.max_size.height.into_raw()),
+fn reads_parent(style: &Style) -> ReadsParent {
+    let max = style.max_size.width.into_raw();
+    let sides = |r: Rect<CompactLength>| {
+        around_bits(r.left) | around_bits(r.right) | around_bits(r.top) | around_bits(r.bottom)
+    };
+    // All of them, with no branch for each: every style that is set comes here.
+    let apart_from_maximum = around_bits(style.size.width.into_raw())
+        | around_bits(style.min_size.width.into_raw())
+        | sides(style.padding.map(|v| v.into_raw()))
+        | sides(style.border.map(|v| v.into_raw()))
+        | sides(style.margin.map(|v| v.into_raw()));
+    let height = around_bits(style.size.height.into_raw())
+        | around_bits(style.min_size.height.into_raw())
+        | around_bits(style.max_size.height.into_raw());
+    ReadsParent {
+        width: if apart_from_maximum != 0 {
+            ReadsWidth::Share
+        } else if around_bits(max) == 0 {
+            ReadsWidth::No
+        } else if is_percent(max) && max.value() == 1.0 {
+            ReadsWidth::AtMost
+        } else {
+            ReadsWidth::Share
+        },
+        height: height != 0,
     }
+}
+
+/// 0 where `v` is not of what is around the box: a length or `auto`, whose
+/// tags differ in one bit.
+#[inline(always)]
+fn around_bits(v: CompactLength) -> usize {
+    const BOTH: usize = CompactLength::LENGTH_TAG & CompactLength::AUTO_TAG;
+    const EITHER: usize = CompactLength::LENGTH_TAG ^ CompactLength::AUTO_TAG;
+    const { assert!(EITHER.is_power_of_two()) };
+    (v.tag() & !EITHER) ^ BOTH
 }
 
 /// Whether a leaf that answered `was` to `input` and now answers `now`
@@ -3852,7 +3973,7 @@ where
                 let c = self.node(child);
                 if !c.style.position.is_out_of_flow() {
                     let inner = self.images_in(child);
-                    let nests = c.reads_parent.width && c.context.is_none() && inner.natural();
+                    let nests = c.reads_parent.width() && c.context.is_none() && inner.natural();
                     images = images.with(if nests { inner.nested() } else { inner });
                     // A box that takes a percentage of the height gives it to
                     // the image in it, and has its width from there.
@@ -3902,7 +4023,7 @@ where
         if self.tree.grid().is_none() {
             let n = self.node(node);
             let reads = n.reads_parent;
-            if !reads.width {
+            if !reads.width() {
                 let known = n.asks_parent && input.parent_size.width.is_some();
                 input.parent_size.width = known.then_some(0.0);
             }
@@ -4001,7 +4122,7 @@ where
         let mut reads = row && is_percent(n.style.gap.width.into_raw());
         for child in self.child_ids(node) {
             let n = self.node(child);
-            if (n.reads_parent.width || row && is_percent(n.style.flex_basis.into_raw()))
+            if (n.reads_parent.width() || row && is_percent(n.style.flex_basis.into_raw()))
                 && !n.style.position.is_out_of_flow()
             {
                 reads = true;

@@ -11,6 +11,7 @@
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU8, Ordering},
+    mpsc,
 };
 #[cfg(target_os = "android")]
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -48,13 +49,173 @@ pub(crate) struct Writes {
     pub(crate) uniforms: Option<(wgpu::Buffer, Arc<[u8]>)>,
 }
 
+impl Writes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.builtins.is_none()
+            && self
+                .uniforms
+                .as_ref()
+                .is_none_or(|(_, bytes)| bytes.is_empty())
+    }
+}
+
 /// Writes `writes` into their buffers.
 pub(crate) fn write(queue: &wgpu::Queue, writes: &Writes) {
     if let Some((buffer, bytes)) = &writes.builtins {
         queue.write_buffer(buffer, 0, bytes);
     }
-    if let Some((buffer, bytes)) = &writes.uniforms {
+    if let Some((buffer, bytes)) = &writes.uniforms
+        && !bytes.is_empty()
+    {
         queue.write_buffer(buffer, 0, bytes);
+    }
+}
+
+/// Default size of each reusable staging buffer for shader uniform uploads.
+/// 4 KiB covers typical built-ins + uniforms in a single sub-allocation and
+/// keeps idle memory bounded across in-flight frames.
+const STAGING_CHUNK: u64 = 4096;
+
+/// Maximum buffer size retained in the free pool (covers WebGPU's 64 KiB
+/// uniform buffer limit while dropping any unexpectedly huge allocations).
+const STAGING_MAX_RETAINED: u64 = 64 * 1024;
+
+/// Maximum number of idle staging buffers kept in the pool.
+const STAGING_MAX_FREE: usize = 8;
+
+/// Reusable host-visible staging buffers for shader uniform uploads on
+/// non-Metal backends.
+///
+/// `wgpu::Queue::write_buffer` allocates a fresh `StagingBuffer` on every call.
+/// Reusing `MAP_WRITE | COPY_SRC` buffers recycled via
+/// `CommandEncoder::map_buffer_on_submit` avoids steady-state allocations for
+/// up to [`STAGING_MAX_FREE`] concurrent in-flight uploads once warmed up,
+/// while still recycling the pool under larger bursts. Metal instead uses
+/// [`Submission::run`] with a single 16-byte write-combined anchor buffer on
+/// the submitter thread to keep AGX's suballocator warm without adding a
+/// second copy command buffer.
+pub(crate) struct StagingPool {
+    device: wgpu::Device,
+    free: Vec<wgpu::Buffer>,
+    tx: mpsc::Sender<wgpu::Buffer>,
+    rx: mpsc::Receiver<wgpu::Buffer>,
+    #[cfg(test)]
+    allocations: usize,
+}
+
+impl StagingPool {
+    pub(crate) fn new(device: wgpu::Device) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            device,
+            free: Vec::new(),
+            tx,
+            rx,
+            #[cfg(test)]
+            allocations: 0,
+        }
+    }
+
+    fn drain_ready(&mut self) {
+        while let Ok(buffer) = self.rx.try_recv() {
+            if buffer.size() <= STAGING_MAX_RETAINED && self.free.len() < STAGING_MAX_FREE {
+                self.free.push(buffer);
+            }
+        }
+    }
+
+    fn take_free(&mut self, needed: u64) -> Option<wgpu::Buffer> {
+        let i = self
+            .free
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.size() >= needed)
+            .min_by_key(|(_, b)| b.size())
+            .map(|(i, _)| i)?;
+        Some(self.free.swap_remove(i))
+    }
+
+    fn take(&mut self, needed: u64) -> wgpu::Buffer {
+        self.drain_ready();
+        if let Some(buffer) = self.take_free(needed) {
+            return buffer;
+        }
+        // One non-blocking poll before allocating so already-finished GPU
+        // copies return their mapped staging buffers immediately.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.drain_ready();
+        if let Some(buffer) = self.take_free(needed) {
+            return buffer;
+        }
+        #[cfg(test)]
+        {
+            self.allocations += 1;
+        }
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nsh shader uniform staging"),
+            size: STAGING_CHUNK.max(needed),
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        })
+    }
+
+    /// Stages `writes` into a reused mapped buffer, records buffer-to-buffer
+    /// copies into `encoder`, and schedules re-mapping when `encoder` submits.
+    /// Returns `false` if nothing needed staging or the buffer could not map.
+    pub(crate) fn encode_writes(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        writes: &Writes,
+    ) -> bool {
+        let builtins_len = if writes.builtins.is_some() { 32u64 } else { 0 };
+        let uniforms_len = writes
+            .uniforms
+            .as_ref()
+            .map_or(0, |(_, bytes)| bytes.len() as u64);
+        let copy_len = builtins_len + uniforms_len;
+        if copy_len == 0 {
+            return false;
+        }
+        let map_len = copy_len.next_multiple_of(wgpu::MAP_ALIGNMENT);
+        let buffer = self.take(map_len);
+        {
+            let Ok(mut mapped) = buffer.slice(..map_len).get_mapped_range_mut() else {
+                return false;
+            };
+            if let Some((_, bytes)) = &writes.builtins {
+                mapped.slice(..32).copy_from_slice(bytes);
+            }
+            if let Some((_, bytes)) = &writes.uniforms
+                && !bytes.is_empty()
+            {
+                mapped
+                    .slice(builtins_len as usize..copy_len as usize)
+                    .copy_from_slice(bytes);
+            }
+        }
+        buffer.unmap();
+        if let Some((dst, _)) = &writes.builtins {
+            encoder.copy_buffer_to_buffer(&buffer, 0, dst, 0, 32);
+        }
+        if let Some((dst, bytes)) = &writes.uniforms
+            && !bytes.is_empty()
+        {
+            encoder.copy_buffer_to_buffer(&buffer, builtins_len, dst, 0, uniforms_len);
+        }
+        let recycle = buffer.clone();
+        let tx = self.tx.clone();
+        encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Write, .., move |result| {
+            if result.is_ok() {
+                let _ = tx.send(recycle);
+            }
+        });
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&mut self) -> (usize, usize) {
+        self.drain_ready();
+        (self.allocations, self.free.len())
     }
 }
 
@@ -83,11 +244,52 @@ impl Submission {
         }
     }
 
-    /// Writes its bytes, finishes and submits its commands.
+    /// Writes its bytes via `queue.write_buffer`, finishes and submits its commands.
     pub(crate) fn run(self, queue: &wgpu::Queue) {
-        write(queue, &self.writes);
-        queue.submit([self.encoder.finish()]);
-        match self.completion {
+        let Self {
+            writes,
+            encoder,
+            completion,
+        } = self;
+        write(queue, &writes);
+        queue.submit([encoder.finish()]);
+        completion.finish(queue);
+    }
+
+    /// Stages its uniform writes into `staging`, finishes and submits its commands.
+    pub(crate) fn run_staged(
+        self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        staging: &mut StagingPool,
+    ) {
+        let Self {
+            writes,
+            encoder,
+            completion,
+        } = self;
+        if !writes.is_empty() {
+            let mut copy =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            if staging.encode_writes(&mut copy, &writes) {
+                queue.submit([copy.finish(), encoder.finish()]);
+            } else {
+                write(queue, &writes);
+                queue.submit([encoder.finish()]);
+            }
+        } else {
+            queue.submit([encoder.finish()]);
+        }
+        completion.finish(queue);
+    }
+}
+
+impl Completion {
+    fn finish(
+        self,
+        #[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))] queue: &wgpu::Queue,
+    ) {
+        match self {
             #[cfg(any(target_vendor = "apple", windows))]
             Completion::Transfer => {}
             Completion::Readback(buffer, flag) => {

@@ -9,7 +9,7 @@ use std::{
 };
 
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, NodeId, Size, ViewKind, geometry::px};
-use nsh_engine::{Bundle, Engine, EngineConfig, MountSink};
+use nsh_engine::{Engine, EngineConfig, MountSink};
 
 /// Sends batches to the test, and answers a request for a display frame
 /// at once.
@@ -142,7 +142,7 @@ fn start() -> (Engine, mpsc::Receiver<MountBatch>, std::path::PathBuf) {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -153,7 +153,7 @@ fn start() -> (Engine, mpsc::Receiver<MountBatch>, std::path::PathBuf) {
     let bytecode = nsh_js::compile_bytecode(&bundle.code, false).unwrap();
     let mut config = EngineConfig::new(nsh_engine::App::Js(
         // SAFETY: compiled just now by this runtime.
-        unsafe { Bundle::bytecode(bytecode) },
+        unsafe { crate::vm::bytecode(bytecode) },
     ));
     config.viewport = Size::new(px(320.0), px(500.0));
     config.content_culling = true;

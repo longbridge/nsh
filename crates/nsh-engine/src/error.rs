@@ -118,22 +118,29 @@ impl std::error::Error for AppError {}
 /// (QuickJS's `    at name (file:line:column)` lines, as the VM wrote
 /// them, before they are mapped to sources) is in. Frames without a place
 /// (`native`) are skipped: a callback a built-in called is still the
-/// extension's.
-#[cfg_attr(not(feature = "js-core"), allow(dead_code))]
+/// extension's. nshs's name the source files instead:
+/// `ext/<id>/Tools.tsx`.
+#[cfg_attr(not(any(feature = "js-core", feature = "nshs")), allow(dead_code))]
 pub(crate) fn extension_in_stack(text: &str) -> Option<String> {
     let (_, stack) = split_stack(text);
     stack?
         .lines()
         .filter_map(frame_module)
         .next()
-        .and_then(nsh_core::js::extension_of_chunk)
+        .and_then(|module| {
+            let source = || {
+                let (id, _) = module.strip_prefix("ext/")?.split_once('/')?;
+                nsh_core::js::is_valid_extension_id(id).then_some(id)
+            };
+            nsh_core::js::extension_of_chunk(module).or_else(source)
+        })
         .map(str::to_owned)
 }
 
 /// The module of a stack frame line (`at f (file:1:2)`, `at file:1:2`),
 /// without its line and column; `None` for a frame without a place
 /// (`at f (native)`).
-#[cfg_attr(not(feature = "js-core"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "js-core", feature = "nshs")), allow(dead_code))]
 fn frame_module(line: &str) -> Option<&str> {
     let frame = line.trim().strip_prefix("at ")?;
     let place = match frame.strip_suffix(')') {
@@ -201,6 +208,11 @@ mod tests {
 ";
         assert_eq!(
             extension_in_stack(text).as_deref(),
+            Some("com.example.tools")
+        );
+        let source = "Error: x\n    at f (ext/com.example.tools/lib/a.ts:4:11)\n";
+        assert_eq!(
+            extension_in_stack(source).as_deref(),
             Some("com.example.tools")
         );
         // The app's own frame first: the app's.
