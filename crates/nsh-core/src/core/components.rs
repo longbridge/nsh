@@ -698,7 +698,7 @@ pub(super) struct Instance {
     /// What the view this one is in fills its slots with ([`Fill`]).
     pub(super) fills: Vec<Fill>,
     /// Version of the latest slot-fill placement in this view.
-    fill_placements: u32,
+    pub(super) fill_placements: u32,
     /// Version of the latest placement of the JS children in this view.
     children_placement: u32,
     /// What the view this one is in gives its element besides styles (its
@@ -6011,7 +6011,7 @@ impl<M: TextEngine> Core<M> {
                     .fill_of(inst, name)
                     .map(|f| self.fill_nodes_here(f, None))
                     .unwrap_or_default(),
-                Part::Region(region) => self.region_nodes(region),
+                Part::Region(region) => self.region_nodes_here(region, host, inst),
                 _ => vec![e.id],
             })
             .collect();
@@ -7100,6 +7100,7 @@ impl<M: TextEngine> Core<M> {
                     .unwrap_or_default(),
                 // A slot's: placed by the nested view where it places it.
                 Part::Fill(_) | Part::Tooltip => Vec::new(),
+                Part::Region(region) => self.region_nodes_here(region, host, inst),
                 _ => self.placed(e),
             })
             .partition(|id| self.components.slot_names.contains_key(id));

@@ -20,7 +20,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     Core, NO_KEY,
-    components::{Classes, Expanded, InItem, Instance, LeftEach, NewChild, Part, Placement},
+    components::{Classes, Expanded, Fill, InItem, Instance, LeftEach, NewChild, Part, Placement},
 };
 use crate::{
     NodeId, Op, Prop, Tag, TextEngine,
@@ -647,7 +647,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Adds what `elements` put in their parent ([`Self::placed`]) to `nodes`
-    /// (0 for a `Children`: [`Self::placed_with_children`]).
+    /// (0 for a `Children` and for what fills a slot:
+    /// [`Self::placed_with_children`]).
     pub(super) fn add_placed(&self, elements: &[Expanded], nodes: &mut Vec<NodeId>) {
         for mut e in elements {
             // (Most regions in one hold a single element, as a `when` does:
@@ -664,24 +665,23 @@ impl<M: TextEngine> Core<M> {
             }
             match e.part {
                 Part::Fill(_) => self.add_placed(&e.children, nodes),
-                Part::Region(_) | Part::Filled(_) | Part::Tooltip => {}
+                Part::Region(_) | Part::Tooltip => {}
                 _ => nodes.push(e.id),
             }
         }
     }
 
-    /// What `region` puts in its parent, with the JS children where a region
-    /// in it that stays has them together.
+    /// What `rows`, of a region of `host`'s view, put in their parent, with
+    /// the JS children and what fills a slot where a region in them that
+    /// stays has those.
     #[cold]
     #[inline(never)]
-    fn placed_with_children(&self, region: u32) -> Vec<NodeId> {
-        let Some(state) = self.components.regions.get(&region) else {
-            return Vec::new();
-        };
-        let (rows, host) = (&state.children, state.host);
-        let Some(inst) = self.components.instances.get(&host) else {
-            return Vec::new();
-        };
+    pub(super) fn placed_with_children(
+        &self,
+        rows: &[Expanded],
+        host: NodeId,
+        inst: &Instance,
+    ) -> Vec<NodeId> {
         let mut flat = Vec::with_capacity(rows.len());
         self.flatten_regions(rows, &mut flat);
         let mut nodes = Vec::with_capacity(flat.len());
@@ -693,7 +693,7 @@ impl<M: TextEngine> Core<M> {
                 // (Placed elsewhere since.)
                 Part::Children => {}
                 Part::Filled(name) => {
-                    if let Some(fill) = self.fill_of(inst, name) {
+                    if let Some(fill) = self.fill_at(inst, name, e) {
                         nodes.extend(self.fill_nodes_here(fill, None));
                     }
                 }
@@ -703,10 +703,41 @@ impl<M: TextEngine> Core<M> {
         nodes
     }
 
+    /// The nodes of region `region` of `host`'s view now ([`Self::region_nodes`]),
+    /// with the JS children and what fills a slot in it.
+    pub(super) fn region_nodes_here(
+        &self,
+        region: u32,
+        host: NodeId,
+        inst: &Instance,
+    ) -> Vec<NodeId> {
+        let nodes = self.region_nodes(region);
+        if (inst.placed_together() || inst.fill_placements != 0)
+            && nodes.contains(&0)
+            && let Some(state) = self.components.regions.get(&region)
+        {
+            return self.placed_with_children(&state.children, host, inst);
+        }
+        nodes
+    }
+
+    /// What fills slot `name` of `inst`'s, if `e` is where its view has it:
+    /// not one that another part placed it in place of since. (One without a
+    /// version is being placed.)
+    fn fill_at<'a>(
+        &self,
+        inst: &'a Instance,
+        name: &'static str,
+        e: &Expanded,
+    ) -> Option<&'a Fill> {
+        self.fill_of(inst, name)
+            .filter(|fill| e.filled_placement == 0 || e.filled_placement == fill.placement_version)
+    }
+
     /// Whether the first `stay` rows of `region`, which stayed, end right
-    /// before `before`: then `nodes` (0 for the JS children) keeps only what
-    /// follows them, which is all there is to place. (The children may be
-    /// many, and are not looked at.)
+    /// before `before`: then `nodes` (0 for the JS children and for what fills
+    /// a slot) keeps only what follows them, which is all there is to place.
+    /// (The children may be many, and are not looked at.)
     #[cold]
     #[inline(never)]
     fn keep_added(
@@ -737,7 +768,12 @@ impl<M: TextEngine> Core<M> {
             // (Without any, what goes before them may be out of place.)
             Some(0) => {
                 let inst = self.components.instances.get(&state.host);
-                inst.and_then(|inst| inst.js_children.iter().next_back().copied())
+                inst.and_then(|inst| {
+                    if inst.fill_placements == 0 {
+                        return inst.js_children.iter().next_back().copied();
+                    }
+                    self.last_node(&state.children[..stay], inst)
+                })
             }
             last => last,
         };
@@ -755,6 +791,23 @@ impl<M: TextEngine> Core<M> {
         }
         nodes.drain(..kept);
         true
+    }
+
+    /// The last node `elements` of `inst`'s view put in their parent now.
+    fn last_node(&self, elements: &[Expanded], inst: &Instance) -> Option<NodeId> {
+        elements.iter().rev().find_map(|e| match e.part {
+            Part::Region(region) => {
+                self.last_node(&self.components.regions.get(&region)?.children, inst)
+            }
+            Part::Children if inst.children_are_at(e) => {
+                inst.js_children.iter().next_back().copied()
+            }
+            Part::Filled(name) => self
+                .fill_at(inst, name, e)
+                .and_then(|fill| self.fill_nodes_here(fill, None).pop()),
+            Part::Children | Part::Fill(_) | Part::Tooltip => None,
+            _ => Some(e.id),
+        })
     }
 
     /// The first node region `region` puts in its parent now, if any,
@@ -775,7 +828,7 @@ impl<M: TextEngine> Core<M> {
                 .filter(|inst| inst.children_are_at(e))
                 .and_then(|inst| self.first_child(inst)),
             Part::Filled(name) => self
-                .fill_of(inst?, name)
+                .fill_at(inst?, name, e)
                 .and_then(|f| self.fill_nodes_here(f, None).first().copied()),
             Part::Region(region) => self.first_node(region),
             // One that left in this commit is in its region until that runs
@@ -1304,8 +1357,10 @@ impl<M: TextEngine> Core<M> {
                 _ => nodes.push(e.id),
             }
         }
-        // (A region that stays has them together: 0 stands for them.)
-        let with_children = inst.placed_together() && nodes.contains(&0);
+        // (A region that stays has them together, or what fills a slot: 0
+        // stands for them.)
+        let with_children =
+            (inst.placed_together() || inst.fill_placements != 0) && nodes.contains(&0);
         self.children_placed(host, &mut inst, old_place);
         self.components.instances.insert(host, inst);
         self.components.regions.insert(
@@ -1344,7 +1399,11 @@ impl<M: TextEngine> Core<M> {
                 added = self.keep_added(region, stay, before, &mut nodes);
             }
             if !added {
-                nodes = self.placed_with_children(region);
+                let state = self.components.regions.get(&region);
+                let inst = self.components.instances.get(&host);
+                nodes = state.zip(inst).map_or_else(Vec::new, |(state, inst)| {
+                    self.placed_with_children(&state.children, host, inst)
+                });
             }
         }
         if nested {

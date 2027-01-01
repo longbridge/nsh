@@ -1901,3 +1901,206 @@ fn lazy_children_one_by_one_go_as_their_region_closes() {
     let _ = c.commit();
     assert_eq!(within(&c, 2), ["kid-6"]);
 }
+
+thread_local! {
+    /// What the row of [`SlotInRows`] with key 0 is, and whether the rows are
+    /// another component's content.
+    static SLOT_ROW: Cell<(usize, bool)> = const { Cell::new((0, false)) };
+}
+
+/// Rows by [`KIDS`]: the one with key 0 has the slot in a region in it, the
+/// one with key 100 the children, every third one a region.
+#[component]
+fn SlotInRows(props: SlottedGroupProps) -> impl IntoElement {
+    let (shape, in_shell) = SLOT_ROW.with(Cell::get);
+    let rows = signal(vec![0u32]);
+    KIDS.with(|s| s.set(Some(rows)));
+    let (label, kids) = (props.label, props.children);
+    let rows = each(
+        rows,
+        |&i| i,
+        move |i, _| {
+            let (label, kids) = (label.clone(), kids.clone());
+            match (i.get_untracked(), shape) {
+                (0, 0) => label.place(|s| s),
+                (0, 1) => when(|| true, move || label.place(|s| s)).into_element(),
+                (0, 2) => when(
+                    || true,
+                    move || {
+                        let label = label.clone();
+                        when(|| true, move || label.place(|s| s))
+                    },
+                )
+                .into_element(),
+                (0, _) => when(
+                    || true,
+                    move || {
+                        vec![
+                            view().test_id("in").into_element(),
+                            label.clone().place(|s| s),
+                        ]
+                    },
+                )
+                .into_element(),
+                (100, _) => when(|| true, move || kids.clone()).into_element(),
+                (i, _) if i % 3 == 0 => {
+                    when(|| true, move || view().test_id(&format!("row-{i}"))).into_element()
+                }
+                (i, _) => view().test_id(&format!("row-{i}")).into_element(),
+            }
+        },
+    );
+    let tail = view().test_id("tail");
+    if in_shell {
+        shell().child(rows).child(tail).into_element()
+    } else {
+        view().child(rows).child(tail).into_element()
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct SlottedGroupProps {
+    label: crate::element::Prop<Option<Slot>>,
+    children: Children,
+}
+
+/// Fills the slot of a [`SlotInRows`] with pages, and passes the children on.
+#[component]
+fn FillsSlotInRows(props: GroupProps) -> impl IntoElement {
+    view().child(
+        SlotInRows::element(SlottedGroupProps::default())
+            .fill("label", pages(1))
+            .child(props.children),
+    )
+}
+
+/// What [`SlotInRows`] shows of `rows`.
+fn slot_in_rows_shown(shape: usize, rows: &[u32], pages: u32, kids: &[NodeId]) -> Vec<String> {
+    let mut shown = Vec::new();
+    for &i in rows {
+        match i {
+            0 => {
+                shown.extend((shape == 3).then(|| "in".to_string()));
+                shown.extend((0..pages).map(|i| format!("page-{i}")));
+            }
+            100 => shown.extend(kids.iter().map(|k| format!("kid-{k}"))),
+            _ => shown.push(format!("row-{i}")),
+        }
+    }
+    shown.push("tail".into());
+    shown
+}
+
+/// What fills a slot placed in a region in a row stays in that row's place as
+/// rows come, go and move around it.
+#[test]
+fn a_slot_in_a_region_in_a_row_stays_in_its_place() {
+    let mut wrong = Vec::new();
+    for shape in 0..4 {
+        for in_shell in [false, true] {
+            SLOT_ROW.with(|s| s.set((shape, in_shell)));
+            let kids = [4, 6];
+            let mut c = mount_js::<FillsSlotInRows>(&kids);
+            let steps: [(&[u32], u32); 12] = [
+                (&[0, 1], 1),
+                (&[2, 0, 1], 2),
+                (&[3, 2, 0, 1, 5], 2),
+                (&[3, 2, 0, 1, 5, 7], 0),
+                (&[0, 3, 2, 1, 5], 3),
+                (&[1, 5, 3, 0], 3),
+                (&[1, 5, 3, 0, 6, 8], 1),
+                (&[100, 0, 8], 2),
+                (&[100, 0, 8, 3], 2),
+                (&[3, 0, 100], 1),
+                (&[3, 0, 100, 1], 1),
+                (&[0], 2),
+            ];
+            for (rows, count) in steps {
+                write(&mut c, || set_kids(rows));
+                write(&mut c, || set_pages(count));
+                let expected = slot_in_rows_shown(shape, rows, count, &kids);
+                let mut got = within(&c, 2);
+                got.retain(|id| id != "row");
+                if got != expected {
+                    wrong.push(format!(
+                        "shape {shape}, in_shell {in_shell}: {rows:?}\n  got      {}\n  expected {}",
+                        got.join(" "),
+                        expected.join(" ")
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// A view made again by a region, as [`KIDS`] says: more views, then the slot
+/// and the children, each in a region, in a view or a component.
+#[component]
+fn SlotRedrawn(props: SlottedGroupProps) -> impl IntoElement {
+    let (_, in_shell) = SLOT_ROW.with(Cell::get);
+    let rows = signal(vec![1u32]);
+    KIDS.with(|s| s.set(Some(rows)));
+    let (label, kids) = (props.label, props.children);
+    view().child(dynamic(move || {
+        let row = |i: u32| view().test_id(&format!("row-{i}"));
+        let mut content: Vec<AnyElement> = rows
+            .get()
+            .into_iter()
+            .map(|i| row(i).into_element())
+            .collect();
+        let (label, kids) = (label.clone(), kids.clone());
+        content.push(when(|| true, move || label.clone().place(|s| s)).into_element());
+        content.push(view().test_id("between").into_element());
+        content.push(when(|| true, move || kids.clone()).into_element());
+        content.push(view().test_id("tail").into_element());
+        vec![if in_shell {
+            shell().children(content).into_element()
+        } else {
+            view().children(content).into_element()
+        }]
+    }))
+}
+
+#[component]
+fn FillsSlotRedrawn(props: GroupProps) -> impl IntoElement {
+    view().child(
+        SlotRedrawn::element(SlottedGroupProps::default())
+            .fill("label", pages(1))
+            .child(props.children),
+    )
+}
+
+/// The views before a region with a slot, or with the children, show as the
+/// view they are in is made again.
+#[test]
+fn views_before_a_slot_in_a_region_come_and_go() {
+    for in_shell in [false, true] {
+        SLOT_ROW.with(|s| s.set((0, in_shell)));
+        let mut c = mount_js::<FillsSlotRedrawn>(&[4, 6]);
+        let steps: [(&[u32], u32); 7] = [
+            (&[1], 1),
+            (&[1, 2], 2),
+            (&[3, 1, 2], 2),
+            (&[3], 0),
+            (&[], 3),
+            (&[1, 2, 3], 3),
+            (&[2, 3, 1], 1),
+        ];
+        for (rows, count) in steps {
+            write(&mut c, || set_kids(rows));
+            write(&mut c, || set_pages(count));
+            let mut expected: Vec<String> = rows.iter().map(|i| format!("row-{i}")).collect();
+            expected.extend((0..count).map(|i| format!("page-{i}")));
+            expected.extend(["between", "kid-4", "kid-6", "tail"].map(String::from));
+            let mut got = within(&c, 2);
+            got.retain(|id| id != "row");
+            assert_eq!(got, expected, "in_shell {in_shell}, rows {rows:?}");
+        }
+    }
+}
