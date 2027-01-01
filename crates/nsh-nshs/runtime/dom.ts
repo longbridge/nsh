@@ -18,7 +18,7 @@ import {
   setForget,
   Held,
 } from "native:nsh";
-import { Computation, Owner, answered, currentOwner, edited, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
+import { Computation, Owner, answered, currentOwner, edited, heldHere, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
 import { platformApplies } from "native:nsh-desktop";
 import { MenuFunctions, forgetMenus, setMenuProp } from "nsh:menus";
 import { forgetTouches, isTouchHandler, setPanGated, touchHandlerChanged, terminateRemoved, touchRemoved, touchesFollowed } from "nsh:touch";
@@ -714,25 +714,25 @@ setForget((ids: number[]): void => {
   }
 });
 
-/** The owner [`hold`] gave last. */
-let holder: Owner | null = null;
-
 /** The app may hold `node` from now on, as it got it by a `ref`: also after
  * what made it is gone, so its owner is one nothing disposes. */
 export function hold(node: any): void {
-  if (!(node instanceof ViewNode)) return;
-  const owner = currentOwner();
-  if (holder === null || holder.owner !== owner) holder = new Owner(owner);
-  node.owner = holder;
+  if (node instanceof ViewNode) node.owner = heldHere();
 }
 
 /** Whether `node` left the tree for good: what made it is gone (disposed, or
- * run again) and no `ref` was given it. nsh-js frees such a node at once, so
- * nothing hears its late events (the blur of its removal, the press that
- * removed it); here it is there until it is collected. */
+ * run again) and the app holds neither it, by a `ref`, nor a view it is in.
+ * nsh-js frees such a node at once, so nothing hears its late events (the
+ * blur of its removal, the press that removed it); here it is there until it
+ * is collected. */
 export function gone(node: ViewNode): boolean {
-  const owner = node.owner;
-  return owner !== null && owner.disposed && !isAncestor(rootNode, node);
+  const own = node.owner;
+  if (own === null || !own.disposed) return false;
+  for (let at = node.parent; at !== null; at = at.parent) {
+    const owner = at.owner;
+    if (at === rootNode || (owner !== null && !owner.disposed)) return false;
+  }
+  return true;
 }
 
 function isHandler(name: string): boolean {
@@ -790,12 +790,13 @@ function changeHandler(node: ViewNode, name: string, value: any, touch: boolean)
   listen(id, name, has);
 }
 
-/** Handler `name` of `node`, as JSX makes it. (One an effect sets, by
- * [`prop`], is the effect's: that runs again with the view as it is, and is
- * disposed with what made the view.) */
+/** Prop `name` of `node`, a handler or what has some (`ios={{ … }}`), set as
+ * the view is made. (One an effect sets, by [`prop`], is the effect's: that
+ * runs again with the view as it is, and is disposed with what made the
+ * view.) */
 export function handler(node: ViewNode, name: string, value: any): void {
   if (node.owner === null) node.owner = madeHere();
-  setHandler(node, name, value);
+  prop(node, name, value);
 }
 
 /** What a prop is, by its name. */

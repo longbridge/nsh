@@ -43,6 +43,22 @@ fn boundaries_catch_and_reset() {
     assert!(ui.errors.borrow().is_empty(), "{:?}", ui.errors.borrow());
 }
 
+/// A handler that removes its own view, then throws: the boundary around it
+/// still catches it, unless it went too.
+#[test]
+fn a_boundary_catches_what_a_handler_throws_after_it_removed_its_view() {
+    let mut ui = Ui::start("removed_throws.tsx");
+    assert_eq!(ui.texts(), ["close", "leave", "open"]);
+    ui.press("close");
+    assert_eq!(ui.texts(), ["caught", "leave", "open"]);
+    assert!(ui.errors.borrow().is_empty(), "{:?}", ui.errors.borrow());
+    ui.press("leave");
+    assert_eq!(ui.texts(), ["caught", "left"]);
+    let errors = ui.errors.borrow();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].starts_with("Error: left"), "{errors:?}");
+}
+
 /// Without a boundary the first failure is reported once; the other
 /// computations and later writes still run.
 #[test]

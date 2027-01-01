@@ -381,6 +381,7 @@ const GONE: &str = r#"import { mount, signal, Text, View, type ViewRef } from "n
 const log = signal<string[]>([]);
 const note = (s: string) => log.update((l) => [...l, s]);
 const shown = signal(true);
+let box: ViewRef | undefined;
 
 interface Hears { onBlur: () => void; onPress: () => void; onFocusOut: () => void }
 
@@ -438,6 +439,12 @@ function App() {
       </If>
       <If when={shown()}><Spread {...hears("spread")} /></If>
       <If when={shown()}><Held /></If>
+      <View>
+        {shown() ? <View testID="ios" focusable ios={{ onBlur: () => note("ios blur"), onPress: () => note("ios press") }} /> : null}
+      </View>
+      <View>
+        {shown() ? <View ref={(v) => { box = v; }}><View testID="inside" focusable onBlur={() => note(box === undefined ? "inside none" : "inside blur")} onPress={() => note("inside press")} /></View> : null}
+      </View>
       <View testID="toggle" onPress={() => { shown.set(!shown()); turns.set(turns() + 1); }} />
       <View testID="mark" onPress={() => note("mark")} />
       <Text>{"log " + log().join("|")}</Text>
@@ -453,7 +460,7 @@ mount(App);
 /// sent before it knew: its handlers may read what went with it.
 #[test]
 fn a_view_gone_for_good_hears_nothing_more() {
-    for name in ["plain", "branch", "spread"] {
+    for name in ["plain", "branch", "spread", "ios"] {
         let (engine, rx) = start_with(GONE, &format!("gone-{name}"));
         let first = until_log(&rx, "log ");
         let id = |wanted| test_id(&first, wanted);
@@ -473,45 +480,23 @@ fn a_view_gone_for_good_hears_nothing_more() {
     }
 }
 
-/// One whose `ref` the app holds is the app's still: it hears them.
+/// One whose `ref` the app holds is the app's still, and so is what is in it:
+/// they hear theirs.
 #[test]
 fn a_removed_view_the_app_holds_by_its_ref_hears_its_blur() {
-    let (engine, rx) = start_with(GONE, "gone-held");
-    let first = until_log(&rx, "log ");
-    let (view, toggle) = (test_id(&first, "held"), test_id(&first, "toggle"));
-    let control = engine.control();
-    let send = |id, event| control.dispatch_event(id, event, EventPayload::None);
-    control.set_states(view, state::FOCUSED);
-    send(view, EventKind::Focus);
-    send(toggle, EventKind::Press);
-    until_log(&rx, "log held blur");
-    send(view, EventKind::Press);
-    until_log(&rx, "log held blur|held press");
-}
-
-/// A handler that throws after it removed its own view is caught by the error
-/// boundary around the view, which is there still.
-#[test]
-fn a_boundary_catches_what_a_removed_views_handler_throws() {
-    let app = r#"import { ErrorBoundary, mount, signal, Text, View } from "nsh";
-const shown = signal(true);
-function close(): void {
-  shown.set(false);
-  throw new Error("after closing");
-}
-mount(() => (
-  <ErrorBoundary fallback={<Text>log caught</Text>}>
-    <Text>log open</Text>
-    <View>{shown() ? <View testID="close" onPress={() => close()} /> : null}</View>
-  </ErrorBoundary>
-));
-"#;
-    let (engine, rx) = start_with(app, "gone-throws");
-    let close = test_id(&until_log(&rx, "log open"), "close");
-    engine
-        .control()
-        .dispatch_event(close, EventKind::Press, EventPayload::None);
-    until_log(&rx, "log caught");
+    for name in ["held", "inside"] {
+        let (engine, rx) = start_with(GONE, &format!("gone-{name}"));
+        let first = until_log(&rx, "log ");
+        let (view, toggle) = (test_id(&first, name), test_id(&first, "toggle"));
+        let control = engine.control();
+        let send = |id, event| control.dispatch_event(id, event, EventPayload::None);
+        control.set_states(view, state::FOCUSED);
+        send(view, EventKind::Focus);
+        send(toggle, EventKind::Press);
+        until_log(&rx, &format!("log {name} blur"));
+        send(view, EventKind::Press);
+        until_log(&rx, &format!("log {name} blur|{name} press"));
+    }
 }
 
 /// Nor is a view the app made once gone while it does not show it.

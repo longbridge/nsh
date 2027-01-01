@@ -343,8 +343,9 @@ let uncaught: Error | null = null;
 
 /** The error boundary above `from`, itself included, while it is there. */
 function boundaryOf(from: Owner | null): Cell<Failure | null> | null {
-  // (A handler may throw after it removed its own view.)
-  if (from instanceof Made) from = from.owner;
+  // (What made the views has the boundary: a handler may throw after it
+  // removed its own view, and a view may be held longer than the boundary.)
+  if (from instanceof Views) from = from.owner;
   if (from === null || from.disposed) return null;
   let o: Owner | null = from;
   while (o !== null) {
@@ -549,21 +550,31 @@ export function run(c: Computation): void {
   }
 }
 
-/** The owner of what one run of another makes ([`madeHere`]). */
-class Made extends Owner {}
+/** The owner of views alone, for how long they are the app's ([`madeHere`],
+ * [`heldHere`]). */
+class Views extends Owner {}
 
 /** What [`madeHere`] gave last. */
-let made: Made | null = null;
+let made: Views | null = null;
+/** What [`heldHere`] gave last. */
+let held: Views | null = null;
 
 /** An owner the current one owns, of what this run of it makes: disposed when
  * that runs again or is, as `disposed` of the current one is not. */
 export function madeHere(): Owner | null {
   if (owner === null) return null;
   if (made !== null && made.owner === owner && !made.disposed) return made;
-  made = new Made(owner);
+  made = new Views(owner);
   if (owner.owned === null) owner.owned = [made];
   else owner.owned.push(made);
   return made;
+}
+
+/** An owner under the current one that nothing disposes, of views the app may
+ * hold after it is gone. */
+export function heldHere(): Owner {
+  if (held === null || held.owner !== owner) held = new Views(owner);
+  return held;
 }
 
 /** A computation owned by the current owner. */
