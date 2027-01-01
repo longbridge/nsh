@@ -10300,6 +10300,9 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.sync_resizing();
             }
+            Action::SetProp(id, prop) => {
+                let _ = self.apply_op(Op::SetProp { id, prop });
+            }
             #[cfg(all(
                 feature = "updater",
                 any(

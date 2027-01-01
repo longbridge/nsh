@@ -513,19 +513,25 @@ impl<M: TextEngine> Core<M> {
     /// The frame of culled `key` and its subtree's, as
     /// [`Core::emit_frames_in`] gives made views theirs, with no mount
     /// items: what `onLayout`, `measure()` and [`Core::sync_culled`] read.
+    /// A made view in it does send its own (`Core::made_frames_in`).
     ///
     /// A subtree whose frames stand ([`Core::frames_stand`]) is not walked
     /// again: a row that grows at the end of a long document (a reply
     /// streamed in) lays its column out again each time, and the culled
     /// rows before it keep their frames.
     pub(super) fn cull_frames_in(&mut self, key: Key, hidden: bool, origin: Origin) {
-        let node = &mut self.nodes[key as usize];
-        node.culled = true;
-        let Some(layout) = node.layout else { return };
+        // `culled` is set where the node is written anyway: this runs for
+        // every culled view, most of them unchanged.
+        let Some(layout) = self.nodes[key as usize].layout else {
+            self.nodes[key as usize].culled = true;
+            return;
+        };
         let hidden = hidden || self.layout.displays_none(layout);
         let ratio = self.frame_ratio();
-        if !hidden && self.frames_stand(key, layout, origin, ratio) {
-            self.nodes[key as usize].emitted = Some((origin, ratio));
+        if !hidden && self.frames_stand(key, layout, &origin, ratio) {
+            let node = &mut self.nodes[key as usize];
+            node.culled = true;
+            node.emitted = Some((origin, ratio));
             return;
         }
         self.framing_culled();
@@ -568,6 +574,7 @@ impl<M: TextEngine> Core<M> {
             selection_margins
         };
         let node = &mut self.nodes[key as usize];
+        node.culled = true;
         if node.kind == Kind::Text && node.rare().selection_margins != selection_margins {
             node.rare_mut().selection_margins = selection_margins;
         }
@@ -600,32 +607,62 @@ impl<M: TextEngine> Core<M> {
             }
         }
         self.layout.emitted(layout);
-        let mut escapes = escaping;
-        let node = &self.nodes[key as usize];
-        if node.kind.is_container() && node.kind != Kind::List {
-            let inner = Origin::of(
-                taffy::Point {
-                    x: containing.at.x + unrounded.location.x,
-                    y: containing.at.y + unrounded.location.y,
-                },
-                unrounded.size,
-                ratio,
-            );
-            let children = std::mem::take(&mut self.nodes[key as usize].children);
-            for &child in &children {
-                let c = &self.nodes[child as usize];
-                if !c.is_layout_root() && !c.created {
-                    self.cull_frames_in(child, hidden, inner);
-                    escapes |= self.nodes[child as usize].escapes;
-                }
-            }
-            self.nodes[key as usize].children = children;
-        }
-        let node = &mut self.nodes[key as usize];
-        node.escapes = escapes;
         // Laid out again when it is shown, and when it is made
         // (`Core::mount_state`).
-        node.emitted = (!hidden).then_some((origin, ratio));
+        let emitted = (!hidden).then_some((origin, ratio));
+        let node = &mut self.nodes[key as usize];
+        if !node.kind.is_container() || node.kind == Kind::List || node.children.is_empty() {
+            node.escapes = escaping;
+            node.emitted = emitted;
+            return;
+        }
+        let children = std::mem::take(&mut node.children);
+        let inner = Origin::of(
+            taffy::Point {
+                x: containing.at.x + unrounded.location.x,
+                y: containing.at.y + unrounded.location.y,
+            },
+            unrounded.size,
+            ratio,
+        );
+        let mut escapes = escaping;
+        let mut made = false;
+        for &child in &children {
+            let c = &self.nodes[child as usize];
+            if c.created {
+                made = true;
+            } else if !c.is_layout_root() {
+                self.cull_frames_in(child, hidden, inner);
+                escapes |= self.nodes[child as usize].escapes;
+            }
+        }
+        if made {
+            escapes |= self.made_frames_in(&children, hidden, inner);
+        }
+        let node = &mut self.nodes[key as usize];
+        node.children = children;
+        node.escapes = escapes;
+        node.emitted = emitted;
+    }
+
+    /// The frames of those of `children`, a culled view's, that were made
+    /// before they were put in it, and their subtrees'; whether any of them
+    /// escapes. With the frame of its old place, [`Core::sync_culled`] would
+    /// take such a view for far away once the view around it is made, and it
+    /// would stay blank. Not inlined: few views need it, and
+    /// [`Core::cull_frames_in`] runs for every culled one.
+    #[cold]
+    #[inline(never)]
+    fn made_frames_in(&mut self, children: &[Key], hidden: bool, origin: Origin) -> bool {
+        let mut escapes = false;
+        for &child in children {
+            let c = &self.nodes[child as usize];
+            if c.created && !c.is_layout_root() {
+                self.emit_frames_in(child, hidden, origin);
+                escapes |= self.nodes[child as usize].escapes;
+            }
+        }
+        escapes
     }
 
     /// Scroll view `key` scrolled or was laid out again: what it culls is

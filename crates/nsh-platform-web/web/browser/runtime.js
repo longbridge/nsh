@@ -268,7 +268,7 @@ export function createBrowserHost(player) {
         const gestures = createGestures(call, values, reactive, dom, active, requestPump);
         dom.setTouches(gestures);
         dom.rt.setup = env.setup;
-        const i18n = createI18n(reactive, call, env, requestPump);
+        const i18n = createI18n(reactive, call, env, requestPump, player.options.locales);
         dom.rt.i18n = i18n.setup;
         dom.rt.font = (uri, family) => { const name = call(404, [uri, family]); requestPump(); return name; };
         stopped.push(() => dom.dispose(), () => modules?.dispose(), () => host?.dispose(), () => animation?.dispose(), () => player.wasm.nsh_stop(), () => player.wasm.nsh_browser_dispose());

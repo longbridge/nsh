@@ -4022,6 +4022,71 @@ fn culled_rows_keep_their_frames_while_a_row_after_them_grows() {
     );
 }
 
+/// A made view, `7` with `8` in it, put in `4`, which scroll view `2` culled
+/// 3,000 points down, and then scrolled to.
+#[test]
+fn a_made_view_put_in_a_culled_one_shows_once_it_is_scrolled_to() {
+    let settle = |c: &mut Core<FakeEngine>| {
+        for _ in 0..200 {
+            c.commit();
+            if !c.has_paced_mounts() {
+                return;
+            }
+        }
+        panic!("views still wait");
+    };
+    let made = |c: &Core<FakeEngine>, id| c.nodes[c.key(id).unwrap() as usize].created;
+    let top = |c: &Core<FakeEngine>, id| c.measure(id).unwrap().frame.origin.y;
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(200.0))]),
+        insert(ROOT_ID, 2),
+    ];
+    ops.extend(child_view(3, 2, 3000.0, &[]));
+    ops.extend([
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        insert(2, 4),
+    ]);
+    ops.extend(child_view(5, 4, 50.0, &[]));
+    // Where `7` is at first: far below where it is put.
+    ops.extend(child_view(6, ROOT_ID, 5000.0, &[]));
+    ops.extend(child_view(7, ROOT_ID, 40.0, &[]));
+    ops.extend(child_view(8, 7, 20.0, &[]));
+    apply(&mut c, ops);
+    settle(&mut c);
+    assert!(made(&c, 7) && made(&c, 8) && !made(&c, 4));
+
+    apply(&mut c, vec![insert(4, 7)]);
+    settle(&mut c);
+    assert!(!made(&c, 4));
+    assert_eq!(top(&c, 7), Points(50.0));
+
+    // A row before it grows while its parent is still culled.
+    apply(
+        &mut c,
+        vec![style_op(5, &[("height", StyleValue::Number(70.0))])],
+    );
+    settle(&mut c);
+    assert_eq!(top(&c, 7), Points(70.0));
+
+    c.set_scroll_offset(2, point(Points::ZERO, Points(2900.0)), 0);
+    settle(&mut c);
+    assert!(made(&c, 4) && made(&c, 5) && made(&c, 7) && made(&c, 8));
+    assert_eq!(top(&c, 7), Points(70.0));
+}
+
 /// `cargo test --release -p nsh-core --lib bench_a_row_growing_in_a_long_scroll -- --ignored --nocapture`
 ///
 /// A row of a long column in a scroll view grows a point a frame, as a

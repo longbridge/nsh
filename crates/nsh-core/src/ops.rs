@@ -4348,6 +4348,9 @@ pub enum Prop {
     /// spelling off also stops autocorrection.
     #[prop(js = "spellCheck", on = INPUT)]
     SpellCheck(Option<bool>),
+    /// Whether a touch elsewhere has the keyboard make the correction it has
+    /// pending in an editor's sink (iOS, Rust components; default true).
+    CorrectOnPress(bool),
     /// `multiline`: several lines; return inserts a line break.
     #[prop(js = "multiline", on = INPUT)]
     Multiline(bool),

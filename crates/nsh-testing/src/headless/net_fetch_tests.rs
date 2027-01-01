@@ -48,6 +48,7 @@ impl Bridge {
                         ),
                     );
                 }
+                FetchOp::Read(_) => unreachable!("these tests read no file"),
                 FetchOp::Cancel => {
                     if let Some(task) = self.tasks.remove(&id) {
                         task.cancel();

@@ -26,6 +26,7 @@ use tokio::runtime::Handle;
 use crate::{
     AlertDialogRequest, Command, NodeId, ROOT_ID, StatusBarSetting,
     geometry::{DevicePixels, Size},
+    ops::Prop,
     time::Instant,
 };
 
@@ -77,6 +78,9 @@ pub(crate) enum Action {
     /// resize drags (panels, dock edges) so offscreen wrapping text defers
     /// re-measurement until the drag ends.
     LiveResize(bool),
+    /// A prop a ref sets on its element's node
+    /// ([`super::ElementRef::__correct_on_press`]).
+    SetProp(NodeId, Prop),
     /// The updater restarts the app into what it installed or downloaded:
     /// `Application.restart()`'s command, but NSH's own, so it needs no
     /// `application` capability (`Core::updater_restart`).

@@ -10,7 +10,8 @@
 //! gone), and one where either names another executable, or is missing,
 //! reads as disabled. This executable is the one the app started from,
 //! [`nsh_core::restart::program_path`] as the backend is made, while the app
-//! starts: once an update or a package manager replaced the app on disk, the
+//! starts (an AppImage's file, not the executable in its mount): once an
+//! update or a package manager replaced the app on disk, the
 //! process' own is the one moved aside or deleted (`<path> (deleted)`), while
 //! the app starts from the path it was started from. Enabling writes the entry whole, to
 //! a temporary file renamed into place, unless it is there already; disabling
