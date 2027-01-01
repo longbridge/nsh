@@ -33,6 +33,75 @@ use crate::{
     theme::{Theme, theme},
 };
 
+nsh_core::pooled_thread_local! {
+    /// The style of a code block's action, and the theme it was made with.
+    /// One for all the text views: a chat has one for each message.
+    static ACTION: std::cell::RefCell<Option<(std::sync::Arc<Theme>, StyleRefinement)>> =
+        const { std::cell::RefCell::new(None) };
+    /// The style of the row the actions are in, and whether it is one that
+    /// waits for a pointer.
+    static ACTIONS: std::cell::RefCell<Option<(bool, StyleRefinement)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The style of the button around a code block's action.
+fn code_action_style() -> StyleRefinement {
+    let theme = theme();
+    ACTION.with_borrow_mut(|made| {
+        if let Some((of, style)) = made
+            && std::sync::Arc::ptr_eq(of, &theme)
+        {
+            return style.clone();
+        }
+        let hovered = theme.foreground.opacity(0.08);
+        let pressed = theme.foreground.opacity(0.14);
+        let ring = theme.ring;
+        let style = view()
+            .min_w(px(24.0))
+            .h(px(24.0))
+            .px(px(5.0))
+            .rounded(px(6.0))
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(hovered))
+            .active(|s| s.bg(pressed))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(ring))
+            .style()
+            .clone();
+        made.insert((theme, style)).1.clone()
+    })
+}
+
+/// The style of the row of a code block's actions, hidden where a pointer
+/// hovers (`hover`) until one does.
+fn code_actions_style(hover: bool) -> StyleRefinement {
+    ACTIONS.with_borrow_mut(|made| {
+        if let Some((of, style)) = made
+            && *of == hover
+        {
+            return style.clone();
+        }
+        let style = view()
+            .select_none()
+            .absolute()
+            .top(px(6.0))
+            .right(px(6.0))
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .when(hover, |h| {
+                h.opacity(0.0)
+                    .group_hover(|s| s.opacity(1.0))
+                    .focus_within(|s| s.opacity(1.0))
+                    .transition_opacity()
+                    .duration(150.0)
+            })
+            .style()
+            .clone();
+        made.insert((hover, style)).1.clone()
+    })
+}
+
 /// The props of [`TextView`].
 #[derive(Debug, Clone, Copy, PartialEq, Props)]
 pub struct TextViewProps {
@@ -411,9 +480,6 @@ pub(super) struct RowsShown {
     /// The texts holding each search match the view draws, by the match's
     /// place: what `revealRange` brings into view.
     found: std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>,
-    /// The style of the code blocks' actions, and the theme it was made
-    /// with. One for them all: a document can have hundreds.
-    action_style: std::cell::RefCell<Option<(std::sync::Arc<Theme>, StyleRefinement)>>,
     roots: std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>,
     /// iOS and Android: a block shown so far has a link (only blocks that
     /// changed are looked into).
@@ -632,7 +698,6 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         props,
         os,
         found: Default::default(),
-        action_style: Default::default(),
         roots: Default::default(),
         links: Default::default(),
     });
@@ -2114,21 +2179,8 @@ impl Cx {
         let hover = is_desktop();
         let actions = self.code_block_actions.get();
         let header = (!actions.is_empty()).then(|| {
-            let header = self
-                .chrome(view())
-                .absolute()
-                .top(px(6.0))
-                .right(px(6.0))
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .when(hover, |h| {
-                    h.opacity(0.0)
-                        .group_hover(|s| s.opacity(1.0))
-                        .focus_within(|s| s.opacity(1.0))
-                        .transition_opacity()
-                        .duration(150.0)
-                });
+            let mut header = view();
+            *header.style() = code_actions_style(hover);
             self.part(header, Part::CodeBlockHeader).children(
                 actions.iter().enumerate().map(|(i, action)| {
                     self.code_action(action, code.clone(), &format!("{key}.{i}"))
@@ -2338,33 +2390,6 @@ impl Cx {
             .into_element()
     }
 
-    /// The style of the button around a code block's action.
-    fn code_action_style(&self) -> StyleRefinement {
-        let theme = theme();
-        let mut made = self.rows.action_style.borrow_mut();
-        if let Some((of, style)) = &*made
-            && std::sync::Arc::ptr_eq(of, &theme)
-        {
-            return style.clone();
-        }
-        let hovered = theme.foreground.opacity(0.08);
-        let pressed = theme.foreground.opacity(0.14);
-        let ring = theme.ring;
-        let style = view()
-            .min_w(px(24.0))
-            .h(px(24.0))
-            .px(px(5.0))
-            .rounded(px(6.0))
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(hovered))
-            .active(|s| s.bg(pressed))
-            .focus_visible(|s| s.outline(px(2.0)).outline_color(ring))
-            .style()
-            .clone();
-        made.insert((theme, style)).1.clone()
-    }
-
     /// A code block's action: a ghost button (its background shows while
     /// hovered or pressed) around the action's icon.
     fn code_action(
@@ -2396,7 +2421,7 @@ impl Cx {
         // pointer. Slop never takes a press from a neighbor's frame.
         let slop = px(if is_desktop() { 2.0 } else { 10.0 });
         let mut button = view();
-        *button.style() = self.code_action_style();
+        *button.style() = code_action_style();
         button
             .hit_slop(Edges::all(slop))
             .role(AccessibilityRole::Button)
