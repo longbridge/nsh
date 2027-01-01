@@ -3762,6 +3762,37 @@ fn merged_class_lists_keep_their_union_of_dependencies() {
 }
 
 #[test]
+fn a_text_size_brings_its_line_height_over_a_components() {
+    let theme = themed();
+    let lines = |list: &ClassList, dark: bool| {
+        let text = applied(&theme, list, dark).text;
+        let size = text.font_size;
+        (size, text.line_height, text.line_height_multiple)
+    };
+    // A component's own, in points.
+    let base = parse(&theme, "text-[15px] leading-[25.5px]");
+    for classes in [
+        "text-3xl",
+        "text-3xl leading-4",
+        "leading-4 text-3xl",
+        "text-3xl/7",
+        "dark:text-3xl leading-4",
+        "dark:text-3xl",
+    ] {
+        let over = parse(&theme, classes);
+        let merged = base.merged(&over);
+        assert_eq!(lines(&merged, true), lines(&over, true), "{classes}");
+    }
+    // A size without a line height, and one that does not apply, leave it.
+    let (_, own, multiple) = lines(&base, false);
+    for (classes, size) in [("text-[30px]", 30.0), ("dark:text-3xl", 15.0)] {
+        let merged = base.merged(&parse(&theme, classes));
+        let expected = (Some(px(size)), own, multiple);
+        assert_eq!(lines(&merged, false), expected, "{classes}");
+    }
+}
+
+#[test]
 fn selective_token_invalidation_keeps_only_token_independent_cache_entries() {
     let mut tokens = crate::element::Tokens::default();
     tokens.set_number("width", -1.0);

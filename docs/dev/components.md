@@ -807,6 +807,7 @@ it changes, and they are resolved again when the tokens change (`Components::app
   days do (`data-range-start`, `data-today`, ...) and a code input's cells (`data-filled`).
 - What never changes is plain Rust, decided when the view is made: `.when(variant == Variant::Ghost, |v| ..)`.
 - The app's `class` / `classList` on a component (Tailwind) is merged after the root's rules; at equal rank it wins.
+  A text size (`text-lg`) brings its line height over one the component sets, and yields to a `leading-*` beside it.
   The styles a view gives a nested component element merge the same way (bound ones too: `Patch::Nested`).
 
 ## The theme

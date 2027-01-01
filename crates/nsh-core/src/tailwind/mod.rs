@@ -587,6 +587,29 @@ impl Rule {
         rule
     }
 
+    /// Whether it sets a line height (`leading-*`).
+    fn sets_line_height(&self) -> bool {
+        let sets = |d: &Decl| matches!(d, Decl::Set(crate::StyleKey::LineHeight, _));
+        !self.cond.pseudo() && self.decls.iter().any(sets)
+    }
+
+    /// The line height its text size has (`text-lg`), set, as a plain
+    /// utility under the same conditions.
+    fn line_height_of_size(&self) -> Option<Rule> {
+        let size = self.decls.iter().find_map(|d| match d {
+            Decl::Default(key @ crate::StyleKey::LineHeight, value) => {
+                Some(Decl::Set(*key, value.clone()))
+            }
+            _ => None,
+        })?;
+        Some(Rule {
+            decls: Rc::new([size]),
+            rank: Rank::default(),
+            important: false,
+            ..self.clone()
+        })
+    }
+
     /// [`Rule::new`], also requiring the nearest ancestor group `group`
     /// (`""`: unnamed) in its states, and dark appearance when `dark`.
     pub(crate) fn with(
@@ -1097,6 +1120,14 @@ impl ClassList {
     /// classes on a Rust component).
     pub(crate) fn merged(&self, over: &ClassList) -> ClassList {
         let mut list = self.clone();
+        // The line height of a text size (`text-lg`) yields to any
+        // `leading-*` beside it, not to the line height it goes over: it is
+        // set after that one and before what `over` sets.
+        if self.rules.iter().any(Rule::sets_line_height) {
+            for rule in over.rules.iter().filter_map(Rule::line_height_of_size) {
+                list.add(rule);
+            }
+        }
         for rule in &over.rules {
             list.add(rule.clone());
         }
