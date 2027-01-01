@@ -1152,7 +1152,6 @@ impl<H: Host> Graph<H> {
 
     /// Whether [`Self::mark_runs`] marked what is around those that run now.
     #[cfg(any(panic = "abort", test))]
-    #[inline(always)]
     fn knows_runs(&self) -> bool {
         self.slot(self.running)
             .is_some_and(|n| n.last_run == self.marked_run)
@@ -2357,8 +2356,7 @@ fn clean_owner<H: Host>(h: H, id: u32) {
     // Inside another owner that has cleanups to run, the values stay for
     // those too: it frees them. There are none with cleanups alone, as an
     // effect that runs again often has.
-    let (cleans, accompanied) = (n.cleans, n.accompanied);
-    let owns = !n.owned.is_empty() || accompanied;
+    let owns = !n.owned.is_empty() || n.accompanied;
     // It runs again, inside another run, which it may have made. One that is
     // disposed is not live by now: asked first, that answers for every row
     // that goes.
@@ -2368,16 +2366,16 @@ fn clean_owner<H: Host>(h: H, id: u32) {
         && owns
         && !graph.holds
         && finishes_runs::<H>()
-        && !holds_no_run(graph, id)
         && stops_a_run(graph, id)
     {
         return keep_for_run(h, || clean_owner(h, id));
     }
+    let n = &graph.nodes[id as usize];
     let mut last = (owns && !graph.holds).then(|| Holding::new(h, graph));
     if owns {
-        graph.holds |= cleans;
+        graph.holds |= n.cleans;
     }
-    if accompanied {
+    if n.accompanied {
         dispose_companions(h, id);
     }
     // What runs here may let the node go (a cleanup disposing its owner),
@@ -3016,54 +3014,58 @@ pub(crate) fn finishes_runs<H: Host>() -> bool {
     aborts && TypeId::of::<H>() == TypeId::of::<crate::element::reactive::Rust>()
 }
 
-/// Whether [`stops_a_run`] is known to be false while a computation runs.
-/// Nearly always it is: nothing in a row lets an owner go before the list's
-/// memo lets the row go.
-#[cfg(any(panic = "abort", test))]
-#[inline(always)]
-fn holds_no_run<H: Host>(graph: &Graph<H>, id: u32) -> bool {
-    graph.knows_runs() && graph.slot(id).is_none_or(|n| n.ran_around == 0)
-}
-
-/// Whether one computation runs, and made `id` or was made beside it: an
-/// effect replaces what it made.
-#[cfg(any(panic = "abort", test))]
-#[inline(always)]
-fn goes_from_only_run<H: Host>(graph: &Graph<H>, id: u32) -> bool {
-    let run = graph.running;
-    let (Some(n), Some(r)) = (graph.slot(id), graph.slot(run)) else {
-        return false;
-    };
-    let made_by = (n.owner, n.owner_generation);
-    // Nothing makes a root around a run go with what the run made.
-    (made_by == (run, r.generation) || made_by == (r.owner, r.owner_generation))
-        && r.linked == NONE
-        && r.last_run != 0
-        && id != run
-}
-
 /// Whether disposing `id` disposes a computation that runs. Once one was, so
 /// does every other until the round ends: what runs may read any of them.
 #[cfg(any(panic = "abort", test))]
-#[inline(never)]
+#[inline]
 fn stops_a_run<H: Host>(graph: &mut Graph<H>, id: u32) -> bool {
-    if graph.running == NONE {
-        return false;
+    graph.running != NONE && (!graph.let_go.is_empty() || runs_within(graph, id))
+}
+
+/// The rest of [`stops_a_run`]: whether `id` is, or is around, one of the
+/// computations that run. Out of line, so the callers stay as small as they
+/// are without it: V8 takes less in line in larger ones.
+#[cfg(any(panic = "abort", test))]
+#[inline(never)]
+fn runs_within<H: Host>(graph: &mut Graph<H>, id: u32) -> bool {
+    if let (Some(n), Some(r)) = (graph.slot(id), graph.slot(graph.running)) {
+        if r.linked == NONE {
+            // One computation runs, and made what goes or was made beside
+            // it: a list's memo lets a row go. Nothing makes a root around
+            // a run go with what the run made.
+            let made_by = (n.owner, n.owner_generation);
+            if (made_by == (graph.running, r.generation)
+                || made_by == (r.owner, r.owner_generation))
+                && r.last_run != 0
+                && id != graph.running
+            {
+                return false;
+            }
+        }
+        if r.last_run == graph.marked_run && n.ran_around == 0 {
+            return false;
+        }
     }
-    let stops = !graph.let_go.is_empty()
-        || !goes_from_only_run(graph, id) && {
-            // Where what runs is not known, what goes stays, to be safe.
-            let known = graph.knows_runs() || graph.mark_runs(false);
-            !known
-                || !holds_no_run(graph, id)
-                    && (!(graph.marked_exactly || graph.mark_runs(true))
-                        || graph.slot(id).is_some_and(|n| n.ran_around == graph.marks))
-        };
-    if stops {
+    looks_for_runs(graph, id)
+}
+
+/// The rest of [`runs_within`], for the first row that goes in a run, and for
+/// one that something ran in before.
+#[cfg(any(panic = "abort", test))]
+#[cold]
+#[inline(never)]
+fn looks_for_runs<H: Host>(graph: &mut Graph<H>, id: u32) -> bool {
+    let mark = |graph: &Graph<H>| graph.slot(id).map_or(0, |n| n.ran_around);
+    // Where what runs is not known, what goes stays, to be safe.
+    let known = graph.knows_runs() || graph.mark_runs(false);
+    let runs = !known
+        || mark(graph) != 0
+            && (!(graph.marked_exactly || graph.mark_runs(true)) || mark(graph) == graph.marks);
+    if runs {
         // Not known for any other from here on.
         graph.marked_run = 0;
     }
-    stops
+    runs
 }
 
 /// Node `id` was disposed while it ran (its owner ran again), and gives
@@ -3172,19 +3174,7 @@ fn free_let_go<H: Host>(h: H) {
 /// Disposes owner `id`, untracked.
 pub fn dispose_owner<H: Host>(h: H, id: u32) {
     #[cfg(any(panic = "abort", test))]
-    if finishes_runs::<H>() && g(h).running != NONE && !holds_no_run(g(h), id) {
-        return dispose_in_run(h, id);
-    }
-    untracked(h, || dispose(h, id));
-}
-
-/// [`dispose_owner`] where it may stop a run.
-#[cfg(any(panic = "abort", test))]
-#[cold]
-#[inline(never)]
-fn dispose_in_run<H: Host>(h: H, id: u32) {
-    let graph = g(h);
-    if !(graph.let_go.is_empty() && goes_from_only_run(graph, id)) && stops_a_run(graph, id) {
+    if finishes_runs::<H>() && stops_a_run(g(h), id) {
         return untracked(h, || dispose_during_run(h, id));
     }
     untracked(h, || dispose(h, id));
