@@ -304,7 +304,7 @@ impl<M: TextEngine> Core<M> {
             return 0.0;
         }
         // Widened by how far its transform may move it (`Core::reach_of`).
-        let Some((rx, ry)) = self.reach_of(key) else {
+        let Some((rx, ry)) = self.reach_of_called(key) else {
             return 0.0;
         };
         let mut r = (x - rx, y - ry, x + w + rx, y + h + ry);
@@ -313,7 +313,7 @@ impl<M: TextEngine> Core<M> {
         while k != NO_KEY {
             let n = &self.nodes[k as usize];
             let f = n.frame;
-            let moves = self.reach_of(k);
+            let moves = self.reach_of_called(k);
             if !n.created
                 || !(f.origin.x.0.is_finite() && f.origin.y.0.is_finite())
                 || moves.is_none()
@@ -529,6 +529,13 @@ impl<M: TextEngine> Core<M> {
                         self.pace.waiting.push((key, id));
                         continue;
                     }
+                }
+                // It waited twice (held back again as it was moved): one
+                // insert is all it gets, and one view of the budget.
+                if self.nodes[key as usize].created {
+                    continue;
+                }
+                if far > 0.0 {
                     self.pace.paced += 1;
                 }
                 // One view: its children wait, ranked in the next pass.

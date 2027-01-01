@@ -472,7 +472,10 @@ fn on_main<T: Send + 'static>(f: impl FnOnce(T) + 'static) -> (u64, impl FnOnce(
     WAITING.with_borrow_mut(|w| w.insert(id, Box::new(f) as Box<dyn Any>));
     let run = move |value: T| {
         crate::surface::run_on_main(move || {
-            let f = WAITING.with_borrow_mut(|w| w.remove(&id));
+            let f = WAITING
+                .try_with(|w| w.borrow_mut().remove(&id))
+                .ok()
+                .flatten();
             if let Some(f) = f.and_then(|f| f.downcast::<Box<dyn FnOnce(T)>>().ok()) {
                 f(value);
             }
@@ -501,9 +504,21 @@ impl Load {
 impl Drop for Load {
     fn drop(&mut self) {
         if self.ticket.is_some() {
-            WAITING.with_borrow_mut(|w| w.remove(&self.ids.0));
-            PROGRESS.with_borrow_mut(|p| p.remove(&self.ids.1));
+            forget(&WAITING, self.ids.0);
+            forget(&PROGRESS, self.ids.1);
         }
+    }
+}
+
+/// Drops callback `id` of `table`, outside the table's borrow: what it holds
+/// may drop another [`Load`]. Never panics, as [`Load`]'s and [`Refresh`]'s
+/// drops must not: a thread that is ending may have dropped the table and its
+/// callbacks already, and one dropped while the table is borrowed goes on the
+/// next main-loop turn.
+fn forget<T: 'static>(table: &'static std::thread::LocalKey<Waiting<T>>, id: u64) {
+    let callback = table.try_with(|t| t.try_borrow_mut().map(|mut t| t.remove(&id)));
+    if let Ok(Err(_)) = callback {
+        gtk4::glib::idle_add_once(move || forget(table, id));
     }
 }
 
@@ -525,7 +540,7 @@ impl Drop for Refresh {
     fn drop(&mut self) {
         self.active
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        WAITING.with_borrow_mut(|w| w.remove(&self.id));
+        forget(&WAITING, self.id);
     }
 }
 
@@ -541,9 +556,7 @@ impl Drop for RefreshGuard {
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             let id = self.id;
-            crate::surface::run_on_main(move || {
-                WAITING.with_borrow_mut(|w| w.remove(&id));
-            });
+            crate::surface::run_on_main(move || forget(&WAITING, id));
         }
     }
 }
@@ -591,7 +604,7 @@ fn fetch_inner(
         PROGRESS.with_borrow_mut(|m| m.insert(listener, Rc::from(p)));
         Arc::new(move |loaded: u64, total: u64| {
             crate::surface::run_on_main(move || {
-                if let Some(p) = PROGRESS.with_borrow(|m| m.get(&listener).cloned()) {
+                if let Ok(Some(p)) = PROGRESS.try_with(|m| m.borrow().get(&listener).cloned()) {
                     p(loaded, total);
                 }
             });
@@ -613,7 +626,7 @@ fn fetch_inner(
         return (None, check);
     }
     let (id, done) = on_main(move |result| {
-        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+        forget(&PROGRESS, listener);
         done(result);
     });
     let ticket = images().load_keyed(
@@ -3179,6 +3192,63 @@ mod tests {
             assert_eq!(asked(901), Some(true), "another in the same view");
             window.destroy();
         });
+    }
+
+    #[test]
+    fn cancelling_a_load_while_a_table_is_borrowed_does_not_panic() {
+        crate::gtk_test::run(|| {
+            let (wait_id, progress_id) = (next_id(), next_id());
+            WAITING.with_borrow_mut(|w| {
+                w.insert(wait_id, Box::new(()) as Box<dyn Any>);
+            });
+            PROGRESS.with_borrow_mut(|p| {
+                p.insert(progress_id, Rc::new(|_, _| {}));
+            });
+            let load = Load {
+                ticket: Some(Ticket::done()),
+                ids: (wait_id, progress_id),
+            };
+            WAITING.with_borrow_mut(|_| {
+                PROGRESS.with_borrow_mut(|_| {
+                    drop(load);
+                });
+            });
+            let context = glib::MainContext::default();
+            while context.iteration(false) {}
+            assert!(!WAITING.with_borrow(|w| w.contains_key(&wait_id)));
+            assert!(!PROGRESS.with_borrow(|p| p.contains_key(&progress_id)));
+        });
+    }
+
+    #[test]
+    fn cancelling_a_load_as_its_thread_ends_does_not_panic() {
+        std::thread::spawn(|| {
+            thread_local! {
+                static LATE: RefCell<Option<(Load, Refresh)>> = const { RefCell::new(None) };
+            }
+            // Registered before `WAITING` and `PROGRESS` on this thread, so destroyed after them.
+            LATE.with_borrow(|late| assert!(late.is_none()));
+            let (wait_id, progress_id, refresh_id) = (next_id(), next_id(), next_id());
+            WAITING.with_borrow_mut(|w| {
+                w.insert(wait_id, Box::new(()) as Box<dyn Any>);
+                w.insert(refresh_id, Box::new(()) as Box<dyn Any>);
+            });
+            PROGRESS.with_borrow_mut(|p| {
+                p.insert(progress_id, Rc::new(|_, _| {}));
+            });
+            let load = Load {
+                ticket: Some(Ticket::done()),
+                ids: (wait_id, progress_id),
+            };
+            let refresh = Refresh {
+                _ticket: Ticket::done(),
+                id: refresh_id,
+                active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            };
+            LATE.set(Some((load, refresh)));
+        })
+        .join()
+        .expect("thread exited cleanly without TLS drop panic");
     }
 
     /// The icons of a batch, new ones each time: what the main thread takes

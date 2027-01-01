@@ -3015,23 +3015,37 @@ fn down(
             .iter()
             .any(|v| v.state().props.focusable == Some(false)) => {}
         _ => {
-            if let Some(target) = crate::keyboard::focus_target(surface, &hit.view) {
+            // A stop in a disabled region takes none: the region would give
+            // it back as the batch ends (`keyboard::release_hidden_focus`).
+            let target =
+                crate::keyboard::focus_target(surface, &hit.view).filter(crate::keyboard::seen);
+            if let Some(target) = target {
                 crate::keyboard::focus_pointer(surface, &target);
             } else {
+                // A press on no stop (blank space, a plain text, a disabled
+                // control) leaves the focus on the view or link that has it:
+                // a window of Win32's gets the focus only when it asks for
+                // it (`SetFocus`), and a dialog's background or a static
+                // text does not.
                 let window = crate::app_window::window_of(surface, &hit.view);
-                if crate::keyboard::focused_link_in(surface, window).is_some() {
-                    crate::keyboard::blur_window(surface, window);
-                }
-                if !matches!(item, Some(Item::Text(_) | Item::Area(..)))
-                    && let Some(field) = crate::text_input::focused(surface)
+                if matches!(item, Some(Item::Text(_) | Item::Area(..))) {
+                    // A text to select takes it, as a read-only edit control
+                    // does: the view would keep Ctrl+C and the arrows
+                    // (#6664). A field keeps it, so Ctrl+C copies the
+                    // selection around a chat's composer
+                    // (copy-selection-windows.test.tsx). A press on a link
+                    // or a disabled control in the text leaves it too.
+                    let (lx, ly) = local(&hit.view, x, y);
+                    let link = link_at_local(&hit.view, lx, ly)
+                        .is_some_and(|link| nsh_core::input::has_press(link.events));
+                    if !link && crate::keyboard::seen(&hit.view) {
+                        crate::keyboard::blur_window(surface, window);
+                    }
+                } else if let Some(field) = crate::text_input::focused(surface)
                     && crate::app_window::window_of(surface, &field) == window
                 {
-                    // A press on no stop (blank space) leaves the field of its
-                    // window, as one on a stop does: the field is drawn here,
-                    // not a system control that would lose the focus to the
-                    // click itself. A press that starts a text selection keeps
-                    // the field focused, so Ctrl+C copies the selection around
-                    // a chat's composer (copy-selection-windows.test.tsx).
+                    // It ends the editing of the field of its window (#3846):
+                    // the app's keys then reach the app.
                     crate::text_input::blur(&field);
                 }
             }

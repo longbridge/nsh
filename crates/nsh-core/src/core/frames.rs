@@ -177,7 +177,7 @@ impl<M: TextEngine> Core<M> {
         if self.frames_stand(key, layout, origin, ratio) {
             let node = &mut self.nodes[key as usize];
             node.emitted = Some((origin, ratio));
-            if node.prop_bits & prop_bit::CUT_BY_SHARE != 0 {
+            if node.prop_bits & prop_bit::CUT_BY_SHARE != 0 && node.kind == Kind::Text {
                 self.queue_if_wider(key, layout);
             }
             return;
@@ -193,7 +193,7 @@ impl<M: TextEngine> Core<M> {
             self.layout.emitted(layout);
             let node = &mut self.nodes[key as usize];
             node.emitted = Some((origin, ratio));
-            if node.prop_bits & prop_bit::CUT_BY_SHARE != 0 {
+            if node.prop_bits & prop_bit::CUT_BY_SHARE != 0 && node.kind == Kind::Text {
                 self.queue_if_wider(key, layout);
             }
             return;
