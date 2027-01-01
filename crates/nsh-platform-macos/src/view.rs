@@ -1245,9 +1245,15 @@ define_class!(
             if part == crate::canvas::LayerPart::Suffix {
                 CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
             } else {
-                if state.text.is_some() {
-                    let size = view.view_frame().size;
-                    crate::text::draw(cx, &state, crate::text::reach(layer), size, base);
+                if let Some(drawn) = &state.text {
+                    let reach = crate::text::reach(layer);
+                    // Only a shadow's layer is larger than what its view cuts.
+                    let size = if drawn.text.shadow.is_some() {
+                        NshView(view.clone()).view_frame().size
+                    } else {
+                        reach
+                    };
+                    crate::text::draw(cx, &state, reach, size, base);
                 }
                 if state.text.is_none() && (frame.origin.x != 0.0 || frame.origin.y != 0.0) {
                     CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
