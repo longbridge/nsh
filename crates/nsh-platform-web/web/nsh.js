@@ -14,7 +14,8 @@
 // `runSource` one given as source text (the development host's bundles),
 // `hotUpdate` applies the dev server's hot updates in place.
 //
-// Options: `wasm` (its URL, or a `Response` promise), `glue` (the URL of
+// Options: `wasm` (its URL, a `Response` promise, or a promise of the
+// module compiled from it), `glue` (the URL of
 // the wasm-bindgen glue of a runtime whose crates call JS through
 // wasm-bindgen, which the CLI writes next to it; each player imports an
 // instance of its own), `webgl` (true: this runtime's GPU views draw with
@@ -3212,11 +3213,15 @@ class Player {
     // `application/wasm` (streaming compilation rejects any other type,
     // parameters such as `; charset=utf-8` included) gets the body compiled
     // whole instead of streamed.
+    // A page that compiled the module ahead (`start.js`) hands it over.
     const response = await (typeof url === "string" || url instanceof URL ? fetch(url) : url);
-    const type = response.headers.get("Content-Type")?.trim().toLowerCase();
-    const module = type === "application/wasm" && WebAssembly.compileStreaming
-      ? await WebAssembly.compileStreaming(response)
-      : await WebAssembly.compile(await response.arrayBuffer());
+    let module = response;
+    if (!(module instanceof WebAssembly.Module)) {
+      const type = response.headers.get("Content-Type")?.trim().toLowerCase();
+      module = type === "application/wasm" && WebAssembly.compileStreaming
+        ? await WebAssembly.compileStreaming(response)
+        : await WebAssembly.compile(await response.arrayBuffer());
+    }
     const glue = glueLoad && (await glueLoad);
     if (glue) {
       if (typeof glue.__nsh_imports !== "function" || typeof glue.__nsh_finalize !== "function") {

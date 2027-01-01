@@ -124,8 +124,11 @@ visitor download both. `nsh package --target web` instead builds the runtime of 
 time, with `nsh-gpu`'s feature `webgl` (`WebKind::WebGl`, `web::publish_webgl`), and the page's script loads that one in
 a browser with no WebGPU, or whose WebGPU gives no adapter (`web/start.js`). The head's script requests the runtime
 before an adapter can be asked for, by `navigator.gpu` alone (`web/prefetch.js`); the page's script ends that download
-when the other runtime is the one to load. It waits a second for the adapter: past that, the app starts with its usual
-runtime. The first holds nothing of the second; the build of such an app takes longer, and only that of such an app. An
+when the other runtime is the one to load, with the head's `runtimeEnd`. It waits a second for the adapter: past that,
+the app starts with its usual runtime. A browser that was just started answers only once its GPU process runs, later
+than a near server sends the app: the usual runtime compiles while the page waits (`compile` in `web/start.js`), and the
+player takes the module (`createPlayer`'s `wasm`), so that a browser with WebGPU shows the app no later for the
+question. The first holds nothing of the second; the build of such an app takes longer, and only that of such an app. An
 app that pins an nsh whose `nsh-gpu` has no `webgl` gets the usual runtime alone (`Nsh::has_webgl`). The development
 host has WebGPU only.
 

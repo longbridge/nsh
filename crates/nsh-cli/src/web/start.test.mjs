@@ -33,8 +33,6 @@ function element(tag) {
 }
 
 let runs = 0;
-/** The responses whose download the page ended. */
-const cancelled = [];
 
 /** A response to `fetch`: its `bytes` when `ok`, else its HTTP `status`. */
 function response(url, { status = 200, bytes = [] } = {}) {
@@ -42,7 +40,7 @@ function response(url, { status = 200, bytes = [] } = {}) {
     ok: status >= 200 && status < 300,
     status,
     url,
-    body: { cancel() { cancelled.push(url); } },
+    headers: { get: () => null },
     arrayBuffer: async () => new Uint8Array(bytes).buffer,
   };
 }
@@ -53,7 +51,7 @@ function response(url, { status = 200, bytes = [] } = {}) {
  * player's options, the files it requested and the status element. `app`
  * replaces the page's fields of it, and `fetch` answers its requests.
  */
-async function start({ prefetched, createPlayer, app: fields = {}, webgl2 = true, fetch: answer = (url) => Promise.resolve(response(url)) }) {
+async function start({ prefetched, runtimeEnd, gpuAdapter, createPlayer, app: fields = {}, webgl2 = true, fetch: answer = (url) => Promise.resolve(response(url)) }) {
   const app = {
     id: "app",
     // A data URL is absolute: the page's base leaves it as it is.
@@ -83,12 +81,16 @@ async function start({ prefetched, createPlayer, app: fields = {}, webgl2 = true
     createElement: (tag) => Object.assign(element(tag), { getContext: () => (webgl2 ? {} : null) }),
   };
   globalThis.location = { reload: () => reloads++ };
-  globalThis.fetch = (url) => {
+  globalThis.fetch = (url, init) => {
     requested.push(url);
-    return answer(url);
+    return answer(url, init);
   };
   if (prefetched) globalThis.fetches = prefetched;
   else delete globalThis.fetches;
+  if (runtimeEnd) globalThis.runtimeEnd = runtimeEnd;
+  else delete globalThis.runtimeEnd;
+  if (gpuAdapter) globalThis.gpuAdapter = gpuAdapter;
+  else delete globalThis.gpuAdapter;
   let options;
   globalThis.createTestPlayer = async (container, opts) => {
     options = opts;
@@ -137,21 +139,46 @@ test("an app with GPU views gets the runtime this browser can draw them with", a
   const navigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   const webgl = { wasm: "nsh.webgl.wasm", glue: "glue.webgl.js", sides: { a: { url: "a.webgl.wasm" } }, chunkSides: { c: ["a"] } };
   const app = { glue: "glue.js", sides: { a: { url: "a.wasm" } }, webgl };
+  // Each runtime is an empty module; `fetched` lists the requests as they are made.
+  const bytes = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
+  let fetched = [];
+  const fetch = (url) => {
+    fetched.push(url);
+    return Promise.resolve(response(url, { bytes }));
+  };
   const run = async (gpu, webgl2, fields = app) => {
     Object.defineProperty(globalThis, "navigator", { value: { gpu }, configurable: true });
-    const { options, requested } = await start({ createPlayer: startingPlayer, app: fields, webgl2 });
-    return { wasm: requested[0], glue: options.glue, webgl: options.webgl, side: options.sides.a?.url };
+    fetched = [];
+    const { options, requested } = await start({ createPlayer: startingPlayer, app: fields, webgl2, fetch });
+    // The runtime the player got: the last one requested, compiled already or not.
+    const wasm = await options.wasm;
+    const compiled = wasm instanceof WebAssembly.Module;
+    assert.equal(compiled || wasm.url, compiled || requested.at(-1));
+    return { wasm: requested.at(-1), glue: options.glue, webgl: options.webgl, side: options.sides.a?.url, compiled, requested };
   };
   const adapter = (value) => ({ requestAdapter: async () => value });
   const usual = { wasm: `${base}nsh.0123456789.wasm`, glue: `${base}glue.js`, webgl: false, side: `${base}a.wasm` };
   const other = { wasm: `${base}nsh.webgl.wasm`, glue: `${base}glue.webgl.js`, webgl: true, side: `${base}a.webgl.wasm` };
+  // A browser with WebGPU: the usual runtime compiles while the adapter is
+  // asked for, and the answer keeps it or loads the other one.
+  const ahead = (runtime) => ({ ...runtime, compiled: !runtime.webgl, requested: runtime.webgl ? [usual.wasm, other.wasm] : [usual.wasm] });
+  // One without: only the runtime it loads, which the player compiles.
+  const direct = (runtime) => ({ ...runtime, compiled: false, requested: [runtime.wasm] });
   try {
-    assert.deepEqual(await run(adapter({}), true), usual);
-    assert.deepEqual(await run(undefined, true), other);
-    assert.deepEqual(await run(adapter(null), true), other);
-    assert.deepEqual(await run({ requestAdapter: () => Promise.reject(new Error("blocked")) }, true), other);
+    assert.deepEqual(await run(adapter({}), true), ahead(usual));
+    assert.deepEqual(await run(undefined, true), direct(other));
+    assert.deepEqual(await run(adapter(null), true), ahead(other));
+    assert.deepEqual(await run({ requestAdapter: () => Promise.reject(new Error("blocked")) }, true), ahead(other));
     // With neither, the usual runtime reports it.
-    assert.deepEqual(await run(undefined, false), usual);
+    assert.deepEqual(await run(undefined, false), direct(usual));
+    // The usual runtime is requested before the adapter answers, so the
+    // app starts no later for the question.
+    let answer;
+    const late = run({ requestAdapter: () => new Promise((resolve) => { answer = resolve; }) }, true);
+    while (!answer) await new Promise(setImmediate);
+    assert.deepEqual(fetched, [usual.wasm]);
+    answer({});
+    assert.deepEqual(await late, ahead(usual));
     // The app does not wait for an adapter that never comes: its usual runtime starts it.
     const { setTimeout: later } = globalThis;
     const waits = [];
@@ -160,22 +187,30 @@ test("an app with GPU views gets the runtime this browser can draw them with", a
       return later(fn, 0, ...args);
     };
     try {
-      assert.deepEqual(await run({ requestAdapter: () => new Promise(() => {}) }, true), usual);
+      assert.deepEqual(await run({ requestAdapter: () => new Promise(() => {}) }, true), ahead(usual));
     } finally {
       globalThis.setTimeout = later;
     }
     assert.ok(waits.includes(1000), `waited ${waits}`);
-    // An app without GPU views asks for no adapter.
+    // An app without GPU views asks for no adapter, and compiles nothing itself.
     const asked = { requestAdapter: () => assert.fail("asked for an adapter") };
-    assert.equal((await run(asked, true, {})).webgl, false);
-    // The download the head's script started for the other runtime ends.
-    for (const [gpu, started, loaded] of [[adapter(null), usual.wasm, other.wasm], [adapter({}), other.wasm, usual.wasm]]) {
+    assert.deepEqual(await run(asked, true, {}), { wasm: usual.wasm, glue: undefined, webgl: false, side: undefined, compiled: false, requested: [usual.wasm] });
+    // The answer the head's script asked for is the one the page waits for.
+    Object.defineProperty(globalThis, "navigator", { value: { gpu: asked }, configurable: true });
+    for (const [answer, runtime] of [[null, other], [{}, usual]]) {
+      const { options } = await start({ gpuAdapter: Promise.resolve(answer), createPlayer: startingPlayer, app, fetch });
+      assert.equal(options.glue, runtime.glue);
+    }
+    // The download the head's script started for the other runtime ends,
+    // also when the module compiles from it already; the one of the
+    // runtime the browser loads goes on.
+    for (const [gpu, started, loaded, ends] of [[adapter(null), usual.wasm, other.wasm, true], [undefined, other.wasm, usual.wasm, true], [adapter({}), usual.wasm, usual.wasm, false]]) {
       Object.defineProperty(globalThis, "navigator", { value: { gpu }, configurable: true });
-      cancelled.length = 0;
-      const prefetched = new Map([[started, Promise.resolve(response(started))]]);
-      const { requested } = await start({ prefetched, createPlayer: startingPlayer, app });
-      assert.deepEqual(requested, [loaded]);
-      assert.deepEqual(cancelled, [started]);
+      const prefetched = new Map([[started, Promise.resolve(response(started, { bytes }))]]);
+      const runtimeEnd = new AbortController();
+      const { requested } = await start({ prefetched, runtimeEnd, createPlayer: startingPlayer, app, webgl2: !!gpu, fetch });
+      assert.deepEqual(requested, started === loaded ? [] : [loaded]);
+      assert.equal(runtimeEnd.signal.aborted, ends);
       assert.equal(prefetched.size, 0);
     }
   } finally {

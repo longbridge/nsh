@@ -10,13 +10,18 @@
 // to the `fetch` of the same URL, which downloads the file again.
 //
 // The first is the runtime. A browser without WebGPU loads the other one of
-// an app with GPU views (`data-webgl`).
+// an app with GPU views (`data-webgl`); a guess, so the page's script can
+// end this download (`runtimeEnd`), also once the module compiles from it.
+// One with WebGPU is asked for its adapter here (`gpuAdapter`), as early as
+// the page can: the page's script waits for the answer.
 const list = document.getElementById("nsh-fetch");
 const paths = JSON.parse(list.textContent);
 if (!navigator.gpu && list.dataset.webgl) paths[0] = list.dataset.webgl;
-const fetches = new Map(paths.map((path) => {
+const gpuAdapter = list.dataset.webgl ? navigator.gpu?.requestAdapter().catch(() => null) : undefined;
+const runtimeEnd = new AbortController();
+const fetches = new Map(paths.map((path, i) => {
   const url = new URL(path, document.baseURI).href;
-  const response = fetch(url);
+  const response = fetch(url, i ? undefined : { signal: runtimeEnd.signal });
   response.catch(() => {});
   return [url, response];
 }));

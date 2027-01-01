@@ -5915,7 +5915,7 @@ mod tests {
         assert!(!html.contains("<base"), "{html}");
         assert!(!html.contains(" style=\""), "{html}");
         assert!(html.contains("<link rel=\"stylesheet\" href=\"nsh-page.1.css\">"));
-        assert!(PAGE_START.contains("wasm: take(app.wasm)"));
+        assert!(PAGE_START.contains("wasm: (!webgl && ahead) || take(app.wasm)"));
         assert!(!html.contains("rel=\"preload\""));
         assert!(html.contains("media=\"(prefers-color-scheme: dark)\""));
         assert!(!html.contains("</script><b>"));

@@ -28,8 +28,10 @@ for (const runtime of [app, app.webgl]) for (const name in runtime?.sides) runti
 for (const key of ["wasm", "glue"]) if (app.webgl?.[key]) app.webgl[key] = url(app.webgl[key]);
 const status = document.getElementById("status");
 const fonts = new Map();
-// The responses the head's script requested (its `fetches`), if it ran.
+// The responses the head's script requested (its `fetches`), if it ran, and
+// what ends its download of the runtime (its `runtimeEnd`).
 const requested = typeof fetches === "undefined" ? new Map() : fetches;
+const ending = typeof runtimeEnd === "undefined" ? null : runtimeEnd;
 let player;
 
 // The page says why the app is not there and offers to load it again (a
@@ -80,29 +82,44 @@ const loadFont = (font) => {
 
 // Whether an app with GPU views draws them with WebGL 2: this browser has no
 // WebGPU, or has it and gives no adapter (a blocked driver, some systems).
-// Without WebGL 2 either, its usual runtime reports it. Asked as the runtime
-// downloads, which takes longer; the app does not wait for an answer that
-// does not come, and starts with its usual runtime.
+// Without WebGL 2 either, its usual runtime reports it. The head's script
+// asked already (its `gpuAdapter`), if it ran. The app does not wait for an
+// answer that does not come, and starts with its usual runtime.
 async function drawsWithWebGl() {
   if (!app.webgl) return false;
   let timer;
   const late = new Promise((resolve) => { timer = setTimeout(resolve, 1000, true); });
-  const adapter = await Promise.race([navigator.gpu?.requestAdapter().catch(() => null), late]);
+  const asked = typeof gpuAdapter === "undefined" ? navigator.gpu?.requestAdapter().catch(() => null) : gpuAdapter;
+  const adapter = await Promise.race([asked, late]);
   clearTimeout(timer);
   return !adapter && !!document.createElement("canvas").getContext("webgl2");
 }
 
+// The runtime's module, as the player compiles it: streamed when it is
+// served as exactly `application/wasm`, else from its bytes.
+async function compile(wasm) {
+  const response = await wasm;
+  const type = response.headers.get("Content-Type")?.trim().toLowerCase();
+  return type === "application/wasm" && WebAssembly.compileStreaming
+    ? WebAssembly.compileStreaming(response)
+    : WebAssembly.compile(await response.arrayBuffer());
+}
+
 try {
+  // A browser that was just started takes longer to answer for its adapter
+  // than a near server to send the app: the usual runtime compiles while
+  // it is asked, so a browser with WebGPU starts the app no later for it.
+  const ahead = app.webgl && navigator.gpu ? compile(take(app.wasm)) : null;
+  ahead?.catch(() => {});
   const [{ createPlayer }, webgl] = await Promise.all([import(url(app.runtime)), drawsWithWebGl()]);
-  // The head's script guessed from `navigator.gpu` alone: a download of the
-  // runtime this browser does not load ends here.
-  const unused = webgl ? app.wasm : app.webgl?.wasm;
-  if (requested.has(unused)) take(unused).then((response) => response.body?.cancel()).catch(() => {});
+  // The head's script guessed from `navigator.gpu` alone: the download of
+  // the runtime this browser does not load ends here, compiling or not.
+  if (webgl ? ahead || requested.delete(app.wasm) : requested.delete(app.webgl?.wasm)) ending?.abort();
   if (webgl) Object.assign(app, app.webgl);
   let host;
   const [loaded, hostModule] = await Promise.all([
     createPlayer(document.getElementById("app"), {
-      wasm: take(app.wasm),
+      wasm: (!webgl && ahead) || take(app.wasm),
       glue: app.glue,
       webgl,
       host: app.host ? { call: (name, args) => host.call(name, args), post: (name, args) => (host.post ?? host.call).call(host, name, args), openUrl: (url) => host.openUrl?.(url) } : undefined,
