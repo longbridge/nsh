@@ -224,7 +224,7 @@ For screenshot selection, set `level: "screenSaver"` and list `"screenSaver"` in
 (1000). On Windows it uses the same topmost level as `"aboveDock"`. An `"overlay"` defaults to `"aboveDock"` and
 passes clicks through. Set `pointerEvents: "auto"` to receive clicks in the overlay.
 
-An attribute a platform's windows do not have is kept and has no effect there: on Linux under Wayland the compositor places and stacks windows itself, while under X11 positions, levels and `taskbar` are requested through EWMH hints.
+An attribute a platform's windows do not have is kept and has no effect there: on Linux under Wayland the compositor places and stacks windows itself, while under X11 positions, levels and `taskbar` are requested through EWMH hints. So on Wayland `level` does not keep a window above other apps. `focusable: false` has no effect on Linux, under Wayland or X11: a press on the window can take the keyboard focus from the app the user types in.
 
 ### A window's color scheme
 
