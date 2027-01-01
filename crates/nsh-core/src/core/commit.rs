@@ -143,10 +143,11 @@ impl<M: TextEngine> Core<M> {
             self.commit_round(&mut Vec::new(), item_type);
         }
         // If the last `quitRequest` listener stopped without approving in this
-        // commit, clear any pending updater relaunch so a later `quit()` does
-        // not unexpectedly restart the app.
+        // commit, drop any already-pending updater relaunch so a later `quit()`
+        // does not unexpectedly restart the app (without cancelling an
+        // in-flight staging that can finish directly once no listener remains).
         if !self.components.asks_quit {
-            self.clear_updater_relaunch();
+            self.drop_pending_updater_relaunch();
         }
         // Commands too can make culled views after layout.
         self.flush_overflow();

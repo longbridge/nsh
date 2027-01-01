@@ -609,17 +609,22 @@ impl<M: TextEngine> Core<M> {
                     && let Command::Desktop(desktop) = &mut command
                 {
                     match **desktop {
-                        crate::desktop::DesktopCommand::Quit
-                            if self.arm_updater_relaunch_at_exit() =>
-                        {
-                            **desktop = crate::desktop::DesktopCommand::Restart;
+                        crate::desktop::DesktopCommand::Quit => {
+                            if self.arm_updater_relaunch_at_exit() {
+                                **desktop = crate::desktop::DesktopCommand::Restart;
+                            } else if self.access.allows_application() {
+                                // A plain app `quit()` supersedes any in-flight
+                                // `promptForUpdate()` staging so completing it
+                                // cannot turn a quit into a restart.
+                                self.clear_updater_relaunch();
+                            }
                         }
                         crate::desktop::DesktopCommand::CancelQuitRequest
                         | crate::desktop::DesktopCommand::SetQuitRequestOptions(_)
                         | crate::desktop::DesktopCommand::Restart
                         | crate::desktop::DesktopCommand::PerformMenuRole(
                             crate::desktop::MenuRole::Quit,
-                        ) => {
+                        ) if self.access.allows_application() => {
                             self.clear_updater_relaunch();
                         }
                         _ => {}

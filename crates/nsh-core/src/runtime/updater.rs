@@ -3155,6 +3155,32 @@ mod native {
         Err(unavailable())
     }
 
+    /// Test-only synchronization hook allowing a test to deterministically
+    /// pause inside [`stage_for_quit`]'s blocking unpack thread before staging
+    /// completes.
+    #[cfg(all(
+        test,
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    #[derive(Default)]
+    struct StagePause(
+        RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    );
+
+    #[cfg(all(
+        test,
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    impl crate::element::Local for StagePause {}
+
     /// Unpacks and verifies the downloaded update into a staged copy and builds
     /// its exit-time swap closure without touching the process's global exit
     /// hook.
@@ -3174,11 +3200,20 @@ mod native {
         }
         let (pending, archive) = downloaded_app(&sys, update)?;
         let installation = pending.installation.clone();
+        #[cfg(test)]
+        let pause = sys.locals.get::<StagePause>().0.borrow_mut().take();
         // Keep any previously staged exit hook intact until the caller
         // explicitly arms the returned closure.
         let staged = blocking({
             let archive = archive.clone();
-            move || stage(&installation, &archive)
+            move || {
+                #[cfg(test)]
+                if let Some((entered, release)) = pause {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+                stage(&installation, &archive)
+            }
         })
         .await?;
         let version = pending.available.version.clone();
@@ -3228,15 +3263,33 @@ mod native {
         if !crate::element::desktop::asks_quit_on_request() {
             return install(sys, Some(update)).await;
         }
-        // Clear any earlier unapproved prompt relaunch before staging so its
-        // scratch directory is released and a failed retry cannot leave it armed.
-        crate::element::desktop::cancel_updater_relaunch();
+        let (pending, archive) = downloaded_app(&sys, Some(update.clone()))?;
+        let key = crate::element::desktop::UpdaterRelaunchKey {
+            version: pending.available.version.clone(),
+            archive_path: archive.path.clone(),
+            archive_sha256: archive.sha256.clone(),
+        };
+        // If this exact update is already staged and waiting on `quitRequest`,
+        // ask again with the held copy instead of dropping it and unpacking a
+        // second time (which would lose the update if `quit()` arrived mid-stage).
+        if crate::element::desktop::reask_updater_prompt_relaunch(&key) {
+            return Ok(());
+        }
+        // Snapshot the cancellation epoch before awaiting `stage_for_quit` and
+        // keep any previously held staged copy intact until the new one is ready.
+        let epoch = crate::element::desktop::updater_relaunch_epoch();
         let at_exit = stage_for_quit(sys, Some(update)).await?;
+        if crate::element::desktop::updater_relaunch_epoch() != epoch {
+            // Cancelled or superseded while staging (e.g. Cmd+Q / Ctrl+Q,
+            // `quit()`, `cancelQuitRequest()`, Install on Quit, or closing the
+            // prompt): drop the newly staged copy cleanly.
+            return Ok(());
+        }
         if !crate::element::desktop::asks_quit_on_request() {
             crate::restart::set_at_exit(Some(at_exit));
             return restart_app().await;
         }
-        crate::element::desktop::relaunch_for_updater_prompt(at_exit);
+        crate::element::desktop::relaunch_for_updater_prompt(epoch, key, at_exit);
         Ok(())
     }
 
@@ -3652,6 +3705,9 @@ mod native {
                     "listener_approve_later",
                     "listener_cmd_q_while_waiting",
                     "listener_unanswered_retry_and_install_on_quit",
+                    "listener_second_press_reuses_staged_and_quit_restarts",
+                    "listener_quit_during_restage_keeps_held_update",
+                    "listener_cmd_q_during_staging_cancels_relaunch",
                     "listener_prompt_close_cancels_relaunch",
                     "listener_cancel_preserves_prior_install_on_quit",
                     "listener_failed_install_on_quit_still_cancels_relaunch",
@@ -3728,19 +3784,13 @@ mod native {
             let pending_v3 = make_pending("3.0.0", named(archive_v3.clone()));
             let sys = System::default();
             *sys.locals.get::<Found>().0.borrow_mut() = Some(pending.clone());
-            let prompt = UpdatePrompt::for_test(
-                sys.clone(),
-                if case == "listener_cancel_preserves_prior_install_on_quit" {
-                    "3.0.0".into()
-                } else {
-                    "2.0.0".into()
-                },
-                if case == "listener_cancel_preserves_prior_install_on_quit" {
-                    pending_v3
-                } else {
-                    pending
-                },
-            );
+            let prompt_v2 = UpdatePrompt::for_test(sys.clone(), "2.0.0".into(), pending);
+            let prompt_v3 = UpdatePrompt::for_test(sys.clone(), "3.0.0".into(), pending_v3);
+            let prompt = if case == "listener_cancel_preserves_prior_install_on_quit" {
+                prompt_v3.clone()
+            } else {
+                prompt_v2.clone()
+            };
 
             type Trigger = Rc<dyn Fn()>;
 
@@ -3750,17 +3800,21 @@ mod native {
                 heard: Rc<Cell<usize>>,
                 approve_on_request: Rc<Cell<bool>>,
                 done: Rc<RefCell<Option<Result<(), String>>>>,
+                done_v3: Rc<RefCell<Option<Result<(), String>>>>,
                 pending_action: RefCell<Option<Box<dyn FnOnce()>>>,
                 trigger: RefCell<Option<Trigger>>,
+                trigger_v3: RefCell<Option<Trigger>>,
                 trigger_on_quit: RefCell<Option<Trigger>>,
-                trigger_cancel_relaunch: RefCell<Option<Trigger>>,
+                trigger_open_prompt: RefCell<Option<Trigger>>,
+                trigger_close_prompt: RefCell<Option<Trigger>>,
                 trigger_cancel_quit_request: RefCell<Option<Trigger>>,
                 trigger_imperative: RefCell<Option<Trigger>>,
                 trigger_app_quit: RefCell<Option<Trigger>>,
+                prompt_window: RefCell<Option<crate::element::desktop::WindowRef>>,
             }
 
             thread_local! {
-                static STATE: RefCell<Option<(HarnessState, UpdatePrompt, System)>> = const { RefCell::new(None) };
+                static STATE: RefCell<Option<(HarnessState, UpdatePrompt, UpdatePrompt, System)>> = const { RefCell::new(None) };
             }
 
             struct Harness;
@@ -3773,7 +3827,7 @@ mod native {
                         let work = STATE.with(|slot| {
                             slot.borrow()
                                 .as_ref()
-                                .and_then(|(s, _, _)| s.pending_action.borrow_mut().take())
+                                .and_then(|(s, _, _, _)| s.pending_action.borrow_mut().take())
                         });
                         if let Some(work) = work {
                             work();
@@ -3781,7 +3835,7 @@ mod native {
                     });
                     STATE.with(|slot| {
                         let slot = slot.borrow();
-                        let (state, prompt, sys) = slot.as_ref().unwrap();
+                        let (state, prompt, prompt_v3, sys) = slot.as_ref().unwrap();
                         if state.listen {
                             let heard = state.heard.clone();
                             let approve = state.approve_on_request.clone();
@@ -3808,6 +3862,20 @@ mod native {
                             }));
                         }
                         {
+                            let prompt_v3 = prompt_v3.clone();
+                            let done_v3 = state.done_v3.clone();
+                            *state.trigger_v3.borrow_mut() = Some(Rc::new(move || {
+                                *done_v3.borrow_mut() = None;
+                                let done_v3 = done_v3.clone();
+                                let fut = prompt_v3.install_and_restart();
+                                owner.run(|| {
+                                    spawn(async move {
+                                        *done_v3.borrow_mut() = Some(fut.await);
+                                    });
+                                });
+                            }));
+                        }
+                        {
                             let prompt = prompt.clone();
                             let done = state.done.clone();
                             *state.trigger_on_quit.borrow_mut() = Some(Rc::new(move || {
@@ -3823,11 +3891,35 @@ mod native {
                         }
                         {
                             let prompt = prompt.clone();
-                            *state.trigger_cancel_relaunch.borrow_mut() =
-                                Some(Rc::new(move || {
-                                    owner.run(|| prompt.cancel_relaunch());
-                                }));
+                            *state.trigger_open_prompt.borrow_mut() = Some(Rc::new(move || {
+                                owner.run(|| {
+                                    super::prompt::set_update_presenter(|_| {
+                                        let win = crate::element::desktop::open_window(
+                                            crate::element::desktop::window()
+                                                .id("nsh-updater")
+                                                .content(view),
+                                        );
+                                        STATE.with(|slot| {
+                                            if let Some((s, _, _, _)) = slot.borrow().as_ref() {
+                                                *s.prompt_window.borrow_mut() = win.clone();
+                                            }
+                                        });
+                                        win.is_some()
+                                    });
+                                    assert!(super::prompt::present(&prompt));
+                                });
+                            }));
                         }
+                        *state.trigger_close_prompt.borrow_mut() = Some(Rc::new(move || {
+                            owner.run(|| {
+                                let win = STATE.with(|slot| {
+                                    slot.borrow().as_ref().and_then(|(s, _, _, _)| {
+                                        s.prompt_window.borrow_mut().take()
+                                    })
+                                });
+                                win.expect("prompt window was opened").close();
+                            });
+                        }));
                         *state.trigger_cancel_quit_request.borrow_mut() =
                             Some(Rc::new(move || {
                                 owner.run(crate::element::desktop::cancel_quit_request);
@@ -3858,6 +3950,7 @@ mod native {
             let heard = Rc::new(Cell::new(0usize));
             let approve_on_request = Rc::new(Cell::new(false));
             let done = Rc::new(RefCell::new(None));
+            let done_v3 = Rc::new(RefCell::new(None));
             let listen = case != "no_listener_direct";
             STATE.with(|slot| {
                 *slot.borrow_mut() = Some((
@@ -3866,10 +3959,12 @@ mod native {
                         heard: heard.clone(),
                         approve_on_request: approve_on_request.clone(),
                         done: done.clone(),
+                        done_v3: done_v3.clone(),
                         ..Default::default()
                     },
                     prompt,
-                    sys,
+                    prompt_v3,
+                    sys.clone(),
                 ));
             });
 
@@ -4031,7 +4126,8 @@ mod native {
                     crate::restart::run_at_exit();
                     assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
                 }
-                "listener_prompt_close_cancels_relaunch" => {
+                "listener_second_press_reuses_staged_and_quit_restarts" => {
+                    // First press stages v2.0.0 and emits quitRequest.
                     call(&mut core, |s| s.trigger.borrow().clone());
                     let cmds = pump_until(&mut core, |_| done.borrow().is_some());
                     assert_eq!(done.borrow_mut().take(), Some(Ok(())));
@@ -4039,8 +4135,144 @@ mod native {
                     assert!(cmds.is_empty(), "{cmds:?}");
                     assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
 
-                    // Closing the prompt window runs `prompt.cancel_relaunch()`.
-                    call(&mut core, |s| s.trigger_cancel_relaunch.borrow().clone());
+                    // Arm a StagePause barrier: a second press for the same
+                    // update must reuse the already-staged copy instead of
+                    // dropping it and re-unpacking.
+                    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                    let (_release_tx, release_rx) = std::sync::mpsc::channel();
+                    *sys.locals.get::<StagePause>().0.borrow_mut() = Some((entered_tx, release_rx));
+
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 2, "second press re-emits quitRequest");
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert!(
+                        entered_rx.try_recv().is_err(),
+                        "second press must reuse the staged copy without re-unpacking"
+                    );
+
+                    // App finishes saving and calls `quit()` -> still restarts into 2.0.0.
+                    call(&mut core, |s| s.trigger_app_quit.borrow().clone());
+                    let cmds = root_commands(core.commit());
+                    assert_eq!(cmds, [DesktopCommand::Restart]);
+                    crate::restart::run_at_exit();
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+                }
+                "listener_quit_during_restage_keeps_held_update" => {
+                    // First press stages v2.0.0 and holds it on Core.
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 1);
+                    assert!(cmds.is_empty(), "{cmds:?}");
+
+                    // Start staging a different update (v3.0.0) and pause inside
+                    // `stage_for_quit` BEFORE staging ends.
+                    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                    let (release_tx, release_rx) = std::sync::mpsc::channel();
+                    *sys.locals.get::<StagePause>().0.borrow_mut() = Some((entered_tx, release_rx));
+
+                    call(&mut core, |s| s.trigger_v3.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| entered_rx.try_recv().is_ok());
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert!(done_v3.borrow().is_none(), "staging is paused in flight");
+
+                    // App finishes saving and calls `quit()` BEFORE staging ends:
+                    // the held v2.0.0 copy must still be armed and converted to Restart.
+                    call(&mut core, |s| s.trigger_app_quit.borrow().clone());
+                    let cmds = root_commands(core.commit());
+                    assert_eq!(
+                        cmds,
+                        [DesktopCommand::Restart],
+                        "quit() during in-flight re-stage must still restart with held update"
+                    );
+
+                    // Release the superseded in-flight staging: it must NOT ask
+                    // again or overwrite the armed v2.0.0 exit hook.
+                    release_tx.send(()).unwrap();
+                    let cmds = pump_until(&mut core, |_| done_v3.borrow().is_some());
+                    assert_eq!(done_v3.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(
+                        heard.get(),
+                        1,
+                        "superseded staging must not re-emit quitRequest"
+                    );
+                    assert!(cmds.is_empty(), "{cmds:?}");
+
+                    crate::restart::run_at_exit();
+                    assert_eq!(
+                        std::fs::read(&exe).unwrap(),
+                        b"2.0.0",
+                        "exit swap must install the approved v2.0.0, not 1.0.0 or superseded 3.0.0"
+                    );
+                }
+                "listener_cmd_q_during_staging_cancels_relaunch" => {
+                    // Pause inside `stage_for_quit` BEFORE staging ends.
+                    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                    let (release_tx, release_rx) = std::sync::mpsc::channel();
+                    *sys.locals.get::<StagePause>().0.borrow_mut() = Some((entered_tx, release_rx));
+
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| entered_rx.try_recv().is_ok());
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert_eq!(
+                        heard.get(),
+                        0,
+                        "quitRequest has not fired before staging ends"
+                    );
+                    assert!(done.borrow().is_none());
+
+                    // Ctrl+Q / Cmd+Q arrives WHILE `stage_for_quit` is unpacking.
+                    core.component_event(
+                        ROOT_ID,
+                        EventKind::Window,
+                        &EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
+                    );
+                    let cmds = root_commands(core.commit());
+                    assert_eq!(heard.get(), 1, "listener heard the external Ctrl+Q / Cmd+Q");
+                    assert!(cmds.is_empty(), "{cmds:?}");
+
+                    // Unpacking now finishes: the superseding quit request must
+                    // cancel this relaunch so the app is NOT asked a second time.
+                    release_tx.send(()).unwrap();
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(
+                        heard.get(),
+                        1,
+                        "cancelled staging must not emit a second quitRequest"
+                    );
+                    assert!(cmds.is_empty(), "{cmds:?}");
+
+                    // App finishes saving and calls `quit()` -> plain Quit, stays 1.0.0.
+                    call(&mut core, |s| s.trigger_app_quit.borrow().clone());
+                    let cmds = root_commands(core.commit());
+                    assert_eq!(
+                        cmds,
+                        [DesktopCommand::Quit],
+                        "Ctrl+Q / Cmd+Q during staging must quit WITHOUT restarting"
+                    );
+                    crate::restart::run_at_exit();
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+                    assert!(archive_v2.exists());
+                }
+                "listener_prompt_close_cancels_relaunch" => {
+                    // Open the prompt's built-in window through `prompt::present`,
+                    // which registers the close cancellation inside `nsh-core`.
+                    call(&mut core, |s| s.trigger_open_prompt.borrow().clone());
+                    let _ = core.commit();
+
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 1);
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+
+                    // Closing the prompt window cancels the pending relaunch
+                    // inside `nsh-core` (no public cancel_relaunch API needed).
+                    call(&mut core, |s| s.trigger_close_prompt.borrow().clone());
                     let _ = core.commit();
 
                     // A later app `quit()` quits cleanly WITHOUT restarting
@@ -4056,7 +4288,7 @@ mod native {
                     let prior_rt = tokio::runtime::Builder::new_current_thread()
                         .build()
                         .unwrap();
-                    let prior_sys = STATE.with(|slot| slot.borrow().as_ref().unwrap().2.clone());
+                    let prior_sys = STATE.with(|slot| slot.borrow().as_ref().unwrap().3.clone());
                     prior_rt.block_on(install_on_quit(prior_sys, None)).unwrap();
 
                     // Prompt offers version 3.0.0 and asks via `quitRequest`.

@@ -10270,13 +10270,14 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// If a `promptForUpdate()` relaunch is pending and permitted, moves its
-    /// staged swap work into the process exit hook and returns `true` so the
+    /// staged swap work into the process exit hook, advances the cancellation
+    /// epoch (invalidating any concurrent staging), and returns `true` so the
     /// approving `DesktopCommand::Quit` becomes `DesktopCommand::Restart`.
     pub(super) fn arm_updater_relaunch_at_exit(&mut self) -> bool {
         if !self.access.allows_application() {
             return false;
         }
-        let Some(at_exit) = self.updater_relaunch_pending.take() else {
+        let Some(pending) = self.updater_relaunch_pending.take() else {
             return false;
         };
         #[cfg(all(
@@ -10287,7 +10288,17 @@ impl<M: TextEngine> Core<M> {
                 windows
             )
         ))]
-        crate::restart::set_at_exit(Some(at_exit));
+        {
+            *self.components.executor.updater_relaunch_key.borrow_mut() = None;
+            let next = self
+                .components
+                .executor
+                .updater_relaunch_epoch
+                .get()
+                .wrapping_add(1);
+            self.components.executor.updater_relaunch_epoch.set(next);
+            crate::restart::set_at_exit(Some(pending.at_exit));
+        }
         #[cfg(not(all(
             feature = "updater",
             any(
@@ -10296,14 +10307,53 @@ impl<M: TextEngine> Core<M> {
                 windows
             )
         )))]
-        drop(at_exit);
+        drop(pending);
         true
     }
 
-    /// Drops any pending `promptForUpdate()` relaunch and its unapproved
-    /// staged copy without disturbing an existing `installOnQuit()` exit hook.
+    /// Drops any pending `promptForUpdate()` relaunch and advances the
+    /// cancellation epoch so any in-flight `stage_for_quit` cannot arm a
+    /// relaunch after a superseding quit, cancel, or prompt close, without
+    /// disturbing an existing `installOnQuit()` exit hook.
     pub(super) fn clear_updater_relaunch(&mut self) {
         self.updater_relaunch_pending = None;
+        #[cfg(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        ))]
+        {
+            *self.components.executor.updater_relaunch_key.borrow_mut() = None;
+            let next = self
+                .components
+                .executor
+                .updater_relaunch_epoch
+                .get()
+                .wrapping_add(1);
+            self.components.executor.updater_relaunch_epoch.set(next);
+        }
+    }
+
+    /// Drops any already-pending `promptForUpdate()` relaunch without advancing
+    /// the cancellation epoch (used when `quitRequest` listeners disappear or
+    /// `application` access is revoked, where an in-flight staging may still
+    /// complete via the direct restart path).
+    pub(super) fn drop_pending_updater_relaunch(&mut self) {
+        self.updater_relaunch_pending = None;
+        #[cfg(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        ))]
+        {
+            *self.components.executor.updater_relaunch_key.borrow_mut() = None;
+        }
     }
 
     fn apply_action(&mut self, action: Action) {
@@ -10339,11 +10389,23 @@ impl<M: TextEngine> Core<M> {
                     windows
                 )
             ))]
-            Action::UpdaterPromptRelaunch(at_exit) => {
+            Action::UpdaterPromptRelaunch {
+                epoch,
+                key,
+                at_exit,
+            } => {
+                if epoch != self.components.executor.updater_relaunch_epoch.get() {
+                    // Superseded while staging (Cmd+Q / Ctrl+Q, quit, cancel,
+                    // prompt close, or Install on Quit): drop staged copy.
+                    return;
+                }
                 if self.access.allows_application()
                     && !self.components.executor.quit_requests.borrow().is_empty()
                 {
-                    self.updater_relaunch_pending = Some(at_exit);
+                    self.updater_relaunch_pending =
+                        Some(super::PendingUpdaterRelaunch { epoch, at_exit });
+                    *self.components.executor.updater_relaunch_key.borrow_mut() =
+                        Some((epoch, key));
                     self.quit_requested();
                 } else {
                     self.clear_updater_relaunch();
@@ -10365,8 +10427,61 @@ impl<M: TextEngine> Core<M> {
                     windows
                 )
             ))]
-            Action::CancelUpdaterRelaunch => {
-                self.clear_updater_relaunch();
+            Action::ReaskUpdaterPromptRelaunch(epoch) => {
+                if epoch != self.components.executor.updater_relaunch_epoch.get() {
+                    return;
+                }
+                if !self
+                    .updater_relaunch_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.epoch == epoch)
+                {
+                    return;
+                }
+                if self.access.allows_application()
+                    && !self.components.executor.quit_requests.borrow().is_empty()
+                {
+                    self.quit_requested();
+                } else if let Some(pending) = self.updater_relaunch_pending.take() {
+                    self.clear_updater_relaunch();
+                    crate::restart::set_at_exit(Some(pending.at_exit));
+                    self.updater_restart = !self.access.allows_application();
+                    let _ = self.apply_op(Op::Command {
+                        id: crate::ROOT_ID,
+                        command: Command::Desktop(Box::new(
+                            crate::desktop::DesktopCommand::Restart,
+                        )),
+                    });
+                }
+            }
+            #[cfg(all(
+                feature = "updater",
+                any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                )
+            ))]
+            Action::CancelUpdaterRelaunch(cancel_epoch) => {
+                // `cancel_updater_relaunch()` already advanced the executor's
+                // epoch to `cancel_epoch` synchronously; drop only work armed
+                // before that cancellation so a newer request in the same turn
+                // stays intact.
+                if self
+                    .updater_relaunch_pending
+                    .as_ref()
+                    .is_some_and(|pending| {
+                        pending.epoch.wrapping_sub(cancel_epoch) > (u64::MAX / 2)
+                    })
+                {
+                    self.updater_relaunch_pending = None;
+                }
+                let mut key = self.components.executor.updater_relaunch_key.borrow_mut();
+                if key.as_ref().is_some_and(|(armed_epoch, _)| {
+                    armed_epoch.wrapping_sub(cancel_epoch) > (u64::MAX / 2)
+                }) {
+                    *key = None;
+                }
             }
             Action::Listen {
                 id,

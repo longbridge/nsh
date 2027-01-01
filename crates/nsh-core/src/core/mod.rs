@@ -3031,7 +3031,7 @@ pub struct Core<M: TextEngine> {
     /// `installOnQuit()` exit hook) until the app approves via
     /// `DesktopCommand::Quit`, which arms it at exit and turns the quit into
     /// `DesktopCommand::Restart`. Clearing it drops the staged copy cleanly.
-    updater_relaunch_pending: Option<Box<dyn FnOnce() + Send>>,
+    updater_relaunch_pending: Option<PendingUpdaterRelaunch>,
     /// nsh.json's `"window"` launch defaults ([`Core::set_main_window`]):
     /// the first app window inherits them, since the host has no visible
     /// window of its own.
@@ -3086,6 +3086,24 @@ pub struct Core<M: TextEngine> {
     /// Where both write their files, made at the first write.
     #[cfg(not(target_arch = "wasm32"))]
     temp_session: Option<std::sync::Arc<temp_media::Session>>,
+}
+
+/// A staged `promptForUpdate()` exit swap held on [`Core`] while waiting for
+/// the app's `quitRequest` listener to approve via `DesktopCommand::Quit`.
+#[cfg_attr(
+    not(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    )),
+    allow(dead_code)
+)]
+struct PendingUpdaterRelaunch {
+    epoch: u64,
+    at_exit: Box<dyn FnOnce() + Send>,
 }
 
 impl<M: TextEngine + 'static> Core<M> {

@@ -171,21 +171,6 @@ impl UpdatePrompt {
         self.updating(|sys, update| native::install_on_quit(sys, Some(update)))
     }
 
-    /// Cancels any pending relaunch requested by this prompt (for example when
-    /// the prompt window closes while a `quitRequest` listener has not
-    /// approved quitting).
-    pub fn cancel_relaunch(&self) {
-        #[cfg(all(
-            feature = "updater",
-            any(
-                all(target_os = "linux", not(target_env = "ohos")),
-                target_os = "macos",
-                windows
-            )
-        ))]
-        crate::element::desktop::cancel_updater_relaunch();
-    }
-
     /// Runs `work` on the prompt's update, the prompt known meanwhile as the
     /// one that updates ([`Prompts::updating`]).
     fn updating<F: Future<Output = Result<(), JsError>>>(
@@ -477,15 +462,31 @@ pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePrompt
     }
 }
 
+fn cancel_prompt_relaunch() {
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    crate::element::desktop::cancel_updater_relaunch();
+}
+
 /// Shows `prompt` in its window, which comes to the front when it is open;
 /// `false` where no window shows it.
-fn present(prompt: &UpdatePrompt) -> bool {
+pub(super) fn present(prompt: &UpdatePrompt) -> bool {
     let presenter = crate::element::global::<Presenters>().with_untracked(|p| p.0.clone());
     // The prompt's window is NSH's, not the app's: no
-    // `capabilities.windows` grant is needed for it.
+    // `capabilities.windows` grant is needed for it. Closing the prompt window
+    // cancels any pending relaunch inside `nsh-core`.
     crate::element::is_desktop()
-        && presenter
-            .is_some_and(|present| crate::element::desktop::open_builtin_window(|| present(prompt)))
+        && presenter.is_some_and(|present| {
+            crate::element::desktop::open_builtin_window_on_close(cancel_prompt_relaunch, || {
+                present(prompt)
+            })
+        })
 }
 
 /// An alert with an OK button.
@@ -594,14 +595,21 @@ async fn ask_in_alert(prompt: UpdatePrompt) {
                 prompt.install_and_restart().await
             };
             if let Err(e) = installed.await {
+                cancel_prompt_relaunch();
                 alert("Update Error!".into(), e).await;
             }
         }
         Some(Choice::Install) => {
+            cancel_prompt_relaunch();
             prompt.open_url().await;
         }
-        Some(Choice::Skip) => prompt.skip(),
-        Some(Choice::Later) | None => {}
+        Some(Choice::Skip) => {
+            cancel_prompt_relaunch();
+            prompt.skip();
+        }
+        Some(Choice::Later) | None => {
+            cancel_prompt_relaunch();
+        }
     }
 }
 

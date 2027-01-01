@@ -87,8 +87,8 @@ pub(crate) enum Action {
     UpdaterRestart,
     /// `promptForUpdate()` staged an update and asks the app to quit and
     /// relaunch through its `quitRequest` listeners when any are active and
-    /// permitted, else arms the exit swap and restarts directly as
-    /// [`Action::UpdaterRestart`].
+    /// permitted (provided `epoch` has not been superseded while staging), else
+    /// arms the exit swap and restarts directly as [`Action::UpdaterRestart`].
     #[cfg(all(
         feature = "updater",
         any(
@@ -97,9 +97,13 @@ pub(crate) enum Action {
             windows
         )
     ))]
-    UpdaterPromptRelaunch(Box<dyn FnOnce() + Send>),
-    /// Cancels a pending relaunch requested by `promptForUpdate()`, so a later
-    /// `Application.quit()` quits without restarting.
+    UpdaterPromptRelaunch {
+        epoch: u64,
+        key: super::desktop::UpdaterRelaunchKey,
+        at_exit: Box<dyn FnOnce() + Send>,
+    },
+    /// Re-emits `quitRequest` for an already-staged `promptForUpdate()`
+    /// relaunch armed at `epoch` without dropping or re-unpacking the held copy.
     #[cfg(all(
         feature = "updater",
         any(
@@ -108,7 +112,19 @@ pub(crate) enum Action {
             windows
         )
     ))]
-    CancelUpdaterRelaunch,
+    ReaskUpdaterPromptRelaunch(u64),
+    /// Drops any pending relaunch requested by `promptForUpdate()` armed before
+    /// `epoch` (the cancellation epoch already advanced synchronously when
+    /// queued), so a later `Application.quit()` quits without restarting.
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    CancelUpdaterRelaunch(u64),
     /// A listener a ref adds to its element's node, or takes off it
     /// ([`super::ElementRef::listen_mouse_move`]).
     Listen {
@@ -656,6 +672,31 @@ pub(crate) struct Executor {
     pub(crate) calls: Rc<std::cell::Cell<usize>>,
     /// What hears the user ask to quit ([`super::desktop::on_quit_request`]).
     pub(crate) quit_requests: Rc<RefCell<super::quit::QuitRequestListeners>>,
+    /// Monotonic epoch incremented whenever a superseding quit, cancel, or
+    /// prompt close invalidates pending or in-flight `promptForUpdate()`
+    /// relaunch staging.
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    pub(crate) updater_relaunch_epoch: Cell<u64>,
+    /// Epoch and archive identity of the update currently held in
+    /// `Core::updater_relaunch_pending`, so a second press of "Install and
+    /// Relaunch" for the same update can re-ask without dropping or
+    /// re-unpacking the staged copy.
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    pub(crate) updater_relaunch_key: RefCell<Option<(u64, super::desktop::UpdaterRelaunchKey)>>,
     /// What hears the OS ask the app to show itself
     /// ([`super::desktop::on_reopen`]).
     pub(crate) reopens: Rc<RefCell<super::quit::ReopenListeners>>,

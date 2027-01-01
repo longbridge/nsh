@@ -529,7 +529,7 @@ impl<M: TextEngine> Core<M> {
         self.components.runtime.set_access(access.clone());
         self.access = access;
         if !self.access.allows_application() {
-            self.clear_updater_relaunch();
+            self.drop_pending_updater_relaunch();
         }
         self.canvas_images.clear();
     }

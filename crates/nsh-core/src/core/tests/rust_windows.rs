@@ -1665,7 +1665,8 @@ fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
     };
 
     use crate::element::desktop::{
-        asks_quit_on_request, on_quit_request, quit, relaunch_for_updater_prompt,
+        UpdaterRelaunchKey, asks_quit_on_request, on_quit_request, quit,
+        relaunch_for_updater_prompt, updater_relaunch_epoch,
     };
 
     let ran = Arc::new(AtomicUsize::new(0));
@@ -1674,6 +1675,11 @@ fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
         Box::new(move || {
             ran.fetch_add(1, Ordering::SeqCst);
         }) as Box<dyn FnOnce() + Send>
+    };
+    let key = || UpdaterRelaunchKey {
+        version: "2.0.0".into(),
+        archive_path: std::path::PathBuf::from("v2.zip"),
+        archive_sha256: Some("abc".into()),
     };
 
     let mut c = core();
@@ -1689,7 +1695,7 @@ fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
     {
         let _entered = c.components.runtime.enter();
         assert!(!asks_quit_on_request());
-        relaunch_for_updater_prompt(work());
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), work());
     }
     let direct = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
     assert_eq!(direct, [DesktopCommand::Restart]);
@@ -1721,7 +1727,7 @@ fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
 
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt(work());
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), work());
     }
     let deferred = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
     assert_eq!(heard.get(), 1);
@@ -1754,7 +1760,7 @@ fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
     approve_sync.set(true);
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt(work());
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), work());
     }
     let sync_approved = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
     assert_eq!(heard.get(), 2);
@@ -1766,7 +1772,7 @@ fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
     approve_sync.set(false);
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt(work());
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), work());
     }
     let _ = c.commit();
     assert_eq!(heard.get(), 3);
@@ -1801,9 +1807,15 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
     use crate::{
         desktop::QuitRequestOptions,
         element::desktop::{
-            cancel_quit_request, cancel_updater_relaunch, on_quit_request, open_window, quit,
-            relaunch_for_updater_prompt, set_quit_mode, set_quit_request_options,
+            UpdaterRelaunchKey, cancel_quit_request, cancel_updater_relaunch, on_quit_request,
+            open_builtin_window_on_close, open_window, quit, relaunch_for_updater_prompt,
+            set_quit_mode, set_quit_request_options, updater_relaunch_epoch,
         },
+    };
+    let key = || UpdaterRelaunchKey {
+        version: "2.0.0".into(),
+        archive_path: std::path::PathBuf::from("v2.zip"),
+        archive_sha256: Some("abc".into()),
     };
 
     let mut c = core();
@@ -1837,7 +1849,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
     // without restarting (even synchronously).
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt(Box::new(|| {}));
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), Box::new(|| {}));
     }
     assert_eq!(c.commit().map(|b| app_commands(&b)).unwrap_or_default(), []);
     approve_sync.set(true);
@@ -1858,7 +1870,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
     approve_sync.set(false);
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt(Box::new(|| {}));
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), Box::new(|| {}));
     }
     let _ = c.commit();
     {
@@ -1879,7 +1891,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
     // 3. `setQuitRequestOptions(...)` clears pending relaunch.
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt(Box::new(|| {}));
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), Box::new(|| {}));
     }
     let _ = c.commit();
     {
@@ -1897,18 +1909,51 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
         [DesktopCommand::Quit]
     );
 
-    // 4. `cancel_updater_relaunch()` (closing prompt window or switching to
-    // Install on Quit) clears pending relaunch.
+    // 4. Closing a built-in prompt window (and focusing it while already open)
+    // cancels pending relaunch only when the window closes.
+    let closed_count = Rc::new(Cell::new(0usize));
+    let _prompt_win = {
+        let _entered = c.components.runtime.enter();
+        let closed_count = closed_count.clone();
+        open_builtin_window_on_close(
+            move || {
+                closed_count.set(closed_count.get() + 1);
+                cancel_updater_relaunch();
+            },
+            || open_window(window().id("nsh-updater").content(|| text("prompt"))),
+        )
+        .unwrap()
+    };
+    let opened_batch = c.commit().unwrap();
+    let opened_cmds = window_commands(&opened_batch);
+    let [(prompt_node, DesktopCommand::OpenWindow(_))] = &opened_cmds[..] else {
+        panic!("prompt window opens: {opened_cmds:?}");
+    };
+    let prompt_node = *prompt_node;
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt(Box::new(|| {}));
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), Box::new(|| {}));
+        // Re-presenting an already-open built-in window focuses it without
+        // replacing or firing its close hook.
+        let again = open_builtin_window_on_close(
+            || panic!("focusing an already-open window must not run a new close hook"),
+            || open_window(window().id("nsh-updater").content(|| text("prompt"))),
+        );
+        assert!(again.is_some());
     }
     let _ = c.commit();
-    {
-        let _entered = c.components.runtime.enter();
-        cancel_updater_relaunch();
-    }
+    assert_eq!(closed_count.get(), 0);
+    assert!(c.updater_relaunch_pending.is_some());
+    // Closing via the platform's `WindowEvent::Closed` clears pending relaunch.
+    c.component_event(
+        prompt_node,
+        EventKind::Window,
+        &EventPayload::Window(Box::new(WindowEvent::Closed {
+            cause: crate::desktop::WindowCloseCause::Close,
+        })),
+    );
     let _ = c.commit();
+    assert_eq!(closed_count.get(), 1);
     assert!(c.updater_relaunch_pending.is_none());
     {
         let _entered = c.components.runtime.enter();
@@ -1928,7 +1973,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
     let _ = c.commit();
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt(Box::new(|| {}));
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), Box::new(|| {}));
     }
     let _ = c.commit();
     {
@@ -1950,7 +1995,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
     // commit clears pending relaunch.
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt(Box::new(|| {}));
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), Box::new(|| {}));
     }
     let _ = c.commit();
     {
@@ -1991,7 +2036,8 @@ fn updater_prompt_relaunch_without_application_capability_restarts_directly() {
     };
 
     use crate::element::desktop::{
-        asks_quit_on_request, on_quit_request, relaunch_for_updater_prompt,
+        UpdaterRelaunchKey, asks_quit_on_request, on_quit_request, relaunch_for_updater_prompt,
+        updater_relaunch_epoch,
     };
 
     let mut c = core();
@@ -2015,9 +2061,17 @@ fn updater_prompt_relaunch_without_application_capability_restarts_directly() {
             "without `application` capability, quitRequest is inactive"
         );
         let ran = ran.clone();
-        relaunch_for_updater_prompt(Box::new(move || {
-            ran.fetch_add(1, Ordering::SeqCst);
-        }));
+        relaunch_for_updater_prompt(
+            updater_relaunch_epoch(),
+            UpdaterRelaunchKey {
+                version: "2.0.0".into(),
+                archive_path: std::path::PathBuf::from("v2.zip"),
+                archive_sha256: Some("abc".into()),
+            },
+            Box::new(move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
         owner
     };
     let batch = c.commit().map(|b| app_commands(&b)).unwrap_or_default();

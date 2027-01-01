@@ -255,10 +255,6 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
     let automatic = signal(prompt.automatic);
     let downloads = PromptDownload::new(owner, stage);
     let installs = PromptInstall::new(owner, stage);
-    {
-        let prompt = prompt.clone();
-        cleanup(move || prompt.cancel_relaunch());
-    }
     let close = {
         let window = window.clone();
         move || window.close()
