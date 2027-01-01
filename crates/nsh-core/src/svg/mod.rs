@@ -616,7 +616,7 @@ fn check_references<'a, 'input>(
         Some(true) if sheets.styles.is_empty() && is_tiny(doc) => return Ok(false),
         _ => {}
     }
-    let copied = context.then(|| exact::most_stops(doc).div_ceil(exact::STOPS));
+    let copied = context.then(|| references.most_stops().div_ceil(exact::STOPS));
     walk_text(doc, sheets, references, copied)
 }
 
@@ -626,13 +626,14 @@ fn check_references<'a, 'input>(
 fn walk_text<'a, 'input>(
     doc: &'a roxmltree::Document<'input>,
     sheets: &matching::Sheets<'a, 'input>,
-    references: References<'a, 'input>,
+    mut references: References<'a, 'input>,
     copied: Option<u32>,
 ) -> Result<bool, Error> {
     let count_exactly = || match copied {
         Some(gradient) => exact::check_context(doc, gradient),
         None => exact::check_text(doc),
     };
+    references.has_context = copied.is_some();
     let mut scan = TextScan::of(references);
     scan.has_styles = !sheets.styles.is_empty();
     scan.style = sheets
@@ -1026,8 +1027,13 @@ struct TextScan<'a, 'input> {
     /// elements, or for those that it may be for.
     total: Expansion,
     added: Added,
-    /// What is made with the latter, if no rule is for what a resource draws.
-    made: Option<u64>,
+    /// What is made, and the characters, if what usvg caches is made once: without what
+    /// rules add, unless these were [`matched`](Self::matched).
+    made: (u64, u64),
+    is_matched: bool,
+    /// What the rules for what resources draw name, and how many levels of it there may
+    /// be. [`Self::matched`] takes the names of these.
+    reached: Option<Box<(Loads, u64)>>,
     /// Whether a resource that is converted counts as an element of what it
     /// draws, as rules may name others for it.
     counts_resources: bool,
@@ -1062,7 +1068,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
             references,
             total: Expansion::default(),
             added: Added::default(),
-            made: None,
+            made: (0, 0),
+            is_matched: false,
+            reached: None,
             counts_resources: false,
             has_middle: false,
             visiting: Vec::new(),
@@ -1158,6 +1166,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return None;
         }
         self.references.marks_round |= self.has_middle;
+        self.made = (made, chars);
         let most = |rounds: Rounds, own: u64, more: u64| {
             own.saturating_mul(rounds.all).saturating_add(more)
         };
@@ -1229,9 +1238,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return None;
         }
         let made = most(rounds, made, added.made);
-        if self.made.is_some() {
-            (self.added, self.made) = (added, Some(made));
-        }
+        self.added = added;
         is_little(rounds, added, made).then_some(Ok(has_text))
     }
 
@@ -1245,17 +1252,37 @@ impl<'a, 'input> TextScan<'a, 'input> {
         styled: Styled,
         gradient: u32,
     ) -> bool {
-        let count = match styled {
-            Styled::Drawn { count, .. } => count,
-            _ => 0,
+        let (count, inherits) = match styled {
+            Styled::Drawn { count, inherits } => (count, inherits),
+            _ => (0, false),
         };
         let rounds = self.references.rounds(false);
-        // A pattern is converted once, and a copy shares the patterns in it.
-        let mut loads = Loads::default();
-        if count > 0 {
-            loads = self.loads(rounds);
-            loads[ResourceKind::Pattern as usize] = Load::default();
+        let (total, added) = (self.total, self.added);
+        let most = |own: u64, more: u64| own.saturating_mul(rounds.all).saturating_add(more);
+        // In a small drawing each element may have a copy of all that is made.
+        let chars = most(self.made.1.max(total.chars.into()), added.chars);
+        let all = (u64::from(total.again).saturating_add(added.again))
+            .saturating_add(added.layouts)
+            .saturating_add(chars.saturating_mul(exact::CHAR_ELEMENTS))
+            .saturating_add(u64::from(gradient) + 1)
+            .saturating_mul(rounds.all);
+        let each = match chars == 0 && added.layouts == 0 {
+            true => 2,
+            false => 2 * exact::SPAN_PAINTS,
+        };
+        let of = all.saturating_mul(each);
+        let is_known = !self.has_cycle && self.references.is_sure();
+        if is_known && all.saturating_mul(of) <= layers::MAX_VISITS.into() {
+            return true;
         }
+        // What rules may name for what a resource draws, and how many levels of it.
+        let (mut loads, levels) = match count {
+            0 => Default::default(),
+            _ if self.is_matched => self.reached.as_deref().copied().unwrap_or_default(),
+            _ => (self.loads(rounds), count),
+        };
+        // A pattern is converted once, and a copy shares the patterns in it.
+        loads[ResourceKind::Pattern as usize] = Load::default();
         let mut markers = Loads::default();
         let marker = ResourceKind::Marker as usize;
         markers[marker] = loads[marker];
@@ -1295,19 +1322,19 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if self.has_cycle || !self.references.is_sure() {
             return false;
         }
-        let total = self.total;
-        let drawn = self.drawn(&total, None, rounds);
         // With what rules add to it, and to the largest pattern.
         let added_to = |drawn: Drawn, loads: &Loads| {
             let drawn = Drawn::default().with(drawn, rounds.all);
-            all_of(Self::spread(drawn, Added::default(), loads, count, limit))
+            all_of(Self::spread(drawn, Added::default(), loads, levels, limit))
         };
-        let kept = added_to(drawn.with(draws, 1), &loads).saturating_add(own);
         let grown = added_to(most_drawn, &markers).saturating_add(plain);
-        let added = self.added;
-        let most = |own: u32, more: u64| {
-            let own = u64::from(own).saturating_mul(rounds.all);
-            own.saturating_add(more)
+        let (made, chars) = if self.is_matched {
+            let (made, chars) = self.made;
+            (most(made, added.made), most(chars, added.chars))
+        } else {
+            let drawn = self.drawn(&total, None, rounds);
+            let kept = added_to(drawn.with(draws, 1), &loads).saturating_add(own);
+            (most(total.made.into(), kept), most(total.chars.into(), 0))
         };
         // Text has such a paint in a copy or in a resource only.
         let has_copies = self.references.has_uses || self.references.has_images;
@@ -1317,32 +1344,40 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // An element has a fill and a stroke, and a piece of text more. There may be one for
         // each character, which counts as four elements where it is made again.
         let (each, chars) = match has_text {
-            true => (
-                2 * exact::SPAN_PAINTS,
-                most(total.chars, 0).saturating_mul(2),
-            ),
+            true => (2 * exact::SPAN_PAINTS, chars.saturating_mul(2)),
             false => (2, 0),
         };
-        let made = self.made.unwrap_or_else(|| most(total.made, kept));
-        let made = made.saturating_add(chars);
-        let again = most(total.again, all_of(added)).saturating_add(chars);
-        let are_few = |copied: u64| {
+        let again = most(total.again.into(), all_of(added)).saturating_add(chars);
+        let are_few = |made: u64, copied: u64| {
             // And the element itself.
             let of = copied.saturating_add(1).saturating_mul(each);
-            made.saturating_mul(of) <= layers::MAX_VISITS.into()
+            made.saturating_add(chars).saturating_mul(of) <= layers::MAX_VISITS.into()
                 && again.saturating_mul(of) <= limit
         };
-        if are_few(if self.made.is_some() { plain } else { grown }) {
+        if are_few(made, grown) {
             return true;
         }
+        // The copies are of gradients only, if no pattern is the paint around an element.
+        let of_gradients = gradient == 0 || are_few(made, gradient.into());
         if count == 0 {
-            return are_few(gradient.into()) && !self.references.may_pattern_be_around();
-        }
-        if has_copies || !are_few(plain) || self.references.may_pattern_have_class() {
-            return false;
+            return of_gradients && !self.references.may_pattern_be_around(None);
         }
         let texts: Vec<_> = sheets.styles.iter().map(|&it| style_text(it)).collect();
-        self.references.rules(&texts).are_for_classes()
+        let rules = self.references.rules(&texts);
+        // An element that says `inherit` has what the one around it has.
+        let may_have_plain = !self.is_matched && !inherits && !has_copies && are_few(made, plain);
+        if may_have_plain && !self.references.may_rules_reach_pattern(&rules)
+            || of_gradients && !self.references.may_pattern_be_around(Some(&rules))
+        {
+            return true;
+        }
+        // Even what is drawn without what rules add may be too much.
+        if self.is_matched || inherits || !are_few(most(self.made.0, 0), plain) {
+            return false;
+        }
+        // What each rule is for tells more, and takes less than to count exactly.
+        (self.added, _) = self.matched(&total, rules, sheets, rounds);
+        self.has_few_copies(sheets, styled, gradient)
     }
 
     /// Whether what is in a cycle of one resource may be counted by this walk. It is
@@ -1380,6 +1415,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         sheets: &matching::Sheets<'a, 'input>,
         rounds: Rounds,
     ) -> (Added, bool) {
+        self.is_matched = true;
         let (names, nested) = self.references.reach(rules, sheets, total.nodes);
         let is_own = names.iter().any(|name| name.reach == Reach::Resource);
         // The most elements that have one of these in what holds no resource: the
@@ -1458,9 +1494,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
             draws = draws.with(added.add_load(load), 1);
         }
         if nested == 0 {
-            self.made = Some(0);
             return (added, has_text);
         }
+        self.reached = Some(Box::new((loads, nested)));
         let mut drawn = self.drawn(total, None, rounds);
         if total.again == total.nodes {
             drawn.elements = drawn.elements.min(few);

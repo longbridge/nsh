@@ -65,18 +65,6 @@ fn check(doc: &Document<'_>, gradient: Option<u32>) -> Result<bool, Error> {
 /// it has few.
 pub(super) const STOPS: u32 = 16;
 
-/// The stops of the gradient that has the most.
-pub(super) fn most_stops(doc: &Document<'_>) -> u32 {
-    let is_gradient =
-        |node: &Node<'_, '_>| matches!(node.tag_name().name(), "linearGradient" | "radialGradient");
-    let stops = |node: Node<'_, '_>| {
-        let children = node.children();
-        children.filter(|it| it.tag_name().name() == "stop").count() as u32
-    };
-    let gradients = doc.descendants().filter(is_gradient);
-    gradients.map(stops).max().unwrap_or_default()
-}
-
 /// [`check_text`], going by the positions of characters only if `by_chunk`. Also
 /// whether that may lay out less. `gradient` is what a copy of a gradient counts, if
 /// the copies that `context-fill` and `context-stroke` make count.
