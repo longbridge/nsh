@@ -83,8 +83,10 @@ user's is `"h12"` where `localeSettings().hourCycle` is `"h11"` or `"h12"`, else
 `min` and `max` bound the time, in the same `"HH:MM"` or `"HH:MM:SS"` form as `value`: business hours, an
 appointment window. A step that would go past a bound lands on it, and one at the bound that would leave the range
 does nothing (it does not wrap out of it). Typed digits that make a time outside the range are held to the nearest
-bound when the segment completes (a half-typed segment is held when the selection moves or the field is left). With
-`min` later than `max`, neither applies. Without them the field accepts any time, as before.
+bound when the segment completes (a half-typed segment is held when the selection moves or the field is left). On a
+12-hour clock, a typed hour outside the range first takes the half of the day that is in it, or nearer to it: from
+`09:00` to `17:00`, a `2` typed over 10 AM is 2 PM. With `min` later than `max`, neither applies. Without them the
+field accepts any time, as before.
 
 ## Editing
 

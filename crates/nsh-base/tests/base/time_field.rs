@@ -306,6 +306,40 @@ fn typed_digits_outside_the_bounds_are_held_to_them() {
 }
 
 #[test]
+fn a_twelve_hour_time_is_typed_into_the_other_half_of_the_day() {
+    let business_hours = || HarnessProps {
+        h12: true,
+        min: at(9, 0),
+        max: at(17, 0),
+        ..props()
+    };
+    let mut app = start(business_hours());
+    app.press("text:09").unwrap();
+    see(&mut app, "09^");
+    // 2:45 PM from 9:30 AM: the range has the 2 in the afternoon only.
+    app.press_key("2").unwrap();
+    see(&mut app, "02");
+    see(&mut app, "PM");
+    app.press_key("4").unwrap();
+    app.press_key("5").unwrap();
+    see(&mut app, "PM^");
+    app.press_key("p").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&app), "14:30:00 14:04:00 14:45:00");
+
+    // A half-typed hour too, once the selection leaves it.
+    let mut app = start(business_hours());
+    app.press("text:09").unwrap();
+    see(&mut app, "09^");
+    app.press_key("1").unwrap();
+    see(&mut app, "01^");
+    app.press_key("right").unwrap();
+    see(&mut app, "30^");
+    see(&mut app, "PM");
+    assert_eq!(log(&app), "01:30:00 13:30:00");
+}
+
+#[test]
 fn without_bounds_steps_and_typed_digits_are_unchanged() {
     let mut app = start(props());
     app.press("text:09").unwrap();

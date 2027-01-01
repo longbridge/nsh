@@ -25,8 +25,9 @@
 //!   after a step or AM / PM, when it is left (or disabled) after typing.
 //! - **`min` and `max`** bound the time (both optional). A step that would
 //!   go past a bound lands on it, and a typed time is held to the range
-//!   when its segment completes (or the field is left). A `min` after
-//!   `max` leaves both out.
+//!   when its segment completes (or the field is left). On a 12-hour clock
+//!   a typed hour first takes the half of the day the range allows. A `min`
+//!   after `max` leaves both out.
 
 use std::rc::Rc;
 
@@ -216,11 +217,29 @@ impl SegmentEditor {
     /// Holds the time to the bounds: a typed time's commit, or a step past
     /// one.
     pub(crate) fn hold(&mut self) -> bool {
-        self.pending_digit = None;
-        let time = self.held(self.time);
-        let changed = time != self.time;
-        self.time = time;
-        changed
+        let before = self.time;
+        if self.pending_digit.take().is_some() {
+            self.take_nearer_half();
+        }
+        self.time = self.held(self.time);
+        self.time != before
+    }
+
+    /// Moves a typed hour to the other half of the day where that is nearer
+    /// to the bounds. On a 12-hour clock the digits name no half, and AM / PM
+    /// comes after them: held in the half shown, `2` typed in the morning
+    /// would be the earliest time before `p` could make it the afternoon's.
+    fn take_nearer_half(&mut self) {
+        if self.segment != TimeSegment::Hour || self.hour_cycle != HourCycle::H12 {
+            return;
+        }
+        let Some(other) = self.time.with_hour((self.time.hour() + 12) % 24) else {
+            return;
+        };
+        let outside = |time: NaiveTime| (self.held(time) - time).abs();
+        if outside(other) < outside(self.time) {
+            self.time = other;
+        }
     }
 
     /// The segments shown, in reading order.
@@ -423,6 +442,7 @@ impl SegmentEditor {
         if complete {
             // A digit held awaiting its second is no time yet: only a
             // complete segment's time is held to the bounds.
+            self.take_nearer_half();
             self.hold();
             self.move_segment(1);
         }
@@ -1248,6 +1268,55 @@ mod tests {
         assert!(e.step(-1));
         assert_eq!(e.time, t(11, 45, 0));
         assert!(!e.step(-1));
+    }
+
+    #[test]
+    fn a_typed_twelve_hour_hour_takes_the_half_the_bounds_allow() {
+        let bounded = |hour| {
+            let mut e = SegmentEditor::new(t(hour, 0, 0), TimePrecision::Minute, HourCycle::H12);
+            e.set_bounds(Some(t(9, 0, 0)), Some(t(17, 0, 0)));
+            e
+        };
+
+        // 2:30 PM typed in order from 10:00 AM.
+        let mut e = bounded(10);
+        e.input_digit(2);
+        assert_eq!((e.time, e.segment), (t(14, 0, 0), TimeSegment::Minute));
+        e.input_digit(3);
+        e.input_digit(0);
+        e.input_period(true);
+        assert_eq!(e.time, t(14, 30, 0));
+
+        // Back to the morning from there.
+        e.select_segment(TimeSegment::Hour);
+        e.input_digit(9);
+        assert_eq!(e.time, t(9, 30, 0));
+
+        // A half-typed hour, held as the selection moves or the field is left.
+        let mut e = bounded(10);
+        e.input_digit(1);
+        assert_eq!(e.time, t(1, 0, 0));
+        assert!(e.hold());
+        assert_eq!(e.time, t(13, 0, 0));
+
+        // Neither half is in the range at 7: the nearer bound, and the half
+        // shown where both are as near (7 AM to 9 AM, 5 PM to 7 PM).
+        for (from, held) in [(10, 9), (14, 17)] {
+            let mut e = bounded(from);
+            e.input_digit(7);
+            assert_eq!(e.time, t(held, 0, 0), "7 typed at {from}:00");
+        }
+
+        // An hour the range has in both halves stays in the one shown, and
+        // AM / PM typed out of the range is held to it.
+        let mut e = bounded(10);
+        e.set_bounds(Some(t(1, 0, 0)), Some(t(17, 0, 0)));
+        e.input_digit(2);
+        assert_eq!(e.time, t(2, 0, 0));
+        let mut e = bounded(14);
+        e.select_segment(TimeSegment::Period);
+        e.input_period(false);
+        assert_eq!(e.time, t(9, 0, 0));
     }
 
     #[test]
