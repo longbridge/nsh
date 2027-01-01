@@ -61,7 +61,7 @@ use std::cell::Cell;
 use rustc_hash::FxHashMap;
 use taffy::NodeId as LayoutId;
 
-use super::{Core, Key, Kind, NO_KEY, definite, measure::Pin};
+use super::{Core, Key, Kind, NO_KEY, definite, measure::Pin, text_measure::rounded_size};
 use crate::{
     ContextMenuEvent, EventKind, EventPayload, MouseEvent, NodeId, PayloadValue, PointerType, Prop,
     ROOT_ID, TabAfter, Tag, TextEngine, TouchEvent, TouchPhase,
@@ -3815,7 +3815,24 @@ impl<M: TextEngine> Core<M> {
         let measured = self
             .layout
             .extent_capped(layout, !horizontal, room.0, measure)?;
-        let natural = Points(measured).max(extent);
+        // Rounded as its frame is: with room for it that frame is its size, and a
+        // side it fits by one of them and not by the other it would leave and come
+        // back to for ever.
+        let origin = self.layout_origin(layout);
+        let laid = self.layout.unrounded_layout(layout);
+        let at = taffy::Point {
+            x: origin.x + laid.location.x,
+            y: origin.y + laid.location.y,
+        };
+        let mut size = laid.size;
+        *(if horizontal {
+            &mut size.width
+        } else {
+            &mut size.height
+        }) = measured;
+        let size = rounded_size(at, size, self.frame_ratio());
+        let natural = if horizontal { size.width } else { size.height };
+        let natural = Points(natural).max(extent);
         self.overlay_mut(key)?.natural = Some(natural);
         Some(natural)
     }

@@ -982,6 +982,120 @@ fn overlays_held_to_the_room_they_were_told_flip_at_their_natural_size() {
     assert_eq!(frame_of(&batch, 10), Some(rect(0.0, 276.0, 120.0, 100.0)));
 }
 
+/// The sides an overlay goes on, one for each time it is told of its place, as
+/// its app keeps it to the room it was told last. It is `extent` long along
+/// its side by nature, with 126 points beside its anchor on the side asked for
+/// (`placement`) and 150 on the other.
+fn sides_held_to_the_room(
+    placement: crate::overlay::Placement,
+    extent: f32,
+    ratio: f32,
+) -> Vec<String> {
+    use StyleValue::{Number, Str};
+
+    use crate::{
+        OverlayProp,
+        overlay::{OverlayAnchor, Placement},
+    };
+
+    let across = placement.is_horizontal();
+    let (along, max) = if across {
+        ("width", "maxWidth")
+    } else {
+        ("height", "maxHeight")
+    };
+    // The anchor is 40 points long, and the overlay 4 points from it.
+    let before = match placement {
+        Placement::Bottom | Placement::Right => 150.0,
+        Placement::Top | Placement::Left => 126.0,
+    };
+    let window = if across {
+        size_pt(324.0, 480.0)
+    } else {
+        size_pt(320.0, 324.0)
+    };
+    let mut c = Core::new(FakeEngine::default(), window);
+    at_ratio(&mut c, ratio);
+    c.set_snap_to_window_margin(px(0.0));
+    let direction = if across { "row" } else { "column" };
+    apply(
+        &mut c,
+        vec![style_op(ROOT_ID, &[("flexDirection", Str(direction))])],
+    );
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[(along, Number(before + 4.0))],
+    );
+    add(
+        &mut c,
+        6,
+        Tag::View,
+        ROOT_ID,
+        &[("width", Number(40.0)), ("height", Number(40.0))],
+    );
+    add(&mut c, 10, Tag::Overlay, 6, &[]);
+    let content = if across {
+        [("width", Number(extent)), ("height", Number(40.0))]
+    } else {
+        [("width", Number(40.0)), ("height", Number(extent))]
+    };
+    add(&mut c, 12, Tag::View, 10, &content);
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(10, OverlayProp::Anchor(OverlayAnchor::Node(6))),
+            overlay_prop(10, OverlayProp::Placement(placement)),
+            overlay_prop(10, OverlayProp::Offset(px(4.0))),
+            Op::Listen {
+                id: 10,
+                event: EventKind::Position,
+                enabled: true,
+            },
+        ],
+    );
+    let mut sides = Vec::new();
+    while sides.len() < 8 {
+        c.commit();
+        let events = js_events(&mut c);
+        let Some((side, room)) = told_room(&events, 10) else {
+            break;
+        };
+        sides.push(side);
+        let room = if across { room.width } else { room.height };
+        apply(&mut c, vec![style_op(10, &[(max, Number(room.0))])]);
+    }
+    sides
+}
+
+/// An overlay as long as its room, give or take a part of a pixel, is not on one
+/// side by its frame and on the other by what it would take without its app's max
+/// size: it stays where it opened.
+#[test]
+fn an_overlay_as_long_as_its_room_stays_on_the_side_it_opens_on() {
+    use crate::overlay::Placement;
+
+    for placement in [
+        Placement::Bottom,
+        Placement::Top,
+        Placement::Right,
+        Placement::Left,
+    ] {
+        for ratio in [1.0, 1.5, 2.0, 2.625, 3.0] {
+            for tenths in 1252..=1276 {
+                let extent = tenths as f32 / 10.0;
+                let sides = sides_held_to_the_room(placement, extent, ratio);
+                assert!(
+                    sides.len() < 3 && sides.iter().all(|side| *side == sides[0]),
+                    "{placement:?}, {extent} long in 126 points, {ratio} pixels each: {sides:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn closing_anchored_overlay_keeps_its_side_while_resizing_until_reopened() {
     use StyleValue::Number;
