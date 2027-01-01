@@ -1624,10 +1624,56 @@ fn only_the_updater_restarts_without_the_application_capability() {
         windows
     )
 ))]
+fn run_isolated_at_exit_test(env: &str, test_path: &str) -> bool {
+    if std::env::var_os(env).is_some() {
+        return false;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(&exe)
+        .args(["--exact", test_path, "--nocapture"])
+        .env(env, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{test_path}: stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
+}
+
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
 #[test]
 fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
+    if run_isolated_at_exit_test(
+        "NSH_TEST_UPDATER_PROMPT_APPROVALS",
+        "core::tests::rust_windows::updater_prompt_relaunch_respects_quit_request_listeners_and_approvals",
+    ) {
+        return;
+    }
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use crate::element::desktop::{
         asks_quit_on_request, on_quit_request, quit, relaunch_for_updater_prompt,
+    };
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let work = || {
+        let ran = ran.clone();
+        Box::new(move || {
+            ran.fetch_add(1, Ordering::SeqCst);
+        }) as Box<dyn FnOnce() + Send>
     };
 
     let mut c = core();
@@ -1638,18 +1684,22 @@ fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
     c.mount_root(&Root::of::<Empty>());
     let _ = c.commit();
 
-    // Without a `quitRequest` listener, `relaunch_for_updater_prompt` restarts directly.
+    // Without a `quitRequest` listener, `relaunch_for_updater_prompt` arms
+    // `AT_EXIT` and restarts directly.
     {
         let _entered = c.components.runtime.enter();
         assert!(!asks_quit_on_request());
-        relaunch_for_updater_prompt();
+        relaunch_for_updater_prompt(work());
     }
     let direct = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
     assert_eq!(direct, [DesktopCommand::Restart]);
+    crate::restart::run_at_exit();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
 
     // With a `quitRequest` listener that defers quitting: `quitRequest` is
-    // emitted, neither Quit nor Restart is sent yet, and approving later via
-    // `quit()` converts to `Restart`.
+    // emitted, neither Quit nor Restart is sent yet, `AT_EXIT` is not armed
+    // early, and approving later via `quit()` arms `AT_EXIT` and converts to
+    // `Restart`.
     let heard = Rc::new(Cell::new(0usize));
     let approve_sync = Rc::new(Cell::new(false));
     let owner = {
@@ -1671,19 +1721,26 @@ fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
 
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt();
+        relaunch_for_updater_prompt(work());
     }
     let deferred = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
     assert_eq!(heard.get(), 1);
     assert_eq!(deferred, [], "deferred listener keeps the app running");
+    assert!(c.updater_relaunch_pending.is_some());
+    // Not armed in global AT_EXIT yet.
+    crate::restart::run_at_exit();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
 
-    // App approves on a later commit by calling `quit()`: relaunches.
+    // App approves on a later commit by calling `quit()`: arms AT_EXIT and relaunches.
     {
         let _entered = c.components.runtime.enter();
         quit();
     }
     let approved = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
     assert_eq!(approved, [DesktopCommand::Restart]);
+    assert!(c.updater_relaunch_pending.is_none());
+    crate::restart::run_at_exit();
+    assert_eq!(ran.load(Ordering::SeqCst), 2);
 
     // Approval consumes the pending relaunch: a subsequent plain `quit()` only quits.
     {
@@ -1693,21 +1750,23 @@ fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
     let plain = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
     assert_eq!(plain, [DesktopCommand::Quit]);
 
-    // Synchronous approval inside the `quitRequest` listener also relaunches in the same commit.
+    // Synchronous approval inside the `quitRequest` listener also arms AT_EXIT and relaunches in the same commit.
     approve_sync.set(true);
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt();
+        relaunch_for_updater_prompt(work());
     }
     let sync_approved = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
     assert_eq!(heard.get(), 2);
     assert_eq!(sync_approved, [DesktopCommand::Restart]);
+    crate::restart::run_at_exit();
+    assert_eq!(ran.load(Ordering::SeqCst), 3);
 
-    // A listener that unsubscribes itself and approves in the same commit still relaunches.
+    // A listener that unsubscribes itself and approves in the same commit still arms AT_EXIT and relaunches.
     approve_sync.set(false);
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt();
+        relaunch_for_updater_prompt(work());
     }
     let _ = c.commit();
     assert_eq!(heard.get(), 3);
@@ -1725,6 +1784,8 @@ fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
         !unsub_and_approve.contains(&DesktopCommand::Quit),
         "{unsub_and_approve:?}"
     );
+    crate::restart::run_at_exit();
+    assert_eq!(ran.load(Ordering::SeqCst), 4);
 }
 
 #[cfg(all(
@@ -1776,7 +1837,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
     // without restarting (even synchronously).
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt();
+        relaunch_for_updater_prompt(Box::new(|| {}));
     }
     assert_eq!(c.commit().map(|b| app_commands(&b)).unwrap_or_default(), []);
     approve_sync.set(true);
@@ -1791,12 +1852,13 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
         [DesktopCommand::Quit],
         "Cmd+Q / logout while waiting must quit without restarting"
     );
+    assert!(c.updater_relaunch_pending.is_none());
 
     // 2. `cancelQuitRequest()` clears pending relaunch.
     approve_sync.set(false);
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt();
+        relaunch_for_updater_prompt(Box::new(|| {}));
     }
     let _ = c.commit();
     {
@@ -1804,6 +1866,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
         cancel_quit_request();
     }
     let _ = c.commit();
+    assert!(c.updater_relaunch_pending.is_none());
     {
         let _entered = c.components.runtime.enter();
         quit();
@@ -1816,7 +1879,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
     // 3. `setQuitRequestOptions(...)` clears pending relaunch.
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt();
+        relaunch_for_updater_prompt(Box::new(|| {}));
     }
     let _ = c.commit();
     {
@@ -1824,6 +1887,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
         set_quit_request_options(QuitRequestOptions::default().system(true));
     }
     let _ = c.commit();
+    assert!(c.updater_relaunch_pending.is_none());
     {
         let _entered = c.components.runtime.enter();
         quit();
@@ -1837,7 +1901,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
     // Install on Quit) clears pending relaunch.
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt();
+        relaunch_for_updater_prompt(Box::new(|| {}));
     }
     let _ = c.commit();
     {
@@ -1845,6 +1909,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
         cancel_updater_relaunch();
     }
     let _ = c.commit();
+    assert!(c.updater_relaunch_pending.is_none());
     {
         let _entered = c.components.runtime.enter();
         quit();
@@ -1863,7 +1928,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
     let _ = c.commit();
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt();
+        relaunch_for_updater_prompt(Box::new(|| {}));
     }
     let _ = c.commit();
     {
@@ -1879,12 +1944,13 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
         !last_window.contains(&DesktopCommand::Restart),
         "closing the last window must not restart: {last_window:?}"
     );
+    assert!(c.updater_relaunch_pending.is_none());
 
     // 6. Removing the last `quitRequest` listener without approving in that
     // commit clears pending relaunch.
     {
         let _entered = c.components.runtime.enter();
-        relaunch_for_updater_prompt();
+        relaunch_for_updater_prompt(Box::new(|| {}));
     }
     let _ = c.commit();
     {
@@ -1892,6 +1958,7 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
         owner.dispose();
     }
     let _ = c.commit();
+    assert!(c.updater_relaunch_pending.is_none());
     {
         let _entered = c.components.runtime.enter();
         quit();
@@ -1912,6 +1979,17 @@ fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close
 ))]
 #[test]
 fn updater_prompt_relaunch_without_application_capability_restarts_directly() {
+    if run_isolated_at_exit_test(
+        "NSH_TEST_UPDATER_PROMPT_NO_APP_CAP",
+        "core::tests::rust_windows::updater_prompt_relaunch_without_application_capability_restarts_directly",
+    ) {
+        return;
+    }
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use crate::element::desktop::{
         asks_quit_on_request, on_quit_request, relaunch_for_updater_prompt,
     };
@@ -1925,6 +2003,7 @@ fn updater_prompt_relaunch_without_application_capability_restarts_directly() {
     let _ = c.commit();
 
     let heard = Rc::new(Cell::new(0usize));
+    let ran = Arc::new(AtomicUsize::new(0));
     let _owner = {
         let _entered = c.components.runtime.enter();
         let heard = heard.clone();
@@ -1935,12 +2014,17 @@ fn updater_prompt_relaunch_without_application_capability_restarts_directly() {
             !asks_quit_on_request(),
             "without `application` capability, quitRequest is inactive"
         );
-        relaunch_for_updater_prompt();
+        let ran = ran.clone();
+        relaunch_for_updater_prompt(Box::new(move || {
+            ran.fetch_add(1, Ordering::SeqCst);
+        }));
         owner
     };
     let batch = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
     assert_eq!(heard.get(), 0);
     assert_eq!(batch, [DesktopCommand::Restart]);
+    crate::restart::run_at_exit();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
 }
 
 /// Rust sets the mode as TSX does (`set_quit_mode`), and the last

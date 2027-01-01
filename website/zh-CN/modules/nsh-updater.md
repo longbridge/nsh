@@ -45,7 +45,7 @@ interface UpdatePromptOptions {
 
 这个菜单项随时可用。另一个检查还在进行时（例如网络慢时的启动检查），提示会等它结束再检查；期间重复点击只给出一次结果，多余的调用立即 resolve。更新正在下载或安装时，提示窗口会回到最前，没有窗口时用提示框说明更新正在进行。已打开的提示始终安装它显示的版本，即使之后的检查又找到了更新的版本。
 
-桌面上，如果应用监听了 [`Application.on("quitRequest")`](./nsh-desktop.md#退出)（Rust：`on_quit_request`），点击「Install and Relaunch」会先像 [`installOnQuit`](#installonquit) 一样在退出时再替换应用（不会提前改动磁盘上已安装的文件），并发出 `quitRequest` 让应用先保存或询问用户。应用调用 `Application.quit()` 同意后，应用会在退出时完成替换并重新启动到新版本；如果 listener 取消或未答复，应用继续运行，更新提示窗口也保持可用。等待期间如果收到单独的退出请求（Cmd+Q、Ctrl+Q、「退出」菜单项）或系统注销，应用会直接退出而不会重启。没有监听 `quitRequest` 时，「Install and Relaunch」保持直接替换并重启。
+桌面上，如果应用监听了 [`Application.on("quitRequest")`](./nsh-desktop.md#退出)（Rust：`on_quit_request`），点击「Install and Relaunch」会先在旁侧暂存更新（不会提前改动磁盘上已安装的文件，也不会覆盖之前通过 [`installOnQuit`](#installonquit) 登记的更新），并发出 `quitRequest` 让应用先保存或询问用户。应用调用 `Application.quit()` 同意后，应用会在退出时完成替换（与 `installOnQuit` 一致）并重新启动到新版本；如果 listener 取消或未答复，应用继续运行、磁盘上的应用保持不变，更新提示窗口也保持可用。等待期间如果收到单独的退出请求（Cmd+Q、Ctrl+Q、「退出」菜单项）或系统注销，会取消待重启的更新并直接退出而不会重启。没有监听 `quitRequest` 时，「Install and Relaunch」保持直接替换并重启。
 
 ```tsx
 promptForUpdate({ quiet: true }); // 启动时

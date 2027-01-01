@@ -3019,12 +3019,12 @@ mod native {
         target_os = "macos",
         windows
     ))]
-    fn register_exit_install(
+    fn exit_install_work(
         staged: nsh_updater::install::Staged,
         version: String,
         archive: PathBuf,
-    ) {
-        crate::restart::set_at_exit(Some(Box::new(move || {
+    ) -> Box<dyn FnOnce() + Send> {
+        Box::new(move || {
             // A restart after the swap starts the app at the path the
             // user knows, as `install` has it.
             crate::restart::remember_program();
@@ -3037,7 +3037,20 @@ mod native {
                 }
                 Err(e) => log::error!("cannot install version {version} as the app quits: {e}"),
             }
-        })));
+        })
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    fn register_exit_install(
+        staged: nsh_updater::install::Staged,
+        version: String,
+        archive: PathBuf,
+    ) {
+        crate::restart::set_at_exit(Some(exit_install_work(staged, version, archive)));
     }
 
     #[cfg(any(
@@ -3142,12 +3155,18 @@ mod native {
         Err(unavailable())
     }
 
+    /// Unpacks and verifies the downloaded update into a staged copy and builds
+    /// its exit-time swap closure without touching the process's global exit
+    /// hook.
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         windows
     ))]
-    async fn stage_for_quit(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError> {
+    async fn stage_for_quit(
+        sys: System,
+        update: Option<Rc<Pending>>,
+    ) -> Result<Box<dyn FnOnce() + Send>, JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
         if let Some(dir) = updates_dir(&sys, update.as_ref()) {
@@ -3155,16 +3174,15 @@ mod native {
         }
         let (pending, archive) = downloaded_app(&sys, update)?;
         let installation = pending.installation.clone();
-        // Keep any previously staged exit hook intact until the new stage
-        // succeeds; set_at_exit below replaces and drops the superseded Staged.
+        // Keep any previously staged exit hook intact until the caller
+        // explicitly arms the returned closure.
         let staged = blocking({
             let archive = archive.clone();
             move || stage(&installation, &archive)
         })
         .await?;
         let version = pending.available.version.clone();
-        register_exit_install(staged, version, archive.path);
-        Ok(())
+        Ok(exit_install_work(staged, version, archive.path))
     }
 
     #[cfg(any(
@@ -3176,10 +3194,12 @@ mod native {
         sys: System,
         update: Option<Rc<Pending>>,
     ) -> Result<(), JsError> {
-        stage_for_quit(sys, update).await?;
-        // Switching to install-on-quit cancels any pending prompt relaunch so
-        // the next quit swaps without restarting.
+        // Switching to install-on-quit cancels any pending prompt relaunch
+        // immediately (before staging awaits or can fail) without disturbing
+        // any previously armed `installOnQuit` exit hook.
         crate::element::desktop::cancel_updater_relaunch();
+        let at_exit = stage_for_quit(sys, update).await?;
+        crate::restart::set_at_exit(Some(at_exit));
         Ok(())
     }
 
@@ -3194,8 +3214,8 @@ mod native {
 
     /// `promptForUpdate()`'s Install and Relaunch action: keeps the direct
     /// [`install`] path when no `quitRequest` listener is active, and
-    /// otherwise stages the update to swap at exit without mutating installed
-    /// files early before asking the app via `quitRequest`.
+    /// otherwise stages the update without mutating installed files or any
+    /// prior `installOnQuit()` hook before asking the app via `quitRequest`.
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
@@ -3208,11 +3228,15 @@ mod native {
         if !crate::element::desktop::asks_quit_on_request() {
             return install(sys, Some(update)).await;
         }
-        stage_for_quit(sys, Some(update)).await?;
+        // Clear any earlier unapproved prompt relaunch before staging so its
+        // scratch directory is released and a failed retry cannot leave it armed.
+        crate::element::desktop::cancel_updater_relaunch();
+        let at_exit = stage_for_quit(sys, Some(update)).await?;
         if !crate::element::desktop::asks_quit_on_request() {
+            crate::restart::set_at_exit(Some(at_exit));
             return restart_app().await;
         }
-        crate::element::desktop::relaunch_for_updater_prompt();
+        crate::element::desktop::relaunch_for_updater_prompt(at_exit);
         Ok(())
     }
 
@@ -3629,6 +3653,8 @@ mod native {
                     "listener_cmd_q_while_waiting",
                     "listener_unanswered_retry_and_install_on_quit",
                     "listener_prompt_close_cancels_relaunch",
+                    "listener_cancel_preserves_prior_install_on_quit",
+                    "listener_failed_install_on_quit_still_cancels_relaunch",
                     "imperative_install_bypasses_quit_request",
                 ] {
                     let out = std::process::Command::new(&exe)
@@ -3680,20 +3706,41 @@ mod native {
                 &archive_v2,
                 &[(&format!("app/{exe_name}"), b"2.0.0", 0o100755)],
             );
+            let archive_v3 = dir.0.join("v3.zip");
+            write_stored_zip(
+                &archive_v3,
+                &[(&format!("app/{exe_name}"), b"3.0.0", 0o100755)],
+            );
 
             let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
-            let mut available = Available::default();
-            available.version = "2.0.0".to_owned();
-            let pending = Rc::new(Pending {
-                host: Arc::new(Channels(Default::default())),
-                available,
-                dir: dir.0.clone(),
-                archive: RefCell::new(Some(named(archive_v2.clone()))),
-                installation,
-            });
+            let make_pending = |version: &str, archive: Archive| {
+                let mut available = Available::default();
+                available.version = version.to_owned();
+                Rc::new(Pending {
+                    host: Arc::new(Channels(Default::default())),
+                    available,
+                    dir: dir.0.clone(),
+                    archive: RefCell::new(Some(archive)),
+                    installation: installation.clone(),
+                })
+            };
+            let pending = make_pending("2.0.0", named(archive_v2.clone()));
+            let pending_v3 = make_pending("3.0.0", named(archive_v3.clone()));
             let sys = System::default();
             *sys.locals.get::<Found>().0.borrow_mut() = Some(pending.clone());
-            let prompt = UpdatePrompt::for_test(sys.clone(), "2.0.0".into(), pending);
+            let prompt = UpdatePrompt::for_test(
+                sys.clone(),
+                if case == "listener_cancel_preserves_prior_install_on_quit" {
+                    "3.0.0".into()
+                } else {
+                    "2.0.0".into()
+                },
+                if case == "listener_cancel_preserves_prior_install_on_quit" {
+                    pending_v3
+                } else {
+                    pending
+                },
+            );
 
             type Trigger = Rc<dyn Fn()>;
 
@@ -3707,6 +3754,7 @@ mod native {
                 trigger: RefCell<Option<Trigger>>,
                 trigger_on_quit: RefCell<Option<Trigger>>,
                 trigger_cancel_relaunch: RefCell<Option<Trigger>>,
+                trigger_cancel_quit_request: RefCell<Option<Trigger>>,
                 trigger_imperative: RefCell<Option<Trigger>>,
                 trigger_app_quit: RefCell<Option<Trigger>>,
             }
@@ -3780,6 +3828,10 @@ mod native {
                                     owner.run(|| prompt.cancel_relaunch());
                                 }));
                         }
+                        *state.trigger_cancel_quit_request.borrow_mut() =
+                            Some(Rc::new(move || {
+                                owner.run(crate::element::desktop::cancel_quit_request);
+                            }));
                         {
                             let sys = sys.clone();
                             let done = state.done.clone();
@@ -3944,10 +3996,10 @@ mod native {
                         "Cmd+Q while waiting must quit WITHOUT restarting"
                     );
 
-                    // Staged swap still completes cleanly at exit (as installOnQuit does),
-                    // while no Restart command was emitted.
+                    // Unapproved prompt relaunch was dropped without arming
+                    // AT_EXIT: disk remains untouched on exit.
                     crate::restart::run_at_exit();
-                    assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
                 }
                 "listener_unanswered_retry_and_install_on_quit" => {
                     // First click: unanswered listener -> app keeps running, disk untouched.
@@ -3991,10 +4043,73 @@ mod native {
                     call(&mut core, |s| s.trigger_cancel_relaunch.borrow().clone());
                     let _ = core.commit();
 
-                    // A later app `quit()` quits cleanly WITHOUT restarting.
+                    // A later app `quit()` quits cleanly WITHOUT restarting
+                    // and WITHOUT installing the cancelled update at exit.
                     call(&mut core, |s| s.trigger_app_quit.borrow().clone());
                     let cmds = root_commands(core.commit());
                     assert_eq!(cmds, [DesktopCommand::Quit]);
+                    crate::restart::run_at_exit();
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+                }
+                "listener_cancel_preserves_prior_install_on_quit" => {
+                    // Prior `installOnQuit()` staged version 2.0.0 in AT_EXIT.
+                    let prior_rt = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap();
+                    let prior_sys = STATE.with(|slot| slot.borrow().as_ref().unwrap().2.clone());
+                    prior_rt.block_on(install_on_quit(prior_sys, None)).unwrap();
+
+                    // Prompt offers version 3.0.0 and asks via `quitRequest`.
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 1);
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+
+                    // App cancels via `cancelQuitRequest()`.
+                    call(&mut core, |s| {
+                        s.trigger_cancel_quit_request.borrow().clone()
+                    });
+                    let _ = core.commit();
+
+                    // A later quit does not restart, and exit still installs
+                    // the preserved prior `installOnQuit()` version 2.0.0.
+                    call(&mut core, |s| s.trigger_app_quit.borrow().clone());
+                    let cmds = root_commands(core.commit());
+                    assert_eq!(cmds, [DesktopCommand::Quit]);
+                    crate::restart::run_at_exit();
+                    assert_eq!(
+                        std::fs::read(&exe).unwrap(),
+                        b"2.0.0",
+                        "cancelling promptForUpdate must preserve prior installOnQuit hook"
+                    );
+                }
+                "listener_failed_install_on_quit_still_cancels_relaunch" => {
+                    // Arm pending relaunch for version 2.0.0.
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 1);
+                    assert!(cmds.is_empty(), "{cmds:?}");
+
+                    // Corrupt the archive so switching to Install on Quit fails.
+                    std::fs::write(&archive_v2, b"corrupted").unwrap();
+                    call(&mut core, |s| s.trigger_on_quit.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert!(
+                        matches!(done.borrow_mut().take(), Some(Err(_))),
+                        "corrupted archive must fail install_on_quit"
+                    );
+                    assert!(cmds.is_empty(), "{cmds:?}");
+
+                    // Even though install_on_quit failed, the old pending
+                    // relaunch was already cleared before staging.
+                    call(&mut core, |s| s.trigger_app_quit.borrow().clone());
+                    let cmds = root_commands(core.commit());
+                    assert_eq!(cmds, [DesktopCommand::Quit]);
+                    crate::restart::run_at_exit();
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
                 }
                 "imperative_install_bypasses_quit_request" => {
                     // Imperative `installAndRestart()` stays out of scope of #9309:

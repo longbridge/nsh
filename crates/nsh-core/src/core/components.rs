@@ -10269,6 +10269,43 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(op);
     }
 
+    /// If a `promptForUpdate()` relaunch is pending and permitted, moves its
+    /// staged swap work into the process exit hook and returns `true` so the
+    /// approving `DesktopCommand::Quit` becomes `DesktopCommand::Restart`.
+    pub(super) fn arm_updater_relaunch_at_exit(&mut self) -> bool {
+        if !self.access.allows_application() {
+            return false;
+        }
+        let Some(at_exit) = self.updater_relaunch_pending.take() else {
+            return false;
+        };
+        #[cfg(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        ))]
+        crate::restart::set_at_exit(Some(at_exit));
+        #[cfg(not(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        )))]
+        drop(at_exit);
+        true
+    }
+
+    /// Drops any pending `promptForUpdate()` relaunch and its unapproved
+    /// staged copy without disturbing an existing `installOnQuit()` exit hook.
+    pub(super) fn clear_updater_relaunch(&mut self) {
+        self.updater_relaunch_pending = None;
+    }
+
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Command(id, command) => {
@@ -10286,7 +10323,7 @@ impl<M: TextEngine> Core<M> {
                 )
             ))]
             Action::UpdaterRestart => {
-                self.updater_relaunch_pending = false;
+                self.clear_updater_relaunch();
                 // Only where the check would take it.
                 self.updater_restart = !self.access.allows_application();
                 let _ = self.apply_op(Op::Command {
@@ -10302,14 +10339,15 @@ impl<M: TextEngine> Core<M> {
                     windows
                 )
             ))]
-            Action::UpdaterPromptRelaunch => {
+            Action::UpdaterPromptRelaunch(at_exit) => {
                 if self.access.allows_application()
                     && !self.components.executor.quit_requests.borrow().is_empty()
                 {
-                    self.updater_relaunch_pending = true;
+                    self.updater_relaunch_pending = Some(at_exit);
                     self.quit_requested();
                 } else {
-                    self.updater_relaunch_pending = false;
+                    self.clear_updater_relaunch();
+                    crate::restart::set_at_exit(Some(at_exit));
                     self.updater_restart = !self.access.allows_application();
                     let _ = self.apply_op(Op::Command {
                         id: crate::ROOT_ID,
@@ -10328,7 +10366,7 @@ impl<M: TextEngine> Core<M> {
                 )
             ))]
             Action::CancelUpdaterRelaunch => {
-                self.updater_relaunch_pending = false;
+                self.clear_updater_relaunch();
             }
             Action::Listen {
                 id,
@@ -11443,7 +11481,7 @@ impl<M: TextEngine> Core<M> {
                         // runtime listens itself, nshs's) it goes on to the
                         // app.
                         crate::desktop::WindowEvent::QuitRequest if id == crate::ROOT_ID => {
-                            self.updater_relaunch_pending = false;
+                            self.clear_updater_relaunch();
                             if !self.components.executor.quit_requests.borrow().is_empty() {
                                 self.quit_requested();
                                 return true;

@@ -87,7 +87,8 @@ pub(crate) enum Action {
     UpdaterRestart,
     /// `promptForUpdate()` staged an update and asks the app to quit and
     /// relaunch through its `quitRequest` listeners when any are active and
-    /// permitted, else restarts directly as [`Action::UpdaterRestart`].
+    /// permitted, else arms the exit swap and restarts directly as
+    /// [`Action::UpdaterRestart`].
     #[cfg(all(
         feature = "updater",
         any(
@@ -96,7 +97,7 @@ pub(crate) enum Action {
             windows
         )
     ))]
-    UpdaterPromptRelaunch,
+    UpdaterPromptRelaunch(Box<dyn FnOnce() + Send>),
     /// Cancels a pending relaunch requested by `promptForUpdate()`, so a later
     /// `Application.quit()` quits without restarting.
     #[cfg(all(

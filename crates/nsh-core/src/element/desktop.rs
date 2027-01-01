@@ -1520,7 +1520,8 @@ pub(crate) fn asks_quit_on_request() -> bool {
 }
 
 /// Asks the app to quit and relaunch for `promptForUpdate()` through its
-/// `quitRequest` listeners (or restarts directly if none remain).
+/// `quitRequest` listeners, holding `at_exit` until the app approves (or
+/// arming `at_exit` and restarting directly if no listener remains).
 #[cfg(all(
     feature = "updater",
     any(
@@ -1529,8 +1530,8 @@ pub(crate) fn asks_quit_on_request() -> bool {
         windows
     )
 ))]
-pub(crate) fn relaunch_for_updater_prompt() {
-    super::ambient::act_if_running(super::task::Action::UpdaterPromptRelaunch);
+pub(crate) fn relaunch_for_updater_prompt(at_exit: Box<dyn FnOnce() + Send>) {
+    super::ambient::act_if_running(super::task::Action::UpdaterPromptRelaunch(at_exit));
 }
 
 /// Cancels any pending relaunch requested by `promptForUpdate()`.

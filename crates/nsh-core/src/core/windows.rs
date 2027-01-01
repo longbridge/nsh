@@ -291,7 +291,7 @@ impl<M: TextEngine> Core<M> {
                 self.default_quit_mode
             });
             if mode.quits(self.components.environment.os) {
-                self.updater_relaunch_pending = false;
+                self.clear_updater_relaunch();
                 self.commands.push((
                     ROOT_ID,
                     Command::Desktop(Box::new(crate::desktop::DesktopCommand::Quit)),

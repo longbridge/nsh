@@ -610,10 +610,8 @@ impl<M: TextEngine> Core<M> {
                 {
                     match **desktop {
                         crate::desktop::DesktopCommand::Quit
-                            if self.updater_relaunch_pending
-                                && self.access.allows_application() =>
+                            if self.arm_updater_relaunch_at_exit() =>
                         {
-                            self.updater_relaunch_pending = false;
                             **desktop = crate::desktop::DesktopCommand::Restart;
                         }
                         crate::desktop::DesktopCommand::CancelQuitRequest
@@ -622,7 +620,7 @@ impl<M: TextEngine> Core<M> {
                         | crate::desktop::DesktopCommand::PerformMenuRole(
                             crate::desktop::MenuRole::Quit,
                         ) => {
-                            self.updater_relaunch_pending = false;
+                            self.clear_updater_relaunch();
                         }
                         _ => {}
                     }

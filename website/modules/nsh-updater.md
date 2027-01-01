@@ -65,12 +65,13 @@ update downloads or installs, the prompt's window comes back to the front, or an
 progress. An open prompt installs the version it shows, even if a later check finds a newer one.
 
 On the desktop, if the app listens to [`Application.on("quitRequest")`](./nsh-desktop.md#quitting) (Rust:
-`on_quit_request`), choosing "Install and Relaunch" stages the update to swap as the app exits (as
-[`installOnQuit`](#installonquit) does, without replacing the installed app on disk early) and emits `quitRequest` so
-the app can save or ask first. When the app approves by calling `Application.quit()`, the app swaps the update on exit
-and relaunches into the new version; if the listener cancels or does not answer, the app keeps running and the prompt
-stays usable. A separate Quit request (Cmd+Q, Ctrl+Q, the Quit item) or OS logout while waiting quits without
-restarting. Without a `quitRequest` listener, "Install and Relaunch" replaces and restarts the app directly.
+`on_quit_request`), choosing "Install and Relaunch" stages the update without replacing the installed app on disk or
+any prior [`installOnQuit`](#installonquit) update and emits `quitRequest` so the app can save or ask first. When the
+app approves by calling `Application.quit()`, the app swaps the staged update on exit (as `installOnQuit` does) and
+relaunches into the new version; if the listener cancels or does not answer, the app keeps running, the installed app
+stays untouched, and the prompt stays usable. A separate Quit request (Cmd+Q, Ctrl+Q, the Quit item) or OS logout while
+waiting cancels the pending relaunch and quits without restarting. Without a `quitRequest` listener, "Install and
+Relaunch" replaces and restarts the app directly.
 
 ```tsx
 promptForUpdate({ quiet: true }); // at startup

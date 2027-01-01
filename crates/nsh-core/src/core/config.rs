@@ -59,7 +59,7 @@ impl<M: TextEngine> Core<M> {
             quit_mode: None,
             default_quit_mode: crate::desktop::QuitMode::Explicit,
             updater_restart: false,
-            updater_relaunch_pending: false,
+            updater_relaunch_pending: None,
             main_window_options: None,
             launch_defaults_applied: false,
             launch_window: None,
@@ -529,7 +529,7 @@ impl<M: TextEngine> Core<M> {
         self.components.runtime.set_access(access.clone());
         self.access = access;
         if !self.access.allows_application() {
-            self.updater_relaunch_pending = false;
+            self.clear_updater_relaunch();
         }
         self.canvas_images.clear();
     }

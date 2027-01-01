@@ -3027,9 +3027,11 @@ pub struct Core<M: TextEngine> {
     /// `application` capability; the app's own restarts need it.
     updater_restart: bool,
     /// `promptForUpdate()` staged an update and emitted `quitRequest` to the
-    /// app: the next `DesktopCommand::Quit` from the app approves quitting to
-    /// relaunch (`DesktopCommand::Restart`) instead of only quitting.
-    updater_relaunch_pending: bool,
+    /// app: the exit swap work stays held here (without overwriting any prior
+    /// `installOnQuit()` exit hook) until the app approves via
+    /// `DesktopCommand::Quit`, which arms it at exit and turns the quit into
+    /// `DesktopCommand::Restart`. Clearing it drops the staged copy cleanly.
+    updater_relaunch_pending: Option<Box<dyn FnOnce() + Send>>,
     /// nsh.json's `"window"` launch defaults ([`Core::set_main_window`]):
     /// the first app window inherits them, since the host has no visible
     /// window of its own.

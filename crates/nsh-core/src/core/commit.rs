@@ -146,7 +146,7 @@ impl<M: TextEngine> Core<M> {
         // commit, clear any pending updater relaunch so a later `quit()` does
         // not unexpectedly restart the app.
         if !self.components.asks_quit {
-            self.updater_relaunch_pending = false;
+            self.clear_updater_relaunch();
         }
         // Commands too can make culled views after layout.
         self.flush_overflow();
