@@ -36,7 +36,7 @@ nsh run --nshs
 |---|---|
 | `nsh run`、`nsh dev` | 在 nshs 上运行应用。 |
 | `nsh test` | 在 nshs 上运行测试文件和它们打开的应用。 |
-| `nsh package` | 打包时使用以 nshs 代替 QuickJS 的 runner。需要 NSH 源码目录来构建这个 runner。 |
+| `nsh package` | 打包时使用以 nshs 代替 QuickJS 的 runner。自带 Rust crate 的应用要用 nightly（`nsh upgrade nightly`），其他应用需要 NSH 源码目录来构建这个 runner。 |
 | `nsh publish` | 为用 `--nshs` 打包的应用发布更新或扩展。 |
 | `nsh build` | 先用 nshs 检查应用的类型，产物仍是 JavaScript bundle。 |
 
@@ -45,6 +45,7 @@ nsh run --nshs
 | 平台 | 应用的运行方式 |
 |---|---|
 | macOS、Windows、Linux、Android、终端 | 运行时编译成原生代码。Windows 尚未测试。 |
+| 32 位 ARM 的 Android（`armeabi-v7a`） | 不支持：`nsh run --nshs` 会拒绝这类设备，`nsh package --nshs` 默认只为 `arm64-v8a` 构建。使用 QuickJS 的应用可以在上面运行。 |
 | iOS | 解释执行：iOS 不允许应用生成原生代码。 |
 | Web | nshs 只检查类型，应用由浏览器的引擎运行。 |
 

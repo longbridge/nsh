@@ -20,7 +20,10 @@
 //! and the panel the key window while the keyboard is in the window's
 //! group, as a popover's window is; the window stays the main window and
 //! looks active (the panel shares its parent's key state,
-//! `_sharesParentKeyState`, as a popover's window does).
+//! `_sharesParentKeyState`, as a popover's window does). An overlay that
+//! opens takes no focus, and its panel looks active all the same while its
+//! window is the key or the main one (`_hasActiveAppearance`), so its glass
+//! is the active one.
 //! [`make_first_responder`] moves the focus within a window and its panels,
 //! [`focus_enters`] does as AppKit focuses a pressed input, and
 //! [`focus_window`] tells which of them holds it. The host hands the
@@ -122,6 +125,8 @@ struct Popup {
     /// Whether its panel holds its window's keyboard focus
     /// ([`make_first_responder`]).
     focused: Cell<bool>,
+    /// A view took focus while another window had the keyboard.
+    waiting_for_key: Cell<bool>,
     /// When its overlay last heard of a press beyond its root view, and of
     /// the keyboard going elsewhere, in seconds since the system started
     /// ([`press_beyond`], [`key_resigned`]).
@@ -177,6 +182,11 @@ pub(crate) fn sync(surface: &Surface) {
             && shows_beyond(&popup.view);
         if keep {
             place(&popup);
+            if popup.waiting_for_key.get() && popup.owner.isKeyWindow() && popup.panel.isVisible() {
+                // Making the panel key reports both windows again.
+                popup.waiting_for_key.set(false);
+                popup.panel.makeKeyWindow();
+            }
             if NSEvent::pressedMouseButtons() == 0 {
                 sync_pointer(&popup, NSEvent::mouseLocation());
             }
@@ -369,6 +379,7 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         host,
         room: Cell::new([0.0; 4]),
         focused: Cell::new(false),
+        waiting_for_key: Cell::new(false),
         pressed: Cell::new(0.0),
         left: Cell::new(0.0),
     });
@@ -416,7 +427,9 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         unsafe {
             owner.addChildWindow_ordered(&popup.panel, NSWindowOrderingMode::Above);
         }
-        popup.panel.orderFront(None);
+        if owner.isVisible() {
+            popup.panel.orderFront(None);
+        }
     }
     if let Some(responder) = focused {
         // A field moved to another window begins editing again there, with
@@ -907,15 +920,19 @@ pub(crate) fn panel_owns_key(window: &NSWindow) -> bool {
 /// The panel `panel` became the key window or stopped being it
 /// (`resigned`): its window's state (`focused`) follows.
 fn key_changed(panel: &NSWindow, resigned: bool) {
+    let is_key = panel.isKeyWindow();
     let found = OPEN.with_borrow(|o| {
-        o.iter()
-            .find(|p| is_panel(&p.panel, panel))
-            .map(|p| (p.surface, p.root_id, p.owner.clone()))
+        o.iter().find(|p| is_panel(&p.panel, panel)).map(|p| {
+            if is_key || resigned {
+                p.waiting_for_key.set(false);
+            }
+            (p.surface, p.root_id, p.owner.clone())
+        })
     });
     if let Some((key, root, owner)) = found
         && let Some(surface) = Surface::with_key(key)
     {
-        if !panel.isKeyWindow() {
+        if !is_key {
             crate::input::cancel_press_on_blur(&surface, root);
             // Not as the panel becomes the key window: pressed in an app
             // that is not active, it is told so before the window server
@@ -965,7 +982,16 @@ fn move_first_responder(window: &NSWindow, responder: Option<&NSResponder>) -> b
     if has_key && !into.isKeyWindow() {
         into.makeKeyWindow();
     }
-    into.makeFirstResponder(responder)
+    let moved = into.makeFirstResponder(responder);
+    if !has_key && moved && into != owner {
+        OPEN.with_borrow(|o| {
+            if let Some(p) = o.iter().find(|p| is_panel(&p.panel, &into)) {
+                p.waiting_for_key
+                    .set(responder.is_some() && p.focused.get() && !into.isKeyWindow());
+            }
+        });
+    }
+    moved
 }
 
 /// The keyboard focus of `owner` and its panels moves to `into`, one of
@@ -979,6 +1005,7 @@ fn move_focus(owner: &NSWindow, into: &NSWindow) {
     OPEN.with_borrow(|o| {
         for p in o.iter().filter(|p| &*p.owner == owner) {
             p.focused.set(is_panel(&p.panel, into));
+            p.waiting_for_key.set(false);
         }
     });
 }
@@ -990,6 +1017,10 @@ fn move_focus(owner: &NSWindow, into: &NSWindow) {
 pub(crate) fn focus_enters(window: &NSWindow) {
     if any_open() && !refocusing() {
         move_focus(&key_window(window.retain()), window);
+        // The key notification can reach the panel before this press.
+        if panel_is_key(window) {
+            window.makeKeyWindow();
+        }
     }
 }
 
@@ -1342,6 +1373,26 @@ define_class!(
         #[unsafe(method(_sharesParentKeyState))]
         fn shares_parent_key_state(&self) -> bool {
             true
+        }
+
+        /// Whether the panel draws as an active window's: also while the
+        /// window it belongs to is the key or the main window. Glass
+        /// (`NSGlassEffectView`) and materials that follow their window ask
+        /// their own window alone, and an overlay opens without taking the
+        /// keyboard, so a menu was flat grey until the pointer focused an
+        /// item of it. AppKit has the panel's views ask again as its window
+        /// becomes or stops being either, but not as another panel of the
+        /// window does, so that one's key state is no reason here. AppKit
+        /// asks this private method, also before it offers a key equivalent
+        /// to the menus of its own controls in the panel; nothing public
+        /// sets it.
+        #[unsafe(method(_hasActiveAppearance))]
+        fn has_active_appearance(&self) -> bool {
+            // SAFETY: NSWindow's own answer, a BOOL getter.
+            let own: bool = unsafe { msg_send![super(self), _hasActiveAppearance] };
+            own || self
+                .parentWindow()
+                .is_some_and(|window| window.isKeyWindow() || window.isMainWindow())
         }
 
         // While the panel is its own first responder, no view of the

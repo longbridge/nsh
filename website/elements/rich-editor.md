@@ -346,6 +346,7 @@ The first line stays bold when you import the Markdown again.
 
 RichEditor keeps blank lines within a paragraph when you export and reimport Markdown.
 For example, `**Plan&#10;&#10;Next**` stays one bold paragraph with a blank line between the words.
+To keep a soft break at the end of a paragraph, RichEditor writes a line feed as `&#10;` and a carriage return as `&#13;`.
 
 Bold, italic and strikethrough keep the punctuation you select. For example, if you make
 `(file)` bold in `open(file)now`, both parentheses stay bold when you export and reimport Markdown.
@@ -377,7 +378,7 @@ For example, `## &#32;# Plan&#9;` preserves the space before `# Plan` and the ta
 Multiline headings stay together when you export and reimport Markdown.
 RichEditor can underline level-one and level-two headings with `===` or `---` to keep hard breaks between lines.
 It uses `&#13;` and `&#10;` where a literal line ending would split the heading or trim spaces.
-A hard break at the end of a heading or anywhere in levels three to six reads back as a newline in the text.
+A hard break at the end of a paragraph or heading, or anywhere in levels three to six, reads back as a newline in the text.
 
 If a list item starts with a heading, quote, code block or nested list, that block stays inside the item
 when you export and reimport Markdown.

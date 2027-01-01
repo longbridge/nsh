@@ -27,6 +27,7 @@
     "weekdayFirst": true,
     "weekdaySep": ", ",
     "dateTimeSep": " ",
+    "dateTimeAt": " pukul ",
     "names": {
       "months": [
         "Januari",

@@ -50,6 +50,10 @@ pub(crate) struct Shared {
     /// Whether the app may answer an input's edit by writing the text the
     /// input had, which queues no op ([`Host::take_ops`] looks for it).
     pub(crate) watches_texts: Cell<bool>,
+    /// Whether a `Command::LayoutAnimation` was queued since the last
+    /// [`Host::take_ops`]; render-slot recycling falls back to fresh nodes
+    /// for that turn so frame animations never run across different items.
+    pub(crate) has_layout_animation: Cell<bool>,
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
@@ -1082,6 +1086,7 @@ impl Host {
             out.append(&mut ops);
         }
         drop(ops);
+        self.shared.has_layout_animation.set(false);
         let mut releases = self.shared.releases.borrow_mut();
         out.extend(releases.drain(..).map(|id| Op::Release { id }));
         drop(releases);
@@ -1951,8 +1956,8 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                 Some(button) => obj.set("pressedButton", button.name())?,
                 None => obj.set("pressedButton", Value::new_null(cx.clone()))?,
             }
-            // The button that changed here (`onMouseUp`'s), or `null` on a
-            // move.
+            // The button that changed here (`onMouseDown`'s, `onMouseUp`'s), or
+            // `null` on a move.
             match e.button {
                 Some(button) => obj.set("button", button.name())?,
                 None => obj.set("button", Value::new_null(cx.clone()))?,

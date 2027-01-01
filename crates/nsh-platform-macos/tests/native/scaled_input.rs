@@ -9,21 +9,28 @@
 //! pad and takes its presses.
 
 use std::{
-    cell::RefCell,
-    sync::atomic::{AtomicUsize, Ordering},
+    cell::{Cell, RefCell},
+    ptr::NonNull,
+    rc::Rc,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
+use block2::RcBlock;
 use nsh_base::input;
 use nsh_core::{geometry::px, prelude::*};
 use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags,
-        NSEventType, NSTextField, NSTextView, NSView, NSWindow, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
+        NSControlTextDidEndEditingNotification, NSEvent, NSEventModifierFlags, NSEventType,
+        NSTextField, NSTextInputClient, NSTextView, NSView, NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSPoint, NSRect, NSSize, NSString},
+    objc2_foundation::{
+        NSDate, NSNotification, NSNotificationCenter, NSPoint, NSRange, NSRect, NSRunLoop, NSSize,
+        NSString,
+    },
 };
 
 /// The window's content, 400 × 300 points.
@@ -237,6 +244,11 @@ fn to_window(window: &NSWindow, x: f64, y: f64) -> NSPoint {
 
 /// A left click at `(x, y)` of the window's content.
 fn click(window: &NSWindow, x: f64, y: f64) {
+    send_click(window, x, y);
+    pump(120);
+}
+
+fn send_click(window: &NSWindow, x: f64, y: f64) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     let at = to_window(window, x, y);
     let now = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
@@ -252,7 +264,6 @@ fn click(window: &NSWindow, x: f64, y: f64) {
     // key, and an app-level first click would only activate it.
     app.postEvent_atStart(&event(NSEventType::LeftMouseUp, now + 0.05), false);
     window.sendEvent(&event(NSEventType::LeftMouseDown, now));
-    pump(120);
 }
 
 /// Types `text` into the field that has the focus, as the keyboard does.
@@ -271,13 +282,646 @@ fn type_text(window: &NSWindow, text: &str) {
     pump(50);
 }
 
+/// Tolerance for native/layer geometry checks in points: on a 1x display,
+/// backing-store alignment can round each edge by up to 0.5 pt (~1 pt width).
+const GEOMETRY_TOLERANCE: f64 = 1.1;
+
 fn near(a: f64, b: f64, what: &str) {
-    assert!((a - b).abs() < 0.6, "{what}: {a} is not {b}");
+    assert!((a - b).abs() < GEOMETRY_TOLERANCE, "{what}: {a} is not {b}");
+}
+
+static DIALOG_STEP: AtomicUsize = AtomicUsize::new(0);
+const DIALOG_FADE: [(f32, f32); 4] = [
+    (0.982, 0.00005),
+    (0.984, 0.0),
+    (0.986, 0.99995),
+    (0.988, 1.0),
+];
+static DIALOG_FOCUSES: AtomicUsize = AtomicUsize::new(0);
+static TITLE_FITS: AtomicBool = AtomicBool::new(false);
+static BODY_OVERFLOWS: AtomicBool = AtomicBool::new(false);
+
+/// A dialog with fitting and overflowing text at different distances from the scale origin.
+#[component]
+fn Dialog() -> impl IntoElement {
+    // A scrollbar supplied by the app uses these same measurements.
+    let title = element_ref();
+    let body = element_ref();
+    watch_scroll(
+        move || title.node(),
+        |e| {
+            TITLE_FITS.store(
+                e.size.height.0 > 0.0 && e.content_size.height == e.size.height,
+                Ordering::SeqCst,
+            );
+        },
+    );
+    watch_scroll(
+        move || body.node(),
+        |e| BODY_OVERFLOWS.store(e.content_size.height > e.size.height, Ordering::SeqCst),
+    );
+    let scale = animated_value(0.955);
+    let fade = animated_value(1.0);
+    set_interval(Duration::from_millis(10), move || {
+        match DIALOG_STEP.swap(0, Ordering::SeqCst) {
+            1 => {
+                scale.timing(1.0, 450.0, Easing::Linear);
+            }
+            2 => {
+                scale.timing(0.98, 600.0, Easing::Linear);
+            }
+            3 => {
+                scale.timing(
+                    0.96,
+                    400.0,
+                    Easing::Steps(2, nsh_core::animation::StepPosition::JumpStart),
+                );
+                fade.timing(0.5, 400.0, Easing::Linear);
+            }
+            step @ 4.. => {
+                let (size, value) = DIALOG_FADE[step - 4];
+                scale.set(size);
+                fade.set(value);
+            }
+            _ => {}
+        }
+    });
+    let field = |value: &'static str, height| {
+        input()
+            .multiline(true)
+            .w_full()
+            .h(px(height))
+            .bg(rgb(0xffffff))
+            .text_color(rgb(0x142333))
+            .text_size(px(14.0))
+            .line_height(nsh_core::LineHeight::Points(px(20.0)))
+            .default_value(value)
+    };
+    view().size_full().bg(rgb(0xe6edf4)).p(px(12.)).child(
+        view()
+            .size_full()
+            .bind_scale(&scale)
+            .bind_opacity(&fade)
+            .rounded(px(16.))
+            .overflow_hidden()
+            .bg(rgb(0xf5f7fa))
+            .p(px(16.))
+            .gap(px(4.))
+            .child(
+                input()
+                    .auto_focus(true)
+                    .w_full()
+                    .h(px(24.))
+                    .default_value("Plan")
+                    .selected_range((1, 3))
+                    .on_focus(|| {
+                        DIALOG_FOCUSES.fetch_add(1, Ordering::SeqCst);
+                    }),
+            )
+            .child(field("Title", 20.0).element_ref(&title))
+            .child(field("Line one\nLine two", 40.0))
+            .child(field("Notes", 44.0))
+            .child(field("Details", 36.0))
+            .child(field("One\nTwo\nThree\nFour\nFive", 60.0).element_ref(&body)),
+    )
+}
+
+fn animated_dialog(surface: &platform::AppView, window: &NSWindow) {
+    let root = surface.view();
+    surface.load(platform::App::Rust(platform::Root::of::<Dialog>()));
+    let area = |value: &str| {
+        find(&root, &|v| {
+            v.downcast_ref::<NSTextView>()
+                .is_some_and(|t| t.string().to_string() == value)
+        })
+        .and_then(|v| v.downcast::<NSTextView>().ok())
+    };
+    until("the dialog", || area("Details").is_some());
+    // No click or explicit focus. Start composing at the initial selection
+    // and keep it through the first frame and the pad's return home.
+    let line = editor(&root).unwrap();
+    until("auto focus in the existing window", || {
+        line.currentEditor().is_some()
+    });
+    let editing = line
+        .currentEditor()
+        .unwrap()
+        .downcast::<NSTextView>()
+        .unwrap();
+    assert_eq!(editing.selectedRange(), NSRange::new(1, 2));
+    super::ime::mark(window, &NSString::from_str("ni"));
+    assert!(editing.hasMarkedText());
+    until("TextKit reporting fitting and overflowing text", || {
+        TITLE_FITS.load(Ordering::SeqCst) && BODY_OVERFLOWS.load(Ordering::SeqCst)
+    });
+    let fields = [
+        "Title",
+        "Line one\nLine two",
+        "Notes",
+        "Details",
+        "One\nTwo\nThree\nFour\nFive",
+    ]
+    .map(|s| area(s).unwrap());
+    let scrolls = fields
+        .each_ref()
+        .map(|text| text.enclosingScrollView().unwrap());
+    // SAFETY: The scroll view owns its NSClipView, a subclass of NSView.
+    let clip: Retained<NSView> = unsafe { objc2::msg_send![&*scrolls[4], contentView] };
+    // SAFETY: The editor's scroll view is hosted directly by the pad.
+    let pad = unsafe { scrolls[0].superview() }.unwrap();
+    let full = pad.bounds().size.width;
+    let mut moving = 0;
+    let mut frames = 0;
+    let mut last = pad.frame();
+    let mut previous = drawn(window, &scrolls[0]).size.width;
+    near(previous, full * 0.955, "initial width");
+    let start = clip.bounds().origin.y;
+    DIALOG_STEP.store(1, Ordering::SeqCst);
+    until("the dialog reaching full size", || {
+        let shown = drawn(window, &scrolls[0]).size.width;
+        if (shown - previous).abs() > 0.001 {
+            previous = shown;
+            moving += 1;
+        }
+        if pad.frame() != last {
+            last = pad.frame();
+            frames += 1;
+        }
+        for scroll in &scrolls[..4] {
+            assert!(
+                !scroll.hasVerticalScroller(),
+                "a fitting field enabled its scrollbar at width {shown}"
+            );
+            assert!(
+                !scroll
+                    .verticalScroller()
+                    .is_some_and(|bar| !bar.isHidden() && bar.alphaValue() > 0.0),
+                "a fitting field showed a scrollbar at width {shown}"
+            );
+        }
+        assert!(
+            scrolls[4].hasVerticalScroller(),
+            "the overflowing field lost its scrollbar"
+        );
+        assert!(TITLE_FITS.load(Ordering::SeqCst));
+        assert!(BODY_OVERFLOWS.load(Ordering::SeqCst));
+        near(
+            clip.bounds().origin.y,
+            start,
+            "overflowing field's scroll offset",
+        );
+        (shown - full).abs() < 0.001
+    });
+    // Native geometry commits on the display frame after the last sample.
+    until("the dialog settling native geometry at full size", || {
+        if pad.frame() != last {
+            last = pad.frame();
+            frames += 1;
+        }
+        (pad.frame().size.width - full).abs() < GEOMETRY_TOLERANCE
+    });
+    assert!(
+        moving > 4 && frames * 2 < moving,
+        "{frames} native frame changes for {moving} steps"
+    );
+    println!(
+        "scaled_input: animated dialog {frames} native frame changes for {moving} scale steps"
+    );
+    near(pad.frame().size.width, full, "full-size native width");
+    assert_eq!(DIALOG_FOCUSES.load(Ordering::SeqCst), 1);
+    assert!(editing.hasMarkedText(), "auto focus lost the composition");
+    type_text(window, "你");
+    assert_eq!(line.stringValue().to_string(), "P你n");
+    window.makeFirstResponder(Some(&root));
+    fields[4].scrollRangeToVisible(NSRange::new(fields[4].string().length(), 0));
+    until("scrolling the overflowing field", || {
+        clip.bounds().origin.y > start + 1.0
+    });
+
+    // A geometry query for one field and a click on another must both
+    // see their drawn boxes immediately, with the animation still running.
+    let home_size = pad.frame().size;
+    DIALOG_STEP.store(2, Ordering::SeqCst);
+    until("an intermediate scale", || {
+        drawn(window, &scrolls[0]).size.width < full * 0.992
+    });
+    // Moving away from identity can rehost the pad, but the first
+    // changed scale should not resize its native backing.
+    assert_eq!(pad.frame().size, home_size, "resized on the way out");
+    let at = drawn(window, &scrolls[0]);
+    let _ = fields[1].accessibilityFrame();
+    near(
+        scrolls[1]
+            .convertRect_toView(scrolls[1].bounds(), None)
+            .size
+            .width,
+        at.size.width,
+        "accessible native width",
+    );
+    send_click(window, at.origin.x + 1.0, at.origin.y + 9.0);
+    assert_eq!(fields[0].selectedRange().location, 0);
+    near(
+        scrolls[0]
+            .convertRect_toView(scrolls[0].bounds(), None)
+            .size
+            .width,
+        at.size.width,
+        "clicked native width",
+    );
+    type_text(window, "A");
+    assert_eq!(fields[0].string().to_string(), "ATitle");
+
+    // Programmatic focus must also commit before a composition starts.
+    let composing = &fields[3];
+    assert!(window.makeFirstResponder(Some(composing)));
+    composing.setSelectedRange(NSRange::new(0, 0));
+    super::ime::mark(window, &NSString::from_str("ni"));
+    assert!(composing.hasMarkedText());
+    near(
+        composing
+            .convertRect_toView(composing.bounds(), None)
+            .size
+            .width,
+        drawn(window, composing).size.width,
+        "composing native width",
+    );
+
+    // A non-identity endpoint commits native geometry on the display frame
+    // after the last sample, even for an untouched editor.
+    until("the dialog settling at 98%", || {
+        (drawn(window, &scrolls[2]).size.width - full * 0.98).abs() < 0.001
+            && scrolls[..4].iter().all(|scroll| {
+                (scroll.convertRect_toView(scroll.bounds(), None).size.width - full * 0.98).abs()
+                    < GEOMETRY_TOLERANCE
+            })
+    });
+    for scroll in &scrolls[..4] {
+        near(
+            scroll.convertRect_toView(scroll.bounds(), None).size.width,
+            full * 0.98,
+            "settled native width",
+        );
+    }
+    assert!(composing.hasMarkedText(), "scaling committed marked text");
+    type_text(window, "你");
+    assert_eq!(composing.string().to_string(), "你Details");
+
+    // The same editor can gain and lose overflow while the scale stays fixed.
+    composing.setSelectedRange(NSRange::new(composing.string().length(), 0));
+    type_text(window, "\nSecond\nThird");
+    until("the extra lines enabling the scrollbar", || {
+        scrolls[3].hasVerticalScroller() && scrolls[3].documentVisibleRect().origin.y > 0.0
+    });
+    composing.setSelectedRange(NSRange::new(0, composing.string().length()));
+    type_text(window, "Short");
+    until("the fitting line disabling the scrollbar", || {
+        !scrolls[3].hasVerticalScroller()
+    });
+
+    // Opacity-only frames while a scale animation holds on a mid-scale
+    // plateau must not resize the lifted pad early.
+    window.makeFirstResponder(Some(&root));
+    let settled_98 = pad.frame();
+    DIALOG_STEP.store(3, Ordering::SeqCst);
+    until("opacity changing during held mid-scale step", || {
+        assert_eq!(
+            pad.frame(),
+            settled_98,
+            "opacity-only frame resized lifted pad early"
+        );
+        (drawn(window, &scrolls[0]).size.width - full * 0.97).abs() < GEOMETRY_TOLERANCE
+            && pad.alphaValue() < 0.85
+    });
+    until("the dialog settling at 96% after plateau", || {
+        (drawn(window, &scrolls[0]).size.width - full * 0.96).abs() < 0.001
+            && (pad.alphaValue() - 0.5).abs() < 0.0001
+            && (pad.frame().size.width - full * 0.96).abs() < GEOMETRY_TOLERANCE
+    });
+    near(
+        pad.frame().size.width,
+        full * 0.96,
+        "settled width after plateau",
+    );
+
+    // Each width identifies a committed update independently of its
+    // opacity. Even a last step below 0.0001 must reach the native pad.
+    for (i, (size, value)) in DIALOG_FADE.into_iter().enumerate() {
+        DIALOG_STEP.store(4 + i, Ordering::SeqCst);
+        until("the new lifted width", || {
+            (pad.frame().size.width - full * f64::from(size)).abs() < 0.001
+        });
+        assert_eq!(pad.alphaValue() as f32, value, "lifted opacity at step {i}");
+    }
+}
+
+static SCALE_EMPTY: AtomicBool = AtomicBool::new(false);
+
+#[component]
+fn EmptyLine() -> impl IntoElement {
+    let scale = animated_value(0.955);
+    set_interval(Duration::from_millis(10), move || {
+        if SCALE_EMPTY.swap(false, Ordering::SeqCst) {
+            scale.timing(1.0, 450.0, Easing::Linear);
+        }
+    });
+    view().size_full().bind_scale(&scale).child(
+        input()
+            .auto_focus(true)
+            .w_full()
+            .h(px(30.))
+            .placeholder("Title"),
+    )
+}
+
+/// AppKit can ask for the insertion point before the first keystroke.
+/// A composition can also start without a preceding coordinate request.
+fn check_empty_line(surface: &platform::AppView, window: &NSWindow, query: bool) {
+    let root = surface.view();
+    let old = editor(&root);
+    surface.load(platform::App::Rust(platform::Root::of::<EmptyLine>()));
+    until("an empty line with automatic focus", || {
+        editor(&root).is_some_and(|field| {
+            old.as_ref()
+                .is_none_or(|prev| !std::ptr::eq(&**prev, &*field))
+                && field.currentEditor().is_some()
+        })
+    });
+    let field = editor(&root).unwrap();
+    let editing = field
+        .currentEditor()
+        .unwrap()
+        .downcast::<NSTextView>()
+        .unwrap();
+    let pad = pad(&field).unwrap();
+    let initial = pad.frame();
+    let start = drawn(window, &field).size.width;
+    assert_eq!(editing.string().length(), 0);
+    SCALE_EMPTY.store(true, Ordering::SeqCst);
+    until("the empty editor scaling with its layer", || {
+        drawn(window, &field).size.width > start + 3.0
+    });
+    assert_eq!(pad.frame(), initial, "auto focus caused native resizing");
+    // The field extends past the pad on both sides to cancel its cell
+    // padding. Compare the same box via AppKit and the layer tree.
+    let native_width = || field.convertRect_toView(field.bounds(), None).size.width;
+    let shown = drawn(window, &field);
+    if query {
+        // SAFETY: the live editor on the main thread, with no out pointer.
+        let caret = unsafe {
+            editing.firstRectForCharacterRange_actualRange(NSRange::new(0, 0), std::ptr::null_mut())
+        };
+        assert!(caret.size.height > 0.0);
+        near(
+            native_width(),
+            shown.size.width,
+            "before the IME query returns",
+        );
+    }
+    super::ime::mark(window, &NSString::from_str("ni"));
+    assert!(editing.hasMarkedText());
+    near(native_width(), shown.size.width, "first marked text");
+    until("the marked line growing", || {
+        drawn(window, &field).size.width > shown.size.width + 2.0
+    });
+    near(
+        native_width(),
+        drawn(window, &field).size.width,
+        "ongoing composition",
+    );
+    assert!(editing.hasMarkedText());
+    type_text(window, "你");
+    assert_eq!(field.stringValue().to_string(), "你");
+    until("the edited field returning home", || {
+        (pad.frame().size.width - pad.bounds().size.width).abs() < 0.001
+    });
+    assert!(field.currentEditor().is_some_and(|e| std::ptr::eq(
+        &*e,
+        &*editing as &nsh_platform_macos::objc2_app_kit::NSText
+    )));
+}
+
+#[component]
+fn FocusOrder() -> impl IntoElement {
+    let field = |name: &'static str| {
+        input()
+            .auto_focus(true)
+            .default_value(name)
+            .w_full()
+            .h(px(30.0))
+    };
+    view()
+        .size_full()
+        .bind_scale(&animated_value(0.9))
+        .child(field("First"))
+        .child(field("Second"))
+}
+
+/// Both fields want focus in the same batch. The last request wins.
+/// A later focus and selection must survive every outstanding fallback.
+fn check_focus_order(surface: &platform::AppView, window: &NSWindow) {
+    let root = surface.view();
+    surface.load(platform::App::Rust(platform::Root::of::<FocusOrder>()));
+    let field = |name: &str| {
+        find(&root, &|v| {
+            v.downcast_ref::<NSTextField>()
+                .is_some_and(|f| f.stringValue().to_string() == name)
+        })
+        .and_then(|v| v.downcast::<NSTextField>().ok())
+    };
+    until("the last auto focus request", || {
+        field("Second").is_some_and(|f| f.currentEditor().is_some())
+    });
+    let first = field("First").unwrap();
+    assert!(window.makeFirstResponder(Some(&first)));
+    let selection = NSRange::new(1, 2);
+    first.currentEditor().unwrap().setSelectedRange(selection);
+    pump(100);
+    assert_eq!(first.currentEditor().unwrap().selectedRange(), selection);
+    assert!(field("Second").unwrap().currentEditor().is_none());
+}
+
+static EDITOR_KIND: AtomicUsize = AtomicUsize::new(0);
+
+/// A multiline placeholder belongs to its own editor even when the
+/// input keeps its node and changes the type of control at runtime.
+#[component]
+fn ChangingEditor() -> impl IntoElement {
+    let kind = signal(0);
+    set_interval(Duration::from_millis(10), move || {
+        let next = EDITOR_KIND.load(Ordering::SeqCst);
+        if next != kind.get_untracked() {
+            kind.set(next);
+        }
+    });
+    view().size_full().bind_scale(&animated_value(0.9)).child(
+        input()
+            .w_full()
+            .h(px(80.0))
+            .multiline(move || kind.get() == 0)
+            .masked(move || kind.get() == 2)
+            .placeholder("Editor hint"),
+    )
+}
+
+fn check_editor_changes(surface: &platform::AppView, window: &NSWindow) {
+    use platform::objc2_app_kit::NSSecureTextField;
+    let root = surface.view();
+    surface.load(platform::App::Rust(platform::Root::of::<ChangingEditor>()));
+    let hint = || {
+        find(&root, &|v| {
+            v.downcast_ref::<NSTextField>()
+                .is_some_and(|f| f.stringValue().to_string() == "Editor hint")
+        })
+    };
+    let area = || {
+        find(&root, &|v| {
+            v.downcast_ref::<NSTextView>()
+                .is_some_and(|a| !a.isFieldEditor())
+        })
+        .and_then(|v| v.downcast::<NSTextView>().ok())
+    };
+    until("the multiline hint", || {
+        area().is_some() && hint().is_some_and(|v| !v.isHiddenOrHasHiddenAncestor())
+    });
+    assert!(window.makeFirstResponder(Some(&area().unwrap())));
+    type_text(window, "示例 abc");
+    assert!(hint().unwrap().isHidden());
+    for next in [1, 2, 0] {
+        EDITOR_KIND.store(next, Ordering::SeqCst);
+        if next == 0 {
+            until("the multiline editor again", || {
+                area().is_some_and(|a| a.string().to_string() == "示例 abc")
+                    && hint().is_some_and(|v| v.isHidden())
+            });
+        } else {
+            until("the field with the same text", || {
+                hint().is_none()
+                    && editor(&root).is_some_and(|f| {
+                        f.downcast_ref::<NSSecureTextField>().is_some() == (next == 2)
+                            && f.stringValue().to_string() == "示例 abc"
+                    })
+            });
+        }
+    }
+    let area = area().unwrap();
+    assert!(window.makeFirstResponder(Some(&area)));
+    area.setSelectedRange(NSRange::new(0, area.string().length()));
+    // SAFETY: the live text view is first responder on the main thread.
+    unsafe { area.delete(None) };
+    until("the restored hint", || {
+        hint().is_some_and(|v| !v.isHiddenOrHasHiddenAncestor())
+    });
+}
+
+static SHOW_STATIC_AUTO_FOCUS: AtomicBool = AtomicBool::new(false);
+
+/// A static view that mounts a single `auto_focus` input with no animations
+/// and no deleted views when toggled on.
+#[component]
+fn StaticAutoFocus() -> impl IntoElement {
+    let show = signal(false);
+    set_interval(Duration::from_millis(5), move || {
+        let next = SHOW_STATIC_AUTO_FOCUS.load(Ordering::SeqCst);
+        if next != show.get_untracked() {
+            show.set(next);
+        }
+    });
+    view()
+        .size_full()
+        .test_id("static-auto-focus-root")
+        .child(when(
+            move || show.get(),
+            || {
+                input()
+                    .auto_focus(true)
+                    .default_value("Static")
+                    .w_full()
+                    .h(px(30.0))
+            },
+        ))
+}
+
+/// Static `autoFocus` in a visible key window focuses on the main run loop
+/// without registering a frame callback or waking the display link.
+fn check_static_auto_focus(surface: &platform::AppView, window: &NSWindow) {
+    let mtm = MainThreadMarker::new().unwrap();
+    let app = NSApplication::sharedApplication(mtm);
+    let root = surface.view();
+    window.makeKeyAndOrderFront(None);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    window.makeKeyWindow();
+    window.makeFirstResponder(Some(&root));
+    SHOW_STATIC_AUTO_FOCUS.store(false, Ordering::SeqCst);
+    surface.set_fps_monitor(false);
+    surface.load(platform::App::Rust(platform::Root::of::<StaticAutoFocus>()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !window.isKeyWindow() {
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+            window.makeKeyAndOrderFront(None);
+            window.makeKeyWindow();
+        }
+        let mounted = view_with_id(&root, "static-auto-focus-root").is_some();
+        #[cfg(feature = "dev")]
+        let idle = !surface.display_link_running();
+        #[cfg(not(feature = "dev"))]
+        let idle = true;
+        if mounted && window.isKeyWindow() && idle {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "static auto-focus root mounted, key, and idle never happened (mounted={mounted}, key={}, active={}, idle={idle}, root_subviews={})",
+            window.isKeyWindow(),
+            app.isActive(),
+            root.subviews().count(),
+        );
+        pump(10);
+    }
+    assert!(
+        window.isKeyWindow(),
+        "static auto-focus window did not become key"
+    );
+    let field = || {
+        find(&root, &|v| {
+            v.downcast_ref::<NSTextField>()
+                .is_some_and(|f| f.stringValue().to_string() == "Static")
+        })
+        .and_then(|v| v.downcast::<NSTextField>().ok())
+    };
+    SHOW_STATIC_AUTO_FOCUS.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        #[cfg(feature = "dev")]
+        assert!(
+            !surface.display_link_running(),
+            "static autoFocus left a frame callback running"
+        );
+        if field().is_some_and(|f| f.currentEditor().is_some()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "static autoFocus never focused the field"
+        );
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.001));
+    }
+    for _ in 0..20 {
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.001));
+        #[cfg(feature = "dev")]
+        assert!(
+            !surface.display_link_running(),
+            "static autoFocus left a frame callback running"
+        );
+    }
 }
 
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     app.finishLaunching();
     // SAFETY: The window is created on the process main thread.
     let window = unsafe {
@@ -303,7 +947,14 @@ pub(super) fn run() {
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<Page>()));
     window.makeKeyAndOrderFront(None);
-    app.activate();
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    // Activation completes asynchronously; wait before synthetic clicks and
+    // key-window checks so the window starts active and key.
+    let wait = Instant::now() + Duration::from_secs(2);
+    while !(app.isActive() && window.isKeyWindow()) && Instant::now() < wait {
+        pump(10);
+    }
     let root = surface.view();
     let failures = RefCell::new(Vec::new());
     let fail = |what: String| failures.borrow_mut().push(what);
@@ -318,8 +969,8 @@ pub(super) fn run() {
     // at and converts presses at that scale.
     let frame = pad.frame().size;
     let bounds = pad.bounds().size;
-    if (frame.width - bounds.width * SCALE).abs() > 0.6
-        || (frame.height - bounds.height * SCALE).abs() > 0.6
+    if (frame.width - bounds.width * SCALE).abs() > GEOMETRY_TOLERANCE
+        || (frame.height - bounds.height * SCALE).abs() > GEOMETRY_TOLERANCE
     {
         fail(format!(
             "the pad's frame {frame:?} is not {SCALE} times its bounds {bounds:?}"
@@ -489,6 +1140,23 @@ pub(super) fn run() {
     type_text(&window, "X");
     assert_eq!(field.stringValue().to_string(), "XClipped editor");
 
+    // A field can get the same shared field editor back after a move.
+    // Checking focus alone would miss ending the edit and restarting it.
+    let center = NSNotificationCenter::defaultCenter();
+    let ended = Rc::new(Cell::new(false));
+    let block = RcBlock::new({
+        let ended = ended.clone();
+        move |_: NonNull<NSNotification>| ended.set(true)
+    });
+    // SAFETY: notifications for this field are synchronous on the main thread.
+    let observer = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSControlTextDidEndEditingNotification),
+            Some(&field),
+            None,
+            &block,
+        )
+    };
     let pad = self::pad(&field).unwrap();
     let hits_pad = |x, y| {
         let p = root.convertPoint_fromView(to_window(&window, x, y), None);
@@ -528,6 +1196,9 @@ pub(super) fn run() {
             "viewport clip leaked a hit"
         );
     }
+    // SAFETY: the observer belongs to this center.
+    unsafe { center.removeObserver(observer.as_ref()) };
+    assert!(!ended.get(), "zoom restarted the field editor");
     CLIPPED_STEP.store(3, Ordering::SeqCst);
     pump(200);
     near(drawn(&window, &input).origin.y, 30.0, "scrolled editor y");
@@ -545,6 +1216,12 @@ pub(super) fn run() {
     type_text(&window, "Y");
     assert_eq!(field.stringValue().to_string(), "XYClipped editor");
 
+    animated_dialog(&surface, &window);
+    check_empty_line(&surface, &window, true);
+    check_empty_line(&surface, &window, false);
+    check_focus_order(&surface, &window);
+    check_editor_changes(&surface, &window);
+    check_static_auto_focus(&surface, &window);
     surface.stop();
     window.close();
     let failures = failures.into_inner();
