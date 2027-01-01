@@ -6470,7 +6470,8 @@ class Player {
       el._hoverIn = true;
       el._enteredAt = e.timeStamp;
       if (!el._events.has("onMouseEnter")) {
-        if (el._events.has("mouseValues")) this.mouseValues(el._id, this.mousePosition(el, e, true));
+        // A move that comes in gives its position itself (`mouseMoved`).
+        if (el._events.has("mouseValues") && this.atRest(e)) this.mouseValues(el._id, this.mousePosition(el, e, true));
         return;
       }
       const mouse = this.mouseEvent(el, e, true);

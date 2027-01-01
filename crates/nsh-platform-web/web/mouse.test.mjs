@@ -105,6 +105,35 @@ test('a binding reads mouse positions over a child without sending events or tak
   delete globalThis.getComputedStyle;
 });
 
+test('a move that enters a view moved by its own binding takes one position', () => {
+  const listeners = {};
+  let left = 40;
+  const root = { parentNode: null, contains: (el) => el === view };
+  const view = {
+    _id: 2, parentNode: root,
+    getBoundingClientRect: () => ({ left, top: 0 }),
+    addEventListener: (type, f) => (listeners[type] = f),
+  };
+  globalThis.document = { elementFromPoint: () => view };
+  globalThis.getComputedStyle = () => ({ transform: 'none', width: '200px', height: '40px' });
+  const values = [];
+  const player = Object.assign(Object.create(Player.prototype), {
+    root, views: new Map([[2, view]]), mouseTracked: new Set(), wheelTracked: new Set(),
+    updateFocusable() {}, updateTouchAction() {},
+    point: (e) => [e.clientX, e.clientY],
+    // Its x drives its own translateX as soon as WASM returns.
+    call: (f) => f({ nsh_mouse_values: (_, x) => { values.push(x); left = 40 + x; } }),
+  });
+  player.op_e(['e', 2, ['mouseValues']]);
+  player.hover = [5, 5];
+  const at = { pointerType: 'mouse', clientX: 60, clientY: 10, buttons: 0, timeStamp: 1 };
+  listeners.pointerenter(at);
+  player.mouseMoved(at);
+  assert.deepEqual(values, [20]);
+  delete globalThis.document;
+  delete globalThis.getComputedStyle;
+});
+
 test('a child moving its parent cannot change the parent position in the same mouse move', () => {
   let shift = 0, picks = 0;
   const root = { parentNode: null, contains: (el) => el === child };

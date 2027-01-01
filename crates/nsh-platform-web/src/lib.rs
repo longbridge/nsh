@@ -1990,15 +1990,19 @@ pub unsafe extern "C" fn nsh_event(
     let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
     // A move the browser reports as the view moves under a still mouse
     // must not feed its own transform back into the graph. A modifier
-    // change, like entering a view, is a sample even at rest.
+    // change is a sample even at rest, and so is a view coming under the
+    // mouse: entered by a move, the move that follows gives the position.
     let modifier_change = kind == EventKind::MouseMove && value.get("modifierChange").is_some();
     let Some(payload) = event::payload(kind, value) else {
         return pump();
     };
     send(|app| {
         if let EventPayload::Mouse(mouse) = &payload
-            && (kind == EventKind::MouseEnter
-                || (kind == EventKind::MouseMove && (!mouse.at_rest || modifier_change)))
+            && match kind {
+                EventKind::MouseEnter => mouse.at_rest,
+                EventKind::MouseMove => !mouse.at_rest || modifier_change,
+                _ => false,
+            }
         {
             mouse_moved(app, id, mouse.position);
         }
