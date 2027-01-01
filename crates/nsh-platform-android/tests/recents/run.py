@@ -183,6 +183,16 @@ try:
             for intent in starts:
                 start(activity, intent)
             below_a_page(f"{activity} started by {what}", activity)
+        # The task keeps the link as its intent. Without `CLEAR_TOP`, which Chrome adds, the system would only bring the
+        # task back as it is.
+        shell("am", "force-stop", PACKAGE)
+        start(activity, LINK)
+        start("RecentsProbe$Page")
+        home()
+        name = f"{activity} started by a link and below a page, opened by the same link"
+        result = start(activity, LINK, NEW_TASK | CLEAR_TOP)
+        check(name, result, "shown", activity)
+        check(name, result, "links", 2)
         ways = {
             "a link": ("links", lambda: start(activity, LINK)),
             "a link for a document's task": ("links", lambda: start(activity, LINK, NEW_TASK | NEW_DOCUMENT)),

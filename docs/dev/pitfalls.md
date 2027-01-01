@@ -735,7 +735,10 @@ Things that were found the hard way. Read the section of the area you change bef
   system does not reach the running activity, it starts a second one, which hands on what it was opened with and
   finishes (`AppTask.leavesToFirst`): above such a page, in the task of another app that asks for no new one, and up
   to Android 11 in a task for a document. The share sheet asks for such a task; newer versions leave it out by the
-  manifest's `documentLaunchMode`. `tests/recents/run.py` checks it on a device or emulator.
+  manifest's `documentLaunchMode`. One case gets past all this: a task keeps the intent it started with, and the system
+  only brings it back, with what is above the app, for an equal intent with `FLAG_ACTIVITY_NEW_TASK` alone (extras do
+  not count). So the app does not hear of a link that had started it and that Firefox opens once more. Chrome adds
+  `FLAG_ACTIVITY_CLEAR_TOP`. `tests/recents/run.py` checks all but that case on a device or emulator.
 - **Android, bold text** (Android 12+, `Configuration.fontWeightAdjustment`): only `TextView` follows it by itself, and it
   adds to the weight of whatever typeface it is given. `TextLayouts.typeface` adds the same for NSH's own texts,
   canvases and measuring; a `TextView` (an input's `EditText`, a tab's label) is given `plainTypeface` or `weighted`, or
