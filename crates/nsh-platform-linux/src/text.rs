@@ -2775,6 +2775,8 @@ fn font_file(data: &[u8]) -> std::io::Result<PathBuf> {
 struct MainFonts {
     context: pango::Context,
     fonts: FxHashMap<Arc<str>, Option<pango::Font>>,
+    /// The [`unhinted_copy`] of each of `fonts` that is hinted.
+    unhinted: Vec<pango::Font>,
     /// A context per font file, see [`single_file_font_map`].
     files_contexts: FxHashMap<Box<str>, Option<pango::Context>>,
     /// How many of [`FONT_FILES`] were added to the font map.
@@ -2801,6 +2803,7 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
             MainFonts {
                 context: context(&map, font_rendering(), true),
                 fonts: FxHashMap::default(),
+                unhinted: Vec::new(),
                 files_contexts: FxHashMap::default(),
                 files: 0,
             }
@@ -2846,10 +2849,79 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
         }
         if fonts.fonts.len() >= 256 {
             fonts.fonts.clear();
+            fonts.unhinted.clear();
         }
+        fonts.unhinted.extend(font.as_ref().and_then(unhinted_copy));
         fonts.fonts.insert(desc.clone(), font.clone());
         font
     })
+}
+
+/// The copy of a hinted `font` that GSK measures its glyphs with
+/// (`gsk_reload_font`). Pango hands out a font it has made as long as it lives,
+/// and GSK holds only the last one: a text in several fonts would have it made
+/// again at every change of font, which costs more than the text's nodes.
+/// `None` for an unhinted font, which GSK measures itself, and before Pango 1.52.
+fn unhinted_copy(font: &pango::Font) -> Option<pango::Font> {
+    use std::{ffi::c_void, sync::OnceLock};
+
+    use gtk::glib::translate::{ToGlibPtr, from_glib_full};
+    use pangocairo::{cairo, prelude::*};
+
+    type Reload = unsafe extern "C" fn(
+        *mut pango::ffi::PangoFontMap,
+        *mut pango::ffi::PangoFont,
+        f64,
+        *mut pango::ffi::PangoContext,
+        *const std::ffi::c_char,
+    ) -> *mut pango::ffi::PangoFont;
+
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+    }
+
+    static RELOAD: OnceLock<Option<Reload>> = OnceLock::new();
+    let reload = (*RELOAD.get_or_init(|| {
+        // SAFETY: a lookup in the libraries the process has loaded (a null
+        // handle is glibc's `RTLD_DEFAULT`); the symbol is Pango's function of
+        // that signature where it exists.
+        unsafe {
+            let p = dlsym(std::ptr::null_mut(), c"pango_font_map_reload_font".as_ptr());
+            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, Reload>(p))
+        }
+    }))?;
+
+    // The options GSK asks for: Pango finds the font by them.
+    let mut options = font
+        .downcast_ref::<pangocairo::Font>()?
+        .scaled_font()?
+        .font_options()
+        .ok()?;
+    if options.hint_style() == cairo::HintStyle::None {
+        return None;
+    }
+    options.set_hint_style(cairo::HintStyle::None);
+    options.set_subpixel_order(cairo::SubpixelOrder::Default);
+    if gtk::minor_version() < 16 {
+        options.set_hint_metrics(cairo::HintMetrics::Off);
+    }
+    let context = pango::Context::new();
+    context.set_round_glyph_positions(options.hint_metrics() == cairo::HintMetrics::On);
+    pangocairo::functions::context_set_font_options(&context, Some(&options));
+    let map = font.font_map()?;
+    // SAFETY: Pango's function, given a live font, its font map and a context;
+    // it returns a reference of the caller's, or null.
+    unsafe {
+        let copy = reload(
+            map.to_glib_none().0,
+            font.to_glib_none().0,
+            1.0,
+            context.to_glib_none().0,
+            std::ptr::null(),
+        );
+        (!copy.is_null()).then(|| from_glib_full(copy))
+    }
 }
 
 /// The text a view draws.
@@ -3320,7 +3392,8 @@ fn build(
     if layout.runs.is_empty() {
         return None;
     }
-    let snapshot = gtk::Snapshot::new();
+    // No `gtk::Snapshot`, a GObject with its own stacks, for what is mostly one node.
+    let mut nodes: Vec<gsk::RenderNode> = Vec::with_capacity(layout.runs.len() + 1);
     // The bounds of the glyphs, for `room`.
     let mut ink: Option<graphene::Rect> = None;
     let default = ResolvedTextStyle::default();
@@ -3358,9 +3431,7 @@ fn build(
             }
             let glyphs = &run.glyphs[i..j];
             let style = text.spans.get(span).map_or(&default, |s| &s.style);
-            // Transparent glyphs, usual over `backgroundClip: "text"`, need no node.
-            let unseen = style.color.is_transparent() && style.decoration.is_none();
-            if style.hidden || unseen {
+            if style.hidden {
                 // Nothing of a hidden run is drawn: not its color emoji,
                 // which keep their own colors, nor its shadow.
                 x += from_pango(glyphs.iter().map(|g| g.width).sum::<i32>());
@@ -3416,12 +3487,15 @@ fn build(
                     &crate::decor::rgba(style.color),
                     &graphene::Point::new(origin + first, baseline),
                 )
+                // Transparent glyphs, usual over `backgroundClip: "text"`, need no
+                // node, except color emoji, which keep their own colors.
+                && (!style.color.is_transparent() || node.has_color_glyphs())
             {
                 if room {
                     let bounds = node.bounds();
                     ink = Some(ink.map_or(bounds, |ink| ink.union(&bounds)));
                 }
-                snapshot.append_node(node);
+                nodes.push(node.upcast());
             }
             if !style.decoration.is_none() {
                 pieces.push(DecorationPiece {
@@ -3446,19 +3520,28 @@ fn build(
     }
     // The pieces of one span side by side (its text in several fonts) make
     // one line, whose dashes run on across them.
-    nsh_core::decoration_strokes(
-        &pieces,
-        |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
-        |run, left, right| {
-            for piece in run {
-                decorate(&snapshot, piece, (left.0, (right - left).0));
-            }
-        },
-    );
-    if let Some(ink) = ink {
-        snapshot.append_color(&gtk::gdk::RGBA::TRANSPARENT, &roomy_bounds(&ink));
+    if !pieces.is_empty() {
+        let snapshot = gtk::Snapshot::new();
+        nsh_core::decoration_strokes(
+            &pieces,
+            |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
+            |run, left, right| {
+                for piece in run {
+                    decorate(&snapshot, piece, (left.0, (right - left).0));
+                }
+            },
+        );
+        nodes.extend(snapshot.to_node());
     }
-    let node = snapshot.to_node()?;
+    if let Some(ink) = ink {
+        let room = gsk::ColorNode::new(&gtk::gdk::RGBA::TRANSPARENT, &roomy_bounds(&ink));
+        nodes.push(room.upcast());
+    }
+    let node = match nodes.len() {
+        0 => return None,
+        1 => nodes.pop()?,
+        _ => gsk::ContainerNode::new(&nodes).upcast(),
+    };
     Some(match text.shadow {
         Some(shadow) => {
             let shadow = gsk::Shadow::new(
@@ -5557,6 +5640,79 @@ mod tests {
                 let plain = inked(s, false);
                 assert!(plain.contains(&true), "{s} is drawn");
                 assert!(inked(s, true) == plain, "{s}");
+            }
+        });
+    }
+
+    /// GSK measures a hinted font's glyphs with the copy NSH keeps, rather than
+    /// with one made again whenever the font changes.
+    #[test]
+    fn gsk_measures_with_the_kept_unhinted_copy() {
+        crate::gtk_test::run(|| {
+            // GTK 4.16 measured with the font itself.
+            if gtk::minor_version() == 16 {
+                return;
+            }
+            let context = context(
+                &pangocairo::FontMap::default(),
+                FontRendering::default(),
+                true,
+            );
+            for family in ["Noto Sans CJK SC", "sans-serif"] {
+                let description = pango::FontDescription::from_string(&format!("{family} 14px"));
+                let font = context.load_font(&description).expect("a font");
+                let Some(copy) = unhinted_copy(&font) else {
+                    // Before Pango 1.52.
+                    continue;
+                };
+                let held = copy.ref_count();
+                let mut glyphs = pango::GlyphString::new();
+                glyphs.set_size(1);
+                glyphs.glyph_info_mut()[0].set_glyph(40);
+                let black = gtk::gdk::RGBA::BLACK;
+                gsk::TextNode::new(&font, &glyphs, &black, &graphene::Point::zero());
+                assert_eq!(copy.ref_count(), held + 1, "{family}: GSK holds the copy");
+            }
+        });
+    }
+
+    /// A color emoji keeps its own colors in a transparent text, also over a
+    /// background that fills only the glyphs.
+    #[test]
+    fn a_transparent_text_keeps_its_color_emoji() {
+        crate::gtk_test::run(|| {
+            let engine = PangoTextEngine::new("sans-serif".into());
+            let drawn = |color: u32, clip: bool| {
+                let style = ResolvedTextStyle {
+                    font_size: Points(20.0),
+                    color: Color(color),
+                    ..ResolvedTextStyle::default()
+                };
+                let t = text(&[("😀", style)]);
+                let prepared = engine.prepare(&t);
+                let size = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, size);
+                let view = NshView::new(1, nsh_core::ViewKind::Text);
+                let content = Bounds::new(Default::default(), size);
+                set(&view, &Arc::new(t), &layout, content);
+                if clip {
+                    let mut s = nsh_core::Style::default();
+                    for (name, value) in [
+                        ("backgroundImage", "linear-gradient(#00ff00, #00ff00)"),
+                        ("backgroundClip", "text"),
+                    ] {
+                        s.set(name, nsh_core::StyleValue::Str(value)).unwrap();
+                    }
+                    *view.state_mut().style = s.view;
+                }
+                view.state_mut().frame =
+                    crate::gtk_test::frame(0.0, 0.0, size.width.0, size.height.0);
+                painted(|s| view.draw(s))
+            };
+            for clip in [false, true] {
+                let opaque = drawn(0x000000ff, clip);
+                assert!(opaque.iter().any(|p| p[3] == 255), "the emoji is drawn");
+                assert!(drawn(0, clip) == opaque, "clip {clip}");
             }
         });
     }
