@@ -40,12 +40,14 @@ impl Followed {
         // The graph is stepped once for a batch, however many it starts.
         let mut stepped = false;
         for item in &batch.items {
-            if let MountItem::Animation(
-                op @ (AnimationOp::Stop { .. }
-                | AnimationOp::StopAnimation { .. }
-                | AnimationOp::Start { .. }
-                | AnimationOp::StartComposite { .. }),
-            ) = item
+            if let MountItem::Animation(op) = item
+                && !matches!(
+                    op,
+                    AnimationOp::CreateValue { .. }
+                        | AnimationOp::CreateInterpolate { .. }
+                        | AnimationOp::CreateDiffClamp { .. }
+                        | AnimationOp::CreateMath { .. }
+                )
             {
                 if !stepped {
                     self.step();
@@ -73,7 +75,17 @@ impl Followed {
             self.graph.tick(self.at);
             self.starting = false;
         }
-        run(&mut self.graph, self.at, now);
+        let from = run(&mut self.graph, self.at, now);
+        // A loop without an end has no deadline to stop at, and one tick
+        // makes up for 16 of its turns at most.
+        let ticks = ((now - from) * 2.0).ceil().clamp(1.0, 64.0);
+        for tick in 1..ticks as u32 {
+            if !self.graph.animating() {
+                break;
+            }
+            self.graph
+                .tick(from + (now - from) * f64::from(tick) / ticks);
+        }
         self.graph.tick(now);
         self.at = now;
     }
@@ -90,7 +102,7 @@ mod tests {
 
     use nsh_core::{
         NodeId,
-        animation::{AnimationProp, Driver, Easing},
+        animation::{AnimationProp, Composite, Driver, Easing},
     };
 
     use super::*;
@@ -239,6 +251,65 @@ mod tests {
             }),
         );
         assert!(bound.ends().values().all(|v| v.opacity == Some(0.25)));
+    }
+
+    /// `node` moving to `to` in `duration_ms`, a step of a composite.
+    fn moving(node: NodeId, to: f32, duration_ms: f32) -> Composite {
+        Composite::Run {
+            node,
+            driver: Driver::Timing {
+                to,
+                duration_ms,
+                easing: Easing::Linear,
+                delay_ms: 0.0,
+                frame_rate: None,
+            },
+        }
+    }
+
+    fn composite(spec: Composite) -> MountItem {
+        MountItem::Animation(AnimationOp::StartComposite {
+            animation: 1,
+            key: 1,
+            spec,
+        })
+    }
+
+    #[test]
+    fn a_value_set_after_a_sequence_ended_leaves_the_others_at_their_ends() {
+        let (mut bound, clock) = bound();
+        apply(&mut bound, [1, 2].into_iter().flat_map(shown));
+        let steps = vec![moving(1, 0.5, 300.0), moving(2, 0.0, 300.0)];
+        apply(&mut bound, [composite(Composite::Sequence(steps))]);
+        clock.advance_to(clock.now() + Duration::from_secs(5));
+        let set = AnimationOp::Set {
+            node: 1,
+            value: 0.25,
+        };
+        apply(&mut bound, [MountItem::Animation(set)]);
+        assert_eq!(opacity(&bound, 1), 0.25);
+        assert_eq!(opacity(&bound, 2), 0.0);
+    }
+
+    #[test]
+    fn a_loop_stopped_after_many_turns_stays_where_it_was() {
+        let (mut bound, clock) = bound();
+        apply(&mut bound, shown(1));
+        let looped = Composite::Loop {
+            child: Box::new(moving(1, 0.0, 500.0)),
+            iterations: None,
+            reset: true,
+        };
+        apply(&mut bound, [composite(looped)]);
+        // 40 turns and half of one.
+        clock.advance_to(clock.now() + Duration::from_millis(20_250));
+        let stop = AnimationOp::Stop { node: 1 };
+        apply(&mut bound, [MountItem::Animation(stop)]);
+        assert!(
+            (opacity(&bound, 1) - 0.5).abs() < 0.05,
+            "{}",
+            opacity(&bound, 1)
+        );
     }
 
     #[test]

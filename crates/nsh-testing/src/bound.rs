@@ -36,10 +36,10 @@ pub(crate) fn ends(graph: &Animator, at: f64) -> Ends {
 }
 
 /// Steps `graph`, last stepped `at`, at each end of an animation up to
-/// `until`. Each step goes through all that runs: after the first
+/// `until`, and returns when it last was. Each step goes through all that runs: after the first
 /// [`EXACT`], they grow longer and take in many ends at once.
 #[cfg(any(test, feature = "agent", feature = "js"))]
-pub(crate) fn run(graph: &mut Animator, mut at: f64, until: f64) {
+pub(crate) fn run(graph: &mut Animator, mut at: f64, until: f64) -> f64 {
     let mut gap = 0.0;
     for step in 0..STEPS {
         match graph.deadline(at) {
@@ -53,4 +53,5 @@ pub(crate) fn run(graph: &mut Animator, mut at: f64, until: f64) {
             _ => break,
         }
     }
+    at
 }
