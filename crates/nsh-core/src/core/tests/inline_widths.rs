@@ -1,12 +1,10 @@
 //! Views in a line of text that take another width later: the text is as wide,
 //! and they wrap, as if they had been so from the start.
 
-use super::{
-    inline_margins::{
-        LABEL, TEXT, VIEW, create, frame, insert, paragraph, paragraph_in, raw, settled,
-    },
-    *,
+use super::inline_margins::{
+    LABEL, TEXT, VIEW, create, frame, insert, paragraph, paragraph_in, raw, settled,
 };
+use super::*;
 
 const LABEL_TEXT: NodeId = 12;
 const LABELS: [&str; 6] = [

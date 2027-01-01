@@ -360,29 +360,34 @@ fn AutoDismissAfterHoveredClose() -> impl IntoElement {
                 .child(text("Trigger")),
         )
         .child(text(move || format!("expanded:{}", state.is_expanded())))
-        .child(toast_stack().w(px(300.0)).state(state).child(each(
-            shown,
-            |(id, _, _)| *id,
-            move |item, _| {
-                let id = item.get_untracked().0;
-                toast()
-                    .transition_status(move || item.get().2)
-                    .h(px(40.0))
-                    .flex_row()
-                    .items_center()
-                    .child(text(move || item.get().1))
-                    .child(
-                        view()
-                            .role(AccessibilityRole::Button)
-                            .label("Dismiss")
-                            .on_press(move || {
-                                manager.with(|m| m.dismiss(&id, now()));
-                                sync();
-                            })
-                            .child(text("X")),
-                    )
-            },
-        )))
+        .child(
+            toast_stack()
+                .w(px(300.0))
+                .state(state)
+                .child(each(
+                    shown,
+                    |(id, _, _)| *id,
+                    move |item, _| {
+                        let id = item.get_untracked().0;
+                        toast()
+                            .transition_status(move || item.get().2)
+                            .h(px(40.0))
+                            .flex_row()
+                            .items_center()
+                            .child(text(move || item.get().1))
+                            .child(
+                                view()
+                                    .role(AccessibilityRole::Button)
+                                    .label("Dismiss")
+                                    .on_press(move || {
+                                        manager.with(|m| m.dismiss(&id, now()));
+                                        sync();
+                                    })
+                                    .child(text("X")),
+                            )
+                    },
+                )),
+        )
 }
 
 #[test]

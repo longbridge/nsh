@@ -16,10 +16,10 @@ use nsh_core::{
     prelude::*,
 };
 
+use super::link_menus::{LinkedView, held_menu, hold};
 use super::{
     Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
     Inline, ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
-    link_menus::{LinkedView, held_menu, hold},
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
