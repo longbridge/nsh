@@ -10915,6 +10915,144 @@ mod tests {
         stopped(&surface);
     }
 
+    // T-J1497 scratch probe, never committed.
+    #[test]
+    fn zz_probe_typed_face() {
+        use windows::{
+            Win32::UI::{
+                Controls::RichEdit::{CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION},
+                Input::KeyboardAndMouse::{
+                    GetKeyboardLayout, GetKeyboardLayoutList, KLF_ACTIVATE, LoadKeyboardLayoutW,
+                    UnloadKeyboardLayout,
+                },
+            },
+            core::w,
+        };
+        let Ok(plans) = std::env::var("NSH_PROBE") else {
+            return;
+        };
+        let list = || {
+            let mut all = [windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(); 16];
+            let n = unsafe { GetKeyboardLayoutList(Some(&mut all)) } as usize;
+            all[..n].iter().map(|h| format!("{:x}", h.0 as usize as u32)).collect::<Vec<_>>().join(",")
+        };
+        // E: English here, Chinese not loaded. L: another thread loads Chinese. Z: active here.
+        let (stop, stopped_rx) = std::sync::mpsc::channel::<()>();
+        let stopped_rx = std::sync::Arc::new(std::sync::Mutex::new(stopped_rx));
+        let set = |to: char| unsafe {
+            match to {
+                'A' => {
+                    let _ = LoadKeyboardLayoutW(w!("00000409"), KLF_ACTIVATE);
+                    let (ready, wait) = std::sync::mpsc::channel();
+                    let held = stopped_rx.clone();
+                    std::thread::spawn(move || {
+                        let _ = LoadKeyboardLayoutW(w!("00000804"), KLF_ACTIVATE);
+                        ready.send(()).unwrap();
+                        let _ = held.lock().unwrap().recv();
+                    });
+                    wait.recv().unwrap();
+                }
+                'E' => {
+                    let _ = LoadKeyboardLayoutW(w!("00000409"), KLF_ACTIVATE);
+                    let mut all = [windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(); 16];
+                    let n = GetKeyboardLayoutList(Some(&mut all)) as usize;
+                    for h in &all[..n] {
+                        if h.0 as usize & 0xffff == 0x804 {
+                            let _ = UnloadKeyboardLayout(*h);
+                        }
+                    }
+                }
+                'L' => {
+                    let _ = LoadKeyboardLayoutW(w!("00000409"), KLF_ACTIVATE);
+                    std::thread::spawn(|| {
+                        let _ = LoadKeyboardLayoutW(w!("00000804"), KLF_ACTIVATE);
+                    })
+                    .join()
+                    .unwrap();
+                }
+                _ => {
+                    let _ = LoadKeyboardLayoutW(w!("00000804"), KLF_ACTIVATE);
+                }
+            }
+        };
+        let formats = |input: &InputState| {
+            let len = input.with_editor(|e| e.text_units().len()).unwrap_or(0);
+            let mut out: Vec<(String, usize)> = vec![];
+            for i in 0..len {
+                input.send(EM_SETSEL, i, i as isize + 1);
+                let mut cf = CHARFORMAT2W::default();
+                cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+                input.send(EM_GETCHARFORMAT, SCF_SELECTION as usize, &mut cf as *mut _ as isize);
+                let n = cf.Base.szFaceName.iter().position(|&u| u == 0).unwrap_or(32);
+                let f = format!(
+                    "{}/{}/{:x}",
+                    String::from_utf16_lossy(&cf.Base.szFaceName[..n]),
+                    cf.Base.bCharSet.0,
+                    cf.lcid
+                );
+                match out.last_mut() {
+                    Some(l) if l.0 == f => l.1 += 1,
+                    _ => out.push((f, 1)),
+                }
+            }
+            out.iter().map(|(f, n)| format!("{f}x{n}")).collect::<Vec<_>>().join("+")
+        };
+        let before = ();
+        let surface = Surface::new(Default::default());
+        let mut id = 91000;
+        for plan in plans.split(' ') {
+            let plan: Vec<char> = plan.chars().collect();
+            id += 1;
+            set(plan[0]);
+            let created = list();
+            let (view, input, mut cfg) =
+                make_input_with_family(&surface, id, "Microsoft YaHei UI", "");
+            view.insert_before(&surface.root, None);
+            cfg.multiline = false;
+            cfg.style.font_size = Points(14.0);
+            cfg.locale = nsh_core::platform::Locale::parse("zh-CN");
+            config(&surface, &view, &cfg);
+            focus(&view);
+            let layout = || unsafe { GetKeyboardLayout(0) }.0 as usize & 0xffff;
+            let mut kbs = vec![layout()];
+            set(plan[1]);
+            kbs.push(layout());
+            // D: dual font from the start. V: on before the value. T: on before typing.
+            let dual = |at: char| {
+                if plan.get(4) == Some(&at) {
+                    input.with_editor(|e| set_lang_options(e, windows::Win32::UI::Controls::RichEdit::IMF_DUALFONT, 0));
+                }
+            };
+            dual('D');
+            char_input(&surface, "a");
+            char_input(&surface, "b");
+            let ab = formats(&input);
+            set(plan[2]);
+            kbs.push(layout());
+            dual('V');
+            value(&view, "Deep Dive", input.count.get());
+            dual('T');
+            set(plan[3]);
+            kbs.push(layout());
+            let caret = {
+                let mut cf = CHARFORMAT2W::default();
+                cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+                input.send(EM_GETCHARFORMAT, SCF_SELECTION as usize, &mut cf as *mut _ as isize);
+                format!("{}/{:x}", cf.Base.bCharSet.0, cf.lcid)
+            };
+            char_input(&surface, if plan.get(5) == Some(&'c') { "c" } else { "!" });
+            println!(
+                "PROBE {} kb={kbs:x?} list={created}|{} caret={caret} ab={ab} all={}",
+                plan.iter().collect::<String>(),
+                list(),
+                formats(&input)
+            );
+            blur(&view);
+        }
+        drop(stop);
+        let _ = before;
+    }
+
     /// Applying a CJK locale (`CFM_LCID`, #4135) must preserve `ANSI_CHARSET`
     /// (#3974) on CJK-capable UI faces like `Microsoft YaHei UI`; otherwise
     /// RichEdit resets `SCF_DEFAULT`'s charset to `GB2312_CHARSET` /
@@ -10981,8 +11119,31 @@ mod tests {
         }
 
         // Programmatic `value` followed by typing at the end.
+        let keyboard = || {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                GetKeyboardLayout, GetKeyboardLayoutList, HKL,
+            };
+            let mut all = [HKL::default(); 16];
+            let n = unsafe { GetKeyboardLayoutList(Some(&mut all)) } as usize;
+            let all: Vec<_> = all[..n].iter().map(|h| h.0 as usize as u32).collect();
+            format!("{:x} of {all:x?}", unsafe { GetKeyboardLayout(0) }.0 as usize as u32)
+        };
+        let options = |input: &InputState| {
+            use windows::Win32::UI::Controls::RichEdit::EM_GETLANGOPTIONS;
+            input.send(EM_GETLANGOPTIONS, 0, 0).0.0
+        };
+        let k0 = keyboard();
         value(&view, "Deep Dive", input.count.get());
+        let (k1, o1, caret) = (keyboard(), options(&input), format_of(&input, SCF_SELECTION));
         char_input(&surface, "!");
+        let k2 = keyboard();
+        let seen = char_formats(&input);
+        if seen.iter().any(|(face, ..)| face != "Microsoft YaHei UI") {
+            eprintln!(
+                "SEEN before value {k0}; before key {k1} options {o1:x} caret {caret:?}; after {k2}; generation {}; {seen:?}",
+                crate::text::font_generation()
+            );
+        }
         assert_eq!(input.text(), "Deep Dive!");
         for (i, (face, _, lcid)) in char_formats(&input).into_iter().enumerate() {
             assert_eq!(

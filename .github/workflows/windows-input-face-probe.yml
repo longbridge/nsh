@@ -1,0 +1,81 @@
+# Diagnostic only, on its own branch: why typed_latin_keeps_cjk_ui_face_after_applying_cjk_locale
+# fails now and then on the Windows runner. Not for main.
+name: Windows input face probe
+
+on:
+  push:
+    branches: [agent/T-J1497-windows-input-face-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      RUST_MIN_STACK: "268435456"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Cargo
+        uses: ./.github/actions/cargo
+      - name: Build the tests
+        shell: pwsh
+        run: |
+          $env:RUSTC = rustup which rustc
+          $json = cargo test --no-run -p nsh-platform-windows --lib --message-format=json-render-diagnostics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = ($json | Where-Object { $_ -match '"executable":"' } | Select-Object -Last 1 | ConvertFrom-Json).executable
+          New-Item -ItemType Directory -Force probe | Out-Null
+          Copy-Item $exe probe/t.exe
+      - name: Conditions
+        shell: pwsh
+        working-directory: probe
+        run: |
+          "msftedit $((Get-Item C:\Windows\System32\msftedit.dll).VersionInfo.FileVersionRaw)"
+          "languages: $((Get-WinUserLanguageList).LanguageTag -join ',')"
+          $s = 'E','L','A','Z'
+          $plans = foreach ($a in $s) { foreach ($b in $s) { foreach ($c in $s) { foreach ($d in $s) { "$a$b$c$d" } } } }
+          function Show($lines) { $lines | ForEach-Object { $_ -replace '^.*PROBE ', '' } | Group-Object { $_ -replace '^\S+ ', '' } | Sort-Object Count -Descending | ForEach-Object { "$($_.Count) x $($_.Name)   e.g. $(($_.Group | Select-Object -First 12 | ForEach-Object { ($_ -split ' ')[0] }) -join ' ')" } }
+          foreach ($mode in '', '-c', 'D', 'V', 'T') {
+            $env:NSH_PROBE = ($plans | ForEach-Object { "$_$mode" }) -join ' '
+            .\t.exe text_input::tests::zz_probe --nocapture --test-threads 1 *> p.txt
+            "== one process, mode '$mode', exit $LASTEXITCODE"
+            Show (Get-Content p.txt | Where-Object { $_ -match 'PROBE' })
+          }
+          "== a process for each"
+          Show ($plans | ForEach-Object { $env:NSH_PROBE = $_; .\t.exe text_input::tests::zz_probe --nocapture --test-threads 1 2>&1 | Where-Object { $_ -match 'PROBE' } })
+      - name: Rates
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        working-directory: probe
+        run: |
+          $env:NSH_PROBE = $null
+          $PSNativeCommandUseErrorActionPreference = $false
+          $cjk = 'typed_latin_keeps_cjk_ui_face_after_applying_cjk_locale'
+          $keys = 'typed_latin_keeps_the_face_under_a_chinese_keyboard'
+          function Batch($label, $seconds, [string[]]$arguments) {
+            $sw = [Diagnostics.Stopwatch]::StartNew(); $n = 0; $ours = 0; $other = @{}; $seen = @()
+            while ($sw.Elapsed.TotalSeconds -lt $seconds) {
+              $n++
+              & .\t.exe @arguments *> r.txt
+              if ($LASTEXITCODE -eq 0) { continue }
+              foreach ($m in (Select-String -Path r.txt -Pattern '^test (\S+) \.\.\. FAILED').Matches) { $t = $m.Groups[1].Value; if ($t -like "*$cjk") { $ours++ } else { $other[$t] = 1 + $other[$t] } }
+              $seen += (Select-String -Path r.txt -Pattern 'SEEN').Line
+            }
+            "== ${label}: $ours failed of $n"
+            $other.GetEnumerator() | ForEach-Object { "   other: $($_.Value) x $($_.Key)" }
+            $seen | Group-Object | Sort-Object Count -Descending | Select-Object -First 6 | ForEach-Object { "   $($_.Count) x $($_.Name)" }
+          }
+          Batch 'alone' 40 @($cjk)
+          Batch 'with the Chinese keyboard test' 60 @('typed_latin_keeps', '--test-threads', '4')
+          Batch 'text_input' 120 @('text_input::', '--test-threads', '4')
+          Batch 'text_input without the Chinese keyboard test' 120 @('text_input::', '--test-threads', '4', '--skip', $keys)
+          Batch 'text_input without the font reload tests' 90 @('text_input::', '--test-threads', '4', '--skip', 'font_reload', '--skip', 'format_reload')
+          Batch 'text_input, one thread' 60 @('text_input::', '--test-threads', '1')
+          Batch 'all tests' 360 @('--test-threads', '4')
