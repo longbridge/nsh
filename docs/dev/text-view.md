@@ -401,6 +401,8 @@ checkboxes, `<math>` with a TeX annotation or LaTeXML `alttext`, `language-*` cl
 (64): the input is untrusted. For the same reason a table's short row (Markdown's too) is filled up with 64 empty
 cells at most: one that misses more stays short, and shows the rest as one empty cell (`placed_cells`). Copied as
 Markdown, a short header is filled up: a header with fewer cells than the line under it is no table.
+A cell with a `rowspan` leaves an empty cell in each row it goes on into, so the row's own cells stay in their columns
+(64 such columns of a row at most).
 
 Text colors are read where rich text editors write them (Tiptap's `textStyle`, which `RichEditor` writes too): a
 `<span>` whose style has a `color`, or a `<font>` with a `color` style or attribute (the style first, as a browser
