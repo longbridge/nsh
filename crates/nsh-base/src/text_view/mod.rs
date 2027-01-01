@@ -19,9 +19,10 @@ mod selection;
 mod tex_text;
 mod view;
 
-/// Makes formulas typeset in a web runtime: the gate of its side module
-/// (`nsh_feature_math`), which holds what this reaches and nothing else does.
-#[cfg(all(feature = "math", target_arch = "wasm32"))]
+/// Makes formulas typeset where a gate (`nsh_feature_math`) holds what this
+/// reaches and nothing else does: a web runtime's side module, and a native
+/// link kit (`crate::gates`).
+#[cfg(all(feature = "math", any(target_arch = "wasm32", feature = "link-gates")))]
 #[doc(hidden)]
 pub use self::formula::install as install_math;
 pub(crate) use self::parts::{merge_styles, state_part_style};

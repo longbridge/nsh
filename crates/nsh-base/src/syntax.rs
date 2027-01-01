@@ -31,10 +31,18 @@ nsh_core::pooled_thread_local! {
     static PALETTE: RefCell<Option<(Arc<Tokens>, [StyleRefinement; 12])>> = const { RefCell::new(None) };
 }
 
+#[cfg(all(
+    feature = "highlight",
+    feature = "link-gates",
+    not(target_arch = "wasm32")
+))]
+pub(crate) use self::syntect_syntaxes::install;
 #[cfg(all(feature = "highlight", target_arch = "wasm32"))]
 pub(crate) use self::syntect_syntaxes::load_async;
 #[cfg(feature = "highlight")]
-pub(crate) use self::syntect_syntaxes::{Parse, find_syntax, loaded, plain, scope_token, syntaxes};
+pub(crate) use self::syntect_syntaxes::{
+    Parse, find_syntax, loaded, parse_line, plain, scope_token, syntaxes,
+};
 
 /// What a span of code is, colored alike (as Allsum's `--hl-*` tokens
 /// color highlight.js's classes).
@@ -238,7 +246,9 @@ mod syntect_syntaxes {
         sync::{LazyLock, OnceLock},
     };
 
-    use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
+    use syntect::parsing::{
+        ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet,
+    };
 
     use super::Token;
 
@@ -283,9 +293,71 @@ mod syntect_syntaxes {
 
     /// bat's syntaxes (two-face's), loaded on the first call: syntaxes
     /// that expect each line with its line break.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", feature = "link-gates")))]
     pub(crate) fn syntaxes() -> &'static SyntaxSet {
         SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
+    }
+
+    /// What [`parse_line`] reads.
+    type Operations = Vec<(usize, ScopeStackOp)>;
+
+    /// What `line` does to the scopes open, by where in it; `None` for a
+    /// line syntect cannot parse.
+    #[cfg(not(all(feature = "link-gates", not(target_arch = "wasm32"))))]
+    pub(crate) fn parse_line(
+        state: &mut ParseState,
+        line: &str,
+        set: &SyntaxSet,
+    ) -> Option<Operations> {
+        state.parse_line(line, set).ok()
+    }
+
+    #[cfg(all(feature = "link-gates", not(target_arch = "wasm32")))]
+    pub(crate) use self::gated::{install, parse_line, syntaxes};
+
+    /// The syntaxes' data and the parser with its regexes (Oniguruma), nearly
+    /// all of the feature's size, reached only once [`install`] ran: a runner
+    /// linked without it has neither, and every language is plain.
+    #[cfg(all(feature = "link-gates", not(target_arch = "wasm32")))]
+    mod gated {
+        use super::{OnceLock, Operations, ParseState, SYNTAXES, SyntaxSet};
+
+        struct Syntect {
+            load: fn() -> SyntaxSet,
+            parse_line: fn(&mut ParseState, &str, &SyntaxSet) -> Option<Operations>,
+        }
+
+        static SYNTECT: OnceLock<Syntect> = OnceLock::new();
+
+        /// The gate's work (`crate::gates::enable_highlight`).
+        pub(crate) fn install() {
+            // `black_box`: the optimizer would call the only functions ever
+            // stored here directly, and the linker could not drop them.
+            let _ = SYNTECT.set(std::hint::black_box(Syntect {
+                load: two_face::syntax::extra_newlines,
+                parse_line: |state, line, set| state.parse_line(line, set).ok(),
+            }));
+        }
+
+        /// bat's syntaxes, loaded on the first call; none in a runner
+        /// linked without them.
+        pub(crate) fn syntaxes() -> &'static SyntaxSet {
+            SYNTAXES.get_or_init(|| match SYNTECT.get() {
+                Some(syntect) => (syntect.load)(),
+                None => {
+                    crate::syntax::warn_no_highlight();
+                    SyntaxSet::default()
+                }
+            })
+        }
+
+        pub(crate) fn parse_line(
+            state: &mut ParseState,
+            line: &str,
+            set: &SyntaxSet,
+        ) -> Option<Operations> {
+            (SYNTECT.get()?.parse_line)(state, line, set)
+        }
     }
 
     /// bat's syntaxes once [`load_async`] has them, else none (every
@@ -535,12 +607,13 @@ mod syntect_syntaxes {
 }
 
 /// Logs once that code is shown plain because the feature `highlight` is off.
-#[cfg(not(feature = "highlight"))]
+#[cfg(any(not(feature = "highlight"), feature = "link-gates"))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn warn_no_highlight() {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
         log::warn!(
-            "code is shown unhighlighted: nsh-base was built without the feature `highlight`"
+            "code is shown unhighlighted: `features` in nsh.json leaves `highlight` out, or nsh-base was built without it"
         )
     });
 }

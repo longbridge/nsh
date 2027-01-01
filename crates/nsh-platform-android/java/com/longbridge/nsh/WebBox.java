@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Handler;
@@ -68,8 +69,9 @@ import org.json.JSONTokener;
 @SuppressLint({"ViewConstructor", "SetJavaScriptEnabled"})
 final class WebBox extends WidgetBox {
     private Page web;
-    /** Captures sharing this page's texture; ordinary WebViews need no extra layer. */
+    /** Captures sharing this page's layer; ordinary WebViews need no extra layer. */
     private int captureLayers;
+    private WebLayer layer;
     /** Source kind (0 none, 1 uri, 2 html) and fields; null before the first load. */
     private Object[] source;
     private String injected, injectedBefore, userAgent;
@@ -173,6 +175,13 @@ final class WebBox extends WidgetBox {
             public boolean allows(String url) {
                 return mounter.allowsWebview(url, allowOrigin, allowNavigation);
             }
+
+            @Override
+            public boolean evaluate(String script, ValueCallback<String> answer) {
+                if (disposed || processGone) return false;
+                WebBox.this.web.evaluateJavascript(script, answer);
+                return true;
+            }
         });
         attach(web);
     }
@@ -198,7 +207,6 @@ final class WebBox extends WidgetBox {
 
     private void attach(Page web) {
         web.box = this;
-        if (captureLayers > 0) web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         if (pageBackground != 0) web.setBackgroundColor(pageBackground);
         web.getSettings().setDomStorageEnabled(true);
         // Match WKWebView and desktop engines: media the page starts from a native message (WebRTC audio)
@@ -207,6 +215,7 @@ final class WebBox extends WidgetBox {
         web.setWebViewClient(new Client());
         web.setWebChromeClient(new Chrome());
         web.setDownloadListener(downloads);
+        downloads.attach();
         web.setOnTouchListener((v, e) -> {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
@@ -279,6 +288,19 @@ final class WebBox extends WidgetBox {
             return super.overScrollBy(deltaX, deltaY, scrollX, scrollY, scrollRangeX, scrollRangeY, maxOverScrollX,
                     maxOverScrollY, isTouchEvent);
         }
+
+        /** Through the layer it shares with the backdrops over it, while there are any. */
+        @Override
+        public void draw(Canvas canvas) {
+            WebLayer layer = box == null ? null : box.layer;
+            if (layer == null || !canvas.isHardwareAccelerated()) super.draw(canvas);
+            else layer.draw(canvas, this);
+        }
+
+        /** The page itself, on the canvas of its layer. */
+        void drawPage(Canvas canvas) {
+            super.draw(canvas);
+        }
     }
 
     /** {@code ref.focus()}: hands the page the hardware keyboard, whose keys go to what the page itself focused. */
@@ -339,13 +361,27 @@ final class WebBox extends WidgetBox {
                 + Native.scrollScript(false), null);
     }
 
-    /** Lets captures sample the page without replaying its functor at another viewport size. */
+    /** Lets captures sample the page without replaying its functor at another viewport size ({@link WebLayer}). */
     void retainCaptureLayer() {
-        if (captureLayers++ == 0) web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        if (captureLayers++ > 0) return;
+        layer = new WebLayer();
+        web.invalidate();
     }
 
     void releaseCaptureLayer() {
-        if (--captureLayers == 0) web.setLayerType(View.LAYER_TYPE_NONE, null);
+        if (--captureLayers > 0) return;
+        layer = null;
+        web.invalidate();
+    }
+
+    /** The layer captures sample the page from, null while none does (tests). */
+    WebLayer captureLayer() {
+        return layer;
+    }
+
+    /** What shows of the page may have moved: the layer captures sample it from follows. */
+    void placeCaptureLayer() {
+        if (layer.follow(web)) web.invalidate();
     }
 
     /**
@@ -399,6 +435,7 @@ final class WebBox extends WidgetBox {
      * could read this one, which is of no use to it: no other page has that bridge.
      */
     void listen() {
+        if (source != null) downloads.listen(web, true);
         if (disposed || processGone || openBridge == null || openBridge.token != null
                 || !mounter.wants(id, Native.MESSAGE) || !guard()) return;
         web.removeJavascriptInterface("nsh");
@@ -471,7 +508,7 @@ final class WebBox extends WidgetBox {
 
     private void refused(String url) {
         if (url.equals(refused)) return;
-        android.util.Log.w("nsh", "web view navigation to " + url + " is not granted");
+        android.util.Log.w("nsh", "web view navigation to " + shown(url) + " is not granted");
         mounter.eventMap(id, Native.ERROR, new String[] {"message", "code", "url"},
                 new Object[] {"navigation to " + url + " is not granted", "ERR_ACCESS_DENIED", url});
     }
@@ -484,6 +521,12 @@ final class WebBox extends WidgetBox {
         if (!scheme.equals("http") && !scheme.equals("https")) return null;
         int port = uri.getPort() == (scheme.equals("https") ? 443 : 80) ? -1 : uri.getPort();
         return scheme + "://" + uri.getHost().toLowerCase(java.util.Locale.ROOT) + (port < 0 ? "" : ":" + port);
+    }
+
+    /** {@code url} as the log names it, by its site or only its scheme: the rest may be a link's one-time token. */
+    private static String shown(String url) {
+        String site = siteOf(url);
+        return site != null ? site : Uri.parse(url).getScheme() + ":";
     }
 
     /** Whether the web view may show a document of {@code url}: one the page may go to, or of a site the app opened. */
@@ -546,7 +589,7 @@ final class WebBox extends WidgetBox {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } catch (java.util.concurrent.ExecutionException e) {
-                android.util.Log.w("nsh", "web view navigation to " + url, e);
+                android.util.Log.w("nsh", "web view navigation to " + shown(url), e);
             }
             // An answer without content: the page shown stays.
             return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content",
@@ -634,6 +677,7 @@ final class WebBox extends WidgetBox {
             if (disposed || processGone || view != web) return true;
             processGone = true;
             endFullScreen();
+            downloads.pageGone();
             cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web content process terminated");
             // A WebView with a lost renderer cannot be reused: drop it and
             // make a new one when the app asks for a page again.
@@ -910,6 +954,7 @@ final class WebBox extends WidgetBox {
         }
         if (this.source == null && zoomable) zoom(web.getSettings());
         if (this.source == null) addBridge();
+        downloads.listen(web, this.source != null && !revived);
         // Before the source loads: a new origin applies to the next navigation.
         if (!Objects.equals(allowOrigin, this.allowOrigin) || !Objects.equals(allowNavigation, this.allowNavigation)) {
             granted = null;
@@ -1044,6 +1089,7 @@ final class WebBox extends WidgetBox {
         startScript = null;
         addBridge();
         setStartScript();
+        downloads.listen(fresh, false);
         fresh.setVerticalScrollBarEnabled(scrollable);
         fresh.setHorizontalScrollBarEnabled(scrollable);
         return true;

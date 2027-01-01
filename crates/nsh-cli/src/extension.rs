@@ -122,16 +122,7 @@ pub(crate) fn compile(
     let bundle = nsh_bundler::bundle(&options)?;
     // Under its module name (`ext/<id>.js`), which its stack frames show.
     let bytecode = nsh_js::compile_extension_bytecode(id, &bundle.code, strip, &crate::ui_sets())?;
-    let assets = bundle
-        .assets
-        .iter()
-        .map(|rel| {
-            (
-                rel.to_string_lossy().replace('\\', "/"),
-                bundle.asset_root.join(rel),
-            )
-        })
-        .collect();
+    let assets = nsh_bundler::internal::asset_sources(&bundle.asset_root, &bundle.assets);
     Ok(Built {
         code: bundle.code,
         bytecode,
@@ -202,13 +193,9 @@ pub(crate) fn compile_dev(entry: &Path, api: ApiVersion) -> Result<DevBuilt, Bui
         bundle.code,
     );
     extension.source_map = bundle.source_map;
-    let assets = bundle
-        .assets
-        .iter()
-        .map(|rel| {
-            let path = rel.to_string_lossy().replace('\\', "/");
-            (format!("ext/{id}/{path}"), bundle.asset_root.join(rel))
-        })
+    let assets = nsh_bundler::internal::asset_sources(&bundle.asset_root, &bundle.assets)
+        .into_iter()
+        .map(|(path, source)| (format!("ext/{id}/{path}"), source))
         .collect();
     Ok(DevBuilt {
         extension,

@@ -94,7 +94,7 @@ pub(crate) struct Shared {
     pub(crate) functions: HashMap<String, HashMap<(String, bool), nsh_core::element::FunctionCall>>,
     /// The stand-ins `nsh test` gives module functions and static members of
     /// classes, by module (or class: [`ui_sets::class_key`]) and name.
-    pub(crate) fakes: HashMap<(String, String), nsh_core::host_channel::ModuleFake>,
+    pub(crate) fakes: HashMap<(String, String), calls::StandIn>,
     /// The calls between Rust and TypeScript.
     pub(crate) calls: calls::Calls,
     /// What outlives such a call.

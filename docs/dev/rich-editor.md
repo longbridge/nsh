@@ -45,8 +45,9 @@ At the start of a paragraph line, the writer encodes the first space or tab as `
 The reference prevents Markdown from consuming the indentation or starting a new block. At the end of a
 paragraph or before a soft break, it encodes the last space or tab so Markdown keeps the whitespace and
 does not turn the soft break into a hard break. These rules also apply to copied inline content.
-At the start of a line, the writer encodes a soft break as a character reference. This keeps
-blank lines inside the paragraph and preserves its marks. A CRLF pair counts as one break.
+The writer encodes a soft break at the start of a line or the end of a paragraph as a character
+reference. This keeps Markdown from treating it as a paragraph boundary. A CRLF pair counts as
+one break and uses two references.
 Explicit hard breaks and code keep their usual Markdown forms.
 
 Markdown trims both ends of a heading. After closing the inline marks, the writer encodes the outermost
@@ -293,7 +294,10 @@ Neither applies in a code block (a textblock whose spec is `code`): a memo over 
 while the app asks for either, turns them off there, and the iOS input reloads a focused keyboard whose traits changed
 (`reloadInputViews`, once an IME composition ends). The keyboard's prompt over a word it will correct is not
 drawn: the iOS sink gives no rect for its text, which is not where the editor draws it; the keyboard's bar offers
-the correction. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
+the correction, and a touch elsewhere makes it, as beside a native field (`PendingCorrection`). Not while the app's list for
+a `suggestion` is open: the corrected word is another query, and the row under the finger could go before the press
+reaches it. The correction waits for the next touch then. The editor tells its sink as the list opens and closes (`ElementRef::__correct_on_press`, on iOS only). No
+prop bound to the sink says so, as all of them are read again at every key. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
 that scrolls a field into view as it focuses it (a browser) finds it, and scrolling the selection into view
 (`scroll_into_view`) brings the node in whole, as ProseMirror scrolls a node selection's DOM node. The sink's changes
 are replayed at the caret as the code `Editor`'s are (`sink_text.rs`), except that a deletion is replayed as the
@@ -331,10 +335,12 @@ marks (origin `Input`). A change that deletes and types at once (autocorrect, a 
 of the text it deletes when the caret's textblock reads that text there (`sink_replace`), as ProseMirror applies a DOM
 text change: `handle_text_input` with its range, else `insert_text` over it, which keeps the replaced text's marks
 (`marks_across`), the caret after the new text. Replayed as Backspaces and typing, a bold word corrected whole would
-take the marks before it. iOS says what a correction replaces (`onKeyPress`'s `key`, the new text, with `start` and
-`end`), and a text that bears that out is read against the text the sink was set to (`is_replacement`): a correction
-at its start can share nothing with it ("i" to "I"), and read from the texts alone, as typed into the text the
-platform reported before the sink was set, would go in after the word ("iI"). UIKit reports the caret after the new
+take the marks before it. What the two texts end with before the caret stays, with its marks: iOS corrects a word also as
+a tap further along the line moves the caret, in the text the sink is set to for the new caret. iOS says what a
+correction replaces (`onKeyPress`'s `key`, the new text, with `start` and `end`), and a text that bears that out is read
+against the text the sink was set to (`is_replacement`): a correction at its start can share nothing with it ("i" to
+"I"), and read from the texts alone, as typed into the text the platform reported before the sink was set, would go in
+after the word ("iI"). UIKit reports the caret after the new
 text before that text, which the engine can take a turn later: the editor does not follow it (`sink_selection`), as
 for a correction that shortens the word it falls inside the old word, and the change read there would leave the caret
 before the word's end ("helllo" to "hell|o"). The caret of an announced edit is skipped only until the edit's text, the
@@ -849,10 +855,11 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
   `RichTableCell` (`nsh/base`'s `Table*` names are the `Table` component's) and the command helpers of
   `js/tables.rs`.
 - Formats: Markdown reads GFM pipe tables (the first row as header cells, short rows filled) and HTML blocks
-  starting with `<table` (through `DomParser`); it writes a pipe table when the table has a header row of header
-  cells only, no merged cells and one paragraph of text per cell, and the table's HTML on one line otherwise, which
-  reads back as it was (tables are not among `MarkdownFormat::losses`). As in a details summary, character
-  references preserve line breaks in the HTML, including blank lines in code blocks. Plain text writes a row as a line of
+  starting with `<table` (through `DomParser`); it writes a pipe table when the table has a header row of header cells
+  only, no merged cells and one paragraph of text per cell (with no line feed before its end and no carriage return in
+  code), and the table's HTML on one line otherwise, which reads back as it was (tables are not among
+  `MarkdownFormat::losses`). As in a details summary, character references preserve line breaks in the HTML, including
+  blank lines in code blocks. Plain text writes a row as a line of
   tab-separated cells.
 
 Not ported yet: pasting cells into tables (prosemirror-tables' `clipCells` / `insertCells`; pasting into a cell
