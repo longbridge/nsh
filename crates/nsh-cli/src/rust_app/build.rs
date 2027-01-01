@@ -351,7 +351,7 @@ impl RustApp {
         let path = place(root.clone());
         // Cargo can replace the host on any build. Finish its resources
         // before recording the binary's stamp and content hash.
-        if package == self.bin("windows-host")
+        if (package == self.bin("windows-host") || !release && package == self.bin("rust-windows"))
             && triple.map_or(cfg!(all(windows, target_env = "msvc")), |t| {
                 t.ends_with("-windows-msvc")
             })
@@ -951,6 +951,21 @@ pub(super) struct Build<'a> {
 /// need the same ones as `nsh-platform-android`'s `build.rs`: 16 KB
 /// alignment and packed relocations.
 pub(super) const ANDROID_BUILD_RS: &str = include_str!("templates/android_build.rs");
+
+/// Links the fallback manifest [`RustApp::build_with`] selects after the build.
+pub(super) const WINDOWS_HOST_BUILD_RS: &str = include_str!("templates/windows_host_build.rs");
+
+/// The `build.rs` of a Rust app's Windows runner: the development host's, for
+/// the debug build `nsh run` starts. A release build links no fallback, since
+/// `nsh package` embeds the manifest of one that has none.
+pub(super) fn rust_windows_build_rs() -> String {
+    WINDOWS_HOST_BUILD_RS.replacen(
+        "fn main() {\n",
+        "fn main() {\n    // `nsh package` embeds a release build's manifest.\n    \
+         if std::env::var(\"PROFILE\").as_deref() == Ok(\"release\") {\n        return;\n    }\n",
+        1,
+    )
+}
 
 /// The `build.rs` of the web runtimes: the 8 MiB stack nsh's own has.
 pub(super) const WEB_BUILD_RS: &str = include_str!("templates/web_build.rs");

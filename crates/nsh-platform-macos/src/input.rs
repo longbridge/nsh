@@ -1541,6 +1541,7 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
     ) {
         // Before the press acts: the focus it moves does not show.
         surface.control(|c| c.set_input_modality(InputModality::Pointer));
+        surface.keymap.told.set(false);
         // A press in a window gives it the keyboard (AppKit does it itself,
         // but for an app in the background).
         if let Some(window) = event.window(surface.mtm) {
@@ -2611,8 +2612,8 @@ fn native_hit(view: &NshView, sub: &objc2_app_kit::NSView, p: (f32, f32)) -> Opt
 
 fn native_contains(n: &crate::view::Native, p: (f32, f32)) -> bool {
     let (x, y) = p;
-    let r = n.rect;
     let sub = &n.view;
+    let r = crate::text_input::visual_rect(sub).unwrap_or(n.rect);
     !sub.isHidden()
         && x >= r.origin.x.0
         && y >= r.origin.y.0
@@ -5653,14 +5654,14 @@ pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
 }
 
 /// Whether the press AppKit is about to hand `root` leaves the keyboard
-/// focus on the view that has it. AppKit offers the root the focus before the
-/// press reaches it, but [`down`] decides where that goes: a press on a
-/// `focusable` view moves it there, and one on a control or on the page leaves
-/// it. The root takes it for a text to select, whose keys (the copy shortcut,
-/// the arrows) the focused view would keep (#6664). A press elsewhere ends the
-/// focus of a link, as on Windows, and the recording of a `ShortcutInput`
-/// ([`KeyCapture::AllButTab`]), which would take the app's next shortcut as
-/// its value; one in a hosted view ends any.
+/// focus on the view that has it. An `NSWindow` moves the focus only to a
+/// view under the press that accepts it, and offers the root first, which
+/// has to accept it for other reasons: the root refuses, and [`down`] moves
+/// the focus to a `focusable` view. The root takes it for a text to select,
+/// as a selectable `NSTextField` does, or the focused view would keep the
+/// copy shortcut and the arrows (#6664). A press elsewhere also ends the
+/// recording of a `ShortcutInput` ([`KeyCapture::AllButTab`]), which would
+/// take the app's next shortcut as its value; AppKit has no such control.
 pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEvent) -> bool {
     let Some(focused) = root
         .ns()
@@ -5684,15 +5685,14 @@ pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEve
     if in_hidden_title_bar(surface, root, y) {
         return false;
     }
-    let on_view = crate::links::focused_stop(&focused) == crate::links::Stop::View
-        && focused.state().props().key_capture != KeyCapture::AllButTab;
+    let records = focused.state().props().key_capture == KeyCapture::AllButTab;
     let Some(hit) = pick(root, x, y) else {
-        return on_view;
+        return !records;
     };
     let selects = crate::selectable_view::target(&hit.view).is_some()
         || crate::text::selectable(&hit.view.state());
     hit.native.is_none()
-        && (on_view && !selects
+        && (!records && !selects
             || chain(&hit.view).iter().any(|view| {
                 let events = view.state().events;
                 view.ns() == focused.ns() || has_press(events) || events.contains(EventKind::Touch)
@@ -5721,6 +5721,9 @@ pub(crate) fn native_at(root: &NshView, x: f32, y: f32) -> Option<Retained<objc2
 pub(crate) fn hit_target(root: &NshView, x: f32, y: f32) -> Option<HitTarget> {
     let hit = pick(root, x, y)?;
     if let Some(native) = hit.native {
+        // AppKit converts the event using NSView geometry, in both the
+        // main window and an overlay's panel.
+        crate::text_input::commit_pad(&native);
         Some(HitTarget::Native(native))
     } else {
         hit.interactive_glass.map(HitTarget::InteractiveGlass)

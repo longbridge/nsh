@@ -513,12 +513,15 @@ const EXTRA_FEATURES: &str =
     "nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/share,nsh-extra/speech";
 
 /// Clippy on the Android crate (it is empty on other targets): with every
-/// feature, and as a Rust app's library (no JS); its tests too, which build
-/// for Android only. Then `nsh-extra`'s modules, whose Android parts build
-/// for Android only too. Last, [`check_armv7`].
+/// feature, as a Rust app's library (no JS) and as an nshs app's (no
+/// QuickJS); its tests too, which build for Android only. Then `nsh-extra`'s
+/// modules, whose Android parts build for Android only too. Last,
+/// [`check_armv7`].
 pub(crate) fn clippy() -> anyhow::Result<()> {
     let sdk = Sdk::find()?;
-    for features in ["--all-features", "--no-default-features"] {
+    let all: &[&str] = &["--all-features"];
+    let nshs = &["--no-default-features", "--features", "nshs,parts"];
+    for features in [all, &["--no-default-features"], nshs] {
         let status = ndk_cargo(&sdk, "aarch64-linux-android", "clippy")
             .args([
                 "-p",
@@ -526,14 +529,12 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
                 "--target",
                 "aarch64-linux-android",
                 "--all-targets",
-                features,
-                "--",
-                "-D",
-                "warnings",
             ])
+            .args(features)
+            .args(["--", "-D", "warnings"])
             .status()?;
         if !status.success() {
-            bail!("clippy found problems ({features})");
+            bail!("clippy found problems ({})", features.join(" "));
         }
     }
     let status = ndk_cargo(&sdk, "aarch64-linux-android", "clippy")

@@ -168,6 +168,7 @@ page and files named after their content.
 | `host.<digest>.js` | The page's host, `nsh.json` `web.host` ([the host's functions](#the-hosts-functions)) |
 | `<name>.<digest>.js` | ES modules loaded on demand by `import()`. |
 | `assets/<path>.<digest>.<ext>` | Every asset the app imports, loaded from its URL when it is used (fonts before the code that registers them runs, as text is measured with them: before the app starts, or with the chunk that imports them) |
+| `locales/<language>.<digest>.json` | Only with [many translations](./i18n.md#the-language-the-app-shows): the texts of one language of `locales/`, with those it falls back to. The page downloads the language it shows in, and another one when `setLocale` first chooses it |
 | `icons/<size>.<digest>.png` | The icon of `nsh.json` at 32 (favicon), 180 (`apple-touch-icon`), 192 and 512 pixels |
 
 `<digest>` is the start of the SHA-256 of the file's content: a file's name changes exactly when its content does, so a

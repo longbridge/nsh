@@ -179,7 +179,9 @@ pub fn date_time_format(
     zone: String,
 ) -> Resolved {
     use date::{HourCycle, Month, Num, Text};
-    let mut o = vec![
+    // Room for the fields of a date, which has more than four.
+    let mut o = Vec::with_capacity(8);
+    o.extend([
         ("locale", text(&*locale.name)),
         (
             "calendar",
@@ -190,7 +192,7 @@ pub fn date_time_format(
             text(locale.numbers.numbering.system.as_str()),
         ),
         ("timeZone", text(zone)),
-    ];
+    ]);
     if f.hour.is_some() {
         let cycle = f.cycle(&locale.dates);
         o.push(("hourCycle", text(cycle.name())));
@@ -227,6 +229,7 @@ pub fn date_time_format(
         o.push((
             "month",
             text(match m {
+                Month::Num(_) if f.pads_month(&locale.dates) => num_name(Num::TwoDigit),
                 Month::Num(n) => num_name(n),
                 Month::Text(t) => text_name(t),
             }),
@@ -239,9 +242,10 @@ pub fn date_time_format(
         ("second", f.second),
     ] {
         if let Some(n) = value {
-            // The two digits a minute or a second is written with, as
-            // browsers report them.
-            let n = if (key == "minute" && f.pads_minute(&locale.dates))
+            // The two digits a day, a minute or a second is written with,
+            // as browsers report them.
+            let n = if (key == "day" && f.pads_day(&locale.dates))
+                || (key == "minute" && f.pads_minute(&locale.dates))
                 || (key == "second" && f.minute.is_some())
             {
                 Num::TwoDigit
