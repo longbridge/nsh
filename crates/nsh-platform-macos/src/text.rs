@@ -11374,10 +11374,15 @@ mod selection_layer_tests {
     }
 
     fn render_bgra(layer: &CALayer) -> (usize, usize, Vec<u8>) {
+        render_bgra_at(layer, 1.0)
+    }
+
+    /// [`render_bgra`] with `scale` pixels to a point.
+    fn render_bgra_at(layer: &CALayer, scale: CGFloat) -> (usize, usize, Vec<u8>) {
         let size = layer.bounds().size;
         let (w, h) = (
-            size.width.ceil().max(1.0) as usize,
-            size.height.ceil().max(1.0) as usize,
+            (size.width * scale).ceil().max(1.0) as usize,
+            (size.height * scale).ceil().max(1.0) as usize,
         );
         // SAFETY: CoreGraphics constant and owned bitmap context.
         let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).unwrap();
@@ -11393,6 +11398,7 @@ mod selection_layer_tests {
             )
         }
         .expect("bitmap context");
+        CGContext::scale_ctm(Some(&cx), scale, scale);
         layer.renderInContext(&cx);
         let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
         let width = CGBitmapContextGetWidth(Some(&cx));
@@ -11747,6 +11753,10 @@ mod selection_layer_tests {
 
     impl Shown {
         const SIDE: f32 = 200.0;
+        /// Pixels to a point of [`Shown::pixels`]: the layers' own. At fewer,
+        /// Core Graphics scales the same picture a little differently in a
+        /// layer of another size.
+        const SCALE: f32 = 2.0;
 
         fn new() -> Self {
             Self {
@@ -11799,7 +11809,7 @@ mod selection_layer_tests {
             }
             let root = self.surface.root.shown_layer().expect("the root's layer");
             display(&root);
-            let (w, _, bgra) = render_bgra(&root);
+            let (w, _, bgra) = render_bgra_at(&root, Self::SCALE.into());
             let mut rows: Vec<&[[u8; 4]]> = bgra.as_chunks::<4>().0.chunks(w).collect();
             rows.reverse();
             rows.concat()
@@ -11848,7 +11858,7 @@ mod selection_layer_tests {
 
     /// The first pixel two pictures differ in by more than rounding.
     fn difference(a: &[[u8; 4]], b: &[[u8; 4]]) -> Option<String> {
-        let w = Shown::SIDE as usize;
+        let w = (Shown::SIDE * Shown::SCALE) as usize;
         let far = |(a, b): (&[u8; 4], &[u8; 4])| (0..4).any(|c| a[c].abs_diff(b[c]) > 2);
         let count = a.iter().zip(b).filter(|&p| far(p)).count();
         let at = a.iter().zip(b).position(far)?;
@@ -11905,8 +11915,9 @@ mod selection_layer_tests {
                 tight.submit(vec![clip(true)]);
                 let clipped = tight.pixels();
                 let inside = |i: usize| {
-                    let side = Shown::SIDE as usize;
-                    let (x, y) = ((i % side) as f32, (i / side) as f32);
+                    let side = (Shown::SIDE * Shown::SCALE) as usize;
+                    let at = |pixel: usize| pixel as f32 / Shown::SCALE;
+                    let (x, y) = (at(i % side), at(i / side));
                     (AT.0..AT.0 + w).contains(&x) && (AT.1..AT.1 + h).contains(&y)
                 };
                 let outside = (0..clipped.len()).find(|&i| !inside(i) && clipped[i][3] > 0);
@@ -11975,7 +11986,7 @@ mod selection_layer_tests {
         for drawn in ["off-thread", "redrawn"] {
             let pixels = shown.pixels();
             let rows = |channel: usize| {
-                let side = Shown::SIDE as usize;
+                let side = (Shown::SIDE * Shown::SCALE) as usize;
                 let of = pixels.iter().enumerate();
                 let rows: Vec<usize> = of
                     .filter(|(_, px)| px[channel] > 128)
@@ -11984,8 +11995,9 @@ mod selection_layer_tests {
                 (*rows.iter().min().unwrap(), *rows.iter().max().unwrap())
             };
             let (glyphs, shadow) = (rows(2), rows(0));
-            assert_eq!(glyphs.1, 89, "{drawn}: cut at the box");
-            assert_eq!(shadow, (glyphs.0 + 30, 119), "{drawn}: its shadow with it");
+            assert_eq!(glyphs.1, 2 * 90 - 1, "{drawn}: cut at the box");
+            let below = (glyphs.0 + 2 * 30, glyphs.1 + 2 * 30);
+            assert_eq!(shadow, below, "{drawn}: its shadow with it");
             shown.view().redraw();
         }
     }
