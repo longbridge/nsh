@@ -652,6 +652,25 @@ fn an_edit_goes_where_it_was_made_in_the_apps_text() {
 }
 
 #[test]
+fn an_edit_moved_keeps_to_the_max_length() {
+    // The app's text, what the user made of "hi", and what comes of both.
+    for (set, edited, both) in [
+        ("hello", "hix", "hello"),
+        ("hell", "hixyz", "hellx"),
+        ("longer than that", "hix", "longer than that"),
+        ("hello!", "i", "ello!"),
+        ("", "hixyz", "xyz"),
+    ] {
+        let mut app = Apart::new();
+        let prop = Prop::MaxLength(Some(5));
+        app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+        app.edit("hi");
+        app.set(set).unwrap();
+        assert_eq!(app.edit(edited), both, "{set:?} {edited:?}");
+    }
+}
+
+#[test]
 fn a_late_echo_takes_no_key_back() {
     let mut app = Apart::new();
     app.edit("a");

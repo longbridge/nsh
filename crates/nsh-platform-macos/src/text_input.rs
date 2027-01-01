@@ -4951,7 +4951,7 @@ impl InputState {
         let untouched = newly_focused
             && self.focused.get()
             && !self.pressing.get()
-            && self.count.get() == 0
+            && input_count::same_edits(self.count.get(), 0)
             && matches!(&*self.editor.borrow(), Editor::Line { field, secure: false }
                 if field.currentEditor().is_some_and(|editor| editor.string().length() == 0))
             && self.composition.borrow().is_none()

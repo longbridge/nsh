@@ -1,6 +1,7 @@
 //! Native input text changes and composition.
 
 use super::*;
+use crate::text_edit::{char_len, clip_chars};
 
 /// How many replaced texts an input keeps until its next edit, and the
 /// longest one it keeps (bytes).
@@ -74,8 +75,8 @@ impl Typed {
 
     /// An edit left `text` in a platform that had taken the value of
     /// `serial`: the app's `value` with that edit, when it replaced the text
-    /// edited.
-    fn edit(&mut self, serial: u32, text: &str, value: &str) -> Option<String> {
+    /// edited. What was typed keeps to `max` (`maxLength`) there too.
+    fn edit(&mut self, serial: u32, text: &str, value: &str, max: Option<u32>) -> Option<String> {
         self.unsent = false;
         self.reported(text);
         if self.replaced.is_empty() {
@@ -84,7 +85,7 @@ impl Typed {
         let at = self.held(serial);
         let base = at.map(|at| self.replaced.swap_remove(at).text);
         self.replaced.clear();
-        let moved = rebase(&base?, text, value);
+        let moved = rebase(&base?, text, value, max);
         if moved == text {
             return None;
         }
@@ -172,8 +173,8 @@ fn difference(old: &str, new: &str) -> (usize, usize, usize) {
 
 /// The edit that made `base` into `edited`, made on `value`, which the app
 /// put in the place of `base`. What was typed into the part the app replaced
-/// goes after what replaced it.
-fn rebase(base: &str, edited: &str, value: &str) -> String {
+/// goes after what replaced it, cut to what `max` characters leave room for.
+fn rebase(base: &str, edited: &str, value: &str, max: Option<u32>) -> String {
     let (start, end, typed_end) = difference(base, edited);
     let (from, to, value_to) = difference(base, value);
     let after = |at: usize| at - to + value_to;
@@ -190,12 +191,13 @@ fn rebase(base: &str, edited: &str, value: &str) -> String {
         at if at >= to => after(at),
         _ => value_to,
     };
-    [
-        &value[..new_start],
-        &edited[start..typed_end],
-        &value[new_end..],
-    ]
-    .concat()
+    let (head, tail) = (&value[..new_start], &value[new_end..]);
+    let mut typed = &edited[start..typed_end];
+    if let Some(max) = max {
+        let kept = char_len(head) + char_len(tail);
+        typed = clip_chars(typed, (max as usize).saturating_sub(kept));
+    }
+    [head, typed, tail].concat()
 }
 
 impl<M: TextEngine> Core<M> {
@@ -234,7 +236,7 @@ impl<M: TextEngine> Core<M> {
         let serial = crate::input_count::serial(count);
         input.serial = serial;
         let typed = input.typed.get_or_insert_default();
-        let moved = typed.edit(serial, text, &input.value);
+        let moved = typed.edit(serial, text, &input.value, input.config.max_length);
         if moved.is_none()
             && resent
             && text.len() <= REPLACED_LEN
