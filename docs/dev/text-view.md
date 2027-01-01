@@ -279,7 +279,8 @@ nothing after it yet is removed (so is half a formula closer, `\[1\` reads as `\
 reference number keep as text), and a closer typed in part (`**bold*`, `~~del~`, `` ``a`b` ``) is completed rather than
 followed by a whole one; `[text`, `[text]` at the end and `[text](partial` show as their text, `![alt`, `![alt]` and
 `![alt](partial` are removed (a footnote reference and an alert marker stay); an HTML tag being typed
-(`<di`, `<a href="x`) is removed; a table's header followed by the start of its delimiter row is completed to a table
+(`<di`, `<a href="x`) is removed, while the text after a less-than sign (`a<b, else`) shows as soon as it cannot be a
+tag's; a table's header followed by the start of its delimiter row is completed to a table
 (and a lone `-` under it is no heading). A last line not yet ended whose meaning the next characters decide is held
 back: a list marker alone, digits that may become one, an item's task box alone (`- [x]`), a heading's `#` markers alone
 (an empty heading now), a line of `-` or `=` (an underline now, a rule, an item or text later), a fence's opening line
