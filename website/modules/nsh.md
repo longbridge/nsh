@@ -2591,9 +2591,21 @@ video player so system transport controls show the matching play or pause button
 
 ### MediaSession.setActionHandler
 
-`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"` or
-`"stop"`. Registering another handler for the same action replaces the previous one. Clearing every handler alongside
-`metadata = null` and `playbackState = "none"` releases the platform media session.
+`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"`,
+`"stop"`, `"nexttrack"` or `"previoustrack"`. Registering another handler for the same action replaces the previous
+one. Clearing every handler alongside `metadata = null` and `playbackState = "none"` releases the platform media session.
+
+The app decides what “previous” does and when each track control is available. Update both handlers when
+the queue or current track changes. For example, pass `null` for next at the end of the queue.
+
+```tsx
+MediaSession.setActionHandler("nexttrack", hasNext ? playNext : null);
+MediaSession.setActionHandler("previoustrack", hasPrevious ? playPrevious : null);
+```
+
+Rust uses `MediaSessionAction::NextTrack` and `MediaSessionAction::PreviousTrack` with the same handler functions.
+On Android, the compact notification shows previous, play or pause, and next when all three are available.
+Stop remains available in the expanded notification if registered.
 
 ## UrlScheme
 

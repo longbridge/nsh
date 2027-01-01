@@ -4,6 +4,29 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Reuse plain views in render props and `DataTable` custom cells (`nsh-js` `{animated,components,dom,host,reactive,touch}.rs`,
+2026-12-31, Mac mini arm64, a real window, release build, against `1800740c2`). A cell that returns a string writes into the
+text node it has (`dom::update_lone_text`). Slots of up to 64 plain views (`MAX_SLOT_NODES`) are tracked from their second
+render and reused from the third (`dom::RecyclePool`); all others stay on the untracked path. A table of 400 rows and 8
+columns, millions of instructions, main thread + engine thread, 5 processes of each build (`main` against itself differs by
+0.7% at most in these steps, 1.4% for the main thread of the slow scrolls):
+
+| Cell | Step | Before | After |
+|---|---|---:|---:|
+| a string | update | 0.0 + 13.3 | 0.0 + 11.6 |
+| a string | scroll | 25.1 + 78.5 | 25.0 + 73.6 |
+| `<Text>` | update | 52.3 + 30.7 | 52.1 + 29.1 |
+| `<Text>` | scroll | 234.0 + 125.9 | 134.6 + 100.0 |
+| `<Text>` | slow scroll, 10 points a step | 167.9 + 242.6 | 120.8 + 226.1 |
+| a view, a dot and a text | scroll | 411.0 + 173.8 | 170.9 + 135.3 |
+| a view, a dot and a text | slow scroll, 10 points a step | 249.8 + 266.6 | 136.6 + 243.2 |
+| a view, a dot and a text | close after the scrolls | 65.1 + 17.2 | 66.5 + 16.9 |
+| `onPress` (not reused) | scroll | 633.8 + 146.7 | 634.1 + 141.8 |
+| about 1,000 views (not reused) | open | 583.0 + 290.2 | 581.6 + 290.1 |
+
+Closing such a table takes about 1.4 M more on the main thread, once, if it was scrolled away and back (0.5% or less after
+the data changed).
+
 DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
 table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.

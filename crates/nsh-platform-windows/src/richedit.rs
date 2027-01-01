@@ -1558,6 +1558,22 @@ impl Editor {
         self.host().caret.get()
     }
 
+    /// How opaque a field draws the caret: the Korean input method composes
+    /// a syllable under one as wide as the syllable, which must show through.
+    /// (Windows' own fields invert what the caret covers.)
+    pub(crate) fn caret_opacity(&self) -> f32 {
+        let caret = self.caret();
+        let covers_syllable = self.is_composing() && caret.width * 4 > caret.height;
+        if covers_syllable { 0.3 } else { 1.0 }
+    }
+
+    /// Makes the caret `width` wide, as an input method can.
+    #[cfg(test)]
+    pub(crate) fn set_caret_width(&self, width: i32) {
+        let caret = self.caret();
+        self.host().caret.set(Caret { width, ..caret });
+    }
+
     pub(crate) fn line_metrics(
         &self,
         mut width: i32,
@@ -2157,6 +2173,19 @@ impl Editor {
         let (at, handled) = self.send(windows::Win32::UI::Controls::EM_LINEINDEX, line as usize, 0);
         handled.then_some(())?;
         u32::try_from(at.0).ok()
+    }
+
+    /// The first display line in view, whole or cut.
+    pub(crate) fn first_row(&self) -> i32 {
+        let (row, _) = self.send(windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE, 0, 0);
+        row.0 as i32
+    }
+
+    /// Whether `at` is on a display line before `row`, counting soft wraps:
+    /// always when the text ends before it.
+    pub(crate) fn is_before_row(&self, at: u32, row: i32) -> bool {
+        self.line_start(row.max(0) as u32)
+            .is_none_or(|start| at < start)
     }
 
     /// A range within one display line, in RichEdit client pixels. Measuring

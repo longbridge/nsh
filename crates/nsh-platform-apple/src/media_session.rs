@@ -119,7 +119,10 @@ impl Session {
 }
 
 fn release_center_if_owner(id: u64) {
-    let released = ACTIVE_CENTER.with(|c| {
+    // `try_with`: also as a session drops, which may be as the thread ends
+    // (a host that exits with its view in a thread local), and a panic in a
+    // drop aborts. The system forgets a process's media session with it.
+    let released = ACTIVE_CENTER.try_with(|c| {
         let mut c = c.borrow_mut();
         if c.owner != id {
             return false;
@@ -128,7 +131,7 @@ fn release_center_if_owner(id: u64) {
         remove_targets(&mut c.targets, true);
         true
     });
-    if released {
+    if released.unwrap_or(false) {
         clear_now_playing();
     }
 }
@@ -320,12 +323,16 @@ fn install_targets(
         let play: Option<Retained<AnyObject>> = msg_send![&*center, playCommand];
         let pause: Option<Retained<AnyObject>> = msg_send![&*center, pauseCommand];
         let stop: Option<Retained<AnyObject>> = msg_send![&*center, stopCommand];
+        let next: Option<Retained<AnyObject>> = msg_send![&*center, nextTrackCommand];
+        let previous: Option<Retained<AnyObject>> = msg_send![&*center, previousTrackCommand];
         let toggle: Option<Retained<AnyObject>> = msg_send![&*center, togglePlayPauseCommand];
 
         for (cmd, action) in [
             (play, MediaSessionAction::Play),
             (pause, MediaSessionAction::Pause),
             (stop, MediaSessionAction::Stop),
+            (next, MediaSessionAction::NextTrack),
+            (previous, MediaSessionAction::PreviousTrack),
         ] {
             let Some(cmd) = cmd else { continue };
             let weak = Rc::downgrade(shared);
@@ -394,11 +401,15 @@ fn update_command_enabled(actions: MediaSessionActions) {
         let play: Option<Retained<AnyObject>> = msg_send![&*center, playCommand];
         let pause: Option<Retained<AnyObject>> = msg_send![&*center, pauseCommand];
         let stop: Option<Retained<AnyObject>> = msg_send![&*center, stopCommand];
+        let next: Option<Retained<AnyObject>> = msg_send![&*center, nextTrackCommand];
+        let previous: Option<Retained<AnyObject>> = msg_send![&*center, previousTrackCommand];
         let toggle: Option<Retained<AnyObject>> = msg_send![&*center, togglePlayPauseCommand];
         for (cmd, enabled) in [
             (play, actions.play),
             (pause, actions.pause),
             (stop, actions.stop),
+            (next, actions.next_track),
+            (previous, actions.previous_track),
             (toggle, actions.play || actions.pause),
         ] {
             if let Some(cmd) = cmd {
@@ -566,6 +577,27 @@ mod tests {
 
         let stop_only = MediaSessionActions::new(false, false, true);
         assert_eq!(stop_only.toggle(MediaSessionPlaybackState::Playing), None);
+    }
+
+    #[test]
+    fn track_commands_follow_the_enabled_actions() {
+        assert_ne!(framework_handle(), 0);
+        let cls = AnyClass::get(c"MPRemoteCommandCenter").unwrap();
+        // SAFETY: the same MediaPlayer command properties as update_command_enabled.
+        unsafe {
+            let center: Retained<AnyObject> = msg_send![cls, sharedCommandCenter];
+            let next: Retained<AnyObject> = msg_send![&*center, nextTrackCommand];
+            let previous: Retained<AnyObject> = msg_send![&*center, previousTrackCommand];
+            for (can_next, can_previous) in [(true, false), (false, true), (false, false)] {
+                let mut actions = MediaSessionActions::default();
+                actions.set(MediaSessionAction::NextTrack, can_next);
+                actions.set(MediaSessionAction::PreviousTrack, can_previous);
+                update_command_enabled(actions);
+                let n: Bool = msg_send![&*next, isEnabled];
+                let p: Bool = msg_send![&*previous, isEnabled];
+                assert_eq!((n.as_bool(), p.as_bool()), (can_next, can_previous));
+            }
+        }
     }
 
     #[test]

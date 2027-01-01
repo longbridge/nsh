@@ -10,6 +10,9 @@
 //! rows (`ListState::measured`), and so do the lists virtualized against a
 //! scroll view.
 //!
+//! A separate window or a modal that changes size does so for its own scroll
+//! views only, each noted as the layout reaches it.
+//!
 //! A change of the UI scale is a resize too, for which the views are noted as
 //! it comes (`Core::keep_scrolled`). The platform is not at the view's offset
 //! then, so it gets the offset itself, moved by as much.
@@ -73,27 +76,92 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn resize_anchors(&self) -> Vec<ResizeAnchor> {
         self.nodes
             .iter()
-            .filter_map(|(view, node)| {
-                let scroll = node.scroll.as_deref()?;
-                let plain = node.kind == Kind::Scroll && node.list.is_none();
-                if !plain {
-                    return None;
-                }
-                let view = view as Key;
-                let (anchor, at) = self.resize_anchor(view, node, scroll)?;
-                Some(ResizeAnchor {
-                    view,
-                    anchor,
-                    at,
-                    applied_by: 0.0,
-                    issued: scroll.issued,
-                    rescaled: false,
-                    unsent: false,
-                    ids: (0, 0),
-                    offset: (0.0, 0.0),
-                })
-            })
+            .filter_map(|(view, node)| self.note_anchor(view as Key, node))
             .collect()
+    }
+
+    /// Notes what scroll view `key` shows as the layout of its resized window
+    /// or modal first reaches it in a commit, before new frames go to it and
+    /// to what is in it. One the walk does not reach is not noted.
+    /// Out of line: the walk goes over every view.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn anchor_before_frames(&mut self, key: Key) {
+        if self.in_resized_root(key)
+            && self.resized_anchors.iter().all(|a| a.view != key)
+            && !self.scrolled_in_batch(key)
+            && let Some(anchor) = self.note_anchor(key, &self.nodes[key as usize])
+        {
+            self.resized_anchors.push(anchor);
+        }
+    }
+
+    /// Whether an earlier round of this commit sent the view an app's scroll:
+    /// `ScrollState::offset` is where it was before that until the platform
+    /// reports it.
+    fn scrolled_in_batch(&self, key: Key) -> bool {
+        let node = &self.nodes[key as usize];
+        node.scroll.as_ref().is_some_and(|s| s.target.is_some())
+            && self.mount.iter().any(|item| {
+                matches!(item, MountItem::Command { id, command: Command::ScrollTo { .. } }
+                    if *id == node.id)
+            })
+    }
+
+    /// [`Core::keep_resize_anchors`] for the scroll views in resized windows
+    /// and modals, beside those of a viewport resize that settles in a later
+    /// round.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn keep_resized_roots(&mut self) {
+        let mut anchors = std::mem::take(&mut self.resized_anchors);
+        self.keep_resize_anchors(&mut anchors);
+        self.resized_anchors = anchors;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn forget_resized_roots(&mut self) {
+        self.resized_roots.clear();
+        self.resized_anchors.clear();
+    }
+
+    fn in_resized_root(&self, mut key: Key) -> bool {
+        while key != NO_KEY {
+            if self.resized_roots.contains(&key) {
+                return true;
+            }
+            let node = &self.nodes[key as usize];
+            if node.shows_apart() {
+                break;
+            }
+            key = node.parent;
+        }
+        false
+    }
+
+    /// What `node` keeps in place through a resize, if it is a plain scroll
+    /// view scrolled past its start. Inlined: [`Core::resize_anchors`] asks it
+    /// of every view.
+    #[inline(always)]
+    fn note_anchor(&self, view: Key, node: &Node) -> Option<ResizeAnchor> {
+        let scroll = node.scroll.as_deref()?;
+        let plain = node.kind == Kind::Scroll && node.list.is_none();
+        if !plain {
+            return None;
+        }
+        let (anchor, at) = self.resize_anchor(view, node, scroll)?;
+        Some(ResizeAnchor {
+            view,
+            anchor,
+            at,
+            applied_by: 0.0,
+            issued: scroll.issued,
+            rescaled: false,
+            unsent: false,
+            ids: (0, 0),
+            offset: (0.0, 0.0),
+        })
     }
 
     /// The view scroll view `view` keeps in place and where it is in the

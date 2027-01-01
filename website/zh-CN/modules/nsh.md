@@ -2455,7 +2455,17 @@ Rust 代码使用 `nsh_core::prelude` 的 `media_metadata`、`set_media_metadata
 
 ### MediaSession.setActionHandler
 
-`MediaSession.setActionHandler(action, handler)` 为 `"play"`、`"pause"` 或 `"stop"` 注册或清除（传 `null`）处理函数。对同一动作再次调用会替换之前的处理函数。清除所有处理函数并将 `metadata` 设为 `null`、`playbackState` 设为 `"none"` 后会释放系统媒体会话。
+`MediaSession.setActionHandler(action, handler)` 为 `"play"`、`"pause"`、`"stop"`、`"nexttrack"` 或 `"previoustrack"` 注册或清除（传 `null`）处理函数。对同一动作再次调用会替换之前的处理函数。清除所有处理函数并将 `metadata` 设为 `null`、`playbackState` 设为 `"none"` 后会释放系统媒体会话。
+
+应用决定“上一首”的具体行为，以及何时提供切歌按钮。播放队列或当前曲目变化时，更新这两个处理函数。例如，播放到最后一首时，为下一首传入 `null`。
+
+```tsx
+MediaSession.setActionHandler("nexttrack", hasNext ? playNext : null);
+MediaSession.setActionHandler("previoustrack", hasPrevious ? playPrevious : null);
+```
+
+Rust 使用同一组处理函数，动作分别为 `MediaSessionAction::NextTrack` 和 `MediaSessionAction::PreviousTrack`。
+在 Android 上，三个按钮都可用时，紧凑通知依次显示上一首、播放或暂停、下一首。若还注册了停止动作，展开通知即可看到停止按钮。
 
 ## UrlScheme
 

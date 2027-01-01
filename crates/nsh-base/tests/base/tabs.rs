@@ -10,6 +10,9 @@
 //! (no layout events, no JS), springing to the next tab natively as a
 //! layout animation of its frame alone, at once with reduced motion and as
 //! the list is resized; none without `indicatorClass` / `indicatorStyle`.
+//!
+//! A tab reports a press going down and up to an app that has a handler of
+//! them; for the others the platform is asked for the press alone.
 
 use std::sync::{
     Arc, Mutex,
@@ -18,8 +21,8 @@ use std::sync::{
 
 use nsh_base::{tab, tabs};
 use nsh_core::{
-    Color, LayoutCurve, MountItem, NodeId, Size, element::Spring, geometry::Axis, platform::Os,
-    prelude::*,
+    Color, EventKind, LayoutCurve, MountItem, NodeId, Size, element::Spring, geometry::Axis,
+    platform::Os, prelude::*,
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -1131,4 +1134,71 @@ fn local_rtl_unspecified_tabs_trade_left_and_right_and_keep_up_and_down() {
     app.wait_for("text:selected:Three").unwrap();
     app.press_key("up").unwrap();
     app.wait_for("text:selected:Two").unwrap();
+}
+
+/// A tab that hears its presses alone, and one that also hears them go
+/// down and up once "Follow" is pressed.
+#[component]
+fn FollowedTabs() -> impl IntoElement {
+    let follow = signal(false);
+    let [presses, downs, ups] = [(); 3].map(|()| signal(0u32));
+    let count = |n: Signal<u32>| move || n.update(|n| *n += 1);
+    view()
+        .child(tab().on_press(count(presses)).child(text("Plain")))
+        .child(dynamic(move || {
+            let followed = tab().on_press(count(presses)).child(text("Followed"));
+            if follow.get() {
+                followed.on_press_down(count(downs)).on_press_up(count(ups))
+            } else {
+                followed
+            }
+        }))
+        .child(
+            text("Follow")
+                .test_id("follow")
+                .on_press(move || follow.set(true)),
+        )
+        .child(text(move || {
+            format!("{} / {} / {}", presses.get(), downs.get(), ups.get())
+        }))
+}
+
+#[test]
+fn a_tab_asks_for_a_press_going_down_and_up_only_when_the_app_hears_them() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<FollowedTabs>())
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    // Whether each view that takes presses also hears them go down and up,
+    // in the order they were mounted.
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Events { events, .. } = item
+                && events.contains(EventKind::Press)
+            {
+                seen.lock().unwrap().push((
+                    events.contains(EventKind::PressDown),
+                    events.contains(EventKind::PressUp),
+                ));
+            }
+        }
+    });
+    app.first_render().unwrap();
+    let none = (false, false);
+    assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), [none; 3]);
+    app.press("text:Plain").unwrap();
+    app.press("text:Followed").unwrap();
+    app.wait_for("text:2 / 0 / 0").unwrap();
+
+    // Handlers given later are heard.
+    app.press("id:follow").unwrap();
+    app.press("text:Followed").unwrap();
+    app.wait_for("text:3 / 1 / 1").unwrap();
+    assert_eq!(*asked.lock().unwrap(), [(true, true)]);
+    app.press("text:Plain").unwrap();
+    app.wait_for("text:4 / 1 / 1").unwrap();
 }
