@@ -1964,6 +1964,12 @@ fn mount_rows_around_slot(by_js: bool, placed_as: PlacedAs, in_shell: bool) -> C
         return mount_js::<FillsRowsAroundSlot>(&[]);
     }
     let mut c = mount_js::<RowsAroundSlot>(&[]);
+    js_fills_slot(&mut c);
+    c
+}
+
+/// JS fills slot `label` of the component: holder 4, with `page-0` in it.
+fn js_fills_slot(c: &mut Core<FakeEngine>) {
     let create = |id| Op::Create { id, tag: Tag::View };
     let insert = |parent, child| Op::Insert {
         parent,
@@ -1979,9 +1985,8 @@ fn mount_rows_around_slot(by_js: bool, placed_as: PlacedAs, in_shell: bool) -> C
         insert(4, 6),
         insert(2, 4),
     ];
-    apply(&mut c, ops);
+    apply(c, ops);
     let _ = c.commit();
-    c
 }
 
 /// What a [`RowsAroundSlot`] shows, and how many rows that stayed it lost.
@@ -2058,6 +2063,11 @@ fn a_slot_stays_in_a_row_that_stays() {
             apply(&mut c, vec![js_removes(4)]);
             let _ = c.commit();
             check(&c, "taken out", "row-11 row-12 tail".into());
+            // (Rows that stay where they were are not matched again.)
+            write(&mut c, || set_kids(&[11, 20, 0, 12, 14]));
+            check(&c, "a row added", "row-11 row-12 row-14 tail".into());
+            write(&mut c, || set_kids(&[11, 20, 0, 12]));
+            check(&c, "and gone", "row-11 row-12 tail".into());
             write(&mut c, || set_kids(&[13, 11, 20, 0, 12]));
             check(&c, "rows after", "row-13 row-11 row-12 tail".into());
             write(&mut c, || set_pages(2));
@@ -2084,4 +2094,82 @@ fn a_slot_stays_in_a_row_that_stays() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// Rows by [`KIDS`], those with key 0 and 30 the slot itself, then the slot
+/// again while [`GATE`] is open.
+#[component]
+fn SlotTwice(props: LabeledProps) -> impl IntoElement {
+    let rows = signal(vec![0]);
+    KIDS.with(|s| s.set(Some(rows)));
+    let gate = signal(false);
+    GATE.with(|s| s.set(Some(gate)));
+    let label = props.label;
+    let slot = move || label.get_untracked().expect("a slot").element();
+    view()
+        .child(each(
+            rows,
+            |&i| i,
+            move |i, _| match i.get_untracked() {
+                0 | 30 => slot().into_element(),
+                i => view().test_id(&format!("row-{i}")).into_element(),
+            },
+        ))
+        .child(when(move || gate.get(), slot))
+        .child(view().test_id("tail"))
+}
+
+/// Fills the slot of a [`SlotTwice`].
+#[component]
+fn FillsSlotTwice(_props: GroupProps) -> impl IntoElement {
+    view().child(SlotTwice::element(LabeledProps::default()).fill("label", pages(1)))
+}
+
+/// A row that is a slot and stays does not take back what a newer place of
+/// the slot shows, in a region after the rows or in a row added later.
+#[test]
+fn a_row_that_stays_leaves_its_slot_to_a_newer_place() {
+    for by_js in [false, true] {
+        let mount = || {
+            if by_js {
+                let mut c = mount_js::<SlotTwice>(&[]);
+                js_fills_slot(&mut c);
+                // (The row was made before there was a slot.)
+                write(&mut c, || set_kids(&[]));
+                write(&mut c, || set_kids(&[0]));
+                c
+            } else {
+                mount_js::<FillsSlotTwice>(&[])
+            }
+        };
+        let open = |is| GATE.with(Cell::get).unwrap().set(is);
+        let shows = |c: &Core<FakeEngine>, expected: &str| {
+            let (got, gone) = around_slot(c);
+            assert_eq!((got.as_str(), gone), (expected, 0), "by_js {by_js}");
+        };
+
+        let mut c = mount();
+        shows(&c, "page-0 tail");
+        write(&mut c, || open(true));
+        shows(&c, "page-0 tail");
+        write(&mut c, || set_kids(&[0, 1]));
+        shows(&c, "row-1 page-0 tail");
+        write(&mut c, || set_kids(&[2, 0, 1]));
+        shows(&c, "row-2 row-1 page-0 tail");
+
+        let mut c = mount();
+        write(&mut c, || set_kids(&[0, 1, 30]));
+        shows(&c, "row-1 page-0 tail");
+        write(&mut c, || set_kids(&[0, 1, 30, 2]));
+        shows(&c, "row-1 page-0 row-2 tail");
+
+        // (The place that took it from the first row is gone by then.)
+        let mut c = mount();
+        write(&mut c, || open(true));
+        write(&mut c, || open(false));
+        write(&mut c, || set_kids(&[0, 1, 30]));
+        shows(&c, "row-1 page-0 tail");
+        write(&mut c, || set_kids(&[0, 1, 30, 2]));
+        shows(&c, "row-1 page-0 row-2 tail");
+    }
 }

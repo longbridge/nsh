@@ -1252,6 +1252,9 @@ impl<M: TextEngine> Core<M> {
             matched
         };
         self.components.in_item = in_item;
+        if self.components.slot_rows {
+            self.empty_left_slots(&mut out, &mut inst);
+        }
         #[cfg(test)]
         {
             self.components.cleanup_work.regions += 1;

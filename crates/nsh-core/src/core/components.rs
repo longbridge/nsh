@@ -1735,6 +1735,9 @@ pub(super) struct Components {
     /// must not take it away (as `Fill::placement_version` for fills).
     pub(super) slot_placements: FxHashMap<NodeId, u32>,
     pub(super) slot_placement_generation: u32,
+    /// Whether a slot was ever placed with a key, as a row of an `each` that
+    /// is the slot itself ([`Core::empty_left_slots`]).
+    pub(super) slot_rows: bool,
     /// The slot nodes whose props wait for the next commit
     /// ([`Core::settle_slots`]), and whether one runs: nothing waits then.
     pub(super) slots_waiting: Vec<NodeId>,
@@ -2075,6 +2078,7 @@ impl Default for Components {
             committing: false,
             slot_placements: FxHashMap::default(),
             slot_placement_generation: 0,
+            slot_rows: false,
             adopted: FxHashMap::default(),
             fill_holders: FxHashSet::default(),
             parted: Vec::new(),
@@ -6405,9 +6409,6 @@ impl<M: TextEngine> Core<M> {
                         after_kept = at + 1;
                         old[at].take()
                     }) {
-                        Some(e) if e.part == Part::Slot && self.slot_left(&e) => {
-                            out.push(self.empty_slot_row(e));
-                        }
                         Some(e) => out.push(e),
                         None => {
                             #[cfg(test)]
@@ -6525,6 +6526,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 let mut e = Expanded::js(0, Part::Filled(name));
                 // (A row that is the slot, as with `JsChild` below.)
+                self.components.slot_rows |= el.key.is_some();
                 e.key = el.key;
                 out.push(e);
             }
@@ -7747,6 +7749,7 @@ impl<M: TextEngine> Core<M> {
         // Its events are the component's first (`component_event` finds it
         // by its host); the node stays JS's or the placing view's.
         let events = self.apply_slot_handlers(node, host, &el, inst);
+        self.components.slot_rows |= el.key.is_some();
         Expanded {
             id: node,
             tag: Tag::View,
@@ -7792,16 +7795,43 @@ impl<M: TextEngine> Core<M> {
             && self.components.slot_placements.get(&e.id).copied() != Some(e.filled_placement)
     }
 
-    /// What is left of `e`, a row that stays and was a slot whose node has
-    /// left it ([`Self::slot_left`]): its key, and a slot nothing fills.
+    /// Empties each row in `out`, a region's, that was a slot and stays while
+    /// what fills the slot is no longer there: JS took it out, or a newer
+    /// element placed it, maybe in `out` too. Its nodes are not the row's to
+    /// place again; what is left is its key, and a slot nothing fills.
     #[cold]
     #[inline(never)]
-    fn empty_slot_row(&mut self, mut e: Expanded) -> Expanded {
-        let mut row = Expanded::js(0, Part::Filled(""));
-        row.key = e.key.take();
-        // (The node is not its own to take away: only the tooltip it gave.)
-        self.release_expanded(e);
-        row
+    pub(super) fn empty_left_slots(&mut self, out: &mut [Expanded], inst: &mut Instance) {
+        for i in 0..out.len() {
+            let e = &out[i];
+            let left = e.key.is_some()
+                && match e.part {
+                    Part::Slot => self.slot_left(e),
+                    Part::Filled(name) => {
+                        let fill = inst.fills.iter().find(|f| f.name == name);
+                        // (One without a version is new in this run. Shown
+                        // nowhere since the newer one went, it comes back.)
+                        e.filled_placement != 0
+                            && (fill.is_some_and(|f| {
+                                f.at != Placement::None && f.placement_version != e.filled_placement
+                            }) || out
+                                .iter()
+                                .any(|o| o.part == e.part && o.filled_placement == 0))
+                    }
+                    _ => false,
+                };
+            if left {
+                let mut row = Expanded::js(0, Part::Filled(""));
+                row.key = out[i].key.take();
+                let e = std::mem::replace(&mut out[i], row);
+                // (Of a node placed elsewhere, only the tooltip it gave.)
+                for c in &e.children {
+                    self.unplace_filled(c, inst);
+                    self.unplace_children(c, inst);
+                }
+                self.release_expanded(e);
+            }
+        }
     }
 
     /// Stamps the placement version of a `Part::Slot` node: a placeholder
