@@ -531,6 +531,7 @@ canvas(move || {
 - Each drawing re-records everything. Keep the work proportional to what is shown, and keep data that changes every frame in animated values rather than signals.
 - Split a drawing that has a static part and a frequently changing part into two canvases stacked on top of each other, so only one redraws.
 - Inside a zooming scroll view, canvases are drawn again at the zoomed resolution when the zoom ends.
+- For thousands of items that the user pans and zooms, use a `gpuView`: [Large scenes that pan and zoom](./coding-guides.md#large-scenes-that-pan-and-zoom).
 
 ## Related
 

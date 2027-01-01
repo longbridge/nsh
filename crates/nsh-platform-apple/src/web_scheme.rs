@@ -77,14 +77,15 @@ pub struct SchemeServer(Retained<WebSchemeHandler>);
 impl Drop for SchemeServer {
     fn drop(&mut self) {
         let owner = self.0.owner();
-        let gone: Vec<Kept> = TASKS.with(|tasks| {
+        // `try_with`: the web view may drop as the thread ends.
+        let gone: Result<Vec<Kept>, _> = TASKS.try_with(|tasks| {
             tasks
                 .borrow_mut()
                 .extract_if(|_, kept| kept.owner == owner)
                 .map(|(_, kept)| kept)
                 .collect()
         });
-        for kept in gone {
+        for kept in gone.unwrap_or_default() {
             kept.cancel.cancel();
         }
     }

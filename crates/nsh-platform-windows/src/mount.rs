@@ -89,6 +89,9 @@ pub(crate) struct Mounter {
     /// selection JS set with it in the batch is stale too (its offsets are
     /// for the text JS had, not for what the user typed since).
     stale_values: Vec<NodeId>,
+    /// The inputs this batch made with `autoFocus`: they take the focus once
+    /// it is applied ([`Mounter::take_auto_focus`]).
+    auto_focus: Vec<NodeId>,
     /// Scroll views whose children or sticky list changed in this batch and
     /// need [`crate::scroll::front_sticky`] once the batch is applied.
     dirty_sticky: FxHashSet<NodeId>,
@@ -172,6 +175,7 @@ impl Mounter {
             carried: Default::default(),
             rtl: false,
             stale_values: Vec::new(),
+            auto_focus: Vec::new(),
             dirty_sticky: FxHashSet::default(),
             pending_unparents: DetachBatch::new(),
             in_batch: false,
@@ -229,6 +233,7 @@ impl Mounter {
         self.bars_moved = false;
         self.content_changed = false;
         self.unfocused.clear();
+        self.auto_focus.clear();
     }
 
     /// The focused stops the batch moved, taken out of the tree and put back
@@ -252,6 +257,9 @@ impl Mounter {
         self.in_batch = false;
         let content_changed = std::mem::replace(&mut self.content_changed, false);
         self.flush_unparents();
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus(surface);
+        }
         crate::transition::end_batch(surface, |p| self.views.get(p.id()).as_ref() == Some(p));
         self.report_moved_blurs(surface);
         self.unfocused.clear();
@@ -285,6 +293,19 @@ impl Mounter {
         crate::popup::sync(surface);
         if content_changed {
             crate::input::content_moved(surface, None);
+        }
+    }
+
+    /// Gives the inputs the batch made with `autoFocus` the focus. An input's
+    /// value comes after its configuration: `selectTextOnFocus` selects what
+    /// is there as the focus arrives (#9484).
+    #[cold]
+    #[inline(never)]
+    fn take_auto_focus(&mut self, surface: &Rc<Surface>) {
+        for id in std::mem::take(&mut self.auto_focus) {
+            if let Some(view) = &self.get(id) {
+                crate::text_input::auto_focus(surface, view);
+            }
         }
     }
 
@@ -344,7 +365,12 @@ impl Mounter {
                     *moved |= crate::input::holds(child, &stop.view);
                 }
                 match child.kind() {
-                    ViewKind::Modal => return crate::navigation::present(surface, child),
+                    ViewKind::Modal => {
+                        // A field behind it had the focus first, and gets it
+                        // back as the modal closes.
+                        self.take_auto_focus(surface);
+                        return crate::navigation::present(surface, child);
+                    }
                     ViewKind::HeaderItem => {
                         crate::transition::moving(surface, child, Some(parent));
                         return crate::navigation::header_item(surface, parent, child);
@@ -723,8 +749,10 @@ impl Mounter {
             }
             MountItem::LayoutAnimation(a) => self.layout_animation = Some(*a),
             MountItem::Input { id, config } => {
-                if let Some(view) = &self.get(*id) {
-                    crate::text_input::config(surface, view, config);
+                if let Some(view) = &self.get(*id)
+                    && crate::text_input::config(surface, view, config)
+                {
+                    self.auto_focus.push(*id);
                 }
             }
             MountItem::InputValue { id, text, count } => {
@@ -838,7 +866,12 @@ impl Mounter {
         detach(surface, view);
     }
 
-    fn command(&self, surface: &Rc<Surface>, id: NodeId, command: &Command) {
+    fn command(&mut self, surface: &Rc<Surface>, id: NodeId, command: &Command) {
+        // What the app asks for in the batch comes after `autoFocus`, and
+        // wins: a `focus()` elsewhere, a selection.
+        if !self.auto_focus.is_empty() {
+            self.take_auto_focus(surface);
+        }
         let view = self.views.get(id);
         let view = view.as_ref();
         match command {

@@ -115,12 +115,8 @@ api! {
     webkit_user_content_manager_unregister_script_message_handler: fn(Ptr, *const c_char, *const c_char);
     webkit_user_content_manager_add_script: fn(Ptr, Ptr);
     webkit_user_content_manager_remove_all_scripts: fn(Ptr);
-    webkit_user_content_manager_add_style_sheet: fn(Ptr, Ptr);
-    webkit_user_content_manager_remove_all_style_sheets: fn(Ptr);
     webkit_user_script_new: fn(*const c_char, c_int, c_int, *const *const c_char, *const *const c_char) -> Ptr;
     webkit_user_script_unref: fn(Ptr);
-    webkit_user_style_sheet_new: fn(*const c_char, c_int, c_int, *const *const c_char, *const *const c_char) -> Ptr;
-    webkit_user_style_sheet_unref: fn(Ptr);
     webkit_network_session_new: fn(*const c_char, *const c_char) -> Ptr;
     webkit_network_session_new_ephemeral: fn() -> Ptr;
     webkit_network_session_get_cookie_manager: fn(Ptr) -> Ptr;
@@ -506,9 +502,8 @@ pub(crate) enum UserScriptInjectionTime {
     End = 1,
 }
 
-/// `WEBKIT_USER_CONTENT_INJECT_TOP_FRAME`, `WEBKIT_USER_STYLE_LEVEL_USER`.
+/// `WEBKIT_USER_CONTENT_INJECT_TOP_FRAME`.
 const TOP_FRAME: c_int = 1;
-const STYLE_LEVEL_USER: c_int = 0;
 /// `WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE`.
 const COOKIES_SQLITE: c_int = 1;
 /// `SOUP_MESSAGE_HEADERS_RESPONSE`.
@@ -691,29 +686,6 @@ impl UserContentManager {
     pub(crate) fn remove_all_scripts(&self) {
         // SAFETY: a live manager.
         unsafe { (loaded().webkit_user_content_manager_remove_all_scripts)(self.raw()) }
-    }
-
-    /// Adds a user style sheet to the top frame.
-    pub(crate) fn add_style_sheet(&self, source: &str) {
-        let api = loaded();
-        let source = c(source);
-        // SAFETY: a new sheet, referenced by the manager, then released.
-        unsafe {
-            let sheet = (api.webkit_user_style_sheet_new)(
-                source.as_ptr(),
-                TOP_FRAME,
-                STYLE_LEVEL_USER,
-                ptr::null(),
-                ptr::null(),
-            );
-            (api.webkit_user_content_manager_add_style_sheet)(self.raw(), sheet);
-            (api.webkit_user_style_sheet_unref)(sheet);
-        }
-    }
-
-    pub(crate) fn remove_all_style_sheets(&self) {
-        // SAFETY: a live manager.
-        unsafe { (loaded().webkit_user_content_manager_remove_all_style_sheets)(self.raw()) }
     }
 
     /// `script-message-received::<name>`, with the message as a string.

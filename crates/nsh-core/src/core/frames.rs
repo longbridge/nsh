@@ -169,7 +169,7 @@ impl<M: TextEngine> Core<M> {
             }
             return;
         }
-        let node = &self.nodes[key as usize];
+        let mut node = &self.nodes[key as usize];
         let unrounded = *self.layout.unrounded_layout(layout);
         let ratio = self.frame_ratio();
         // A scroll that moves a table's rows walks the rows' origin, not
@@ -181,6 +181,10 @@ impl<M: TextEngine> Core<M> {
                 self.queue_if_wider(key, layout);
             }
             return;
+        }
+        if node.scroll.is_some() && !self.resized_roots.is_empty() {
+            self.anchor_before_frames(key);
+            node = &self.nodes[key as usize];
         }
         self.layout.emitted(layout);
         // A scroll view's bar is not mirrored: it sits over the viewport,
