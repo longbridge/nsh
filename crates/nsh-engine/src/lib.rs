@@ -8086,8 +8086,6 @@ fn handle<M: TextEngine>(
     handle_in_app_points(script, state, message, false)
 }
 
-/// [`handle`] for a message in the app's points; `replayed`: an event that
-/// waited in [`AreaWaits`].
 /// Whether an `onCompositionChange` says that an input method composes, not
 /// that it stopped.
 fn composes(payload: &EventPayload) -> bool {
@@ -8103,6 +8101,8 @@ fn ends_composition(message: &Message) -> bool {
     matches!(message, Message::Event(_, EventKind::CompositionChange, payload, ..) if !composes(payload))
 }
 
+/// [`handle`] for a message in the app's points; `replayed`: an event that
+/// waited in [`AreaWaits`].
 fn handle_in_app_points<M: TextEngine>(
     script: Option<&Script>,
     state: &mut State<M>,
