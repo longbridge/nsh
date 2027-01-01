@@ -51,8 +51,8 @@ use nsh_core::{
     AttributedText, EventKind, EventPayload, NodeId, PayloadValue, TextLayout,
     geometry::{Bounds, Point, Points},
     selection::{
-        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, autoscroll_step,
-        expand_hit_frame, marker_of, reading_order, reorder,
+        Direction, KeptRows, Movement, SelectionDocument, SelectionModel, SelectionTexts,
+        autoscroll_step, expand_hit_frame, marker_of, reading_order, reorder,
     },
 };
 use rustc_hash::FxHashMap;
@@ -201,6 +201,17 @@ impl SelectionTexts for Texts {
             )
             .offset
         })
+    }
+
+    fn range_bounds(&self, i: usize, range: std::ops::Range<u32>) -> Option<Bounds<Points>> {
+        let item = &self.items[i];
+        let layout = item.layout.downcast::<LinuxLayout>()?;
+        let mut rects = Vec::new();
+        layout.range_rects(range, &mut rects);
+        let mut bounds = rects.into_iter().reduce(|a, b| a.union(&b))?;
+        bounds.origin.x += item.frame.origin.x;
+        bounds.origin.y += item.frame.origin.y;
+        Some(bounds)
     }
 }
 
@@ -756,8 +767,76 @@ fn autoscroll(surface: &Rc<Surface>) {
 
 // --- Keys and copying ---------------------------------------------------------------
 
-/// A key pressed while focus is in the area: Ctrl+A, Ctrl+C,
-/// Ctrl+Insert, Escape.
+/// The move Shift with an arrow key, Home or End makes the end of a
+/// selection take: by a character or a line and to the line's edges, with
+/// Ctrl by a word or a paragraph and to the texts' edges.
+fn extend_key(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<(Movement, Direction)> {
+    use gdk::{Key, ModifierType};
+    if !modifiers.contains(ModifierType::SHIFT_MASK)
+        || modifiers
+            .intersects(ModifierType::ALT_MASK | ModifierType::SUPER_MASK | ModifierType::META_MASK)
+    {
+        return None;
+    }
+    let ctrl = modifiers.contains(ModifierType::CONTROL_MASK);
+    let by = |plain, with_ctrl| if ctrl { with_ctrl } else { plain };
+    Some(match key {
+        Key::Left | Key::KP_Left => (by(Movement::Character, Movement::Word), Direction::Backward),
+        Key::Right | Key::KP_Right => (by(Movement::Character, Movement::Word), Direction::Forward),
+        Key::Up | Key::KP_Up => (by(Movement::Line, Movement::Paragraph), Direction::Backward),
+        Key::Down | Key::KP_Down => (by(Movement::Line, Movement::Paragraph), Direction::Forward),
+        Key::Home | Key::KP_Home => (
+            by(Movement::LineEdge, Movement::Document),
+            Direction::Backward,
+        ),
+        Key::End | Key::KP_End => (
+            by(Movement::LineEdge, Movement::Document),
+            Direction::Forward,
+        ),
+        _ => return None,
+    })
+}
+
+/// A key moved the focus of area `id`'s selection by `movement`: shows it,
+/// with the end that moved scrolled into view. False without an anchor
+/// (nothing pressed in the area), and under a dialog.
+fn extend(surface: &Rc<Surface>, id: NodeId, (movement, direction): (Movement, Direction)) -> bool {
+    let Some(area) =
+        view_of(surface, id).filter(|area| crate::navigation::in_focus_scope(surface, area))
+    else {
+        return false;
+    };
+    let texts = collect(&area);
+    let (changed, end) = {
+        let mut areas = surface.selection.areas.borrow_mut();
+        let Some(a) = areas.get_mut(&id) else {
+            return false;
+        };
+        let changed = a.model.texts_changed(&texts);
+        if a.model.focus().is_none() {
+            return false;
+        }
+        let changed = a.model.extend(&texts, movement, direction) || changed;
+        (changed, a.model.focus().zip(a.model.focus_caret(&texts)))
+    };
+    if changed {
+        select(surface, id, &area, &texts);
+        set_primary(surface, &area);
+    }
+    if let Some((focus, caret)) = end {
+        let (at, size) = (caret.origin, caret.size);
+        crate::scroll::reveal_rect(
+            surface,
+            &texts.items[focus.text].view,
+            &area,
+            &graphene::Rect::new(at.x.0, at.y.0, size.width.0, size.height.0),
+        );
+    }
+    true
+}
+
+/// A key pressed while focus is in the area: Shift with an arrow key, Home
+/// or End ([`extend_key`]), Ctrl+A, Ctrl+C, Ctrl+Insert, Escape.
 fn key_in(surface: &Rc<Surface>, id: NodeId, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
     use gdk::Key;
     let ctrl = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
@@ -767,6 +846,9 @@ fn key_in(surface: &Rc<Surface>, id: NodeId, key: gdk::Key, modifiers: gdk::Modi
         .borrow()
         .get(&id)
         .is_some_and(|a| !a.model.is_empty());
+    if let Some(by) = extend_key(key, modifiers) {
+        return extend(surface, id, by);
+    }
     match key {
         Key::c | Key::C | Key::Insert if ctrl && selected => copy(surface, id),
         Key::a | Key::A if ctrl => select_all(surface, id),
@@ -1429,6 +1511,100 @@ The allow list is saved with one click. The Worker checks every address before i
             assert!(GtkWindowExt::focus(&window).is_some());
             click("alpha beta gamma");
             assert!(GtkWindowExt::focus(&window).is_none());
+        });
+    }
+
+    /// A selectable view around a scroll view, with a text in view and one
+    /// below it.
+    #[component]
+    fn Rows() -> impl IntoElement {
+        let row = |label| view().h(px(90.0)).items_start().child(text(label));
+        view().selectable(true).child(
+            scroll()
+                .test_id("rows")
+                .w(px(300.0))
+                .h(px(40.0))
+                .child(row("First row"))
+                .child(row("Last row")),
+        )
+    }
+
+    /// Shift with an arrow key, Home or End moves the end the drag left,
+    /// whichever way it went, and scrolls it into view.
+    #[test]
+    fn shift_keys_move_the_dragged_end_and_reveal_it() {
+        use gdk::{Key, ModifierType as M};
+        run(|| {
+            let surface = surface();
+            surface.start(nsh_engine::EngineConfig::new(nsh_engine::Root::of::<Rows>()));
+            let window = show(&surface);
+            window.set_default_size(400, 200);
+            let views =
+                || -> Vec<NshView> { surface.mounter.borrow().views.values().cloned().collect() };
+            let find = |s: &str| {
+                views().into_iter().find(|v| {
+                    v.is_mapped() && v.state().text.as_ref().is_some_and(|t| t.text.text == *s)
+                })
+            };
+            assert!(wait_until(|| find("First row").is_some()));
+            wait_until(|| false);
+            let first = find("First row").unwrap();
+            let last = find("Last row").unwrap();
+            let area = area_of(&first).expect("in a selectable view");
+            let width = first.width() as f32;
+            let drag = |from: f32, to: f32| {
+                let at = |x: f32| {
+                    let p = first
+                        .compute_point(&surface.root, &graphene::Point::new(x, 8.0))
+                        .unwrap();
+                    (p.x(), p.y())
+                };
+                begin(&surface, &area, at(from), 0.0, M::empty(), false);
+                let (x, y) = at(to);
+                assert!(dragged(&surface, x, y));
+                released(&surface);
+            };
+            let text = || selected(&surface, area.id()).map(|(_, text, _)| text);
+            let press = |key, modifiers| {
+                // As GTK delivers them: to the widget with the focus.
+                assert!(area.has_focus());
+                key_in(&surface, area.id(), key, M::SHIFT_MASK | modifiers)
+            };
+            let top = || {
+                let root = surface.root.upcast_ref::<gtk::Widget>();
+                last.compute_point(root, &graphene::Point::new(0.0, 0.0))
+                    .unwrap()
+                    .y()
+            };
+            drag(width, 0.0);
+            assert_eq!(text().as_deref(), Some("First row"));
+            assert!(press(Key::Right, M::empty()));
+            assert_eq!(text().as_deref(), Some("irst row"));
+            drag(0.0, width);
+            assert!(press(Key::Left, M::empty()));
+            assert_eq!(text().as_deref(), Some("First ro"));
+            assert!(press(Key::Left, M::CONTROL_MASK));
+            assert_eq!(text().as_deref(), Some("First "));
+            assert!(press(Key::End, M::empty()));
+            assert_eq!(text().as_deref(), Some("First row"));
+            let before = top();
+            assert!(press(Key::End, M::CONTROL_MASK));
+            assert_eq!(text().as_deref(), Some("First row\n\nLast row"));
+            assert!(wait_until(|| top() < before - 40.0), "the end stays hidden");
+            // Back to the anchor, and on from there.
+            assert!(press(Key::Home, M::CONTROL_MASK));
+            assert_eq!(text(), None);
+            assert!(wait_until(|| top() > before - 1.0));
+            assert!(press(Key::Down, M::empty()));
+            assert_eq!(text().as_deref(), Some("First row"));
+            assert!(press(Key::Down, M::CONTROL_MASK));
+            assert_eq!(text().as_deref(), Some("First row\n\nLast row"));
+            assert!(press(Key::Up, M::CONTROL_MASK));
+            assert_eq!(text().as_deref(), Some("First row"));
+            // Alt's are going back and the window manager's.
+            assert!(!press(Key::Left, M::ALT_MASK));
+            clear(&surface, area.id());
+            assert!(!key_in(&surface, area.id(), Key::Right, M::SHIFT_MASK));
         });
     }
 

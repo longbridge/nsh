@@ -33,7 +33,7 @@ static PROGRAM: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// deleted: Linux then reports `<old path> (deleted)` and macOS the moved
 /// bundle, and starting either would fail or run what is gone.
 pub fn remember_program() {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = started_program() {
         *PROGRAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(exe);
     }
 }
@@ -53,13 +53,48 @@ pub(crate) fn set_program(path: PathBuf) {
 }
 
 /// The program the app runs from: the one [`remember_program`] took before
-/// something replaced the app on disk, else this process' executable. What
-/// a restart starts, and what the desktops' login items start at login.
+/// something replaced the app on disk, else this process' executable, or the
+/// AppImage it is in. What a restart starts, and what the desktops' login
+/// items start at login.
 pub fn program_path() -> io::Result<PathBuf> {
     match PROGRAM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         Some(exe) => Ok(exe),
-        None => std::env::current_exe(),
+        None => started_program(),
     }
+}
+
+/// What the user started: this process' executable, or the AppImage it is in.
+fn started_program() -> io::Result<PathBuf> {
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    if let Some(image) = app_image() {
+        return Ok(image);
+    }
+    std::env::current_exe()
+}
+
+/// The AppImage this process' executable is in. It is mounted (or unpacked)
+/// in a temporary directory for as long as the app runs, so a path in there
+/// starts nothing once the app has quit; the AppImage itself does.
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+fn app_image() -> Option<PathBuf> {
+    image_around(
+        &std::env::current_exe().ok()?,
+        &std::env::var_os("APPIMAGE")?,
+        &std::env::var_os("APPDIR")?,
+    )
+}
+
+/// The AppImage `image` (`$APPIMAGE`) if `exe` is in its mount `mount`
+/// (`$APPDIR`): a program an AppImage starts inherits both variables, and
+/// runs from elsewhere.
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+fn image_around(exe: &Path, image: &std::ffi::OsStr, mount: &std::ffi::OsStr) -> Option<PathBuf> {
+    let (image, mount) = (Path::new(image), Path::new(mount));
+    let inside = || {
+        // `exe` has no symbolic links left; the temporary directory may.
+        exe.starts_with(mount) || mount.canonicalize().is_ok_and(|m| exe.starts_with(m))
+    };
+    (image.is_absolute() && mount.is_absolute() && inside()).then(|| image.to_owned())
 }
 
 /// What runs once the app's run has ended ([`run_at_exit`]): an update
@@ -225,6 +260,36 @@ mod tests {
     fn a_remembered_program_is_started_again() {
         remember_program();
         assert_eq!(program_path().unwrap(), std::env::current_exe().unwrap());
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[test]
+    fn an_app_in_an_appimage_runs_from_the_appimage() {
+        use std::ffi::OsStr;
+        let image = OsStr::new("/home/me/Demo-x86_64.AppImage");
+        let mount = OsStr::new("/tmp/.mount_DemoAbCdEf");
+        let exe = Path::new("/tmp/.mount_DemoAbCdEf/usr/lib/com.a.b/Demo");
+        assert_eq!(
+            image_around(exe, image, mount).as_deref(),
+            Some(Path::new(image))
+        );
+        // Started by another AppImage's app, which left it the variables.
+        assert_eq!(
+            image_around(Path::new("/opt/demo/Demo"), image, mount),
+            None
+        );
+        assert_eq!(image_around(exe, OsStr::new(""), mount), None);
+        assert_eq!(image_around(exe, image, OsStr::new("")), None);
+
+        // `$TMPDIR` through a symbolic link.
+        let root = std::env::temp_dir().join(format!("nsh-restart-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real/.mount_Demo")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let exe = root.canonicalize().unwrap().join("real/.mount_Demo/Demo");
+        let linked = root.join("link/.mount_Demo");
+        assert!(image_around(&exe, image, linked.as_os_str()).is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn strings(program: Vec<OsString>) -> Vec<String> {

@@ -560,7 +560,10 @@ impl nsh_core::element::CallbackArgs for FakeArgs {
 impl JsValue for ModuleFakes {
     fn ts_type(_types: &mut TsTypes) -> String {
         // Not `unknown | …`, which is `unknown` and leaves the arrows untyped.
-        "Record<string, Record<string, {} | null | ((...args: any[]) => unknown)>>".into()
+        // (`{}` takes strings, numbers and booleans too, on nshs only
+        // where it knows which one.)
+        "Record<string, Record<string, {} | string | number | boolean | null | ((...args: any[]) => unknown)>>"
+            .into()
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {

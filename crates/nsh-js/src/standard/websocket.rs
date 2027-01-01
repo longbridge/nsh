@@ -308,30 +308,33 @@ fn open<'js>(
                 crate::web::blob::blob_of(cx.as_raw().as_ptr(), data.as_raw())
                     .map_err(|_| rquickjs::Error::Exception)?
             {
-                if blob.bytes().len() > MAX_MESSAGE {
+                if blob.len() > MAX_MESSAGE {
                     return Err(Exception::throw_range(
                         &cx,
                         "WebSocket message exceeds 8 MiB",
                     ));
                 }
-                WebSocketData::Bytes(blob.bytes().to_vec())
+                WebSocketData::Bytes(
+                    blob.read(cx.as_raw().as_ptr())
+                        .map_err(|_| rquickjs::Error::Exception)?,
+                )
             } else {
-                // SAFETY: the value remains alive until its bytes have been copied.
-                let bytes =
-                    unsafe { crate::web::js::bytes_of(cx.as_raw().as_ptr(), data.as_raw()) }
-                        .ok_or_else(|| {
-                            Exception::throw_type(
-                                &cx,
-                                "send expects text, Blob, ArrayBuffer or a typed array",
-                            )
-                        })?;
-                if bytes.len() > MAX_MESSAGE {
+                let raw = cx.as_raw().as_ptr();
+                let length = crate::web::js::byte_length(raw, data.as_raw()).ok_or_else(|| {
+                    Exception::throw_type(
+                        &cx,
+                        "send expects text, Blob, ArrayBuffer or a typed array",
+                    )
+                })?;
+                if length > MAX_MESSAGE {
                     return Err(Exception::throw_range(
                         &cx,
                         "WebSocket message exceeds 8 MiB",
                     ));
                 }
-                WebSocketData::Bytes(bytes.to_vec())
+                let bytes = crate::web::js::buffer_source(raw, data.as_raw())
+                    .map_err(|_| rquickjs::Error::Exception)?;
+                WebSocketData::Bytes(bytes.unwrap_or_default())
             };
             let size = match &data {
                 WebSocketData::Text(text) => text.len(),
