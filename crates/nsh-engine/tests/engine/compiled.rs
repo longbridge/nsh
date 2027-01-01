@@ -2810,11 +2810,15 @@ const results = [
   `captureKeys:${attempt(() => <View focusable captureKeys={huge() as never} />)}`,
 ];
 // A start returns a promise: what it cannot decode rejects it.
-const settled = (start: () => Promise<unknown>) =>
-  start().then(
-    () => "resolved",
-    (e: Error) => `${e.name}${e.message.includes("cannot be read") ? "" : `(${e.message})`}`,
-  );
+// (On nshs the call throws what is not of the argument's type.)
+const settled = async (start: () => Promise<unknown>) => {
+  try {
+    await start();
+    return "resolved";
+  } catch (e) {
+    return `${e.name}${e.message.includes("cannot be read") ? "" : `(${e.message})`}`;
+  }
+};
 Promise.all([
   settled(() => Animated.timing(value, { toValue: 1, easing: huge() as never }).start()),
   settled(() => Animated.decay(value, { velocity: 1, clamp: huge() as never }).start()),
@@ -2852,7 +2856,10 @@ fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
     // (On nshs what a native component and `clamp` are given is refused as
     // any other.)
     let (native, clamp) = match crate::vm::nshs() {
-        true => ("RangeError", "RangeError"),
+        true => (
+            "RangeError",
+            "TypeError(2097152 elements given for a tuple of 2)",
+        ),
         false => (
             "RangeError(a native component value is nested deeper than 64 or has more than \
              1048576 entries)",

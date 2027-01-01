@@ -1834,11 +1834,11 @@ fn reactive_list_fling_materializes_urgent_children_and_bounds_unmeasured_binds(
 import { mount } from "nsh";
 import { list, element, prop, append, insert } from "nsh:rt";
 
-function rowHeight(i) {
+function rowHeight(i: number) {
   const m = i % 3;
   return m === 0 ? 240 : m === 1 ? 480 : 600;
 }
-function makeRow(i) {
+function makeRow(i: number) {
   const h = rowHeight(i);
   const row = element("view");
   prop(row, "style", { width: "100%", height: h, flexDirection: "column", flexShrink: 0 });
@@ -1944,7 +1944,7 @@ mount(() => {
 import { mount } from "nsh";
 import { list, element, prop, append, insert } from "nsh:rt";
 
-function makeRow(i) {
+function makeRow(i: number) {
   const row = element("view");
   prop(row, "style", { width: "100%", height: 400, flexDirection: "column", flexShrink: 0 });
   for (let k = 0; k < 120; k++) {
@@ -2038,11 +2038,11 @@ fn end_after_scroll_in_place(buttons: &[&str]) -> (f32, f32) {
 
     let mut app = Paced::start(
         r#"
-import { List, Text, View, mount, signal } from "nsh";
+import { List, Text, View, mount, signal, type ListRef } from "nsh";
 const rows = signal(Array.from({ length: 40 }, (_, i) => i));
 const log = signal("");
 const bar = signal(false);
-let list;
+let list!: ListRef;
 function App() {
   return <View style={{ flex: 1 }}>
     <Text>{log()}</Text>
@@ -2136,10 +2136,10 @@ fn an_animated_scroll_to_the_end_after_a_jump_follows_the_end() {
 
     let mut app = Paced::start(
         r#"
-import { List, View, mount, signal } from "nsh";
+import { List, View, mount, signal, type ListRef } from "nsh";
 const rows = Array.from({ length: 40 }, (_, i) => i);
 const bar = signal(false);
-let list;
+let list!: ListRef;
 function App() {
   return <View style={{ flex: 1 }}>
     <View testID="end" onPress={() => list.scrollToEnd({ animated: false })} />
