@@ -997,7 +997,7 @@ export function Badge(props: { label: string }) {
 
 导出的标识是包名本身或以它开头（`acme-badge`、`acme-badge/icons`），文件都在仓库之内。应用像导入自己的模块一样导入它，`nsh check` 用它的源码检查应用的 TSX。给版本打标签即发布（`git tag v0.1.0 && git push --tags`），标签的版本必须与 `nsh.json` 里的一致。
 
-`"exports"` 登记的是 nshm 的代码。放在应用目录内（例如 `ext/`）的 nshm 从代码里导出图片、音频、视频和字体，每个一行。它们随应用一起发布，类型与直接导入文件时相同：图片是 `ImageAsset`，其余是字符串。
+`"exports"` 登记的是 nshm 的代码。nshm 从代码里导出图片、音频、视频和字体，每个一行。它们随应用一起发布（已安装的 nshm，其文件位于 `asset:/@acme-badge/` 之下），类型与直接导入文件时相同：图片是 `ImageAsset`，其余是字符串。
 
 ```tsx
 // src/index.tsx
