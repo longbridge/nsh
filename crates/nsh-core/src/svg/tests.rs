@@ -1182,6 +1182,78 @@ fn svg_safety_text_in_markers_on_large_circles_is_bounded() {
     assert_eq!(check(&styled(r#"circle r="100""#)), Ok(true));
 }
 
+/// A path with an arc of this radius, many times.
+fn arcs(radius: &str, times: usize) -> String {
+    let arc = format!("{radius} {radius} 0 119 9 ").repeat(times);
+    format!(r#"<path d="M0 0a{arc}""#)
+}
+
+#[test]
+fn svg_safety_markers_on_large_arcs_are_bounded() {
+    // usvg makes more curves of a large arc than of a small one, and draws a middle marker
+    // for each.
+    let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(300));
+    let paths = r#"<path d="M0 0L1 1"/>"#.repeat(5000);
+    let marker = |id: &str, content: &str| format!(r#"<marker id="{id}">{content}</marker>"#);
+    for (content, error) in [(&text, Error::TooMuchText), (&paths, Error::TooManyNodes)] {
+        let has_text = content == &text;
+        let counted = |document: &dyn Fn(&str) -> String| {
+            for radius in ["1", "100", "100000"] {
+                let document = document(&arcs(radius, 5));
+                assert_eq!(check(&document), Ok(has_text), "{}", &document[..300]);
+            }
+            let document = document(&arcs("9e13", 5));
+            assert_eq!(check(&document), Err(error.clone()), "{}", &document[..300]);
+        };
+        let m = marker("m", content);
+        let mid = r#"marker-mid="url(#m)""#;
+        counted(&|path| format!("{OPEN}{m}{path} {mid}/></svg>"));
+        counted(&|path| format!("{OPEN}{path} {mid}/>{m}</svg>"));
+        counted(&|path| format!("{OPEN}{m}{} {mid}/></svg>", path.replace("0a", "0&#97;")));
+        counted(&|path| format!(r#"{OPEN}{m}<g {mid}>{path}/></g></svg>"#));
+        counted(&|path| format!(r#"{OPEN}{m}{path} style="marker:url(#m)"/></svg>"#));
+        // The path is read before there is a middle marker.
+        counted(&|path| {
+            format!(r##"{OPEN}{path} id="p"/>{m}<use href="#p" {mid}/><path d="M0 0"/></svg>"##)
+        });
+        // By rules for all elements, for a class, and for one that is in a resource.
+        for rule in ["path", ".a", "g .a"] {
+            counted(&|path| {
+                format!(
+                    r#"{OPEN}<style>{rule}{{marker-mid:url(#m)}}</style>{m}<g>{path} class="a"/></g></svg>"#
+                )
+            });
+        }
+        counted(&|path| {
+            format!(
+                r#"{OPEN}<style>.a{{marker-mid:url(#m)}}</style>{m}<mask id="k">{path} class="a"/></mask><path mask="url(#k)" d="M0 0h9v9z"/></svg>"#
+            )
+        });
+        // What only the exact count tells: an id that takes quotes to name.
+        counted(&|path| {
+            format!(
+                r#"{OPEN}{}{path} marker-mid="url('#m x')"/></svg>"#,
+                marker("m x", content)
+            )
+        });
+    }
+    // Once more for each marker in a marker.
+    let nested = |path: &str| {
+        let inner = marker("a", r#"<path d="M0 0h1"/>"#);
+        let outer = marker("b", &format!(r#"{path} marker-mid="url(#a)"/>"#));
+        format!(r#"{OPEN}{inner}{outer}{path} marker-mid="url(#b)"/></svg>"#)
+    };
+    assert_eq!(check(&nested(&arcs("9e13", 20))), Err(Error::TooManyNodes));
+    assert_eq!(check(&nested(&arcs("100", 20))), Ok(false));
+    // A marker at an end is drawn once, and there are few of an arc that is alone.
+    let m = marker("m", &text);
+    for (radius, times, property) in [("9e13", 100, "marker-end"), ("9e9", 1, "marker-mid")] {
+        let path = arcs(radius, times);
+        let document = format!(r#"{OPEN}{m}{path} {property}="url(#m)"/></svg>"#);
+        assert_eq!(check(&document), Ok(true), "{property}");
+    }
+}
+
 #[test]
 fn svg_safety_radii_of_a_side_that_was_missing_are_bounded() {
     // usvg takes no side from this `viewBox`, but the missing one is made from it.

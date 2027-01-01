@@ -14,7 +14,7 @@ use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
 use super::{
     Expansion, SVG_NS, XLINK_NS,
-    arcs::{Arcs, Curves, MAX_RADIUS},
+    arcs::{self, Arcs, Curves, MAX_RADIUS},
     href,
     limits::{count, is_known, style_text},
     matching::{Random, Sheets, class_bit, contains, few_bytes, has_entities},
@@ -253,6 +253,8 @@ pub(super) enum Reach {
 pub(super) struct Rounds {
     /// The vertices of a shape.
     pub(super) vertices: u64,
+    /// Whether a path may have as many more, and not just a round shape.
+    pub(super) are_arcs: bool,
     /// What is drawn, without what rules add.
     pub(super) all: u64,
     /// The most vertices that were counted of the shapes with so many, in the document
@@ -263,9 +265,46 @@ pub(super) struct Rounds {
 impl Rounds {
     pub(super) const NONE: Self = Self {
         vertices: 1,
+        are_arcs: false,
         all: 1,
         counted: 0,
     };
+}
+
+/// How far [`References::rounds`] looks.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum Told {
+    /// By the most digits of a radius, and as if each path had the largest arcs.
+    Guess,
+    /// By whether there is an arc.
+    Arcs,
+    /// By each radius.
+    Each,
+}
+
+/// What the arcs in the paths of a document make more than was counted.
+#[derive(Clone, Copy, Default)]
+struct PathArcs {
+    /// How many times the vertices of a path, or 0 if none has more.
+    times: u32,
+    /// The vertices that were counted of the paths that have more.
+    counted: u64,
+}
+
+impl PathArcs {
+    fn read(&mut self, path: Node<'_, '_>) {
+        for attribute in path
+            .attributes()
+            .filter(|attribute| attribute.name() == "d")
+        {
+            let more = arcs::more_vertices(attribute.value());
+            if more > 0 {
+                let length = attribute.value().len() as u32;
+                self.times = self.times.max(1 + more.div_ceil(length));
+                self.counted += u64::from(length);
+            }
+        }
+    }
 }
 
 /// The largest radii of the round shapes in a document with markers.
@@ -284,9 +323,6 @@ impl Radii {
     /// Reads those of `node` that are not small, for the most of all. One that is not
     /// more than `any` changes nothing.
     fn read(&mut self, node: Node<'_, '_>) {
-        if !is_round(node.tag_name().name()) {
-            return;
-        }
         let mut is_small = true;
         for attribute in node.attributes() {
             let (name, value) = (attribute.name().as_bytes(), attribute.value());
@@ -491,9 +527,12 @@ pub(super) struct References<'a, 'input> {
     pub(super) most_vertices: u32,
     /// Whether what was read may miss a reference that usvg finds.
     pub(super) unsure: bool,
-    /// Whether a middle marker is drawn on a shape that may be round:
-    /// then [`vertex_bound`] may be less than its vertices.
+    /// Whether a middle marker is drawn, and whether on a shape that may be round:
+    /// then [`vertex_bound`] may be less than the vertices.
+    pub(super) marks_middle: bool,
     pub(super) marks_round: bool,
+    /// Whether a path may have an arc, once that is looked for.
+    has_arcs: Option<bool>,
     /// How many `<svg>` were read, in a document with markers.
     svgs: u32,
     /// Whether a marker is drawn at middle vertices, as far as that is known. Only
@@ -565,7 +604,9 @@ impl<'a, 'input> References<'a, 'input> {
             has_patterns: false,
             most_vertices: 0,
             unsure: false,
+            marks_middle: false,
             marks_round: false,
+            has_arcs: None,
             svgs: 0,
             has_middle: false,
             digits: 0,
@@ -1438,19 +1479,35 @@ impl<'a, 'input> References<'a, 'input> {
         !self.unsure && !(self.inherits && self.has_uses)
     }
 
-    /// What large round shapes make more than was counted: by the most digits of a
-    /// radius, or by each of them if it `is_told` to look.
-    pub(super) fn rounds(&self, is_told: bool) -> Rounds {
-        if !self.marks_round || self.digits == 0 {
+    /// What large round shapes and arcs make more than was counted.
+    pub(super) fn rounds(&mut self, told: Told) -> Rounds {
+        let has_round = self.marks_round && self.digits > 0;
+        // No other shape has so many vertices, but for a list of points.
+        let may_have_arcs = self.marks_middle
+            && self.most_vertices >= arcs::SHORTEST_OF_MANY
+            && (told == Told::Guess || self.has_arcs());
+        if !has_round && !may_have_arcs {
             return Rounds::NONE;
         }
         let mut radii = Radii::default();
+        let mut paths = PathArcs::default();
+        let is_told = told == Told::Each;
         if is_told {
             for node in self.doc.descendants() {
-                radii.read(node);
+                let tag = node.tag_name().name();
+                if may_have_arcs && tag == "path" {
+                    paths.read(node);
+                } else if has_round && is_round(tag) {
+                    radii.read(node);
+                }
             }
         } else {
-            radii.any = 10f64.powi(self.digits as i32);
+            if has_round {
+                radii.any = 10f64.powi(self.digits as i32);
+            }
+            if may_have_arcs {
+                paths.times = arcs::MOST_VERTICES;
+            }
         }
         let Radii {
             even,
@@ -1465,43 +1522,60 @@ impl<'a, 'input> References<'a, 'input> {
         };
         // `vertex_bound` has two for each quarter.
         let most = curves(even, true).max(curves(any.max(of_side), false));
-        let vertices = u64::from(most.div_ceil(2));
+        let vertices = u64::from(most.div_ceil(2).max(paths.times));
         if vertices == 1 {
             return Rounds::NONE;
         }
+        let are_arcs = paths.times > 0;
         let mut all = 1;
         if self.links.iter().any(|link| link.middle) {
             // Again for each marker, as one may be drawn on a shape in another, but only
             // in the document and in each resource that may hold such a shape.
             let markers = self.resources.iter();
             let markers = markers.filter(|of| of.kind == ResourceKind::Marker).count();
-            let holders = (0..self.resources.len()).filter(|&index| self.may_be_round(index));
+            let may_hold = |&index: &usize| self.may_be_round(index, are_arcs);
+            let holders = (0..self.resources.len()).filter(may_hold);
             let more = holders.take(markers.saturating_sub(1)).count();
             all = vertices.saturating_pow(1 + more as u32);
         }
         // A copy has the vertices of its shapes once more.
         let counted = match is_told && !self.has_uses {
-            true => shapes * u64::from(ROUND_VERTICES),
+            true => shapes * u64::from(ROUND_VERTICES) + paths.counted,
             false => u64::MAX,
         };
         Rounds {
             vertices,
+            are_arcs,
             all,
             counted,
         }
     }
 
-    /// Whether the resource at `index` may hold a shape that is round, or a copy of one,
-    /// without what it refers to for how it looks. One that holds more nodes than an arrow
-    /// head may: this is asked for each rule, and for each resource in another.
-    pub(super) fn may_be_round(&self, index: usize) -> bool {
+    /// Whether a path may have an arc. Where there are many short ones, a look at all of the
+    /// document takes less than to go through it, which [`Told::Each`] does.
+    fn has_arcs(&mut self) -> bool {
+        const SHORT: usize = 160;
+
+        let doc = self.doc;
+        *self.has_arcs.get_or_insert_with(|| {
+            let text = doc.input_text();
+            text.len() > SHORT * doc.descendants().len() || arcs::may_be_in(text)
+        })
+    }
+
+    /// Whether the resource at `index` may hold a shape that is round, or a path with an arc
+    /// if those `are_arcs`, or a copy of one, without what it refers to for how it looks. One
+    /// that holds more nodes than an arrow head may: this is asked for each rule, and for each
+    /// resource in another.
+    pub(super) fn may_be_round(&self, index: usize, are_arcs: bool) -> bool {
         const MAX_NODES: usize = 64;
 
         let of = &self.resources[index];
         let nodes = of.node.descendants();
-        let is_one = |node: Node<'_, '_>| {
-            let tag = node.tag_name().name();
-            is_round(tag) || matches!(tag, "use" | "feImage")
+        let is_one = |node: Node<'_, '_>| match node.tag_name().name() {
+            "use" | "feImage" => true,
+            "path" => are_arcs && attribute(node, "d").is_some_and(arcs::may_have_many),
+            tag => is_round(tag),
         };
         nodes.len() > MAX_NODES || href(of.node, "use").is_some() || { nodes }.any(is_one)
     }
@@ -1945,7 +2019,7 @@ pub(super) fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
 /// An upper bound on the vertices a shape has, for counting middle markers:
 /// the `length` of its path data or points list, as counting characters cannot
 /// overrun the number of vertices. 0 for an element no marker is drawn on. One
-/// with a large radius can have more: see [`References::rounds`].
+/// with a large radius, or an arc of one, can have more: see [`References::rounds`].
 fn vertex_bound(tag: &str, length: usize) -> u32 {
     match (tag.len(), start(tag)) {
         (4, PATH) | (7 | 8, POLY) => length.max(1) as u32,
@@ -3691,9 +3765,9 @@ mod tests {
         ] {
             read(&format!(r#"<marker id="a"/>{shape}"#), |references| {
                 references.marks_round = true;
-                assert_eq!(references.rounds(true).vertices, vertices, "{shape}");
+                assert_eq!(references.rounds(Told::Each).vertices, vertices, "{shape}");
                 // Without a look at each it may be more, but not less.
-                let first = references.rounds(false).vertices;
+                let first = references.rounds(Told::Guess).vertices;
                 assert!(first >= vertices && first <= 91, "{shape} {first}");
             });
         }
@@ -3713,14 +3787,62 @@ mod tests {
             );
             read(&doc, |references| {
                 references.marks_round = true;
-                let rounds = references.rounds(true);
+                let rounds = references.rounds(Told::Each);
                 let expected = Rounds {
                     vertices: 2,
+                    are_arcs: false,
                     all,
                     counted,
                 };
                 assert_eq!(rounds, expected, "{doc}");
             });
+        }
+        // The same of paths with arcs.
+        let large = r#"<path d="M0 0a9e9 9e9 0 119 9"/>"#;
+        let data = large.len() as u64 - r#"<path d=""/>"#.len() as u64;
+        for (first, second, all, counted) in [
+            ("", "", 4, data),
+            (path, path, 4, data),
+            ("", path, 16, 2 * data),
+            (path, r##"<use href="#x"/>"##, 16, u64::MAX),
+        ] {
+            let more = if first.is_empty() && !second.is_empty() {
+                large
+            } else {
+                ""
+            };
+            let doc = format!(
+                r#"<marker id="a">{first}</marker><marker id="b">{second}{more}</marker><g marker-mid="url(#a)">{large}</g>"#
+            );
+            read(&doc, |references| {
+                references.marks_middle = true;
+                let rounds = references.rounds(Told::Each);
+                let expected = Rounds {
+                    vertices: 4,
+                    are_arcs: true,
+                    all,
+                    counted,
+                };
+                assert_eq!(rounds, expected, "{doc}");
+                let first = references.rounds(Told::Guess);
+                assert!(first.are_arcs && first.vertices >= 4 && first.all >= all);
+                assert_eq!(references.rounds(Told::Arcs), first, "{doc}");
+            });
+        }
+        // Without a large one, a look at each tells, and without any one at all.
+        for (shape, has_arcs) in [
+            (r#"<path d="M0 0h100v100h100v100"/>"#, false),
+            (r#"<path d="M0 0a100 100 0 119 9"/>"#, true),
+        ] {
+            read(
+                &format!(r#"<marker id="a"/><g marker-mid="url(#a)">{shape}</g>"#),
+                |references| {
+                    references.marks_middle = true;
+                    let told = references.rounds(Told::Arcs);
+                    assert_eq!(told != Rounds::NONE, has_arcs, "{shape}");
+                    assert_eq!(references.rounds(Told::Each), Rounds::NONE, "{shape}");
+                },
+            );
         }
     }
 

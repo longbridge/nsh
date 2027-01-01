@@ -7,7 +7,7 @@ use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use super::{Data, LOT, adds_up, find_in, read_number};
+use super::{Data, FEW_CURVES, LOT, adds_up, find_in, has_distance, read_number};
 
 /// `bits`, each `count` places after where it was. `before` are those of the lot before.
 #[inline(always)]
@@ -796,6 +796,210 @@ impl<const WIDE: bool, const HAS_EXPONENT: bool, const HAS_POWER: bool> Look<WID
             arcs &= from;
             let numbers = count(from, letters & from);
             if numbers >= Self::TWO || !self.is_even(at + place as usize + 1) {
+                return true;
+            }
+            self.open = (letters & from == 0).then_some(numbers);
+        }
+        false
+    }
+}
+
+/// Whether there is an arc.
+#[inline(always)]
+pub(super) fn has_arc(data: Data<'_>) -> bool {
+    /// Looks for the letter.
+    struct Arc;
+
+    impl Look<false> for Arc {
+        #[inline(always)]
+        fn look(&mut self, lot: Lot<false>, _: usize) -> bool {
+            lot.equal_but(0x20, b'A') != 0
+        }
+    }
+
+    any_lot::<false>(data, Arc)
+}
+
+/// Whether `text`, a document without references to characters, may have path data with an arc:
+/// an `a` before what a number may start with. It is true for some text and ids too.
+#[inline(always)]
+pub(super) fn may_have_arcs(text: Data<'_>) -> bool {
+    /// Looks for the letter.
+    struct Arc<'a>(&'a [u8]);
+
+    impl Arc<'_> {
+        #[inline(always)]
+        fn may_start(&self, at: usize) -> bool {
+            let next = self.0.get(at + 1);
+            let is_followed = next.is_some_and(
+                |next| matches!(next, b'0'..=b'9' | b'+' | b'-' | b'.' | b',' | b' ' | b'\t'..=b'\r'),
+            );
+            // Nothing after a `#` is read of path data, but a color has digits after it.
+            is_followed && !self.0[at.saturating_sub(6)..at].contains(&b'#')
+        }
+    }
+
+    impl Look<false> for Arc<'_> {
+        #[inline(always)]
+        fn look(&mut self, lot: Lot<false>, at: usize) -> bool {
+            // Most are in a word.
+            let mut arcs = lot.equal_but(0x20, b'A') & !(lot.letters() >> 1);
+            while arcs != 0 {
+                if self.may_start(at + arcs.trailing_zeros() as usize) {
+                    return true;
+                }
+                arcs &= arcs - 1;
+            }
+            false
+        }
+    }
+
+    any_lot::<false>(text, Arc(text.bytes))
+}
+
+/// Whether no arc of `data` has a radius over [`FEW_CURVES`] for certain. This reads no
+/// number if all are short, each arc has a letter, and its radii are written in the same way.
+/// It is false for much that has none too: see [`has_even_arcs`].
+#[inline(always)]
+pub(super) fn has_few_curves(data: Data<'_>) -> bool {
+    let mut arcs = ShortArcs {
+        data,
+        digits: 0,
+        pairs: 0,
+        fours: 0,
+        points: 0,
+        starts: 0,
+        parts: Ends::default(),
+        open: None,
+        has_four: false,
+        is_far: false,
+        ratio: 1.0,
+    };
+    !any_lot::<false>(data, &mut arcs) && arcs.are_small()
+}
+
+/// What [`has_few_curves`] sees of the arcs.
+struct ShortArcs<'a> {
+    data: Data<'a>,
+    /// What the lot before has, as in [`Wide`].
+    digits: u64,
+    pairs: u64,
+    fours: u64,
+    points: u64,
+    starts: u64,
+    parts: Ends,
+    /// The numbers of the arc that the lot before ends in.
+    open: Option<u32>,
+    /// Whether a number has four digits before the point. None has more.
+    has_four: bool,
+    /// Whether an arc ends at a place, and not at a distance.
+    is_far: bool,
+    /// How many times the smaller radius of an arc the larger one is at most.
+    ratio: f64,
+}
+
+impl ShortArcs<'_> {
+    /// An arc grows to half of how far its ends are apart, and by as much more as its radii
+    /// differ.
+    #[inline(always)]
+    fn are_small(&self) -> bool {
+        // All numbers are less, and a byte leads no farther: they have another byte each.
+        let (number, byte) = match self.has_four {
+            true => (1e4, 2000.0),
+            false => (1e3, 250.0),
+        };
+        // How far all numbers lead together.
+        let all = self.data.bytes.len() as f64 * byte;
+        self.ratio * number <= FEW_CURVES
+            && (!self.is_far
+                || self.ratio * (number + all / 2.0) <= FEW_CURVES
+                || (self.ratio * 2.0 * number <= FEW_CURVES && !has_distance(self.data)))
+    }
+
+    /// Reads the radii of the arc whose numbers start at `at`. `false` if that takes more care.
+    #[inline(never)]
+    fn add_ratio(&mut self, mut at: usize) -> bool {
+        let mut read = || read_number(self.data.bytes, &mut at);
+        let (Some(first), Some(second)) = (read(), read()) else {
+            return false;
+        };
+        let (least, most) = (first.min(second), first.max(second));
+        // It is a line without one.
+        if least > 0.0 {
+            self.ratio = self.ratio.max(most / least);
+        }
+        true
+    }
+
+    /// Whether the radii are written in the same way, of up to 7 bytes.
+    #[inline(always)]
+    fn has_same(&self, at: usize) -> bool {
+        let word = |at: usize| {
+            let bytes = self.data.bytes.get(at..)?.first_chunk()?;
+            Some(u64::from_le_bytes(*bytes))
+        };
+        let at = at + usize::from(self.data.bytes.get(at) == Some(&b' '));
+        let Some(first) = word(at) else {
+            return false;
+        };
+        let ends = Uneven::<false, false>::ends(first, 0);
+        let length = ends.trailing_zeros() as usize / 8;
+        ends != 0
+            && length > 0
+            && word(at + length + 1)
+                .is_some_and(|second| Uneven::<false, false>::is_same(first, second, length))
+    }
+}
+
+impl Look<false> for &mut ShortArcs<'_> {
+    #[inline(always)]
+    fn look(&mut self, lot: Lot<false>, at: usize) -> bool {
+        let (digits, points) = (lot.digits(), lot.equal(b'.'));
+        let number = digits | points;
+        let before = after(number, self.digits | self.points, 1);
+        let starts = digits & !before;
+        let pairs = digits & after(digits, self.digits, 1);
+        let fours = pairs & after(pairs, self.pairs, 2);
+        let fourth = fours & after(starts, self.starts, 3);
+        self.has_four |= fourth != 0;
+        let fifth = digits & after(fours & after(starts, self.starts, 3), self.fours, 1);
+        // A point after another one, with digits between them or none.
+        let parts = digits & after(points, self.points, 1);
+        let mut found = fifth | points & after(points, self.points, 1);
+        found |= self.parts.after(digits, parts) & points;
+        (self.digits, self.pairs, self.fours) = (digits, pairs, fourth);
+        (self.points, self.starts) = (points, starts);
+        if found != 0 {
+            return true;
+        }
+        let letters = lot.letters();
+        let firsts = number & !before;
+        // The numbers of the arc before the first letter, then those of each arc.
+        let count = |from: u64, letters: u64| {
+            let until = letters.isolate_lowest_one();
+            (firsts & from & until.wrapping_sub(1)).count_ones()
+        };
+        if let Some(open) = self.open {
+            let open = open + count(!0, letters);
+            if open >= Uneven::<false, false>::TWO {
+                return true;
+            }
+            self.open = (letters == 0).then_some(open);
+        }
+        // An `a` or an `e` in any case.
+        let mut arcs = lot.equal_but(0x24, b'A');
+        while arcs != 0 {
+            let place = arcs.trailing_zeros();
+            let from = !1 << place;
+            arcs &= from;
+            let place = at + place as usize;
+            let letter = self.data.bytes[place];
+            let numbers = count(from, letters & from);
+            if letter | 0x20 == b'e' || numbers >= Uneven::<false, false>::TWO {
+                return true;
+            }
+            self.is_far |= letter == b'A';
+            if !self.has_same(place + 1) && !self.add_ratio(place + 1) {
                 return true;
             }
             self.open = (letters & from == 0).then_some(numbers);

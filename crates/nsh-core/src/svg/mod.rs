@@ -100,7 +100,7 @@ use self::{
     nesting::Nesting,
     references::{
         Cut, Element, Expanded, Link, ROUND_VERTICES, Reach, References, Resource, ResourceKind,
-        Rounds, Rules, Styled, Target, layout_cost,
+        Rounds, Rules, Styled, Target, Told, layout_cost,
     },
     root::root_alone,
     sniff::sniff_text,
@@ -1158,6 +1158,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return None;
         }
         self.references.marks_round |= self.has_middle;
+        self.references.marks_middle |= self.has_middle;
         let most = |rounds: Rounds, own: u64, more: u64| {
             own.saturating_mul(rounds.all).saturating_add(more)
         };
@@ -1172,12 +1173,19 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let read_texts = || sheets.styles.iter().map(|&it| style_text(it)).collect();
         let mut rules = None;
         // The radii take a while to read, and most do not matter.
-        let mut rounds = self.references.rounds(false);
-        for is_told in [false, true] {
-            if is_told {
-                let told = self.references.rounds(true);
-                if told == rounds {
+        let mut rounds = self.references.rounds(Told::Guess);
+        for told in [Told::Guess, Told::Arcs, Told::Each] {
+            if told > Told::Guess {
+                // No look tells more.
+                if rounds == Rounds::NONE {
                     break;
+                }
+                if told == Told::Arcs && !rounds.are_arcs {
+                    continue;
+                }
+                let told = self.references.rounds(told);
+                if told == rounds {
+                    continue;
                 }
                 rounds = told;
             }
@@ -1245,11 +1253,29 @@ impl<'a, 'input> TextScan<'a, 'input> {
         styled: Styled,
         gradient: u32,
     ) -> bool {
+        let rounds = self.references.rounds(Told::Guess);
+        if self.are_copies_few(sheets, styled, gradient, rounds) {
+            return true;
+        }
+        if rounds == Rounds::NONE {
+            return false;
+        }
+        let told = self.references.rounds(Told::Each);
+        told != rounds && self.are_copies_few(sheets, styled, gradient, told)
+    }
+
+    /// [`Self::has_few_copies`] if a document takes so many `rounds` more.
+    fn are_copies_few(
+        &mut self,
+        sheets: &matching::Sheets<'a, 'input>,
+        styled: Styled,
+        gradient: u32,
+        rounds: Rounds,
+    ) -> bool {
         let count = match styled {
             Styled::Drawn { count, .. } => count,
             _ => 0,
         };
-        let rounds = self.references.rounds(false);
         // A pattern is converted once, and a copy shares the patterns in it.
         let mut loads = Loads::default();
         if count > 0 {
@@ -1500,7 +1526,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let markers = if !resource.is_some_and(is_filter) && again - own == u64::from(out.nodes) {
             // A marker is a few paths in most documents. It is only looked at if that
             // matters.
-            let is_round = |index| self.references.may_be_round(index);
+            let is_round = |index| self.references.may_be_round(index, rounds.are_arcs);
             let has_rounds = self.has_middle && rounds.vertices > 1;
             let rounds = match has_rounds && resource.is_none_or(is_round) {
                 true => rounds,
@@ -2109,6 +2135,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // Most are drawn on a path alone, which is not round.
         let may_be_round = target.shapes != 1 || target.vertices <= ROUND_VERTICES.into();
         self.references.marks_round |= middle && may_be_round;
+        self.references.marks_middle |= middle;
         body.again = body.with_layout();
         // Not when a cycle ended in it: see `expand_unknown`.
         let cached = self.references.is_cached(index);
