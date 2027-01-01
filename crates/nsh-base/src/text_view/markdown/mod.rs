@@ -195,22 +195,40 @@ fn parse_trees<'s>(
 fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     let mdx = parser.options.mdx;
     let constructs = options(parser, first, mdx).constructs;
-    let (mut root, right) = read(parser, text, first, &constructs, true);
-    if !right {
-        (root, _) = read(parser, text, first, &constructs, false);
+    let mut wrong: Vec<Range<usize>> = Vec::new();
+    for _ in 0..4 {
+        let (root, missed) = read(parser, text, first, &constructs, Some(&wrong));
+        if missed.is_empty() {
+            return Tree { source: text, root };
+        }
+        if missed.iter().any(|missed| wrong.contains(missed)) {
+            break;
+        }
+        // Behind one that is wrong, the others in its paragraph may be right.
+        let mut end = None;
+        for missed in missed {
+            let between = end.map(|end| text.get(end..missed.start).unwrap_or_default());
+            if between.is_none_or(|between| between.contains("\n\n")) {
+                end = Some(missed.end);
+                wrong.push(missed);
+            }
+        }
+        wrong.sort_unstable_by_key(|wrong| wrong.start);
     }
+    let (root, _) = read(parser, text, first, &constructs, None);
     Tree { source: text, root }
 }
 
-/// The tree of [`tree`], parsed with `constructs`. And whether it reads what the
-/// stand-ins for prose `$` take for granted, which is nothing without `guesses`.
+/// The tree of [`tree`], parsed with `constructs`. And what the stand-ins for
+/// prose `$` take for granted and it does not read so, in order, which is nothing
+/// without `guesses`, those that are known to be wrong.
 fn read(
     parser: &Parser,
     text: &str,
     first: bool,
     constructs: &Constructs,
-    guesses: bool,
-) -> (Mdast, bool) {
+    guesses: Option<&[Range<usize>]>,
+) -> (Mdast, Vec<Range<usize>>) {
     let mdx = parser.options.mdx;
     let verbatim = verbatim(text, constructs);
     let put = if !parser.options.math {
@@ -287,8 +305,17 @@ fn read(
     if let Some(stand_ins) = stand_ins {
         stand_ins.take(&mut root);
     }
-    let right = put.taken.is_empty() || reads(&mut root, &put.taken);
-    (root, right)
+    let mut wrong = put.taken;
+    if !wrong.is_empty() {
+        let mut read = reads(&mut root, &wrong).into_iter();
+        wrong.retain(|_| !read.next().unwrap_or_default());
+    }
+    // Those known to be wrong, and right in this tree.
+    let text = guesses.unwrap_or_default();
+    if !text.is_empty() && reads(&mut root, text).contains(&true) {
+        wrong.extend_from_slice(text);
+    }
+    (root, wrong)
 }
 
 /// Whether a test wants all prose `$` found in the tree.

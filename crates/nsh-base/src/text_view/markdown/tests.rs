@@ -2288,6 +2288,8 @@ fn prose_dollars_found_before_parsing_read_as_when_parsed_again() {
         "https://$h/",
         "http://$h:$p/x ",
         "https://${h}",
+        "http://a_b/$c ",
+        "<in $A >",
     ];
     let mut parser = Parser::default();
     let read = |parser: &Parser, text: &str, parsed: bool| {
@@ -2332,6 +2334,8 @@ fn prose_dollars_found_before_parsing_read_as_when_parsed_again() {
         "![http://a.b/x.png]( /$5.png \"$6\")",
         "[http://a.b](/b \"c$\") y$x$ $5 and $6",
         "z <!-- 5 -> 6 $a=1 --> f$x$ $5 $6",
+        "[a `x\n# y` b]: $dest\n\n$5 and $10",
+        "[a <b\n# c=d> e]: $A/$B\nfoo $5 and $10",
         "> z <a\n> href=\"$x\"> a$ or $ b",
         "z <?php a> b$c ?> y$x$ $5 and $6",
         "z <![CDATA[ a> b$c ]]> y$x$ $5 and $6",
@@ -2372,7 +2376,8 @@ fn prose_dollars_cost_no_further_parse() {
         "Get <!-- $ID --> or <a href=\"/$ID\">x</a> with \"$FOO\" *or* \"$BAR\" now.",
         // No tags, and no URLs.
         "Get <path/to/file>, <key=value>, <a | b> or A<b[]> with \"$FOO\" *or* \"$BAR\" now.",
-        "Get https://$HOST/a or http://$HOST:$PORT/${ID} with \"$FOO\" *or* \"$BAR\" now.",
+        "Run sort <in $A >out with \"$FOO\" *or* \"$BAR\" now.",
+        "Get https://$HOST/a, http://my_host/$ID or http://$HOST:$PORT/${ID} with \"$FOO\" *or* \"$BAR\" now.",
         "1. Run:\n\n   ~~~sh\n   echo $HOME `$USER\n   ~~~\n\n2. Set \"$FOO\" *or* \"$BAR\" now.",
     ] {
         PARSED_BYTES.with(|b| b.set(0));
@@ -2383,6 +2388,19 @@ fn prose_dollars_cost_no_further_parse() {
             "{text}"
         );
     }
+}
+
+/// What looks like a link and is none has the text parsed again for it, and not
+/// once for each `$` behind it.
+#[test]
+fn a_wrong_guess_costs_one_parse() {
+    let set = "Set \"$FOO\" *to* \"$BAR\" and $x$, ".repeat(20);
+    let text = format!("See a](/b/$ID) or [a [b](/$x) c](/d/$y). {set}");
+    PARSED_BYTES.with(|b| b.set(0));
+    let found = format!("{:?}", *tree(&Parser::default(), &text, true).root);
+    let parsed = PARSED_BYTES.with(std::cell::Cell::get);
+    assert!(parsed <= 3 * text.len(), "{parsed}, {}", text.len());
+    assert_eq!(found.matches("InlineMath").count(), 20, "{found}");
 }
 
 /// What the parser is given for prose `$` is nowhere in the tree.

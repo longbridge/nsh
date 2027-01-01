@@ -66,9 +66,7 @@ pub(super) fn url_end(
             }
             '*' | '~' if !has_run => {
                 has_run = true;
-                // `www.` is part of the domain.
-                let domain = if prefix == WWW.len() { at } else { start };
-                if !has_domain(&bytes[domain..end]) {
+                if !has_domain(&bytes[at..end], prefix) {
                     return Some((start - 1, Some(MARK)));
                 }
             }
@@ -151,9 +149,11 @@ pub(super) fn may_start(before: &[u8], prefix: usize) -> bool {
     }
 }
 
-/// Whether the parser takes the start of `url` for a domain: it has a letter or a
-/// digit, and no `_` in its last two parts.
-fn has_domain(url: &[u8]) -> bool {
+/// Whether the parser takes what comes behind the prefix of `url`, `prefix` bytes,
+/// for a domain: it has a letter or a digit, and no `_` in its last two parts.
+pub(super) fn has_domain(url: &[u8], prefix: usize) -> bool {
+    // `www.` is part of it.
+    let url = &url[if prefix == WWW.len() { 0 } else { prefix }..];
     let is_mark = |b: &u8| matches!(b, b'-' | b'.' | b'_');
     let ends = |b: &u8| b.is_ascii_punctuation() && !is_mark(b);
     let domain = url.split(ends).next().unwrap_or_default();

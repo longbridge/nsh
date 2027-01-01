@@ -44,13 +44,14 @@ impl StandIns {
     /// `text` with a stand-in for the opening `$` of each pair that is prose and
     /// for each `$` that is in no pair, if one of the first is in it. Nothing in
     /// the blocks `verbatim` is either. With `guesses`, also behind what is not
-    /// sure to take the `$` in it, which the tree then has to tell.
+    /// sure to take the `$` in it, which the tree then has to tell: all but those
+    /// that are wrong, which are text.
     pub(super) fn put(
         text: &str,
         verbatim: &[Range<usize>],
         constructs: &Constructs,
         mdx: bool,
-        guesses: bool,
+        guesses: Option<&[Range<usize>]>,
     ) -> Put {
         let prose_left = Put {
             prose_left: true,
@@ -186,10 +187,10 @@ impl StandIns {
     }
 }
 
-/// Whether the tree at `root` has a formula, code, HTML, a link or a definition
-/// for each of `taken` that takes all of it: one that starts or ends with it, as
-/// a bare URL may go on, and the text of a link comes before its destination.
-pub(super) fn reads(root: &mut Node, taken: &[Range<usize>]) -> bool {
+/// For which of `taken` the tree at `root` has a formula, code, HTML, a link or a
+/// definition that takes all of it: one that starts or ends with it, as a bare
+/// URL may go on, and the text of a link comes before its destination.
+pub(super) fn reads(root: &mut Node, taken: &[Range<usize>]) -> Vec<bool> {
     let mut read = vec![false; taken.len()];
     each_node(root, |node| {
         let takes = matches!(
@@ -221,7 +222,7 @@ pub(super) fn reads(root: &mut Node, taken: &[Range<usize>]) -> bool {
             }
         }
     });
-    !read.contains(&false)
+    read
 }
 
 /// What may take a `$` after it for itself, and the `$`.
@@ -236,8 +237,9 @@ struct Scan<'t> {
     mdx: bool,
     /// Whether the parser reads bare URLs.
     autolinks: bool,
-    /// Whether to go on behind what is not certain.
-    guesses: bool,
+    /// Whether to go on behind what is not certain, and the guesses that are
+    /// wrong, in order.
+    guesses: Option<&'t [Range<usize>]>,
     /// Whether it may have a table, once that is asked.
     tables: Option<bool>,
     /// Where the paragraph ends at the latest, and where its last line starts.
@@ -294,12 +296,24 @@ impl Scan<'_> {
         }
     }
 
-    /// Goes on at byte `next` if `taken` takes the `$` in it.
-    fn guess(&mut self, taken: Range<usize>, next: usize) -> Option<usize> {
-        self.guesses.then(|| {
-            self.taken.push(taken);
-            next
-        })
+    /// Goes on at byte `next` if `taken` takes the `$` in it, and at byte `text` if
+    /// it is known for text.
+    fn guess(&mut self, taken: Range<usize>, next: usize, text: usize) -> Option<usize> {
+        let wrong = self.guesses?;
+        if wrong
+            .binary_search_by_key(&taken.start, |w| w.start)
+            .is_ok()
+        {
+            return Some(text);
+        }
+        // A definition also takes what is in its label.
+        while self
+            .taken
+            .pop_if(|last| last.start >= taken.start)
+            .is_some()
+        {}
+        self.taken.push(taken);
+        Some(next)
     }
 
     /// Goes on behind `markup`, a tag or a comment, if it is one. Where nothing in
@@ -317,7 +331,8 @@ impl Scan<'_> {
         if !(markup.start + 1..end).any(is_stop) {
             return Some(end);
         }
-        self.guess(markup, end)
+        let text = markup.start + 1;
+        self.guess(markup, end, text)
     }
 
     /// Takes the stop at byte `at`, which nothing before it takes for itself.
@@ -364,7 +379,7 @@ impl Scan<'_> {
                 let end = next + 1 + resource.len();
                 // A bare URL in it goes on behind it where it is no link.
                 if takes_dollar(resource) || resource.iter().any(|b| b":wW".contains(b)) {
-                    self.guess(at..end, end)
+                    self.guess(at..end, end, next)
                 } else {
                     Some(end)
                 }
@@ -441,7 +456,8 @@ impl Scan<'_> {
         }
         if part.contains(&b'\n') {
             // The next line may start another block.
-            return self.guess(at..end, end);
+            let text = run_end(self.text.as_bytes(), at);
+            return self.guess(at..end, end, text);
         }
         Some(end)
     }
@@ -485,7 +501,7 @@ impl Scan<'_> {
             _ => {}
         }
         if takes_dollar(&bytes[next..end]) {
-            return self.guess(start..end, end);
+            return self.guess(start..end, end, next);
         }
         Some(next)
     }
@@ -509,12 +525,23 @@ impl Scan<'_> {
             if url[..prefix].ends_with(b"/") && url.get(prefix) == Some(&b'$') {
                 return Some(next);
             }
+            // Nor with a `_` in it (`http://my_host/$ID`).
+            let in_host = |b: &u8| b.is_ascii_alphanumeric() || b"-._".contains(b);
+            let host = url[prefix..].iter().take_while(|b| in_host(b)).count();
+            let host = &url[..prefix + host];
+            if url.get(host.len()) == Some(&b'/')
+                && !host.ends_with(b".")
+                && !autolink::has_domain(host, prefix)
+            {
+                return Some(next);
+            }
             let end = url.iter().position(u8::is_ascii_whitespace);
             let url = &url[..end.unwrap_or(url.len())];
             if let Some(last) = url.iter().rposition(|b| takes_dollar(&[*b])) {
                 let simple = !url.iter().any(|b| b"[]`<\\".contains(b));
                 let end = at + url.len();
-                return simple.then(|| self.guess(at..at + last + 1, end)).flatten();
+                let taken = at..at + last + 1;
+                return simple.then(|| self.guess(taken, end, next)).flatten();
             }
             self.url = at + url.len();
         }
@@ -555,9 +582,18 @@ fn tag_end(bytes: &[u8], mut at: usize) -> Option<usize> {
         return (bytes[at + end] == b'>').then_some(at + end + 1);
     }
     loop {
-        at += bytes[at..].iter().position(|b| b"\"'<>".contains(b))?;
+        at += bytes[at..].iter().position(|b| b"\"'<>$".contains(b))?;
         if bytes[at] == b'>' {
             return Some(at + 1);
+        }
+        if bytes[at] == b'$' {
+            // The value of an attribute may start with it, but no name (`<in $A >out`).
+            let before = bytes[..at].trim_ascii_end();
+            if before.len() < at && !before.ends_with(b"=") {
+                return None;
+            }
+            at += 1;
+            continue;
         }
         // Else a quote, which only the value of an attribute has.
         if bytes[at] == b'<' || !bytes[..at].trim_ascii_end().ends_with(b"=") {
