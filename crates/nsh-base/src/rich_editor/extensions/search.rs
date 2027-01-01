@@ -920,38 +920,26 @@ impl ReplaceMatch {
             // Matches never leave their textblock.
             let from = start.parent_offset + range.start;
             let to = start.parent_offset + range.end;
-            let (index, offset) = parent.find_index(from, -1);
-            let mut rest = &parent.children()[index..];
-            let end = offset + rest[0].node_size();
+            let children = parent.children();
+            let (mut first, offset) = parent.find_index(from, -1);
+            let end = offset + children[first].node_size();
             if to <= end && (offset < from || to < end) {
-                pieces.push(group, rest[0].marks());
+                pieces.push(group, children[first].marks());
                 continue;
             }
-            let mut left = to - offset;
+            let cut = |index: usize, from, to| {
+                let text = children[index].text().unwrap_or_default();
+                utf16_slice(text, from, to)
+            };
             if offset < from {
-                let text = rest[0].text().unwrap_or_default();
-                let cut = utf16_slice(text, from - offset, end - offset);
-                pieces.push(cut, rest[0].marks());
-                left = to - end;
-                rest = &rest[1..];
+                let text = cut(first, from - offset, end - offset);
+                pieces.push(text, children[first].marks());
+                first += 1;
             }
-            let mut whole = 0;
-            for node in rest {
-                let size = node.node_size();
-                if size > left {
-                    break;
-                }
-                left -= size;
-                whole += 1;
-                if left == 0 {
-                    break;
-                }
-            }
-            pieces.push_nodes(&rest[..whole]);
-            if left > 0 {
-                let node = &rest[whole];
-                let text = node.text().unwrap_or_default();
-                pieces.push(utf16_slice(text, 0, left), node.marks());
+            let (last, offset) = parent.find_index(to, -1);
+            pieces.push_nodes(&children[first..last]);
+            if offset < to {
+                pieces.push(cut(last, 0, to - offset), children[last].marks());
             }
         }
         tr.insert_inline(&start, &end, pieces.finish());
