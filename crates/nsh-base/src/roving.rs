@@ -605,13 +605,25 @@ pub(crate) fn bar_item<V: Interactive>(
     current: Option<Prop<bool>>,
     disabled: Prop<bool>,
 ) -> (V, Prop<bool>) {
-    let Some(bar) = bar() else {
+    if bar().is_none() {
         return (view, disabled);
+    }
+    bar_item_at(view, element_ref(), current, disabled)
+}
+
+/// [`bar_item`] for a view that carries the ref `node`, in a bar or not.
+pub(crate) fn bar_item_at<V: Interactive>(
+    view: V,
+    node: ElementRef,
+    current: Option<Prop<bool>>,
+    disabled: Prop<bool>,
+) -> (V, Prop<bool>) {
+    let Some(bar) = bar() else {
+        return (view.element_ref(&node), disabled);
     };
     let all = bar.disabled;
     let disabled = computed(move || disabled.get() || all.try_get().unwrap_or(true));
     let current = current.map(|c| computed(move || c.get()));
-    let node = element_ref();
     let item = bar.roving.register_memos(node, current, disabled, || {});
     (member(view, &node, Some(item)), disabled.into())
 }

@@ -28,6 +28,7 @@ use nsh_base::{
 };
 use nsh_core::{
     Checked, Command, MountItem, NodeId, Size,
+    desktop::DesktopCommand,
     element::{
         Root,
         desktop::{open_window, window},
@@ -3718,4 +3719,51 @@ fn a_disabled_sections_items_cannot_be_chosen_from_a_desktops_menu_button() {
         disabled,
         [("Sync now".into(), true), ("About".into(), false)]
     );
+}
+
+#[component]
+fn PlacedMenuButton() -> impl IntoElement {
+    view().pt(px(60.0)).pl(px(30.0)).items_start().child(
+        menu_button()
+            .test_id("actions")
+            .w(px(120.0))
+            .h(px(24.0))
+            .items(vec![MenuButtonItem::new("about", "About")])
+            .child(text("Actions")),
+    )
+}
+
+/// Where the menus of a desktop's menu button open: at the pointer that
+/// pressed it, and below it for a press from the keyboard, when the pointer
+/// may be anywhere.
+#[test]
+fn a_desktops_menu_button_opens_below_itself_from_the_keyboard() {
+    for (rtl, corner) in [(false, 30.0), (true, 390.0)] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<PlacedMenuButton>());
+        config.environment.os = Os::Windows;
+        config.environment.rtl = rtl;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("text:Actions").unwrap();
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let into = opened.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::Command {
+                    command: Command::Desktop(desktop),
+                    ..
+                } = item
+                    && let DesktopCommand::PopupMenu { at, .. } = &**desktop
+                {
+                    into.lock().unwrap().push(*at);
+                }
+            }
+        });
+        app.press("id:actions").unwrap();
+        app.settle();
+        app.press_key("tab").unwrap();
+        app.press_key("enter").unwrap();
+        app.settle();
+        let at = Point::new(px(corner), px(84.0));
+        assert_eq!(*opened.lock().unwrap(), [None, Some(at)], "rtl: {rtl}");
+    }
 }
