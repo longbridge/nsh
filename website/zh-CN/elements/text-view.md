@@ -254,7 +254,7 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 ## 查找文字
 
-`searchMatches` 把文档纯文本中的若干范围显示为搜索结果，就像查找栏显示匹配项那样：在字形后面绘制背景（`searchMatch` 部件，半透明琥珀色），`currentSearchMatch` 后面的背景更醒目（`currentSearchMatch` 部件）。文字保持原有样式（加粗、链接、行内代码），跨行的匹配会在每一行上绘制，并且不会重新排版：修改范围或当前匹配项只会重绘匹配项。在其上选择、复制和点击链接都与其他地方一样。ref 的 `revealRange(range)` 会滚动周围的滚动视图，让包含纯文本中某个范围（传入当前匹配项的范围）的段落显示在中间。
+`searchMatches` 把文档纯文本中的若干范围显示为搜索结果，就像查找栏显示匹配项那样：在字形后面绘制背景（`searchMatch` 部件，半透明琥珀色），`currentSearchMatch` 后面的背景更醒目（`currentSearchMatch` 部件）。粗体和链接保持原有样式。行内代码保留代码字体，只有匹配的字符会变换底色。跨行的匹配会逐行高亮。修改范围或当前匹配项只会重绘匹配项，不会重新排版。在其上选择、复制和点击链接都与其他地方一样。ref 的 `revealRange(range)` 会滚动周围的滚动视图，让包含纯文本中某个范围（传入当前匹配项的范围）的段落显示在中间。
 
 为 `searchMatch` 部件设置的背景色也会覆盖当前匹配项默认的琥珀色背景。要突出当前匹配项，请为 `currentSearchMatch` 部件设置不同的背景色。
 
