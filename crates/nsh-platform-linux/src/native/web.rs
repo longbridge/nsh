@@ -177,6 +177,8 @@ pub(super) struct Shared {
     pending: RefCell<Option<PendingLoad>>,
     /// The first page is still pending: no web process runs yet.
     unstarted: Cell<bool>,
+    /// `scrollable`, once it changed while a page was there.
+    scrolls: Cell<Option<bool>>,
 }
 
 impl Shared {
@@ -328,6 +330,7 @@ impl WebHost {
             evaluations: std::cell::OnceCell::new(),
             pending: RefCell::default(),
             unstarted: Cell::new(false),
+            scrolls: Cell::new(None),
         });
         let content = UserContentManager::new()?;
         let handler = handler_name()?;
@@ -485,6 +488,7 @@ impl WebHost {
             // start the web process too early ([`WebHost::load`]).
             if web.uri().is_some() {
                 web.evaluate_javascript(&webview::scroll_script(p.scrollable), |_| {});
+                self.shared.scrolls.set(Some(p.scrollable));
             }
         }
         if let Some(settings) = web.settings() {
@@ -680,7 +684,8 @@ fn decide_policy(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
                 return false;
             }
             decision.ignore();
-            log::warn!(target: "js", "web view navigation to {url} is not granted");
+            let shown = nsh_core::access::shown_url(&url);
+            log::warn!(target: "js", "web view navigation to {shown} is not granted");
             let message = format!("navigation to {url} is not granted");
             shared.emit(EventKind::Error, || {
                 EventPayload::Map(vec![
@@ -801,6 +806,18 @@ fn load_changed(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
             shared.emit(EventKind::NavigationStateChange, || {
                 navigation_state(web, true)
             });
+        }
+        // WebKit may take the page from the history as it was: it runs no
+        // script then, and has not heard of a change made meanwhile. Any
+        // other page has: it does not look at its styles again.
+        LoadEvent::Committed => {
+            if let Some(scrolls) = shared.scrolls.get() {
+                let script = webview::scroll_script(scrolls);
+                web.evaluate_javascript(
+                    &format!("if ((document.nshNoScroll?.scrolls ?? true) !== {scrolls}) {script}"),
+                    |_| {},
+                );
+            }
         }
         // A failed navigation finishes too: it was reported as an error.
         LoadEvent::Finished if !shared.failed.get() => {
@@ -1429,9 +1446,13 @@ fn shared_session(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+
+    use nsh_core::{MountItem, NativeProps, ROOT_ID, ViewKind};
     use nsh_engine::Capabilities;
 
     use super::*;
+    use crate::native::Host;
 
     #[test]
     fn escapes_js_strings() {
@@ -1537,6 +1558,19 @@ mod tests {
         });
     }
 
+    /// What `script` gives in the page, as text. It may fail while another
+    /// page takes the place of the one there.
+    fn ask(web: &WebView, script: &str) -> Option<String> {
+        let told = Rc::new(RefCell::new(None));
+        let answer = told.clone();
+        web.evaluate_javascript(script, move |result| {
+            let result = result.inspect_err(|err| eprintln!("{err}"));
+            *answer.borrow_mut() = Some(result.ok().flatten());
+        });
+        assert!(crate::gtk_test::wait_until(|| told.borrow().is_some()));
+        told.take().flatten()
+    }
+
     /// `scrollable: false` keeps only the user from scrolling a page: its
     /// scripts read the sizes and scroll what they do without it.
     #[test]
@@ -1583,15 +1617,6 @@ mod tests {
                 });
                 assert!(crate::gtk_test::wait_until(|| loaded.get()));
                 web
-            };
-            let ask = |web: &WebView, script: &str| {
-                let told = Rc::new(RefCell::new(None));
-                let answer = told.clone();
-                web.evaluate_javascript(script, move |result| {
-                    *answer.borrow_mut() = Some(result.unwrap());
-                });
-                assert!(crate::gtk_test::wait_until(|| told.borrow().is_some()));
-                told.take().flatten()
             };
             // While it loads too, as one that waits for a script at its end.
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1689,6 +1714,87 @@ mod tests {
                     assert_eq!(ask(&fixed, OWN), ask(&free, OWN), "{style}: {set}");
                 }
             }
+        });
+    }
+
+    /// WebKit keeps a page the user leaves as it is, with its scripts, for
+    /// when they come back.
+    #[test]
+    fn a_page_from_the_history_follows_scrollable() {
+        crate::gtk_test::run(|| {
+            if let Err(err) = UserContentManager::new() {
+                eprintln!("{err}: skipped");
+                return;
+            }
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = server.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for client in server.incoming().flatten() {
+                    let _ = (&client).read(&mut [0; 4096]);
+                    let page = "<!doctype html><p>Text</p>";
+                    let _ = write!(
+                        &client,
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{page}",
+                        page.len()
+                    );
+                }
+            });
+            let surface = crate::gtk_test::surface();
+            let set = |scrollable| {
+                let source = WebSource::Uri(format!("http://{address}/first").into());
+                let props = NativeProps::WebView(Box::new(WebProps {
+                    source,
+                    scrollable,
+                    ..Default::default()
+                }));
+                crate::gtk_test::apply(&surface, &[MountItem::NativeProps { id: 2, props }]);
+            };
+            let made = [
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: crate::gtk_test::frame(0.0, 0.0, 100.0, 100.0),
+                },
+            ];
+            crate::gtk_test::apply(&surface, &made);
+            set(false);
+            let window = crate::gtk_test::show(&surface);
+            let web = match surface.native.hosts.borrow().get(&2) {
+                Some(Host::Web(Some(host))) => host.web.clone(),
+                _ => panic!("no web view"),
+            };
+            // Which page, whether it was left and came back, and its style.
+            let state = "[location.pathname, window.left, document.readyState,\
+                 getComputedStyle(document.documentElement).overflow].join(' ')";
+            let shows = |what: &str| {
+                let mut last = None;
+                let shown = crate::gtk_test::wait_until(|| {
+                    last = ask(&web, state);
+                    last.as_deref() == Some(what)
+                });
+                assert!(shown, "{last:?} is not {what:?}");
+                web.evaluate_javascript("window.left = 'left'", |_| {});
+            };
+            shows("/first  complete hidden");
+            web.load_uri(&format!("http://{address}/second"));
+            shows("/second  complete hidden");
+            set(true);
+            shows("/second left complete visible");
+            web.go_back();
+            shows("/first left complete visible");
+            set(false);
+            web.go_forward();
+            shows("/second left complete hidden");
+            window.destroy();
         });
     }
 

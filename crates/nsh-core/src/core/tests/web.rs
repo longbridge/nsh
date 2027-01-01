@@ -263,7 +263,7 @@ fn web_view_allow_origin_applies_to_loads() {
     assert!(
         c.denied
             .iter()
-            .any(|m| m.contains("http://192.168.1.5:9876/b")),
+            .any(|m| m.contains("the web page http://192.168.1.5:9876 ")),
         "{:?}",
         c.denied
     );
