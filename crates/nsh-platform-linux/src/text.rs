@@ -40,6 +40,8 @@ const GLYPH_EMPTY: u32 = 0x0FFF_FFFF;
 /// The bits of `PangoGlyphVisAttr` (`is_cluster_start`, `is_color`); the
 /// rest of its word is padding.
 const VIS_ATTRS: u32 = 0b11;
+/// `is_color` of [`VIS_ATTRS`].
+const COLOR_GLYPH: u32 = 0b10;
 
 /// `PANGO_ANALYSIS_FLAG_IS_ELLIPSIS`: the run is the ellipsis standing in
 /// for the text a line cut off.
@@ -2774,13 +2776,24 @@ fn font_file(data: &[u8]) -> std::io::Result<PathBuf> {
 /// Fonts of the main thread, loaded from GTK's font map.
 struct MainFonts {
     context: pango::Context,
+    map: pango::FontMap,
+    /// The font map's when `fonts` were loaded: it drops its fonts as it changes.
+    serial: u32,
     fonts: FxHashMap<Arc<str>, Option<pango::Font>>,
-    /// The [`unhinted_copy`] of each of `fonts` that is hinted.
-    unhinted: Vec<pango::Font>,
-    /// A context per font file, see [`single_file_font_map`].
+    unhinted: UnhintedCopies,
+    /// A context per font file, see [`single_file_font_map`]. Each holds the
+    /// font map of its fonts in `fonts`, which do not.
     files_contexts: FxHashMap<Box<str>, Option<pango::Context>>,
     /// How many of [`FONT_FILES`] were added to the font map.
     files: usize,
+}
+
+impl MainFonts {
+    fn clear(&mut self) {
+        self.fonts.clear();
+        self.unhinted.recent.clear();
+        self.serial = self.map.serial();
+    }
 }
 
 thread_local! {
@@ -2802,36 +2815,42 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
             let map = pangocairo::FontMap::default();
             MainFonts {
                 context: context(&map, font_rendering(), true),
+                serial: map.serial(),
+                map,
                 fonts: FxHashMap::default(),
-                unhinted: Vec::new(),
+                unhinted: UnhintedCopies::default(),
                 files_contexts: FxHashMap::default(),
                 files: 0,
             }
         });
+        if fonts.map.serial() != fonts.serial {
+            fonts.clear();
+        }
         if let Some(font) = fonts.fonts.get(desc) {
+            if let Some(font) = font {
+                fonts.unhinted.keep(font);
+            }
             return font.clone();
         }
         let files = FONT_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        if files.len() > fonts.files
-            && let Some(map) = fonts.context.font_map()
-        {
-            if let Err(err) = set_font_files(&map, &files) {
+        if files.len() > fonts.files {
+            if let Err(err) = set_font_files(&fonts.map, &files) {
                 log::warn!("cannot load app fonts: {err}");
             }
             fonts.files = files.len();
             fonts.context.changed();
+            fonts.clear();
         }
         drop(files);
         let (description, file) = desc.split_once('\n').unwrap_or((desc, ""));
         let description = pango::FontDescription::from_string(description);
-        let default_font = fonts
-            .context
-            .font_map()
-            .and_then(|map| map.load_font(&fonts.context, &description));
+        let default_font = fonts.map.load_font(&fonts.context, &description);
         let resolved_file = default_font.as_ref().and_then(font_file_of);
         let use_single_file = should_use_single_file_map(file, resolved_file.as_deref());
         let font = if use_single_file {
             if fonts.files_contexts.len() >= 64 {
+                // GSK cannot measure with a font whose font map is gone.
+                fonts.clear();
                 fonts.files_contexts.clear();
             }
             let file_context = fonts.files_contexts.entry(file.into()).or_insert_with(|| {
@@ -2849,78 +2868,110 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
         }
         if fonts.fonts.len() >= 256 {
             fonts.fonts.clear();
-            fonts.unhinted.clear();
         }
-        fonts.unhinted.extend(font.as_ref().and_then(unhinted_copy));
+        if let Some(font) = &font {
+            fonts.unhinted.keep(font);
+        }
         fonts.fonts.insert(desc.clone(), font.clone());
         font
     })
 }
 
-/// The copy of a hinted `font` that GSK measures its glyphs with
+/// The copies of the hinted fonts used last that GSK measures their glyphs with
 /// (`gsk_reload_font`). Pango hands out a font it has made as long as it lives,
 /// and GSK holds only the last one: a text in several fonts would have it made
 /// again at every change of font, which costs more than the text's nodes.
-/// `None` for an unhinted font, which GSK measures itself, and before Pango 1.52.
-fn unhinted_copy(font: &pango::Font) -> Option<pango::Font> {
-    use std::{ffi::c_void, sync::OnceLock};
+#[derive(Default)]
+struct UnhintedCopies {
+    /// A font and its copy, the last used at the end.
+    recent: Vec<(pango::Font, Option<pango::Font>)>,
+    /// With the font options of the copies, the same for all.
+    context: Option<pango::Context>,
+}
 
-    use gtk::glib::translate::{ToGlibPtr, from_glib_full};
-    use pangocairo::{cairo, prelude::*};
+impl UnhintedCopies {
+    /// More than the fonts an app draws with at a time. An animated font size
+    /// makes one every frame, which goes again by itself.
+    const MOST: usize = 32;
 
-    type Reload = unsafe extern "C" fn(
-        *mut pango::ffi::PangoFontMap,
-        *mut pango::ffi::PangoFont,
-        f64,
-        *mut pango::ffi::PangoContext,
-        *const std::ffi::c_char,
-    ) -> *mut pango::ffi::PangoFont;
-
-    #[link(name = "dl")]
-    unsafe extern "C" {
-        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
-    }
-
-    static RELOAD: OnceLock<Option<Reload>> = OnceLock::new();
-    let reload = (*RELOAD.get_or_init(|| {
-        // SAFETY: a lookup in the libraries the process has loaded (a null
-        // handle is glibc's `RTLD_DEFAULT`); the symbol is Pango's function of
-        // that signature where it exists.
-        unsafe {
-            let p = dlsym(std::ptr::null_mut(), c"pango_font_map_reload_font".as_ptr());
-            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, Reload>(p))
+    fn keep(&mut self, font: &pango::Font) {
+        match self.recent.iter().rposition(|(of, _)| of == font) {
+            Some(at) if at + 1 == self.recent.len() => {}
+            Some(at) => self.recent[at..].rotate_left(1),
+            None => {
+                if self.recent.len() >= Self::MOST {
+                    self.recent.remove(0);
+                }
+                let copy = self.copy(font);
+                self.recent.push((font.clone(), copy));
+            }
         }
-    }))?;
+    }
 
-    // The options GSK asks for: Pango finds the font by them.
-    let mut options = font
-        .downcast_ref::<pangocairo::Font>()?
-        .scaled_font()?
-        .font_options()
-        .ok()?;
-    if options.hint_style() == cairo::HintStyle::None {
-        return None;
-    }
-    options.set_hint_style(cairo::HintStyle::None);
-    options.set_subpixel_order(cairo::SubpixelOrder::Default);
-    if gtk::minor_version() < 16 {
-        options.set_hint_metrics(cairo::HintMetrics::Off);
-    }
-    let context = pango::Context::new();
-    context.set_round_glyph_positions(options.hint_metrics() == cairo::HintMetrics::On);
-    pangocairo::functions::context_set_font_options(&context, Some(&options));
-    let map = font.font_map()?;
-    // SAFETY: Pango's function, given a live font, its font map and a context;
-    // it returns a reference of the caller's, or null.
-    unsafe {
-        let copy = reload(
-            map.to_glib_none().0,
-            font.to_glib_none().0,
-            1.0,
-            context.to_glib_none().0,
-            std::ptr::null(),
-        );
-        (!copy.is_null()).then(|| from_glib_full(copy))
+    /// `None` for an unhinted font, which GSK measures itself, and before Pango
+    /// 1.52.
+    fn copy(&mut self, font: &pango::Font) -> Option<pango::Font> {
+        use std::{ffi::c_void, sync::OnceLock};
+
+        use gtk::glib::translate::{ToGlibPtr, from_glib_full};
+        use pangocairo::{cairo, prelude::*};
+
+        type Reload = unsafe extern "C" fn(
+            *mut pango::ffi::PangoFontMap,
+            *mut pango::ffi::PangoFont,
+            f64,
+            *mut pango::ffi::PangoContext,
+            *const std::ffi::c_char,
+        ) -> *mut pango::ffi::PangoFont;
+
+        #[link(name = "dl")]
+        unsafe extern "C" {
+            fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+        }
+
+        static RELOAD: OnceLock<Option<Reload>> = OnceLock::new();
+        let reload = (*RELOAD.get_or_init(|| {
+            // SAFETY: a lookup in the libraries the process has loaded (a null
+            // handle is glibc's `RTLD_DEFAULT`); the symbol is Pango's function of
+            // that signature where it exists.
+            unsafe {
+                let p = dlsym(std::ptr::null_mut(), c"pango_font_map_reload_font".as_ptr());
+                (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, Reload>(p))
+            }
+        }))?;
+        if self.context.is_none() {
+            // The options GSK asks for: Pango finds the font by them.
+            let mut options = font
+                .downcast_ref::<pangocairo::Font>()?
+                .scaled_font()?
+                .font_options()
+                .ok()?;
+            if options.hint_style() == cairo::HintStyle::None {
+                return None;
+            }
+            options.set_hint_style(cairo::HintStyle::None);
+            options.set_subpixel_order(cairo::SubpixelOrder::Default);
+            if gtk::minor_version() < 16 {
+                options.set_hint_metrics(cairo::HintMetrics::Off);
+            }
+            let context = pango::Context::new();
+            context.set_round_glyph_positions(options.hint_metrics() == cairo::HintMetrics::On);
+            pangocairo::functions::context_set_font_options(&context, Some(&options));
+            self.context = Some(context);
+        }
+        let map = font.font_map()?;
+        // SAFETY: Pango's function, given a live font, its font map and a context;
+        // it returns a reference of the caller's, or null.
+        unsafe {
+            let copy = reload(
+                map.to_glib_none().0,
+                font.to_glib_none().0,
+                1.0,
+                self.context.to_glib_none().0,
+                std::ptr::null(),
+            );
+            (!copy.is_null()).then(|| from_glib_full(copy))
+        }
     }
 }
 
@@ -3083,7 +3134,7 @@ fn layout_vertical_overflow(
     height: f32,
 ) -> (f32, f32) {
     let (mut above, mut below) = (0.0f32, 0.0f32);
-    for line in &layout.lines {
+    let shown = |line: &Line| {
         // Only of lines whose box or baseline is in the frame: a box too
         // short for its text still cuts the lines past it. The box counts too
         // because a `lineHeight` well under the font's puts the baseline at
@@ -3091,12 +3142,29 @@ fn layout_vertical_overflow(
         // to a point, so a box may pass the frame by as much.
         let (y, baseline) = (top + line.info.y.0, top + line.baseline);
         let boxed = y >= -1.0 && y + line.info.height.0 <= height + 1.0;
-        if !boxed && !(0.0..=height).contains(&baseline) {
+        boxed || (0.0..=height).contains(&baseline)
+    };
+    let lines = &layout.lines;
+    for (i, line) in lines.iter().enumerate() {
+        if !shown(line) {
             continue;
         }
+        // No room for hinting towards a line that is cut: it would show there.
+        let room = |next: Option<&Line>| {
+            if next.is_none_or(shown) {
+                HINTED_INK
+            } else {
+                0.0
+            }
+        };
+        let (over, under) = (
+            room(i.checked_sub(1).map(|i| &lines[i])),
+            room(lines.get(i + 1)),
+        );
+        let baseline = top + line.baseline;
         for run in &layout.runs[line.runs.clone()] {
-            above = above.max(run.font.extents.0 + HINTED_INK - baseline);
-            below = below.max(baseline + run.font.extents.1 + HINTED_INK - height);
+            above = above.max(run.font.extents.0 + over - baseline);
+            below = below.max(baseline + run.font.extents.1 + under - height);
         }
     }
     let underlined = || text.spans.iter().filter(|s| s.style.decoration.underline);
@@ -3431,7 +3499,12 @@ fn build(
             }
             let glyphs = &run.glyphs[i..j];
             let style = text.spans.get(span).map_or(&default, |s| &s.style);
-            if style.hidden {
+            // Transparent glyphs, usual over `backgroundClip: "text"`, need no
+            // node, except color emoji, which keep their own colors.
+            let unseen = style.color.is_transparent()
+                && style.decoration.is_none()
+                && glyphs.iter().all(|g| g.attr & COLOR_GLYPH == 0);
+            if style.hidden || unseen {
                 // Nothing of a hidden run is drawn: not its color emoji,
                 // which keep their own colors, nor its shadow.
                 x += from_pango(glyphs.iter().map(|g| g.width).sum::<i32>());
@@ -3487,9 +3560,6 @@ fn build(
                     &crate::decor::rgba(style.color),
                     &graphene::Point::new(origin + first, baseline),
                 )
-                // Transparent glyphs, usual over `backgroundClip: "text"`, need no
-                // node, except color emoji, which keep their own colors.
-                && (!style.color.is_transparent() || node.has_color_glyphs())
             {
                 if room {
                     let bounds = node.bounds();
@@ -5661,16 +5731,22 @@ mod tests {
             for family in ["Noto Sans CJK SC", "sans-serif"] {
                 let description = pango::FontDescription::from_string(&format!("{family} 14px"));
                 let font = context.load_font(&description).expect("a font");
-                let Some(copy) = unhinted_copy(&font) else {
+                let other = context.load_font(&pango::FontDescription::from_string("serif 9px"));
+                let mut copies = UnhintedCopies::default();
+                let Some(copy) = copies.copy(&font) else {
                     // Before Pango 1.52.
                     continue;
                 };
-                let held = copy.ref_count();
                 let mut glyphs = pango::GlyphString::new();
                 glyphs.set_size(1);
                 glyphs.glyph_info_mut()[0].set_glyph(40);
-                let black = gtk::gdk::RGBA::BLACK;
-                gsk::TextNode::new(&font, &glyphs, &black, &graphene::Point::zero());
+                let draw = |font: &pango::Font| {
+                    let black = gtk::gdk::RGBA::BLACK;
+                    gsk::TextNode::new(font, &glyphs, &black, &graphene::Point::zero());
+                };
+                draw(&other.expect("a font"));
+                let held = copy.ref_count();
+                draw(&font);
                 assert_eq!(copy.ref_count(), held + 1, "{family}: GSK holds the copy");
             }
         });
@@ -5865,6 +5941,10 @@ mod tests {
                 got[(AROUND + 15) * PICTURE..].iter().any(|a| *a > 0)
             };
             assert!(!below("\u{2003}\nÅ签置|"));
+            // Nor in what a view that clips nothing draws past its frame: its first
+            // line alone draws the same.
+            let open = |s: &str| drawn(s, 15.0, false, &|_| {});
+            assert!(open("H\u{2003}\nÅ签置|")[..] == open("H\u{2003}")[..]);
         });
     }
 
@@ -6498,7 +6578,48 @@ mod tests {
                 }),
                 "mismatched file must populate the single-file font map fallback cache"
             );
+
+            // No font outlives the font map of its file, which GSK measures it with.
+            drop(drawn);
+            MAIN_FONTS.with_borrow_mut(|fonts| {
+                let contexts = &mut fonts.as_mut().unwrap().files_contexts;
+                contexts.extend((0..64).map(|i| (i.to_string().into(), None)));
+            });
+            let [sans, mono] = [&resolved_files[0], &resolved_files[2]];
+            let sans_desc = sans.0.split_once('\n').unwrap().0;
+            main_font(&format!("{sans_desc}\n{}", mono.1).into()).expect("fallback font");
+            MAIN_FONTS.with_borrow(|fonts| {
+                let fonts = fonts.as_ref().unwrap();
+                assert!(!fonts.fonts.contains_key(&mismatched));
+                let kept = fonts.unhinted.recent.iter().map(|(font, _)| font);
+                let all = fonts.fonts.values().flatten().chain(kept);
+                assert!(all.into_iter().all(|font| font.font_map().is_some()));
+            });
         }
+        MAIN_FONTS.with_borrow_mut(|fonts| *fonts = None);
+    }
+
+    /// Fonts and their copies go with a change of the font map, which would make
+    /// other copies for GSK, and an animated font size leaves only the last ones.
+    #[test]
+    fn kept_copies_are_few_and_of_the_font_map() {
+        MAIN_FONTS.with_borrow_mut(|fonts| *fonts = None);
+        let kept = || MAIN_FONTS.with_borrow(|f| f.as_ref().unwrap().unhinted.recent.len());
+        let desc = |size: usize| Arc::from(format!("sans-serif {size}px"));
+        for size in 10..110 {
+            main_font(&desc(size)).expect("a font");
+            main_font(&desc(10)).expect("a font");
+        }
+        assert_eq!(kept(), UnhintedCopies::MOST);
+        let first = main_font(&desc(10)).unwrap();
+        let held = MAIN_FONTS.with_borrow(|f| {
+            let recent = &f.as_ref().unwrap().unhinted.recent;
+            recent.iter().any(|(font, _)| *font == first)
+        });
+        assert!(held, "a font in use stays");
+        MAIN_FONTS.with_borrow(|f| f.as_ref().unwrap().map.changed());
+        main_font(&desc(10)).expect("a font");
+        assert_eq!(kept(), 1);
         MAIN_FONTS.with_borrow_mut(|fonts| *fonts = None);
     }
 
