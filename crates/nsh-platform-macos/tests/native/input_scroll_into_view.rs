@@ -16,8 +16,8 @@ use nsh_platform_macos::{
         MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject,
     },
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSTextField, NSView, NSWindow,
-        NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSTextField, NSTextView,
+        NSView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSSize, NSString},
 };
@@ -398,6 +398,8 @@ pub(super) fn run() {
     if seen == 0 {
         failures.push("no field was in view while scrolling".into());
     }
+    #[cfg(feature = "rich-editor")]
+    check_title(mtm);
     window.close();
     if !failures.is_empty() {
         for f in &failures {
@@ -406,4 +408,129 @@ pub(super) fn run() {
         panic!("input scroll into view check failed: {}", failures[0]);
     }
     println!("input scroll into view check passed");
+}
+
+/// A multiline input in a RichEditor's content layer, left above the viewport
+/// by a jump, has what shows of it visible to AppKit on every step of the
+/// scroll back. It reads AppKit's visible part rather than a picture:
+/// `renderInContext:` draws the text AppKit has given up, which the screen
+/// shows blank.
+#[cfg(feature = "rich-editor")]
+fn check_title(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    use nsh_base::rich_editor::view::{
+        RichEditor, RichEditorApi, RichEditorScrollOptions, rich_editor,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static JUMP: AtomicBool = AtomicBool::new(false);
+    #[component]
+    fn Article() -> impl IntoElement {
+        let page = component_ref::<RichEditor>();
+        set_interval(Duration::from_millis(20), move || {
+            if JUMP.swap(false, Ordering::Relaxed) {
+                let mut opts = RichEditorScrollOptions::default();
+                opts.animated = Some(false);
+                opts.block = Some(nsh_core::ScrollAlignment::Start);
+                page.api::<RichEditorApi>()
+                    .unwrap()
+                    .scroll_to_position(55, Some(opts));
+            }
+        });
+        let blocks = vec![
+            serde_json::json!({"type":"paragraph","content":[{"type":"text","text":"abc"}]});
+            40
+        ];
+        let title = input()
+            .test_id("title")
+            .multiline(true)
+            .value("00-开始".to_string())
+            .text_size(px(28.0))
+            .text_color(rgb(0xff0000))
+            .absolute()
+            .top(px(50.))
+            .left(px(20.))
+            .right(px(20.))
+            .line_height(nsh_core::LineHeight::from(px(40.)))
+            .min_h(px(40.))
+            .auto_correct(false);
+        rich_editor()
+            .component_ref(&page)
+            .auto_focus(true)
+            .size_full()
+            .content(Some(serde_json::json!({"type":"doc","content":blocks})))
+            .content_layer(view().size_full().child(title).into_element())
+    }
+    // SAFETY: The window is created on the process main thread.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(SIZE.0, SIZE.1)),
+            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // SAFETY: This scope retains the window until after it closes.
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitle(&NSString::from_str("NSH multiline title reveal"));
+    let surface = platform::AppView::new(
+        mtm,
+        platform::AppOptions {
+            size: (SIZE.0 as i32, SIZE.1 as i32),
+            ..Default::default()
+        },
+    );
+    window.setContentView(Some(&surface.view()));
+    surface.load(platform::App::Rust(platform::Root::of::<Article>()));
+    window.makeKeyAndOrderFront(None);
+    app.activate();
+    let root = surface.view();
+
+    until("title", || view_with_id(&root, "title").is_some());
+    pump(300);
+    let title = || view_with_id(&root, "title").unwrap();
+    let rect = || drawn(&window, &title());
+    let lines = find(&title(), &|v| v.downcast_ref::<NSTextView>().is_some())
+        .expect("the title's text view");
+    for round in 1..=5 {
+        JUMP.store(true, Ordering::Relaxed);
+        until("committed jump", || {
+            rect().origin.y + rect().size.height < 0. && layer_shift(&root) < 0.5
+        });
+        let mut t = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+        let mut send = |dy, phase| {
+            t += 0.016;
+            window.sendEvent(&wheel(dy, phase, t));
+            pump(16);
+        };
+        send(0, 1);
+        let (mut part, mut whole) = (0, 0);
+        for _ in 0..80 {
+            send(-(4 * round), 2);
+            let r = rect();
+            let shows = (r.origin.y + r.size.height).min(SIZE.1) - r.origin.y.max(0.0);
+            if shows <= 0.0 {
+                continue;
+            }
+            let has = lines.visibleRect().size.height;
+            assert!(
+                has >= shows - 1.0,
+                "round {round}: {shows} points show at y {}, AppKit has {has}",
+                r.origin.y
+            );
+            if r.origin.y < 0.0 {
+                part += 1;
+            } else {
+                whole += 1;
+            }
+            if whole >= 3 {
+                break;
+            }
+        }
+        send(0, 4);
+        assert!(whole >= 3, "round {round}: the title did not come back");
+        until("return commit", || layer_shift(&root) < 0.5);
+        println!("title round {round}: {part} steps part way in, {whole} whole");
+    }
+    window.close();
 }
