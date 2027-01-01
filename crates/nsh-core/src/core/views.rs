@@ -857,28 +857,31 @@ impl<M: TextEngine> Core<M> {
     ) -> bool {
         // (A JS child taken out and put back in this commit, a row by itself, is
         // out of the tree until this places it.)
-        if !self.components.child_waits
-            && let Some(kept) = self.kept(added, nodes)
-            && match place {
-                Some((parent, nested, before)) => {
-                    self.in_order(parent, nested, &nodes[..kept], before)
-                }
-                None => nodes[..kept].iter().all(|&id| id == FILLED),
-            }
+        if self.components.child_waits {
+            return true;
+        }
+        let Some(kept) = self.kept(added, nodes) else {
+            return true;
+        };
+        let there = match place {
+            Some((parent, nested, before)) => self.in_order(parent, nested, &nodes[..kept], before),
+            None => nodes[..kept].iter().all(|&id| id == FILLED),
+        };
+        if !there {
+            return true;
+        }
+        // (Where the JS children are may have changed.)
+        let children = nodes[..kept].contains(&0);
+        // None of the rows that stayed for a few added ones. Many are
+        // placed in one go with the rows right before them.
+        if !children && nodes.len() - kept <= Self::SMALL_TAIL_APPEND {
+            nodes.drain(..kept);
+            return false;
+        }
+        if let Some(at) = nodes[..kept].iter().rposition(|&id| id == FILLED)
+            && !(children && nodes[..at].contains(&0))
         {
-            // (Where the JS children are may have changed.)
-            let children = nodes[..kept].contains(&0);
-            // None of the rows that stayed for a few added ones. Many are
-            // placed in one go with the rows right before them.
-            if !children && nodes.len() - kept <= Self::SMALL_TAIL_APPEND {
-                nodes.drain(..kept);
-                return false;
-            }
-            if let Some(at) = nodes[..kept].iter().rposition(|&id| id == FILLED)
-                && !(children && nodes[..at].contains(&0))
-            {
-                nodes.drain(..=at);
-            }
+            nodes.drain(..=at);
         }
         stands_for_others(nodes)
     }
@@ -894,13 +897,6 @@ impl<M: TextEngine> Core<M> {
         nodes: &[NodeId],
         before: Option<NodeId>,
     ) -> bool {
-        let Some(last) = nodes.iter().rposition(|&id| !stands_for_others(&[id])) else {
-            return true;
-        };
-        let nodes = nodes[..=last].iter().rev().copied();
-        // Whether the next one is right before `end`, or only before it, as
-        // those added may be between the last of them and `before`.
-        let mut next = false;
         if nested {
             let Some(inst) = self.components.instances.get(&parent) else {
                 return false;
@@ -910,7 +906,10 @@ impl<M: TextEngine> Core<M> {
             else {
                 return false;
             };
-            for id in nodes {
+            // Whether the next one is right before `end`, or only before it,
+            // as those added may be between the last of them and `before`.
+            let mut next = false;
+            for &id in nodes.iter().rev() {
                 if stands_for_others(&[id]) {
                     next = false;
                     continue;
@@ -935,17 +934,27 @@ impl<M: TextEngine> Core<M> {
         let Some(mut end) = before.map_or(Some(len), |id| position(id, len)) else {
             return false;
         };
-        for id in nodes {
+        let mut nodes = nodes;
+        while let Some((&id, above)) = nodes.split_last() {
+            nodes = above;
             if stands_for_others(&[id]) {
-                next = false;
-            } else if !next {
-                let Some(at) = position(id, end) else {
-                    return false;
-                };
-                (end, next) = (at, true);
-            } else if end != 0 && self.nodes[children[end - 1] as usize].id == id {
-                end -= 1;
-            } else {
+                continue;
+            }
+            // Only before `end`: those added may be between the last of them
+            // and `before`, and what a slot has between two of them.
+            let Some(at) = position(id, end) else {
+                return false;
+            };
+            // Those above are next to it, up to one that stands for others.
+            // (By key, as the nodes themselves need not be read.)
+            let most = at.min(nodes.len());
+            let together = (children[at - most..at].iter())
+                .zip(&nodes[nodes.len() - most..])
+                .rposition(|(&child, &id)| !self.key(id).is_ok_and(|key| key == child))
+                .map_or(most, |other| most - 1 - other);
+            end = at - together;
+            nodes = &nodes[..nodes.len() - together];
+            if nodes.last().is_some_and(|&id| !stands_for_others(&[id])) {
                 return false;
             }
         }
@@ -1383,6 +1392,7 @@ impl<M: TextEngine> Core<M> {
     /// taken over ([`Self::match_child`]). Of another item, none is while
     /// the views shown hold something of theirs ([`Self::item_held`]); else
     /// they take the item's look at once ([`Self::show_new_items`]).
+    #[inline(never)]
     fn reconcile_region(&mut self, region: u32, elements: Vec<RegionElement>, run: Run) {
         let Some(state) = self.components.regions.remove(&region) else {
             return;

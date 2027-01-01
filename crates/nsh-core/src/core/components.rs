@@ -6173,6 +6173,7 @@ impl<M: TextEngine> Core<M> {
     /// the region past it when the anchor is the end. Ranked children and
     /// `space-*` parents also fall back: their native and style order depend
     /// on the individual moves.
+    #[inline(never)]
     pub(super) fn begin_reorder_batch(
         &mut self,
         parent: NodeId,
