@@ -3408,8 +3408,8 @@ impl ListState {
     /// are far shorter than the estimate: that would take the window many
     /// rounds of a few rows each. Rows past the measured ones count at the
     /// mean of those next to them, or of all shown if it is larger. Returns
-    /// at least `first..=last`, and for a paced list the rows past the
-    /// measured ones that the span it binds at once reaches.
+    /// at least `first..=last`, and the rows past the measured ones that
+    /// show, or for a paced list that the span it binds at once reaches.
     ///
     /// Nothing measured in the window (a jump) says nothing about its rows:
     /// the first round counts them at the estimate. Reads only the measured
@@ -3463,10 +3463,9 @@ impl ListState {
             // A row that starts right at the end is in, as in `items_in`.
             let rows_to = |y: f32| ((y - from) / size + 1.0).max(0.0) as u32;
             let through = |rows: u32| {
-                row.saturating_add(rows)
-                    .saturating_mul(cols)
+                (row.saturating_add(rows).saturating_mul(cols))
                     .min(self.count)
-                    - 1
+                    .saturating_sub(1)
             };
             let most = most(spare);
             let now = rows_to(shown).min(most.max(measured));

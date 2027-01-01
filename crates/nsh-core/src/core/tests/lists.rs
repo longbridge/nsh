@@ -7433,7 +7433,9 @@ fn rows_far_shorter_than_the_estimate_fill_the_window_in_few_rounds() {
                 let (mut l, mut right) = (open(estimated), open(20.0));
                 let case = format!("paced {paced}, {columns} columns, estimated {estimated}");
                 assert_eq!(bound(&l), bound(&right), "{case}");
-                let steps = [600.0, 600.0, 600.0, 40.0, 50.0, -300.0, 20_000.0, -600.0, -600.0];
+                let steps = [
+                    600.0, 600.0, 600.0, 40.0, 50.0, -300.0, 20_000.0, -600.0, -600.0,
+                ];
                 for (n, step) in steps.into_iter().enumerate() {
                     let jump = step > 800.0;
                     // Where the rows before are not measured, the two lists
@@ -7522,7 +7524,10 @@ fn short_rows_before_taller_ones_make_no_more_cells_than_fit() {
         let fit = short + (1600 - short * 20).div_ceil(100);
         let cells = l.slots.len() as u32;
         // Rows in view count at the size of the short ones.
-        assert!(cells <= fit + 10, "{short} short rows: {cells} cells, {fit} fit");
+        assert!(
+            cells <= fit + 10,
+            "{short} short rows: {cells} cells, {fit} fit"
+        );
     }
 }
 
