@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_base::input;
+use nsh_base::{input, popover};
 use nsh_core::{
     element::desktop::{MenuItem, set_application_menu},
     prelude::*,
@@ -71,6 +71,39 @@ fn ScaledInput() -> impl IntoElement {
     UNDER_WAY.store(true, Ordering::SeqCst);
     view().scale(0.9).child(
         input()
+            .auto_focus(true)
+            .value("hello")
+            .w(px(200.0))
+            .h(px(30.0)),
+    )
+}
+
+/// An overlay taller than the window, in a popup of its own. A window that is
+/// active loses the focus as it is destroyed, which the open popups hear.
+#[component]
+fn OpenPopover() -> impl IntoElement {
+    UNDER_WAY.store(true, Ordering::SeqCst);
+    view().size_full().child(
+        popover()
+            .default_open(true)
+            .close_on_press_outside(false)
+            .trigger(view().w(px(80.0)).h(px(24.0)))
+            .child(view().w(px(300.0)).h(px(500.0)).child(text("open"))),
+    )
+}
+
+/// An input whose edit menu is open.
+#[component]
+fn EditMenu() -> impl IntoElement {
+    let field = element_ref();
+    set_timeout(Duration::from_millis(100), move || {
+        let bounds = bounds(point(px(0.0), px(0.0)), size(px(40.0), px(20.0)));
+        field.open_edit_menu(bounds, [nsh_core::EditAction::SelectAll]);
+        UNDER_WAY.store(true, Ordering::SeqCst);
+    });
+    view().child(
+        nsh_core::element::input()
+            .element_ref(&field)
             .auto_focus(true)
             .value("hello")
             .w(px(200.0))
@@ -144,6 +177,8 @@ fn run_case(case: &str) {
     let root = match kind {
         "plain" => platform::Root::of::<Plain>(),
         "input" => platform::Root::of::<ScaledInput>(),
+        "popover" => platform::Root::of::<OpenPopover>(),
+        "menu" => platform::Root::of::<EditMenu>(),
         "image" => {
             IMAGE.set(serve_nothing()).unwrap();
             platform::Root::of::<LoadingImage>()
@@ -202,11 +237,15 @@ fn a_host_with_its_view_in_a_thread_local_exits_normally() {
     let cases: &[&str] = &[
         "plain",
         "input",
+        "popover",
+        "menu",
         "image",
         #[cfg(feature = "webview")]
         "web",
         "stop:plain",
         "stop:input",
+        "stop:popover",
+        "stop:menu",
         "stop:image",
         #[cfg(feature = "webview")]
         "stop:web",

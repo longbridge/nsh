@@ -1308,8 +1308,10 @@ fn press_beyond(surface: &Surface, window: &gtk::Window) {
 
 /// The root view in `window` of each open popup of `surface`, with its node.
 fn open_roots(surface: &Surface, window: &gtk::Window) -> Vec<(NodeId, NshView)> {
-    OPEN.with_borrow(|o| {
-        o.iter()
+    // The window loses the focus as it is destroyed, also while the thread ends.
+    OPEN.try_with(|o| {
+        o.borrow()
+            .iter()
             .filter(|p| p.surface == surface.key())
             .filter_map(|p| Some((p.root_id, p.root.upgrade()?)))
             .filter(|(_, root)| {
@@ -1319,6 +1321,7 @@ fn open_roots(surface: &Surface, window: &gtk::Window) -> Vec<(NodeId, NshView)>
             })
             .collect()
     })
+    .unwrap_or_default()
 }
 
 /// Watches the toplevel of `root` while popups are open: losing the focus is
