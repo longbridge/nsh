@@ -197,6 +197,14 @@ pub(super) struct Rules<'t> {
 }
 
 impl Rules<'_> {
+    /// Whether their selectors take little to read once more.
+    pub(super) fn are_few(&self) -> bool {
+        const MAX_LENGTH: usize = 1024;
+
+        let all = self.selectors.iter().flatten();
+        self.selectors.len() <= 64 && all.map(|it| it.len()).sum::<usize>() <= MAX_LENGTH
+    }
+
     /// Whether each is only for elements that have a class, or are in one that has.
     pub(super) fn are_for_classes(&self) -> bool {
         let mut selectors = self.selectors[1..].iter();
@@ -921,13 +929,13 @@ impl<'a, 'input> References<'a, 'input> {
     /// is for resources whose content is counted already: others are not drawn.
     /// `sheets` are those of the document, and `drawn` is how many elements it draws.
     /// Returns also how many resources are named for what a resource draws, or for
-    /// one.
+    /// one, and whether these rules are for nothing outside of a resource.
     pub(super) fn reach(
         &mut self,
         rules: Rules<'_>,
         sheets: &Sheets<'a, 'input>,
         drawn: u32,
-    ) -> (Vec<SheetName>, u64) {
+    ) -> (Vec<SheetName>, u64, bool) {
         let Rules {
             mut names,
             selectors: rules,
@@ -985,7 +993,7 @@ impl<'a, 'input> References<'a, 'input> {
             });
             self.find(&mut found, &sheets.uses, is_passed_on, drawn);
         }
-        let mut nested = 0;
+        let (mut nested, mut is_inside) = (0, true);
         // Of the rule that was looked at last.
         let mut last = (0, None);
         let mut told = (Reached::ALL, Matched::ANY);
@@ -1006,9 +1014,10 @@ impl<'a, 'input> References<'a, 'input> {
             (name.reach, name.matched) = (told.0.of(of.kind), told.1);
             if name.reach >= Reach::Drawn {
                 nested += u64::from(std::mem::take(&mut of.named) > 0);
+                is_inside &= told.0.0 & Place::Outside.bit() == 0;
             }
         }
-        (names, nested)
+        (names, nested, is_inside)
     }
 
     /// The [`class_bit`] of each class that [`Self::find`] looks at: of what was read,
@@ -1075,9 +1084,14 @@ impl<'a, 'input> References<'a, 'input> {
         let copied = Ranges::of(copied);
         let mut copies = drawn / least.max(1);
         let mut whole = Vec::with_capacity(self.resources.len());
+        // Whether another resource has no children. One without an id is never drawn.
+        let mut has_empty = false;
         for index in 0..self.resources.len() {
+            let node = self.resources[index].node;
             if self.is_whole(index) {
-                whole.push(range(self.resources[index].node));
+                whole.push(range(node));
+            } else {
+                has_empty |= !node.has_children();
             }
         }
         starts.extend(whole.iter().map(|it| it.start));
@@ -1100,71 +1114,125 @@ impl<'a, 'input> References<'a, 'input> {
             ..Matched::ANY
         };
         let has_entities = is_passed_on && has_entities(self.doc);
-        let look = |node: Node<'_, '_>| {
-            let own = range(node);
+        // `near` is the range of `inside` that the last one was in, or what is between two
+        // of them: most elements are in the same. Nothing of `copied` is there.
+        let look = |node: Node<'_, '_>, near: &mut (Range<usize>, bool)| {
+            let start = node.id().get_usize();
+            let nodes = match node.has_children() {
+                true => node.descendants().len(),
+                false => 1,
+            };
+            let own = start..start + nodes;
+            if start < near.0.start || near.0.end <= start {
+                let (one, is_inside) = inside.near(start);
+                let (other, is_copied) = copied.near(start);
+                let end = one.end.min(other.end);
+                *near = match is_copied {
+                    true => (0..0, false),
+                    false => (one.start.max(other.start)..end, is_inside),
+                };
+            }
+            let is_near = near.0.start <= start && own.end <= near.0.end;
+            let (is_inside, has_inside) = match is_near {
+                true => (near.1, false),
+                false => inside.meets(&own),
+            };
             let mut places = 0;
             if ResourceKind::of(node.tag_name().name()).is_some() {
                 places |= Place::Resource.bit();
             }
-            let (is_inside, is_around) = inside.meets(&own);
-            if is_inside {
-                places |= Place::Drawn.bit();
-            }
+            places |= match is_inside {
+                true => Place::Drawn.bit(),
+                false => Place::Outside.bit(),
+            };
             // Where it is only matters if what is in it gets the value too.
-            if is_around || !is_passed_on {
+            if has_inside || !is_passed_on {
                 places |= Place::Around.bit();
             }
-            let matched = if copied.meets(&own).0 {
+            let matched = if !is_near && copied.meets(&own).0 {
                 copies
             } else if is_passed_on {
-                self.drawn_with(node, own.len() as u32, has_entities)
+                self.drawn_with(node, nodes as u32, has_entities)
             } else {
                 Matched::ONE
             };
             Key { places, matched }
         };
-        // What was found of the last element: most that have one class asked for
-        // have the others too.
-        let mut last = (None, Key::default());
+        // Most are shapes, which are alike but for how long they are.
+        let is_plain = is_passed_on && !self.has_uses && !has_entities;
         // This tells most others before `add` is called.
         let lasts = found.lasts;
         let class_end = found.class_end;
-        let mut add = |node: Node<'_, '_>, sign, name: &[u8]| {
-            if let Some(key) = found.key(sign, name) {
-                if last.0 != Some(node.id()) {
-                    last = (Some(node.id()), look(node));
+        let has_classes = signs & sign_bit(b'.') != 0;
+        let mut near = (0..0, false);
+        for (place, &(classes, first, others)) in self.classes.iter().enumerate() {
+            if !has_classes {
+                break;
+            }
+            let classes = classes.as_bytes();
+            let (mut asked, mut key) = (0, 0);
+            each_asked(classes, class_end, lasts, |class| {
+                if let Some(place) = found.place(b'.', class) {
+                    (asked, key) = (asked + 1, place);
                 }
-                key.places |= last.1.places;
-                key.matched.add(last.1.matched);
+            });
+            if asked == 0 {
+                continue;
+            }
+            // These have the same classes, so each is looked at once for all keys.
+            let next = self.classes.get(place + 1);
+            let end = next.map_or(self.classed.len(), |next| next.2 as usize);
+            let same = &self.classed[others as usize..end];
+            let mut all = Key::default();
+            let (mut shapes, mut bytes) = (0, 0);
+            for &id in std::iter::once(&first).chain(same) {
+                let Some(node) = self.doc.get_node(id) else {
+                    continue;
+                };
+                let is_shape = || {
+                    let may_be_resource = near.1 || has_empty;
+                    !may_be_resource || ResourceKind::of(node.tag_name().name()).is_none()
+                };
+                let is_near = near.0.contains(&id.get_usize());
+                if is_plain && is_near && !node.has_children() && is_shape() {
+                    all.places |= match near.1 {
+                        true => Place::Drawn.bit(),
+                        false => Place::Outside.bit(),
+                    };
+                    shapes += 1;
+                    bytes += node.range().len();
+                } else {
+                    all.add(look(node, &mut near));
+                }
+            }
+            // As `drawn_with` has it for each.
+            all.matched.add(Matched {
+                elements: shapes,
+                around: shapes,
+                vertices: u32::try_from(2 * bytes).unwrap_or(u32::MAX),
+            });
+            if asked == 1 {
+                found.keys[key].add(all);
+                continue;
+            }
+            each_asked(classes, class_end, lasts, |class| {
+                if let Some(place) = found.place(b'.', class) {
+                    found.keys[place].add(all);
+                }
+            });
+        }
+        // What was found of the last element: most that have one name asked for
+        // have the others too.
+        let mut last = (None, Key::default());
+        let mut add = |node: Node<'_, '_>, sign, name: &[u8]| {
+            if let Some(place) = found.place(sign, name) {
+                if last.0 != Some(node.id()) {
+                    last = (Some(node.id()), look(node, &mut near));
+                }
+                found.keys[place].add(last.1);
             }
         };
-        if signs & sign_bit(b'.') != 0 {
-            for (place, &(classes, first, others)) in self.classes.iter().enumerate() {
-                let classes = classes.as_bytes();
-                let mut id = first;
-                let mut others = others as usize..usize::MAX;
-                loop {
-                    let mut is_asked = false;
-                    each_asked(classes, class_end, lasts, |class| {
-                        is_asked = true;
-                        if let Some(node) = self.doc.get_node(id) {
-                            add(node, b'.', class);
-                        }
-                    });
-                    if !is_asked {
-                        // Nor for the others, which most of the time end here.
-                        break;
-                    }
-                    if others.end == usize::MAX {
-                        let next = self.classes.get(place + 1);
-                        others.end = next.map_or(self.classed.len(), |next| next.2 as usize);
-                    }
-                    let Some(next) = others.next() else {
-                        break;
-                    };
-                    id = self.classed[next];
-                }
-            }
+        if has_classes {
             // What is around a resource, or around what is copied, may not have been
             // read, as a `<defs>` in another resource.
             let mut seen = Vec::new();
@@ -1459,6 +1527,18 @@ impl<'a, 'input> References<'a, 'input> {
         let Resource { id, .. } = self.resources[index];
         let known = self.known(id, Expanded::Content, usize::MAX);
         known.is_some()
+    }
+
+    /// Whether the resource at `index` has no class, nor does an element in it or around
+    /// it. It may have one if there are more than so many nodes and attributes `left` to
+    /// look at: this is asked for each rule, and many may have the same around them.
+    pub(super) fn has_no_class(&self, index: usize, left: &mut usize) -> bool {
+        let node = self.resources[index].node;
+        node.ancestors().chain(node.descendants()).all(|node| {
+            let attributes = node.attributes();
+            *left = left.saturating_sub(1 + attributes.len());
+            *left > 0 && !{ attributes }.any(|it| it.name() == "class")
+        })
     }
 
     /// See [`ResourceKind::cached`].
@@ -2519,6 +2599,8 @@ enum Place {
     Drawn,
     /// It is a resource.
     Resource,
+    /// In no resource.
+    Outside,
 }
 
 /// Ranges of [`NodeId`]s, apart from each other and in order.
@@ -2530,6 +2612,18 @@ impl Ranges {
         // Of elements, one is in the other if they meet.
         all.dedup_by(|next, last| next.start < last.end);
         Self(all)
+    }
+
+    /// The one that `at` is in, or what is between two of them there, and which it is.
+    fn near(&self, at: usize) -> (Range<usize>, bool) {
+        let next = self.0.partition_point(|it| it.start <= at);
+        let before = next.checked_sub(1);
+        let last = before.map_or(0..0, |before| self.0[before].clone());
+        if at < last.end {
+            return (last, true);
+        }
+        let end = self.0.get(next).map_or(usize::MAX, |it| it.start);
+        (last.end..end, false)
     }
 
     /// Whether the `range` of an element is in one of them, and whether one of them
@@ -2570,6 +2664,11 @@ impl Key {
         places: Reached::ALL.0,
         matched: Matched::ANY,
     };
+
+    fn add(&mut self, other: Self) {
+        self.places |= other.places;
+        self.matched.add(other.matched);
+    }
 }
 
 /// For a class, an id, an attribute, a value of one or a tag, by the sign before
@@ -2589,7 +2688,12 @@ fn sign_bit(sign: u8) -> u8 {
 struct Reached(u8);
 
 impl Reached {
-    const ALL: Self = Self(7);
+    const ALL: Self = Self(15);
+
+    /// Whether this is for what a resource draws, or around or is one.
+    fn is_of_resource(places: u8) -> bool {
+        places & !Place::Outside.bit() != 0
+    }
 
     /// For a rule that names a resource of `kind`. What a resource draws inherits
     /// a marker and a pattern from the elements around it.
@@ -2597,7 +2701,7 @@ impl Reached {
         let is_inherited = matches!(kind, ResourceKind::Marker | ResourceKind::Pattern);
         if self.0 & Place::Resource.bit() != 0 {
             Reach::Resource
-        } else if self.0 & Place::Drawn.bit() != 0 || is_inherited && self.0 != 0 {
+        } else if self.0 & Place::Drawn.bit() != 0 || is_inherited && Self::is_of_resource(self.0) {
             Reach::Drawn
         } else {
             Reach::Outside
@@ -2637,13 +2741,14 @@ impl Found {
         (mix(all, rest) >> 32) as usize & (self.places.len() - 1)
     }
 
+    /// Where the key is, if it is asked for.
     #[inline(always)]
-    fn key(&mut self, sign: u8, name: &[u8]) -> Option<&mut Key> {
+    fn place(&self, sign: u8, name: &[u8]) -> Option<usize> {
         if self.lasts & class_bit(name) == 0 {
             return None;
         }
         let place = self.places[self.slot(sign, name)];
-        (place > 0).then(|| &mut self.keys[place as usize])
+        (place > 0).then_some(place as usize)
     }
 
     /// Adds what the `selectors` of a rule ask for, to look for that. Returns the
@@ -2786,7 +2891,7 @@ fn reach_of(
         let byte = *bytes.get(at).unwrap_or(&b',');
         let sign = SELECTOR[usize::from(byte)];
         if is_after_space && matches!(sign, Sign::Name | Sign::Key | Sign::Part) {
-            is_around &= part.take() != Some(0);
+            is_around &= part.take().is_none_or(Reached::is_of_resource);
             own = None;
         }
         is_after_space &= matches!(sign, Sign::Space);
@@ -2858,15 +2963,17 @@ fn reach_of(
                 let places = part.take()?;
                 own = None;
                 // The one before is not around it.
-                is_around = byte == b'+' || is_around && places != 0;
+                is_around = byte == b'+' || is_around && Reached::is_of_resource(places);
                 continue;
             }
             Sign::Comma => {
                 let places = part.take()?;
                 count += 1;
-                if is_around {
-                    all |= places;
-                }
+                // Else it is for nothing in a resource, but may be for what is outside.
+                all |= match is_around {
+                    true => places,
+                    false => places & Place::Outside.bit(),
+                };
                 is_around = true;
                 matched.add(own.take().unwrap_or(Matched::ANY));
                 continue;

@@ -3539,6 +3539,55 @@ fn svg_text_of_nested_resources_by_class_is_counted_once() {
 }
 
 #[test]
+fn svg_rules_for_what_a_pattern_draws_are_not_counted_for_all() {
+    let path = |class: &str| format!(r#"<path class="{class}" d="M0 0h9"/>"#);
+    let marker = |id: &str, body: String| format!(r#"<marker id="{id}">{body}</marker>"#);
+    let sheet = "<style>.l{marker-end:url(#m)}.h{marker-end:url(#n)}</style>";
+    let count = |head: String, hatch: String, lines: String| {
+        let head = marker("m", head);
+        let text = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg">{sheet}{head}{}<pattern id="p">{hatch}</pattern>{lines}<rect width="9" height="9" fill="url(#p)"/></svg>"##,
+            marker("n", r#"<path d="M0 0h1"/>"#.repeat(300)),
+        );
+        let runs = exact::RUNS.get();
+        let result = check_text(&xml(&text).unwrap(), None);
+        (result, exact::RUNS.get() - runs)
+    };
+    let head = || r#"<path d="M0 0h1"/>"#.to_string();
+    let lines = || path("l").repeat(4000);
+    let hatch = || path("h").repeat(200);
+    assert_eq!(count(head(), hatch(), lines()), (Ok(false), 0));
+    // Each line has an arrow head then, and that has the other marker.
+    assert!(count(path("h"), hatch(), lines()).0.is_err());
+    let around = format!(r#"<g class="h">{}</g>"#, head());
+    assert!(count(around, hatch(), lines()).0.is_err());
+    // So has each line here.
+    assert!(count(head(), hatch(), path("h").repeat(4000)).0.is_err());
+    // Also if only one selector of the rule is for what a resource draws.
+    for selectors in [".g .h,.k", ".g&gt;.h,.k", ".k,.g .h"] {
+        let sheet =
+            format!("<style>{selectors}{{marker-end:url(#n)}}.l{{marker-end:url(#m)}}</style>");
+        let text = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">{sheet}{}{}{}<g class="g">{}</g></svg>"#,
+            marker("m", path("k")),
+            marker("n", r#"<path d="M0 0h1"/>"#.repeat(300)),
+            path("l"),
+            path("h").repeat(4000),
+        );
+        let result = check_text(&xml(&text).unwrap(), None);
+        assert!(result.is_err(), "{selectors}");
+    }
+    // What is around the markers is inherited by the arrow heads.
+    let wrapped = format!(r#"<g class="h">{}</g>"#, marker("m", head()));
+    let text = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg">{sheet}{wrapped}{}{}</svg>"##,
+        marker("n", r#"<path d="M0 0h1"/>"#.repeat(300)),
+        lines()
+    );
+    assert!(check_text(&xml(&text).unwrap(), None).is_err());
+}
+
+#[test]
 fn svg_safety_text_that_paints_a_long_text_is_counted() {
     // The text that is measured by its lines still has what its patterns lay out.
     let spans = |count: usize| "<tspan>ww</tspan>".repeat(count);
