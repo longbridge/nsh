@@ -1541,6 +1541,7 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
     ) {
         // Before the press acts: the focus it moves does not show.
         surface.control(|c| c.set_input_modality(InputModality::Pointer));
+        surface.keymap.told.set(false);
         // A press in a window gives it the keyboard (AppKit does it itself,
         // but for an app in the background).
         if let Some(window) = event.window(surface.mtm) {
