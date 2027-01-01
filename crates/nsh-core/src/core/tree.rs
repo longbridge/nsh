@@ -279,8 +279,14 @@ impl<M: TextEngine> Core<M> {
         };
 
         // Tear down the replaced placeholder without deferring a detach pass.
-        let old_row_asked = self.nodes[old_key as usize].row_asked;
-        if old_row_asked && self.take_placeholder_from_earlier_commit(old_id) {
+        let old = &self.nodes[old_key as usize];
+        debug_assert!(self.is_element_child(old_key));
+        debug_assert_eq!(old.subtree_overlays, 0);
+        let old_watched = old.overlay_watched;
+        let old_spaced = old.spaced();
+        let old_u = old.unreclaimable_count as i32;
+        let old_n = old.reclaim_nodes as i32;
+        if old.row_asked && self.take_placeholder_from_earlier_commit(old_id) {
             self.resize_settling = true;
         }
         if !self.shared.views.is_empty() {
@@ -314,7 +320,10 @@ impl<M: TextEngine> Core<M> {
         {
             self.shared_passes = None;
         }
-        self.dirty_overlay_listeners();
+        let anchored = self.has_explicit_anchors();
+        if old_watched != 0 || anchored {
+            self.release_overlay_listeners(old_id, old_watched);
+        }
         self.rust_rows.remove(&old_id);
         self.group_readers_linked(old_key, false);
         self.anchor_path_changed(old_key);
@@ -330,10 +339,7 @@ impl<M: TextEngine> Core<M> {
         new.parent = parent;
         let marked = new.positional.has(Positional::PLACEMENT);
         self.note_arrival(parent, marked);
-        // The placeholder's key is freed below: what the parent settled of
-        // its children's positions names the row now.
-        self.child_replaced_in_place(parent, old_key, new_key);
-        self.group_readers_linked(new_key, true);
+        let group_readers = self.group_readers_linked(new_key, true);
         self.layout
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
         self.needs_layout = true;
@@ -349,7 +355,26 @@ impl<M: TextEngine> Core<M> {
         if let Some(retags) = self.retags.as_deref_mut() {
             retags.invalidate_parent(parent);
         }
-        self.dirty_overlays();
+        let new = &self.nodes[new_key as usize];
+        let child_overlays = new.subtree_overlays;
+        let more_u = new.unreclaimable_count as i32 - old_u;
+        let more_n = new.reclaim_nodes as i32 - old_n;
+        if child_overlays > 0 {
+            self.adjust_subtree_overlays(parent, child_overlays as i32);
+            self.queue_subtree_overlays(new_key);
+        }
+        if more_u != 0 || more_n != 0 {
+            self.adjust_reclaim_ancestors(parent, more_u, more_n);
+        }
+        if self.modal_count > 0 {
+            self.modals_dirty = true;
+            if !self.overlay_state.shown_overlays.is_empty() {
+                self.dirty_overlay_watch();
+            }
+        }
+        if anchored {
+            self.note_explicit_anchor_id(new_id, false);
+        }
         self.raise_heights(new_key);
         self.key_content_changed(parent);
         self.sync_rank(new_key, Some(pos));
@@ -358,12 +383,30 @@ impl<M: TextEngine> Core<M> {
         if self.nodes[new_key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             self.focus_moved = true;
         }
-        self.ch_changed(new_key);
-        self.font_sized_changed(new_key);
+        if self.ch_readers > 0 {
+            self.ch_changed(new_key);
+        }
+        if self.font_sized_readers > 0 {
+            self.font_sized_changed(new_key);
+        }
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(new_key);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
-        self.update_direction(new_key);
+        // In a settled list the row takes the margin its placeholder had;
+        // otherwise spacing is looked at with the siblings that moved.
+        let list = &self.nodes[parent as usize];
+        let spaces = list.class_props.as_ref().is_some_and(|p| p.space.is_some());
+        let settled = !list.positional.has(Positional::SPACING)
+            && !list.positional.has(Positional::QUEUED)
+            && !self.nodes[new_key as usize].spaced()
+            && (!spaces || self.is_element_child(new_key));
+        if !settled {
+            self.queue_spacing(parent, new_key, None);
+        }
+        let position = self.child_replaced_in_place(parent, old_key, new_key, pos);
+        // Once linked, any class resolution sees the new direction, groups
+        // and containers together. Descendants still need their own updates.
+        let mut styled = self.update_direction(new_key);
         self.window_scheme_moved(new_key, styled_dark);
         if self.nodes[parent as usize]
             .rare()
@@ -373,27 +416,19 @@ impl<M: TextEngine> Core<M> {
             self.mark(new_key, dirty::VIEW | dirty::ANIMATION);
         }
         self.take_from(new_key, parent);
-        self.groups_changed(new_key, parent);
+        if group_readers {
+            styled |= self.groups_changed(new_key, parent, styled);
+        }
         if !self.containers.is_empty() || self.left_containers > 0 {
-            self.container_moved(new_key, NO_KEY);
+            styled |= self.container_moved(new_key, NO_KEY, styled);
         }
-        let child_node = &self.nodes[new_key as usize];
-        if child_node
-            .classes
-            .as_ref()
-            .is_some_and(|c| c.deps() & crate::tailwind::deps::POSITION != 0)
-            || (child_node.positional.has(Positional::PASS)
-                && child_node.positional.has(Positional::CHILDREN))
-        {
-            self.reads_positions(parent);
+        if settled && old_spaced && !styled {
+            self.restyle(new_key);
+            styled = true;
         }
-        if self.nodes[parent as usize]
-            .positional
-            .has(Positional::CHILDREN)
-        {
-            self.queue_positions(parent);
+        if let Some(bits) = position {
+            self.apply_position(new_key, bits, styled);
         }
-        self.spacing_changed(parent, new_key);
         if self.pointer_none_classes > 0 {
             self.pointer_events_moved(parent);
         }
@@ -676,9 +711,9 @@ impl<M: TextEngine> Core<M> {
         // It takes what the views here pass on, as CSS styles a node where
         // it is: what differs from what it took where it was is made again.
         self.take_from(child, parent);
-        self.groups_changed(child, parent);
+        self.groups_changed(child, parent, false);
         if !self.containers.is_empty() || self.left_containers > 0 {
-            self.container_moved(child, old_parent);
+            self.container_moved(child, old_parent, false);
         }
         let child_node = &self.nodes[child as usize];
         if child_node
@@ -752,10 +787,7 @@ impl<M: TextEngine> Core<M> {
             // (`sync_overlays`).
             if parent_created
                 && !self.nodes[child as usize].is_overlay()
-                && !{
-                    let scope = self.cull_scope(parent);
-                    self.hold_back(scope, child)
-                }
+                && !self.hold_back_in(parent, child)
             {
                 // By the nodes' own ids (the ops may name an alias).
                 let id = self.nodes[child as usize].id;
@@ -961,7 +993,7 @@ impl<M: TextEngine> Core<M> {
         if self.pointer_none_classes > 0 {
             self.pointer_events_left(parent, key);
         }
-        self.groups_changed(key, parent);
+        self.groups_changed(key, parent, false);
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(key);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
@@ -1184,6 +1216,17 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    fn release_overlay_listeners(&mut self, id: NodeId, watched_bits: u8) {
+        if watched_bits & (overlay::watch::PRESS | overlay::watch::HOST | overlay::watch::BACK) != 0
+        {
+            self.dirty_overlay_watch();
+        }
+        if watched_bits & overlay::watch::HINT != 0 {
+            self.dirty_overlay_hints();
+        }
+        self.note_explicit_anchor_id(id, false);
+    }
+
     pub(super) fn release(&mut self, id: NodeId) -> Result<(), ApplyError> {
         if !self.runs.is_empty()
             && let Some(run) = self.runs.remove(&id)
@@ -1246,14 +1289,7 @@ impl<M: TextEngine> Core<M> {
             self.forget_outer(key);
             self.parent_lists.retain(|&k| k != key);
         }
-        if watched_bits & (overlay::watch::PRESS | overlay::watch::HOST | overlay::watch::BACK) != 0
-        {
-            self.dirty_overlay_watch();
-        }
-        if watched_bits & overlay::watch::HINT != 0 {
-            self.dirty_overlay_hints();
-        }
-        self.note_explicit_anchor_id(id, false);
+        self.release_overlay_listeners(id, watched_bits);
         // What it passed on is not another node's made with its key.
         if self.shared_passes.as_ref().is_some_and(|(k, ..)| *k == key) {
             self.shared_passes = None;

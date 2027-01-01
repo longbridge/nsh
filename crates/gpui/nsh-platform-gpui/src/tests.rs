@@ -456,6 +456,7 @@ fn windows(cx: &mut TestAppContext) {
     a_popovers_field_follows_its_trigger_in_the_tab_order(cx);
     tab_wraps_around_inside_an_open_dialog(cx);
     the_app_s_shortcuts_reach_it_while_a_native_component_has_the_keyboard(cx);
+    a_view_that_heard_a_button_go_down_hears_it_released_anywhere(cx);
     js_and_rust_view_shortcuts_fire_together_in_either_order(cx);
     each_view_s_functions_read_the_context_its_options_gave_its_engine(cx);
     quit_and_close_requests_go_to_the_handler_instead_of_acting(cx);
@@ -2361,6 +2362,45 @@ fn wait_until_blurred(view: &Entity<AppView>, cx: &mut VisualTestContext) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn a_view_that_heard_a_button_go_down_hears_it_released_anywhere(cx: &mut TestAppContext) {
+    use gpui::MouseButton::{Left, Middle, Right};
+    let source = r#"
+import { mount, signal, View } from "nsh";
+import { Input } from "nsh/base";
+const log = signal("log");
+const push = (entry: string) => log.update((l) => `${l} ${entry}`);
+mount(() => <View style={{ flex: 1 }}>
+  <View
+    focusable={false}
+    onMouseDown={(e) => push(`a:down:${e.button}`)}
+    onMouseUp={(e) => push(`a:up:${e.button}:${Math.round(e.position.x)}`)}
+    style={{ height: 40 }}
+  />
+  <View focusable={false} onMouseUp={(e) => push(`b:up:${e.button}`)} style={{ height: 40 }} />
+  <Input autoFocus value={log()} style={{ height: 30 }} />
+</View>);
+"#;
+    let code = nsh_bundler::compile_module("App.tsx", source, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "log");
+    let at = |x: f32, y: f32| gpui::point(gpui::px(x), gpui::px(y));
+    let none = gpui::Modifiers::default();
+    cx.simulate_mouse_down(at(20.0, 20.0), Middle, none);
+    cx.simulate_mouse_up(at(20.0, 20.0), Middle, none);
+    wait_for(&view, cx, "log a:down:middle a:up:middle:20");
+    cx.simulate_mouse_down(at(20.0, 20.0), Left, none);
+    cx.simulate_mouse_down(at(20.0, 20.0), Right, none);
+    cx.simulate_mouse_up(at(21.0, 60.0), Right, none);
+    cx.simulate_mouse_up(at(-30.0, 20.0), Left, none);
+    wait_for(
+        &view,
+        cx,
+        "log a:down:middle a:up:middle:20 a:down:left a:down:right a:up:right:21 b:up:right a:up:left:-30",
+    );
 }
 
 /// A pressable strip over a focused field that shows what each press

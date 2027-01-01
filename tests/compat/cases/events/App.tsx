@@ -13,6 +13,7 @@ import EventsInput from "./events-input";
 import EventsKeyboard from "./events-keyboard";
 import EventsLayout from "./events-layout";
 import EventsMedia from "./events-media";
+import EventsMouseDown from "./events-mouse-down";
 import EventsMultiTouch from "./events-multi-touch";
 import EventsPinch from "./events-pinch";
 import EventsPointer from "./events-pointer";
@@ -29,6 +30,7 @@ const cases: Record<string, () => JSX.Element> = {
   "events-keyboard": EventsKeyboard,
   "events-layout": EventsLayout,
   "events-media": EventsMedia,
+  "events-mouse-down": EventsMouseDown,
   "events-multi-touch": EventsMultiTouch,
   "events-pinch": EventsPinch,
   "events-pointer": EventsPointer,

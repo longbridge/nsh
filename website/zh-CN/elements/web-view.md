@@ -79,7 +79,7 @@ web view 接受 [view](./view.md) 的属性（它没有子元素），另外还�
 |---|---|---|---|
 | `onLoadStart` | `.on_load_start` | `WebViewNavigation` | 页面开始加载。 |
 | `onLoad` | `.on_load` | `WebViewNavigation` | 页面加载完成。 |
-| `onError` | `.on_error` | `{ message, code? }`（`&str`，即消息） | 加载失败；页面、`html` 或 `baseUrl` 不在应用的能力范围内时 `code` 为 `"ERR_ACCESS_DENIED"`，平台无法显示网页视图时为 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`（Rust 中也可用 `.on_unavailable`，参数为消息），页面的进程结束时为 `"ERR_NSH_WEBVIEW_TERMINATED"`，直到 `reload()`、`load()` 或新的来源（Rust 中也可用 `.on_process_terminated`）。 |
+| `onError` | `.on_error` | `{ message, code?, url? }`（`&str`，即消息） | 加载失败；页面、`html` 或 `baseUrl` 不在应用的能力范围内时 `code` 为 `"ERR_ACCESS_DENIED"`，平台无法显示网页视图时为 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`（Rust 中也可用 `.on_unavailable`，参数为消息），页面的进程结束时为 `"ERR_NSH_WEBVIEW_TERMINATED"`，直到 `reload()`、`load()` 或新的来源（Rust 中也可用 `.on_process_terminated`）。跳转被拒绝时，`url` 是目标地址；在 Android 上，页面加载失败时也有 `url`，但没有 `code`。 |
 | `onNavigationStateChange` | `.on_navigation_state_change` | `WebViewNavigation` | URL、标题、加载状态或历史记录发生变化。 |
 | `onMessage` | `.on_message` | `{ data: string }`（`&str`） | 页面调用了 `window.nsh.postMessage(data)`；[页面里的 frame 不能](../docs/web-view-and-video.md#页面与应用之间的消息)。 |
 | `onDownload` | `.on_download` | `WebViewDownload`（`WebDownload`） | 下载开始、完成、失败或取消。 |
@@ -88,11 +88,11 @@ web view 接受 [view](./view.md) 的属性（它没有子元素），另外还�
 
 `WebView.available()`（Rust 为 `web_view_available()`）得到网页视图在当前环境下能否显示页面：平台没有网页引擎，或应用的能力未授予 `webview` 时为 `false`（见[没有网页引擎时](../docs/web-view-and-video.md#没有网页引擎时)）。
 
-iOS、macOS、Linux 和 Windows 支持原生下载决策及应用数据目录中的下载文件。
+iOS、Android、macOS、Linux 和 Windows 支持原生下载决策及应用数据目录中的下载文件。
 
 `WebViewDownload` 为 `{ state, id, url, filename, path, bytes?, message?, source, code?, reason? }`。`state` 为 `"started"`、`"finished"`、`"failed"` 或 `"cancelled"`。`"finished"` 表示文件已经发布到 `path`，`bytes` 是文件大小。失败包含诊断信息 `message`，以及可用时的稳定错误码 `code`。取消的 `reason` 为 `"app"`、`"timeout"`、`"teardown"` 或 `"noListener"`。
 
-`source` 描述数据来源：`"transfer"` 表示浏览器持有的原始下载，`"request"` 表示 NSH 持有的请求，`"none"` 表示浏览器报告下载时已经释放响应；`"page"` 保留给页面提供的数据。来源说明该次传输的数据归属，各引擎产生的来源类型由其实际能力决定。
+`source` 描述数据来源：`"transfer"` 表示浏览器持有的原始下载，`"request"` 表示 NSH 持有的请求，`"page"` 表示只有页面才有的文件，由 NSH 从页面读取（Android 上的 `blob:` URL），`"none"` 表示浏览器报告下载时已经释放响应。在 Android 上，由 frame 或 worker 创建、或在开始监听下载之前创建的 `blob:` URL 为 `"none"`，Android 9 之前或 WebView 版本过旧时全部为 `"none"`；文件读完之前页面跳转会使下载失败。来源说明该次传输的数据归属，各引擎产生的来源类型由其实际能力决定。
 移除全部下载监听器会以 `reason: "noListener"` 取消进行中的下载，WebView 本身保持挂载。
 
 设置 `onDownload` 后，NSH 持有数据的下载保存在应用数据目录的 `downloads/<id>/<filename>`，即 `path` 所指的位置，应用用 `fs/promises` 读取。应用负责存储预算和已完成文件的清理。移除 web view 会停止其活动下载，停写后清理专属临时输出；已发布的文件属于应用。文件名会处理路径分隔符、控制字符、双向格式字符、长度以及目标平台的保留名称。下载结果通过 `onDownload` 报告，导航错误通过 `onError` 报告。
@@ -196,7 +196,7 @@ fn bridge() -> impl IntoElement {
 
 ## 能力声明
 
-应用在 `nsh.json` 中声明了[能力](../docs/sandbox-and-capabilities.md)时，web view 显示和跳转到 `webview` 下列出的主机。指向其他主机的 `src`，或未声明 `webview` 的应用中的 `html`，显示为空视图；指向其他主机的 `baseUrl` 会被丢弃，HTML 不带它加载；跳到其他主机的顶层导航（用户点击的链接）会在原生侧取消。每种情况都会触发 `onError`，其 `code` 为 `"ERR_ACCESS_DENIED"`。
+应用在 `nsh.json` 中声明了[能力](../docs/sandbox-and-capabilities.md)时，web view 显示和跳转到 `webview` 下列出的主机。指向其他主机的 `src`，或未声明 `webview` 的应用中的 `html`，显示为空视图；指向其他主机的 `baseUrl` 会被丢弃，HTML 不带它加载；跳到其他主机的顶层导航（用户点击的链接）会在原生侧取消。每种情况都会触发 `onError`，其 `code` 为 `"ERR_ACCESS_DENIED"`。导航被取消时，事件的 `url` 是完整地址；应用的日志只写主机，因为链接里可能带有一次性令牌。
 
 页面自己的 `blob:` URL（`URL.createObjectURL`、`<a download>` 链接）按它内嵌的源计算：该源被授予时可以显示和下载，
 不透明 `blob:null/…` 则会被拒绝。

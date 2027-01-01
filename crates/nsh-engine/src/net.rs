@@ -452,6 +452,12 @@ fn run(
     let mut response = match (request.body, body) {
         (HttpBody::Bytes(bytes), _) => send(agent, &request.url, builder.body(bytes)?)?,
         (HttpBody::Shared(bytes), _) => send(agent, &request.url, builder.body(bytes.bytes())?)?,
+        (HttpBody::Pieces(pieces), _) => {
+            // With a length ureq does not send it chunked.
+            builder = builder.header(http::header::CONTENT_LENGTH, pieces.len());
+            let body = SendBody::from_owned_reader(pieces.reader());
+            send(agent, &request.url, builder.body(body)?)?
+        }
         (HttpBody::Stream, Some(chunks)) => {
             let reader = BodyReader {
                 chunks,
@@ -888,6 +894,46 @@ mod tests {
         r.body = HttpBody::Shared(bytes.clone().into());
         let (_task, _rx) = start(r);
         assert!(received.recv_timeout(WAIT).expect("no request") == bytes);
+    }
+
+    /// Bytes in a file go out as a body in memory does, with their length; a
+    /// file that changed fails the request before all of it is sent.
+    #[test]
+    fn pieces_are_sent_at_their_length() {
+        use std::io::Read as _;
+
+        use nsh_core::pieces::{Pieces, SourceFile};
+        let (tx, received) = channel();
+        let base = serve(move |s, _, headers| {
+            let named = |name: &str| headers.iter().find(|(n, _)| n == name).cloned();
+            let length = named("content-length").map_or(0, |(_, n)| n.parse().expect("length"));
+            let mut body = Vec::new();
+            let _ = s.by_ref().take(length).read_to_end(&mut body);
+            let _ = tx.send((length, body, named("transfer-encoding").is_some()));
+            respond(s, "200 OK", b"");
+        });
+        let path = std::env::temp_dir().join(format!("nsh-net-pieces-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|n| (n / 3) as u8).collect();
+        std::fs::write(&path, &bytes).expect("write");
+        let file = std::fs::File::open(&path).expect("open");
+        let file = SourceFile::new(file, "big".into(), Default::default()).expect("stat");
+        let whole = Pieces::file(file.into(), 0..3_000_000);
+        let send = |pieces: Pieces| {
+            let mut r = request("PUT", &base);
+            r.body = HttpBody::Pieces(pieces);
+            start(r)
+        };
+        let (_task, rx) = send(whole.slice(1..2_900_000));
+        let (length, body, chunked) = received.recv_timeout(WAIT).expect("no request");
+        assert!(length == 2_899_999 && !chunked && body == bytes[1..2_900_000]);
+        assert!(matches!(next(&rx), FetchEvent::Head(head) if head.status == 200));
+        std::fs::write(&path, b"short").expect("write");
+        let (_task, rx) = send(whole);
+        let FetchEvent::Failed(why) = next(&rx) else {
+            panic!("a changed file was sent");
+        };
+        assert!(why.contains("`big` changed after it was read"), "{why}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

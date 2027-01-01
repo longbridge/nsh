@@ -167,7 +167,8 @@ define_class!(
                         self.ivars().limits.navigation.borrow().as_ref(),
                     );
             if !allowed {
-                log::warn!(target: "js", "web view navigation to {url} is not granted");
+                let shown = nsh_core::access::shown_url(&url);
+                log::warn!(target: "js", "web view navigation to {shown} is not granted");
                 self.send(
                     EventKind::Error,
                     EventPayload::Map(vec![

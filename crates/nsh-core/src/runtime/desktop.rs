@@ -173,7 +173,7 @@ impl Application {
     /// `quitRequest`). A promise the listener returns is awaited, 200 ms at
     /// most for all of them, while the platform waits too. `quitRequest`:
     /// the user asked to quit the app with its Quit item or the platform's
-    /// quit key (Command-Q, Ctrl+Q), as AppKit's
+    /// quit key (Command-Q, Ctrl+Q on Linux), as AppKit's
     /// `applicationShouldTerminate:`. While anything listens, these no
     /// longer quit: the app decides (it asks the user, saves, waits for work
     /// to finish), then calls `quit()`. The system ending the app (logging

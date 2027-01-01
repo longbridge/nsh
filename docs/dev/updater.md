@@ -16,6 +16,9 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    development hosts, and the embedded `nsh.aar` SDK; libraries and `nsh.json` are prevented from declaring it).
 2. `nsh update-manifest` writes `latest.json` and `latest.json.sig` for one version's archives and APKs; with `--previous`,
    a zstd patch per desktop platform from the previous version (`Asset::deltas`, `nsh_updater::delta`).
+   An APK's `versionName`, read from its compiled manifest without the Android SDK (`nsh-cli`'s `apk_version.rs`), must
+   be the version offered: another semver version is an error, an unreadable one, a label that is not semver or
+   other build metadata only (`1.3.0+free`) a warning.
 3. `checkForUpdate` reads the asset, gets the manifest, checks the signature, the id and that the version is newer.
    On Android `nsh_updater::platform()` remains `"android"`, while `Config::check` tries `android-<arch>`
    (`android-aarch64`, `android-arm`, `android-x86_64`) before falling back to `"android"`.

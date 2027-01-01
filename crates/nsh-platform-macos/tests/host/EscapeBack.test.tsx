@@ -37,3 +37,15 @@ test("one Escape in a dialog's focused field closes the dialog", async () => {
   await app.keyboard.press("escape");
   await app.waitFor("text:/^Form: open=false/");
 });
+
+test("Escape still closes a dialog after restyling a focused readonly field ends editing", async () => {
+  const app = await open("./EscapeBack.tsx");
+  await app.waitFor("text:/^Real host: (true|false)$/");
+  expect(app.shows("Real host: true")).toBe(true);
+  await app.press("Open form");
+  await app.waitFor("Form: open=true focused=true");
+  await app.keyboard.press("enter");
+  await app.waitFor("Form: open=true focused=false");
+  await app.keyboard.press("escape");
+  await app.waitFor("text:/^Form: open=false/");
+});

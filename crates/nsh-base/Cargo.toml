@@ -27,6 +27,9 @@ highlight = ["dep:syntect", "dep:two-face"]
 # 440 kB of code and data in a release runner); without it `nsh/base` has no
 # `EmojiPicker`.
 emoji-picker = []
+# The native link kits reach `highlight`'s and `math`'s crates only through
+# `gates`, so that `nsh package` can link a runner without them.
+link-gates = []
 # A Rust app's web runtime: one `nsh_part_<name>` export per part, so `nsh
 # package` splits the parts the app makes by name into side modules.
 web-gates = []
@@ -90,3 +93,7 @@ nsh-testing = { path = "../nsh-testing", default-features = false }
 name = "base"
 path = "tests/base/main.rs"
 required-features = ["editor", "plot", "rich-editor"]
+
+[[test]]
+name = "link_gates"
+required-features = ["link-gates", "highlight", "math"]
