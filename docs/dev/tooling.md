@@ -1593,7 +1593,10 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   or `NSH_RUSTC_CACHE=0`. It caches non-primary library and proc-macro `rustc` outputs (`.rlib`, `.rmeta`, `.d`,
   proc-macro dylibs) keyed by `rustc -vV`, normalized flags (including normalized `-C incremental` and deterministic
   `.rmeta` extern hashes), source/dep-info file SHA-256s (normalizing `OUT_DIR`-included generated files), and
-  `# env-dep:` variables, restoring blobs via `fs::copy` (APFS copy-on-write on macOS). New projects and sibling
+  `# env-dep:` variables, restoring blobs via `fs::copy` (APFS copy-on-write on macOS). What it restores gets the
+  current time: a copy on macOS and Windows keeps the blob's, and Cargo (1.101) builds a crate again whose outputs are
+  older than what it depends on (its build script's run), with all that use it, in every build. Its hash goes to
+  `stamps/` with it, so that the crates that use it do not read it again. New projects and sibling
   workspaces (`.nsh/rust` vs `.nsh/rust-describe`) reuse `nsh-core`, `nsh-base`, `nsh-platform-*`, and all 250+
   dependencies without recompiling them while preserving `<app>/target`. Every version of NSH and every edit of a
   library crate adds outputs. After a build, `rustc_cache::trim` checks their size, unless none was stored since the
