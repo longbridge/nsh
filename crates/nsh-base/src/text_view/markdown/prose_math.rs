@@ -17,7 +17,8 @@ use super::{
 
 /// The characters the parser is given for the `$` that are prose.
 pub(super) struct StandIns {
-    /// The one of those beside emphasis, which reads `$` as a punctuation mark.
+    /// The one of those beside emphasis and where the host of a URL would be,
+    /// which are read by whether `$` is a punctuation mark.
     /// Absent from the text; the others are [`STAND_IN`].
     mark: u8,
 }
@@ -141,10 +142,12 @@ impl StandIns {
         };
         let mut bytes = text.as_bytes().to_vec();
         for at in scan.prose {
-            let beside = [at.checked_sub(1), Some(at + 1)]
-                .into_iter()
-                .flatten()
-                .any(|at| matches!(bytes.get(at), Some(b'*' | b'_' | b'~')));
+            // Any other character there would be the host of a URL.
+            let beside = bytes[..at].ends_with(b"://")
+                || [at.checked_sub(1), Some(at + 1)]
+                    .into_iter()
+                    .flatten()
+                    .any(|at| matches!(bytes.get(at), Some(b'*' | b'_' | b'~')));
             if beside && mark == STAND_IN {
                 // It may pair with a `$` after it, so those are not certain.
                 all = false;
@@ -299,6 +302,24 @@ impl Scan<'_> {
         })
     }
 
+    /// Goes on behind `markup`, a tag or a comment, if it is one. Where nothing in
+    /// it is a stop, it may as well be text (`<path/to/file>`, `Array<A | B>`),
+    /// but on two lines it may end elsewhere.
+    fn markup(&mut self, markup: Range<usize>) -> Option<usize> {
+        let bytes = &self.text.as_bytes()[..markup.end];
+        let is_stop = |at: usize| match bytes[at] {
+            b'$' | b'`' | b'\\' | b'<' | b'\n' => true,
+            b']' => matches!(bytes.get(at + 1), Some(b'(' | b':')),
+            b'h' | b'H' | b'w' | b'W' => autolink::prefix(&bytes[at..]).is_some(),
+            _ => false,
+        };
+        let end = markup.end;
+        if !(markup.start + 1..end).any(is_stop) {
+            return Some(end);
+        }
+        self.guess(markup, end)
+    }
+
     /// Takes the stop at byte `at`, which nothing before it takes for itself.
     /// Returns where the next such byte is, or `None` if that is not certain
     /// before the end of the paragraph.
@@ -322,7 +343,7 @@ impl Scan<'_> {
                     let Some(end) = tag_end(bytes, next) else {
                         return Some(next);
                     };
-                    self.guess(at..end, end)
+                    self.markup(at..end)
                 }
                 // An e-mail address may start with most marks, also with a `$`.
                 _ => {
@@ -436,8 +457,7 @@ impl Scan<'_> {
             // Where it starts a line, it may hold blank ones.
             return (!starts_line(bytes, at)).then_some(at + 1);
         };
-        let end = at + 2 + close + 3;
-        self.guess(at..end, end)
+        self.markup(at..at + 2 + close + 3)
     }
 
     /// Takes the `]` at byte `at` before a `:`, and the destination behind it if
@@ -485,6 +505,10 @@ impl Scan<'_> {
                 return Some(next);
             }
             let url = &bytes[at..];
+            // No URL without a host (`https://$HOST/a`).
+            if url[..prefix].ends_with(b"/") && url.get(prefix) == Some(&b'$') {
+                return Some(next);
+            }
             let end = url.iter().position(u8::is_ascii_whitespace);
             let url = &url[..end.unwrap_or(url.len())];
             if let Some(last) = url.iter().rposition(|b| takes_dollar(&[*b])) {

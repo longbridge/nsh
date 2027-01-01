@@ -2284,6 +2284,10 @@ fn prose_dollars_found_before_parsing_read_as_when_parsed_again() {
         "$$d$$",
         "<a, ](/u>",
         "<a b=\"\" c=\"",
+        "<a/$b | c> ",
+        "https://$h/",
+        "http://$h:$p/x ",
+        "https://${h}",
     ];
     let mut parser = Parser::default();
     let read = |parser: &Parser, text: &str, parsed: bool| {
@@ -2328,6 +2332,7 @@ fn prose_dollars_found_before_parsing_read_as_when_parsed_again() {
         "![http://a.b/x.png]( /$5.png \"$6\")",
         "[http://a.b](/b \"c$\") y$x$ $5 and $6",
         "z <!-- 5 -> 6 $a=1 --> f$x$ $5 $6",
+        "> z <a\n> href=\"$x\"> a$ or $ b",
         "z <?php a> b$c ?> y$x$ $5 and $6",
         "z <![CDATA[ a> b$c ]]> y$x$ $5 and $6",
     ] {
@@ -2365,6 +2370,9 @@ fn prose_dollars_cost_no_further_parse() {
         "Get https://a.dev/$ID with \"$FOO\" *or* \"$BAR\" now.",
         "Get [x](/a/$ID) with \"$FOO\" *or* \"$BAR\" now.",
         "Get <!-- $ID --> or <a href=\"/$ID\">x</a> with \"$FOO\" *or* \"$BAR\" now.",
+        // No tags, and no URLs.
+        "Get <path/to/file>, <key=value>, <a | b> or A<b[]> with \"$FOO\" *or* \"$BAR\" now.",
+        "Get https://$HOST/a or http://$HOST:$PORT/${ID} with \"$FOO\" *or* \"$BAR\" now.",
         "1. Run:\n\n   ~~~sh\n   echo $HOME `$USER\n   ~~~\n\n2. Set \"$FOO\" *or* \"$BAR\" now.",
     ] {
         PARSED_BYTES.with(|b| b.set(0));
