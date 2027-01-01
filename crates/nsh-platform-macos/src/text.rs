@@ -29,6 +29,7 @@ use nsh_platform_apple::{
         trimmed_line_width, truncated_line_growth, truncated_rest, underline_key,
     },
     generations::Generations,
+    text_shadow::{glyph_clip, in_text_space, shadowed_box},
 };
 use objc2::{ClassType, msg_send, rc::Retained};
 use objc2_app_kit::{
@@ -3050,13 +3051,19 @@ pub(crate) fn damage(
     let Some(laid) = layout.downcast::<CoreTextLayout>() else {
         return Damage::All;
     };
-    recolored_damage(
-        &drawn.text,
-        text,
-        laid,
-        content,
-        view.view_frame().size.width,
-    )
+    let size = view.view_frame().size;
+    let mut damage = recolored_damage(&drawn.text, text, laid, content, size.width);
+    // A shadow falls past the view's sides.
+    if text.shadow.is_some()
+        && let Damage::Rect(rect) = &mut damage
+    {
+        let clips = state.clips();
+        let plain = plain_size(drawn, size, clips);
+        let all = drawn_box(text, layout, content, plain, clips);
+        rect.origin.x = Points(all.origin.x as f32);
+        rect.size.width = Points(all.size.width as f32);
+    }
+    damage
 }
 
 /// The lines `new` draws otherwise than `old` in `layout` ([`damage`]),
@@ -3202,7 +3209,10 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     if !plain || !raster::show(layer, &raster) {
         return false;
     }
-    drawn.cut.set(cut(drawn.content, layer.bounds().size));
+    let size = view.view_frame().size;
+    drawn
+        .cut
+        .set(cuts(drawn, reach(layer), size, state.clips()));
     true
 }
 
@@ -3244,14 +3254,16 @@ pub(crate) static DRAW_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// Draws a text view's text (in its content layer's `drawLayer:inContext:`;
-/// the context is y down). `layer` is that layer's size, which says whether
-/// the picture holds all of the text; the context's clip does not, as a
-/// redraw of a few recolored lines ([`damage`]) clips to them. `base` takes
-/// the view's space to the context's base space ([`paint`]).
+/// the context is y down). `layer` is how far that layer reaches from the
+/// view's top left, which says whether the picture holds all of the text;
+/// the context's clip does not, as a redraw of a few recolored lines
+/// ([`damage`]) clips to them. `view` is the view's size, and `base` takes
+/// the view's space to the context's base space ([`paint_in`]).
 pub(crate) fn draw(
     cx: &CGContext,
     state: &crate::view::ViewState,
     layer: CGSize,
+    view: CGSize,
     base: CGAffineTransform,
 ) {
     #[cfg(test)]
@@ -3260,7 +3272,7 @@ pub(crate) fn draw(
     let Some(text) = drawn.layout.downcast::<CoreTextLayout>() else {
         return;
     };
-    drawn.cut.set(cut(drawn.content, layer));
+    drawn.cut.set(cuts(drawn, layer, view, state.clips()));
     // An animated color, or a transition of the text's color.
     let color = state
         .anim()
@@ -3285,7 +3297,25 @@ pub(crate) fn draw(
             size,
         );
     }
-    paint(cx, &drawn.text, text, drawn.content, selected, color, base);
+    let plain = if drawn.text.shadow.is_some() {
+        plain_size(drawn, view, state.clips())
+    } else {
+        layer
+    };
+    let content = drawn.content;
+    paint_in(cx, &drawn.text, text, content, selected, color, base, plain);
+}
+
+/// The size of the layer `drawn` draws in without its shadow, in a view of
+/// `size` that clips or not.
+pub(crate) fn plain_size(drawn: &DrawnText, size: CGSize, clips: bool) -> CGSize {
+    // Underlines can reach under the box.
+    let below = if clips {
+        0.0
+    } else {
+        underline_overflow(&drawn.layout)
+    };
+    CGSize::new(drawn_width(drawn, size.width, clips), size.height + below)
 }
 
 /// `backgroundClip: "text"`: paints the view's background (a box of
@@ -3564,6 +3594,46 @@ pub(crate) fn overflow_width(
     width.max(reach.ceil())
 }
 
+/// The bounds, in the view's space, of the layer a text draws in: `size`,
+/// its layer without a shadow, and past it what its shadow reaches, unless
+/// the view clips.
+pub(crate) fn drawn_box(
+    text: &AttributedText,
+    layout: &TextLayout,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    size: CGSize,
+    clips: bool,
+) -> CGRect {
+    if text.shadow.is_none() || clips {
+        return CGRect::new(CGPoint::ZERO, size);
+    }
+    let ink = layout
+        .downcast::<CoreTextLayout>()
+        .and_then(CoreTextLayout::tight_size);
+    // `size` reaches as low as they do then.
+    let underlines = if underline_overflow(layout) > 0.0 {
+        size.height
+    } else {
+        0.0
+    };
+    shadowed_box(text, content, ink, underlines, size)
+}
+
+/// How far from the view's top left a text's content `layer` reaches: its
+/// size, less what a shadow takes past the top left.
+pub(crate) fn reach(layer: &objc2_quartz_core::CALayer) -> CGSize {
+    let b = layer.bounds();
+    CGSize::new(b.origin.x + b.size.width, b.origin.y + b.size.height)
+}
+
+/// [`cut`] for `drawn` in a view of `view`'s size that clips or not. What
+/// passes the layer it has without its shadow is clipped out of its picture
+/// ([`glyph_clip`]), which then misses it too.
+fn cuts(drawn: &DrawnText, layer: CGSize, view: CGSize, clips: bool) -> bool {
+    cut(drawn.content, layer)
+        || (drawn.text.shadow.is_some() && cut(drawn.content, plain_size(drawn, view, clips)))
+}
+
 /// Whether a picture drawn in a layer of `layer`'s size misses some of a
 /// text whose box is `content`. A layer on its way to the box's size (a
 /// `LayoutAnimation`'s frames) counts as smaller even where its picture,
@@ -3581,6 +3651,7 @@ fn cut(content: nsh_core::Bounds<nsh_core::Points>, layer: CGSize) -> bool {
 /// Graphics takes the shadow's offset and blur (no transform reaches them).
 /// Main-thread state stays out of it, so a text can be painted off the main
 /// thread ([`raster`]).
+#[cfg(test)]
 fn paint(
     cx: &CGContext,
     attributed: &AttributedText,
@@ -3590,8 +3661,32 @@ fn paint(
     color: Option<Color>,
     base: CGAffineTransform,
 ) {
+    let all = CGSize::new(CGFloat::INFINITY, CGFloat::INFINITY);
+    paint_in(cx, attributed, text, content, selected, color, base, all);
+}
+
+/// [`paint`], in a layer that is `plain` large without the text's shadow:
+/// only the shadow shows past it.
+#[allow(clippy::too_many_arguments)]
+fn paint_in(
+    cx: &CGContext,
+    attributed: &AttributedText,
+    text: &CoreTextLayout,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    selected: Option<(u32, u32)>,
+    color: Option<Color>,
+    base: CGAffineTransform,
+    plain: CGSize,
+) {
     let c = Some(cx);
     CGContext::save_g_state(c);
+    let clip = attributed
+        .shadow
+        .and_then(|_| glyph_clip(content, &text.lines, |l| (&l.line, l.origin), plain));
+    if let Some(clip) = clip {
+        CGContext::save_g_state(c);
+        CGContext::clip_to_rect(c, clip);
+    }
     if attributed.has_backgrounds() {
         draw_backgrounds(cx, attributed, text, content);
     }
@@ -3603,6 +3698,9 @@ fn paint(
                 CGContext::fill_rect(c, rect);
             }
         }
+    }
+    if clip.is_some() {
+        CGContext::restore_g_state(c);
     }
     // CoreText draws in a y-up space with the origin at the bottom of the
     // box.
@@ -3638,10 +3736,16 @@ fn paint(
     // An animated color, or a transition of the text's color: the text
     // (decorations too) drawn as is into a layer, then painted over in the
     // color where it drew, so its antialiasing stays; the layer casts the
-    // shadow.
-    if color.is_some() {
+    // shadow. So does one around clipped glyphs, which the clip inside it
+    // leaves whole.
+    let layered = color.is_some() || clip.is_some();
+    if layered {
         // SAFETY: no auxiliary info.
         unsafe { CGContext::begin_transparency_layer(c, None) };
+    }
+    if let Some(clip) = clip {
+        CGContext::save_g_state(c);
+        CGContext::clip_to_rect(c, in_text_space(clip, content));
     }
     let mut stretches = Stretches::new(attributed);
     for line in &text.lines {
@@ -3656,6 +3760,11 @@ fn paint(
         // Wherever the text drew (glyphs may reach past the box); the clip
         // bounds the rest.
         CGContext::fill_rect(c, CGContext::clip_bounding_box(c));
+    }
+    if clip.is_some() {
+        CGContext::restore_g_state(c);
+    }
+    if layered {
         CGContext::end_transparency_layer(c);
     }
     CGContext::restore_g_state(c);
@@ -7470,6 +7579,7 @@ mod tests {
             super::draw(
                 &cx,
                 &state,
+                CGSize::new(w as CGFloat, h as CGFloat),
                 CGSize::new(w as CGFloat, h as CGFloat),
                 super::raster::pixel_space(1.0),
             );
@@ -11626,6 +11736,232 @@ mod selection_layer_tests {
             (shadow - glyphs - 24.0).abs() < 1.0,
             "redrawn: {glyphs} {shadow}"
         );
+    }
+
+    /// What a surface shows of one text, mounted in steps: `(x, y, w, h)` is
+    /// its view and `at` its content's top left in it, both in points.
+    struct Shown {
+        surface: Rc<crate::surface::Surface>,
+        state: raster::State,
+    }
+
+    impl Shown {
+        const SIDE: f32 = 200.0;
+
+        fn new() -> Self {
+            Self {
+                surface: mounted_surface(Self::SIDE, Self::SIDE),
+                state: raster::State::default(),
+            }
+        }
+
+        fn view(&self) -> crate::view::NshView {
+            self.surface.mounter.borrow().views[&10].clone()
+        }
+
+        /// Mounts `text`; `leaf` or in a view of its own.
+        fn mount(&mut self, frame: (f32, f32, f32, f32), leaf: bool, item: MountItem) {
+            let (x, y, w, h) = frame;
+            let mut items = vec![
+                MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::Text,
+                },
+                frame_item(10, x, y, w, h),
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+                item,
+            ];
+            if !leaf {
+                let mut events = nsh_core::EventMask::default();
+                events.set(nsh_core::EventKind::Press, true);
+                items.push(MountItem::Events { id: 10, events });
+            }
+            self.submit(items);
+            assert_eq!(self.view().is_leaf_layer(), leaf);
+        }
+
+        fn submit(&mut self, items: Vec<MountItem>) {
+            submit(&self.surface, &MountBatch { items }, &mut self.state);
+        }
+
+        /// The surface's pixels (BGRA), its first row the top.
+        fn pixels(&self) -> Vec<[u8; 4]> {
+            fn display(layer: &CALayer) {
+                layer.displayIfNeeded();
+                // SAFETY: reading the layer tree.
+                for sub in unsafe { layer.sublayers() }.iter().flatten() {
+                    display(&sub);
+                }
+            }
+            let root = self.surface.root.shown_layer().expect("the root's layer");
+            display(&root);
+            let (w, _, bgra) = render_bgra(&root);
+            let mut rows: Vec<&[[u8; 4]]> = bgra.as_chunks::<4>().0.chunks(w).collect();
+            rows.reverse();
+            rows.concat()
+        }
+    }
+
+    /// Red `words` with a blue `(x, y, radius)` shadow, its box at `at` in
+    /// its view, and the box's size.
+    fn shadowed(
+        words: &str,
+        shadow: Option<(f32, f32, f32)>,
+        at: (f32, f32),
+    ) -> (MountItem, Size<Points>) {
+        let mut text = AttributedText {
+            shadow: shadow.map(|(x, y, radius)| nsh_core::TextShadow {
+                color: Color::rgba(0, 0, 255, 255),
+                offset_x: Points(x),
+                offset_y: Points(y),
+                radius: Points(radius),
+            }),
+            ..AttributedText::default()
+        };
+        text.push(
+            words,
+            ResolvedTextStyle {
+                font_size: Points(15.0),
+                line_height: Points(21.0),
+                color: Color::rgba(255, 0, 0, 255),
+                ..ResolvedTextStyle::default()
+            },
+        );
+        let engine = CoreTextEngine::default();
+        let text = Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let size = Size::new(Points(size.width.0.ceil()), Points(size.height.0.ceil()));
+        let layout = engine.layout(&prepared, size);
+        let item = MountItem::Text {
+            id: 10,
+            text,
+            layout,
+            content: Bounds::new(Point::new(Points(at.0), Points(at.1)), size),
+        };
+        (item, size)
+    }
+
+    /// The first pixel two pictures differ in by more than rounding.
+    fn difference(a: &[[u8; 4]], b: &[[u8; 4]]) -> Option<String> {
+        let w = Shown::SIDE as usize;
+        let far = |(a, b): (&[u8; 4], &[u8; 4])| (0..4).any(|c| a[c].abs_diff(b[c]) > 2);
+        let count = a.iter().zip(b).filter(|&p| far(p)).count();
+        let at = a.iter().zip(b).position(far)?;
+        let (x, y) = (at % w, at / w);
+        Some(format!(
+            "{count} pixels, first {x}, {y}: {:?} {:?}",
+            a[at], b[at]
+        ))
+    }
+
+    /// Where a text's box is on the surface, and the view around it that has
+    /// room for all of its shadow.
+    const AT: (f32, f32) = (70.0, 80.0);
+
+    /// A text's shadow fades out past every side of a view as large as the
+    /// text, as in a larger one, whoever draws it, unless the view clips.
+    #[test]
+    fn a_shadow_shows_past_its_view() {
+        let _lock = lock_detached();
+        let whole = (0.0, 0.0, Shown::SIDE, Shown::SIDE);
+        for shadow in [
+            (0.0, 4.0, 8.0),
+            (-20.0, -30.0, 0.0),
+            (18.0, 26.0, 3.0),
+            (0.0, 0.0, 24.0),
+        ] {
+            let mut roomy = Shown::new();
+            roomy.mount(whole, true, shadowed("MgM", Some(shadow), AT).0);
+            let expected = roomy.pixels();
+            for leaf in [true, false] {
+                let (item, size) = shadowed("MgM", Some(shadow), (0.0, 0.0));
+                let (w, h) = (size.width.0, size.height.0);
+                let frame = (AT.0, AT.1, w, h);
+                let mut tight = Shown::new();
+                tight.mount(frame, leaf, item);
+                let wrong = difference(&tight.pixels(), &expected);
+                assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, off-thread");
+                tight.view().redraw();
+                let wrong = difference(&tight.pixels(), &expected);
+                assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, redrawn");
+
+                // It clips, then no longer.
+                let clip = |overflow_hidden| MountItem::ViewStyle {
+                    id: 10,
+                    style: Box::new(ViewStyle {
+                        overflow_hidden,
+                        ..ViewStyle::default()
+                    }),
+                };
+                tight.submit(vec![clip(true)]);
+                let clipped = tight.pixels();
+                let inside = |i: usize| {
+                    let side = Shown::SIDE as usize;
+                    let (x, y) = ((i % side) as f32, (i / side) as f32);
+                    (AT.0..AT.0 + w).contains(&x) && (AT.1..AT.1 + h).contains(&y)
+                };
+                let outside = (0..clipped.len()).find(|&i| !inside(i) && clipped[i][3] > 0);
+                assert_eq!(outside, None, "{shadow:?}, leaf {leaf}, clipped");
+                tight.submit(vec![clip(false)]);
+                let wrong = difference(&tight.pixels(), &expected);
+                assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, clips no more");
+
+                // Without its shadow nothing of it stays.
+                tight.submit(vec![shadowed("MgM", None, (0.0, 0.0)).0]);
+                let mut plain = Shown::new();
+                plain.mount(frame, leaf, shadowed("MgM", None, (0.0, 0.0)).0);
+                let wrong = difference(&tight.pixels(), &plain.pixels());
+                assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, taken away");
+            }
+        }
+    }
+
+    /// A text just out of sight still shows the part of its shadow that is
+    /// in sight.
+    #[test]
+    fn a_text_out_of_sight_shows_its_shadow() {
+        let _lock = lock_detached();
+        for (down, shows) in [(40.0, true), (4.0, false)] {
+            let (item, size) = shadowed("MgM", Some((0.0, down, 0.0)), (0.0, 0.0));
+            let mut shown = Shown::new();
+            let frame = (AT.0, -30.0, size.width.0, size.height.0);
+            shown.mount(frame, true, item);
+            let blue = shown.pixels().iter().any(|px| px[0] > 128);
+            assert_eq!(blue, shows, "{down} points down");
+            assert_eq!(shown.view().is_stale(), !shows, "{down} points down");
+        }
+    }
+
+    /// Glyphs a view is too short for stay cut at its box with a shadow, and
+    /// cast none.
+    #[test]
+    fn a_cut_line_casts_no_shadow() {
+        let _lock = lock_detached();
+        let (item, size) = shadowed("MgM", Some((0.0, 30.0, 0.0)), (0.0, 0.0));
+        let frame = (AT.0, AT.1, size.width.0, 10.0);
+        let mut shown = Shown::new();
+        shown.mount(frame, true, item);
+        for drawn in ["off-thread", "redrawn"] {
+            let pixels = shown.pixels();
+            let rows = |channel: usize| {
+                let side = Shown::SIDE as usize;
+                let of = pixels.iter().enumerate();
+                let rows: Vec<usize> = of
+                    .filter(|(_, px)| px[channel] > 128)
+                    .map(|(i, _)| i / side)
+                    .collect();
+                (*rows.iter().min().unwrap(), *rows.iter().max().unwrap())
+            };
+            let (glyphs, shadow) = (rows(2), rows(0));
+            assert_eq!(glyphs.1, 89, "{drawn}: cut at the box");
+            assert_eq!(shadow, (glyphs.0 + 30, 119), "{drawn}: its shadow with it");
+            shown.view().redraw();
+        }
     }
 
     /// The ring around a link goes around its words: not the space a line

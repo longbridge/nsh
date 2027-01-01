@@ -4,10 +4,13 @@ use nsh_core::{
     AttributedText, Bounds, Points, TextLayout, TextLink,
     transition::{Recolor, TextColor},
 };
-use nsh_platform_apple::core_text::{
-    RunUnderline, decoration_key, flush_factor, is_attachment_run, line_underlines,
-    paragraph_is_rtl, run_visual_span, strikethrough_key, stroke_decoration, stroke_underline,
-    underline_key,
+use nsh_platform_apple::{
+    core_text::{
+        RunUnderline, decoration_key, flush_factor, is_attachment_run, line_underlines,
+        paragraph_is_rtl, run_visual_span, strikethrough_key, stroke_decoration, stroke_underline,
+        underline_key,
+    },
+    text_shadow::{glyph_clip, in_text_space, shadowed_box},
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -256,6 +259,9 @@ pub(crate) struct TextViewIvars {
     /// its delegate. `overflow` is visible; `overflow-hidden` clips the
     /// view's sublayers.
     overflow: RefCell<Option<(Retained<CALayer>, Retained<OverflowDrawer>)>>,
+    /// The size of the layer the text draws in, or would without its
+    /// shadow: nothing but the shadow shows past it.
+    plain: std::cell::Cell<CGSize>,
 }
 
 define_class!(
@@ -457,8 +463,12 @@ define_class!(
             // A box that changed size without a new layout: its line may
             // now fit, or reach past it.
             let had = self.ivars().overflow.borrow().is_some();
+            let plain = self.ivars().plain.get();
             self.sync_overflow();
-            if had != self.ivars().overflow.borrow().is_some() {
+            let has = self.ivars().overflow.borrow().is_some();
+            // A shadow's picture is cut to the box the text has without it.
+            let recut = has && plain != self.ivars().plain.get() && self.has_shadow();
+            if had != has || recut {
                 self.setNeedsDisplay();
             }
         }
@@ -847,17 +857,25 @@ impl TextView {
             None if tall => Some((size.width, under)),
             None => None,
         };
-        let Some((width, height)) = reach.filter(|&(w, _)| self.passes(w, size.width) || tall)
-        else {
+        let plain = reach
+            .filter(|&(w, _)| self.passes(w, size.width) || tall)
+            .map_or(size, |(width, height)| {
+                CGSize::new(width.ceil().max(size.width), size.height.max(height.ceil()))
+            });
+        // A shadow falls past the box on any side.
+        let frame = match (&*self.ivars().text.borrow(), &*self.ivars().layout.borrow()) {
+            (Some(text), Some((_, content))) if text.shadow.is_some() && !self.clips() => {
+                shadowed_box(text, *content, None, under, plain)
+            }
+            _ => CGRect::new(CGPoint::new(0.0, 0.0), plain),
+        };
+        self.ivars().plain.set(plain);
+        if frame.size == size {
             if let Some((layer, _)) = self.ivars().overflow.borrow_mut().take() {
                 layer.removeFromSuperlayer();
             }
             return;
-        };
-        let frame = CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(width.ceil().max(size.width), size.height.max(height.ceil())),
-        );
+        }
         let mut overflow = self.ivars().overflow.borrow_mut();
         let (layer, _) = overflow.get_or_insert_with(|| {
             let mtm = MainThreadMarker::from(self);
@@ -866,6 +884,7 @@ impl TextView {
             layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
             layer.setContentsScale(self.contentScaleFactor());
             layer.setFrame(frame);
+            layer.setBounds(frame);
             // Where the view's own picture is: under its other sublayers.
             self.layer().insertSublayer_atIndex(&layer, 0);
             // Last: Core Animation asks it for an action at every change, and
@@ -879,6 +898,29 @@ impl TextView {
         }
         if layer.frame() != frame {
             layer.setFrame(frame);
+            // Its space stays the view's.
+            layer.setBounds(frame);
+        }
+    }
+
+    fn has_shadow(&self) -> bool {
+        let text = self.ivars().text.borrow();
+        text.as_ref().is_some_and(|t| t.shadow.is_some())
+    }
+
+    /// Whether its layer clips what passes the box (`decor.rs`): to its
+    /// bounds, or to a shape of corners that differ.
+    fn clips(&self) -> bool {
+        let layer = self.layer();
+        layer.masksToBounds() || layer.mask().is_some()
+    }
+
+    /// The view started or stopped clipping: its text's shadow is cut at the
+    /// box, or shows past it.
+    pub(crate) fn clip_changed(&self) {
+        if self.has_shadow() {
+            self.sync_overflow();
+            self.setNeedsDisplay();
         }
     }
 
@@ -1044,6 +1086,21 @@ impl TextView {
         };
         let c = Some(cx);
         CGContext::save_g_state(c);
+        let shadow = self.ivars().text.borrow().as_ref().and_then(|t| t.shadow);
+        let clip = shadow
+            .filter(|_| self.ivars().overflow.borrow().is_some())
+            .and_then(|_| {
+                glyph_clip(
+                    *content,
+                    &text.lines,
+                    |l| (&l.line, l.origin),
+                    self.ivars().plain.get(),
+                )
+            });
+        if let Some(clip) = clip {
+            CGContext::save_g_state(c);
+            CGContext::clip_to_rect(c, clip);
+        }
         if let Some(t) = self
             .ivars()
             .text
@@ -1072,6 +1129,9 @@ impl TextView {
                 CGContext::fill_rect(c, rect);
             }
         }
+        if clip.is_some() {
+            CGContext::restore_g_state(c);
+        }
         // CoreText draws in a y-up space with the origin at the bottom of
         // the box.
         CGContext::set_text_matrix(
@@ -1091,7 +1151,7 @@ impl TextView {
             (content.origin.y.0 + content.size.height.0) as CGFloat,
         );
         CGContext::scale_ctm(c, 1.0, -1.0);
-        if let Some(shadow) = self.ivars().text.borrow().as_ref().and_then(|t| t.shadow) {
+        if let Some(shadow) = shadow {
             let (r, g, b, a) = shadow.color.to_f64();
             let color = UIColor::colorWithRed_green_blue_alpha(r, g, b, a);
             // UIKit's drawing contexts and a layer's take shadows in the
@@ -1107,15 +1167,21 @@ impl TextView {
         // An animated color, or a transition of the text's color: the
         // text (decorations too) drawn as is into a layer, then painted
         // over in the color where it drew, so its antialiasing stays;
-        // the layer casts the shadow.
+        // the layer casts the shadow. So does one around clipped glyphs,
+        // which the clip inside it leaves whole.
         let color = self
             .ivars()
             .color
             .get()
             .or_else(|| Some(self.ivars().transition.borrow().value()?.0));
-        if color.is_some() {
+        let layered = color.is_some() || clip.is_some();
+        if layered {
             // SAFETY: no auxiliary info.
             unsafe { CGContext::begin_transparency_layer(c, None) };
+        }
+        if let Some(clip) = clip {
+            CGContext::save_g_state(c);
+            CGContext::clip_to_rect(c, in_text_space(clip, *content));
         }
         let attributed = self.ivars().text.borrow();
         let hidden = attributed.as_ref().filter(|t| t.has_hidden());
@@ -1141,6 +1207,11 @@ impl TextView {
             // Wherever the text drew (glyphs may reach past the box);
             // the clip bounds the rest.
             CGContext::fill_rect(c, CGContext::clip_bounding_box(c));
+        }
+        if clip.is_some() {
+            CGContext::restore_g_state(c);
+        }
+        if layered {
             CGContext::end_transparency_layer(c);
         }
         CGContext::restore_g_state(c);
@@ -1269,7 +1340,8 @@ mod tests {
             let view = TextView::new(mtm);
             let frame = CGRect::new(CGPoint::ZERO, CGSize::new(SIDE as CGFloat, SIDE as CGFloat));
             view.setFrame(frame);
-            let content = Bounds::new(nsh_core::Point::new(P(0.0), P(30.0)), size);
+            // Room for it on the left, or the view makes that layer itself.
+            let content = Bounds::new(nsh_core::Point::new(P(10.0), P(30.0)), size);
             view.set_layout(text, layout, content);
             // The view's own layer, or one as `sync_overflow` makes (which
             // asks for the main thread).
