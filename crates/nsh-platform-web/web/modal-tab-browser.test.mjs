@@ -536,3 +536,160 @@ test('Shift+Tab leaves the page past the scroll views a zIndex put before the fi
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test('Tab and Shift+Tab move out of a view with an active IME proxy', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-ime-tab-browser-'));
+  const profile = join(dir, 'profile');
+  const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+  const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+  const pageUrl = pathToFileURL(join(dir, 'index.html')).href;
+  await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; } #app { width:300px; height:400px; }</style>
+  <div id="app"></div>
+  <script type="module">
+    import { Player } from '${module}';
+    try {
+    const events = [];
+    const p = new Player(document.querySelector('#app'), { history: false });
+    p.size = [300, 400];
+    p.wasm = new Proxy({}, { get: () => () => -1 });
+    p.call = (f) => f(p.wasm);
+    p.event = (id, name) => events.push([id, name]);
+    p.installInput();
+    p.root._id = 1; p.views.set(1, p.root);
+    const make = (id, parent, name, y, textInput = false) => {
+      p.op_c(['c', id, 'view']);
+      const el = p.view(id);
+      p.view(parent).append(el);
+      p.op_f(['f', id, 0, y, 200, 30]);
+      el.id = name;
+      el._props = { focusable: true };
+      p.updateFocusable(el);
+      if (textInput) {
+        el._events = new Set(['onTextInput', 'onFocus', 'onBlur']);
+        p.updateTextInput(el);
+      }
+      return el;
+    };
+    const prev = make(2, 1, 'prev', 0);
+    const editor = make(3, 1, 'editor', 40, true);
+    const next = make(4, 1, 'next', 80);
+
+    // Overlay following editor via tabAfter: overlayTab must unwrap the proxy.
+    const overlay = document.createElement('div');
+    overlay.id = 'overlay';
+    overlay._tabAfter = 3;
+    const item = document.createElement('div');
+    item.id = 'overlay-item';
+    item.tabIndex = 0;
+    item.textContent = 'item';
+    overlay.append(item);
+    p.root.append(overlay);
+    p.tabAfters = new Set([overlay]);
+    editor.focus();
+    const overlayMoved = p.overlayTab(false, document.activeElement) && document.activeElement === item;
+    overlay.remove();
+    p.tabAfters.clear();
+
+    window.player = p;
+    window.events = events;
+    window.overlayMoved = overlayMoved;
+    window.openModal = () => {
+      const modal = document.createElement('div');
+      modal._id = 10;
+      modal._kind = 'modal';
+      p.views.set(10, modal);
+      p.root.append(modal);
+      make(11, 10, 'm-first', 0);
+      make(12, 10, 'm-editor', 40, true);
+      make(13, 10, 'm-last', 80);
+    };
+    window.openSingleStopModal = () => {
+      const modal = document.createElement('div');
+      modal._id = 20;
+      modal._kind = 'modal';
+      p.views.set(20, modal);
+      p.root.append(modal);
+      make(21, 20, 'm-only', 0, true);
+    };
+    } catch (e) { window.initError = e.stack || String(e); }
+    window.ready = true;
+  </script>`);
+  const proc = spawn(chromium, [
+    '--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+    '--no-first-run', '--no-default-browser-check', '--window-size=640,480',
+    '--remote-debugging-port=0', '--user-data-dir=' + profile, pageUrl,
+  ], { stdio: 'ignore' });
+  const exit = new Promise((resolve) => proc.once('exit', resolve));
+  let ws;
+  try {
+    const port = await devToolsPort(proc, profile);
+    let target;
+    for (let i = 0; i < 100 && !target; i++) {
+      const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+      target = targets.find((t) => t.type === 'page' && t.url === pageUrl);
+      if (!target) await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(target, 'test page target not found');
+    ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+    let nextId = 0;
+    const waiting = new Map();
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data);
+      waiting.get(d.id)?.(d);
+      waiting.delete(d.id);
+    };
+    const send = async (method, params = {}) => {
+      const id = ++nextId;
+      const d = await new Promise((resolve) => { waiting.set(id, resolve); ws.send(JSON.stringify({ id, method, params })); });
+      if (d.error) throw Error(d.error.message);
+      return d.result;
+    };
+    const evaluate = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? 'evaluate failed');
+      return r.result.value;
+    };
+    const pressTab = async (back) => {
+      for (const type of ['rawKeyDown', 'keyUp']) {
+        await send('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: back ? 8 : 0 });
+      }
+      return evaluate(`new Promise((done) => setTimeout(() => {
+        const el = document.activeElement;
+        done(el?._imeOwner ? el._imeOwner.id + ':proxy' : (el === document.body ? 'body' : el.id || el.className));
+      }))`);
+    };
+    await send('Page.bringToFront');
+    for (let i = 0; i < 100 && !(await evaluate('window.ready === true')); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(await evaluate('window.initError ?? null'), null, 'page init failed');
+    assert.equal(await evaluate('window.overlayMoved'), true, 'overlayTab follows tabAfter from IME proxy');
+
+    // Plain page: Shift+Tab leaves the editor instead of bouncing back to its proxy.
+    await evaluate('window.events.length = 0; document.getElementById("editor").focus()');
+    assert.equal(await evaluate('document.activeElement?._imeOwner?.id'), 'editor');
+    assert.equal(await pressTab(true), 'prev', 'Shift+Tab leaves onTextInput view');
+    assert.deepEqual(await evaluate('window.events'), [[3, 'onFocus'], [3, 'onBlur'], [2, 'onFocus']], 'clean focus/blur sequence on Shift+Tab');
+    assert.equal(await pressTab(false), 'editor:proxy', 'Tab enters onTextInput view');
+    assert.equal(await pressTab(false), 'next', 'Tab leaves onTextInput view');
+
+    // Modal: Tab advances to the next stop instead of wrapping back to first, and Shift+Tab moves back.
+    await evaluate('window.openModal(); document.getElementById("m-editor").focus()');
+    assert.equal(await evaluate('document.activeElement?._imeOwner?.id'), 'm-editor');
+    assert.equal(await pressTab(false), 'm-last', 'Tab from modal IME proxy advances to next stop');
+    assert.equal(await pressTab(false), 'm-first', 'Tab from modal last wraps to first');
+    assert.equal(await pressTab(false), 'm-editor:proxy', 'Tab enters modal IME proxy');
+    assert.equal(await pressTab(true), 'm-first', 'Shift+Tab from modal IME proxy moves to previous stop');
+    assert.equal(await pressTab(true), 'm-last', 'Shift+Tab from modal first wraps to last');
+
+    // Single-stop modal: wrapping to the same IME owner keeps the proxy focused without blurring.
+    await evaluate('window.openSingleStopModal(); document.getElementById("m-only").focus(); window.events.length = 0');
+    assert.equal(await pressTab(false), 'm-only:proxy', 'Tab in single-stop modal stays on IME proxy');
+    assert.equal(await pressTab(true), 'm-only:proxy', 'Shift+Tab in single-stop modal stays on IME proxy');
+    assert.deepEqual(await evaluate('window.events'), [], 'no spurious blur/focus bounce in single-stop modal');
+  } finally {
+    ws?.close();
+    proc.kill();
+    await exit;
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

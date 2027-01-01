@@ -116,7 +116,52 @@ async function loadSettings(): Promise<string> {
 
 失败时的错误带有 Node 的错误属性：`code`（`ENOENT`、`EEXIST`、`ENOTDIR`、`EISDIR`、`ENOTEMPTY`、`ELOOP`、`EACCES`、`EPERM` 等；文本不是 UTF-8 时为 `EILSEQ`，超出读取上限时为 `ERR_FS_FILE_TOO_LARGE`）、`syscall` 和 `path`，因此可以用 `error.code === "ENOENT"` 判断文件不存在。授权范围之外的路径以 `ERR_ACCESS_DENIED` 拒绝，在不提供 OPFS 的浏览器中，调用以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，参数错误（未知的编码或选项）以 `TypeError` 拒绝。
 
-`readFile` 返回 `Uint8Array`，指定 `"utf8"` 时返回字符串，文本最大可读 64 MiB，字节最大可读 2 GiB 减 1 字节（见[大文件](#大文件)）。`writeFile` 写入最多 64 MiB 的字符串或 `Uint8Array`（文本按 UTF-8 字节数计算），创建或替换一个普通文件。`readdir` 最多列出 10 000 个按名称排序的条目名（名称合计最多 1 MiB；更大的目录以 `code` 为 `ERR_OUT_OF_RANGE` 的 `RangeError` 拒绝），传入 `{ withFileTypes: true }` 时返回 `Dirent`（`name`、`isDirectory()`）。`stat` 和 `lstat` 返回 `Stats`，包含 `size`、`mode`、`mtimeMs` / `atimeMs` / `birthtimeMs`、`Date` 类型的 `mtime` / `atime` / `birthtime`，以及 `isFile()`、`isDirectory()` 和 `isSymbolicLink()`。`rmdir` 删除一个空目录。每个 VM 同时最多进行 1024 个操作，进行中的文件数据最多 64 MiB（交给 `writeFile` 直到写完的数据，以及读取后直到 Promise 完成的数据）；超出这些限制的调用以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝，超过 64 MiB 的 `writeFile` 以 `RangeError`（`code` 为 `ERR_OUT_OF_RANGE`）拒绝。读和写共用这 64 MiB，因此请先等待大的 `writeFile` 完成，再开始其他读写。
+`readFile` 返回 `Uint8Array`，指定 `"utf8"` 时返回字符串，文本最大可读 64 MiB，字节最大可读 2 GiB 减 1 字节（见[大文件](#大文件)）。`writeFile` 写入最多 64 MiB 的字符串或 `Uint8Array`（文本按 UTF-8 字节数计算），创建或替换一个普通文件。与 Node 相同，它也接受由字符串或 `Uint8Array` 组成的异步可迭代对象，例如 `fetch` 响应的 `body`，每到一块就写入一块，因此任意大小的下载都可以直接写入磁盘，不必放进内存（[见下文](#large-downloads)）。`readdir` 最多列出 10 000 个按名称排序的条目名（名称合计最多 1 MiB；更大的目录以 `code` 为 `ERR_OUT_OF_RANGE` 的 `RangeError` 拒绝），传入 `{ withFileTypes: true }` 时返回 `Dirent`（`name`、`isDirectory()`）。`stat` 和 `lstat` 返回 `Stats`，包含 `size`、`mode`、`mtimeMs` / `atimeMs` / `birthtimeMs`、`Date` 类型的 `mtime` / `atime` / `birthtime`，以及 `isFile()`、`isDirectory()` 和 `isSymbolicLink()`。`rmdir` 删除一个空目录。每个 VM 同时最多进行 1024 个操作，进行中的文件数据最多 64 MiB（交给 `writeFile` 直到写完的数据，以及读取后直到 Promise 完成的数据）；超出这些限制的调用以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝，超过 64 MiB 的 `writeFile` 以 `RangeError`（`code` 为 `ERR_OUT_OF_RANGE`）拒绝。读和写共用这 64 MiB，因此请先等待大的 `writeFile` 完成，再开始其他读写。可迭代对象的各块另行计算，上限也是 64 MiB。
+
+### 下载大文件 {#large-downloads}
+
+```tsx
+import { rename, writeFile } from "fs/promises";
+
+async function download(url: string, path: string) {
+  const response = await fetch(url);
+  if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+  await writeFile(`${path}.part`, response.body);
+  await rename(`${path}.part`, path);
+}
+```
+
+上一块写完之后才会读取下一块。任何异步可迭代对象都可以使用，因此可以用 `async function*` 报告进度，或在连接中断后用 `Range` 请求继续下载。下面的写法适用于服务器原样发送的文件（没有 `Content-Encoding`）；文件中途有更新时，`If-Range` 会让它报错，而不会把两个版本拼在一起：
+
+```tsx
+async function* resumable(url: string, onProgress: (bytes: number) => void) {
+  let at = 0;
+  let etag = "";
+  for (let tries = 0; ; tries++) {
+    try {
+      const response = await fetch(url, { headers: at > 0 ? { Range: `bytes=${at}-`, "If-Range": etag } : {} });
+      if (response.status !== (at > 0 ? 206 : 200) || !response.body) {
+        await response.body?.cancel();
+        tries = 5; // 服务器已经答复，重试没有意义。
+        throw new Error(`HTTP ${response.status}`);
+      }
+      etag = response.headers.get("etag") ?? "";
+      for await (const chunk of response.body) {
+        yield chunk;
+        onProgress((at += chunk.length));
+      }
+      return;
+    } catch (error) {
+      if (tries === 5 || (at > 0 && !etag)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** tries));
+    }
+  }
+}
+
+await writeFile(path, resumable(url, setProgress));
+```
+
+可迭代对象出错时，`writeFile` 以它的错误（消息、`name` 和 `code`）拒绝，文件中保留已经写入的部分。写入出错时，会结束该可迭代对象，下载随之停止。文件打不开时，不会使用该可迭代对象：可以把它交给另一次调用，或对响应的 `body` 调用 `cancel()`。每一块最多 64 MiB，[大文件](#大文件)的一段除外，它没有大小限制。读取第一块之前文件就会被清空，因此要用文件自身的内容改写它时，请写入另一个文件，再用 `rename` 替换。在浏览器中，各块先汇集，最后一次存储，所有这类写入合计最多 64 MiB，因此出错时文件为空。
 
 ### 大文件
 
@@ -133,7 +178,7 @@ async function upload(path: string, put: (part: Uint8Array, index: number) => Pr
 }
 ```
 
-把一段交给 `fetch`、`Request`、`Response`、`Blob`、`FormData` 或 `writeFile` 时，无论多长，都会从文件一点一点送到目的地：不占用应用线程，请求带有 `Content-Length`。`writeFile` 写入这样的一段没有大小限制。如果把一段作为自己的 `ReadableStream` 的分块，它会在应用线程上整段读入（`type: "bytes"` 的流不接受），因此请直接交给 `fetch`。
+把一段交给 `fetch`、`Request`、`Response`、`Blob`、`FormData` 或 `writeFile` 时，无论多长，都会从文件一点一点送到目的地：不占用应用线程，请求带有 `Content-Length`。`writeFile` 写入这样的一段没有大小限制。如果把一段作为自己的 `ReadableStream` 的分块，并把这个流用作请求或响应的正文，它会在应用线程上整段读入（`type: "bytes"` 的流不接受），因此请直接交给 `fetch`。
 
 这些字节的用法与普通 `Uint8Array` 相同，区别如下：
 

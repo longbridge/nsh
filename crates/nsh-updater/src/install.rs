@@ -561,8 +561,7 @@ struct Limits {
     /// The bytes of its files.
     bytes: u64,
     /// The parts of its entries' paths: `App/bin/app` is three, as an entry
-    /// also makes the directories it is in. The path a hard link names counts
-    /// too, and what a `.zip`'s links lead to.
+    /// also makes the directories it is in. The path a link names counts too.
     parts: u64,
     /// The memory for what waits until its files are unpacked: a `.tar`'s
     /// directories and links.
@@ -800,10 +799,10 @@ fn unpack_tar(tar: impl std::io::Read, into: &Path, mut limits: Limits) -> std::
                 let target = entry
                     .link_name()?
                     .ok_or_else(|| std::io::Error::other("a link without a target"))?;
+                limits.take(target.as_os_str().as_encoded_bytes(), 0)?;
                 let target = if kind.is_symlink() {
                     Some(target.into_owned())
                 } else {
-                    limits.take(target.as_os_str().as_encoded_bytes(), 0)?;
                     // A second name of a link is one more link; of a file, it
                     // is made here.
                     links.get(&into.join(target)).cloned()
@@ -833,6 +832,13 @@ fn unpack_tar(tar: impl std::io::Read, into: &Path, mut limits: Limits) -> std::
         }
     }
     for (path, target) in links {
+        if !stays_inside(into, &path, &target) {
+            return Err(std::io::Error::other(format!(
+                "`{}` links to `{}`, which may be outside the archive",
+                path.display(),
+                target.display()
+            )));
+        }
         symlink(&target, &path)?;
     }
     // Last and deepest first: a directory's mode may not let files in.
@@ -2677,7 +2683,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zip_with_a_link_that_may_lead_outside_is_refused() {
+    fn an_archive_with_a_link_that_may_lead_outside_is_refused() {
         for target in [
             "../../out",
             "/out",
@@ -2702,25 +2708,47 @@ mod tests {
                 Entry::Link("App/link", target),
                 Entry::Link("App/z-link", "dir"),
             ];
-            let [_, zip] = archives_of(dir.path(), &entries);
-            let into = dir.path().join("into");
-            fs::create_dir(&into).unwrap();
-            let refused = unpack_at(&zip, &into, LIMITS).unwrap_err();
-            assert!(refused.to_string().contains("outside"), "{refused}");
-            assert!(fs::symlink_metadata(into.join("App/link")).is_err());
+            for archive in archives_of(dir.path(), &entries) {
+                let into = dir.path().join("into");
+                fs::create_dir(&into).unwrap();
+                let refused = unpack_at(&archive, &into, LIMITS).unwrap_err();
+                assert!(refused.to_string().contains("outside"), "{refused}");
+                assert!(fs::symlink_metadata(into.join("App/link")).is_err());
+                fs::remove_dir_all(&into).unwrap();
+            }
         }
     }
 
     #[test]
-    fn a_zip_with_a_link_to_a_too_deep_path_is_refused() {
+    #[cfg(unix)]
+    fn a_tar_hard_link_to_a_symlink_that_escapes_at_its_new_depth_is_refused() {
+        let dir = TempDir::new();
+        let entries = [
+            Entry::File("App/app"),
+            // Safe inside `App/sub`, but `../../app` escapes `into` from `App/`.
+            Entry::Link("App/sub/link", "../../app"),
+            Entry::HardLink("App/escape", "App/sub/link"),
+        ];
+        let [tar, _] = archives_of(dir.path(), &entries);
+        let into = dir.path().join("into");
+        fs::create_dir(&into).unwrap();
+        let refused = unpack_at(&tar, &into, LIMITS).unwrap_err();
+        assert!(refused.to_string().contains("outside"), "{refused}");
+        assert!(fs::symlink_metadata(into.join("App/escape")).is_err());
+    }
+
+    #[test]
+    fn an_archive_with_a_link_to_a_too_deep_path_is_refused() {
         let dir = TempDir::new();
         let target = format!("{}app", "a/../".repeat(MAX_DEPTH));
         let entries = [Entry::File("App/a/f"), Entry::Link("App/link", &target)];
-        let [_, zip] = archives_of(dir.path(), &entries);
-        let into = dir.path().join("into");
-        fs::create_dir(&into).unwrap();
-        let refused = unpack_at(&zip, &into, LIMITS).unwrap_err();
-        assert!(refused.to_string().contains("too deep"), "{refused}");
+        for archive in archives_of(dir.path(), &entries) {
+            let into = dir.path().join("into");
+            fs::create_dir(&into).unwrap();
+            let refused = unpack_at(&archive, &into, LIMITS).unwrap_err();
+            assert!(refused.to_string().contains("too deep"), "{refused}");
+            fs::remove_dir_all(&into).unwrap();
+        }
     }
 
     /// A drive in the middle of a path would replace the directory it goes to.
