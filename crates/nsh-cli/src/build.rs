@@ -343,6 +343,7 @@ pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildEr
         app: AppInfo::default(),
         asset_root_from: None,
         validate_output: false,
+        translations_apart: false,
         extension: None,
         checker: crate::nshs::checker(),
     })?;
@@ -372,6 +373,8 @@ fn compile_with(
     app: AppInfo,
 ) -> Result<Built, BuildError> {
     let start = Instant::now();
+    let translations_apart =
+        skip_bytecode && crate::web::translations_apart(entry).map_err(BuildError::other)?;
     let mut bundle = nsh_bundler::bundle(&BundleOptions {
         entry: entry.to_path_buf(),
         minify: release,
@@ -381,6 +384,7 @@ fn compile_with(
         app,
         asset_root_from: None,
         validate_output: skip_bytecode,
+        translations_apart,
         extension: None,
         checker: crate::nshs::checker(),
     })?;

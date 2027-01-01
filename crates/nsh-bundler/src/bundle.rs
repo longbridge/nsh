@@ -49,6 +49,11 @@ pub struct BundleOptions {
     /// chunks during the `NativeUse` pass (used when QuickJS bytecode
     /// compilation is skipped, e.g. `nsh package --target web`).
     pub validate_output: bool,
+    /// Leaves the app's translations (`locales/`) and language data out of
+    /// the bundle: it names their languages only, and the host hands the
+    /// runtime each one's texts (the web page, `nsh package --target web`:
+    /// `docs/dev/web.md`).
+    pub translations_apart: bool,
     /// Bundles an extension package with this id (`docs/dev/extensions.md`)
     /// instead of an app: the entry's default export (the `activate` its
     /// host calls) is its interface and must be there; it sets up nothing
@@ -811,6 +816,14 @@ async fn bundle_impl(
         let setup = Arc::get_mut(&mut tailwind).expect("a new setup");
         setup.app.clear();
         setup.i18n = None;
+    } else if options.translations_apart {
+        let translations = nsh_i18n::read_translations(&app).map_err(BundleError::other)?;
+        let setup = Arc::get_mut(&mut tailwind)
+            .ok_or_else(|| BundleError::other("the app's setup is in use already"))?;
+        setup.i18n = (!translations.is_empty()).then(|| {
+            let locales: Vec<&String> = translations.keys().collect();
+            serde_json::json!({ "locales": locales }).to_string()
+        });
     }
     let capabilities = capabilities(&app)?;
     let links = app_links(&app)?;

@@ -16,7 +16,7 @@ import java.util.function.BooleanSupplier;
  * `lifecycle()` follows the app's window focus on a resumed activity: inactive while the notification shade has the
  * focus, active again once it closes, and active throughout an alert or a menu of the app's own, whose windows take
  * the focus from the activity's. A view without an activity, in a window that never takes the focus (a custom
- * keyboard's), follows that window: active while it shows, in the background while it is hidden.
+ * keyboard's), follows that window: active while it shows, in the background while it is hidden or the device sleeps.
  */
 public final class LifecycleFocusRegression extends Instrumentation {
     private static final int DIALOG = 7;
@@ -86,7 +86,9 @@ public final class LifecycleFocusRegression extends Instrumentation {
 
             settle();
             withoutActivity();
-            result.putString("stream", "LifecycleFocusRegression: PASS (own alert and menu, notification shade, no activity)\n");
+            settle();
+            asleep();
+            result.putString("stream", "LifecycleFocusRegression: PASS (own alert and menu, notification shade, no activity, asleep)\n");
         } catch (Throwable error) {
             result.putString("stream", "LifecycleFocusRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -139,6 +141,76 @@ public final class LifecycleFocusRegression extends Instrumentation {
                 view.destroy();
             });
         }
+    }
+
+    /**
+     * The device sleeps and wakes under a service's window over the apps (`TYPE_APPLICATION_OVERLAY`), which stays
+     * visible all along. A window of the activity's would hide with the activity.
+     */
+    private void asleep() throws Exception {
+        shell("appops set " + getTargetContext().getPackageName() + " SYSTEM_ALERT_WINDOW allow");
+        android.view.WindowManager windows = getTargetContext().getSystemService(android.view.WindowManager.class);
+        NshView view = overlay(windows);
+        NshView late = null;
+        try {
+            awaitLifecycle(view, "an overlay shown", 0);
+            sleep(true);
+            awaitLifecycle(view, "an overlay as the device sleeps", 2);
+            onMain(() -> {
+                require(view.getWindowVisibility() == android.view.View.VISIBLE, "the overlay's window was hidden");
+                require(view.stopped(), "its videos went on while the device sleeps");
+            });
+            awaitLifecycle("the activity's view as the device sleeps", 2);
+            late = overlay(windows);
+            awaitLifecycle(late, "an overlay added while the device sleeps", 2);
+            sleep(false);
+            awaitLifecycle(view, "an overlay as the device wakes", 0);
+            onMain(() -> require(!view.stopped(), "its videos stayed stopped on an awake device"));
+            awaitLifecycle(late, "the overlay added asleep as the device wakes", 0);
+            awaitLifecycle("the activity's view as the device wakes", 0);
+
+            // Hidden meanwhile: waking does not show it.
+            sleep(true);
+            awaitLifecycle(view, "an overlay as the device sleeps again", 2);
+            onMain(() -> view.setVisibility(android.view.View.GONE));
+            sleep(false);
+            awaitLifecycle(late, "the other overlay as the device wakes again", 0);
+            settle();
+            expect(view, "an overlay hidden while the device slept", 2);
+            onMain(() -> view.setVisibility(android.view.View.VISIBLE));
+            awaitLifecycle(view, "that overlay shown again", 0);
+            onMain(() -> windows.removeViewImmediate(view));
+            expect(view, "an overlay removed", 2);
+        } finally {
+            NshView second = late;
+            onMain(() -> {
+                for (NshView each : new NshView[] {view, second}) {
+                    if (each == null) continue;
+                    if (each.isAttachedToWindow()) windows.removeViewImmediate(each);
+                    each.destroy();
+                }
+            });
+            sleep(false);
+        }
+    }
+
+    /** A view without an activity in an overlay window that takes no focus. */
+    private NshView overlay(android.view.WindowManager windows) {
+        AtomicReference<NshView> made = new AtomicReference<>();
+        onMain(() -> {
+            NshView view = new NshView(getTargetContext());
+            windows.addView(view, new android.view.WindowManager.LayoutParams(
+                    200, 200, android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, android.graphics.PixelFormat.OPAQUE));
+            made.set(view);
+        });
+        return made.get();
+    }
+
+    /** Puts the device to sleep, or wakes it and leaves its lock screen. */
+    private void sleep(boolean sleeps) throws Exception {
+        shell(sleeps ? "input keyevent KEYCODE_SLEEP" : "input keyevent KEYCODE_WAKEUP");
+        if (!sleeps) shell("wm dismiss-keyguard");
     }
 
     /** The view's `lifecycle()` (0 active, 1 inactive, 2 background), as it publishes it. */
