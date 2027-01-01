@@ -4606,10 +4606,7 @@ mod tests {
                 for wait in [0.0, 30.0, 150.0] {
                     let (at, list) = run(keys, wait);
                     let near = (at - rested.0).abs() < 0.5 && (list - rested.1).abs() < 0.5;
-                    assert!(
-                        near,
-                        "{mirrored} {keys:?} {wait}: {at} {list}, not {rested:?}"
-                    );
+                    assert!(near, "{mirrored} {keys:?} {wait}: {at} {list}, not {rested:?}");
                 }
             }
         }

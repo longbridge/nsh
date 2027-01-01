@@ -263,11 +263,7 @@ impl Sdk {
 
     /// The NDK's `ld.lld`, when an NDK is installed.
     pub(crate) fn ndk_linker(&self) -> Option<PathBuf> {
-        let name = if cfg!(windows) {
-            "ld.lld.exe"
-        } else {
-            "ld.lld"
-        };
+        let name = if cfg!(windows) { "ld.lld.exe" } else { "ld.lld" };
         let lld = self.ndk_toolchain().ok()?.join("bin").join(name);
         lld.is_file().then_some(lld)
     }

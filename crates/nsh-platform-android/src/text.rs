@@ -837,9 +837,8 @@ pub(crate) fn round_to_whole_pixel(line_height: Points, density: f32) -> Points 
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::Points;
-
     use super::round_to_whole_pixel;
+    use nsh_core::Points;
 
     #[test]
     fn round_to_whole_pixel_snaps_positive_heights_to_device_pixels() {

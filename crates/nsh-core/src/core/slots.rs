@@ -497,11 +497,7 @@ impl<M: TextEngine> Core<M> {
     fn has_props_of(&self, id: NodeId, host: NodeId) -> bool {
         let on = self.adopted(id, id).or_else(|| {
             let base = self.base_of(id);
-            if base == id {
-                None
-            } else {
-                self.adopted(base, base)
-            }
+            if base == id { None } else { self.adopted(base, base) }
         });
         on.is_some_and(|on| on.holders().any(|h| self.slot_host(&h) == Some(host)))
     }
