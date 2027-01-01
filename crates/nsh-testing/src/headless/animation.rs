@@ -25,6 +25,10 @@ pub(crate) struct Animator {
     /// The graph with its bindings to views, gestures and scroll views,
     /// as the desktop backends run it.
     graph: Bindings,
+    /// Whether the values of what runs depend on the steps
+    /// ([`crate::bound::ordered`]).
+    #[cfg(feature = "js")]
+    ordered: bool,
     /// When the graph's clock started (its times are seconds since).
     epoch: Instant,
     /// When the next frame is due, while anything animates.
@@ -40,6 +44,8 @@ impl Animator {
     pub(crate) fn new(clock: Clock) -> Self {
         Self {
             graph: Bindings::default(),
+            #[cfg(feature = "js")]
+            ordered: false,
             epoch: clock.now(),
             next: None,
             clock,
@@ -50,6 +56,10 @@ impl Animator {
     /// Takes in one item of a batch: animation ops, gesture and scroll
     /// values.
     pub(crate) fn apply(&mut self, item: &MountItem) {
+        #[cfg(feature = "js")]
+        if let MountItem::Animation(op) = item {
+            self.ordered = crate::bound::ordered(op) || self.ordered && self.graph.animating();
+        }
         self.graph.apply(item);
         if matches!(item, MountItem::Animation(_)) {
             self.wake();
@@ -127,7 +137,7 @@ impl Animator {
     #[cfg(feature = "js")]
     pub(crate) fn ends(&self) -> crate::bound::Ends {
         let now = self.clock.now();
-        crate::bound::ends(&self.graph, (now - self.epoch).as_secs_f64())
+        crate::bound::ends(&self.graph, (now - self.epoch).as_secs_f64(), self.ordered)
     }
 
     /// Starts the frames when something animates.

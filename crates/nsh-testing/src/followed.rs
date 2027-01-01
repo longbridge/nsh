@@ -7,7 +7,7 @@ use nsh_core::{
     time::{Clock, Instant},
 };
 
-use crate::bound::{Ends, ends, run};
+use crate::bound::{Ends, ends, ordered, run};
 
 /// The shortest time between two steps: a platform steps its graph once a
 /// display frame.
@@ -27,6 +27,8 @@ pub(crate) struct Followed {
     at: f64,
     /// Whether an animation waits for its first step, which starts it.
     starting: bool,
+    /// Whether the values of what runs depend on the steps ([`ordered`]).
+    ordered: bool,
 }
 
 impl Followed {
@@ -53,6 +55,7 @@ impl Followed {
                     self.step();
                     stepped = true;
                 }
+                self.ordered = ordered(op) || self.ordered && self.graph.animating();
                 self.starting |= matches!(
                     op,
                     AnimationOp::Start { .. } | AnimationOp::StartComposite { .. }
@@ -75,7 +78,7 @@ impl Followed {
             self.graph.tick(self.at);
             self.starting = false;
         }
-        let from = run(&mut self.graph, self.at, now);
+        let from = run(&mut self.graph, self.at, now, self.ordered);
         // A loop without an end has no deadline to stop at, and one tick
         // makes up for 16 of its turns at most.
         let ticks = ((now - from) * 2.0).ceil().clamp(1.0, 64.0);
@@ -92,7 +95,7 @@ impl Followed {
 
     /// The values it ends at ([`ends`]).
     pub(crate) fn ends(&self) -> Ends {
-        ends(&self.graph, self.at)
+        ends(&self.graph, self.at, self.ordered)
     }
 }
 
@@ -268,9 +271,13 @@ mod tests {
     }
 
     fn composite(spec: Composite) -> MountItem {
+        composite_of(1, spec)
+    }
+
+    fn composite_of(id: u32, spec: Composite) -> MountItem {
         MountItem::Animation(AnimationOp::StartComposite {
-            animation: 1,
-            key: 1,
+            animation: id,
+            key: id,
             spec,
         })
     }
@@ -338,5 +345,59 @@ mod tests {
         apply(&mut bound, [stop(1), stop(2)]);
         assert!((opacity(&bound, 1) - 0.25).abs() < 0.001);
         assert!((opacity(&bound, 2) - 0.75).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_parallel_that_moves_one_value_twice_ends_as_it_does_step_by_step() {
+        let (mut bound, _) = bound();
+        apply(
+            &mut bound,
+            (1..=100).flat_map(|id| {
+                let [value, binding] = shown(id);
+                let delayed = Composite::Sequence(vec![
+                    Composite::Delay(id as f32 * 20.0),
+                    moving(id, 0.0, 100.0),
+                ]);
+                [value, binding, composite_of(id, delayed)]
+            }),
+        );
+        // The later of the two to start wins, though it is listed first.
+        let from =
+            |delay, to| Composite::Sequence(vec![Composite::Delay(delay), moving(101, to, 100.0)]);
+        let both = Composite::Parallel {
+            children: vec![from(210.0, 0.75), from(200.0, 0.25)],
+            stop_together: false,
+        };
+        apply(&mut bound, shown(101));
+        apply(&mut bound, [composite_of(101, both)]);
+        assert_eq!(opacity(&bound, 101), 0.75);
+    }
+
+    #[test]
+    fn what_follows_a_spring_starts_when_it_settles() {
+        let (mut bound, clock) = bound();
+        apply(&mut bound, shown(1).into_iter().chain(shown(2)));
+        let spring = Composite::Run {
+            node: 1,
+            driver: Driver::Spring {
+                to: 0.0,
+                stiffness: 100.0,
+                damping: 20.0,
+                mass: 1.0,
+                velocity: None,
+                frame_rate: None,
+            },
+        };
+        let steps = vec![spring, moving(2, 0.0, 1_000.0)];
+        apply(&mut bound, [composite(Composite::Sequence(steps))]);
+        clock.advance_to(clock.now() + Duration::from_millis(1_500));
+        let stop = AnimationOp::Stop { node: 2 };
+        apply(&mut bound, [MountItem::Animation(stop)]);
+        // The spring settles after 1.2 s, which leaves 0.3 s for the fade.
+        assert!(
+            (opacity(&bound, 2) - 0.7).abs() < 0.05,
+            "{}",
+            opacity(&bound, 2)
+        );
     }
 }
