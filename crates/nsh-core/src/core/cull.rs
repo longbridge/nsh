@@ -1582,32 +1582,37 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Gives up the views of made `key`'s subtree: it is culled again, its
-    /// layout and measurements kept, and made again as it comes near.
+    /// layout and measurements kept, and made again as it comes near. In a
+    /// call, for the walk that looks at every child near the viewport.
+    #[inline(never)]
     pub(super) fn reclaim(&mut self, key: Key) {
         self.parent_loses_view(key);
         let id = self.nodes[key as usize].id;
         self.mount.push(MountItem::Remove { id });
         // Children first, each from the view it is in.
         let mut order = std::mem::take(&mut self.cull_reclaim_order);
-        let mut stack = std::mem::take(&mut self.cull_reclaim_stack);
         order.clear();
-        stack.clear();
-        stack.push(key);
-        while let Some(k) = stack.pop() {
+        order.push(key);
+        let (mut at, mut stops) = (0, false);
+        while let Some(&k) = order.get(at) {
+            at += 1;
             let node = &self.nodes[k as usize];
-            if !node.created {
-                continue;
+            // Asked of a span too, which has no view: a link in its text.
+            stops |= node.is_stop_but_input();
+            if node.created && !node.children.is_empty() {
+                order.extend_from_slice(&node.children);
             }
-            order.push(k);
-            stack.extend(node.children.iter().copied());
         }
         // The overlays in it go out of the view, shown or not.
         self.queue_overlays_in(key, true);
         for &k in order.iter().rev() {
+            let node = &mut self.nodes[k as usize];
+            if !node.created {
+                continue;
+            }
             if !self.columns.is_empty() {
                 self.columns.remove(&k);
             }
-            let node = &mut self.nodes[k as usize];
             node.created = false;
             node.culled = true;
             node.emitted = None;
@@ -1622,9 +1627,10 @@ impl<M: TextEngine> Core<M> {
                 cx.laid_out = None;
             }
         }
-        self.gave_up_views(&order);
+        if stops {
+            self.gave_up_stops();
+        }
         self.cull_reclaim_order = order;
-        self.cull_reclaim_stack = stack;
         if !self.cull_walking {
             self.invalidate_parent_column(key);
         }

@@ -152,6 +152,16 @@ enum Left {
     Children(Key, usize, bool),
 }
 
+impl super::Node {
+    /// Whether it is pressed or `focusable`: a stop of Tab on some platform.
+    /// An input or a web view is one too, but culling never gives those up.
+    #[inline]
+    pub(super) fn is_stop_but_input(&self) -> bool {
+        self.events.contains(EventKind::Press)
+            || (self.props.as_ref()).is_some_and(|p| p.focusable == Some(true))
+    }
+}
+
 impl<M: TextEngine> Core<M> {
     /// Node `key` became a stop of Tab. In a call, for the long functions
     /// that apply what every node gets.
@@ -162,6 +172,11 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let stop = (key, node.id);
+        if node.kind != Kind::Input && self.tab_beside.others && self.focus.is_none() {
+            // The next focus looks for its stops, whatever came.
+            self.tab_beside.stale = true;
+            return;
+        }
         if node.kind == Kind::Input {
             let fields = &mut self.tab_beside.fields;
             if fields.len() == fields.capacity() {
@@ -190,18 +205,10 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Culling gave up `views`: whether a stop is among them is asked until
-    /// one was.
-    #[inline]
-    pub(super) fn gave_up_views(&mut self, views: &[Key]) {
-        if !self.tab_beside.others {
-            self.look_for_stops_given_up(views);
-        }
-    }
-
+    /// Culling gave up a stop, or a text with a link.
     #[inline(never)]
-    fn look_for_stops_given_up(&mut self, views: &[Key]) {
-        if !views.iter().any(|&key| self.is_or_holds_stop(key)) {
+    pub(super) fn gave_up_stops(&mut self) {
+        if self.tab_beside.others {
             return;
         }
         self.tab_beside.others = true;
@@ -210,18 +217,6 @@ impl<M: TextEngine> Core<M> {
             self.tab_beside.stale = true;
             self.cull_made = true;
         }
-    }
-
-    /// Whether `key` is a stop but for an input, or a text with a link.
-    fn is_or_holds_stop(&self, key: Key) -> bool {
-        let node = &self.nodes[key as usize];
-        node.events.contains(EventKind::Press)
-            || (node.props.as_ref()).is_some_and(|p| p.focusable == Some(true))
-            || (node.kind == Kind::Text || node.inline)
-                && node
-                    .children
-                    .iter()
-                    .any(|&child| self.is_or_holds_stop(child))
     }
 
     /// Makes the stops of Tab on either side of the focus. Asked for unless
