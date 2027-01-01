@@ -8,7 +8,11 @@ use super::*;
 /// another `nsh` building the same app, or the Cargo it runs, reads the
 /// former file or the new one, never one cut short.
 pub(crate) fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
-    if fs::read_to_string(path).is_ok_and(|old| old == contents) {
+    write_bytes(path, contents.as_bytes())
+}
+
+fn write_bytes(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    if fs::read(path).is_ok_and(|old| old == contents) {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
@@ -20,6 +24,15 @@ pub(crate) fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
         .with_context(|| format!("write {}", path.display()))
 }
 
+/// Writes `dir/build.rs` and the fallback manifest it links.
+fn write_windows_manifest(dir: &Path, script: &str) -> anyhow::Result<()> {
+    write_bytes(
+        &dir.join("fallback.res"),
+        &crate::windows::host_manifest_res(),
+    )?;
+    write(&dir.join("build.rs"), script)
+}
+
 /// Settles [`write`]'s `partial` once written and renamed over `path`:
 /// when that failed, `partial` is removed, and a refusal for permission
 /// (on Windows, a rename onto `path` held open without delete sharing,
@@ -29,7 +42,7 @@ pub(super) fn put_in_place(
     renamed: std::io::Result<()>,
     partial: &Path,
     path: &Path,
-    contents: &str,
+    contents: impl AsRef<[u8]>,
 ) -> std::io::Result<()> {
     let Err(err) = renamed else {
         return Ok(());
@@ -247,6 +260,8 @@ incremental = false
             // fat-LTO runner each time (#5362).
             self.write_host(ws, dir, lib, what, !dir.ends_with("-app"))?;
         }
+        // Cargo only passes a package's rustc-link-arg-bins to its own binaries.
+        write_windows_manifest(&ws.join("windows-host"), WINDOWS_HOST_BUILD_RS)?;
         self.write_web(ws)?;
         // Its features forward to the platform crate's, with no crate's
         // defaults, so `nsh package` can build the release library with
@@ -893,6 +908,9 @@ incremental = false
         if supports_dylib {
             write(&ws.join(dir).join("build.rs"), RUST_DEV_DYLIB_BUILD_RS)?;
         }
+        if dir == "rust-windows" {
+            write_windows_manifest(&ws.join(dir), &rust_windows_build_rs())?;
+        }
         // The app's crates' linker arguments and simulator entitlements are
         // written before each build ([`RustApp::build_with`]); leave an
         // existing script in place so repeated builds keep its mtime.
@@ -916,24 +934,24 @@ incremental = false
     /// defaults, or `default-features = false` and a few) are the
     /// runner's; Cargo adds features, so naming any here would keep them
     /// in every package. An app whose crates do not name it gets all but
-    /// `js` ([`rust_app_platform`]).
+    /// `js` ([`rust_app_platform`]) and what `nsh.json` leaves out.
     pub(super) fn rust_platform_keys(&self, platform: &str) -> String {
         if self.declares(platform) {
             ", default-features = false".to_owned()
         } else {
-            rust_app_platform(platform)
+            rust_app_platform(platform, &rust_app_features())
         }
     }
 
     /// The keys of a Rust app's runner's dependency on `nsh-base`: none of
     /// its features when the app's crates depend on it (theirs are the
-    /// runner's, as [`Self::rust_platform_keys`]), else its defaults and
-    /// highlighting.
+    /// runner's, as [`Self::rust_platform_keys`]), else
+    /// [`rust_base_defaults`].
     pub(super) fn rust_base_keys(&self) -> String {
         if self.declares("nsh-base") {
             ", default-features = false".to_owned()
         } else {
-            HIGHLIGHT.to_owned()
+            rust_base_defaults(&rust_app_features()).to_owned()
         }
     }
 
