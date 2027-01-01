@@ -862,6 +862,16 @@ impl JsHost for CallHost<'_> {
 
     fn bytes(&self, v: JsRaw) -> Option<Vec<u8>> {
         let v = from_raw(v);
+        #[cfg(not(target_arch = "wasm32"))]
+        match crate::web::file_bytes::read(self.cx, v) {
+            Ok(None) => {}
+            Ok(bytes) => return bytes,
+            Err(Throw) => {
+                let e = js::take_exception(self.cx);
+                log::error!(target: "js", "{}", js::to_string(self.cx, e.raw()).unwrap_or_default());
+                return None;
+            }
+        }
         let view = js::view(self.cx, v)?;
         if view.kind != Some(qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as c_int) {
             return None;
@@ -1043,7 +1053,10 @@ impl JsHost for CallHost<'_> {
     }
 
     fn buffer(&self, v: JsRaw) -> Option<Vec<u8>> {
-        js::buffer_source(self.cx, from_raw(v))
+        js::buffer_source(self.cx, from_raw(v)).unwrap_or_else(|Throw| {
+            let _ = js::take_exception(self.cx);
+            None
+        })
     }
 
     fn iterate(&self, v: JsRaw) -> Result<Option<Vec<JsRaw>>, PropError> {
@@ -1191,6 +1204,20 @@ impl JsHost for CallHost<'_> {
 
     fn new_bytes(&self, bytes: &[u8]) -> Result<JsRaw, PropError> {
         self.checked(js::uint8_array(self.cx, bytes))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new_file_bytes(
+        &self,
+        file: std::sync::Arc<nsh_core::pieces::SourceFile>,
+        quotas: &nsh_core::element::Quotas,
+    ) -> Result<JsRaw, PropError> {
+        self.checked(crate::web::file_bytes::file_bytes(self.cx, file, quotas))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pieces(&self, v: JsRaw) -> Option<nsh_core::pieces::Pieces> {
+        crate::web::file_bytes::pieces(self.cx, from_raw(v))
     }
 
     fn new_file(

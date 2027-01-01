@@ -148,7 +148,7 @@ fn deliver(cx: Ctx, obj: Raw, kind: &str, data: Raw) -> R<()> {
     let e = event::trusted(cx, kind)?;
     match kind {
         "message" => {
-            let value = match js::buffer_source(cx, data) {
+            let value = match js::buffer_source(cx, data)? {
                 Some(bytes) if !array_buffers => {
                     super::blob::new_blob(cx, super::blob::Blob::new(bytes, String::new()))?
                 }

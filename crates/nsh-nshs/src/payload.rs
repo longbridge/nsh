@@ -98,8 +98,8 @@ pub(crate) fn payload_json(payload: &EventPayload) -> Option<Value> {
                 "pressedButton".into(),
                 e.pressed_button.map_or(Value::Null, |b| json!(b.name())),
             );
-            // The button that changed here (`onMouseUp`'s), or `null` on a
-            // move.
+            // The button that changed here (`onMouseDown`'s, `onMouseUp`'s), or
+            // `null` on a move.
             obj.insert(
                 "button".into(),
                 e.button.map_or(Value::Null, |b| json!(b.name())),

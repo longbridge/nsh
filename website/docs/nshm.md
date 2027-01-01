@@ -578,7 +578,10 @@ if (await Push.available()) {
   Push.register().catch((error) => console.warn("not registered", error));
 }
 
-Push.on("press", ({ payload }) => openChat(payload));
+Push.on("press", ({ payload, action, text }) => {
+  if (action === null) openChat(payload);
+  else if (action === "reply") sendReply(payload, text);
+});
 Push.on("notification", ({ threadId }) => refreshInbox(threadId));
 Push.on("background", async ({ payload }) => {
   const changed = await syncInbox(payload);
@@ -598,9 +601,14 @@ function closeConversation(threadId: string) {
   service's reason when the device is not registered. The service answers once it can be reached, so offline the
   promise stays pending: `on("token")` is the dependable path, and it reports a token that changed. Register at every
   launch. `token()` reads the last one.
-- `press` reports the notification the user pressed, including the one that launched the app, which waits for the
-  first listener. `notification` reports one that arrived while the app is in front. Both carry its `id`, its
-  `threadId` and the `payload` the push service sent. A payload is untrusted input.
+- `press` reports the notification the user pressed, including the one that launched the app, which waits for the first
+  listener. `notification` reports one that arrived while the app is in front. Both carry its `id`, its `threadId` and
+  the `payload` the push service sent. A payload is untrusted input. On iOS a press of one of the notification's buttons
+  is a `press` too: `action` is the identifier the button was registered with, `null` for the notification itself, and
+  `text` what the user typed into it, `null` for a button that takes none. Check `action` before opening anything: the
+  button may have been "Mark as read". A button registered without the `foreground` option leaves the app in the
+  background, where it has up to 20 seconds for a request the listener starts; register one whose work takes longer with
+  `foreground`. On Android `action` and `text` are `null`.
 - `background` reports a delivery that woke the app or reached it in front (on iOS one with `content-available`; a
   visible one with `content-available` arriving in front is reported to `notification` too; on Android one the
   binding hands over). The system waits for its listeners: return a promise for the work and what it gave, within 25
