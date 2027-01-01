@@ -4906,10 +4906,11 @@ impl NshView {
             .as_deref()
             .map(|(l, _)| l.clone());
         if let Some(layer) = existing {
-            let frame_changed = self.content_frame(&layer) != bounds;
+            let old = self.content_frame(&layer);
+            let frame_changed = old != bounds;
             if frame_changed {
                 let resized = layer.bounds().size != bounds.size;
-                self.set_content_frame(&layer, bounds);
+                self.set_content_frame(&layer, old, bounds);
                 if resized {
                     layer.setContentsScale(self.content_scale(bounds.size));
                 }
@@ -4959,7 +4960,7 @@ impl NshView {
         // Above the decoration behind it (fills, gradients, inset
         // shadows), below the children and the borders in front.
         layer.setZPosition(crate::decor::BEHIND / 2.0);
-        self.set_content_frame(&layer, bounds);
+        self.set_content_frame(&layer, CGRect::ZERO, bounds);
         *self.ivars().content.borrow_mut() = Some(Box::new((layer.clone(), drawer)));
         layer
     }
@@ -4975,16 +4976,20 @@ impl NshView {
         }
     }
 
-    /// Puts its content layer at `bounds` ([`NshView::content_frame`]). A
-    /// text's shadow can pass the view's top left: the layer's own space is
+    /// Moves its content layer from `old` to `bounds`
+    /// ([`NshView::content_frame`]; zero for a new one). A text's shadow can pass the view's top left: the layer's own space is
     /// the view's then too, anchored at the view's origin, so that what
     /// places a leaf's layer, and the layers in it, need not know.
-    fn set_content_frame(&self, layer: &CALayer, bounds: CGRect) {
+    fn set_content_frame(&self, layer: &CALayer, old: CGRect, bounds: CGRect) {
         if self.is_leaf_layer() || self.kind() == ViewKind::Text {
             layer.setBounds(bounds);
-            let anchor = origin_anchor(bounds);
-            if layer.anchorPoint() != anchor {
-                layer.setAnchorPoint(anchor);
+            // Zero with a zero origin, which all but shadowed texts have:
+            // those do not pay for a look at it.
+            if old.origin != CGPoint::ZERO || bounds.origin != CGPoint::ZERO {
+                let anchor = origin_anchor(bounds);
+                if layer.anchorPoint() != anchor {
+                    layer.setAnchorPoint(anchor);
+                }
             }
         } else {
             layer.setFrame(bounds);
@@ -5976,7 +5981,7 @@ impl NshView {
                 // text's shadow can move.
                 shifted = old.origin != bounds.origin;
                 if changed {
-                    self.set_content_frame(&layer, bounds);
+                    self.set_content_frame(&layer, old, bounds);
                 }
                 self.clip_content(&layer);
                 changed
