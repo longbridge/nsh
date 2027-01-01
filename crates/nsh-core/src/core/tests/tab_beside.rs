@@ -196,6 +196,28 @@ fn a_pressable_beside_the_focus_stays_while_the_user_scrolls_away() {
 }
 
 #[test]
+fn a_link_in_another_span_is_made_again_beside_the_focus() {
+    let mut b = Built::new();
+    let page = b.add(ROOT_ID, Tag::Scroll, Some(100.0));
+    let first = b.field(page);
+    let text = b.add(page, Tag::Text, Some(40.0));
+    let bold = b.add(text, Tag::Text, None);
+    let link = b.add(bold, Tag::Text, None);
+    b.press(link);
+    b.add(page, Tag::View, Some(9000.0));
+    // All stops have views as the focus comes and goes, until the text with
+    // the link is out of sight.
+    b.settle();
+    b.focus(first);
+    b.blur(first);
+    assert!(b.made(text));
+    b.scroll(page, 8000.0);
+    assert!(!b.made(text));
+    b.focus(first);
+    assert!(b.made(text));
+}
+
+#[test]
 fn disabled_and_hidden_stops_are_passed_over() {
     let mut b = Built::new();
     let form = b.add(ROOT_ID, Tag::Scroll, Some(100.0));

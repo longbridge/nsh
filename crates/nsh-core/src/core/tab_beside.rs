@@ -205,6 +205,14 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether a stop is in span `key`, or in one in it.
+    #[inline(never)]
+    pub(super) fn span_holds_stop(&self, key: Key) -> bool {
+        self.nodes[key as usize].children.iter().any(|&child| {
+            self.nodes[child as usize].is_stop_but_input() || self.span_holds_stop(child)
+        })
+    }
+
     /// Culling gave up a stop, or a text with a link.
     #[inline(never)]
     pub(super) fn gave_up_stops(&mut self) {
@@ -212,11 +220,10 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.tab_beside.others = true;
-        // While all had views, nobody noted which are beside the focus.
-        if self.focus.is_some() {
-            self.tab_beside.stale = true;
-            self.cull_made = true;
-        }
+        // While all had views, nobody noted which are beside the focus, which
+        // may also come back to the view that had it.
+        self.tab_beside.stale = true;
+        self.cull_made |= self.focus.is_some();
     }
 
     /// Makes the stops of Tab on either side of the focus. Asked for unless

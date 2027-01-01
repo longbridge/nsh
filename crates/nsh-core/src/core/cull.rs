@@ -1599,8 +1599,13 @@ impl<M: TextEngine> Core<M> {
             let node = &self.nodes[k as usize];
             // Asked of a span too, which has no view: a link in its text.
             stops |= node.is_stop_but_input();
-            if node.created && !node.children.is_empty() {
+            if node.children.is_empty() {
+                continue;
+            }
+            if node.created {
                 order.extend_from_slice(&node.children);
+            } else if node.layout.is_none() {
+                stops |= self.span_holds_stop(k);
             }
         }
         // The overlays in it go out of the view, shown or not.
