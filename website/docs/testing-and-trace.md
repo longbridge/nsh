@@ -578,7 +578,7 @@ the answers of route functions from `open`'s routes. While a step settles, the d
 each frame. The clock stays still during the wait. The answer then runs at the clock's current time, before the next
 frame. These waits share 2 s of real time
 from the start of settling, on top of the usual time. After that, frames go on without waiting for answers.
-What another thread answers (an `nsh/host` call, the app's own
+What another thread answers (a `host` call, the app's own
 file I/O, a Rust task's work on a thread) arrives after the step resolves: `waitFor` what it shows.
 
 A long finite animation, such as a song's progress bar, can use up the 2 s wait on each step. The animation keeps
