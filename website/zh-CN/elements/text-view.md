@@ -541,7 +541,7 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 一段或一个表格单元格里只有一张图片时，图片放在与正文同宽的框里：`w-full` 填满这个宽度，`max-w-full` 让更宽的图片收在其中，固定宽度的图片保持自己的宽度，靠行首排列。旁边还有文字或别的图片时，图片保持它要求的尺寸，规则与[文本中的视图](./text.md#行内视图和图片)相同：几张图片并排，放不下就换行，百分比宽度按文本的宽度计算，`verticalAlign` 决定图片在行内的位置（`align-middle` 让图标与字母居中对齐）。
 
-如果 `renderImage` 只显示图片，读屏软件会把它读作按钮，用图片的替代文本作为名称。激活按钮会触发 `onImagePress`。如果你在图片里加入控件，读屏软件就能逐个访问这些控件。链接里的图片仍按链接处理。
+读屏软件用替代文本朗读图片。设置了 `onImagePress` 时，图片是按钮，激活它会触发这个回调。如果 `renderImage` 在图片里加入了控件，读屏软件就能逐个访问这些控件。链接里的图片仍按链接处理。
 
 `Highlighted` 和 `MathView`（Rust 中是 `highlighted` 和 `math_view`）代表应用自己的组件（高亮器、公式渲染器，或应用 Rust crate 中的组件）。没有 `renderMath` 时，`TextView` 自己排版公式（`math` 和 `mathBlock` 部件）：支持 KaTeX 的 TeX 语法并使用 KaTeX 字体，字号与颜色跟随文本，在各平台上效果一致；无法解析的 TeX 以等宽字体显示其源码。
 
@@ -943,7 +943,7 @@ impl Abbreviations {
 | `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | 右键菜单中的一项被选中（内置项先完成自己的操作）：`{ id, url? }`，在链接上打开时带链接的 URL。 |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | 代码块的操作被按下（`copy` 会在复制后报告）。 |
 | `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | 设置了 `selectable` 的 `TextView` 的选区变化：`{ text, start, bounds, pageBounds, dragging }`，与复制得到的内容相同的选中文字、其起始位置、外框以及是否仍在拖拽中；不再有选中内容时为 `""`（[读取选中的文字](./text-selection.md#读取选中的文字)）。放在可选择视图里时改由外层视图报告。 |
-| `onImagePress` | `.on_image_press(\|image: &Image\| ..)` | 不在链接中的图片被点击：`{ image }` 是该图片，由应用放大显示（应用自己的可缩放查看器）。 |
+| `onImagePress` | `.on_image_press(\|image: &Image\| ..)` | 不在链接中的图片被点击：`{ image }` 是该图片，由应用放大显示（应用自己的可缩放查看器）。没有设置时，图片不接收点击。 |
 | `onTaskPress` | `.on_task_press(\|event: &TextViewTaskPressEvent\| ..)` | 任务项的方框被点击：`{ index, checked }`，即文档中的第几个任务（从 0 开始，按阅读顺序）以及这次点击要求的状态。文档本身不会改变：由应用把修改后的源文本交给视图。 |
 
 <a id="methods"></a>

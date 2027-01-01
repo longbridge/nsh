@@ -656,9 +656,9 @@ image with text or other images beside it keeps the size it asks for and counts 
 [a view in the text](./text.md#inline-views-and-images): several stand side by side and wrap, a percentage width is of
 the text's width, and `verticalAlign` places the image in the line (`align-middle` centers an icon on the letters).
 
-Screen readers announce a plain image from `renderImage` as a button named by its alt text. Activating it calls
-`onImagePress`. If you add controls to the image, screen readers reach those controls instead. An image in a link
-stays a link.
+Screen readers announce an image by its alt text. With `onImagePress` it is a button, and activating it calls the
+handler. If you add controls to an image in `renderImage`, screen readers reach those controls instead. An image in a
+link stays a link.
 
 `Highlighted` and `MathView` (`highlighted` and `math_view` in Rust) stand for the app's own components (a
 highlighter, a formula renderer, or a component of its Rust crate). Without `renderMath` `TextView` typesets a formula itself (`math` and `mathBlock` parts) with KaTeX's TeX support and fonts, in the text's size and color, the same on every platform; TeX it cannot read shows as its source in monospace.
@@ -1080,7 +1080,7 @@ parts with [`TextViewParts`](#typed-part-styles).
 | `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | An item of the context menu was chosen, after a built-in one did its part: `{ id, url? }`, the link's URL when the menu was opened on one. |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | A code block's action was pressed (after `copy` copied). |
 | `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | The selection of a `selectable` `TextView` changed: `{ text, start, bounds, pageBounds, dragging }`, the selected text as Copy takes it, its box, and whether a drag is still active, `""` once nothing is selected ([Reading the selection](./text-selection.md#reading-the-selection)). Inside a selectable view the outer view reports instead. |
-| `onImagePress` | `.on_image_press(\|image: &Image\| ..)` | An image not in a link was pressed: `{ image }`, for the app to show it larger (a zoomable viewer of its own). |
+| `onImagePress` | `.on_image_press(\|image: &Image\| ..)` | An image not in a link was pressed: `{ image }`, for the app to show it larger (a zoomable viewer of its own). Without a handler, images take no presses. |
 | `onTaskPress` | `.on_task_press(\|event: &TextViewTaskPressEvent\| ..)` | The box of a task item was pressed: `{ index, checked }`, which task of the document (from 0, in reading order) and the state the press asks for. The document does not change: the app gives the view its edited source. |
 
 ## Methods

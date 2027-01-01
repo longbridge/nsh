@@ -1202,11 +1202,13 @@ fn an_image_that_says_its_size_is_in_place_after_one_commit() {
     assert!(core.commit().is_none());
 }
 
-/// A named control as mounted for the platform, including its press handler.
+/// A named view as mounted for the platform: one that takes presses is a stop
+/// of the focus.
 fn image_control(
     batch: &nsh_core::MountBatch,
     label: &str,
     role: AccessibilityRole,
+    takes_presses: bool,
 ) -> nsh_core::NodeId {
     let (id, props) = batch
         .items
@@ -1224,21 +1226,77 @@ fn image_control(
     assert_eq!(props.accessibility.role, role, "{label}");
     assert_ne!(props.accessibility.accessible, Some(false), "{label}");
     assert!(!props.accessibility.hidden);
-    assert!(props.focus_stop(true));
-    assert!(batch.items.iter().any(|item| matches!(item,
+    let listens = batch.items.iter().any(|item| matches!(item,
         MountItem::Events { id: target, events } if *target == id && events.contains(EventKind::Press)
-    )));
+    ));
+    assert_eq!(listens, takes_presses, "{label}");
+    assert_eq!(props.focus_stop(listens), takes_presses, "{label}");
     id
 }
 
 #[test]
-fn plain_custom_images_keep_their_image_buttons_and_links() {
+fn plain_custom_images_are_images_and_links() {
     let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(400.0), px(800.0)));
     core.mount_root(&nsh_core::element::Root::of::<WideCustomImages>());
     let batch = core.commit().expect("initial batch");
-    image_control(&batch, "Alone", AccessibilityRole::ImageButton);
-    image_control(&batch, "Inline", AccessibilityRole::ImageButton);
-    image_control(&batch, "Linked", AccessibilityRole::Link);
+    image_control(&batch, "Alone", AccessibilityRole::Image, false);
+    image_control(&batch, "Inline", AccessibilityRole::Image, false);
+    image_control(&batch, "Linked", AccessibilityRole::Link, true);
+}
+
+/// Images in cards that are pressed: the document's own and the app's, each
+/// with and without a listener for its press.
+#[component]
+fn ImagesInCards() -> impl IntoElement {
+    use nsh_base::{TextViewImageContext, text_view::Image};
+
+    let pressed = signal(String::new());
+    let card = move |name: &'static str| {
+        let source = format!(
+            "<p><img src=\"https://example.com/a.png\" alt=\"{name}\" width=\"40\" height=\"40\"></p>"
+        );
+        view()
+            .on_press(move |_: &PressEvent| pressed.set(format!("the card of {name}")))
+            .child(
+                text_view()
+                    .html(source)
+                    .when(name.contains("heard"), |v| {
+                        v.on_image_press(move |image: &Image| pressed.set(image.alt.clone()))
+                    })
+                    .when(name.contains("app's"), |v| {
+                        v.render_image(|_: &InContext<Image, TextViewImageContext>| {
+                            view().w(px(40.0)).h(px(40.0))
+                        })
+                    }),
+            )
+    };
+    view()
+        .child(card("own"))
+        .child(card("own, heard"))
+        .child(card("app's"))
+        .child(card("app's, heard"))
+        .child(text(move || format!("Pressed: {}", pressed.get())))
+}
+
+#[test]
+fn an_image_takes_a_press_only_where_it_is_heard() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<ImagesInCards>(),
+    ))
+    .unwrap();
+    app.wait_for("text:/^Pressed/").unwrap();
+    let inside = Point::new(px(10.0), px(10.0));
+    for (image, role, hears) in [
+        ("own", "image", "the card of own"),
+        ("own, heard", "imagebutton", "own, heard"),
+        ("app's", "image", "the card of app's"),
+        ("app's, heard", "imagebutton", "app's, heard"),
+    ] {
+        let named = format!("role:{role}[{image}]");
+        assert_eq!(app.screen().count(&named), Ok(1), "{named}");
+        app.press_at(&named, inside).unwrap();
+        app.wait_for(&format!("text:Pressed: {hears}")).unwrap();
+    }
 }
 
 /// A press on a plain picture reveals the renderer's own control.
@@ -1277,11 +1335,11 @@ fn custom_image_labels_do_not_group_the_renderers_controls() {
     let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(400.0), px(800.0)));
     core.mount_root(&nsh_core::element::Root::of::<ImageWithControls>());
     let batch = core.commit().expect("plain image");
-    let wrapper = image_control(&batch, "Photo", AccessibilityRole::ImageButton);
+    let wrapper = image_control(&batch, "Photo", AccessibilityRole::ImageButton, true);
     assert!(core.component_event(wrapper, EventKind::Press, &EventPayload::None));
 
     let batch = core.commit().expect("ImagePress revealed the control");
-    let close = image_control(&batch, "Close", AccessibilityRole::Button);
+    let close = image_control(&batch, "Close", AccessibilityRole::Button, true);
     assert_ne!(wrapper, close);
     let props = batch
         .items
@@ -5791,6 +5849,9 @@ fn LinkedImagesToHold() -> impl IntoElement {
                     "<a href=\"https://example.com/block\">",
                     "<img src=\"https://example.com/b.png\" alt=\"block logo\" width=\"64\" height=\"48\" /></a>",
                 ))
+                .on_image_press(move |_: &text_view::Image| {
+                    heard.update(|h| h.push("image".into()));
+                })
                 .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
                     let line = format!("{}:{}", e.id, e.url.as_deref().unwrap_or("-"));
                     heard.update(|h| h.push(line));

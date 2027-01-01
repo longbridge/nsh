@@ -303,7 +303,8 @@ pub enum TextViewEvent {
     LinkPress(TextViewLinkPressEvent),
     /// An image that is not in a link was pressed: the image (its `src`,
     /// `alt`, `title`, size), for the app to show it larger (a zoomable
-    /// viewer of its own).
+    /// viewer of its own). With a handler such images are buttons; without
+    /// one they take no presses.
     #[args(image)]
     ImagePress(Image),
     /// The box of a task item was pressed: which task of
@@ -416,6 +417,8 @@ pub(super) struct RowsShown {
     /// iOS and Android: a block shown so far has a link (only blocks that
     /// changed are looked into).
     links: std::cell::Cell<bool>,
+    /// The app hears of a press on an image.
+    hears_images: bool,
 }
 
 /// The selection of a [`TextView`] changed (`onSelectionChange`).
@@ -633,6 +636,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         found: Default::default(),
         roots: Default::default(),
         links: Default::default(),
+        hears_images: cx.__hears(&TextViewEvent::ImagePress(Image::default())),
     });
     let row_blocks = blocks.clone();
     let (touch, links) = (is_touch(os), blocks.clone());
@@ -3152,8 +3156,10 @@ impl Cx {
         });
         let link_url = link.as_ref().map(|(url, _)| url.clone());
         let link = link.map(|(url, _)| self.link_press(url));
-        // In a link it is the link's; else a press reports the image.
-        let press = Some(move |e: &PressEvent| match &link {
+        // In a link it is the link's; else a press reports the image. One that
+        // nobody hears is left to what the view is in.
+        let takes_press = is_link || self.rows.hears_images;
+        let press = takes_press.then_some(move |e: &PressEvent| match &link {
             Some(press) => press(e),
             None => scope.emit(TextViewEvent::ImagePress(pressed.clone())),
         });
@@ -3173,30 +3179,24 @@ impl Cx {
             } else {
                 view().__fallback_image_button(&image.alt)
             };
-            return match press {
-                Some(press) => {
-                    // On its own, as wide as the text: the app's image
-                    // sizes against this view, so a `w_full()` of its own
-                    // fills the column and a `max_w(relative(1.0))` holds
-                    // it to the column, as the document's own images are
-                    // held (one of a fixed width keeps it, at the start).
-                    // Inline, shrink to fit up to the text's width: the
-                    // app's image is the one in the line, so its own
-                    // alignment and percentages count there.
-                    let wrapper = match flow {
-                        ImageFlow::Block => wrapper.w_full(),
-                        ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)).__pass_position(true),
-                    };
-                    wrapper
-                        .on_press(press)
-                        .when_some(link_url, |v, url| self.image_link_menu(v, &url))
-                        .child(el)
-                        // The view taking the press is the image's anchor.
-                        .when_some(hint, |v, hint| v.child(hint.0))
-                        .into_element()
-                }
-                None => el.into_element(),
+            // On its own, as wide as the text: the app's image sizes against
+            // this view, so a `w_full()` of its own fills the column and a
+            // `max_w(relative(1.0))` holds it to the column, as the
+            // document's own images are held (one of a fixed width keeps it,
+            // at the start). Inline, shrink to fit up to the text's width:
+            // the app's image is the one in the line, so its own alignment
+            // and percentages count there.
+            let wrapper = match flow {
+                ImageFlow::Block => wrapper.w_full(),
+                ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)).__pass_position(true),
             };
+            return wrapper
+                .when_some(press, |v, press| v.on_press(press))
+                .when_some(link_url, |v, url| self.image_link_menu(v, &url))
+                .child(el)
+                // The view taking the press is the image's anchor.
+                .when_some(hint, |v, hint| v.child(hint.0))
+                .into_element();
         }
         // A source no image loads from (an email's `cid:` part the app
         // did not resolve) shows its alt text, not a blank box its size.
