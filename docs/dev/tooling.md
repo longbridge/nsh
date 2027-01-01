@@ -1530,9 +1530,10 @@ fetched through `nshm::fetch::Fetch`, compared by `nsh_js::surface`); its tests 
   the entry `nsh_nshm_<package>`. `mod.rs` decides whether an app uses libraries (`use_for`, before `rust_app::of`:
   when it does, there is no `RustApp` and Cargo never runs), and checks them. `nsh.lock`'s `"prebuilt"` hashes come
   from the `.crate` or the Git commit (`Fetch::prebuilt`), never from `~/.nsh/nshms`, and a lock with one has format 3.
-  Both files are read once; the hash, `object::check` (one global symbol, no linker instructions, no bitcode) and
-  `check_imports` (each import is in a library of the system, by `dlsym`) run on those bytes, and the linker gets a
-  private copy. Anything wrong stops the command: it never falls back to source or to the whole runner. `nsh package`
+  Both files are read once; the hash, `object::check` (one global symbol, no linker instructions, no bitcode, no section,
+  name or relocation that points outside the file) and `check_imports` (each import is in a library of the system, by
+  `dlsym`) run on those bytes, and the linker gets a private copy. Anything wrong stops the command: it never falls back
+  to source or to the whole runner. `nsh package`
   points a slot of the runner's link kit at each entry (`nsh_library_<i>`, gate `nsh_feature_prebuilt`,
   `crates/nsh-macos-app`). `nsh run` and `nsh test` link the same object to a dynamic library, which `nsh_dev::prebuilt`
   loads: in `nsh-macos-host`, told by `NSH_NSHM_LIBRARIES`, and in `nsh` itself for headless tests. No release runner has

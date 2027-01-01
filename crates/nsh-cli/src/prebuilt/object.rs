@@ -4,7 +4,8 @@
 //! the runner's without a word, and follows the instructions an object
 //! carries. So the object must be a relocatable arm64 Mach-O file that
 //! defines its entry for others, nothing else, and asks the linker for
-//! nothing.
+//! nothing. What it says of itself must also be inside it (sections, names,
+//! relocations): a linker takes that for granted.
 //!
 //! This keeps mistakes and smuggled link input out. It does not make the
 //! code safe: once the app calls it, it may do what the app may.
@@ -27,10 +28,31 @@ const RELOCATABLE: u32 = 1;
 const SEGMENT: u32 = 0x19;
 const SYMBOLS: u32 = 0x2;
 const LINKER_OPTION: u32 = 0x2d;
+const BUILD_VERSION: u32 = 0x32;
+const MACOS: u32 = 1;
 /// Load commands that only describe the object: the dynamic symbol table,
-/// the oldest macOS (both forms), function starts, data in code and
-/// optimization hints.
-const DESCRIBING: &[u32] = &[0xb, 0x24, 0x32, 0x26, 0x29, 0x2e];
+/// and the oldest macOS (its earlier form).
+const DESCRIBING: &[u32] = &[0xb, 0x24];
+/// Those that say where in the file a list is: function starts, data in code
+/// and optimization hints.
+const LISTS: &[u32] = &[0x26, 0x29, 0x2e];
+
+/// The largest alignment a section may ask for, as a power of two.
+const MOST_ALIGNED: u32 = 15;
+/// Relocations: an address, one to subtract from the next one's, those that
+/// take a number to add, and the one before them whose symbol is that number.
+const ADDRESS: u32 = 0;
+const SUBTRACTOR: u32 = 1;
+const TAKE_ADDEND: &[u32] = &[2, 3, 4];
+const ADDEND: u32 = 10;
+
+/// A section, as the symbols and relocations refer to it.
+struct Section {
+    address: u64,
+    size: u64,
+    /// Where its relocations are in the file, and how many.
+    relocations: (usize, usize),
+}
 
 /// Reads little-endian fields, `None` past the end.
 #[derive(Clone, Copy)]
@@ -84,6 +106,7 @@ pub(crate) fn check(bytes: &[u8], entry: &str) -> Result<Object, String> {
 fn read(file: Bytes<'_>, entry: &str) -> Option<Result<Object, String>> {
     let mut object = Object::default();
     let mut table = None;
+    let mut all: Option<Vec<Section>> = None;
     let mut at = 32_usize;
     for _ in 0..file.u32(16)? {
         let (command, size) = (file.u32(at)?, file.u32(at + 4)? as usize);
@@ -93,11 +116,11 @@ fn read(file: Bytes<'_>, entry: &str) -> Option<Result<Object, String>> {
         }
         let command_bytes = Bytes(file.slice(at, size)?);
         match command {
-            SEGMENT => {
-                if let Err(why) = sections(command_bytes, &mut object)? {
-                    return Some(Err(why));
-                }
-            }
+            SEGMENT if all.is_none() => match sections(file, command_bytes, &mut object)? {
+                Ok(found) => all = Some(found),
+                Err(why) => return Some(Err(why)),
+            },
+            SEGMENT => return Some(Err("it has two segments".to_owned())),
             SYMBOLS if table.is_none() => table = Some(command_bytes),
             SYMBOLS => return Some(Err("it has two symbol tables".to_owned())),
             LINKER_OPTION => {
@@ -105,7 +128,15 @@ fn read(file: Bytes<'_>, entry: &str) -> Option<Result<Object, String>> {
                     "it carries instructions for the linker (LC_LINKER_OPTION)".to_owned(),
                 ));
             }
+            BUILD_VERSION if command_bytes.u32(8)? == MACOS => {}
+            BUILD_VERSION => return Some(Err("it is not for macOS".to_owned())),
             known if DESCRIBING.contains(&known) => {}
+            known if LISTS.contains(&known) => {
+                file.slice(
+                    command_bytes.u32(8)? as usize,
+                    command_bytes.u32(12)? as usize,
+                )?;
+            }
             other => {
                 return Some(Err(format!(
                     "it has a load command nsh does not know ({other:#x})"
@@ -117,9 +148,11 @@ fn read(file: Bytes<'_>, entry: &str) -> Option<Result<Object, String>> {
     let Some(table) = table else {
         return Some(Err("it has no symbol table".to_owned()));
     };
-    if let Err(why) = symbols(file, table, entry, &mut object)? {
+    let all = all.unwrap_or_default();
+    if let Err(why) = symbols(file, table, entry, &all, &mut object)? {
         return Some(Err(why));
     }
+    relocations(file, &all, table)?;
     object.starts_by_itself.sort();
     object.starts_by_itself.dedup();
     object.imports.sort();
@@ -127,7 +160,12 @@ fn read(file: Bytes<'_>, entry: &str) -> Option<Result<Object, String>> {
     Some(Ok(object))
 }
 
-fn sections(command: Bytes<'_>, object: &mut Object) -> Option<Result<(), String>> {
+fn sections(
+    file: Bytes<'_>,
+    command: Bytes<'_>,
+    object: &mut Object,
+) -> Option<Result<Vec<Section>, String>> {
+    let mut all = Vec::new();
     for i in 0..command.u32(64)? as usize {
         let at = 72 + i.checked_mul(80)?;
         let (section, segment) = (command.name(at)?, command.name(at + 16)?);
@@ -149,20 +187,90 @@ fn sections(command: Bytes<'_>, object: &mut Object) -> Option<Result<(), String
         if runs {
             object.starts_by_itself.push(section.to_owned());
         }
+        let (address, size) = (command.u64(at + 32)?, command.u64(at + 40)?);
+        address.checked_add(size)?;
+        let relocations = (
+            command.u32(at + 56)? as usize,
+            command.u32(at + 60)? as usize,
+        );
+        // Zeros, of which the file has none to relocate, or bytes in it.
+        if matches!(kind, 0x1 | 0xc | 0x12) {
+            (relocations.1 == 0).then_some(())?;
+        } else {
+            file.slice(command.u32(at + 48)? as usize, usize::try_from(size).ok()?)?;
+        }
+        if command.u32(at + 52)? > MOST_ALIGNED {
+            return Some(Err(format!(
+                "its section {section} asks for an alignment above {}",
+                1 << MOST_ALIGNED
+            )));
+        }
+        all.push(Section {
+            address,
+            size,
+            relocations,
+        });
     }
-    Some(Ok(()))
+    Some(Ok(all))
+}
+
+/// Whether every relocation is inside its section, names a symbol of `table`,
+/// which was read ([`symbols`]), or a section, and has the one it goes with:
+/// `None` when one does not.
+fn relocations(file: Bytes<'_>, sections: &[Section], table: Bytes<'_>) -> Option<()> {
+    let (symbols, count) = (table.u32(8)? as usize, table.u32(12)?);
+    // Not a debugger's entry, which is no symbol to the linker.
+    let is_symbol = |i: u32| {
+        let kind = file.u8(symbols + i as usize * 16 + 4);
+        i < count && kind.is_some_and(|kind| kind & 0xe0 == 0)
+    };
+    let mut bytes = 0_usize;
+    for section in sections {
+        let (at, count) = section.relocations;
+        let list = Bytes(file.slice(at, count.checked_mul(8)?)?);
+        // No two sections share a list, which would be read for each.
+        bytes += list.0.len();
+        (bytes <= file.0.len()).then_some(())?;
+        for i in 0..count {
+            let (address, about) = (list.u32(i * 8)?, list.u32(i * 8 + 4)?);
+            let width = 1_u64 << ((about >> 25) & 3);
+            // One with the top bit set is of a kind arm64 does not have.
+            if address >> 31 != 0 || u64::from(address) + width > section.size {
+                return None;
+            }
+            let (number, external) = (about & 0xff_ffff, about & (1 << 27) != 0);
+            let known = match external {
+                _ if about >> 28 == ADDEND => true,
+                true => is_symbol(number),
+                false => (1..=sections.len()).contains(&(number as usize)),
+            };
+            known.then_some(())?;
+            // The linker takes the next one without looking whether there is one.
+            let next: &[u32] = match about >> 28 {
+                SUBTRACTOR => &[ADDRESS],
+                ADDEND => TAKE_ADDEND,
+                _ => continue,
+            };
+            let (next_address, about) = (list.u32(i * 8 + 8)?, list.u32(i * 8 + 12)?);
+            (next_address == address && next.contains(&(about >> 28))).then_some(())?;
+        }
+    }
+    Some(())
 }
 
 fn symbols(
     file: Bytes<'_>,
     table: Bytes<'_>,
     entry: &str,
+    sections: &[Section],
     object: &mut Object,
 ) -> Option<Result<(), String>> {
     let (at, count) = (table.u32(8)? as usize, table.u32(12)? as usize);
     let strings = Bytes(file.slice(table.u32(16)? as usize, table.u32(20)? as usize)?);
     let list = Bytes(file.slice(at, count.checked_mul(16)?)?);
     let mut entries = 0;
+    // Names may share bytes, but not so that reading them takes for ever.
+    let mut left = strings.0.len().saturating_mul(16);
     for i in 0..count {
         let at = i * 16;
         let kind = list.u8(at + 4)?;
@@ -170,18 +278,25 @@ fn symbols(
         if kind & 0xe0 != 0 {
             continue;
         }
-        let name = || strings.text(list.u32(at).unwrap_or(u32::MAX) as usize);
+        // A local one's is read by the linker too.
+        let name = strings.text(list.u32(at)? as usize)?;
+        left = left.checked_sub(name.len())?;
         let external = kind & 0x01 != 0;
+        if kind & 0x0e == 0xe {
+            let section = sections.get(usize::from(list.u8(at + 5)?).checked_sub(1)?)?;
+            let past = list.u64(at + 8)?.checked_sub(section.address)?;
+            (past <= section.size).then_some(())?;
+        }
         match kind & 0x0e {
             // The linker reads these as global whether marked external or not.
-            0x0 if list.u64(at + 8)? == 0 => object.imports.push(name()?.to_owned()),
-            0x0 => return Some(Err(format!("it defines `{}` beside its entry", name()?))),
+            0x0 if list.u64(at + 8)? == 0 => object.imports.push(name.to_owned()),
+            0x0 => return Some(Err(format!("it defines `{}` beside its entry", name))),
             // Defined in a section, or absolute. External ones are global
             // also when private (`hidden`): they are to the runner's link.
             0xe | 0x2 if !external => {}
-            0xe if name()?.strip_prefix('_') == Some(entry) => entries += 1,
-            0xe | 0x2 => return Some(Err(format!("it defines `{}` beside its entry", name()?))),
-            _ => return Some(Err(format!("`{}` is a symbol of an unknown kind", name()?))),
+            0xe if name.strip_prefix('_') == Some(entry) => entries += 1,
+            0xe | 0x2 => return Some(Err(format!("it defines `{}` beside its entry", name))),
+            _ => return Some(Err(format!("`{}` is a symbol of an unknown kind", name))),
         }
     }
     Some(if entries == 1 {
@@ -201,24 +316,28 @@ pub(crate) mod tests {
     pub(crate) type Symbol<'a> = (&'a str, u8, u64);
     pub(crate) const GOOD: Symbol = ("_nsh_nshm_acme", 0x0f, 0);
 
-    /// An object with `symbols`, sections (section, segment, kind) and the
-    /// load commands `extra`.
+    /// An object with `symbols` (in its first section, `__text`), more
+    /// sections (section, segment, kind) and the load commands `extra`.
     pub(crate) fn object(
         symbols: &[Symbol],
         sections: &[(&str, &str, u32)],
         extra: &[u32],
     ) -> Vec<u8> {
         let mut commands: Vec<Vec<u8>> = Vec::new();
+        let sections = [&[("__text", "__TEXT", 0)], sections].concat();
         let mut segment = vec![0_u8; 72 + 80 * sections.len()];
         segment[64..68].copy_from_slice(&(sections.len() as u32).to_le_bytes());
         for (i, (section, name, kind)) in sections.iter().enumerate() {
             let at = 72 + 80 * i;
             segment[at..at + section.len()].copy_from_slice(section.as_bytes());
             segment[at + 16..at + 16 + name.len()].copy_from_slice(name.as_bytes());
+            segment[at + 40..at + 48].copy_from_slice(&32_u64.to_le_bytes());
             segment[at + 64..at + 68].copy_from_slice(&kind.to_le_bytes());
         }
         commands.push(command(SEGMENT, segment));
-        commands.extend(extra.iter().map(|c| command(*c, vec![0; 16])));
+        // The platform of a build version is macOS.
+        let body = [0, 0, MACOS, 0].map(u32::to_le_bytes).concat();
+        commands.extend(extra.iter().map(|c| command(*c, body.clone())));
         let end = 32 + commands.iter().map(Vec::len).sum::<usize>() + 24;
         let mut list = Vec::new();
         let mut strings = vec![0_u8];
@@ -267,7 +386,7 @@ pub(crate) mod tests {
                 ("_was_hidden", 0x1e, 16),
                 ("a stab", 0x64, 0),
             ],
-            &[("__text", "__TEXT", 0), ("__mod_init_func", "__DATA", 9)],
+            &[("__mod_init_func", "__DATA", 9)],
             &[0x32],
         );
         assert_eq!(
@@ -332,17 +451,149 @@ pub(crate) mod tests {
         let mut intel = object(&[GOOD], &[], &[]);
         intel[4..8].copy_from_slice(&0x0100_0007_u32.to_le_bytes());
         assert_eq!(refused(&intel), "it is not for arm64");
+        let mut ios = object(&[GOOD], &[], &[BUILD_VERSION]);
+        ios[32 + 72 + 80 + 8] = 2;
+        assert_eq!(refused(&ios), "it is not for macOS");
+    }
+
+    /// The linker takes it for granted that these are inside.
+    #[test]
+    fn what_points_outside_the_object_is_refused() {
+        let with = |at: usize, value: u32| {
+            let mut bytes = object(&[GOOD, ("_local", 0x0e, 8)], &[], &[]);
+            // A relocation of the local symbol's address, at the end.
+            let end = bytes.len() as u32;
+            bytes.extend(
+                [16_u32, 3 << 25 | 1 << 27 | 1]
+                    .map(u32::to_le_bytes)
+                    .concat(),
+            );
+            bytes[SECTION + 56..SECTION + 60].copy_from_slice(&end.to_le_bytes());
+            bytes[SECTION + 60..SECTION + 64].copy_from_slice(&1_u32.to_le_bytes());
+            let at = if at >= RELOCATION {
+                at - RELOCATION + end as usize
+            } else {
+                at
+            };
+            if at > 0 {
+                bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            bytes
+        };
+        const SECTION: usize = 32 + 72;
+        const RELOCATION: usize = 1 << 20;
+        // Past the segment and the symbol table's command: the second symbol.
+        const LOCAL: usize = SECTION + 80 + 24 + 16;
+        assert!(check(&with(0, 0), ENTRY).is_ok());
+        for (what, at, value) in [
+            ("a section's size", SECTION + 40, 1 << 20),
+            ("its place in the file", SECTION + 48, 1 << 20),
+            ("its relocations", SECTION + 56, 1 << 20),
+            ("how many they are", SECTION + 60, 2),
+            ("a local symbol's name", LOCAL, 1 << 20),
+            ("its section", LOCAL + 4, 0x020e),
+            ("its address", LOCAL + 8, 33),
+            ("a relocation's address", RELOCATION, 25),
+            ("its symbol", RELOCATION + 4, 3 << 25 | 1 << 27 | 2),
+            ("a debugger's entry", LOCAL + 4, 0x64),
+            ("its section, 0", RELOCATION + 4, 3 << 25),
+            ("its section, 2", RELOCATION + 4, 3 << 25 | 2),
+            (
+                "one to subtract, alone",
+                RELOCATION + 4,
+                1 << 28 | 3 << 25 | 1 << 27 | 1,
+            ),
+            ("one to add, alone", RELOCATION + 4, 10 << 28 | 2 << 25),
+            ("one of a section of zeros", SECTION + 64, 1),
+        ] {
+            assert_eq!(
+                refused(&with(at, value)),
+                "the object file is damaged",
+                "{what}"
+            );
+        }
+    }
+
+    /// Relocations that go together, a symbol at the end of its section, and
+    /// what is large but not damaged.
+    #[test]
+    fn what_a_linker_writes_is_accepted() {
+        let with = |relocations: &[[u32; 2]], align: u32| {
+            let mut bytes = object(&[GOOD, ("_end", 0x0e, 32)], &[("__bss", "__DATA", 1)], &[]);
+            let end = bytes.len() as u32;
+            bytes.extend(
+                relocations
+                    .as_flattened()
+                    .iter()
+                    .flat_map(|n| n.to_le_bytes()),
+            );
+            for (at, value) in [(52, align), (56, end), (60, relocations.len() as u32)] {
+                bytes[104 + at..108 + at].copy_from_slice(&value.to_le_bytes());
+            }
+            check(&bytes, ENTRY).map(|_| ())
+        };
+        const SYMBOL: u32 = 1 << 27 | 1;
+        let subtract = [[24, 1 << 28 | 3 << 25 | SYMBOL], [24, 3 << 25 | SYMBOL]];
+        let add = [
+            [4, 10 << 28 | 2 << 25 | 0xff_ffff],
+            [4, 3 << 28 | 1 << 24 | 2 << 25 | SYMBOL],
+        ];
+        assert_eq!(with(&subtract, 0), Ok(()));
+        assert_eq!(with(&add, 15), Ok(()));
+        assert_eq!(with(&[[0, 3 << 25 | 2]], 0), Ok(()));
+        // Each needs its own second one, at the same address.
+        let damaged = Err("the object file is damaged".to_owned());
+        assert_eq!(with(&[subtract[0], add[1]], 0), damaged);
+        assert_eq!(with(&[add[0], subtract[1]], 0), damaged);
+        assert_eq!(with(&[subtract[0], [16, 3 << 25 | SYMBOL]], 0), damaged);
+        assert_eq!(
+            with(&[], 16).unwrap_err(),
+            "its section __text asks for an alignment above 32768"
+        );
+    }
+
+    /// Lists and names that many share would take minutes to read.
+    #[test]
+    fn what_is_shared_too_often_is_refused() {
+        let long = "x".repeat(4096);
+        let mut bytes = object(
+            &[
+                &[GOOD, (long.as_str(), 0x01, 0)][..],
+                &[("_a", 0x01, 0); 40],
+            ]
+            .concat(),
+            &[],
+            &[],
+        );
+        assert!(check(&bytes, ENTRY).is_ok());
+        let name = 32 + 72 + 80 + 24 + 16;
+        for i in 1..41 {
+            bytes.copy_within(name..name + 4, name + i * 16);
+        }
+        assert_eq!(refused(&bytes), "the object file is damaged");
+
+        let mut bytes = object(&[GOOD], &[("__a", "__DATA", 0), ("__b", "__DATA", 0)], &[]);
+        let end = bytes.len() as u32;
+        let list = bytes.len() / 8 + 8;
+        bytes.extend([0, 3 << 25 | 1].map(u32::to_le_bytes).concat().repeat(list));
+        for (section, count) in [(0, list as u32), (1, 0), (2, 0)] {
+            let at = 104 + 80 * section + 56;
+            bytes[at..at + 4].copy_from_slice(&end.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&count.to_le_bytes());
+        }
+        assert!(check(&bytes, ENTRY).is_ok());
+        for section in 1..3 {
+            let at = 104 + 80 * section + 60;
+            bytes[at..at + 4].copy_from_slice(&(list as u32).to_le_bytes());
+        }
+        assert_eq!(refused(&bytes), "the object file is damaged");
     }
 
     /// Any prefix and any changed byte is read or refused, never a panic or
     /// a loop without end.
     #[test]
     fn a_damaged_object_does_not_panic() {
-        let good = object(
-            &[GOOD, ("_open", 0x01, 0)],
-            &[("__text", "__TEXT", 0)],
-            &[0x32],
-        );
+        let good = object(&[GOOD, ("_open", 0x01, 0)], &[], &[0x32]);
         assert!(check(&good, ENTRY).is_ok());
         for len in 0..good.len() {
             assert!(check(&good[..len], ENTRY).is_err(), "{len} bytes");

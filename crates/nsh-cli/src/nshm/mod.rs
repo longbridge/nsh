@@ -107,6 +107,8 @@ fn ensure(dir: &Path, config: &serde_json::Value, nsh: &NshOf) -> anyhow::Result
     let mut net = fetch::Net::new(root()?);
     let resolved = resolve::resolve(dir, &deps, &lock, &|_| false, nsh, &mut net)?;
     write_lock(dir, &lock, &resolved)?;
+    // One that came with an edit of `nsh.json`, not with `nsh add`.
+    say_prebuilt(&lock, &resolved);
     Ok(resolved)
 }
 
