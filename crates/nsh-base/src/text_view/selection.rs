@@ -85,9 +85,16 @@ pub(crate) fn selected(
     if text.is_empty() || format == TextSelectionFormat::Plain {
         return text.to_owned();
     }
-    let plain = doc.plain_text();
-    let (masked, atoms) = atom_spans(doc, &plain);
-    debug_assert_eq!(masked.len(), plain.len());
+    let (plain, atoms) = atom_spans(doc);
+    let masked = if atoms.is_empty() {
+        std::borrow::Cow::Borrowed(plain.as_str())
+    } else {
+        let mut bytes = plain.as_bytes().to_vec();
+        for (_, range) in &atoms {
+            bytes[range.clone()].fill(ATOM as u8);
+        }
+        std::borrow::Cow::Owned(String::from_utf8(bytes).expect("ATOM is ASCII"))
+    };
     // A copy has the list items' markers, which the document's text has not.
     let unmarked = without_list_markers(text);
     let has_inline = atoms.iter().any(|(kind, _)| *kind == Atom::InlineMath);
@@ -224,7 +231,7 @@ fn without_list_markers(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(lines.join("\n"))
 }
 
-/// What [`atom_spans`] writes in place of each byte of an atom's text in
+/// What [`selected`] writes in place of each byte of an atom's text in
 /// `masked`.
 const ATOM: char = '\u{1}';
 
@@ -240,12 +247,9 @@ enum Atom {
     Image,
 }
 
-/// Returns `(masked, spans)`: `masked` is `plain` with every atom's bytes
-/// replaced by [`ATOM`], and `spans` lists each atom's kind and exact byte
-/// range in `plain` (including empty atoms). Walks `doc` in the exact order
-/// of [`Document::plain_text`], so empty atoms and control characters in
-/// text never shift offsets.
-fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Range<usize>)>) {
+/// Writes [`Document::plain_text`] and records each atom's exact byte
+/// range (including empty atoms) in the same walk.
+fn atom_spans(doc: &Document) -> (String, Vec<(Atom, std::ops::Range<usize>)>) {
     fn walk_custom(
         node: &CustomNode,
         out: &mut String,
@@ -363,7 +367,7 @@ fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Rang
         }
     }
 
-    let mut out = String::with_capacity(plain.len());
+    let mut out = String::new();
     let mut spans = Vec::new();
     let notes = doc.footnotes.iter().flat_map(|f| f.children.iter());
     for block in doc.blocks.iter().chain(notes) {
@@ -372,14 +376,8 @@ fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Rang
         }
         walk_block(block, &mut out, &mut spans);
     }
-    debug_assert_eq!(out, plain);
-
-    let mut masked_bytes = out.into_bytes();
-    for (_, range) in &spans {
-        masked_bytes[range.clone()].fill(ATOM as u8);
-    }
-    let masked = String::from_utf8(masked_bytes).expect("ATOM is ASCII");
-    (masked, spans)
+    debug_assert_eq!(out, doc.plain_text());
+    (out, spans)
 }
 
 /// A character of `plain` as a copy may give it, with the byte range it
@@ -1019,6 +1017,9 @@ fn cut(doc: &Document, from: usize, to: usize, custom_as_content: bool) -> Docum
     let mut blocks = Vec::new();
     let notes = doc.footnotes.iter().flat_map(|f| f.children.iter());
     for block in doc.blocks.iter().chain(notes) {
+        if cut.pos >= cut.to {
+            break;
+        }
         // Match `Document::plain_text` (`!out.is_empty()`): only separate once
         // prior blocks emitted text, so leading empty-text blocks do not shift
         // offsets.
@@ -1937,6 +1938,28 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_can_end_in_a_custom_node_at_a_footnote_boundary() {
+        let doc = Parser::new()
+            .extension(MarkdownExtension::pattern("mention", "@[a-z]+"))
+            .markdown("Body[^a][^b]\n\n---\n\n[^a]: @amy\n\n[^b]: @bob");
+        for (text, markdown) in [("my", "my"), ("my\n@b", "my\n\n@b")] {
+            let reported = Reported {
+                text: text.into(),
+                start: None,
+            };
+            assert_eq!(
+                selected(
+                    &doc,
+                    &Source::None,
+                    &reported,
+                    TextSelectionFormat::Markdown
+                ),
+                markdown
+            );
+        }
+    }
+
+    #[test]
     fn marks_leave_the_spaces_at_their_edges_out() {
         // As a page or a rich editor writes it: `**Note: **` is no mark in
         // Markdown but its asterisks.
@@ -2573,8 +2596,7 @@ mod tests {
     #[test]
     fn sourced_closing_math_delimiter_stays_on_utf8_boundary() {
         let locate_doc = |d: &Document, needle: &str, start: Option<u32>| {
-            let plain = d.plain_text();
-            let (_, atoms) = atom_spans(d, &plain);
+            let (plain, atoms) = atom_spans(d);
             let hay = hay_for(&plain, &atoms, Some(1), Some(2), false);
             locate(&plain, &hay, needle, start)
         };
@@ -2908,7 +2930,7 @@ mod tests {
             ),
             "$$\nx^2\n$$"
         );
-        let (_, atoms) = atom_spans(&d, &plain_before);
+        let (_, atoms) = atom_spans(&d);
         let hay = hay_for(&plain_before, &atoms, Some(1), Some(2), false);
         let found_second = locate(&plain_before, &hay, "$$\nx^2\n$$", Some(near_second)).unwrap();
         assert!(second_start > 0);
@@ -2968,8 +2990,7 @@ mod tests {
     fn single_dollar_inline_query_never_matches_display_block() {
         let md = "$$\nx\n$$\n\n$$\ny\n$$\n\nInline $x$ end";
         let d = doc(md);
-        let plain = d.plain_text();
-        let (_, atoms) = atom_spans(&d, &plain);
+        let (plain, atoms) = atom_spans(&d);
         let hay = hay_for(&plain, &atoms, Some(1), Some(2), false);
         let inline_pos = plain.rfind('x').unwrap();
         // Even with reported.start pointing at the start (closer to `$$x$$`),
@@ -3155,8 +3176,7 @@ mod tests {
             let _ = write!(half, "$z_{{{i}}} + 1$ ");
         }
         half.push_str("absent_marker");
-        let plain8 = d8.plain_text();
-        let (_, atoms8) = atom_spans(&d8, &plain8);
+        let (plain8, atoms8) = atom_spans(&d8);
         for run in 1..=2 {
             let start = std::time::Instant::now();
             let hay8 = hay_for_typeset(&plain8, &atoms8, &half).unwrap();
