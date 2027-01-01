@@ -247,6 +247,13 @@ fn a_region_stays_before_what_rust_fills_a_slot_with() {
 
 /// JS's component `name` on node 2, with `children`.
 fn mount_js<C: Component>(children: &[NodeId]) -> Core<FakeEngine> {
+    let mut c = create_js::<C>(children);
+    let _ = c.commit();
+    c
+}
+
+/// [`mount_js`], with more to come before the commit that mounts it.
+fn create_js<C: Component>(children: &[NodeId]) -> Core<FakeEngine> {
     let mut c = core();
     let mut registry = Registry::new();
     registry.register::<C>();
@@ -268,7 +275,6 @@ fn mount_js<C: Component>(children: &[NodeId]) -> Core<FakeEngine> {
     ];
     ops.extend(children.iter().flat_map(|&id| js_child(id, None)));
     apply(&mut c, ops);
-    let _ = c.commit();
     c
 }
 
@@ -2171,5 +2177,275 @@ fn a_row_that_stays_leaves_its_slot_to_a_newer_place() {
         shows(&c, "row-1 page-0 tail");
         write(&mut c, || set_kids(&[0, 1, 30, 2]));
         shows(&c, "row-1 page-0 row-2 tail");
+    }
+}
+
+/// Where a [`LinesBeforeSlot`] has its lines and the slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LinesAt {
+    /// Both straight in the view.
+    View,
+    /// Each a row of one `each`.
+    Rows,
+    /// Each in a region of a row of its own.
+    RegionsInRows,
+    /// The lines in a region in one, the slot a row of an `each` after it.
+    Regions,
+}
+
+thread_local! {
+    static LINES: Cell<Option<Signal<u32>>> = const { Cell::new(None) };
+    static SHOWN: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    static LINES_AT: Cell<LinesAt> = const { Cell::new(LinesAt::View) };
+}
+
+/// As many lines as [`LINES`] says, the slot, a row and a tail, then the slot
+/// again while [`GATE`] is open: at once if something fills the slot, else
+/// once [`SHOWN`] is set. The slot is asked for untracked, so what places it
+/// does not run as it is filled or emptied.
+#[component]
+fn LinesBeforeSlot(props: LabeledProps) -> impl IntoElement {
+    let shape = LINES_AT.with(Cell::get);
+    let rows = signal(match shape {
+        LinesAt::Rows | LinesAt::RegionsInRows => vec![0, 1, 2],
+        LinesAt::View | LinesAt::Regions => vec![1, 2],
+    });
+    KIDS.with(|s| s.set(Some(rows)));
+    let gate = signal(false);
+    GATE.with(|s| s.set(Some(gate)));
+    let count = signal(1);
+    LINES.with(|s| s.set(Some(count)));
+    let lines = move || {
+        dynamic(move || {
+            (0..count.get())
+                .map(|i| view().test_id(&format!("line-{i}")).into_element())
+                .collect::<Vec<_>>()
+        })
+    };
+    let label = props.label;
+    let slot = move || label.get_untracked().map(|slot| slot.element());
+    let rows = move || {
+        each(
+            rows,
+            |&i| i,
+            move |i, _| match i.get_untracked() {
+                0 if shape == LinesAt::RegionsInRows => when(|| true, lines).into_element(),
+                0 => lines().into_element(),
+                1 if shape == LinesAt::RegionsInRows => when(|| true, slot).into_element(),
+                1 => slot().expect("a slot").into_element(),
+                i => view().test_id(&format!("row-{i}")).into_element(),
+            },
+        )
+    };
+    let content = move || {
+        let content = match shape {
+            LinesAt::View => view()
+                .child(lines())
+                .child(slot())
+                .child(view().test_id("row-2")),
+            LinesAt::Rows | LinesAt::RegionsInRows => view().child(rows()),
+            LinesAt::Regions => view().child(when(|| true, lines)).child(rows()),
+        };
+        content
+            .child(view().test_id("tail"))
+            .child(when(move || gate.get(), slot))
+    };
+    if slot().is_some() {
+        return content();
+    }
+    let shown = signal(false);
+    SHOWN.with(|s| s.set(Some(shown)));
+    view().child(when(move || shown.get(), content))
+}
+
+/// Fills the slot of a [`LinesBeforeSlot`] with pages.
+#[component]
+fn FillsLinesBeforeSlot(_props: GroupProps) -> impl IntoElement {
+    view().child(LinesBeforeSlot::element(LabeledProps::default()).fill("label", pages(1)))
+}
+
+/// A region before a slot puts what comes later in its place when what filled
+/// the slot is gone, or is in a newer place of the slot.
+#[test]
+fn a_region_keeps_its_place_as_the_slot_after_it_goes() {
+    let set_lines = |n| LINES.with(Cell::get).unwrap().set(n);
+    let open = |is| GATE.with(Cell::get).unwrap().set(is);
+    let mut wrong = Vec::new();
+    for at in [
+        LinesAt::View,
+        LinesAt::Rows,
+        LinesAt::RegionsInRows,
+        LinesAt::Regions,
+    ] {
+        for (by_js, at_once) in [(true, true), (true, false), (false, false)] {
+            LINES_AT.with(|s| s.set(at));
+            let mount = || {
+                let mut c = match (by_js, at_once) {
+                    (true, true) => create_js::<LinesBeforeSlot>(&[]),
+                    (true, false) => mount_js::<LinesBeforeSlot>(&[]),
+                    _ => mount_js::<FillsLinesBeforeSlot>(&[]),
+                };
+                if by_js {
+                    js_fills_slot(&mut c);
+                }
+                if !at_once {
+                    write(&mut c, || SHOWN.with(Cell::get).unwrap().set(true));
+                }
+                c
+            };
+            let mut check = |c: &Core<FakeEngine>, step: &str, expected: &str| {
+                let (got, gone) = around_slot(c);
+                if got != expected || gone != 0 {
+                    wrong.push(format!(
+                        "{at:?}, by_js {by_js}, at_once {at_once}: {step}, {gone} kept rows gone\n  \
+                         got      {got}\n  expected {expected}"
+                    ));
+                }
+            };
+
+            let mut c = mount();
+            check(&c, "filled", "line-0 page-0 row-2 tail");
+            if by_js {
+                apply(&mut c, vec![js_removes(4)]);
+                let _ = c.commit();
+            } else {
+                write(&mut c, || set_pages(0));
+            }
+            check(&c, "emptied", "line-0 row-2 tail");
+            write(&mut c, || set_lines(3));
+            check(&c, "more lines", "line-0 line-1 line-2 row-2 tail");
+            write(&mut c, || set_lines(0));
+            write(&mut c, || set_lines(2));
+            check(&c, "new lines", "line-0 line-1 row-2 tail");
+            if at != LinesAt::View {
+                let rows: &[u32] = if at == LinesAt::Regions {
+                    &[1, 2, 3]
+                } else {
+                    &[0, 1, 2, 3]
+                };
+                write(&mut c, || set_kids(rows));
+                check(&c, "a row added", "line-0 line-1 row-2 row-3 tail");
+                write(&mut c, || set_lines(3));
+                check(&c, "and a line", "line-0 line-1 line-2 row-2 row-3 tail");
+            } else if !by_js {
+                write(&mut c, || set_pages(2));
+                check(&c, "filled again", "line-0 line-1 page-0 page-1 row-2 tail");
+                write(&mut c, || set_lines(3));
+                let lines = "line-0 line-1 line-2 page-0 page-1 row-2 tail";
+                check(&c, "and a line", lines);
+            }
+
+            let mut c = mount();
+            write(&mut c, || open(true));
+            check(&c, "moved", "line-0 row-2 tail page-0");
+            write(&mut c, || set_lines(2));
+            check(&c, "a line after", "line-0 line-1 row-2 tail page-0");
+            write(&mut c, || set_lines(0));
+            write(&mut c, || set_lines(1));
+            check(&c, "a new line", "line-0 row-2 tail page-0");
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PanelProps {
+    label: crate::element::Prop<Option<Slot>>,
+    children: Children,
+}
+
+/// Lines, the children and the slot itself, once [`SHOWN`] is set.
+#[component]
+fn Panel(props: PanelProps) -> impl IntoElement {
+    let count = signal(1);
+    LINES.with(|s| s.set(Some(count)));
+    let shown = signal(false);
+    SHOWN.with(|s| s.set(Some(shown)));
+    let PanelProps { label, children } = props;
+    view().child(when(
+        move || shown.get(),
+        move || {
+            view()
+                .child(dynamic(move || {
+                    (0..count.get())
+                        .map(|i| view().test_id(&format!("line-{i}")).into_element())
+                        .collect::<Vec<_>>()
+                }))
+                .child(children)
+                .child(label.get_untracked().expect("a slot").element())
+        },
+    ))
+}
+
+/// A [`Panel`] with the rows [`KIDS`] says (9: none), whose slot is this one's.
+/// Each change of them makes another.
+#[component]
+fn PassesSlotOn(props: LabeledProps) -> impl IntoElement {
+    let rows = signal(Vec::<u32>::new());
+    KIDS.with(|s| s.set(Some(rows)));
+    let label = props.label;
+    view().child(dynamic(move || {
+        let rows = rows.get();
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let slot = label.get_untracked().expect("a slot").element();
+        let rows = rows
+            .into_iter()
+            .filter(|&i| i != 9)
+            .map(|i| view().test_id(&format!("row-{i}")).into_element());
+        let panel = Panel::element(PanelProps::default()).fill("label", slot);
+        vec![panel.children(rows.collect::<Vec<_>>()).into_element()]
+    }))
+}
+
+/// Fills the slot of a [`PassesSlotOn`] with pages.
+#[component]
+fn FillsPassedSlot(_props: GroupProps) -> impl IntoElement {
+    view().child(PassesSlotOn::element(LabeledProps::default()).fill("label", pages(1)))
+}
+
+/// What comes before a slot its component passed on goes before it, also once
+/// JS took its node out.
+#[test]
+fn what_is_before_a_slot_passed_on_keeps_its_place() {
+    let set_lines = |n| LINES.with(Cell::get).unwrap().set(n);
+    for by_js in [false, true] {
+        let mut c = if by_js {
+            let mut c = mount_js::<PassesSlotOn>(&[]);
+            js_fills_slot(&mut c);
+            c
+        } else {
+            mount_js::<FillsPassedSlot>(&[])
+        };
+        let panel_with = |c: &mut Core<FakeEngine>, rows: &[u32]| {
+            write(c, || set_kids(rows));
+            write(c, || SHOWN.with(Cell::get).unwrap().set(true));
+        };
+        let shows = |c: &Core<FakeEngine>, expected: &str| {
+            assert_eq!(around_slot(c).0, expected, "by_js {by_js}");
+        };
+        panel_with(&mut c, &[1]);
+        shows(&c, "line-0 row-1 page-0");
+        panel_with(&mut c, &[1, 2]);
+        shows(&c, "line-0 row-1 row-2 page-0");
+        write(&mut c, || set_lines(2));
+        shows(&c, "line-0 line-1 row-1 row-2 page-0");
+        panel_with(&mut c, &[9]);
+        shows(&c, "line-0 page-0");
+        write(&mut c, || set_lines(2));
+        shows(&c, "line-0 line-1 page-0");
+        if by_js {
+            apply(&mut c, vec![js_removes(4)]);
+            let _ = c.commit();
+            shows(&c, "line-0 line-1");
+            write(&mut c, || set_lines(3));
+            shows(&c, "line-0 line-1 line-2");
+        }
     }
 }

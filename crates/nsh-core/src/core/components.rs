@@ -633,7 +633,7 @@ pub(super) struct Instance {
     /// Lazy children (`#[prop(lazy)]`): whether JS was told to make them.
     children_wanted: bool,
     /// The glue's node of each slot the app passes.
-    slots: Vec<(&'static str, NodeId)>,
+    pub(super) slots: Vec<(&'static str, NodeId)>,
     /// The view's handlers of native events, by node.
     pub(super) handlers: Handlers,
     /// The events of nested components, by their host.
@@ -1738,6 +1738,9 @@ pub(super) struct Components {
     /// Whether a slot was ever placed with a key, as a row of an `each` that
     /// is the slot itself ([`Core::empty_left_slots`]).
     pub(super) slot_rows: bool,
+    /// An anchor asked for was a slot that left ([`Core::after_left`]): who
+    /// has it keeps what it is now.
+    pub(super) slot_left_anchor: std::cell::Cell<bool>,
     /// The slot nodes whose props wait for the next commit
     /// ([`Core::settle_slots`]), and whether one runs: nothing waits then.
     pub(super) slots_waiting: Vec<NodeId>,
@@ -2079,6 +2082,7 @@ impl Default for Components {
             slot_placements: FxHashMap::default(),
             slot_placement_generation: 0,
             slot_rows: false,
+            slot_left_anchor: std::cell::Cell::new(false),
             adopted: FxHashMap::default(),
             fill_holders: FxHashSet::default(),
             parted: Vec::new(),
@@ -3353,20 +3357,21 @@ impl<M: TextEngine> Core<M> {
                     self.components.mark(parent);
                 }
                 self.join_content(child);
+                let next = at.and(before);
                 match place {
                     // Before its next JS sibling, else before what the
                     // view puts after the children.
                     Placement::At(p, anchor) => {
-                        let anchor = self.anchor_node(anchor, parent);
+                        let before = next.or_else(|| self.anchor_node(anchor, parent));
                         self.apply_op(Op::Insert {
                             parent: p,
                             child,
-                            before: at.and(before).or(anchor),
+                            before,
                         })?;
                     }
                     Placement::Nested(nested, anchor) => {
-                        let anchor = self.anchor_node(anchor, parent);
-                        self.join_nested_at(nested, child, at.and(before).or(anchor));
+                        let before = next.or_else(|| self.anchor_node(anchor, parent));
+                        self.join_nested_at(nested, child, before);
                     }
                     // Its wrapper is the view's (a region of them, keyed
                     // by the child): a child moved among the others keeps
@@ -3374,6 +3379,9 @@ impl<M: TextEngine> Core<M> {
                     Placement::Each { .. } if moved => {}
                     Placement::Each { .. } => self.detach_id(child),
                     Placement::None => self.detach_id(child),
+                }
+                if self.components.slot_left_anchor.get() {
+                    self.keep_children_anchor(parent);
                 }
                 Ok(None)
             }
@@ -5982,17 +5990,21 @@ impl<M: TextEngine> Core<M> {
         }
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
         let (mut out, placeholder) = self.match_children(parent, old, new, host, inst);
+        let nested = parent != host && self.is_host(parent);
+        self.place_filled(&mut out, host, inst, Anchor::End, |anchor| {
+            if nested {
+                Placement::Nested(parent, anchor)
+            } else {
+                Placement::At(parent, anchor)
+            }
+        });
         // A region's nodes go before what follows it.
         self.set_region_anchors(&out, host, inst, Anchor::End, 0);
-        let nested = parent != host && self.is_host(parent);
         if nested {
             if let Some(at) = placeholder {
                 let anchor = self.anchor_after(&out[at + 1..], host, inst, Anchor::End);
                 self.place_children(&mut out, at, inst, Placement::Nested(parent, anchor));
             }
-            self.place_filled(&mut out, host, inst, Anchor::End, |anchor| {
-                Placement::Nested(parent, anchor)
-            });
             self.fill_nested(parent, &out, host, inst);
             self.join_nested(parent, &out, host, inst);
             return out;
@@ -6001,9 +6013,6 @@ impl<M: TextEngine> Core<M> {
             let anchor = self.anchor_after(&out[at + 1..], host, inst, Anchor::End);
             self.place_children(&mut out, at, inst, Placement::At(parent, anchor));
         }
-        self.place_filled(&mut out, host, inst, Anchor::End, |anchor| {
-            Placement::At(parent, anchor)
-        });
         // The native children in the view's order: the JS children in the
         // placeholder's place, a region's nodes in its (moves only when the
         // order changed).
@@ -7224,6 +7233,49 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether `fill` passes on what fills a slot of the view that gives it:
+    /// its nodes cannot be asked for while that view is reconciled.
+    pub(super) fn passes_on(&self, fill: &Fill) -> bool {
+        if fill.parts.iter().all(|p| matches!(p, FillPart::Node(_))) {
+            return false;
+        }
+        let mut passed = Vec::new();
+        self.passed_slots(&fill.parts, fill.from, &mut passed);
+        !passed.is_empty()
+    }
+
+    /// The first node of `fill` that is where the fill is placed: one of JS's
+    /// passed on may have left.
+    pub(super) fn first_filled(&self, fill: &Fill) -> Option<NodeId> {
+        let here = |id: &NodeId| {
+            self.key(*id).is_ok_and(|key| {
+                let at = self.nodes[key as usize].parent;
+                at != NO_KEY
+                    && match fill.at {
+                        Placement::At(parent, _) => self.nodes[at as usize].id == parent,
+                        _ => true,
+                    }
+            })
+        };
+        // (Mostly its first part has it: without a list of them all.)
+        if !self.components.child_away {
+            let first = match fill.parts.first() {
+                Some(&FillPart::Node(id)) => Some(id),
+                Some(&FillPart::Region(region)) => match self.components.regions.get(&region) {
+                    Some(state) => state.children.first(),
+                    None => None,
+                }
+                .filter(|e| matches!(e.part, Part::Node | Part::Component(_)))
+                .map(|e| e.id),
+                _ => None,
+            };
+            if first.as_ref().is_some_and(here) {
+                return first;
+            }
+        }
+        self.fill_nodes_here(fill, None).into_iter().find(here)
+    }
+
     /// Notes on the view on `host` (`inst`) which of its slots' fills go
     /// on into the fill of slot `name` of the nested component `nested`.
     pub(super) fn note_passed(
@@ -7264,12 +7316,8 @@ impl<M: TextEngine> Core<M> {
         if inst.fills.is_empty() {
             return;
         }
-        for i in 0..out.len() {
-            let at = match out[i].part {
-                Part::Filled(_) => place(self.anchor_after(&out[i + 1..], host, inst, end)),
-                _ => Placement::None,
-            };
-            let e = &mut out[i];
+        let mut last = None;
+        for (i, e) in out.iter_mut().enumerate() {
             let Part::Filled(name) = e.part else {
                 continue;
             };
@@ -7277,6 +7325,18 @@ impl<M: TextEngine> Core<M> {
                 inst.fill_placements = inst.fill_placements.wrapping_add(1).max(1);
                 fill.placement_version = inst.fill_placements;
                 e.filled_placement = inst.fill_placements;
+                last = Some(i);
+            }
+        }
+        // (Each goes before the next by its version, so all have theirs.)
+        for i in 0..last.map_or(0, |last| last + 1) {
+            let Part::Filled(name) = out[i].part else {
+                continue;
+            };
+            let at = place(self.anchor_after(&out[i + 1..], host, inst, end));
+            let version = out[i].filled_placement;
+            let mut fills = inst.fills.iter_mut();
+            if let Some(fill) = fills.find(|f| f.name == name && f.placement_version == version) {
                 fill.at = at;
             }
         }
@@ -7801,7 +7861,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Whether the node of `e`, a `Part::Slot`, is no longer where `e` put it:
     /// JS took it out, or a newer element placed it.
-    fn slot_left(&self, e: &Expanded) -> bool {
+    pub(super) fn slot_left(&self, e: &Expanded) -> bool {
         e.filled_placement != 0
             && self.components.slot_placements.get(&e.id).copied() != Some(e.filled_placement)
     }
