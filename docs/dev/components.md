@@ -310,7 +310,11 @@ design and its reasons: `reactive-components.md`.
   the freed slot's id, and
   what is made from then on goes at once: signals and memos are disposed (using them panics, as with any disposed
   signal), effects never run, cleanups run at once (a task spawned there is cancelled), animated values and refs do
-  nothing. An owner put back after a nested run that was disposed meanwhile is `DISPOSED` too
+  nothing. A computation let go while it runs stops at its next read of what went, unwinding unseen; the web, whose
+  panics abort, cannot stop a run in Rust: there it goes on to its end, side effects included. What goes from then on
+  (what it still makes, too) stays readable until the round ends, or the next one if the run began outside any; what went
+  before does not, and `use_context` finds nothing, as under any disposed owner (`reactive::finishes_runs`).
+  An owner put back after a nested run that was disposed meanwhile is `DISPOSED` too
   (`Graph::enter_owner` / `leave_owner` keep its generation).
 - **What comes and goes is a region** (`element/flow.rs`): `when(cond, || el).otherwise(|| el)` (TSX `<If when={..} else={..}>`) makes a branch when the condition flips to it and drops the other; `dynamic(move || ..)` (an element, an `Option`, a `Vec` or an array) is made
   again whenever what it read changes (a component in it is a new one: it runs once per element made, as in TSX);
@@ -874,7 +878,7 @@ region goes in the host view. Besides the component's own props, JS sets a view'
 (`nsh_core::element::HOST_PROPS`, declared as `ComponentHostProps`): classes, styles, `testID`, its
 accessibility, `tooltip`, `focusable`,
 `onLayout`, the desktop file drops (`onFileDragEnter`, `onFileDragOver`, `onFileDragLeave`, `onFileDrop`), the mouse over it
-(`onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseUp`), `onContextMenu`, the keyboard focus coming in and
+(`onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseDown`, `onMouseUp`), `onContextMenu`, the keyboard focus coming in and
 leaving (`onFocusIn`, `onFocusOut`) and the actions assistive
 technologies perform (`onAccessibilityAction`), so a component is a drop
 destination, and hears the mouse, only where the app listens. A component's own prop or event of one of these names
