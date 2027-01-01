@@ -196,6 +196,14 @@ pub(super) struct Rules<'t> {
     pub(super) left: u64,
 }
 
+impl Rules<'_> {
+    /// Whether each is only for elements that have a class, or are in one that has.
+    pub(super) fn are_for_classes(&self) -> bool {
+        let mut selectors = self.selectors[1..].iter();
+        selectors.all(|selectors| selectors.is_some_and(|it| all_have_class(it.as_bytes())))
+    }
+}
+
 /// What the document draws for the elements that a rule may be for.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Matched {
@@ -780,6 +788,44 @@ impl<'a, 'input> References<'a, 'input> {
         }
     }
 
+    /// Whether no element with a class is a resource, in one or around one. Then no rule
+    /// that [is for classes](Rules::are_for_classes) is for what a resource draws, which
+    /// takes less to tell than what each is for. No resource may draw a copy of what is
+    /// written elsewhere.
+    pub(super) fn is_outside(&self, sheets: &Sheets<'a, 'input>) -> bool {
+        if self.has_images {
+            return false;
+        }
+        let (mut first, mut end) = (usize::MAX, 0);
+        let mut last = None;
+        // Many resources may each have a parent of their own, deep in the same elements.
+        let mut left = self.doc.descendants().len() + 64;
+        let mut may_have_class = |node: Node<'_, '_>| {
+            left = left.saturating_sub(1 + node.attributes().len());
+            left == 0 || node.attributes().any(|it| it.name() == "class")
+        };
+        for (index, of) in self.resources.iter().enumerate() {
+            if !self.is_whole(index) {
+                continue;
+            }
+            let start = of.node.id().get_usize();
+            first = first.min(start);
+            end = end.max(start + of.node.descendants().len());
+            // What is around it may not have been read.
+            let parent = of.node.parent();
+            if std::mem::replace(&mut last, parent) != parent
+                && let Some(parent) = parent
+                && parent.ancestors().any(&mut may_have_class)
+            {
+                return false;
+            }
+        }
+        let is_inside = |id: &NodeId| (first..end).contains(&id.get_usize());
+        !self.classes.iter().any(|(_, id, _)| is_inside(id))
+            && !self.classed.iter().any(is_inside)
+            && !sheets.uses.iter().any(|node| is_inside(&node.id()))
+    }
+
     /// The names of `rules`, with what these may be for. It is told by the names in
     /// the selectors, not where these are combined, so it may be more than is so. This
     /// is for resources whose content is counted already: others are not drawn.
@@ -915,8 +961,8 @@ impl<'a, 'input> References<'a, 'input> {
             start..start + node.descendants().len()
         };
         // What is drawn through a reference, and what is so in a resource.
-        // Each of the copies has the shapes that one of them expands to. It may not
-        // have all elements: a resource that is cached counts for the first only.
+        // Each of the copies has the elements that one of them expands to, or the shapes
+        // if that holds a resource: one that is cached counts for the first only.
         let mut least = drawn;
         let mut copied = Vec::new();
         let has_copies = !uses.is_empty() || self.has_images;
@@ -926,7 +972,10 @@ impl<'a, 'input> References<'a, 'input> {
                 if place > 0
                     && let Some(node) = self.doc.get_node(id.node)
                 {
-                    let known = self.known.get(place - 1).map_or(1, |known| known.shapes);
+                    let known = self.known.get(place - 1).map_or(1, |known| {
+                        let is_same = known.again == known.nodes;
+                        if is_same { known.nodes } else { known.shapes }
+                    });
                     least = least.min(known.max(1));
                     copied.push(range(node));
                 }
@@ -2224,6 +2273,23 @@ impl Found {
     }
 }
 
+/// Whether each of the `selectors` has a class, and none has a sign but those of names
+/// and of what is in an element.
+fn all_have_class(selectors: &[u8]) -> bool {
+    let mut has_class = false;
+    let mut before = b',';
+    selectors.iter().chain(b",").all(|&byte| {
+        let last = std::mem::replace(&mut before, byte);
+        match SELECTOR[usize::from(byte)] {
+            Sign::Name => has_class |= last == b'.',
+            Sign::Comma => return std::mem::take(&mut has_class),
+            Sign::Space | Sign::Key => {}
+            _ => return matches!(byte, b'>' | b'*'),
+        }
+        true
+    })
+}
+
 /// Calls `ask` with each of the `selectors` and returns how many there are, if all
 /// are a class and nothing else, as in most long lists. Else this may be for some.
 fn lone_classes(selectors: &[u8], mut ask: impl FnMut(u8, &[u8]) -> Key) -> Option<u32> {
@@ -2749,6 +2815,75 @@ mod tests {
             });
             Some(names.collect::<Vec<_>>().join(", "))
         })
+    }
+
+    #[test]
+    fn svg_references_know_rules_for_nothing_in_a_resource() {
+        let is_outside = |sheet: &str, body: &str| {
+            let sheet = format!("<style>{sheet}</style>");
+            read(&format!("{sheet}{body}"), |references| {
+                for index in 0..references.resources.len() {
+                    let id = references.resources[index].id;
+                    references.set_known(id, Expanded::Content, Expansion::default());
+                }
+                let mut sheets = Sheets::default();
+                let nodes = references.doc.descendants();
+                for node in nodes.filter(Node::is_element) {
+                    sheets.add(node);
+                    // What is around a resource is not drawn.
+                    if node.tag_name().name() != "defs" {
+                        references.element(node, node.tag_name().name(), false);
+                    }
+                }
+                references.styled(&sheets.styles);
+                let texts: Vec<_> = sheets.styles.iter().map(|&it| style_text(it)).collect();
+                let rules = references.rules(&texts);
+                rules.are_for_classes() && references.is_outside(&sheets)
+            })
+        };
+        let rule = ".a, .b{mask:url(#m)}";
+        let own = r#"<path class="a"/><g class="c"><path class="a b"/></g>"#;
+        let mask = r#"<mask id="m"><path/></mask>"#;
+        let group = format!(r#"<g id="g">{own}</g>"#);
+        let uses = r##"<use href="#g"/>"##;
+        for body in [
+            format!("{own}<defs>{mask}</defs>{own}"),
+            format!("{mask}{mask}{own}{own}"),
+            format!("{mask}{group}{uses}"),
+        ] {
+            assert!(is_outside(rule, &body), "{body}");
+        }
+        for body in [
+            // In it, it itself, around it, and between two of them.
+            r#"<mask id="m"><path class="a"/></mask>"#.to_string(),
+            r#"<mask id="m" class="a"><path/></mask>"#.to_string(),
+            format!(r#"<defs class="a">{mask}</defs>"#),
+            format!(r#"<path class="a"/>{mask}<path class="a"/><clipPath id="c"/>"#),
+            format!(r#"<mask id="m">{uses}</mask>{group}"#),
+            // So many elements around each of them are not all looked at.
+            format!(
+                "{}{}{}",
+                r#"<g d="" x="">"#.repeat(60),
+                format!("<defs>{mask}</defs>").repeat(60),
+                "</g>".repeat(60)
+            ),
+        ] {
+            assert!(!is_outside(rule, &body), "{body}");
+        }
+        for (selector, expected) in [
+            ("path.a", true),
+            ("g > .a, .a *,\n.a#m ", true),
+            ("path", false),
+            ("*", false),
+            (".a + mask", false),
+            (".a[d]", false),
+            (".a, #m", false),
+            ("#m, .a", false),
+            (".a, ", false),
+        ] {
+            let rule = format!("{}{{mask:url(#m)}}", selector.replace('>', "&gt;"));
+            assert_eq!(is_outside(&rule, mask), expected, "{selector}");
+        }
     }
 
     #[test]

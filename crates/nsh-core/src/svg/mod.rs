@@ -1060,7 +1060,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 && chars.saturating_add(added.chars) <= MAX_TEXT_CHARS as u64
                 && again.saturating_add(added.layouts) <= exact::MAX_REPEATED
         };
-        let mut added = self.added(&total, count);
+        let (mut added, once) = self.added(&total, count);
         // All that is made counts as made again too.
         if is_little(added, u64::from(total.again).saturating_add(added.again)) {
             return Some(Ok(has_text));
@@ -1068,8 +1068,15 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if count > 0 && !inherits {
             let texts: Vec<_> = sheets.styles.iter().map(|&it| style_text(it)).collect();
             let rules = self.references.rules(&texts);
+            if has_text == total.has_text
+                && is_little(once, u64::from(total.again).saturating_add(once.again))
+                && rules.are_for_classes()
+                && self.references.is_outside(sheets)
+            {
+                return Some(Ok(has_text));
+            }
             if rules.left < count {
-                let added = self.added(&total, rules.left);
+                let (added, _) = self.added(&total, rules.left);
                 if is_little(added, u64::from(total.again).saturating_add(added.again)) {
                     // It needs fonts only if what is left has text.
                     let mut left = self.references.resources.len();
@@ -1099,19 +1106,21 @@ impl<'a, 'input> TextScan<'a, 'input> {
     }
 
     /// What the rules of the stylesheets add at most if each is for all elements and
-    /// they name so many resources.
-    fn added(&mut self, total: &Expansion, count: u64) -> Added {
+    /// they name so many resources, and what they add if none is for what a resource
+    /// draws.
+    fn added(&mut self, total: &Expansion, count: u64) -> (Added, Added) {
         let mut added = Added::default();
         if count == 0 {
-            return added;
+            return (added, added);
         }
-        // Each leads into a resource, and usvg may draw one in itself again, but not
-        // a third time.
+        // Each leads into a resource. usvg leaves out a reference that would draw one in
+        // itself, so there are no more levels than resources.
         let loads = self.loads();
         let drawn = self.drawn(total, None);
         let next = added.add(drawn, &loads);
         let limit = layers::MAX_VISITS.into();
-        Self::spread(next, added, &loads, 2 * count - 1, limit)
+        let all = Self::spread(next, added, &loads, count - 1, limit);
+        (all, added)
     }
 
     /// What the `rules` of the stylesheets add, going by the elements that each may be
@@ -1124,8 +1133,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
     ) -> (Added, bool) {
         let (names, nested) = self.references.reach(rules, sheets, total.nodes);
         let is_own = names.iter().any(|name| name.reach == Reach::Resource);
-        // The most elements that have one of these where each is drawn once: in a
-        // resource that holds no other, without a copy.
+        // The most elements that have one of these in what holds no resource: the
+        // document, or a resource that draws each once.
         let mut few = [0u64; 5];
         for name in names.iter().filter(|name| name.reach >= Reach::Drawn) {
             let kind = self.references.resources[name.resource as usize].kind;
@@ -1134,7 +1143,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
         let few = few.into_iter().max().unwrap_or_default();
         let has_copies = !sheets.uses.is_empty() || self.references.has_images;
-        let few = if has_copies { u64::MAX } else { few };
+        let few_inside = if has_copies { u64::MAX } else { few };
         // The most that rules for what resources draw name, and what those for
         // others add, by kind.
         let mut has_text = total.has_text;
@@ -1159,7 +1168,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             let index = name.resource as usize;
             let kind = self.references.resources[index].kind;
             if last.0 != name.resource {
-                let (load, may_have_text) = self.load(index, kind, is_own, Some(few));
+                let (load, may_have_text) = self.load(index, kind, is_own, Some(few_inside));
                 last = (name.resource, load, may_have_text);
             }
             let (_, load, may_have_text) = last;
@@ -1203,8 +1212,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if total.again == total.nodes {
             drawn.elements = drawn.elements.min(few);
         }
-        draws = draws.with(added.add(drawn, &loads), 1);
-        let added = Self::spread(draws, added, &loads, 2 * nested, exact::MAX_REPEATED);
+        // That is the first level of these, and comes after what is drawn outside.
+        let next = added.add(drawn, &loads);
+        let limit = exact::MAX_REPEATED;
+        added = Self::spread(next, added, &loads, nested - 1, limit);
+        added = Self::spread(draws, added, &loads, nested, limit);
         (added, has_text)
     }
 
