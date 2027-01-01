@@ -1696,7 +1696,8 @@ impl Writer<'_> {
                     return None;
                 }
                 let text = self.inline(paragraph.content(), None);
-                if text.contains(['\r', '\n']) {
+                // Two single-byte searches avoid decoding every character in a long cell.
+                if text.contains('\n') || text.contains('\r') {
                     return None;
                 }
                 if i == 0 {
@@ -1709,7 +1710,7 @@ impl Writer<'_> {
                         },
                     );
                 }
-                cells.push(escape_cell_pipes(&text));
+                cells.push(escape_cell_pipes(text));
             }
             match width {
                 None => width = Some(cells.len()),
@@ -1801,16 +1802,18 @@ impl Writer<'_> {
         let mut out = String::new();
         let break_len = if heading_level.is_none()
             && let Some(text) = last.text()
+            && matches!(text.as_bytes().last(), Some(b'\r' | b'\n'))
         {
             text.len() - trim_end_line_break(text, 0, text.len())
         } else {
             0
         };
+        let break_extra = break_len * (LINE_FEED_REFERENCE.len() - 1);
         // A single run can reuse its escaped string. For several runs,
         // allow for the final references and paired bold or strike delimiters.
         if break_len != 0 && block.child_count() > 1 {
             let delimiters = 4 * (block.child_count() - 1);
-            out.reserve(block.size() + break_len * (LINE_FEED_REFERENCE.len() - 1) + delimiters);
+            out.reserve(block.size() + break_extra + delimiters);
         }
         let mut open: Vec<Mark> = Vec::new();
         let mut marks = Vec::new();
@@ -2017,7 +2020,8 @@ impl Writer<'_> {
                         }
                         content
                     } else {
-                        escape(text, line_start, single_line, start, label_break, 0)
+                        let extra = if next.is_none() { break_extra } else { 0 };
+                        escape(text, line_start, single_line, start, label_break, extra)
                     }
                 }
             } else if child.ty().name() == n.hard_break {
@@ -2107,11 +2111,12 @@ impl Writer<'_> {
             }
             line_start = matches!(out.as_bytes().last(), Some(b'\r' | b'\n'));
         }
-        // With no marks left, only a trailing space or tab needs work.
-        if open.is_empty() && !matches!(out.as_bytes().last(), Some(b' ' | b'\t')) {
-            return out;
-        }
-        let trailing_space = self.close_marks(&mut out, &open, None);
+        let trailing_space = if open.is_empty() {
+            matches!(out.as_bytes().last(), Some(b' ' | b'\t'))
+                && !out.trim_end_matches([' ', '\t']).is_empty()
+        } else {
+            self.close_marks(&mut out, &open, None)
+        };
         // Keep the reference outside the marks. Leave blank paragraphs alone.
         if trailing_space && heading_level.is_none() {
             escape_trailing_space(&mut out);
@@ -2136,7 +2141,9 @@ impl Writer<'_> {
     fn close_marks(&self, out: &mut String, marks: &[Mark], next: Option<&Node>) -> bool {
         // A link's brackets protect its label, unless a following word
         // needs a space after the outer delimiter for it to close.
-        let mut at = if marks.last().is_some_and(|m| m.ty.name() == self.names.link)
+        let mut at = if !out.ends_with(char::is_whitespace) {
+            out.len()
+        } else if marks.last().is_some_and(|m| m.ty.name() == self.names.link)
             && !next.is_some_and(touches_mark)
         {
             out.trim_end_matches([' ', '\t']).len()
@@ -2270,14 +2277,8 @@ impl Writer<'_> {
 
     fn close(&self, mark: &Mark) -> Cow<'static, str> {
         if mark.ty.name() == self.names.link {
-            let attr = |k: &str| {
-                mark.attrs
-                    .get(k)
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string()
-            };
-            Cow::Owned(format!("]({})", destination(&attr("href"), &attr("title"))))
+            let attr = |k: &str| mark.attrs.get(k).and_then(Value::as_str).unwrap_or("");
+            Cow::Owned(format!("]({})", destination(attr("href"), attr("title"))))
         } else {
             Cow::Borrowed(self.open(mark))
         }
@@ -2699,16 +2700,24 @@ fn escape(
 /// `text` with each pipe the inline writer left bare escaped (in code
 /// spans), so a GFM table cell ends only at its own pipes: pipes already
 /// escaped (after an odd run of backslashes) stay as they are.
-fn escape_cell_pipes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut backslashes = 0;
-    for c in text.chars() {
-        if c == '|' && backslashes % 2 == 0 {
+fn escape_cell_pipes(text: String) -> String {
+    let mut out = String::new();
+    let mut start = 0;
+    for (i, _) in text.match_indices('|') {
+        let backslashes = text[..i].bytes().rev().take_while(|&c| c == b'\\').count();
+        if backslashes % 2 == 0 {
+            if out.is_empty() {
+                out.reserve(text.len() + 1);
+            }
+            out.push_str(&text[start..i]);
             out.push('\\');
+            start = i;
         }
-        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
-        out.push(c);
     }
+    if out.is_empty() {
+        return text;
+    }
+    out.push_str(&text[start..]);
     out
 }
 
@@ -4478,13 +4487,14 @@ mod tests {
         use crate::rich_editor::tables::test_util::schema;
         let schema = schema();
         let f = MarkdownFormat::default();
-        let md = "| a | **b** |\n| --- | --- |\n| c \\| d |  |\n";
+        let md = "| a | **b** |\n| --- | --- |\n| c \\| d |  |\n| `a\\|b\\|c` | e |\n";
         let doc = f.parse(&schema, md).unwrap();
         let table = doc.child(0);
         assert_eq!(table.ty().name(), "table");
         assert_eq!(table.child(0).child(0).ty().name(), "tableHeader");
         assert_eq!(table.child(1).child(0).ty().name(), "tableCell");
         assert_eq!(table.child(1).child(0).text_content(), "c | d");
+        assert_eq!(table.child(2).child(0).text_content(), "a|b|c");
         let out = f.serialize(&doc).unwrap();
         assert_eq!(out, md);
         assert!(f.losses(&doc).is_empty());
