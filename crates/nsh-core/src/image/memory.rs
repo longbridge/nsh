@@ -314,12 +314,22 @@ struct State<K, V> {
     entries: HashMap<K, Entry<V>>,
     /// The entries not in use, by when they were last used.
     unused: BTreeMap<u64, K>,
+    next_generation: u64,
+}
+
+impl<K, V> State<K, V> {
+    fn next_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.next_generation
+    }
 }
 
 struct Entry<V> {
     value: V,
     cost: usize,
     leases: u32,
+    /// Identifies this entry instance so stale leases from removed entries are no-ops.
+    generation: u64,
     /// Drop immediately when its last lease ends rather than retaining in the LRU.
     transient: bool,
     /// When it was last used (its place in `unused` while not in use).
@@ -356,6 +366,7 @@ where
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 unused: BTreeMap::new(),
+                next_generation: 0,
             }),
             on_evict,
             rest: OnceLock::new(),
@@ -390,11 +401,12 @@ where
         let unused = entry.leases == 0;
         entry.leases += 1;
         let stamp = entry.stamp;
+        let generation = entry.generation;
         if unused {
             state.unused.remove(&stamp);
         }
         drop(state);
-        Some((value, self.lease(key.clone())))
+        Some((value, self.lease(key.clone(), generation)))
     }
 
     /// Whether `key` has an entry (not counted as a use).
@@ -420,16 +432,16 @@ where
     fn insert_with(&self, key: K, value: V, cost: usize, transient: bool) -> Lease {
         let budget = &self.inner.budget;
         let stamp = budget.tick();
-        let old = {
+        let (old, generation) = {
             let mut state = self.inner.state();
             let mut old = state.entries.remove(&key);
-            let leases = match &old {
+            let (leases, generation) = match &old {
                 Some(old) if old.leases == 0 => {
                     state.unused.remove(&old.stamp);
-                    0
+                    (0, state.next_generation())
                 }
-                Some(old) => old.leases,
-                None => 0,
+                Some(old) => (old.leases, old.generation),
+                None => (0, state.next_generation()),
             };
             let shown = old.as_mut().map(|old| std::mem::take(&mut old.shown));
             state.entries.insert(
@@ -438,13 +450,14 @@ where
                     value,
                     cost,
                     leases: leases + 1,
+                    generation,
                     transient,
                     stamp,
                     contents: Contents::Kept,
                     shown: shown.unwrap_or_default(),
                 },
             );
-            old
+            (old, generation)
         };
         budget.used.fetch_add(cost, Ordering::Relaxed);
         if let Some(old) = old {
@@ -452,7 +465,7 @@ where
             self.inner.evicted(&key, &old.value);
         }
         budget.enforce();
-        self.lease(key)
+        self.lease(key, generation)
     }
 
     /// Adds `delta` bytes to what `key`'s entry costs (a GPU copy made, or
@@ -499,7 +512,9 @@ where
         let mut dropped = Vec::new();
         {
             let mut state = self.inner.state();
-            let State { entries, unused } = &mut *state;
+            let State {
+                entries, unused, ..
+            } = &mut *state;
             let stale: Vec<K> = entries
                 .iter_mut()
                 .filter_map(|(k, entry)| {
@@ -553,10 +568,11 @@ where
         self.inner.state().entries.values().map(|e| e.cost).sum()
     }
 
-    fn lease(&self, key: K) -> Lease {
+    fn lease(&self, key: K, generation: u64) -> Lease {
         Lease(Some(Box::new(Held {
             inner: self.inner.clone(),
             key,
+            generation,
         })))
     }
 }
@@ -587,12 +603,15 @@ impl<K, V> Inner<K, V> {
 
 impl<K: Hash + Eq + Clone + Send, V: Send> Inner<K, V> {
     /// A lease of `key`'s entry ended.
-    fn release(&self, key: &K) {
+    fn release(&self, key: &K, generation: u64) {
         let dropped = {
             let mut state = self.state();
             let Some(entry) = state.entries.get_mut(key) else {
                 return;
             };
+            if entry.generation != generation {
+                return;
+            }
             entry.leases -= 1;
             if entry.leases > 0 {
                 return;
@@ -646,7 +665,9 @@ impl<K: Hash + Eq + Clone + Send, V: Send> Evict for Inner<K, V> {
         let mut last = 0;
         loop {
             let mut state = self.state();
-            let State { entries, unused } = &mut *state;
+            let State {
+                entries, unused, ..
+            } = &mut *state;
             let Some((stamp, key)) = unused.range(last + 1..).next() else {
                 return;
             };
@@ -734,6 +755,7 @@ trait Release: Send + Sync {
 struct Held<K, V> {
     inner: Arc<Inner<K, V>>,
     key: K,
+    generation: u64,
 }
 
 impl<K, V> Release for Held<K, V>
@@ -742,7 +764,7 @@ where
     V: Send + 'static,
 {
     fn release(self: Box<Self>) {
-        self.inner.release(&self.key);
+        self.inner.release(&self.key, self.generation);
     }
 
     fn shown_in(&self, window: isize) {
@@ -750,6 +772,9 @@ where
         let Some(entry) = state.entries.get_mut(&self.key) else {
             return;
         };
+        if entry.generation != self.generation {
+            return;
+        }
         if entry.shown.contains(&window) {
             return;
         }
@@ -762,13 +787,16 @@ where
 
     fn again(&self) -> Box<dyn Release> {
         let mut state = self.inner.state();
-        if let Some(entry) = state.entries.get_mut(&self.key) {
+        if let Some(entry) = state.entries.get_mut(&self.key)
+            && entry.generation == self.generation
+        {
             entry.leases += 1;
         }
         drop(state);
         Box::new(Held {
             inner: self.inner.clone(),
             key: self.key.clone(),
+            generation: self.generation,
         })
     }
 }
@@ -1120,5 +1148,146 @@ mod tests {
         assert_eq!(budget.used(), 16 * MB);
         assert_eq!(budget.evicted.load(Ordering::Relaxed), 0);
         drop(pinned);
+    }
+
+    #[test]
+    fn stale_lease_after_remove_does_not_release_or_underflow_reinserted_entry() {
+        let budget = Budget::new(MB);
+        let cache = MemoryCache::new(&budget);
+
+        // Transient entry: dropping a stale lease must not evict the reinserted
+        // entry, and dropping the live lease must not underflow.
+        let stale = cache.insert_transient("transient", 1, MB);
+        cache.remove(&"transient");
+        let live = cache.insert_transient("transient", 2, MB);
+        drop(stale);
+        assert!(cache.contains(&"transient"));
+        assert_eq!(budget.used(), MB);
+        assert_eq!(cache.get(&"transient").map(|(v, _)| v), Some(2));
+        assert!(cache.contains(&"transient"));
+        drop(live);
+        assert!(!cache.contains(&"transient"));
+        assert_eq!(budget.used(), 0);
+
+        // Oversized entry: dropping a stale lease must not drop the live entry
+        // early or cause underflow when the live lease drops.
+        let stale = cache.insert("huge", 1, 2 * MB);
+        cache.remove(&"huge");
+        let live = cache.insert("huge", 2, 2 * MB);
+        drop(stale);
+        assert!(cache.contains(&"huge"));
+        assert_eq!(budget.used(), 2 * MB);
+        drop(live);
+        assert!(!cache.contains(&"huge"));
+        assert_eq!(budget.used(), 0);
+
+        // Normal cached entry: stale drop must not move the live entry into
+        // `unused` (where budget pressure would evict it) or cause underflow.
+        let stale = cache.insert("cached", 1, MB);
+        cache.remove(&"cached");
+        let live = cache.insert("cached", 2, MB);
+        drop(stale);
+        drop(cache.insert("pressure", 3, MB));
+        assert!(cache.contains(&"cached"));
+        assert!(!cache.contains(&"pressure"));
+        drop(live);
+        assert!(cache.contains(&"cached"));
+        assert_eq!(budget.used(), MB);
+        budget.clear();
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn stale_lease_clone_does_not_bump_or_release_reinserted_entry() {
+        let budget = Budget::new(2 * MB);
+        let cache = MemoryCache::new(&budget);
+
+        // Cloning a stale lease must not bump the live entry's lease count.
+        let stale = cache.insert_transient("live", 1, MB);
+        cache.remove(&"live");
+        let live = cache.insert_transient("live", 2, MB);
+        let stale_clone = stale.clone();
+        drop(live);
+        assert!(!cache.contains(&"live"));
+        assert_eq!(budget.used(), 0);
+        drop((stale, stale_clone));
+        assert_eq!(budget.used(), 0);
+
+        // Cloning a stale lease while the reinserted entry is unleased must
+        // leave the entry unleased and must not desync `unused` or underflow.
+        let stale = cache.insert("unused", 1, MB);
+        cache.remove(&"unused");
+        drop(cache.insert("unused", 2, MB));
+        let stale_clone = stale.clone();
+        let stale_clone2 = stale_clone.clone();
+        drop((stale, stale_clone, stale_clone2));
+        assert!(cache.contains(&"unused"));
+        budget.clear();
+        assert!(!cache.contains(&"unused"));
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn stale_lease_shown_in_does_not_mark_reinserted_entry() {
+        use std::sync::atomic::AtomicU8;
+
+        const KEPT: u8 = 0;
+        const RESTING: u8 = 1;
+        type Value = Arc<AtomicU8>;
+
+        let budget = Budget::new(4 * MB);
+        let cache = MemoryCache::<_, Value>::new(&budget);
+        cache.rest_with(
+            |v| {
+                v.store(RESTING, Ordering::Relaxed);
+                true
+            },
+            |v| v.swap(KEPT, Ordering::Relaxed) == RESTING,
+        );
+
+        let stale = cache.insert("a", Value::default(), MB);
+        cache.remove(&"a");
+        let fresh = Value::default();
+        let live = cache.insert("a", fresh.clone(), MB);
+
+        // Stale `shown_in` must not record a closed window on the new entry.
+        stale.shown_in(1);
+        drop(live);
+        budget.window_closed(1);
+        budget.rest();
+        assert_eq!(fresh.load(Ordering::Relaxed), KEPT);
+
+        // Stale `shown_in` must not record an open window that prevents resting.
+        let (_, live2) = cache.get(&"a").unwrap();
+        live2.shown_in(2);
+        stale.shown_in(3);
+        drop(live2);
+        budget.window_closed(2);
+        budget.rest();
+        assert_eq!(fresh.load(Ordering::Relaxed), RESTING);
+
+        drop(stale);
+    }
+
+    #[test]
+    fn replacing_a_leased_entry_inherits_generation_for_existing_leases() {
+        let budget = Budget::new(2 * MB);
+        let cache = MemoryCache::new(&budget);
+
+        let first = cache.insert_transient("a", 1, MB);
+        let second = cache.insert_transient("a", 2, 2 * MB);
+        assert_eq!(budget.used(), 2 * MB);
+
+        drop(second);
+        assert!(cache.contains(&"a"));
+        assert_eq!(budget.used(), 2 * MB);
+
+        let carried = first.clone();
+        drop(first);
+        assert!(cache.contains(&"a"));
+
+        drop(carried);
+        assert!(!cache.contains(&"a"));
+        assert_eq!(budget.used(), 0);
     }
 }
