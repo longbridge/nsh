@@ -1646,6 +1646,83 @@ fn children_stay_in_a_row_that_stays() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct RowsProps {
+    items: crate::element::Items,
+}
+
+/// A list whose rows are in a component, or in a view while the pages are odd.
+#[component]
+fn RowsInTurn(props: RowsProps) -> impl IntoElement {
+    let pages = signal(0u32);
+    PAGES.with(|s| s.set(Some(pages)));
+    view().flex_1().child(dynamic(move || {
+        let odd = pages.get() % 2 == 1;
+        vec![view().flex_1().list(
+            props.items,
+            |list| list,
+            move |row, _| {
+                if odd {
+                    view().test_id("own").child(row).into_element()
+                } else {
+                    shell().child(row).into_element()
+                }
+            },
+        )]
+    }))
+}
+
+/// What JS made for a row stays in it as the row is made again around it.
+#[test]
+fn a_list_row_made_again_keeps_what_it_holds() {
+    let mut c = mount_js::<EachPager>(&[]);
+    let mut registry = Registry::new();
+    registry.register::<RowsInTurn>();
+    c.set_components(registry);
+    let set = |id, prop| Op::SetProp { id, prop };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let name = std::any::type_name::<RowsInTurn>();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 30,
+                tag: Tag::View,
+            },
+            set(30, crate::Prop::Component(name.into())),
+            Op::Create {
+                id: 32,
+                tag: Tag::List,
+            },
+            set(32, crate::Prop::ComponentSlot("items".into())),
+            insert(30, 32),
+            insert(ROOT_ID, 30),
+            Op::Create {
+                id: 40,
+                tag: Tag::View,
+            },
+            set(40, crate::Prop::Slot(crate::CellSlot::Item(0))),
+            Op::Create {
+                id: 42,
+                tag: Tag::View,
+            },
+            set(42, crate::Prop::TestId(Some("kid-42".into()))),
+            insert(40, 42),
+            insert(32, 40),
+        ],
+    );
+    let _ = c.commit();
+    assert_eq!(within(&c, 32), ["row", "kid-42"]);
+    for (pages, row) in [(1, "own"), (2, "row"), (3, "own"), (5, "own")] {
+        write(&mut c, || set_pages(pages));
+        assert_eq!(within(&c, 32), [row, "kid-42"], "{pages} pages");
+    }
+}
+
 /// Children JS makes while they show.
 #[derive(Clone, PartialEq, Props)]
 struct LazyGroupProps {
