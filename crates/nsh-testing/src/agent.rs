@@ -1459,20 +1459,6 @@ fn pick_value(pick: Pick) -> serde_json::Value {
     }
 }
 
-fn pick_of(value: &serde_json::Value) -> Result<Pick, String> {
-    if let Some(id) = value.get("one").and_then(serde_json::Value::as_u64) {
-        return Ok(Pick::One(id as NodeId));
-    }
-    if let Some(n) = value.get("many").and_then(serde_json::Value::as_u64) {
-        return Ok(Pick::Many(n as usize));
-    }
-    match value.as_str() {
-        Some("none") => Ok(Pick::None),
-        Some("disabled") => Ok(Pick::Disabled),
-        _ => Err(format!("the host answered oddly: {value}")),
-    }
-}
-
 /// What `model` answers of a host's part of `step` (a query
 /// [`TestStep`], or a [`TestStep::Scene`] question about the model):
 /// `None` for what only the platform's views answer (where a view is, how
@@ -1656,7 +1642,7 @@ impl Scene for RemoteScene {
             selector: selector.into(),
             target,
         })?;
-        pick_of(&value)
+        crate::screen::from_protocol_pick(&value)
     }
     fn scroll_ancestors(&self, id: NodeId) -> Result<Vec<(NodeId, bool)>, String> {
         self.query(SceneQuery::ScrollAncestors { id })

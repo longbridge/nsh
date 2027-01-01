@@ -11,11 +11,13 @@ use nsh_core::{
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
-use nsh_dev::protocol::{ClockChange, TestClipboardItem, TestMouseButton, TestStep, ViewStyle};
+use nsh_dev::protocol::{
+    ClockChange, PickTarget, SceneQuery, TestClipboardItem, TestMouseButton, TestStep, ViewStyle,
+};
 use serde_json::Value;
 
 use crate::{
-    DragOptions,
+    DragOptions, Pick,
     failure::{TIMED_OUT, code_of, never_happened, waited_for},
     headless::{DialogAnswer, Headless},
     module::{LocaleSettingsOptions, NetworkStateOptions},
@@ -44,6 +46,8 @@ pub(crate) trait Driver: Send {
     fn submit(&mut self, selector: &str) -> Result<(), String>;
     fn clear(&mut self, selector: &str) -> Result<(), String>;
     fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), String>;
+    /// Where the pointer lands on a drag, in the root's points.
+    fn drag_center(&mut self, selector: &str) -> Result<Point<Points>, String>;
     fn drag(
         &mut self,
         selector: &str,
@@ -345,6 +349,13 @@ impl Driver for Headless {
     }
     fn scroll(&mut self, selector: &str, distance: Points) -> Result<(), String> {
         Headless::scroll(self, selector, distance)
+    }
+    fn drag_center(&mut self, selector: &str) -> Result<Point<Points>, String> {
+        self.catch_up();
+        let screen = self.screen();
+        screen
+            .drawn_center(screen.id(selector)?)
+            .ok_or_else(|| format!("`{selector}` is not on screen"))
     }
     fn drag(
         &mut self,
@@ -938,6 +949,37 @@ impl Driver for Remote {
             selector: selector.into(),
             distance: distance.0,
         })
+    }
+    fn drag_center(&mut self, selector: &str) -> Result<Point<Points>, String> {
+        // The host starts the drag at the center of the native view's bounds.
+        let pick = self.take(TestStep::Scene {
+            query: SceneQuery::Pick {
+                selector: selector.into(),
+                target: PickTarget::View,
+            },
+        })?;
+        let id = match crate::screen::from_protocol_pick(&pick)? {
+            Pick::One(id) => id,
+            Pick::Many(n) => return Err(format!("`{selector}` matches {n} views")),
+            Pick::None | Pick::Disabled => return Err(crate::failure::not_found("view", selector)),
+        };
+        let bounds: Option<[f32; 4]> = self.query(TestStep::Scene {
+            query: SceneQuery::Bounds { id },
+        })?;
+        let [x, y, width, height] = match bounds {
+            Some(bounds) => bounds,
+            // Content drawn without a native view of its own still has a layout box.
+            None => {
+                let l = self
+                    .layout(selector)?
+                    .ok_or_else(|| crate::failure::not_found("view", selector))?;
+                [l.x, l.y, l.width, l.height]
+            }
+        };
+        Ok(Point::new(
+            Points(x + width / 2.0),
+            Points(y + height / 2.0),
+        ))
     }
     fn drag(
         &mut self,

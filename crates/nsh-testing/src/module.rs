@@ -1384,14 +1384,8 @@ impl DragTo {
             Self::By(by) => return Ok(nsh_core::geometry::point(by.x, by.y)),
             Self::Onto(target) => target,
         };
-        let mut middle = |selector: &str| -> Result<(f32, f32), String> {
-            let l = app
-                .layout(selector)?
-                .ok_or_else(|| format!("no view matches `{selector}`"))?;
-            Ok((l.x + l.width / 2.0, l.y + l.height / 2.0))
-        };
-        let (a, b) = (middle(from)?, middle(&target)?);
-        Ok(nsh_core::geometry::point(px(b.0 - a.0), px(b.1 - a.1)))
+        let start = app.drag_center(from)?;
+        Ok(app.drag_center(&target)? - start)
     }
 }
 
@@ -2887,14 +2881,14 @@ impl App {
         step(&this, move |app| app.wheel(&selector, delta)).await
     }
 
-    /// Drags what `selector` names: a finger lands on its middle, rests for
+    /// Drags what `selector` names: a finger lands on its drawn middle, rests for
     /// `options.hold` milliseconds (100 by default), moves by `by` points,
     /// 10 per display frame, and lifts. On a desktop or the web it is the
     /// mouse, its button down. A pan moves with it (`onPanStart`, `onPanEnd`),
     /// the views listening to touches hear them (`pointerType` `"touch"`,
     /// or `"mouse"`), a scroll view scrolls with a finger (pulled past its
     /// top, it refreshes) but not with the mouse, and the press is cancelled.
-    /// `by` may be a selector instead: the drag ends on the middle of what
+    /// `by` may be a selector instead: the drag ends on the drawn middle of what
     /// it names (a drop on a destination).
     pub async fn drag(
         this: Instance<Self>,
