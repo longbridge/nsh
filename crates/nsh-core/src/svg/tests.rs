@@ -4258,6 +4258,17 @@ fn svg_context_paints_beside_many_patterns_are_not_counted_exactly() {
             "<path style='marker:url(#m);fill:url(#p)' d='M1 1h9'/>".to_owned(),
         ),
         ("", group("class='h'", "<path class='l' d='M1 1h9'/>")),
+        // Which of them is the class is not looked at.
+        (
+            "",
+            "<path class='h' x:class='y' marker-end='url(#m)' d='M1 1h9' xmlns:x='x'/>".to_owned(),
+        ),
+        // A rule looks at what is around an element where it is written.
+        (
+            ".k path{marker-end:url(#m)}",
+            "<defs class='k'><g id='g'><path fill='url(#p)' d='M1 1h9'/></g></defs><use href='#g'/>"
+                .to_owned(),
+        ),
         ("", group("class='l'", "<path fill='url(#p)' d='M1 1h9'/>")),
         ("", group("fill='url(#p)'", "<path class='l' d='M1 1h9'/>")),
         (
