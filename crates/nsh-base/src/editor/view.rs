@@ -713,10 +713,11 @@ fn visible_rows(ed: Ed) -> Memo<Vec<(usize, usize)>> {
             |row: usize| usize::from(placing.get(row - rows.start).copied().unwrap_or(false));
         let mut last = last.borrow_mut();
         let mut free: [Vec<(usize, usize)>; 2] = Default::default();
-        let mut kept = std::collections::HashMap::with_capacity(last.len());
+        // The slot of each of `rows` that had one.
+        let mut kept = vec![None; rows.len()];
         for &(slot, row) in last.iter() {
             if rows.contains(&row) && slot % 2 == places(row) {
-                kept.insert(row, slot);
+                kept[row - rows.start] = Some(slot);
             } else {
                 free[slot % 2].push((slot, row));
             }
@@ -729,7 +730,7 @@ fn visible_rows(ed: Ed) -> Memo<Vec<(usize, usize)>> {
         let mut slots: Vec<(usize, usize)> = rows
             .clone()
             .map(|row| {
-                let slot = kept.get(&row).copied().unwrap_or_else(|| {
+                let slot = kept[row - rows.start].unwrap_or_else(|| {
                     let places = places(row);
                     free[places].pop().map_or_else(
                         || {
@@ -1672,12 +1673,14 @@ fn placeholder(ed: Ed) -> impl IntoElement {
     })
 }
 
-/// The carets in view, blinking while the editor has the focus.
+/// The carets in view, blinking while the editor has the focus. A caret that
+/// moves keeps its view: one moves with every key, and again once the
+/// platform has laid out its row ([`Ed::place_row`]).
 fn carets(ed: Ed) -> impl IntoElement {
     let props = ed.props;
     let blink = ed.blink;
     let focused = ed.focused;
-    dynamic(move || {
+    let points = move || {
         ed.text_rev.get();
         ed.sel_rev.get();
         ed.placed_rev.get();
@@ -1688,21 +1691,24 @@ fn carets(ed: Ed) -> impl IntoElement {
             return Vec::new();
         }
         let rows = ed.visible_rows();
-        let (points, composing) = {
-            let st = ed.st.borrow();
-            (st.caret_points(rows), st.composition.is_some())
-        };
-        if composing {
+        let st = ed.st.borrow();
+        if st.composition.is_some() {
             return Vec::new();
         }
-        points
-            .into_iter()
-            .map(|(p, height)| {
-                part(
-                    rect(Bounds::new(
-                        Point::new(p.x - px(CARET_WIDTH / 2.0), p.y),
-                        Size::new(px(CARET_WIDTH), height),
-                    ))
+        st.caret_points(rows).into_iter().enumerate().collect()
+    };
+    each(
+        points,
+        |caret: &(usize, (Point<Points>, Points))| caret.0,
+        move |caret, _| {
+            part(
+                view()
+                    .absolute()
+                    .left(move || Length::from(caret.get().1.0.x - px(CARET_WIDTH / 2.0)))
+                    .top(move || Length::from(caret.get().1.0.y))
+                    .w(px(CARET_WIDTH))
+                    .h(move || Length::from(caret.get().1.1))
+                    .pointer_events(PointerEvents::None)
                     .bg(move || theme().foreground)
                     .opacity(move || {
                         if focused.get() && blink.get() {
@@ -1711,12 +1717,11 @@ fn carets(ed: Ed) -> impl IntoElement {
                             0.0
                         }
                     }),
-                    props,
-                    EditorPart::Caret,
-                )
-            })
-            .collect::<Vec<_>>()
-    })
+                props,
+                EditorPart::Caret,
+            )
+        },
+    )
 }
 
 /// The native input that takes typed text and input methods, kept at the

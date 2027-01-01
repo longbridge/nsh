@@ -111,8 +111,8 @@ pub(crate) struct Row {
 /// row of a long text takes tens of milliseconds.
 const EAGER_ROWS: usize = 20_000;
 
-/// The most text, in bytes, read at once to learn whether the rows in view
-/// are ASCII ([`DisplayMap::places`]).
+/// The most text, in bytes, read at once to learn which rows in view ask the
+/// platform where their text is ([`DisplayMap::places`]).
 const MAX_SCAN: usize = 1 << 16;
 
 /// How many characters of a row are laid out and drawn (Monaco's
@@ -142,6 +142,9 @@ struct LongRow {
     starts: Vec<(usize, f32)>,
 }
 
+/// An answer of [`DisplayMap::places`], and the rows it is of.
+type Places = (Range<usize>, Rc<[bool]>);
+
 /// A row in view as the platform laid it out (`Text::on_text_layout`): its
 /// text engine knows where each character it draws is, which the widths of
 /// characters measured one by one cannot tell where the font spaces a
@@ -151,6 +154,8 @@ struct PlacedRow {
     slot: usize,
     row: usize,
     geometry: TextGeometry,
+    /// The text the layout is of, once asked.
+    drawn: OnceCell<String>,
     /// The row's text as drawn, once the layout was compared with it; the
     /// inner `None` when the layout is of another text. Empty until asked,
     /// and again when the rows change.
@@ -205,6 +210,9 @@ pub(crate) struct DisplayMap {
     long_row: RefCell<LongRow>,
     /// The rows in view the platform has laid out ([`Self::place_row`]).
     placed: RefCell<Vec<PlacedRow>>,
+    /// The last answer of [`Self::places`] and the rows it is of, until the
+    /// rows change.
+    places: RefCell<Option<Places>>,
     /// A line's text while it is wrapped, reused.
     scratch: String,
     /// A setting changed since the last rebuild: an edit lays everything
@@ -248,6 +256,7 @@ impl DisplayMap {
             rope: Rope::new(),
             long_row: RefCell::default(),
             placed: RefCell::default(),
+            places: RefCell::default(),
             scratch: String::new(),
             dirty: false,
             cells: false,
@@ -258,6 +267,7 @@ impl DisplayMap {
     /// terminal reports a press at its Cell's center.
     pub(crate) fn set_cells(&mut self, cells: bool) {
         self.cells = cells;
+        *self.places.get_mut() = None;
     }
 
     /// Whether presses land on whole Cells (a terminal's text).
@@ -1559,6 +1569,7 @@ impl DisplayMap {
             slot,
             row,
             geometry,
+            drawn: OnceCell::new(),
             text: OnceCell::new(),
         });
     }
@@ -1566,6 +1577,7 @@ impl DisplayMap {
     /// The rows or their text changed: each layout has to be compared with
     /// its row's text again.
     fn recheck_placed(&mut self) {
+        *self.places.get_mut() = None;
         for placed in self.placed.get_mut() {
             placed.text.take();
         }
@@ -1574,30 +1586,48 @@ impl DisplayMap {
     /// Which of the display rows `rows` ask the platform where their text
     /// is ([`Self::place_row`]), from the first on; empty when none does. A
     /// row of ASCII and ideographs alone does not: its characters are where
-    /// their widths put them.
-    pub(crate) fn places(&self, rows: Range<usize>) -> Vec<bool> {
+    /// their widths put them. Kept until the rows change: a scroll asks with
+    /// every step.
+    pub(crate) fn places(&self, rows: Range<usize>) -> Rc<[bool]> {
+        let mut kept = self.places.borrow_mut();
+        match &*kept {
+            Some((of, places)) if *of == rows => places.clone(),
+            _ => {
+                let places: Rc<[bool]> = self.find_places(rows.clone()).into();
+                *kept = Some((rows, places.clone()));
+                places
+            }
+        }
+    }
+
+    fn find_places(&self, rows: Range<usize>) -> Vec<bool> {
         let Some(shown) = self.rows.get(rows.start..rows.end.min(self.rows.len())) else {
             return Vec::new();
         };
         let (Some(first), Some(last)) = (shown.first(), shown.last()) else {
             return Vec::new();
         };
+        if self.cells {
+            return Vec::new();
+        }
+        let drawn = |row: &Row| drawn_range(&self.fonts, &self.rope, &row.range);
         // The rows' text in one go: most are code. Folded lines are between
         // the rows, and may be many.
         let all = first.range.start..last.range.end;
-        let ascii = || {
-            let mut chunks = self.rope.byte_slice(all.clone()).chunks();
-            chunks.all(|chunk| chunk.is_ascii())
-        };
-        if self.cells || (all.len() <= MAX_SCAN && ascii()) {
+        if all.len() > MAX_SCAN {
+            let places = |row: &Row| {
+                let text = self.rope.byte_slice(drawn(row));
+                text.chunks().any(has_spaced)
+            };
+            return shown.iter().map(places).collect();
+        }
+        let text = slice_text(&self.rope, all.clone());
+        if text.is_ascii() {
             return Vec::new();
         }
         let places = |row: &Row| {
-            let text = self
-                .rope
-                .byte_slice(drawn_range(&self.fonts, &self.rope, &row.range));
-            text.chunks()
-                .any(|chunk| !chunk.is_ascii() && chunk.chars().any(is_spaced))
+            let row = drawn(row);
+            has_spaced(&text[row.start - all.start..row.end - all.start])
         };
         shown.iter().map(places).collect()
     }
@@ -1616,12 +1646,14 @@ impl DisplayMap {
         let placed = placed.iter().find(|p| p.row == index)?;
         let text = placed.text.get_or_init(|| {
             let text = self.row_text_of(rope, index);
-            let lines = placed.geometry.lines();
-            let drawn = lines.first()?;
+            let drawn = placed.drawn.get_or_init(|| {
+                let first = placed.geometry.lines().into_iter().next();
+                first.map(|line| line.text).unwrap_or_default()
+            });
             // A fold's placeholder, the mark of a cut row and what an input
             // method composes at the end follow the row's own text.
             let same = text.labels.is_empty()
-                && drawn.text.starts_with(&text.text)
+                && drawn.starts_with(text.text.as_str())
                 && !text.text.chars().any(is_rtl);
             same.then_some(text)
         });
@@ -1800,6 +1832,25 @@ fn is_spaced(c: char) -> bool {
     !(c.is_ascii()
         || matches!(c, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}'
             | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{3134f}'))
+}
+
+/// Whether any character of `text` [`is_spaced`]: every row in view is asked
+/// with every edit.
+fn has_spaced(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        at += match byte {
+            0..0x80 => 1,
+            // U+5000 to U+9FFF, ideographs all of them.
+            0xe5..=0xe9 => 3,
+            _ => match text[at..].chars().next() {
+                Some(c) if !is_spaced(c) => c.len_utf8(),
+                _ => return true,
+            },
+        };
+    }
+    false
 }
 
 /// Whether `c` is of a right-to-left script.
@@ -3602,6 +3653,26 @@ mod tests {
         let layout = map.layout(&buffer);
         assert_eq!(layout.locate(12), (2, Points::ZERO));
         assert_eq!(layout.offset_at(1, px(15.0)), 8);
+    }
+
+    #[test]
+    fn rows_with_spaced_characters_ask_the_platform() {
+        for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            assert_eq!(has_spaced(&format!("a中{c}")), is_spaced(c), "{c:?}");
+        }
+        let mut buffer = Buffer::new("let x = 1;\n中文\nかな\n中，文\ncafé");
+        let mut map = map(&buffer, None, vec![]);
+        assert_eq!(*map.places(0..5), [false, false, false, true, true]);
+        assert_eq!(*map.places(1..3), [false, false]);
+        assert!(map.places(0..1).is_empty(), "ASCII alone");
+        // An edit is seen at once, and so is its undo.
+        edit(&mut buffer, &mut map, 11..11, "“");
+        assert_eq!(*map.places(1..3), [true, false]);
+        edit(&mut buffer, &mut map, 11..14, "");
+        assert_eq!(*map.places(1..3), [false, false]);
+        // A terminal's text is in Cells.
+        map.set_cells(true);
+        assert!(map.places(1..3).is_empty());
     }
 
     #[test]

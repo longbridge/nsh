@@ -2195,6 +2195,9 @@ impl Ed {
     pub(crate) fn place_row(&self, slot: usize, row: usize, geometry: TextGeometry) {
         let st = self.st.borrow();
         st.display.place_row(slot, row, geometry);
+        if self.placing.get() {
+            return;
+        }
         // Most rows that come into view have nothing at their characters.
         let range = &st.display.row(row).range;
         let used = st.search.is_some()
@@ -2208,9 +2211,10 @@ impl Ed {
             || untracked(|| {
                 self.props.show_whitespaces.get() || self.definition.link.with(Option::is_some)
             });
-        if !used || self.placing.replace(true) {
+        if !used {
             return;
         }
+        self.placing.set(true);
         // The editor's: the row may go before it runs.
         let ed = self.clone();
         self.owner.run(|| {
@@ -2520,8 +2524,33 @@ fn font_scaling() -> FontScaling {
 /// The width of a string in `font`, by the platform's text engine.
 fn measurer(font: &Font) -> Rc<dyn Fn(&str) -> Points> {
     let css = font.css();
-    Rc::new(move |text: &str| text_width(&css, text))
+    let ideograph = Cell::new(None);
+    Rc::new(move |text: &str| {
+        if text.is_empty() || !text.chars().all(is_wide_mark) {
+            return text_width(&css, text);
+        }
+        // Copies of a mark side by side are drawn closer than one in a text,
+        // and a row measured narrower than it draws is cut off at its end: a
+        // mark is measured between ideographs. The pairs are shorter than
+        // copies of it alone would be, which pays for the ideograph.
+        const PAIRS: usize = COPIES * 3 / 8;
+        let pairs = text_width(&css, &format!("{IDEOGRAPH}{text}").repeat(PAIRS));
+        // A decoration's font keeps its measurer when the language changes.
+        let language = untracked(nsh_core::element::shaping_locale);
+        let width = match ideograph.get() {
+            Some((of, width)) if of == language => width,
+            _ => {
+                let width = text_width(&css, IDEOGRAPH);
+                ideograph.set(Some((language, width)));
+                width
+            }
+        };
+        pairs / PAIRS as f32 - width
+    })
 }
+
+/// What a full-width mark is measured beside.
+const IDEOGRAPH: &str = "中";
 
 /// How many copies of a short text are measured at once.
 const COPIES: usize = 64;
@@ -2539,14 +2568,6 @@ pub(crate) fn text_width(css: &str, text: &str) -> Points {
     let measure = |text: &str| untracked(|| nsh_core::element::measure_text_in_locale(css, text));
     if text.is_empty() || text.len() > 8 {
         return measure(text);
-    }
-    // Copies of a mark side by side are drawn closer than one in a text, and
-    // a row measured narrower than it draws is cut off at its end: a mark is
-    // measured between ideographs.
-    if text.chars().all(is_wide_mark) {
-        const HAN: &str = "中";
-        let apart = measure(&format!("{HAN}{text}").repeat(COPIES));
-        return (apart - measure(&HAN.repeat(COPIES))) / COPIES as f32;
     }
     measure(&text.repeat(COPIES)) / COPIES as f32
 }

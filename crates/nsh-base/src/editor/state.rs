@@ -1868,8 +1868,16 @@ impl State {
             return GutterRow::default();
         }
         let line = info.line;
-        let start = self.buffer.line_start(line);
-        let end = self.buffer.line_end(line);
+        // The rows know where the lines start: every row in view asks this
+        // with every edit, and the text would look each one up.
+        let start = info.range.start;
+        let next = self.display.line_row(line + 1);
+        let end = match next < self.display.row_count() {
+            true if self.display.row(next).line == line + 1 => {
+                self.display.row(next).range.start - 1
+            }
+            _ => self.buffer.line_end(line),
+        };
         let active = self
             .selections
             .all()
@@ -2225,7 +2233,7 @@ impl State {
                 columns.push(None);
                 continue;
             }
-            columns.push(Some(self.indent_columns(info.line)));
+            columns.push(Some(self.indent_columns(info.range.start)));
         }
         // Blank lines take the indentation around them.
         for i in 0..columns.len() {
@@ -2290,11 +2298,12 @@ impl State {
         out
     }
 
-    /// The columns of `line`'s indentation, `usize::MAX` for a blank line.
-    fn indent_columns(&self, line: usize) -> usize {
+    /// The columns of the indentation of the line that starts at `start`,
+    /// `usize::MAX` for a blank line.
+    fn indent_columns(&self, start: usize) -> usize {
         let tab = self.options.tab_size.max(1) as usize;
         let mut columns = 0;
-        for ch in self.buffer.chars_at(self.buffer.line_start(line)) {
+        for ch in self.buffer.chars_at(start) {
             match ch {
                 ' ' => columns += 1,
                 '\t' => columns = (columns / tab + 1) * tab,
@@ -4474,6 +4483,28 @@ mod tests {
             let _ = st.gutter_row(row);
         }
         assert!(st.fold_candidates.is_none());
+    }
+
+    #[test]
+    fn the_active_line_is_the_one_the_caret_is_on() {
+        for folded in [false, true] {
+            let mut st = state(TEXT);
+            if folded {
+                assert!(st.set_fold(1, Some(true)));
+            }
+            for at in 0..=TEXT.len() {
+                st.selections = Selections::single(Selection::caret(at));
+                let line = st.buffer.line_of(st.primary_head());
+                let active: Vec<usize> = (0..st.display.row_count())
+                    .map(|row| st.gutter_row(row))
+                    .filter(|row| row.active)
+                    .filter_map(|row| row.number)
+                    .collect();
+                // A hidden line has no row.
+                let shown = (!st.display.is_hidden(line)).then_some(line + 1);
+                assert_eq!(active, Vec::from_iter(shown), "at {at}, folded {folded}");
+            }
+        }
     }
 
     type LineTokens = (usize, Vec<(Range<usize>, crate::editor::EditorToken)>);
