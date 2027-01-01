@@ -2544,6 +2544,34 @@ pub(crate) fn file_drop_target(
     }
 }
 
+/// The nearest view that takes dropped text ([`EventKind::TextDrop`]), as
+/// [`file_drop_target`] finds one for files. A text input or a web
+/// page before it takes none.
+pub(crate) fn text_drop_target(
+    surface: &Surface,
+    window: NodeId,
+    x: f32,
+    y: f32,
+) -> Option<NshView> {
+    if crate::system::dialog_shown_in(surface, window) {
+        return None;
+    }
+    let mut view = pick(&root_view(surface, window)?, x, y, false)?.view;
+    loop {
+        if view.state().events.contains(EventKind::TextDrop) {
+            return Some(view);
+        }
+        if matches!(
+            view.kind(),
+            ViewKind::Modal | ViewKind::Input | ViewKind::WebView
+        ) || view.id() == ROOT_ID
+        {
+            return None;
+        }
+        view = view.parent_view()?;
+    }
+}
+
 /// Whether a press at `(x, y)` (root coordinates) lands on a view in
 /// `root` that takes it, the root aside, as if it were `box-none`: where a
 /// window whose `pointerEvents` is `"box-none"` takes the pointer.

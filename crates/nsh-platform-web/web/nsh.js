@@ -18314,12 +18314,19 @@ class Player {
    * alone. Moving between a receiver's children enters and leaves nothing.
    */
   installFileDrop(root) {
-    const hasType = (e, type) => [...(e.dataTransfer?.types ?? [])].includes(type);
-    const hasFiles = (e) => hasType(e, "Files");
-    const canDrop = (e) => hasFiles(e) || hasType(e, "text/uri-list");
+    // What a drag holds: `drops` files or links, and text beside no files.
+    const held = (e) => {
+      const types = e.dataTransfer?.types ?? [];
+      const files = types.includes("Files");
+      const text = !files && (types.includes("text/plain") || types.includes("text/html"));
+      return { files, drops: files || types.includes("text/uri-list"), text };
+    };
     const receiver = (target) => {
-      for (let el = target; el && el !== root.parentNode; el = el.parentNode) {
-        if (el._events && FILE_DROP_EVENTS.some((n) => el._events.has(n))) return el;
+      const end = root.parentNode;
+      for (let el = target; el && el !== end; el = el.parentNode) {
+        if (!el._events || !FILE_DROP_EVENTS.some((n) => el._events.has(n))) continue;
+        // One that takes only text hears where the text is by these too.
+        if (!el._events.has("onTextDrop") || el._events.has("onFileDrop")) return el;
       }
       return null;
     };
@@ -18337,8 +18344,10 @@ class Player {
       if (old?._events.has("onFileDragLeave")) this.event(old._id, "onFileDragLeave");
     };
     const track = (e) => {
-      if (!canDrop(e)) return;
-      const el = receiver(e.target);
+      const { drops, text } = held(e);
+      const el = drops ? receiver(e.target) : null;
+      if (text || texting) trackText(e, text && !el?._events.has("onFileDrop"));
+      if (!drops) return;
       clearTimeout(leaveTimer);
       leaveTimer = 0;
       if (el !== current) {
@@ -18363,18 +18372,77 @@ class Player {
         }
       }
     };
+    // Text dragged in from another app or page (a Rust component's
+    // `onTextDrop`, such as `RichEditor`'s): the browser says only that a
+    // drag holds text until the drop. A drag of files is none, and a link
+    // goes to a view around it that takes links. A field keeps the drags of
+    // text that reach it.
+    const textReceiver = (target) => {
+      const end = root.parentNode;
+      for (let el = target; el && el !== end; el = el.parentNode) {
+        if (!el._events?.has("onTextDrop")) continue;
+        const from = target.closest ? target : target.parentElement;
+        const field = from.closest(".nsh-field, .nsh-dialog-input, [contenteditable], iframe");
+        return field && field !== el && el.contains(field) ? null : el;
+      }
+      return null;
+    };
+    let texting = null;
+    let textTimer = 0;
+    let textOver = "";
+    const textLeave = () => {
+      clearTimeout(textTimer);
+      textTimer = 0;
+      const old = texting;
+      texting = null;
+      textOver = "";
+      if (old?._events.has("onFileDragLeave")) this.event(old._id, "onFileDragLeave");
+    };
+    const trackText = (e, takes) => {
+      const el = takes ? textReceiver(e.target) : null;
+      if (el !== texting) {
+        textLeave();
+        texting = el;
+      }
+      if (!el) return;
+      clearTimeout(textTimer);
+      textTimer = 0;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      if (!el._events.has("onFileDragOver")) return;
+      const payload = this.mouseEvent(el, e, true);
+      const now = JSON.stringify(payload);
+      if (now === textOver) return;
+      textOver = now;
+      this.event(el._id, "onFileDragOver", payload);
+    };
+    const dropText = (e) => {
+      const el = textReceiver(e.target);
+      if (!el) return;
+      e.preventDefault();
+      const [x, y] = this.point(e);
+      const [plain, html] = ["text/plain", "text/html"].map((type) => e.dataTransfer.getData(type));
+      if (plain || html) this.event(el._id, "onTextDrop", { text: plain, html, pagePosition: { x, y } });
+    };
     root.addEventListener("dragenter", track);
     root.addEventListener("dragover", track);
     // A leave toward a child is followed at once by its enter: leave only
     // when none comes.
-    root.addEventListener("dragleave", (e) => {
-      if (!canDrop(e) || !current) return;
+    root.addEventListener("dragleave", () => {
+      if (texting) {
+        clearTimeout(textTimer);
+        textTimer = setTimeout(textLeave, 50);
+      }
+      if (!current) return;
       clearTimeout(leaveTimer);
       leaveTimer = setTimeout(leave, 50);
     });
     root.addEventListener("drop", (e) => {
-      if (!canDrop(e)) return;
-      const el = receiver(e.target);
+      const { files: hasFiles, drops, text } = held(e);
+      const el = drops ? receiver(e.target) : null;
+      if (texting) textLeave();
+      if (text && !el?._events.has("onFileDrop")) dropText(e);
+      if (!drops) return;
       const target = current;
       clearTimeout(leaveTimer);
       leaveTimer = 0;
@@ -18384,7 +18452,7 @@ class Player {
       if (!el?._events.has("onFileDrop")) return;
       e.preventDefault();
       const modifiers = modifierKeys(e);
-      if (!hasFiles(e)) {
+      if (!hasFiles) {
         // Hover acceptance of `text/uri-list` is provisional because browsers
         // hide drag data until drop; if no acceptable link survives Rust's
         // `web_link`, an entered destination ends the drag with leave.

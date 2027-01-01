@@ -1,4 +1,4 @@
-//! OLE file, promised-file, inline-image and web-link drop destinations,
+//! OLE file, promised-file, inline-image, web-link and text drop destinations,
 //! using the surface's retained hit-test tree.
 use std::{
     cell::{Cell, RefCell},
@@ -29,8 +29,9 @@ use windows::{
             DataExchange::RegisterClipboardFormatW,
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{
-                CF_DIB, CF_DIBV5, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
-                IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+                CF_DIB, CF_DIBV5, CF_HDROP, CF_TEXT, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY,
+                DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium,
+                RevokeDragDrop,
             },
             SystemServices::{
                 MK_CONTROL, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
@@ -157,25 +158,33 @@ pub(crate) struct State {
     registered: RefCell<Vec<HWND>>,
     offered: Cell<bool>,
     payload: RefCell<Offered>,
+    /// Whether the drag offers text ([`offers_text`]), asked of `data` once
+    /// it is over a place only text could go.
+    text: Cell<Option<bool>>,
+    data: RefCell<Option<IDataObject>>,
+    /// Whether `target` takes the drag's text rather than its files and
+    /// links: it hears where the drag is, and no entry of files.
+    takes_text: Cell<bool>,
 }
 
 #[derive(Default)]
 struct Destinations {
     /// The views that take drops, by id (a table that follows the views
-    /// alive, not every id made).
-    enabled: nsh_core::id_table::IdTable<()>,
+    /// alive, not every id made), with whether each takes text.
+    enabled: nsh_core::id_table::IdTable<bool>,
+    /// How many take text.
+    text: usize,
 }
 
 impl Destinations {
-    fn set(&mut self, id: NodeId, enabled: bool) {
-        let index = id as usize;
-        if self.enabled.contains(index) == enabled {
-            return;
-        }
-        if enabled {
-            self.enabled.insert(index, ());
-        } else {
-            self.enabled.remove(index);
+    fn add(&mut self, id: NodeId, text: bool) {
+        let before = self.enabled.insert(id as usize, text) == Some(true);
+        self.text = self.text + usize::from(text) - usize::from(before);
+    }
+
+    fn remove(&mut self, id: NodeId) {
+        if self.enabled.contains(id as usize) && self.enabled.remove(id as usize) == Some(true) {
+            self.text -= 1;
         }
     }
 
@@ -185,13 +194,19 @@ impl Destinations {
 }
 
 pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
-    let enabled = view.state().events.contains(EventKind::FileDrop);
-    if enabled {
+    let (files, text) = {
+        let state = view.state();
+        (
+            state.events.contains(EventKind::FileDrop),
+            state.events.contains(EventKind::TextDrop),
+        )
+    };
+    if files || text {
         surface
             .file_drop
             .destinations
             .borrow_mut()
-            .set(view.id(), true);
+            .add(view.id(), text);
         register(surface, ROOT_ID, surface.hwnd());
         for id in crate::app_window::ids(surface) {
             if let Some(hwnd) = crate::app_window::hwnd_of(surface, id) {
@@ -247,7 +262,7 @@ fn revoke(hwnd: HWND) {
 }
 
 pub(crate) fn deleted(surface: &Surface, id: NodeId) {
-    surface.file_drop.destinations.borrow_mut().set(id, false);
+    surface.file_drop.destinations.borrow_mut().remove(id);
     if surface
         .file_drop
         .target
@@ -281,9 +296,17 @@ pub(crate) fn reset(surface: &Surface) {
         revoke(hwnd);
     }
     *surface.file_drop.destinations.borrow_mut() = Destinations::default();
+    forget_offer(surface);
+}
+
+/// The drag is over: nothing of it is offered any more.
+fn forget_offer(surface: &Surface) {
     surface.file_drop.offered.set(false);
+    surface.file_drop.text.set(None);
+    surface.file_drop.data.take();
     surface.file_drop.payload.borrow_mut().clear();
     set_target(surface, None);
+    surface.file_drop.takes_text.set(false);
 }
 
 fn set_target(surface: &Surface, next: Option<NshView>) {
@@ -301,6 +324,7 @@ fn set_target(surface: &Surface, next: Option<NshView>) {
         surface.event(previous.id(), EventKind::FileDragLeave, EventPayload::None);
     }
     if let Some(next) = next
+        && !surface.file_drop.takes_text.get()
         && next.state().events.contains(EventKind::FileDragEnter)
     {
         let payload = surface.file_drop.payload.borrow().drag_payload();
@@ -339,10 +363,20 @@ fn update(
     }
     // SAFETY: OLE supplies an in/out effect pointer for this callback.
     let copy_allowed = unsafe { (*effect).0 & DROPEFFECT_COPY.0 != 0 };
-    let at = (copy_allowed && surface.file_drop.offered.get())
+    let drop = &surface.file_drop;
+    let texts = drop.destinations.borrow().text != 0;
+    let at = (copy_allowed && (drop.offered.get() || texts))
         .then(|| client_points(surface, place, point))
         .flatten();
-    let target = at.and_then(|(x, y)| input::file_drop_target(surface, place.window, x, y));
+    let files = at
+        .filter(|_| drop.offered.get())
+        .and_then(|(x, y)| input::file_drop_target(surface, place.window, x, y));
+    let takes_text = files.is_none() && texts && at.is_some() && holds_text(surface);
+    let target = files.or_else(|| {
+        at.filter(|_| takes_text)
+            .and_then(|(x, y)| input::text_drop_target(surface, place.window, x, y))
+    });
+    drop.takes_text.set(takes_text);
     // SAFETY: checked above; the effect is returned synchronously to OLE.
     unsafe {
         *effect = if target.is_some() {
@@ -1394,6 +1428,82 @@ fn read_enter(data: &IDataObject) -> (bool, Offered) {
     classify_enter(false, Vec::new(), url.as_deref())
 }
 
+/// [`offers_text`] of the drag over the window, asked once.
+fn holds_text(surface: &Surface) -> bool {
+    let drop = &surface.file_drop;
+    if let Some(text) = drop.text.get() {
+        return text;
+    }
+    let data = drop.data.borrow().clone();
+    let text =
+        data.is_some_and(|data| offers_text(&data, drop.offered.get(), &drop.payload.borrow()));
+    drop.text.set(Some(text));
+    text
+}
+
+/// Whether the drag can be taken as text, asked with `QueryGetData` only. A
+/// drag of files is none, whatever else it offers; a link or a picture
+/// beside the text goes to a view that takes those, where there is one.
+fn offers_text(data: &IDataObject, offered: bool, payload: &Offered) -> bool {
+    let files = offered && (payload.is_empty() || !payload.uris.is_empty());
+    !files && text_formats().into_iter().any(|cf| has_medium(data, cf))
+}
+
+/// The formats text comes in: Unicode, the system's code page, HTML.
+fn text_formats() -> [u16; 3] {
+    [CF_UNICODETEXT.0, CF_TEXT.0, html_cf()]
+}
+
+/// `HTML Format`, or 0 (no format) when it cannot be registered.
+fn html_cf() -> u16 {
+    u16::try_from(crate::system::html_format()).unwrap_or(0)
+}
+
+fn has_medium(data: &IDataObject, cf: u16) -> bool {
+    cf != 0
+        && (has_format(data, &format_with_tymed(cf, TYMED_HGLOBAL))
+            || has_format(data, &format_with_tymed(cf, TYMED_ISTREAM)))
+}
+
+/// The text of a drop, and its HTML. Another app wrote them: each is read
+/// up to `max_bytes`, and what does not decode is left out.
+fn read_text(data: &IDataObject, max_bytes: usize) -> DropData {
+    let read = |cf: u16| match read_medium_bytes(data, cf, true, max_bytes) {
+        ReadMedium::Bytes(bytes) => Some(bytes),
+        ReadMedium::TooLarge(len) => {
+            log::warn!("windows: dropped text is not read: {len} bytes, past {max_bytes}");
+            None
+        }
+        ReadMedium::Missing => None,
+    };
+    let html = Some(html_cf())
+        .filter(|&cf| cf != 0)
+        .and_then(read)
+        .and_then(|bytes| nsh_core::platform::clipboard::cf_html_fragment(&bytes))
+        .unwrap_or_default();
+    let text = read(CF_UNICODETEXT.0)
+        .map(|bytes| {
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_le_bytes(pair))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            String::from_utf16_lossy(&units)
+        })
+        .or_else(|| {
+            let bytes = read(CF_TEXT.0)?;
+            decode_ansi_bytes(bytes.split(|&b| b == 0).next()?)
+        })
+        .unwrap_or_default();
+    if text.is_empty() && html.is_empty() {
+        DropData::Empty
+    } else {
+        DropData::Text { text, html }
+    }
+}
+
 enum TakenImage {
     Ready {
         stem: String,
@@ -1415,6 +1525,10 @@ enum DropData {
     Empty,
     Urls(Offered),
     Files(Vec<PickedFile>),
+    Text {
+        text: String,
+        html: String,
+    },
     Image {
         image: TakenImage,
         fallback: Option<Offered>,
@@ -1689,6 +1803,8 @@ impl IDropTarget_Impl for Destination_Impl {
         if let Some(surface) = self.surface.upgrade() {
             let (offered, payload) = data.as_ref().map(read_enter).unwrap_or_default();
             surface.file_drop.offered.set(offered);
+            surface.file_drop.text.set(None);
+            *surface.file_drop.data.borrow_mut() = data.cloned();
             *surface.file_drop.payload.borrow_mut() = payload;
             update(&surface, self.place(), keys, point, effect);
         } else if !effect.is_null() {
@@ -1715,9 +1831,7 @@ impl IDropTarget_Impl for Destination_Impl {
 
     fn DragLeave(&self) -> Result<()> {
         if let Some(surface) = self.surface.upgrade() {
-            surface.file_drop.offered.set(false);
-            surface.file_drop.payload.borrow_mut().clear();
-            set_target(&surface, None);
+            forget_offer(&surface);
         }
         Ok(())
     }
@@ -1734,10 +1848,11 @@ impl IDropTarget_Impl for Destination_Impl {
             let modifiers = modifiers(keys);
             update(&surface, self.place(), keys, point, effect);
             let target = surface.file_drop.target.borrow().clone();
-            let dropped = if target.is_some() {
-                data.as_ref().map(read_drop).unwrap_or(DropData::Empty)
-            } else {
-                DropData::Empty
+            let takes_text = surface.file_drop.takes_text.get();
+            let dropped = match data.as_ref() {
+                Some(data) if target.is_some() && takes_text => read_text(data, max_drop_bytes()),
+                Some(data) if target.is_some() => read_drop(data),
+                _ => DropData::Empty,
             };
             let at = client_points(&surface, self.place(), point).map(|(x, y)| DropAt {
                 position: nsh_core::prelude::point(Points(x), Points(y)),
@@ -1754,6 +1869,18 @@ impl IDropTarget_Impl for Destination_Impl {
                     DropData::Urls(offered) if !offered.is_empty() => {
                         accepted = true;
                         surface.event(target.id(), EventKind::FileDrop, offered.drop_payload(at));
+                    }
+                    DropData::Text { text, html } => {
+                        accepted = true;
+                        surface.event(
+                            target.id(),
+                            EventKind::TextDrop,
+                            EventPayload::TextDrop(Box::new(nsh_core::TextDrop::new(
+                                text,
+                                html,
+                                at.position,
+                            ))),
+                        );
                     }
                     DropData::Files(files) => {
                         if let Some(payload) = build_files_payload(files, at) {
@@ -1808,9 +1935,7 @@ impl IDropTarget_Impl for Destination_Impl {
                 // SAFETY: OLE's callback output pointer.
                 unsafe { *effect = DROPEFFECT_NONE };
             }
-            surface.file_drop.offered.set(false);
-            surface.file_drop.payload.borrow_mut().clear();
-            set_target(&surface, None);
+            forget_offer(&surface);
         } else if !effect.is_null() {
             // SAFETY: OLE's callback output pointer.
             unsafe { *effect = DROPEFFECT_NONE };
@@ -1892,8 +2017,8 @@ mod tests {
 
         {
             let mut destinations = surface.file_drop.destinations.borrow_mut();
-            destinations.set(child.id(), true);
-            destinations.set(sibling.id(), true);
+            destinations.add(child.id(), false);
+            destinations.add(sibling.id(), false);
         }
         surface.file_drop.offered.set(true);
         set_target(&surface, Some(child));
@@ -4358,5 +4483,163 @@ mod tests {
                 "IStream must be released exactly once"
             );
         }
+    }
+
+    /// A view in `root` that takes text and hears where it is.
+    fn listen_text(root: &NshView, id: NodeId) -> NshView {
+        let area = crate::geom::rect(0., 0., 400., 300.);
+        root.state_mut().frame = area;
+        let view = NshView::new(id, ViewKind::View);
+        view.insert_before(root, None);
+        {
+            let mut state = view.state_mut();
+            state.frame = area;
+            for kind in [
+                EventKind::TextDrop,
+                EventKind::FileDragEnter,
+                EventKind::FileDragOver,
+                EventKind::FileDragLeave,
+            ] {
+                state.events.set(kind, true);
+            }
+        }
+        view
+    }
+
+    /// Drags `entries` in and drops them: the effect of each, and what the
+    /// views heard.
+    fn drag_and_drop(
+        surface: &Rc<Surface>,
+        hwnd: HWND,
+        entries: Vec<MockEntry>,
+    ) -> (
+        DROPEFFECT,
+        DROPEFFECT,
+        Vec<(NodeId, EventKind, EventPayload)>,
+    ) {
+        let (target, at) = destination(surface, ROOT_ID, hwnd);
+        let (data, calls) = MockDataObject::object(entries);
+        surface.take_events();
+        let (mut over, mut dropped) = (DROPEFFECT_COPY, DROPEFFECT_COPY);
+        // SAFETY: the destination and the data object live on this thread.
+        unsafe {
+            target.DragEnter(&data, MK_LBUTTON, at, &mut over).unwrap();
+            assert!(
+                !calls.borrow().iter().any(|cf| text_formats().contains(cf)),
+                "text is not read before the drop"
+            );
+            target
+                .Drop(&data, MODIFIERKEYS_FLAGS(0), at, &mut dropped)
+                .unwrap();
+        }
+        (over, dropped, surface.take_events())
+    }
+
+    fn entry(cf: u16, bytes: impl Into<Vec<u8>>) -> MockEntry {
+        MockEntry {
+            cf,
+            tymed: TYMED_HGLOBAL,
+            bytes: bytes.into(),
+        }
+    }
+
+    #[test]
+    fn text_drops_with_its_html_on_the_view_that_takes_it() {
+        use EventKind::{FileDragLeave, FileDragOver, FileDrop, TextDrop};
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let editor = listen_text(&surface.root, 2);
+        events_changed(surface, &editor);
+        surface.record_events();
+        let html = nsh_core::platform::clipboard::cf_html("<b>h\u{e9}</b>");
+        let text = || entry(CF_UNICODETEXT.0, wide_nul("h\u{e9}\r\nx"));
+        let rich = || vec![text(), entry(html_cf(), html.clone())];
+        let kinds = |events: &[(NodeId, EventKind, EventPayload)]| {
+            events.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>()
+        };
+        let dropped = |events: &[(NodeId, EventKind, EventPayload)]| {
+            events.iter().find_map(|(_, _, payload)| match payload {
+                EventPayload::TextDrop(d) => Some((d.text.clone(), d.html.clone())),
+                _ => None,
+            })
+        };
+
+        let (over, drop, events) = drag_and_drop(surface, app.hwnd(), rich());
+        assert_eq!((over, drop), (DROPEFFECT_COPY, DROPEFFECT_COPY));
+        // The release reports its keys: the button is up.
+        let heard: Vec<_> = kinds(&events)
+            .into_iter()
+            .filter(|(_, kind)| *kind != FileDragOver)
+            .collect();
+        assert_eq!(heard, [(2, TextDrop), (2, FileDragLeave)]);
+        assert!(events.iter().any(|e| e.1 == FileDragOver));
+        assert_eq!(
+            dropped(&events),
+            Some(("h\u{e9}\r\nx".into(), "<b>h\u{e9}</b>".into()))
+        );
+
+        // The code page's text, when there is no other.
+        let (_, _, events) =
+            drag_and_drop(surface, app.hwnd(), vec![entry(CF_TEXT.0, *b"plain\0rest")]);
+        assert_eq!(dropped(&events), Some(("plain".into(), String::new())));
+
+        // Broken text and HTML drop nothing.
+        let broken = vec![
+            entry(CF_UNICODETEXT.0, [0u8, 0, 1]),
+            entry(
+                html_cf(),
+                *b"Version:0.9\r\nStartFragment:9\r\nEndFragment:1\r\n",
+            ),
+        ];
+        let (over, drop, events) = drag_and_drop(surface, app.hwnd(), broken);
+        assert_eq!(over, DROPEFFECT_COPY);
+        if dropped(&events).is_none() {
+            assert_eq!(drop, DROPEFFECT_NONE);
+        }
+
+        // A link is text where nothing takes links, and files never are.
+        let link = || {
+            let mut entries = rich();
+            entries.push(entry(
+                reg_cf(CFSTR_INETURLW),
+                wide_nul("https://example.com/"),
+            ));
+            entries
+        };
+        let (_, _, events) = drag_and_drop(surface, app.hwnd(), link());
+        assert!(dropped(&events).is_some());
+        let files = vec![text(), entry(CF_HDROP.0, hdrop_bytes(&["C:\\a.txt"]))];
+        let (over, drop, events) = drag_and_drop(surface, app.hwnd(), files);
+        assert_eq!((over, drop), (DROPEFFECT_NONE, DROPEFFECT_NONE));
+        assert!(events.is_empty(), "{events:?}");
+
+        // A view around it that takes links gets the link.
+        surface.root.state_mut().events.set(FileDrop, true);
+        let (_, _, events) = drag_and_drop(surface, app.hwnd(), link());
+        assert_eq!(kinds(&events), [(ROOT_ID, FileDrop)]);
+        surface.root.state_mut().events.set(FileDrop, false);
+
+        // Disabled, it takes nothing.
+        editor.state_mut().events.set(TextDrop, false);
+        events_changed(surface, &editor);
+        let (over, drop, events) = drag_and_drop(surface, app.hwnd(), rich());
+        assert_eq!((over, drop), (DROPEFFECT_NONE, DROPEFFECT_NONE));
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn dropped_text_past_the_limit_is_not_read() {
+        let (data, _) = MockDataObject::object(vec![
+            entry(CF_UNICODETEXT.0, wide_nul("four")),
+            entry(
+                html_cf(),
+                nsh_core::platform::clipboard::cf_html(&"x".repeat(4096)),
+            ),
+        ]);
+        assert!(matches!(read_text(&data, 4), DropData::Empty));
+        let DropData::Text { text, html } = read_text(&data, 64) else {
+            panic!("the text fits");
+        };
+        assert_eq!((text.as_str(), html.as_str()), ("four", ""));
     }
 }

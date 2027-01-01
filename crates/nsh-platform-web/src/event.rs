@@ -56,6 +56,12 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
             event.at_rest = value.get("atRest").and_then(|v| v.as_bool()) == Some(true);
             EventPayload::Mouse(with_pointer(event, &value))
         }
+        // `{ text, html, pagePosition }`.
+        EventKind::TextDrop => EventPayload::TextDrop(Box::new(nsh_core::TextDrop::new(
+            text("text"),
+            text("html"),
+            pointer_at(&value).1,
+        ))),
         // `{ position, pagePosition, delta, phase, modifiers }`, as
         // handlers get it.
         EventKind::Pinch => {

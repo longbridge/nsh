@@ -2411,7 +2411,7 @@ async fn read_html(board: &gdk::Clipboard) -> Option<String> {
 }
 
 /// Clipboard HTML bytes as text.
-fn decode_html(bytes: &[u8]) -> String {
+pub(crate) fn decode_html(bytes: &[u8]) -> String {
     match bytes {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
