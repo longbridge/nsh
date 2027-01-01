@@ -145,11 +145,22 @@ pub(crate) fn split(
         module.keep_shared(&mut later.webgl, &main, &body_relocs)?;
     }
     // None goes on into what the GPU gates have; they start there too.
-    let stop = later.any();
-    let mut marks: Vec<super::Live> = gates
-        .iter()
-        .map(|&gate| module.mark_until(vec![gate], Vec::new(), &stop))
-        .collect::<Result<_, _>>()?;
+    let mut stop = later.any();
+    let reach = |stop: &[bool]| -> anyhow::Result<Vec<super::Live>> {
+        let mark = |&gate| module.mark_until(vec![gate], Vec::new(), stop);
+        gates.iter().map(mark).collect()
+    };
+    let mut marks = reach(&stop)?;
+    // Another part that calls wgpu itself may open a WebGL device of its
+    // own, which the page does not know of: then no gate has it apart.
+    let apart = |(k, mark): (usize, &super::Live)| {
+        Some(k) == gpu || Some(k) == webgl || !mark.met.iter().any(|&f| later.webgl[f as usize])
+    };
+    if !marks.iter().enumerate().all(apart) {
+        later.webgl.fill(false);
+        stop = later.any();
+        marks = reach(&stop)?;
+    }
     let main = module.mark_until(roots.clone(), Vec::new(), &stop)?;
     let met = |marks: &[super::Live], of: &[bool]| -> Vec<u32> {
         let met = marks.iter().chain([&main]).flat_map(|mark| &mark.met);
@@ -1650,13 +1661,15 @@ impl Later {
 
 /// Whether a mangled name (v0) has a path into `wgpu_core`, `wgpu_hal` or
 /// what `wgpu` has for them. Not a part of a name alone: an app's own
-/// module can be called like one.
-fn draws_with_webgl(name: &str) -> bool {
+/// module can be called like one. Nor the crate at its end: that one only
+/// made the copy of a generic function every crate may use.
+pub(super) fn draws_with_webgl(name: &str) -> bool {
+    let name = name.split('.').next().unwrap_or(name);
     // A crate's first mention spells it out: `Cs<hash>_9wgpu_core`.
     let of_crate = |mark: &str| {
         name.match_indices(mark).any(|(at, _)| {
             let hash = name[..at].trim_end_matches(|c: char| c.is_ascii_alphanumeric());
-            name[hash.len()..at].contains("Cs")
+            name[hash.len()..at].contains("Cs") && at + mark.len() < name.len()
         })
     };
     of_crate("_9wgpu_core")

@@ -134,6 +134,8 @@ Two rules of the splitter (`web/prune/split.rs`, `Later`) make that possible, bo
 - Each of wgpu's types is either backend's, chosen at run time, so every call reaches both. A call to a function of
   `wgpu_core` or `wgpu_hal` from another module goes through a function of the main module that calls its table slot,
   which the second module fills. WebGPU's path never makes one of that backend's objects, so it never calls them.
+  A component loaded on demand that calls wgpu itself could make one: an app with such a component keeps both backends
+  in the first module. A renderer draws with `cx.device()`, and must not open a WebGL device of its own.
 
 `crates/nsh-gpu/src/web.rs` is the same for both; `web/webgpu.rs` and `web/webgl.rs` are what differs. A WebGL context
 draws into one canvas and a page has few of them, so the views share one, on a canvas out of the document, and each

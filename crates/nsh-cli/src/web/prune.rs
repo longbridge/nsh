@@ -1445,18 +1445,36 @@ pub(super) mod tests {
         assert_eq!(webgl.elements.len(), 1);
         assert_eq!(webgl.elements[0].0, 1);
 
-        // Another part that uses wgpu does not have it, nor wait for it.
+        // Another part that calls wgpu itself can open a device the page does
+        // not know of: what it calls is never behind an empty slot.
         let all = [gates[0], gates[1], "nsh_part_x"];
         let split = split::split(&wasm, &["a", "memory"], &all, false).unwrap();
-        let part = split.sides.iter().find(|s| s.name == all[2]).unwrap();
-        assert!(part.needs.is_empty());
-        assert_eq!(parts(&part.bytes).bodies.len(), 1);
-        assert_eq!(parts(&split.main).bodies.len(), 2);
+        assert!(split.sides.iter().all(|side| side.needs.is_empty()));
+        let main = parts(&split.main);
+        assert_eq!(main.bodies.len(), 4);
+        let sides: Vec<_> = split.sides.iter().map(|s| parts(&s.bytes)).collect();
+        for module in sides.iter().chain([&main]) {
+            assert!(module.elements.is_empty());
+        }
 
         // Without the second gate, the first has it all.
         let split = split::split(&wasm, &["a", "memory"], &gates[..1], false).unwrap();
         assert_eq!(split.sides.len(), 1);
         assert_eq!(parts(&split.sides[0].bytes).bodies.len(), 5);
+    }
+
+    #[test]
+    fn a_generic_functions_copy_is_not_the_crates_that_made_it() {
+        let own = "_RNvMNtCs1aB_9wgpu_core6deviceNtB2_6Device4drop";
+        let copy = "_RINvNtCs3aB_4naga4back5writeNtCs4aB_5alloc6StringECs2aB_8wgpu_hal";
+        for (name, apart) in [
+            (own.to_string(), true),
+            (format!("{own}.llvm.123"), true),
+            (copy.to_string(), false),
+            (format!("{copy}.llvm.123"), false),
+        ] {
+            assert_eq!(split::draws_with_webgl(&name), apart, "{name}");
+        }
     }
 
     /// `wasm` split without its [`unused_gates`], as `web::app_split`
