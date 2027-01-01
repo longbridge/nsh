@@ -1,0 +1,5 @@
+{
+  "name": "webview-blob-download",
+  "id": "com.longbridge.nsh.android.webviewblobdownload.tests",
+  "capabilities": { "fs": { "read": ["${dataDir}"] }, "webview": {} }
+}

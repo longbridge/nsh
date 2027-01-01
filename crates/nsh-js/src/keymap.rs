@@ -114,6 +114,24 @@ pub(crate) fn in_event_of<T>(cx: Ctx, view: NodeId, f: impl FnOnce() -> T) -> T 
     f()
 }
 
+/// Runs `f`, the handler of a shortcut or a menu item that belongs to the
+/// window of node `node` (a window's root node, the view a context menu is
+/// on), or with `None` to the app (every window's): it reads that window's
+/// color scheme, or for the app's, the focused window's, else the main
+/// window's, as a view's handler reads the window of its view
+/// ([`in_event_of`]).
+pub(crate) fn in_window_of<T>(cx: Ctx, node: Option<NodeId>, f: impl FnOnce() -> T) -> T {
+    let node = node
+        .or_else(|| crate::window::focused_node(cx))
+        .unwrap_or(ROOT_ID);
+    in_event_of(cx, node, f)
+}
+
+/// The view whose event handler runs ([`in_event_of`]), if one does.
+pub(crate) fn event_view(cx: Ctx) -> Option<NodeId> {
+    keymap(cx).event_view.get()
+}
+
 /// Runs `f` on the action keymap, made with the platform's defaults first.
 fn with_actions<T>(cx: Ctx, f: impl FnOnce(&mut ActionKeymap) -> T) -> T {
     let k = keymap(cx);
@@ -574,14 +592,18 @@ unsafe extern "C" fn on_key_command(
             .borrow()
             .iter()
             .find(|b| b.id == id)
-            .map(|b| (b.handler.clone_ref(), b.text.clone()));
+            .map(|b| (b.handler.clone_ref(), b.text.clone(), b.window));
         // A binding removed since the platform matched it.
-        let Some((handler, text)) = found else {
+        let Some((handler, text, window)) = found else {
             return Ok(V::undefined());
         };
         let event = js::new_object(cx)?;
         js::define(cx, event.raw(), "keystroke", js::string(cx, &text)?, true)?;
-        js::call(cx, handler.raw(), UNDEFINED, &[event.raw()])
+        // The root's event: the handler reads the scheme of the window the
+        // binding fires in, the focused one for one of every window's.
+        in_window_of(cx, window, || {
+            js::call(cx, handler.raw(), UNDEFINED, &[event.raw()])
+        })
     };
     run().map_or(qjs::JS_EXCEPTION, V::take)
 }
@@ -626,7 +648,10 @@ fn run_action(cx: Ctx, index: u32) -> R<V> {
         js::string(cx, &key.to_string())?,
         true,
     )?;
-    js::call(cx, handler.raw(), UNDEFINED, &[event.raw()])
+    // Every window's keystroke: the focused window's scheme.
+    in_window_of(cx, None, || {
+        js::call(cx, handler.raw(), UNDEFINED, &[event.raw()])
+    })
 }
 
 fn json_parse(cx: Ctx, text: &str) -> R<V> {

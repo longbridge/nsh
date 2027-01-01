@@ -675,7 +675,7 @@ impl MountSink for Sink {
         });
     }
 
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     fn installed_extension_assets(&self, dirs: &[std::path::PathBuf]) {
         with_env(|env| {
             let dirs: Vec<_> = dirs.iter().map(|dir| dir.as_path()).collect();
@@ -1622,7 +1622,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     let mut bundle = if bytecode != 0 {
         // SAFETY: Java passes bytecode only from the APK's own (signed)
         // assets (`NshView.loadAssetBundle`).
-        unsafe { Bundle::bytecode(code) }
+        match unsafe { Bundle::compiled(code) } {
+            Ok(bundle) => bundle,
+            Err(err) => return log::error!("cannot load the bundle: {err}"),
+        }
     } else {
         // A file from outside the APK (`NshView.loadBundleFile`): it has no
         // updater configuration, whatever its assets hold.
@@ -1646,14 +1649,14 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     {
         bundle = with_app_json(bundle, &String::from(app));
     }
-    #[cfg_attr(not(feature = "js"), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "js", feature = "nshs")), allow(unused_mut))]
     let mut bundle = match bundle.with_capabilities_json(declared.as_deref()) {
         Ok(bundle) => bundle,
         Err(err) => return log::error!("cannot load the bundle: {err}"),
     };
     // A packaged app (`AppActivity`) runs a newer signed package of its code
     // it downloaded instead, and its extensions beside either.
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     if bytecode != 0 && !updater.is_null() {
         // The updates are the running app's until its engine stops: its
         // trial ends with it, and its package's files may go.
@@ -1673,7 +1676,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
             });
         }
     }
-    #[cfg(not(feature = "js"))]
+    #[cfg(not(any(feature = "js", feature = "nshs")))]
     let _ = (updater, extensions, dir);
     host.load(bundle);
 }
@@ -2750,6 +2753,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
     url: JString<'_>,
     filename: JString<'_>,
     mime_type: JString<'_>,
+    bytes: jlong,
     source: JString<'_>,
 ) {
     use nsh_core::webview::{self, DownloadOffer, WebDownloadSource};
@@ -2763,6 +2767,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
     };
     let source = match java_string(&mut env, &source).as_deref() {
         Some("request") => WebDownloadSource::Request,
+        Some("page") => WebDownloadSource::Page,
         _ => WebDownloadSource::None,
     };
     let offer = DownloadOffer {
@@ -2770,9 +2775,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
         url,
         filename: java_string(&mut env, &filename).unwrap_or_default(),
         mime_type: java_string(&mut env, &mime_type),
-        // Not the WebView's length: maybe a compressed one, and the core
-        // holds the file to a declared size.
-        bytes: None,
+        // -1 when nothing says.
+        bytes: u64::try_from(bytes).ok(),
         // The listener does not say how the page asked.
         method: None,
         source,

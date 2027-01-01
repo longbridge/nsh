@@ -6,13 +6,14 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use nsh_base::{
     DataTableApi, DataTableCell, DataTableCellClass, DataTableCellPosition, DataTableCellRange,
     DataTableColumn, DataTableColumnGroup, DataTableColumnMove, DataTableRows, DataTableSelection,
     DataTableSort, DataTableSortDirection, ScrollbarLook, ScrollbarTheme, data_table, dialog,
-    popover, resize_handle,
+    input, popover, resize_handle,
 };
 use nsh_core::{
     ApproxTextEngine, AttributedText, Command, Cursor, FontVariant, MountItem, NodeId, Size,
@@ -1128,6 +1129,198 @@ fn horizontal_slots_switch_content_paths_for_the_current_column() {
     app.press_key("f6").unwrap();
     app.wait_for("value0").unwrap();
     app.wait_for("Rendered c1 value1").unwrap();
+}
+
+/// Cells the app draws, in a table F6 makes shorter.
+#[component]
+fn DrawnRows() -> impl IntoElement {
+    let height = signal(200.0);
+    on_key("f6", move |_| height.set(100.0));
+    let cells = || (0..400).map(|i| i.to_string());
+    view()
+        .child(
+            data_table()
+                .test_id("table")
+                .h(move || px(height.get()))
+                .row_height(px(28.0))
+                .columns(vec![column("a"), column("b")])
+                .data(
+                    DataTableRows::new(400)
+                        .texts("a", cells())
+                        .texts("b", cells()),
+                )
+                .render_cell(|cell: &DataTableCell| text(format!("{}{}", cell.key, cell.text))),
+        )
+        .child(text(move || format!("Height {}", height.get())))
+}
+
+/// #8374: the views of a row that leaves go in the batch that makes those
+/// of the row that comes, not in one of their own.
+#[test]
+fn drawn_cells_that_come_replace_those_that_left() {
+    let mut app = start::<DrawnRows>();
+    app.wait_for("a0").unwrap();
+    let mut offset = 0.0;
+    let mut turn = |app: &mut Headless, points: f32| {
+        for _ in 0..30 {
+            app.wheel("id:table", point(px(0.0), px(points))).unwrap();
+        }
+        offset += points * 30.0;
+        // The rows in view are drawn (the first one whole there).
+        let first = (offset / 28.0).ceil();
+        app.wait_for(&format!("a{first}")).unwrap();
+        app.wait_for(&format!("b{}", first + 1.0)).unwrap();
+        app.idle(Duration::from_millis(50)).unwrap();
+    };
+    // Past the first rows, where the window grows.
+    turn(&mut app, 9.0);
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let seen = batches.clone();
+    app.observe(move |_, batch| {
+        let count = |f: fn(&MountItem) -> bool| batch.items.iter().filter(|i| f(i)).count();
+        let made = count(|i| matches!(i, MountItem::Create { .. }));
+        let dropped = count(|i| matches!(i, MountItem::Delete { .. }));
+        if made + dropped > 0 {
+            seen.lock().unwrap().push((made, dropped));
+        }
+    });
+    let mut check = |app: &mut Headless, turns: &[f32]| {
+        for &points in turns {
+            batches.lock().unwrap().clear();
+            turn(app, points);
+            let batches = batches.lock().unwrap();
+            for (made, dropped) in batches.iter() {
+                assert_eq!(made, dropped, "{batches:?}");
+            }
+        }
+    };
+    // Within the reach, back, and past it.
+    check(&mut app, &[9.0, -5.0, 150.0]);
+    // Shorter, where it has slots to spare, row by row.
+    app.press_key("f6").unwrap();
+    app.wait_for("Height 100").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    check(&mut app, &[9.0, -5.0]);
+}
+
+/// Cells that hold what is their row's: an input's draft.
+#[component]
+fn DraftRows() -> impl IntoElement {
+    let selected = signal(None);
+    view()
+        .child(
+            data_table()
+                .test_id("table")
+                .h(px(200.0))
+                .row_height(px(28.0))
+                .row_selectable(true)
+                .columns(vec![column("a"), column("b")])
+                .data(DataTableRows::new(400).texts("b", (0..400).map(|i| format!("row{i}"))))
+                .on_selection_change(move |s: &Option<DataTableSelection>| {
+                    selected.set(s.and_then(|s| s.row));
+                })
+                .render_cell(move |cell: &DataTableCell| {
+                    if cell.key == "a" {
+                        input()
+                            .test_id(&format!("draft{}", cell.row))
+                            .into_element()
+                    } else {
+                        text(cell.text.clone()).into_element()
+                    }
+                }),
+        )
+        .child(text(move || format!("Selected {:?}", selected.get())))
+}
+
+/// #8374: a row that comes takes the slot of one that left, not what its
+/// cells held. A cell rendered again for its own row keeps it.
+#[test]
+fn what_a_drawn_cell_holds_leaves_with_its_row() {
+    // Rows that come one at a time, and several at once.
+    for step in [9.0, 60.0, 150.0] {
+        let mut app = start::<DraftRows>();
+        app.wait_for("row0").unwrap();
+        app.wheel("id:table", point(px(0.0), px(280.0))).unwrap();
+        app.wait_for("row12").unwrap();
+        app.type_text("id:draft12", "hello").unwrap();
+        app.press("text:row12").unwrap();
+        app.wait_for("Selected Some(12)").unwrap();
+        let draft = |app: &Headless, row: usize| {
+            let draft = app.screen().input_text(&format!("id:draft{row}"));
+            draft.unwrap().unwrap_or_default().to_owned()
+        };
+        assert_eq!(draft(&app, 12), "hello");
+        for turn in 1..=(1200.0 / step) as usize {
+            app.wheel("id:table", point(px(0.0), px(step))).unwrap();
+            // The rows below row 12, in view and in reach.
+            let first = ((280.0 + step * turn as f32) / 28.0) as usize + 3;
+            app.wait_for(&format!("row{first}")).unwrap();
+            for row in first..first + 6 {
+                assert_eq!(draft(&app, row), "", "{step} points a turn, row {row}");
+            }
+        }
+    }
+}
+
+/// Cells with a button: which row's has the focus (F6 gives it to row
+/// 12's), which was pressed.
+#[component]
+fn ButtonRows() -> impl IntoElement {
+    let target = element_ref();
+    let button = target;
+    on_key("f6", move |_| target.focus());
+    let focused = signal(None);
+    let opened = signal(Vec::new());
+    view()
+        .child(
+            data_table()
+                .test_id("table")
+                .h(px(200.0))
+                .row_height(px(28.0))
+                .columns(vec![column("a")])
+                .data(DataTableRows::new(400).texts("a", (0..400).map(|i| format!("row{i}"))))
+                .render_cell(move |cell: &DataTableCell| {
+                    let row = cell.row;
+                    view()
+                        .focusable(true)
+                        .map(|v| match row {
+                            12 => v.element_ref(&button),
+                            _ => v,
+                        })
+                        .on_focus(move || focused.set(Some(row)))
+                        .on_press(move || opened.update(|rows| rows.push(row)))
+                        .child(text(cell.text.clone()))
+                }),
+        )
+        .child(text(move || format!("Focused {:?}", focused.get())))
+        .child(text(move || format!("Opened {:?}", opened.get())))
+}
+
+/// The focus is not on the row that takes the slot of the focused one.
+#[test]
+fn the_focus_in_a_drawn_cell_leaves_with_its_row() {
+    for step in [9.0, 60.0, 150.0] {
+        let mut app = start::<ButtonRows>();
+        app.wait_for("row0").unwrap();
+        app.wheel("id:table", point(px(0.0), px(280.0))).unwrap();
+        app.wait_for("row12").unwrap();
+        app.press_key("f6").unwrap();
+        app.wait_for("Focused Some(12)").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Opened [12]").unwrap();
+        for turn in 1..=(1200.0 / step) as usize {
+            app.wheel("id:table", point(px(0.0), px(step))).unwrap();
+            let first = ((280.0 + step * turn as f32) / 28.0) as usize + 3;
+            app.wait_for(&format!("row{first}")).unwrap();
+            // Row 12's own while it is in reach, then no row's.
+            app.press_key("enter").unwrap();
+        }
+        let opened = app.screen().texts();
+        let opened = opened.iter().find(|text| text.starts_with("Opened"));
+        let rows = opened.unwrap().trim_start_matches("Opened ");
+        let rows: Vec<u32> = serde_json::from_str(rows).unwrap();
+        assert!(rows.iter().all(|&row| row == 12), "{step} points: {rows:?}");
+    }
 }
 
 /// The table's renderer draws the cells of columns without their own.

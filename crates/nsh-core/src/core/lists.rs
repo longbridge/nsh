@@ -226,7 +226,11 @@ impl<M: TextEngine> Core<M> {
 
     /// Measures rendered cells, keeps the visible content anchored, picks
     /// the items to render and positions the cells of every list.
-    pub(super) fn update_lists(&mut self, relayout: bool) {
+    pub(super) fn update_lists(
+        &mut self,
+        relayout: bool,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
+    ) {
         // A cell measured before JS's render of its content arrives would
         // record the size of its empty placeholders.
         let mut awaiting = std::mem::take(&mut self.awaiting_renders);
@@ -242,7 +246,7 @@ impl<M: TextEngine> Core<M> {
             {
                 continue;
             }
-            self.update_list(key, relayout, None);
+            self.update_list(key, relayout, None, item_type);
         }
         if !self.parent_lists.is_empty() {
             if self.outer_moved {
@@ -257,7 +261,7 @@ impl<M: TextEngine> Core<M> {
                 let Some(outer) = self.outer_input(key) else {
                     continue;
                 };
-                self.update_list(key, relayout, Some(outer));
+                self.update_list(key, relayout, Some(outer), item_type);
             }
         }
         if !self.sticky_nodes.is_empty()
@@ -377,6 +381,7 @@ impl<M: TextEngine> Core<M> {
         key: Key,
         relayout: bool,
         outer: Option<parent_viewport::OuterInput>,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
     ) {
         let moved = match &outer {
             Some(o) => self.nodes[key as usize]
@@ -427,18 +432,41 @@ impl<M: TextEngine> Core<M> {
         // Updating the window can reassign slots or append empty ones,
         // but cannot change a cell's layout. Keep its rounded size by
         // slot until placement, never across updates.
+        let ratio = self.frame_ratio();
         let geometry = |this: &Self, index, cell: Key| {
-            let layout = this.nodes.get(cell as usize)?.layout?;
+            let node = this.nodes.get(cell as usize)?;
+            let layout = node.layout?;
+            let size = if node.created && !node.relaid && !node.frame.size.width.0.is_nan() {
+                node.frame.size.into()
+            } else {
+                let layout = this.layout.unrounded_layout(layout);
+                rounded_size(layout.location, layout.size, ratio)
+            };
             Some(CellGeometry {
                 index,
                 cell,
-                size: this.rounded_layout(layout).size,
+                size,
                 main_at: 0.0,
             })
         };
         let mut ready = std::mem::take(&mut self.cells_scratch);
         ready.clear();
         ready.extend(list.slots.iter().map(|slot| {
+            // Not laid out since it was placed, a cell left behind is as
+            // long as its frame: nothing to measure if its row is, too.
+            if slot.index.is_none()
+                && let Some(node) = self.nodes.get(slot.cell as usize)
+                && node.left_behind
+                && !node.relaid
+                && slot.requested == slot.rendered
+                && let Some(index) = slot.rendered
+            {
+                let size = node.frame.size;
+                let size = if horizontal { size.width } else { size.height };
+                if list.is_measured_at(index, size.0) {
+                    return None;
+                }
+            }
             let index = list.item_to_measure(slot)?;
             geometry(self, index, slot.cell)
         }));
@@ -713,14 +741,23 @@ impl<M: TextEngine> Core<M> {
         // The components' own lists bind in the core, at once (their first
         // window's overscan a round of this commit later, within the cap
         // their viewport's rows set); the runtime's pace their overscan.
-        let paced = !self.components.is_virtual_list(id);
+        let is_virtual = self.components.is_virtual_list(id);
+        let paced = !is_virtual;
+        let components = &mut self.components;
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         list.paced = paced;
         list.cost_first = !paced;
         let mut binds = Vec::new();
         let turn = self.pace.turn;
         let scrolled = list.has_turn_scroll();
-        let edges = list.update_window_for_turn(&mut binds, turn);
+        let rows_may_move = list.dirty;
+        let edges = list.update_window_for_turn(&mut binds, turn, &mut |index| {
+            if is_virtual {
+                components.virtual_list_item_type(id, index)
+            } else {
+                item_type(id, index)
+            }
+        });
         if !self.pace.in_turn && scrolled && !binds.is_empty() && list.sight_until == turn {
             // Standalone commits without `begin_mount_turn` cover both this
             // scroll commit (`turn`) and the immediate follow-up commit
@@ -786,7 +823,7 @@ impl<M: TextEngine> Core<M> {
         // New slots have no cell yet. Existing ones keep their rendered
         // item, but a different assignment can make them ready or not.
         for (i, entry) in ready.iter_mut().enumerate() {
-            let slot = self.nodes[key as usize].list.as_ref().expect("list").slots[i];
+            let slot = &self.nodes[key as usize].list.as_ref().expect("list").slots[i];
             let Some(index) = slot.ready() else {
                 *entry = None;
                 continue;
@@ -837,16 +874,21 @@ impl<M: TextEngine> Core<M> {
         let (window_start, window_end) = list.render_window();
         let (raw_bound_start, raw_bound_end) = list.bound_window();
         let (mut bound_start, mut bound_end) = (raw_bound_start, raw_bound_end);
+        // What `ListState::to_content` adds, the same for every row.
+        let edge = list.to_content(0.0, 0.0);
+        let position = |list: &ListState, index, cell_main: f32| {
+            let at = blocks.body + list.rows_before(index);
+            if inverted {
+                // Only inverted rows need their tallest cell to locate the
+                // leading edge.
+                edge - at - list.row_extent(index).max(cell_main)
+            } else {
+                at + edge
+            }
+        };
         for row in ready.iter_mut().flatten() {
             let cell_main = main_of(row.size);
-            // Only inverted rows need their tallest cell to locate the
-            // leading edge. Placement uses this same content coordinate.
-            let extent = if inverted {
-                list.row_extent(row.index).max(cell_main)
-            } else {
-                cell_main
-            };
-            row.main_at = list.to_content(list.item_at(row.index), extent);
+            row.main_at = position(list, row.index, cell_main);
             let cell_end = row.main_at + cell_main;
             if cell_end > raw_bound_start && row.main_at < raw_bound_end {
                 bound_start = bound_start.min(row.main_at);
@@ -863,43 +905,52 @@ impl<M: TextEngine> Core<M> {
                 .collect();
             self.note_cell_starts(cells);
         }
-        let list = self.nodes[key as usize].list.as_ref().expect("list");
-        let unbound: Vec<Key> = list
-            .slots
-            .iter()
-            .filter(|s| s.ready().is_none() && s.cell != u32::MAX)
-            .map(|s| s.cell)
-            .collect();
-        let changed = std::mem::take(
-            &mut self.nodes[key as usize]
-                .list
-                .as_mut()
-                .expect("list")
-                .items_changed,
-        );
-        for cell in unbound {
-            let frame = self.nodes[cell as usize].frame;
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        let changed = std::mem::take(&mut list.items_changed);
+        for i in 0..list.slots.len() {
+            let list = self.nodes[key as usize].list.as_ref().expect("list");
+            let slot = &list.slots[i];
+            let cell = slot.cell;
+            if cell == u32::MAX || slot.ready().is_some() {
+                continue;
+            }
+            let node = &self.nodes[cell as usize];
+            let mut frame = node.frame;
             if frame.size.width.0.is_nan() {
                 // Never placed: nowhere to move it from.
                 self.set_spare(cell, true);
                 continue;
             }
-            let (start, size) = if horizontal {
-                (frame.origin.x.0 - cells_inset.0, frame.size.width.0)
+            let (origin, size) = if horizontal {
+                (&mut frame.origin.x, frame.size.width.0)
             } else {
-                (frame.origin.y.0 - cells_inset.0, frame.size.height.0)
+                (&mut frame.origin.y, frame.size.height.0)
             };
+            let stale = changed || node.relaid || inverted_shifted;
+            let overlaps = |start: f32| start + size > bound_start && start < bound_end;
+            let left_behind = node.left_behind;
+            if relayout
+                && (left_behind || (rows_may_move && !overlaps(origin.0 - cells_inset.0)))
+                && !stale
+                && !node.spare
+                && slot.index.is_none()
+                && let Some(index) = slot.placed
+                && slot.rendered == Some(index)
+                && slot.requested == Some(index)
+            {
+                *origin = Points(position(list, index, size) + cells_inset.0);
+            }
+            let start = origin.0 - cells_inset.0;
             // Past the end of the content, a browser still scrolls to it.
             let past_end = start + size > content_len + 1.0;
             if !past_end && (start + size <= window_start || start >= window_end) {
-                if changed
-                    || self.nodes[cell as usize].relaid
-                    || inverted_shifted
-                    || (start + size > bound_start && start < bound_end)
-                {
+                if stale || overlaps(start) {
                     self.set_spare(cell, true);
                 } else {
-                    self.set_left_behind(cell, true);
+                    self.set_frame(cell, frame);
+                    if !left_behind {
+                        self.set_left_behind(cell, true);
+                    }
                 }
                 continue;
             }
@@ -1079,13 +1130,15 @@ impl<M: TextEngine> Core<M> {
         // Platforms clamp the offset to the content: grow the content
         // before scrolling, scroll before shrinking it.
         let list = self.nodes[key as usize].list.as_mut().expect("list");
-        if anchor != 0.0 {
-            list.issue_scroll_by(anchor);
-        }
-        for (offset, animated) in scrolls_to {
-            list.issue_scroll_to(offset, animated);
+        if list.rescaled {
+            self.send_rescaled(key, content, &scrolls_to);
+            if motion {
+                self.move_list_cells(key, id, horizontal, anchor, placed);
+            }
+            return;
         }
         let scroll_by = (anchor != 0.0).then(|| {
+            list.issue_scroll_by(anchor);
             let (dx, dy) = if horizontal {
                 (Points(anchor), Points::ZERO)
             } else {
@@ -1093,6 +1146,9 @@ impl<M: TextEngine> Core<M> {
             };
             MountItem::ScrollBy { id, dx, dy }
         });
+        for (offset, animated) in scrolls_to {
+            list.issue_scroll_to(offset, animated);
+        }
         // Platforms clamp the offset to the content and the viewport:
         // scroll before the viewport grows or the content shrinks, and
         // after the content grows (a shrinking viewport's frame comes
@@ -1149,5 +1205,32 @@ impl<M: TextEngine> Core<M> {
         if motion {
             self.move_list_cells(key, id, horizontal, anchor, placed);
         }
+    }
+
+    /// Ends the layout of list `key` after a change of the UI scale
+    /// ([`ListState::rescale`]). The platform is not where the list was: it
+    /// gets the offset, which holds the anchoring already, instead of a
+    /// `ScrollBy`. It goes after the frame and the content, whatever they
+    /// clamped, and before `scrolls`, which the commit sends.
+    #[cold]
+    #[inline(never)]
+    fn send_rescaled(&mut self, key: Key, content: Size<Points>, scrolls: &[(f32, bool)]) {
+        let node = &mut self.nodes[key as usize];
+        let id = node.id;
+        let list = node.list.as_mut().expect("list");
+        list.rescaled = false;
+        let (offset, animated) = (list.offset, false);
+        list.issue_scroll_to(offset, animated);
+        for &(offset, animated) in scrolls {
+            list.issue_scroll_to(offset, animated);
+        }
+        let (x, y) = if list.horizontal {
+            (Points(offset), Points::ZERO)
+        } else {
+            (Points::ZERO, Points(offset))
+        };
+        self.set_scroll_content(key, content);
+        let command = Command::ScrollTo { x, y, animated };
+        self.mount.push(MountItem::Command { id, command });
     }
 }

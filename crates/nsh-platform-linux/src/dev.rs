@@ -26,7 +26,7 @@ use nsh_dev::{
     DevClient, DevEvent, HostInfo,
     protocol::{BundleFormat, HostPlatform, shown_url},
 };
-use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
+use nsh_engine::{App, BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, HotUpdate, Limits, Policy};
 use rustc_hash::FxHashMap;
 
 use crate::{app::AppView, image::AssetBase};
@@ -122,6 +122,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
     let mut host = HostInfo::new(HostPlatform::Linux);
     host.device = device_name();
     host.bytecode_version = BYTECODE_VERSION.to_owned();
+    host.compiled_versions = COMPILED_VERSIONS.iter().map(ToString::to_string).collect();
     host.ui_sets = crate::app::ui_sets()
         .iter()
         .flat_map(nsh_core::element::Registry::sets)
@@ -269,9 +270,10 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 // SAFETY: compiled for this runtime's bytecode version (the
                 // handshake) by the dev server the developer connected to,
                 // a trusted source (docs/dev/sandbox.md).
-                BundleFormat::Bytecode => {
-                    unsafe { Bundle::bytecode(bytes) }.with_policy(Policy::development())
-                }
+                BundleFormat::Bytecode => match unsafe { Bundle::compiled(bytes) } {
+                    Ok(bundle) => bundle.with_policy(Policy::development()),
+                    Err(err) => return show_error(ui, "Invalid bundle", &err.to_string(), true),
+                },
                 BundleFormat::Source => match String::from_utf8(bytes) {
                     Ok(code) => Bundle::source(code).with_policy(Policy::development()),
                     Err(_) => {

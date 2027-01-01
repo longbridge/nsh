@@ -287,10 +287,14 @@ impl TrustStore {
 
     /// Verifies a package: its release key's certificate (signed by a
     /// trusted root, covering the app id and the signing time, not revoked),
-    /// its signature, every file's hash, its build against the builds
-    /// accepted before ([`TrustStore::accepted_build`]), and the runtime it
-    /// needs. Bytecode is kept only when it was compiled for
-    /// `bytecode_version` (the runtime's).
+    /// its signature, its build against the builds accepted before
+    /// ([`TrustStore::accepted_build`]), and the runtime it needs. Bytecode is
+    /// kept only when it was compiled for `bytecode_version` (the runtime's).
+    ///
+    /// The signature is over every byte of the files. Their hashes are checked
+    /// besides in a compressed package, which is decompressed again to be used;
+    /// in one that is not, a hash its signer got wrong is not noticed here, but
+    /// by [`crate::resign`].
     ///
     /// A compressed package's signature is over what it decompresses to, so
     /// a file not verified yet is decompressed and hashed first, in bounded

@@ -22,7 +22,7 @@ use nsh_core::{
     ApproxTextEngine, MountBatch, MountItem, NodeId, ViewKind,
     geometry::{point, px},
 };
-use nsh_engine::{Bundle, Engine, EngineConfig, MountSink};
+use nsh_engine::{Engine, EngineConfig, MountSink};
 
 /// Batches as they arrive, and the engine's requests for a frame.
 struct DisplaySink {
@@ -185,7 +185,7 @@ fn bench_gc_animation() {
         ),
     )
     .unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -195,7 +195,7 @@ fn bench_gc_animation() {
     .unwrap();
     let (batches_tx, batches) = crossbeam_channel::unbounded();
     let (frames_tx, frames) = crossbeam_channel::unbounded();
-    let config = EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)));
+    let config = EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)));
     let scroll = std::sync::Arc::new(std::sync::Mutex::new(None));
     let sink = DisplaySink {
         batches: batches_tx,

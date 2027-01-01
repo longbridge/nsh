@@ -8,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use nsh_core::{ApproxTextEngine, MountBatch, Size, geometry::px};
+use nsh_core::{
+    ApproxTextEngine, Command, MountBatch, MountItem, Size, desktop::DesktopCommand, geometry::px,
+};
 use nsh_engine::{
     AppError, Bundle, Engine, EngineConfig, FetchEvents, FetchTask, HttpRequest, MainThreadTask,
     MountSink, Network,
@@ -42,12 +44,21 @@ impl Network for Offline {
 enum Sent {
     Error(AppError),
     Task(MainThreadTask),
+    /// The platform is asked to restart the app.
+    Restart,
 }
 
 struct Sink(Mutex<mpsc::Sender<Sent>>);
 
 impl MountSink for Sink {
-    fn submit(&self, _: MountBatch) {}
+    fn submit(&self, batch: MountBatch) {
+        if batch.items.iter().any(|item| {
+            matches!(item, MountItem::Command { command: Command::Desktop(command), .. }
+                if **command == DesktopCommand::Restart)
+        }) {
+            let _ = self.0.lock().unwrap().send(Sent::Restart);
+        }
+    }
 
     fn report(&self, error: &AppError) {
         let _ = self.0.lock().unwrap().send(Sent::Error(error.clone()));
@@ -208,6 +219,7 @@ impl Test {
             match self.next() {
                 Sent::Error(error) => return error,
                 Sent::Task(task) => task.run(),
+                Sent::Restart => panic!("the platform is asked to restart the app"),
             }
         }
     }
@@ -302,6 +314,7 @@ fn a_restart_that_comes_too_late_leaves_the_next_app_alone() {
     let restart = match test.next() {
         Sent::Task(task) => task,
         Sent::Error(error) => panic!("{error:?}"),
+        Sent::Restart => panic!("restarted by the platform"),
     };
     // The host stops the app before its main thread gets to the restart.
     test.view.stop();
@@ -462,4 +475,52 @@ fn a_restart_runs_the_app_that_was_loaded() {
     let second = test.download(2, CODE);
     assert_eq!(test.said().message, "Error: runs 2");
     assert_eq!(test.package(updates::TRYING), second);
+}
+
+/// On the desktop, where the app starts again as a process of its own
+/// (`Application.restart()`'s path): the updater needs no capability, while
+/// the app's own restart needs `application`.
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    windows
+))]
+#[test]
+fn the_updater_restarts_an_app_without_the_application_capability() {
+    let test = Test::start("relaunch-capability");
+    assert_eq!(test.said().message, "Error: runs shipped");
+    test.view.stop();
+    let resources = test.dir.join("nsh");
+    std::fs::write(resources.join("capabilities.json"), "{}").unwrap();
+    let code = format!(
+        r#"import {{ Application }} from "nsh/desktop";
+        Application.restart();
+        {CODE}
+        setTimeout(() => {{ throw new Error("still here"); }}, 50);"#
+    );
+    std::fs::write(resources.join("bundle.js"), code).unwrap();
+
+    let (tx, sent) = mpsc::channel();
+    let engine = Engine::start(
+        config(test.launch().bundle, test.view.data.clone()),
+        || ApproxTextEngine,
+        Sink(Mutex::new(tx)),
+    )
+    .unwrap();
+    let next = || sent.recv_timeout(Duration::from_secs(5));
+    // No restart comes before the app says the second.
+    for said in ["Error: runs shipped", "Error: still here"] {
+        match next() {
+            Ok(Sent::Error(error)) => assert_eq!(error.message, said),
+            Ok(Sent::Restart) => panic!("the app restarted itself"),
+            Ok(Sent::Task(_)) | Err(_) => panic!("no {said}"),
+        }
+    }
+    let second = test.download(2, CODE);
+    assert!(
+        matches!(next(), Ok(Sent::Restart)),
+        "the updater restarts it"
+    );
+    assert_eq!(test.package(updates::NEXT), second);
+    drop(engine);
 }

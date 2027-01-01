@@ -8,7 +8,7 @@ use std::{cell::RefCell, cmp::Reverse, sync::Arc};
 use super::{
     Core, Key, Kind, NO_KEY, Node, ScrollState,
     list::{ListState, StickyRange},
-    pointer_bit, scroll_axis_range, scroll_end_offset,
+    pointer_bit, scroll_axis_range, scroll_end_offset, scroll_to_offset,
 };
 use crate::{
     EventPayload, HeaderSlot, JsonValue, PayloadValue,
@@ -386,19 +386,21 @@ impl PressTarget {
 }
 
 impl<M: TextEngine> Core<M> {
+    /// A pointer passed on into a view starts inside the zooms around it.
+    /// Undo those here. [`Self::pointer_hit`] handles any zoom inside it.
+    fn pointer_in_view(&self, key: Key, page: Point<Points>) -> Option<Point<Points>> {
+        let (bounds, scale) = self.shown(key)?;
+        Some((page - bounds.origin) / scale)
+    }
+
     /// The view a pointer pressing at `page` (in the root view `id` is in)
     /// would press inside `id`, with the last layout: the innermost,
     /// topmost one there that hears presses or is an input, and the point
     /// in it. `id`'s own `pointerEvents` and those around it do not count:
     /// the component asking lies a hit layer of its own over it.
     pub(super) fn press_target(&self, id: NodeId, page: Point<Points>) -> Option<PressTarget> {
-        let origin = self.measure(id)?.page;
         let key = self.key(id).ok()?;
-        self.press_target_in(
-            key,
-            point(page.x - origin.x, page.y - origin.y),
-            Around::Top,
-        )
+        self.press_target_in(key, self.pointer_in_view(key, page)?, Around::Top)
     }
 
     fn press_target_in(&self, key: Key, p: Point<Points>, around: Around) -> Option<PressTarget> {
@@ -1049,13 +1051,9 @@ impl<M: TextEngine> Core<M> {
         for (id, mouse, answer) in std::mem::take(&mut self.components.hovers) {
             let mut path = Vec::new();
             if let Some(mouse) = mouse
-                && let Some(origin) = self.measure(id).map(|m| m.page)
                 && let Ok(key) = self.key(id)
+                && let Some(at) = self.pointer_in_view(key, mouse.page_position)
             {
-                let at = point(
-                    mouse.page_position.x - origin.x,
-                    mouse.page_position.y - origin.y,
-                );
                 self.hover_path_in(key, at, Around::Top, &mut path);
             }
             // The cursor the innermost view under the pointer sets, as a
@@ -1106,12 +1104,9 @@ impl<M: TextEngine> Core<M> {
                     .mounted_events()
                     .contains(EventKind::MouseLeave)
                 {
-                    let position = match (mouse, self.measure(node)) {
-                        (Some(m), Some(at)) => {
-                            point(m.page_position.x - at.page.x, m.page_position.y - at.page.y)
-                        }
-                        _ => Point::default(),
-                    };
+                    let position = mouse
+                        .and_then(|m| self.pointer_in_view(key, m.page_position))
+                        .unwrap_or_default();
                     self.events
                         .push(JsEvent::Event(node, EventKind::MouseLeave, event(position)));
                 }
@@ -1160,10 +1155,9 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let mut path = Vec::new();
-            if let Some(origin) = self.measure(id).map(|m| m.page)
-                && let Ok(key) = self.key(id)
+            if let Ok(key) = self.key(id)
+                && let Some(at) = self.pointer_in_view(key, page)
             {
-                let at = point(page.x - origin.x, page.y - origin.y);
                 self.hover_path_in(key, at, Around::Top, &mut path);
             }
             let under: Vec<NodeId> = path
@@ -1751,9 +1745,9 @@ impl<M: TextEngine> Core<M> {
         if node.kind != Kind::Scroll {
             return None;
         }
-        node.scroll.as_ref()?;
+        let scroll = node.scroll.as_ref()?;
         match *command {
-            Command::ScrollTo { x, y, .. } => Some((x.0, y.0)),
+            Command::ScrollTo { x, y, .. } => Some(scroll_to_offset(scroll, (x.0, y.0))),
             Command::ScrollToEnd { .. } => scroll_end_offset(node),
             _ => None,
         }
