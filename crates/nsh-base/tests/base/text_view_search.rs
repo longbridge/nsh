@@ -237,8 +237,9 @@ fn FindInList() -> impl IntoElement {
         .map(|i| format!("{i}. Entry {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let ranges = ranges_of(&markdown, "Entry 80");
-    let target = ranges[0];
+    let ranges = ranges_of(&markdown, "Entry");
+    let (target, earlier) = (ranges[79], ranges[65]);
+    let current = signal(None);
     let view_ref = component_ref::<TextView>();
     view()
         .child(
@@ -246,11 +247,17 @@ fn FindInList() -> impl IntoElement {
                 text_view()
                     .component_ref(&view_ref)
                     .markdown(markdown)
-                    .search_matches(ranges),
+                    .search_matches(ranges)
+                    .current_search_match(move || current.get()),
             ),
         )
         .child(button("Reveal", move || {
+            current.set(Some(79));
             view_ref.api::<TextViewApi>().unwrap().reveal_range(target)
+        }))
+        .child(button("Earlier", move || {
+            current.set(Some(65));
+            view_ref.api::<TextViewApi>().unwrap().reveal_range(earlier)
         }))
 }
 
@@ -261,24 +268,23 @@ fn a_match_in_a_deferred_list_item_comes_into_view_on_the_first_reveal() {
     app.wait_for("Entry 1").unwrap();
     // The deferred item's text still includes its marker.
     assert!(app.shows("80. Entry 80"));
-    let visible = |screen: &nsh_testing::Screen| {
-        screen
-            .layout("text:Entry 80")
-            .unwrap()
-            .is_some_and(|row| !row.clipped)
-    };
-    let reveal = |app: &mut Headless| {
+    let reveal = |app: &mut Headless, button: &str, item: &str| {
+        let visible = |screen: &nsh_testing::Screen| {
+            screen.layout(item).unwrap().is_some_and(|row| !row.clipped)
+        };
         assert!(!visible(app.screen()));
-        app.press("text:Reveal").unwrap();
+        app.press(button).unwrap();
         app.wait_until(
-            "the full row for Entry 80 in view",
+            "the full row for the match in view",
             std::time::Duration::from_secs(5),
             visible,
         )
         .unwrap();
     };
-    reveal(&mut app);
+    reveal(&mut app, "text:Reveal", "text:Entry 80");
     // The full row replaces the deferred text and becomes the target.
     app.scroll("id:list", px(-400.0)).unwrap();
-    reveal(&mut app);
+    reveal(&mut app, "text:Reveal", "text:Entry 80");
+    // The opposite end of the same run now has its own target too.
+    reveal(&mut app, "text:Earlier", "text:Entry 66");
 }

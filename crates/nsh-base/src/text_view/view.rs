@@ -386,14 +386,29 @@ impl TextViewApi {
                     .iter()
                     .enumerate()
                     .filter(|(_, m)| meets(m))
-                    .find_map(|(i, _)| found.get(&(i as u32)).copied())
+                    .map(|(i, _)| i as u32)
+                    .find_map(|i| found.get(&i).map(|&target| (i, target)))
             });
-            let target = held.or_else(|| {
-                let block = document.with_untracked(|d| super::search::block_at(d, range.start))?;
-                blocks.roots.borrow().get(&block).copied()
-            });
-            if let Some(target) = target {
-                target.reveal(RevealOptions::default().vertical(ScrollAlignment::Center));
+            let options = RevealOptions::default().vertical(ScrollAlignment::Center);
+            match held {
+                Some((_, MatchTarget::Text(text))) => text.reveal(options),
+                Some((index, MatchTarget::Run(show))) => {
+                    // Show the run now. Its texts take over its matches in
+                    // this commit, so reveal the exact row in the same batch.
+                    show.set(true);
+                    nsh_core::element::after_render(move || {
+                        if let Some(MatchTarget::Text(text)) = blocks.found.borrow().get(&index) {
+                            text.reveal(options);
+                        }
+                    });
+                }
+                None => {
+                    let block =
+                        document.with_untracked(|d| super::search::block_at(d, range.start));
+                    if let Some(root) = block.and_then(|i| blocks.roots.borrow().get(&i).copied()) {
+                        root.reveal(options);
+                    }
+                }
             }
         });
     }
@@ -403,14 +418,20 @@ impl TextViewApi {
 /// brings into view for a range outside the search matches.
 pub(super) type Rows = Rc<RowsShown>;
 
+/// The text holding a match, or the run that will make it when shown.
+#[derive(Clone, Copy, PartialEq)]
+enum MatchTarget {
+    Text(ElementRef),
+    Run(Signal<bool>),
+}
+
 /// See [`Rows`]. What every block's render needs of its view is here: each
 /// block keeps this one pointer.
 pub(super) struct RowsShown {
     props: TextViewProps,
     os: Os,
-    /// The texts holding each search match the view draws, by the match's
-    /// place: what `revealRange` brings into view.
-    found: std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>,
+    /// What `revealRange` brings into view, by the search match's place.
+    found: std::cell::RefCell<std::collections::HashMap<u32, MatchTarget>>,
     roots: std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>,
     /// iOS and Android: a block shown so far has a link (only blocks that
     /// changed are looked into).
@@ -1226,51 +1247,54 @@ impl Cx {
 
     /// A text of the block's inline content, selectable when asked.
     fn paragraph(&self, content: &[Inline], key: &str, tail: bool) -> Text {
-        let el = text("")
+        let mut el = text("")
             .when(self.selectable, |t| t.select_text())
             .children(self.inlines(content, key));
-        let el = self.holding_matches(el, content);
+        let mut held = Vec::new();
+        Self::match_indices(content, &mut held);
+        if !held.is_empty() {
+            let target = element_ref();
+            self.hold_matches(held, MatchTarget::Text(target));
+            el = el.element_ref(&target);
+        }
         self.caret_after(el, tail)
     }
 
-    /// `el`, the text of `content`, kept for `revealRange` when it
-    /// holds search matches.
-    fn holding_matches<E: Element>(&self, el: E, content: &[Inline]) -> E {
-        fn indices(inlines: &[Inline], out: &mut Vec<u32>) {
-            for inline in inlines {
-                match inline {
-                    Inline::SearchMatch { index, .. } => out.push(*index),
-                    Inline::Strong { content }
-                    | Inline::Emphasis { content }
-                    | Inline::Strikethrough { content }
-                    | Inline::Underline { content }
-                    | Inline::Highlight { content, .. }
-                    | Inline::TextStyle { content, .. }
-                    | Inline::Superscript { content }
-                    | Inline::Subscript { content }
-                    | Inline::Small { content }
-                    | Inline::Link { content, .. }
-                    | Inline::Custom(CustomNode { content, .. }) => indices(content, out),
-                    _ => {}
-                }
+    fn match_indices(inlines: &[Inline], out: &mut Vec<u32>) {
+        for inline in inlines {
+            match inline {
+                Inline::SearchMatch { index, .. } => out.push(*index),
+                Inline::Strong { content }
+                | Inline::Emphasis { content }
+                | Inline::Strikethrough { content }
+                | Inline::Underline { content }
+                | Inline::Highlight { content, .. }
+                | Inline::TextStyle { content, .. }
+                | Inline::Superscript { content }
+                | Inline::Subscript { content }
+                | Inline::Small { content }
+                | Inline::Link { content, .. }
+                | Inline::Custom(CustomNode { content, .. }) => Self::match_indices(content, out),
+                _ => {}
             }
         }
-        let mut held = Vec::new();
-        indices(content, &mut held);
-        if held.is_empty() {
-            return el;
-        }
-        let target = element_ref();
+    }
+
+    /// Keep a target for just the matches it holds. A new target may
+    /// have taken its place by the time it goes.
+    fn hold_matches(&self, held: Vec<u32>, target: MatchTarget) {
         let rows = self.rows.clone();
         rows.found
             .borrow_mut()
             .extend(held.iter().map(|&i| (i, target)));
         cleanup(move || {
-            rows.found
-                .borrow_mut()
-                .retain(|i, t| !(held.contains(i) && *t == target));
+            let mut found = rows.found.borrow_mut();
+            for i in held {
+                if found.get(&i) == Some(&target) {
+                    found.remove(&i);
+                }
+            }
         });
-        el.element_ref(&target)
     }
 
     /// The caret at the end of `el` when it is the last text.
@@ -1848,6 +1872,9 @@ impl Cx {
         let count = items.len();
         let key = Rc::<str>::from(row.index.to_string());
         let context = Rc::new(self.clone());
+        // Marking a match already changes the row. No search means the
+        // waiting runs need not walk their inlines for targets.
+        let searching = !self.rows.props.search_matches.with_untracked(Vec::is_empty);
         let mut column = self.list_column(*ordered);
         // Permanent endpoints let Select All keep its anchor and focus while
         // intervening runs gain their styled rows.
@@ -1908,10 +1935,14 @@ impl Cx {
                     unreachable!()
                 };
                 let (ordered, start, _) = shape;
+                let mut held = Vec::new();
                 let rows = items[from..end].iter().enumerate().map(|(i, item)| {
                     let [Block::Paragraph { content, .. }] = &item.children[..] else {
                         unreachable!()
                     };
+                    if searching {
+                        Self::match_indices(content, &mut held);
+                    }
                     let mut plain = String::new();
                     super::document::inline_text(content, &mut plain);
                     let marker = if ordered {
@@ -1931,17 +1962,17 @@ impl Cx {
                         .when(!marker.is_empty(), |t| t.child(text(marker)))
                         .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
                         .when(cx.selectable, |t| t.select_text())
-                        .map(|t| cx.holding_matches(t, content))
                 });
-                vec![
-                    view()
-                        .flex_col()
-                        .gap(px(ITEM_GAP))
-                        .ps(px(list_indent(ordered, start, items.len())))
-                        .children(rows)
-                        .child(probe)
-                        .into_element(),
-                ]
+                let run = view()
+                    .flex_col()
+                    .gap(px(ITEM_GAP))
+                    .ps(px(list_indent(ordered, start, items.len())))
+                    .children(rows)
+                    .child(probe);
+                if !held.is_empty() {
+                    cx.hold_matches(held, MatchTarget::Run(revealed));
+                }
+                vec![run.into_element()]
             }));
         }
         Some(
