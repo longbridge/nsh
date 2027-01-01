@@ -10301,6 +10301,9 @@ impl<M: TextEngine> Core<M> {
                 }
                 let _ = self.apply_op(Op::Command { id, command });
             }
+            Action::SetProp(id, prop) => {
+                let _ = self.apply_op(Op::SetProp { id, prop });
+            }
             #[cfg(all(
                 feature = "updater",
                 any(

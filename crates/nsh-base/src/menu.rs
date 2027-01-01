@@ -2157,7 +2157,13 @@ fn surface(
     let inside = signal(false);
     let surface_ref = if sheet { panel_ref } else { presence.popup() };
     {
-        surface_ref.on_focus_in(move || inside.set(true));
+        surface_ref.on_focus_in(move || {
+            inside.set(true);
+            // The focus came before the items the key that opened the menu
+            // waits for (the app loads them): to the menu's own field, say,
+            // which keeps it once they are there.
+            keyed.replace(None);
+        });
         surface_ref.on_focus_out(move || inside.set(false));
     }
     // A menu opened with no item focused (by the pointer, a tap) takes the

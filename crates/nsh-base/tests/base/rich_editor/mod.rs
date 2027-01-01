@@ -7,6 +7,7 @@
 mod accessibility;
 mod base_font_size;
 mod bidi_caret;
+mod caret_edges;
 mod code_highlight;
 mod commands;
 mod composition;
