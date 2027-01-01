@@ -13461,6 +13461,8 @@ class Player {
     this.endNavShader(this.root);
     const motion = this.modalMotion(el);
     el._leaving = false;
+    clearTimeout(el._dismissTimer);
+    el._dismissTimer = 0;
     el.style.pointerEvents = "";
     this.dropLeftWith(el);
     el._closed = false;
@@ -13542,12 +13544,11 @@ class Player {
     const motion = this.modalMotion(el);
     // Through its `transitionShader`: pictured as it shows, then gone under it at once.
     const shader = el._navShader && !this.viewportDialogs && this.shaderNav(this.root, el, el._navShader, true, () => {
-      if (el._leaving) {
-        el.remove();
-        this.viewportObserver?.unobserve(el);
-        this.releaseFrame(el);
-        this.dropLeftWith(el);
-      }
+      if (!el._leaving) return;
+      el.remove();
+      this.viewportObserver?.unobserve(el);
+      this.releaseFrame(el);
+      this.dropLeftWith(el);
       if (!reported) this.event(el._id, "onDismiss");
     });
     if (shader) {
@@ -13566,13 +13567,13 @@ class Player {
     const top = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
     if (restore?.isConnected && (!top || top.contains(restore))) restore.focus({ preventScroll: true });
     if (shader) return;
-    setTimeout(() => {
-      if (el._leaving) {
-        el.remove();
-        this.viewportObserver?.unobserve(el);
-        this.releaseFrame(el);
-        this.dropLeftWith(el);
-      }
+    el._dismissTimer = setTimeout(() => {
+      el._dismissTimer = 0;
+      if (!el._leaving) return;
+      el.remove();
+      this.viewportObserver?.unobserve(el);
+      this.releaseFrame(el);
+      this.dropLeftWith(el);
       if (!reported) this.event(el._id, "onDismiss");
     }, motion === "none" ? 0 : 350);
   }
