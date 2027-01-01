@@ -75,7 +75,11 @@ impl<M: TextEngine> Core<M> {
         if node.created || node.layout.is_none() {
             // Put back, or moved: maybe to another window.
             self.smooth_stale |= self.smooth_windows;
-            return node.created;
+            let created = node.created;
+            if node.prop_bits & prop_bit::WAITS_APART != 0 {
+                self.rejoin_paced(key);
+            }
+            return created;
         }
         let has_attachments = self.attachment_blocks.contains(&key);
         let was_opaque_overlay = node.is_overlay();
@@ -138,6 +142,7 @@ impl<M: TextEngine> Core<M> {
             scroll.target = None;
             scroll.landing = None;
             scroll.pending.clear();
+            scroll.ahead = 0.0;
         }
         // A list in its parent's viewport is a plain view clipping its
         // cells.
@@ -157,6 +162,12 @@ impl<M: TextEngine> Core<M> {
                 rare.attached.clear();
             }
             flags |= dirty::TEXT_BUILD;
+            // What is around it may have got wider while it was culled.
+            if let Some(layout) = node.layout
+                && self.text_cx(layout).cut != Cut::Around
+            {
+                self.queue_widened(key, layout);
+            }
         }
         self.mount.push(MountItem::Create {
             id,

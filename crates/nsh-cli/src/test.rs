@@ -1139,21 +1139,27 @@ fn build_for_runner(
     coverage_root: Option<&Path>,
 ) -> Reply {
     let built = (|| -> anyhow::Result<Reply> {
-        let (bytecode, map, capabilities, links, main_window, application, asset_root) = match kind
-        {
-            Entry::TestFile => test_file_bytecode(entry, coverage_root)?,
+        let built = match kind {
+            Entry::TestFile => test_file(entry, coverage_root, false)?,
             Entry::App => {
                 let entry = crate::entry::resolve(entry)?;
                 if crate::rust_app::is_root(&entry) {
                     return Ok(Reply::Root);
                 }
-                bytecode_of(&entry, &crate::ui_sets(), announce, release, coverage_root)?
+                compile(&entry, &crate::ui_sets(), announce, release, coverage_root)?
             }
         };
         std::fs::create_dir_all(build_dir).with_context(|| format!("{}", build_dir.display()))?;
-        let file = build_dir.join(format!("{n}.nshc"));
-        std::fs::write(&file, bytecode).with_context(|| format!("write {}", file.display()))?;
-        let source_map = match map {
+        let bytecode = match built.code {
+            Code::Bytecode(bytecode) => {
+                let file = build_dir.join(format!("{n}.nshc"));
+                std::fs::write(&file, bytecode)
+                    .with_context(|| format!("write {}", file.display()))?;
+                Some(file)
+            }
+            Code::Nshs => None,
+        };
+        let source_map = match built.source_map {
             Some(map) => {
                 let path = build_dir.join(format!("{n}.js.map"));
                 std::fs::write(&path, map).with_context(|| format!("write {}", path.display()))?;
@@ -1162,13 +1168,13 @@ fn build_for_runner(
             None => None,
         };
         Ok(Reply::Js {
-            bytecode: file,
+            bytecode,
             source_map,
-            capabilities,
-            links,
-            main_window,
-            application,
-            asset_root: Some(asset_root),
+            capabilities: built.capabilities,
+            links: built.links,
+            main_window: built.main_window,
+            application: built.application,
+            asset_root: Some(built.asset_root),
         })
     })();
     built.unwrap_or_else(|e| Reply::Failed {
@@ -1178,8 +1184,17 @@ fn build_for_runner(
 
 /// The entry made for a test file, bundled against the app's sets and
 /// `nsh/test`, and compiled. Test files always keep debug info so failure
-/// stacks report exact source locations.
-fn test_file_bytecode(entry: &Path, coverage_root: Option<&Path>) -> anyhow::Result<Compiled> {
+/// stacks report exact source locations. `placeholders`: the file runs
+/// without the app's crates, which only QuickJS can (nshs checks what is
+/// imported of them).
+fn test_file(
+    entry: &Path,
+    coverage_root: Option<&Path>,
+    placeholders: bool,
+) -> anyhow::Result<Compiled> {
+    if crate::nshs::runs_tests() && !placeholders {
+        return Compiled::for_nshs(entry);
+    }
     let mut sets = crate::ui_sets().to_vec();
     sets.extend(
         nsh_testing::test_sets()
@@ -1187,27 +1202,74 @@ fn test_file_bytecode(entry: &Path, coverage_root: Option<&Path>) -> anyhow::Res
             .flat_map(nsh_core::element::Registry::sets)
             .map(SetDescription::from),
     );
-    bytecode_of(entry, &sets, false, false, coverage_root)
+    compile_bundle(entry, &sets, false, false, coverage_root)
 }
 
-/// A compiled entry: its bytecode, its source map, the capabilities
-/// (JSON), links and main window's launch options (JSON) its
-/// `nsh.json` declares, which the app runs under, as on a device, and the
-/// directory its assets are named from (`nsh_bundler::Bundle::asset_root`).
-type Compiled = (
-    Vec<u8>,
-    Option<String>,
-    Option<String>,
-    nsh_core::url_scheme::AppLinks,
-    Option<String>,
-    Option<String>,
-    PathBuf,
-);
+/// An entry compiled, and what its `nsh.json` declares, which the app runs
+/// under, as on a device.
+#[derive(Clone)]
+struct Compiled {
+    code: Code,
+    source_map: Option<String>,
+    /// JSON.
+    capabilities: Option<String>,
+    links: nsh_core::url_scheme::AppLinks,
+    /// The main window's launch options (JSON).
+    main_window: Option<String>,
+    /// The lifecycle options (JSON).
+    application: Option<String>,
+    /// The directory its assets are named from
+    /// (`nsh_bundler::Bundle::asset_root`).
+    asset_root: PathBuf,
+}
 
-/// `entry` bundled against `sets` and compiled to bytecode, with its
-/// source map, declared capabilities, links and main window's launch
-/// options; `announce`: saying so; `release`: minify and strip debug info.
-fn bytecode_of(
+#[derive(Clone)]
+enum Code {
+    /// QuickJS's.
+    Bytecode(Vec<u8>),
+    /// nshs compiles the entry in the process that runs it
+    /// (`nsh_testing::nshs`).
+    Nshs,
+}
+
+impl Compiled {
+    /// `entry` to run on nshs.
+    fn for_nshs(entry: &Path) -> anyhow::Result<Self> {
+        let app = nsh_bundler::app_dir::app_dir_of(entry);
+        let config = nsh_bundler::app_dir::config_dir_of(entry);
+        let failed = |e: nsh_bundler::BundleError| BuildError::from(e).into_error(entry);
+        Ok(Self {
+            code: Code::Nshs,
+            source_map: None,
+            capabilities: nsh_bundler::capabilities(&app)
+                .map_err(failed)?
+                .map(|c| c.to_json().to_string()),
+            links: nsh_bundler::app_links(&app).map_err(failed)?,
+            main_window: nsh_bundler::main_window(&config).map_err(failed)?,
+            application: nsh_bundler::application(&config).map_err(failed)?,
+            asset_root: app,
+        })
+    }
+}
+
+/// The app of entry `entry` for a test to open: for nshs, else
+/// [`compile_bundle`].
+fn compile(
+    entry: &Path,
+    sets: &[SetDescription],
+    announce: bool,
+    release: bool,
+    coverage_root: Option<&Path>,
+) -> anyhow::Result<Compiled> {
+    if crate::nshs::runs_tests() {
+        return Compiled::for_nshs(entry);
+    }
+    compile_bundle(entry, sets, announce, release, coverage_root)
+}
+
+/// `entry` bundled against `sets` and compiled to bytecode; `announce`:
+/// saying so; `release`: minify and strip debug info.
+fn compile_bundle(
     entry: &Path,
     sets: &[SetDescription],
     announce: bool,
@@ -1239,16 +1301,15 @@ fn bytecode_of(
         ));
     }
     let bytecode = nsh_js::compile_bytecode_with(&bundle.code, release, sets)?;
-    let capabilities = bundle.capabilities.map(|c| c.to_json().to_string());
-    Ok((
-        bytecode,
-        bundle.source_map,
-        capabilities,
-        bundle.links,
-        bundle.main_window,
-        bundle.application,
-        bundle.asset_root,
-    ))
+    Ok(Compiled {
+        code: Code::Bytecode(bytecode),
+        source_map: bundle.source_map,
+        capabilities: bundle.capabilities.map(|c| c.to_json().to_string()),
+        links: bundle.links,
+        main_window: bundle.main_window,
+        application: bundle.application,
+        asset_root: bundle.asset_root,
+    })
 }
 
 /// Prints how a test of the file shown as `file` ended: a line, and for a
@@ -1304,10 +1365,12 @@ fn show(file: &str, result: &TestResult) {
         ui::detail(format!("  {text}"));
     }
     if let Some(stack) = &failure.stack {
-        // The frames in the test file: the runtime's own say nothing.
+        // The frames in the test file: the runtime's own (QuickJS's, or
+        // nshs's: nsh's modules and its library) say nothing.
+        let own = ["(native)", "(nsh:", "(nsh/", "(<prelude:"];
         for frame in terminal::message(stack)
             .lines()
-            .filter(|l| !l.contains("(native)"))
+            .filter(|l| !own.iter().any(|o| l.contains(o)))
         {
             ui::detail(ui::dim(format!("  {}", frame.trim_start())));
         }
@@ -1710,55 +1773,56 @@ fn compiler(
     let coverage_sink = coverage.as_ref().map(Coverage::sink);
     Arc::new(move |entry: &Path, kind: Entry| {
         let coverage_root = coverage.as_ref().map(|coverage| coverage.root.as_path());
-        let (bytecode, map, capabilities, links, main_window, application, asset_root) =
-            match kind {
-                Entry::App => {
-                    let entry =
-                        crate::entry::resolve(entry).map_err(|e| crate::ui::with_details(&e))?;
-                    let cached = built
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&entry)
-                        .cloned();
-                    match cached {
-                        Some(built) => built,
-                        None => {
-                            let out = bytecode_of(
-                                &entry,
-                                &crate::ui_sets(),
-                                announce,
-                                release,
-                                coverage_root,
-                            )
-                            .map_err(|e| crate::ui::with_details(&e))?;
-                            built
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(entry, out.clone());
-                            out
-                        }
+        let entry = &match kind {
+            Entry::App => crate::entry::resolve(entry).map_err(|e| crate::ui::with_details(&e))?,
+            Entry::TestFile => entry.to_owned(),
+        };
+        let compiled = match kind {
+            Entry::App => {
+                let cached = built
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(entry)
+                    .cloned();
+                match cached {
+                    Some(built) => built,
+                    None => {
+                        let out =
+                            compile(entry, &crate::ui_sets(), announce, release, coverage_root)
+                                .map_err(|e| crate::ui::with_details(&e))?;
+                        built
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(entry.clone(), out.clone());
+                        out
                     }
                 }
-                Entry::TestFile => test_file_bytecode(entry, coverage_root)
-                    .map_err(|e| crate::ui::with_details(&e))?,
-            };
-        // SAFETY: compiled just now by this runtime.
-        let mut bundle = unsafe { Bundle::bytecode(bytecode) };
+            }
+            Entry::TestFile => test_file(entry, coverage_root, !placeholders.is_empty())
+                .map_err(|e| crate::ui::with_details(&e))?,
+        };
+        let mut bundle = match compiled.code {
+            // SAFETY: compiled just now by this runtime.
+            Code::Bytecode(bytecode) => unsafe { Bundle::bytecode(bytecode) },
+            Code::Nshs => {
+                crate::nshs::test_bundle(entry, kind, &compiled.asset_root, coverage_root)?
+            }
+        };
         if matches!(kind, Entry::TestFile) {
             bundle = bundle.with_chunks(placeholders.iter().cloned());
         }
         let bundle = bundle
-            .with_capabilities_json(capabilities.as_deref())?
+            .with_capabilities_json(compiled.capabilities.as_deref())?
             // The links it claims and its main window's launch options, as
             // a packaged app's runner reads them.
-            .with_links(links)
-            .with_main_window(main_window.as_deref())
-            .with_application(application.as_deref())
+            .with_links(compiled.links)
+            .with_main_window(compiled.main_window.as_deref())
+            .with_application(compiled.application.as_deref())
             .with_coverage_sink(coverage_sink.clone());
         Ok(Built::Js {
             bundle: Box::new(bundle),
-            source_map: map,
-            asset_root,
+            source_map: compiled.source_map,
+            asset_root: compiled.asset_root,
         })
     })
 }
@@ -2390,14 +2454,19 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
         )
         .unwrap();
         let entry = dir.join("App.tsx");
-        let debug = bytecode_of(&entry, &crate::ui_sets(), false, false, None).unwrap();
-        let release = bytecode_of(&entry, &crate::ui_sets(), false, true, None).unwrap();
+        let size = |release: bool| {
+            let sets = crate::ui_sets();
+            let app = compile_bundle(&entry, &sets, false, release, None).unwrap();
+            match app.code {
+                Code::Bytecode(bytecode) => bytecode.len(),
+                Code::Nshs => panic!("bytecode expected"),
+            }
+        };
+        let (debug, release) = (size(false), size(true));
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(
-            release.0.len() < debug.0.len(),
-            "release bytecode ({} B) should be smaller than debug ({} B)",
-            release.0.len(),
-            debug.0.len()
+            release < debug,
+            "release bytecode ({release} B) should be smaller than debug ({debug} B)"
         );
     }
 
@@ -2424,7 +2493,14 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
             build_for_runner(&entry, Entry::App, first.path(), 1, false, true, None),
             build_for_runner(&entry, Entry::App, second.path(), 1, false, true, None),
         ) {
-            (Reply::Js { bytecode: a, .. }, Reply::Js { bytecode: b, .. }) => (a, b),
+            (
+                Reply::Js {
+                    bytecode: Some(a), ..
+                },
+                Reply::Js {
+                    bytecode: Some(b), ..
+                },
+            ) => (a, b),
             other => panic!("expected Reply::Js for both runs, got {other:?}"),
         };
         assert_ne!(first_bc, second_bc);

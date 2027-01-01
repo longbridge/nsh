@@ -27,7 +27,7 @@ test("the primary button is a plain press", async () => {
 });
 
 test("the back button goes back, as in browsers", async () => {
-  for (const platform of ["macos", "windows", "linux"]) {
+  for (const platform of ["macos", "windows", "linux"] as const) {
     const app = await open("./App.tsx", { platform });
     await app.press("id:tab", { button: "back" });
     expect(app.shows("Heard: back 60 20")).toBe(true);
@@ -70,4 +70,12 @@ test("the forward button does not", async () => {
 test("a phone has no mouse", async () => {
   const app = await open("./App.tsx", { platform: "ios" });
   await expect(() => app.press("id:tab", { button: "middle" })).rejects.toThrow("no mouse");
+});
+
+test("a mouse button goes down before its release and before the menu", async () => {
+  const app = await open("./App.tsx", { platform: "linux" });
+  await app.press("id:buttons", { button: "middle" });
+  expect(app.shows("Buttons: down:middle:middle:30 up:middle:null")).toBe(true);
+  await app.rightClick("id:buttons");
+  expect(app.shows("Buttons: down:right:right:30 menu up:right:null")).toBe(true);
 });

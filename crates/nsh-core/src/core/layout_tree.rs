@@ -100,7 +100,7 @@ struct LayoutNode<C> {
     /// Whether its style reads its parent's width and height
     /// ([`reads_parent`]): its cached layouts are keyed by those it reads
     /// only.
-    reads_parent: Size<bool>,
+    reads_parent: ReadsParent,
     /// Whether a layout of it since its cache was last cleared depended on
     /// its parent's width being known, whatever it was: its cached layouts
     /// are keyed by that too (`compute_flex_layout`).
@@ -264,6 +264,9 @@ pub(crate) struct LayoutTree<C> {
     /// How many nodes currently in the tree have `align-items: baseline` or
     /// `align-self: baseline`: when 0, baseline alignment updates are skipped.
     baseline_nodes: usize,
+    /// Whether a node was ever given an `aspectRatio`: until then no flex
+    /// container looks for items with one.
+    ratios: bool,
     /// How many layouts were computed rather than taken from a cache
     /// ([`crate::WorkCounts::layouts`]).
     pub(super) computed: u64,
@@ -328,6 +331,7 @@ impl<C> LayoutTree<C> {
             default_style: Rc::new(crate::style::unstyled_layout()),
             replaced: |_| false,
             baseline_nodes: 0,
+            ratios: false,
             computed: 0,
             lookups: 0,
         }
@@ -416,6 +420,7 @@ impl<C> LayoutTree<C> {
         if has_baseline(&style) {
             self.baseline_nodes += 1;
         }
+        self.ratios |= style.aspect_ratio.is_some();
         let (style, shared_set, _) = self.share_in(style);
         let mut node = LayoutNode::new(style, context);
         node.shared_set = shared_set;
@@ -872,6 +877,7 @@ impl<C> LayoutTree<C> {
             n.unstyled = new_unstyled;
         }
         n.reads_parent = reads_parent(&style);
+        self.ratios |= style.aspect_ratio.is_some();
         n.style = style;
         n.clear_cache();
         if self.baseline_nodes > 0 || had_baseline {
@@ -1387,7 +1393,6 @@ impl<C> LayoutTree<C> {
             measure,
             framed: false,
             nest: 0,
-            flexed: None,
         };
         loop {
             // The last one queued, but one that was dirtied from inside only
@@ -1512,7 +1517,6 @@ impl<C> LayoutTree<C> {
             measure,
             framed: false,
             nest: 0,
-            flexed: None,
         };
         view.nest = view.nest_around(node);
         let output = view.compute_child_layout(node, input, None);
@@ -1623,7 +1627,6 @@ impl<C> LayoutTree<C> {
             measure,
             framed: false,
             nest: 0,
-            flexed: None,
         };
         view.compute_child_layout(node, input, None);
     }
@@ -1653,7 +1656,6 @@ impl<C> LayoutTree<C> {
             framed: false,
             // A window that fits its content, or a horizontal list's cell.
             nest: u8::from(available.width == AvailableSpace::MaxContent),
-            flexed: None,
         };
         compute_root_layout(&mut view, root, available);
     }
@@ -1678,10 +1680,20 @@ impl<C> LayoutTree<C> {
             measure,
             framed: false,
             nest: 0,
-            flexed: None,
         };
         compute_root_layout(&mut view, root, available);
         self.restore_style(restyled);
+    }
+
+    /// Whether the view that the boxes of `node` show has percentages of the
+    /// width around them ([`Self::fix_percentages`]).
+    pub(crate) fn has_shares(&self, node: NodeId) -> bool {
+        let n = &self.nodes[key(self.laid_out(node))];
+        // Most have none: what it reads of its parent says so, but for its
+        // inset.
+        n.reads_parent.width == ReadsWidth::Share && has_shares(&n.style)
+            || is_percent(n.style.inset.left.into_raw())
+            || is_percent(n.style.inset.right.into_raw())
     }
 
     /// Lays the box of `node` out with its percentages of a width being of
@@ -1727,7 +1739,8 @@ impl<C> LayoutTree<C> {
         InlineBox {
             style: &n.style,
             has_margin: margined.style.margin != Rect::zero(),
-            reads_width: n.reads_parent.width,
+            reads_width: n.reads_parent.width(),
+            takes_share: n.reads_parent.width == ReadsWidth::Share,
         }
     }
 
@@ -1768,6 +1781,13 @@ impl<C> LayoutTree<C> {
         }
         // Both sides together are rounded once: two half pixels take one.
         let sides = |before: f32, after: f32, ratio: f32| {
+            let whole = |side: f32| {
+                let side = side * ratio;
+                side == side as i32 as f32
+            };
+            if whole(before) && whole(after) {
+                return (before, after);
+            }
             let first = super::text_measure::round(before, ratio);
             (
                 first,
@@ -1793,12 +1813,66 @@ impl<C> LayoutTree<C> {
     /// is then as large as the view it shows, without that one's margins.
     #[inline(never)]
     pub(crate) fn set_inline_margin(&mut self, node: NodeId, margin: InlineMargin) {
-        let mut layout = *self.unrounded_layout(node);
-        layout.margin = margin.kept;
-        if margin.inside {
-            layout.size = self.unrounded_layout(self.laid_out(node)).size;
+        let size = if margin.inside {
+            self.unrounded_layout(self.laid_out(node)).size
+        } else {
+            self.unrounded_layout(node).size
+        };
+        let layout = &mut self.nodes[key(node)].unrounded;
+        if layout.margin != margin.kept || layout.size != size {
+            (layout.margin, layout.size) = (margin.kept, size);
+            self.mark_stale(node);
         }
-        self.set_unrounded(node, layout);
+    }
+
+    /// Whether the width of the box of `node` can come from what is in it: it,
+    /// or a box around it that it takes its width from, is as wide as its
+    /// content. In a grid, whose columns seldom are, it is taken not to be.
+    pub(crate) fn width_from_content(&self, node: NodeId) -> bool {
+        // A root with no width of its own (a view in a line of text, a popup)
+        // is laid out to fit its content.
+        self.sized_by_content(node, true, false)
+    }
+
+    /// Whether what is in the box of `node` changes nothing in its width.
+    pub(crate) fn width_from_outside(&self, node: NodeId) -> bool {
+        !self.sized_by_content(node, true, true)
+    }
+
+    /// Whether the box of `node`, or one it takes its width from, is as wide as
+    /// its content; `root` and `grid` where that is a root with no width of its
+    /// own or an item of a grid.
+    fn sized_by_content(&self, node: NodeId, root: bool, grid: bool) -> bool {
+        let mut n = &self.nodes[key(node)];
+        while !is_length(n.style.size.width.into_raw()) {
+            let Some(parent) = n.parent.get() else {
+                return root;
+            };
+            let parent = &self.nodes[key(parent)];
+            if grid && parent.style.display == Display::Grid {
+                return true;
+            }
+            // Stretched also where nothing is said of it, but not between
+            // margins that take what is left.
+            let stretched = !is_row(parent.style.flex_direction)
+                && !n.style.margin.left.is_auto()
+                && !n.style.margin.right.is_auto()
+                && !n.style.position.is_out_of_flow()
+                && is_stretch(n.style.align_self.unwrap_or(parent.style.align_items));
+            if !stretched && hugs(&n.style, &parent.style) {
+                return true;
+            }
+            n = parent;
+        }
+        false
+    }
+
+    /// Whether the box of `node`, or one it takes its width from, is as wide as
+    /// its content whatever is around it, up to its maximum: unlike for
+    /// [`Self::width_from_content`], not where it is stretched by default, nor
+    /// where it is as wide as its root.
+    pub(crate) fn hugs_content(&self, node: NodeId) -> bool {
+        self.sized_by_content(node, false, false)
     }
 
     /// Whether the maximum width of the box of `node` is a percentage that
@@ -1904,6 +1978,9 @@ pub(crate) struct InlineBox<'a> {
     pub(crate) has_margin: bool,
     /// It has percentages of the width around it.
     pub(crate) reads_width: bool,
+    /// They make it another size also where its content fits in that width:
+    /// not a maximum of all of it.
+    pub(crate) takes_share: bool,
 }
 
 /// A node that is laid out with another style than its own, which is kept
@@ -1912,7 +1989,7 @@ pub(crate) struct InlineBox<'a> {
 pub(crate) struct Restyled {
     node: NodeId,
     style: Rc<Style>,
-    reads_parent: Size<bool>,
+    reads_parent: ReadsParent,
 }
 
 /// Whether `style` has percentages of a width that boxes which take theirs
@@ -2080,6 +2157,7 @@ where
         // column is as wide as the item is before flexing
         // (`View::ratio_cross_size`).
         let follows = vertical
+            && view.tree.ratios
             && inputs.run_mode == RunMode::PerformLayout
             && view
                 .child_ids(node)
@@ -2651,23 +2729,40 @@ impl Shares {
     }
 }
 
-/// Taffy's flexbox, with `node` at hand for its items' styles
-/// ([`FlexItemStyle`]).
+/// Taffy's flexbox: [`Ratios`]' where an item has an `aspectRatio`.
 fn flexbox<C, M>(view: &mut View<'_, C, M>, node: NodeId, inputs: LayoutInput) -> LayoutOutput
 where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
 {
-    if view.tree.grid().is_some() {
-        return compute_flexbox_layout(view, node, inputs);
+    if view.tree.ratios
+        && view.tree.grid().is_none()
+        && view
+            .child_ids(node)
+            .any(|child| view.node(child).style.aspect_ratio.is_some())
+    {
+        return ratio_flexbox(view, node, inputs);
     }
-    let around = view.flexed.replace(Flexed {
-        style: view.node(node).style.clone(),
-        inputs,
-        last: Cell::new((std::ptr::null(), ItemRatio::default())),
-    });
-    let output = compute_flexbox_layout(view, node, inputs);
-    view.flexed = around;
-    output
+    compute_flexbox_layout(view, node, inputs)
+}
+
+/// [`flexbox`] of a container with an item that has an `aspectRatio`. Taffy
+/// reads an item's style many times, so what such items need is compiled
+/// apart: asked in the one flexbox it cost every item of every container.
+#[inline(never)]
+fn ratio_flexbox<C, M>(view: &mut View<'_, C, M>, node: NodeId, inputs: LayoutInput) -> LayoutOutput
+where
+    M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+{
+    let style = view.node(node).style.clone();
+    let mut ratios = Ratios {
+        view,
+        flexed: Flexed {
+            style,
+            inputs,
+            last: Cell::new((std::ptr::null(), ItemRatio::default())),
+        },
+    };
+    compute_flexbox_layout(&mut ratios, node, inputs)
 }
 
 /// How many boxes inside each other may be laid out at a width worked out
@@ -2729,29 +2824,74 @@ impl Images {
     }
 }
 
+/// What a node reads of its parent's size ([`reads_parent`]): in two bytes, as
+/// every node has one.
+#[derive(Clone, Copy)]
+struct ReadsParent {
+    width: ReadsWidth,
+    height: bool,
+}
+
+/// Whether a node reads its parent's width.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadsWidth {
+    No,
+    /// Only as a maximum of all of it, which changes nothing where its content
+    /// fits in that.
+    AtMost,
+    /// Any other way.
+    Share,
+}
+
+impl ReadsParent {
+    #[inline]
+    fn width(self) -> bool {
+        self.width != ReadsWidth::No
+    }
+}
+
 /// Whether a node styled `style` reads its parent's width and its parent's
 /// height: a percentage (or `calc`) in its size, minimum or maximum size
 /// that way, and for the width in its padding, border or margins, which
 /// resolve against the parent's width. Nothing else in a node's own layout
 /// reads its parent's size: what it holds is laid out in its own, and where
 /// it goes, its own inset included, its parent works out.
-fn reads_parent(style: &Style) -> Size<bool> {
-    use taffy::CompactLength;
-    let reads =
-        |v: CompactLength| !matches!(v.tag(), CompactLength::LENGTH_TAG | CompactLength::AUTO_TAG);
-    let sides =
-        |r: taffy::Rect<CompactLength>| [r.left, r.right, r.top, r.bottom].into_iter().any(reads);
-    Size {
-        width: reads(style.size.width.into_raw())
-            || reads(style.min_size.width.into_raw())
-            || reads(style.max_size.width.into_raw())
-            || sides(style.padding.map(|v| v.into_raw()))
-            || sides(style.border.map(|v| v.into_raw()))
-            || sides(style.margin.map(|v| v.into_raw())),
-        height: reads(style.size.height.into_raw())
-            || reads(style.min_size.height.into_raw())
-            || reads(style.max_size.height.into_raw()),
+fn reads_parent(style: &Style) -> ReadsParent {
+    let max = style.max_size.width.into_raw();
+    let sides = |r: Rect<CompactLength>| {
+        around_bits(r.left) | around_bits(r.right) | around_bits(r.top) | around_bits(r.bottom)
+    };
+    // All of them, with no branch for each: every style that is set comes here.
+    let apart_from_maximum = around_bits(style.size.width.into_raw())
+        | around_bits(style.min_size.width.into_raw())
+        | sides(style.padding.map(|v| v.into_raw()))
+        | sides(style.border.map(|v| v.into_raw()))
+        | sides(style.margin.map(|v| v.into_raw()));
+    let height = around_bits(style.size.height.into_raw())
+        | around_bits(style.min_size.height.into_raw())
+        | around_bits(style.max_size.height.into_raw());
+    ReadsParent {
+        width: if apart_from_maximum != 0 {
+            ReadsWidth::Share
+        } else if around_bits(max) == 0 {
+            ReadsWidth::No
+        } else if is_percent(max) && max.value() == 1.0 {
+            ReadsWidth::AtMost
+        } else {
+            ReadsWidth::Share
+        },
+        height: height != 0,
     }
+}
+
+/// 0 where `v` is not of what is around the box: a length or `auto`, whose
+/// tags differ in one bit.
+#[inline(always)]
+fn around_bits(v: CompactLength) -> usize {
+    const BOTH: usize = CompactLength::LENGTH_TAG & CompactLength::AUTO_TAG;
+    const EITHER: usize = CompactLength::LENGTH_TAG ^ CompactLength::AUTO_TAG;
+    const { assert!(EITHER.is_power_of_two()) };
+    (v.tag() & !EITHER) ^ BOTH
 }
 
 /// Whether a leaf that answered `was` to `input` and now answers `now`
@@ -3062,9 +3202,6 @@ struct View<'t, C, M> {
     /// their width are inside each other around those items, the node
     /// included ([`Self::nest_in`]).
     nest: u8,
-    /// The flex container being laid out, for its items' styles; `None` in a
-    /// terminal.
-    flexed: Option<Flexed>,
 }
 
 impl<C, M> View<'_, C, M>
@@ -3080,9 +3217,9 @@ where
     /// width and gives the column its width back, so the image and the boxes
     /// around it filled that space. As in CSS, an item with an image in it
     /// is asked at the width its content gives it, here within that space.
-    fn fit_image(&mut self, node: NodeId, mut inputs: LayoutInput) -> LayoutInput {
+    fn fit_image(&mut self, node: NodeId, inputs: &mut LayoutInput) {
         let Some(space) = inputs.known_dimensions.width else {
-            return inputs;
+            return;
         };
         if inputs.run_mode == RunMode::ComputeSize
             && inputs.axis == RequestedAxis::Vertical
@@ -3096,13 +3233,12 @@ where
                     && self.images_in(parent).natural()
             })
         {
-            let mut content = inputs;
+            let mut content = *inputs;
             content.known_dimensions.width = None;
             content.axis = RequestedAxis::Horizontal;
             let width = self.compute_child_layout(node, content, None).size.width;
             inputs.known_dimensions.width = Some(width.min(space));
         }
-        inputs
     }
 
     /// The images `node`'s width may come from: itself, or those in it with
@@ -3129,7 +3265,7 @@ where
                 let c = self.node(child);
                 if !c.style.position.is_out_of_flow() {
                     let inner = self.images_in(child);
-                    let nests = c.reads_parent.width && c.context.is_none() && inner.natural();
+                    let nests = c.reads_parent.width() && c.context.is_none() && inner.natural();
                     images = images.with(if nests { inner.nested() } else { inner });
                     // A box that takes a percentage of the height gives it to
                     // the image in it, and has its width from there.
@@ -3179,7 +3315,7 @@ where
         if self.tree.grid().is_none() {
             let n = self.node(node);
             let reads = n.reads_parent;
-            if !reads.width {
+            if !reads.width() {
                 let known = n.asks_parent && input.parent_size.width.is_some();
                 input.parent_size.width = known.then_some(0.0);
             }
@@ -3202,7 +3338,12 @@ where
         }
         let mut under = 0;
         for child in self.child_ids(node) {
-            if !fixed(&self.node(child).style, &self.node(node).style) {
+            // A leaf, as most items are, has none in it: only its own gap,
+            // of a row that is empty, counts.
+            let c = self.node(child);
+            if (!c.children.is_empty() || is_percent(c.style.gap.width.into_raw()))
+                && !fixed(&c.style, &self.node(node).style)
+            {
                 let inner = self.widths_in(child);
                 under = under.max(inner.under() + u8::from(inner.own()));
             }
@@ -3213,17 +3354,24 @@ where
     }
 
     /// [`Self::nest`] while `node` is laid out, `around` being what it is
-    /// while its parent is: asked only where it counts.
-    fn nest_in(&self, node: NodeId, around: impl FnOnce() -> u8) -> u8 {
+    /// while its parent is: asked only where it counts, and not at all where
+    /// it is known to be 0 (`nested` false).
+    fn nest_in(&self, node: NodeId, nested: bool, around: impl FnOnce() -> u8) -> u8 {
         let style = &self.node(node).style;
-        if is_length(style.size.width.into_raw()) {
+        let width = style.size.width.into_raw();
+        // Neither in a nest nor as wide as its content ([`hugs`]).
+        if is_length(width) || !nested && !is_auto(width) {
             return 0;
         }
         let (around, hugs) = match self.tree.layout_parent(node) {
             Some(parent) => {
                 let parent = &self.node(parent).style;
                 // Laid out as if nothing was around it.
-                let around = if fixed(style, parent) { 0 } else { around() };
+                let around = if !nested || fixed(style, parent) {
+                    0
+                } else {
+                    around()
+                };
                 (around, hugs(style, parent))
             }
             None => (around(), false),
@@ -3238,14 +3386,14 @@ where
     fn nest_around(&self, node: NodeId) -> u8 {
         let parent = self.tree.layout_parent(node);
         parent.map_or(0, |parent| {
-            self.nest_in(parent, || self.nest_around(parent))
+            self.nest_in(parent, true, || self.nest_around(parent))
         })
     }
 
     /// The part of [`Self::nest`] that `node`'s layouts are cached by: it
     /// changes nothing where no item reads the width of its box.
     fn keyed_nest(&self, node: NodeId) -> u8 {
-        if self.nest == 0 {
+        if self.nest == 0 || self.node(node).children.is_empty() {
             return 0;
         }
         let widths = self.widths_in(node);
@@ -3266,8 +3414,8 @@ where
         let mut reads = row && is_percent(n.style.gap.width.into_raw());
         for child in self.child_ids(node) {
             let n = self.node(child);
-            if !n.style.position.is_out_of_flow()
-                && (n.reads_parent.width || row && is_percent(n.style.flex_basis.into_raw()))
+            if (n.reads_parent.width() || row && is_percent(n.style.flex_basis.into_raw()))
+                && !n.style.position.is_out_of_flow()
             {
                 reads = true;
                 if n.context.as_deref().is_some_and(self.tree.replaced)
@@ -3422,7 +3570,7 @@ where
     /// takes a height it asked the item for as one its content gave, which
     /// percentages have nothing to be of. (A width is always one they are
     /// of.)
-    fn ratio_definite(&self, node: NodeId, mut inputs: LayoutInput) -> LayoutInput {
+    fn ratio_definite(&self, node: NodeId, inputs: &mut LayoutInput) {
         if inputs.run_mode == RunMode::PerformLayout
             && !inputs.known_dimensions_are_definite.height
             && self
@@ -3431,7 +3579,6 @@ where
         {
             inputs.known_dimensions_are_definite.height = true;
         }
-        inputs
     }
 
     /// What both `compute_child_layout` and `compute_block_child_layout`
@@ -3439,7 +3586,7 @@ where
     fn compute_child_layout(
         &mut self,
         node: NodeId,
-        inputs: LayoutInput,
+        mut inputs: LayoutInput,
         block: Option<&mut BlockContext<'_>>,
     ) -> LayoutOutput {
         // An ancestor is `display: none`: hidden whatever its own display.
@@ -3447,14 +3594,17 @@ where
             self.tree.nodes[key(node)].last = None;
             return compute_hidden_layout(self, node);
         }
-        let inputs = self.fit_image(node, inputs);
-        let inputs = self.ratio_definite(node, inputs);
-        let ratio = self.ratio_cross_size(node, &inputs);
-        let inputs = match ratio {
-            Some((size, None)) => return LayoutOutput::from_outer_size(size),
-            Some((_, Some(content))) => content,
-            None => inputs,
-        };
+        self.fit_image(node, &mut inputs);
+        let mut ratio = None;
+        if self.node(node).style.aspect_ratio.is_some() {
+            self.ratio_definite(node, &mut inputs);
+            ratio = self.ratio_cross_size(node, &inputs);
+            match ratio {
+                Some((size, None)) => return LayoutOutput::from_outer_size(size),
+                Some((_, Some(content))) => inputs = content,
+                None => {}
+            }
+        }
         self.tree.lookups += 1;
         let output = compute_cached_layout(self, node, inputs, |view, node, _| {
             view.tree.computed += 1;
@@ -3466,9 +3616,12 @@ where
                 };
             }
             let around = view.nest;
-            view.nest = view.nest_in(node, || around);
             let display = view.node(node).style.display;
             let has_children = !view.node(node).children.is_empty();
+            // Nothing in a leaf asks for it.
+            if has_children {
+                view.nest = view.nest_in(node, around != 0, || around);
+            }
             let mut output = match (display, has_children) {
                 (Display::None, _) => compute_hidden_layout(view, node),
                 (Display::Block, true) => compute_block_layout(view, node, inputs, block),
@@ -3723,10 +3876,16 @@ where
 {
     fn cache_get(&self, node: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         let n = &self.tree.nodes[key(node)];
-        // The output of its last full layout is kept once, in `last`.
+        // Changed since, as most nodes a layout reaches are: nothing to key.
+        if n.cache.is_empty() {
+            return None;
+        }
+        // The output of its last full layout is kept once, in `last`, and
+        // answers full layouts only.
         let last = n
             .last
             .as_ref()
+            .filter(|_| input.run_mode == RunMode::PerformLayout)
             .map(|(given, output)| (self.keyed(node, *given), output));
         n.cache.get(
             &self.keyed(node, *input),
@@ -3955,7 +4114,14 @@ fn percents_across(container: &Style, inputs: &LayoutInput) -> Option<f32> {
     outer.map(|outer| (outer - insets - gutter).max(0.0))
 }
 
-/// A flex container being laid out.
+/// The tree as Taffy's flexbox sees it while it lays out a container with an
+/// item that has an `aspectRatio` ([`FlexItemStyle`]).
+struct Ratios<'v, 't, C, M> {
+    view: &'v mut View<'t, C, M>,
+    flexed: Flexed,
+}
+
+/// The flex container [`Ratios`] is for.
 struct Flexed {
     style: Rc<Style>,
     /// What it is laid out with.
@@ -3998,8 +4164,18 @@ impl Flexed {
 /// A flex item's style as Taffy's flexbox reads it.
 struct FlexItemStyle<'a> {
     style: &'a Style,
-    /// The container of an item with an `aspectRatio`.
+    /// Its container, for an item with an `aspectRatio`.
     flexed: Option<&'a Flexed>,
+}
+
+impl FlexItemStyle<'_> {
+    /// Its container and the size held for it, worked out where Taffy asks:
+    /// most of what it reads does not.
+    #[inline]
+    fn held(&self) -> Option<(&Flexed, f32)> {
+        let flexed = self.flexed?;
+        Some((flexed, flexed.ratio(self.style).held?))
+    }
 }
 
 impl CoreStyle for FlexItemStyle<'_> {
@@ -4040,9 +4216,7 @@ impl CoreStyle for FlexItemStyle<'_> {
     }
     fn size(&self) -> Size<Dimension> {
         let mut size = self.style.size;
-        if let Some(flexed) = self.flexed
-            && let Some(held) = flexed.ratio(self.style).held
-        {
+        if let Some((flexed, held)) = self.held() {
             if is_row(flexed.style.flex_direction) {
                 size.height = Dimension::length(held);
             } else {
@@ -4058,9 +4232,7 @@ impl CoreStyle for FlexItemStyle<'_> {
     /// along: the held size has it in it.
     fn max_size(&self) -> Size<LengthPercentageAuto> {
         let mut max = self.style.max_size;
-        if let Some(flexed) = self.flexed
-            && let Some(_) = flexed.ratio(self.style).held
-        {
+        if let Some((flexed, _)) = self.held() {
             let (along, across) = if is_row(flexed.style.flex_direction) {
                 (max.width, &mut max.height)
             } else {
@@ -4073,10 +4245,7 @@ impl CoreStyle for FlexItemStyle<'_> {
         max
     }
     fn aspect_ratio(&self) -> Option<f32> {
-        match self.flexed {
-            Some(flexed) => flexed.ratio(self.style).ratio,
-            None => self.style.aspect_ratio,
-        }
+        self.flexed?.ratio(self.style).ratio
     }
     fn margin(&self) -> Rect<LengthPercentageAuto> {
         self.style.margin()
@@ -4116,7 +4285,7 @@ where
     where
         Self: 'a;
     type FlexboxItemStyle<'a>
-        = FlexItemStyle<'a>
+        = &'a Style
     where
         Self: 'a;
 
@@ -4125,13 +4294,82 @@ where
     }
 
     fn get_flexbox_child_style(&self, child: NodeId) -> Self::FlexboxItemStyle<'_> {
-        let style = &self.node(child).style;
+        &self.node(child).style
+    }
+}
+
+impl<C, M> TraversePartialTree for Ratios<'_, '_, C, M>
+where
+    M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+{
+    type ChildIter<'a>
+        = ChildIds<'a, C>
+    where
+        Self: 'a;
+
+    fn child_ids(&self, parent: NodeId) -> Self::ChildIter<'_> {
+        self.view.child_ids(parent)
+    }
+
+    fn child_count(&self, parent: NodeId) -> usize {
+        self.view.child_count(parent)
+    }
+
+    fn get_child_id(&self, parent: NodeId, index: usize) -> NodeId {
+        self.view.get_child_id(parent, index)
+    }
+}
+
+impl<C, M> LayoutPartialTree for Ratios<'_, '_, C, M>
+where
+    M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+{
+    type CoreContainerStyle<'a>
+        = &'a Style
+    where
+        Self: 'a;
+
+    type CustomIdent = String;
+
+    fn get_core_container_style(&self, node: NodeId) -> Self::CoreContainerStyle<'_> {
+        self.view.get_core_container_style(node)
+    }
+
+    fn set_unrounded_layout(&mut self, node: NodeId, layout: &Layout) {
+        self.view.set_unrounded_layout(node, layout);
+    }
+
+    fn resolve_calc_value(&self, value: taffy::CalcHandle, basis: f32) -> f32 {
+        self.view.resolve_calc_value(value, basis)
+    }
+
+    fn compute_child_layout(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput {
+        self.view.compute_child_layout(node, inputs, None)
+    }
+}
+
+impl<C, M> LayoutFlexboxContainer for Ratios<'_, '_, C, M>
+where
+    M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+{
+    type FlexboxContainerStyle<'a>
+        = &'a Style
+    where
+        Self: 'a;
+    type FlexboxItemStyle<'a>
+        = FlexItemStyle<'a>
+    where
+        Self: 'a;
+
+    fn get_flexbox_container_style(&self, node: NodeId) -> Self::FlexboxContainerStyle<'_> {
+        &self.view.node(node).style
+    }
+
+    fn get_flexbox_child_style(&self, child: NodeId) -> Self::FlexboxItemStyle<'_> {
+        let style = &self.view.node(child).style;
         FlexItemStyle {
             style,
-            flexed: match style.aspect_ratio {
-                Some(_) => self.flexed.as_ref(),
-                None => None,
-            },
+            flexed: style.aspect_ratio.is_some().then_some(&self.flexed),
         }
     }
 }

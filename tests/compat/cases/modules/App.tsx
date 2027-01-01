@@ -8,6 +8,7 @@ import ModStandardAccess from "./mod-standard-access";
 import ModAccessibility from "./mod-accessibility";
 import ModAndroid from "./mod-android";
 import ModAppInfo from "./mod-app-info";
+import ModRuntimeInfo from "./mod-runtime-info";
 import ModAppSettings from "./mod-app-settings";
 import ModAudio from "./mod-audio";
 import ModClipboard from "./mod-clipboard";
@@ -39,6 +40,7 @@ const cases: Record<string, () => JSX.Element> = {
   "mod-accessibility": ModAccessibility,
   "mod-android": ModAndroid,
   "mod-app-info": ModAppInfo,
+  "mod-runtime-info": ModRuntimeInfo,
   "mod-app-settings": ModAppSettings,
   "mod-audio": ModAudio,
   "mod-clipboard": ModClipboard,

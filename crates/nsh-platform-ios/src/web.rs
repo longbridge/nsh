@@ -20,6 +20,7 @@ use nsh_core::{
 };
 use nsh_engine::EngineControl;
 use nsh_platform_apple::{
+    web_dialog::{WebDialog, WebDialogs},
     web_download, web_frame,
     web_scheme::{self, SchemeServer},
 };
@@ -36,7 +37,7 @@ use objc2_foundation::{
 use objc2_ui_kit::{UIColor, UIScrollView, UIView, UIViewAutoresizing};
 use rustc_hash::FxHashSet;
 
-use crate::native_view::NshView;
+use crate::{native_view::NshView, system::Dialogs, target::EventTarget};
 
 /// Lets pages talk to the app: `window.nsh.postMessage(data)`. Only the page
 /// itself, not its frames ([`web_frame::posted_by_page`]).
@@ -82,6 +83,11 @@ pub(crate) struct WebIvars {
     /// Only these navigations may report an expected policy interruption.
     downloading: RefCell<FxHashSet<usize>>,
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
+    /// The page's dialogs in a row.
+    asked: Rc<WebDialogs>,
+    /// The surface's alerts, the page's among them.
+    dialogs: Dialogs,
+    target: objc2::rc::Weak<EventTarget>,
 }
 
 define_class!(
@@ -161,7 +167,8 @@ define_class!(
                         self.ivars().limits.navigation.borrow().as_ref(),
                     );
             if !allowed {
-                log::warn!(target: "js", "web view navigation to {url} is not granted");
+                let shown = nsh_core::access::shown_url(&url);
+                log::warn!(target: "js", "web view navigation to {shown} is not granted");
                 self.send(
                     EventKind::Error,
                     EventPayload::Map(vec![
@@ -250,17 +257,60 @@ define_class!(
             decide.call((if granted { 1 } else { 2 },));
         }
 
+        /// `alert()`: the page goes on once the user closed it.
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_alert(
+            &self,
+            web: &UIView,
+            message: &NSString,
+            frame: &AnyObject,
+            complete: &block2::Block<dyn Fn()>,
+        ) {
+            self.show_dialog(WebDialog::alert(&self.ivars().asked, complete), web, message, None, frame);
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_confirm(
+            &self,
+            web: &UIView,
+            message: &NSString,
+            frame: &AnyObject,
+            complete: &block2::Block<dyn Fn(Bool)>,
+        ) {
+            self.show_dialog(WebDialog::confirm(&self.ivars().asked, complete), web, message, None, frame);
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn run_prompt(
+            &self,
+            web: &UIView,
+            message: &NSString,
+            text: Option<&NSString>,
+            frame: &AnyObject,
+            complete: &block2::Block<dyn Fn(*mut NSString)>,
+        ) {
+            self.show_dialog(WebDialog::prompt(&self.ivars().asked, complete), web, message, text, frame);
+        }
+
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
         fn did_start(&self, web: &AnyObject, navigation: Option<&AnyObject>) {
-            self.ivars().evaluations.navigated();
+            self.leave_page();
             self.ivars().navigation.set(navigation.map(navigation_key));
             let state = navigation_state(web, true);
             self.send(EventKind::LoadStart, state.clone());
             self.send(EventKind::NavigationStateChange, state);
         }
 
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn did_commit(&self, _web: &AnyObject, _navigation: Option<&AnyObject>) {
+            // The page left could still ask until now.
+            self.close_dialogs();
+            self.ivars().asked.page_came();
+        }
+
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_terminated(&self, _web: &AnyObject) {
+            self.close_dialogs();
             self.ivars().evaluations.process_terminated();
             // The app keeps running; the page comes back on its next reload.
             self.send(
@@ -311,6 +361,8 @@ impl WebHandler {
         download: Rc<web_download::Transport>,
         evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
         keyboard: Rc<KeyboardEdge>,
+        dialogs: Dialogs,
+        target: &Retained<EventTarget>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(WebIvars {
             id,
@@ -325,6 +377,9 @@ impl WebHandler {
             navigation: Cell::default(),
             downloading: RefCell::default(),
             evaluations,
+            asked: Rc::default(),
+            dialogs,
+            target: objc2::rc::Weak::from_retained(target),
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
@@ -359,6 +414,43 @@ impl WebHandler {
                 layer.removeAnimationForKey(&key);
             }
         }
+    }
+
+    /// Shows a page's `dialog` over `web`'s window; cancelled for a web view
+    /// the app took out.
+    fn show_dialog(
+        &self,
+        dialog: WebDialog,
+        web: &UIView,
+        message: &NSString,
+        text: Option<&NSString>,
+        frame: &AnyObject,
+    ) {
+        let Some(request) = dialog.request(message, text, frame) else {
+            return;
+        };
+        let ivars = self.ivars();
+        if !(ivars.target.load()).is_some_and(|t| t.has_web(ivars.id, web)) {
+            return;
+        }
+        crate::system::show_web_dialog(&request, dialog, ivars.id, web, &ivars.dialogs);
+    }
+
+    /// Takes the page's dialogs away, cancelled.
+    fn close_dialogs(&self) {
+        crate::system::close_web_dialogs(&self.ivars().dialogs, self.ivars().id);
+    }
+
+    /// The app loads something: what the page asked for ends.
+    fn app_loads(&self) {
+        self.ivars().asked.app_loads();
+        self.leave_page();
+    }
+
+    /// Another page comes: what this one asked for ends.
+    fn leave_page(&self) {
+        self.close_dialogs();
+        self.ivars().evaluations.navigated();
     }
 
     fn send(&self, event: EventKind, payload: EventPayload) {
@@ -806,6 +898,7 @@ pub(crate) struct WebHost {
 }
 
 impl WebHost {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mtm: MainThreadMarker,
         id: NodeId,
@@ -813,6 +906,8 @@ impl WebHost {
         access: std::sync::Arc<nsh_engine::Access>,
         keyboard: Rc<KeyboardEdge>,
         spare: Rc<SpareWeb>,
+        dialogs: Dialogs,
+        target: &Retained<EventTarget>,
     ) -> Self {
         let view = NshView::new(mtm);
         let evaluations = {
@@ -851,6 +946,8 @@ impl WebHost {
             download,
             evaluations.clone(),
             keyboard,
+            dialogs,
+            target,
         );
         Self {
             view,
@@ -869,6 +966,13 @@ impl WebHost {
             holds_page: Cell::new(false),
             own_background: RefCell::new(None),
         }
+    }
+
+    /// Whether `web` is its WKWebView.
+    pub(crate) fn shows(&self, web: &UIView) -> bool {
+        self.web
+            .as_deref()
+            .is_some_and(|w| std::ptr::addr_eq(w, web))
     }
 
     /// Watches where the page scrolls while it is not `scrollable`, to keep
@@ -1084,7 +1188,7 @@ impl WebHost {
                 // Without a source the page, which `load()` may have opened,
                 // stays.
                 if p.source != WebSource::None {
-                    self.evaluations.navigated();
+                    self.handler.app_loads();
                     self.handler
                         .set_app_page(AppPage::shown(&p.source, &p.url_schemes));
                 }
@@ -1131,7 +1235,7 @@ impl WebHost {
             | nsh_core::Command::GoBack
             | nsh_core::Command::GoForward
             | nsh_core::Command::Load(_) => {
-                self.evaluations.navigated();
+                self.handler.app_loads();
             }
             _ => {}
         }
@@ -1220,6 +1324,7 @@ impl Drop for WebHost {
         // alive until WebKit confirms it stopped, so the core can clean its
         // staging directory afterwards.
         self.handler.cancel_downloads();
+        self.handler.close_dialogs();
         self.evaluations.dispose();
         let Some(web) = &self.web else { return };
         // SAFETY: breaks the cycle web view -> controller -> handler.

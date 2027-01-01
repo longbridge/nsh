@@ -477,7 +477,8 @@ pub(crate) fn without_dependency(text: &str, package: &str) -> Option<String> {
 /// crates) that `version` does not meet raised to `version`'s
 /// `major.minor`, in every dependency table (`[dependencies]`,
 /// `[target.'…'.dependencies]`, `[workspace.dependencies]`, dev and build),
-/// written as a string or an inline table's `version`; with what changed as
+/// written as a string, an inline table's `version` or that of the crate's
+/// own table (`[dependencies.nsh-core]`); with what changed as
 /// `name old -> new`. `None` when nothing needs raising. A crate taken by
 /// path or Git without a version is left as it is.
 pub(crate) fn with_nsh_raised(
@@ -493,8 +494,17 @@ pub(crate) fn with_nsh_raised(
         if let Some(name) = table_name(&t) {
             table = name.to_owned();
         }
-        let in_deps = table.ends_with("dependencies");
-        let key = t.split(['=', ' ']).next().unwrap_or("");
+        let mut in_deps = table.ends_with("dependencies");
+        let mut key = t.split(['=', ' ']).next().unwrap_or("");
+        // A dependency's own table (`[dependencies.nsh-core]`) names the
+        // crate in its header.
+        if key == "version"
+            && let Some((parent, name)) = table.rsplit_once('.')
+            && parent.ends_with("dependencies")
+        {
+            key = unquote_string(name).map_or(name, |(_, s)| s);
+            in_deps = true;
+        }
         let req = if !in_deps || !crates.contains(&key) {
             None
         } else if let Some(v) = t.split_once('=').map(|(_, v)| v.trim()) {
@@ -819,6 +829,21 @@ mod tests {
             ]
         );
         assert!(with_nsh_raised(&new, &["nsh-core"], &version).is_none());
+    }
+
+    #[test]
+    fn a_dependency_written_as_its_own_table_is_raised() {
+        let version = semver::Version::new(0, 9, 0);
+        let text = "[dependencies.nsh-core]\nversion = \"0.8\" # pinned\nfeatures = [\"a\"]\n\n[target.'cfg(unix)'.dependencies.\"nsh-base\"]\nversion='0.8'\n\n[dependencies.nsh-js]\npath = \"../js\"\n\n[dependencies.nsh-icon]\nversion = \"0.2\"\n\n[package.metadata.nsh-core]\nversion = \"0.8\"\n";
+        let crates = &["nsh-core", "nsh-base", "nsh-js"];
+        let (new, raised) = with_nsh_raised(text, crates, &version).unwrap();
+        assert_eq!(
+            new,
+            text.replacen("\"0.8\" # pinned", "\"0.9\" # pinned", 1)
+                .replace("'0.8'", "'0.9'")
+        );
+        assert_eq!(raised, ["nsh-core 0.8 -> 0.9", "nsh-base 0.8 -> 0.9"]);
+        assert!(with_nsh_raised(&new, crates, &version).is_none());
     }
 
     #[test]

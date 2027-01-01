@@ -109,6 +109,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         if (!gainFocus) cancelCustomComposition();
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
         if (gainFocus && wantsTextInput()) {
+            if (!mounter.moving) mounter.endSelection();
             InputMethodManager imm = (InputMethodManager)
                     getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) {
@@ -889,8 +890,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             }
         }
         if (child != shaderTexture && child != gpuTexture && child != content) {
-            Box owner = scaling();
-            if (owner == null) {
+            if (scaling() == null) {
                 if (BACKDROPS && Backdrop.recording
                         && (Backdrop.flattening && Backdrop.drawWithoutNode(canvas, this, child)
                                 || Backdrop.drawKept(canvas, this, child))) {
@@ -898,12 +898,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 }
                 return super.drawChild(canvas, child, drawingTime);
             }
-            // A shared element's move scales the children it laid out at their size to its current one,
-            // inside the clip, computed per frame as the frame moves.
-            float k = owner.getWidth() / owner.followWidth;
+            // Inside the clip, computed per frame as the frame moves.
+            SCALED.reset();
+            scaleChild(child, SCALED);
             canvas.save();
-            canvas.translate(0, (owner.getHeight() - owner.followHeight * k) / 2);
-            canvas.scale(k, k);
+            canvas.concat(SCALED);
             boolean more = super.drawChild(canvas, child, drawingTime);
             canvas.restore();
             return more;
@@ -921,6 +920,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         canvas.restore();
         return more;
     }
+
+    /** How {@link #drawChild} draws the child it is at, where a shared element's move scales it; reused. */
+    private static final android.graphics.Matrix SCALED = new android.graphics.Matrix();
 
     /** {@code child} drawn as it is, for the picture {@link Backdrop#drawKept} keeps of it. */
     void drawChildAnew(Canvas canvas, View child) {
@@ -1405,9 +1407,18 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         int m = screen() ? 0 : shaderOverflow;
         int w = v.getWidth() + 2 * m, h = v.getHeight() + 2 * m;
         boolean backdrop = input == BACKDROP;
+        long handle = mounter.handle();
+        // Out of a window no WebView draws, and there may be no limit to ask for yet.
+        if (isAttachedToWindow() && Pictures.tooLarge(w, h)) {
+            Pictures old = backdrop ? backdropPictures : pictures;
+            if (old != null) old.release();
+            // libnsh lets the last one go and says why: the children show as they are.
+            boolean wantsFrame = Native.shaderInput(handle, id, input, null, w, h, w * 4);
+            if (wants != null) wants[0] |= wantsFrame;
+            return false;
+        }
         if (backdrop && backdropPictures == null) backdropPictures = new Pictures();
         if (!backdrop && pictures == null) pictures = new Pictures();
-        long handle = mounter.handle();
         return (backdrop ? backdropPictures : pictures).take(w, h, canvas -> {
             canvas.translate(m, m);
             if (backdrop) Pictures.drawBehind(canvas, v);
@@ -1564,6 +1575,19 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private Box scaling() {
         Box owner = contentWrapper && getParent() instanceof Box ? (Box) getParent() : this;
         return owner.followScale ? owner : null;
+    }
+
+    /**
+     * Adds to {@code to}, which takes what is in this box somewhere, how {@code child} is drawn in it: a shared
+     * element's move scales the children it laid out at their size to its current one.
+     */
+    void scaleChild(View child, android.graphics.Matrix to) {
+        // The wrapper is drawn as it is, and scales what it wraps.
+        Box owner = child == content ? null : scaling();
+        if (owner == null) return;
+        float k = owner.getWidth() / owner.followWidth;
+        to.preTranslate(0, (owner.getHeight() - owner.followHeight * k) / 2);
+        to.preScale(k, k);
     }
 
     /** Whether a shared element's move scales its children. */
@@ -2499,7 +2523,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * over the views that take none there (pointerEvents none, a backdrop or a ring drawn over the stage) on to
      * the view whose slop holds it.
      */
-    private View slopTarget(float x, float y) {
+    View slopTarget(float x, float y) {
         ViewGroup group = container();
         float ox = group == this ? 0 : group.getLeft(), oy = group == this ? 0 : group.getTop();
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
@@ -2952,6 +2976,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
         LongOnly(View view) {
             this.view = view;
+        }
+
+        Box target() {
+            return target;
         }
 
         void forward(MotionEvent e, boolean taps, Mounter mounter) {

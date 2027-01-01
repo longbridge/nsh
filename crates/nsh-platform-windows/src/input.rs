@@ -251,14 +251,26 @@ pub(crate) enum Cursor {
     /// The arrow.
     #[default]
     Arrow,
+    /// The arrow with a plus.
+    Copy,
+    /// The arrow with a shortcut symbol.
+    Alias,
+    /// The arrow with a menu.
+    ContextMenu,
     /// A hand (`cursor: pointer`: links).
     Hand,
+    /// An open hand over something that can be dragged.
+    Grab,
+    /// A closed hand holding it.
+    Grabbing,
     /// The I-beam (text).
     Text,
     /// The I-beam on its side (vertical text).
     VerticalText,
     /// A crosshair.
     Crosshair,
+    /// A thick plus for selecting cells.
+    Cell,
     /// Four arrows.
     Move,
     /// Not allowed.
@@ -283,8 +295,8 @@ pub(crate) enum Cursor {
     Help,
     /// No cursor (`cursor: none`).
     Hidden,
-    /// A cursor of the system's or a page's (an `HCURSOR`): a web view's.
-    #[cfg_attr(not(feature = "webview"), allow(dead_code))]
+    /// A cursor by its handle (an `HCURSOR`): a page's in a web view, or a
+    /// native component's own.
     Native(isize),
 }
 
@@ -324,6 +336,8 @@ pub(crate) struct Input {
     taps: RefCell<TapCounter>,
     /// Non-primary mouse button presses tracked for `onAuxClick`.
     aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, Key>>,
+    /// The views that heard `onMouseDown` of a button still down.
+    mouse_downs: RefCell<input::MouseDownTracker<NshView>>,
     /// Two fingers pinching / rotating on the touchscreen.
     two: RefCell<Option<TwoFinger>>,
     /// A pinch by Ctrl + wheel (or a precision touchpad's pinch), with the
@@ -712,6 +726,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.mouse_buttons.set(0);
     input.taps.take();
     input.aux_clicks.borrow_mut().cancel_all();
+    input.mouse_downs.take();
     input.two.borrow_mut().take();
     input.zoom.borrow_mut().take();
     input.wheel.borrow_mut().take();
@@ -761,9 +776,14 @@ fn hoverable(view: &NshView) -> bool {
     input::hoverable(s.tracked, s.events)
 }
 
-fn update_hover_tracking(surface: &Surface, view: &NshView) {
-    let id = view.state().id;
-    if view.state().events.contains(EventKind::MouseMove) {
+/// Whether the mouse over `view` is followed, by its styles and listeners;
+/// returns the listeners, read once for the caller too.
+fn update_hover_tracking(surface: &Surface, view: &NshView) -> nsh_core::EventMask {
+    let (id, events) = {
+        let state = view.state();
+        (state.id, state.events)
+    };
+    if events.contains(EventKind::MouseMove) {
         surface.input.mouse_tracked.borrow_mut().insert(id);
     } else {
         surface.input.mouse_tracked.borrow_mut().remove(&id);
@@ -777,6 +797,7 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
         // matters again under the pointer.
         surface.input.hovered.borrow_mut().retain(|v| v != view);
     }
+    events
 }
 
 /// `view` was removed or deleted: it and the views in it leave the hover,
@@ -920,6 +941,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     let input = &surface.input;
     let inside = |candidate: &NshView| holds(view, candidate);
     input.aux_clicks.borrow_mut().cancel_removed(&inside);
+    input.mouse_downs.borrow_mut().cancel_removed(&inside);
     let item_inside = |item: &Item| {
         inside(item.view()) || matches!(item, Item::Area(_, target) if inside(target))
     };
@@ -1224,7 +1246,12 @@ pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
     // Press listeners and the cursor are read when a pointer goes down or
     // the window asks for the cursor (`WM_SETCURSOR`, on every move);
     // hover handlers have the view hovered (from the next move).
-    update_hover_tracking(surface, view);
+    let events = update_hover_tracking(surface, view);
+    surface
+        .input
+        .mouse_downs
+        .borrow_mut()
+        .events_changed(events);
 }
 
 /// The view's props changed.
@@ -1323,6 +1350,10 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
     Some(match cursor {
         C::Auto => return None,
         C::Default => Cursor::Arrow,
+        C::Cell => Cursor::Cell,
+        C::ContextMenu => Cursor::ContextMenu,
+        C::Alias => Cursor::Alias,
+        C::Copy => Cursor::Copy,
         C::Pointer => Cursor::Hand,
         C::Text => Cursor::Text,
         C::VerticalText => Cursor::VerticalText,
@@ -1330,16 +1361,14 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Progress => Cursor::Progress,
         C::Help => Cursor::Help,
         C::Crosshair => Cursor::Crosshair,
-        C::Move => Cursor::Move,
-        // Windows has no grab cursors: the hand offers to take, the four
-        // arrows show it is being moved.
-        C::Grab => Cursor::Hand,
-        C::Grabbing => Cursor::Move,
-        C::NotAllowed => Cursor::NotAllowed,
+        C::Move | C::AllScroll => Cursor::Move,
+        C::Grab => Cursor::Grab,
+        C::Grabbing => Cursor::Grabbing,
+        C::NotAllowed | C::NoDrop => Cursor::NotAllowed,
         C::ZoomIn => Cursor::ZoomIn,
         C::ZoomOut => Cursor::ZoomOut,
-        // Nor single-arrow or barred resize cursors: each resize cursor
-        // shows its axis's double arrow.
+        // Windows has no single-arrow or barred resize cursors: each
+        // resize cursor shows its axis's double arrow.
         C::ColResize | C::EwResize | C::EResize | C::WResize => Cursor::ResizeEw,
         C::RowResize | C::NsResize | C::NResize | C::SResize => Cursor::ResizeNs,
         C::NwseResize | C::NwResize | C::SeResize => Cursor::ResizeNwse,
@@ -1781,6 +1810,16 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         }
     }
     if raw_pointer(surface, key, &event) {
+        // The views that heard the button go down hear it go up, whatever
+        // takes the release.
+        if hovers && event.kind == PointerKind::Up {
+            if let Some(released) = released_button(event.button) {
+                let at = (event.x, event.y);
+                release_held(surface, at, event.modifiers, released, pen);
+            }
+        } else if hovers && event.kind == PointerKind::Cancel {
+            release_lost(surface, None, event.modifiers, pen);
+        }
         if event.kind == PointerKind::Cancel {
             surface
                 .input
@@ -1815,6 +1854,10 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     let time = event.time * 1000.0;
     match event.kind {
         PointerKind::Down => {
+            // [`down`] tells of the primary button.
+            let found = released_button(event.button)
+                .filter(|pressed| hovers && *pressed != MouseButton::Left)
+                .and_then(|pressed| mouse_down(surface, x, y, event.modifiers, pressed, pen));
             if hovers && event.button == 1 {
                 remember_pointer(surface, (root_id, x, y));
                 let pointer_type = if event.pen {
@@ -1823,7 +1866,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                     nsh_core::PointerType::Mouse
                 };
                 if !context_menu_for(surface, x, y, event.modifiers, pointer_type) {
-                    aux_click_down(surface, key, x, y, AuxClickButton::Right);
+                    aux_click_down(surface, found, key, x, y, AuxClickButton::Right);
                 } else {
                     surface.input.aux_clicks.borrow_mut().cancel_button(
                         &root_id,
@@ -1833,11 +1876,10 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 }
                 return;
             }
-            // Any press elsewhere clears a text selection, except on a
-            // control, which may act on it.
-            if !keeps_selection(surface, x, y, key != Key::Mouse) {
-                crate::text::window_pressed(surface, x, y);
-                crate::selectable_view::window_pressed(surface, x, y);
+            // [`down`] does it for the primary button and fingers, after
+            // `onMouseDown`.
+            if hovers && event.button != 0 {
+                clear_selection(surface, key, x, y);
             }
             if hovers {
                 remember_pointer(surface, (root_id, x, y));
@@ -1846,7 +1888,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                     // The mouse's or stylus's back button goes back, as in browsers.
                     3 => {
                         if !crate::navigation::go_back(surface) {
-                            aux_click_down(surface, key, x, y, AuxClickButton::Back);
+                            aux_click_down(surface, found, key, x, y, AuxClickButton::Back);
                         } else {
                             surface.input.aux_clicks.borrow_mut().cancel_button(
                                 &root_id,
@@ -1860,7 +1902,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                         if let Some(aux) =
                             released_button(other).and_then(AuxClickButton::from_mouse_button)
                         {
-                            aux_click_down(surface, key, x, y, aux);
+                            aux_click_down(surface, found, key, x, y, aux);
                         }
                         return;
                     }
@@ -1916,6 +1958,9 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 .aux_clicks
                 .borrow_mut()
                 .cancel_pointer(&root_id, &key);
+            if hovers {
+                release_lost(surface, None, event.modifiers, pen);
+            }
             up(surface, key, None, time, true);
             if event.pen {
                 leave(surface, &root, x, y, event.modifiers, pen);
@@ -2825,6 +2870,15 @@ fn put(surface: &Surface, p: Pointer) {
     surface.input.pointers.borrow_mut().push(p);
 }
 
+/// Any press elsewhere clears a text selection, except on a control, which
+/// may act on it.
+fn clear_selection(surface: &Surface, key: Key, x: f32, y: f32) {
+    if !keeps_selection(surface, x, y, key != Key::Mouse) {
+        crate::text::window_pressed(surface, x, y);
+        crate::selectable_view::window_pressed(surface, x, y);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn down(
     surface: &Rc<Surface>,
@@ -2840,7 +2894,15 @@ fn down(
     if let Some(stale) = take(surface, key) {
         finish(surface, stale, true);
     }
-    let Some(mut hit) = pick(&surface.input_root(), x, y, true) else {
+    let hit = pick(&surface.input_root(), x, y, true);
+    // A pen counts as the mouse here.
+    if !matches!(key, Key::Touch(_)) && surface.input.mouse_downs.borrow().listens() {
+        let over = hit.as_ref().map(|hit| &hit.view);
+        let pen = surface.input.last_pen.get();
+        mouse_down_over(surface, over, (x, y), modifiers, MouseButton::Left, pen);
+    }
+    clear_selection(surface, key, x, y);
+    let Some(mut hit) = hit else {
         return;
     };
     let touch = key != Key::Mouse;
@@ -4517,8 +4579,8 @@ fn mouse_moved(
 
 /// `onMouseUp` of the views under the pointer at `(x, y)` (root coordinates)
 /// and the views they are inside, inside out, each with the pointer in it and
-/// the button that was released. A real release only: a cancelled press is
-/// not one.
+/// the button that was released, and of those that heard it go down
+/// ([`input::MouseDownTracker`]).
 fn mouse_up(
     surface: &Surface,
     x: f32,
@@ -4527,20 +4589,136 @@ fn mouse_up(
     button: MouseButton,
     pen: Option<PenPointer>,
 ) {
-    let Some(hit) = pick(&surface.input_root(), x, y, true) else {
-        return;
+    let mut over = Vec::new();
+    let mut current = pick(&surface.input_root(), x, y, true).map(|hit| hit.view);
+    while let Some(view) = current {
+        current = view.parent_view();
+        if view.state().events.contains(EventKind::MouseUp) {
+            over.push(view);
+        }
+    }
+    let views = surface.input.mouse_downs.borrow_mut().release(button, over);
+    for view in &views {
+        tell_mouse_up(surface, view, (x, y), modifiers, button, pen);
+    }
+}
+
+/// `onMouseUp` of `view`, if it listens, with the pointer at `(x, y)` (root
+/// coordinates).
+fn tell_mouse_up(
+    surface: &Surface,
+    view: &NshView,
+    (x, y): (f32, f32),
+    modifiers: Modifiers,
+    button: MouseButton,
+    pen: Option<PenPointer>,
+) {
+    let id = {
+        let state = view.state();
+        if !state.events.contains(EventKind::MouseUp) {
+            return;
+        }
+        state.id
     };
-    for view in chain(&hit.view) {
-        let id = {
-            let state = view.state();
-            if !state.events.contains(EventKind::MouseUp) {
-                continue;
-            }
-            state.id
-        };
-        let (location_x, location_y) = local(&view, x, y);
+    let (location_x, location_y) = local(view, x, y);
+    let event = with_pen(
+        nsh_core::MouseEvent::released(
+            point(Points(location_x), Points(location_y)),
+            point(Points(x), Points(y)),
+            modifiers.core(),
+            button,
+        ),
+        pen,
+    );
+    surface.event(id, EventKind::MouseUp, EventPayload::Mouse(event));
+}
+
+/// `button` went up at `at`: only the views that heard it go down hear it.
+fn release_held(
+    surface: &Surface,
+    at: (f32, f32),
+    modifiers: Modifiers,
+    button: MouseButton,
+    pen: Option<PenPointer>,
+) {
+    let held = surface
+        .input
+        .mouse_downs
+        .borrow_mut()
+        .release(button, Vec::new());
+    for view in &held {
+        tell_mouse_up(surface, view, at, modifiers, button, pen);
+    }
+}
+
+/// `button` (every button held without one) goes up for the views that heard
+/// it go down: something else took the mouse, and its release may never come.
+fn release_lost(
+    surface: &Surface,
+    button: Option<MouseButton>,
+    modifiers: Modifiers,
+    pen: Option<PenPointer>,
+) {
+    let input = &surface.input;
+    let lost = input.mouse_downs.borrow_mut().lost(button);
+    if lost.is_empty() {
+        return;
+    }
+    let pressed = input.mouse_downs.borrow().pressed_at();
+    let last = input.last.get().map(|(_, x, y)| (x, y));
+    let at = last.unwrap_or((pressed.x.0, pressed.y.0));
+    for (button, views) in lost {
+        for view in &views {
+            tell_mouse_up(surface, view, at, modifiers, button, pen);
+        }
+    }
+}
+
+/// [`mouse_down_over`] of the view at `(x, y)`, for the buttons other than
+/// the primary one, whose [`down`] has found that view. What it found, for
+/// [`aux_click_down`]; nothing while no view listens.
+fn mouse_down(
+    surface: &Surface,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+    button: MouseButton,
+    pen: Option<PenPointer>,
+) -> Option<Hit> {
+    if !surface.input.mouse_downs.borrow().listens() {
+        return None;
+    }
+    let hit = pick(&surface.input_root(), x, y, true);
+    let over = hit.as_ref().map(|hit| &hit.view);
+    mouse_down_over(surface, over, (x, y), modifiers, button, pen);
+    hit
+}
+
+/// `onMouseDown` of `over`, the view under the mouse at `(x, y)` (root
+/// coordinates), and the views it is inside, inside out, before what the
+/// press does. They hear the button's `onMouseUp` wherever it is released
+/// ([`mouse_up`]). Only while a view listens ([`input::MouseDownTracker::listens`]).
+fn mouse_down_over(
+    surface: &Surface,
+    over: Option<&NshView>,
+    (x, y): (f32, f32),
+    modifiers: Modifiers,
+    button: MouseButton,
+    pen: Option<PenPointer>,
+) {
+    release_lost(surface, Some(button), modifiers, pen);
+    let mut heard = Vec::new();
+    let mut current = over.cloned();
+    while let Some(view) = current {
+        current = view.parent_view();
+        if view.state().events.contains(EventKind::MouseDown) {
+            heard.push(view);
+        }
+    }
+    for view in &heard {
+        let (location_x, location_y) = local(view, x, y);
         let event = with_pen(
-            nsh_core::MouseEvent::released(
+            nsh_core::MouseEvent::pressed(
                 point(Points(location_x), Points(location_y)),
                 point(Points(x), Points(y)),
                 modifiers.core(),
@@ -4548,8 +4726,14 @@ fn mouse_up(
             ),
             pen,
         );
-        surface.event(id, EventKind::MouseUp, EventPayload::Mouse(event));
+        surface.event(view.id(), EventKind::MouseDown, EventPayload::Mouse(event));
     }
+    let at = point(Points(x), Points(y));
+    surface
+        .input
+        .mouse_downs
+        .borrow_mut()
+        .press(button, at, heard);
 }
 
 /// Cancels tracked non-primary presses, clears `alt_combo`, and clears retained
@@ -4639,9 +4823,18 @@ pub(crate) fn window_closed(surface: &Surface, root: &NshView) {
     );
 }
 
-fn aux_click_down(surface: &Surface, key: Key, x: f32, y: f32, button: AuxClickButton) {
+/// The press of an `onAuxClick` at `(x, y)`.
+/// `found` is what [`mouse_down`] found there, so the press looks once.
+fn aux_click_down(
+    surface: &Surface,
+    found: Option<Hit>,
+    key: Key,
+    x: f32,
+    y: f32,
+    button: AuxClickButton,
+) {
     let root = surface.input_root();
-    let Some(hit) = pick(&root, x, y, true) else {
+    let Some(hit) = found.or_else(|| pick(&root, x, y, true)) else {
         surface
             .input
             .aux_clicks
@@ -6146,7 +6339,17 @@ mod tests {
         use nsh_core::Cursor as C;
         assert_eq!(css_cursor(C::Auto), None);
         assert_eq!(css_cursor(C::Default), Some(Cursor::Arrow));
+        assert_eq!(css_cursor(C::ContextMenu), Some(Cursor::ContextMenu));
+        assert_eq!(css_cursor(C::Alias), Some(Cursor::Alias));
+        assert_eq!(css_cursor(C::Copy), Some(Cursor::Copy));
+        assert_eq!(css_cursor(C::Cell), Some(Cursor::Cell));
+        assert_eq!(css_cursor(C::Crosshair), Some(Cursor::Crosshair));
+        assert_eq!(css_cursor(C::AllScroll), Some(Cursor::Move));
+        assert_eq!(css_cursor(C::NoDrop), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::Pointer), Some(Cursor::Hand));
+        assert_eq!(css_cursor(C::Grab), Some(Cursor::Grab));
+        assert_eq!(css_cursor(C::Grabbing), Some(Cursor::Grabbing));
+        assert_eq!(css_cursor(C::Move), Some(Cursor::Move));
         assert_eq!(css_cursor(C::NotAllowed), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::None), Some(Cursor::Hidden));
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));

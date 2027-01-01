@@ -203,7 +203,8 @@ show it, which the editor does itself for its caret, and doing it again moved th
 animated, when the editor took the focus. While the text scrolls it stays where it is, from the second move on, and
 goes to the caret when the scroll ends, the caret moves or an input method starts to compose (`sink_place.rs`, which
 `RichEditor`'s sink uses too): in its parent it moves, unlike the text, and on macOS a view that moves has AppKit lay
-out the whole window and update its tracking areas on that frame. It holds only what was just typed: each `onChange` is
+out the whole window and update its tracking areas on that frame. On macOS an input method asks for the caret before
+that move, so its question waits for it (`text_input::catch_up`). It holds only what was just typed: each `onChange` is
 compared with what it held around the place in it the caret stands for, and the difference becomes Backspaces,
 forward deletions (one per grapheme deleted) and typed text at every selection (`sink_changed`, `sink_text.rs`), which is how autocorrection and
 input methods that replace their text work. The caret stands for the sink's end until the platform moves the sink's
@@ -217,6 +218,11 @@ the composed text's width in that font, and the
 placeholder hides while a composition shows in an empty editor. The sink is emptied when the caret moves (unless a composition is under way) and once it holds 256 bytes.
 A press while an input method composes first ends the composition where it was typed, as in a native text field, and is
 made once the commit is in the text (`Ed::after_composition`).
+`onCompositionChange` (`EditorEvent::CompositionChange(bool)`) reports a composition's start and end, last in
+`Ed::composition`: after the committed text's `onChange`, with the text, selections and sink settled, since an observer
+can replace the text or remove the editor. A text the app sets (`value`, `setValue`) whose change reaches the line
+composed in ends the composition (`Ed::replace_text`, `end_composition_for_app`), as `RichEditor` does: the sink gets
+`commit_composition`, and what the platform reports before that end is not typed into the new text (`Sink::ending`).
 A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
 forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
 access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when

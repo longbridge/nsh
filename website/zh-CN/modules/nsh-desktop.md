@@ -199,7 +199,8 @@ let Some(doc) = open_window(
 | 窗口外框 | `title` | 显示在标题栏、任务栏、窗口切换器中，也提供给辅助技术。浏览器中没有窗口：页面的标题来自 [`Head`](./nsh-web.md#head)，显示在标签页上。 |
 | | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controls: "app"` 在隐藏的标题栏中不显示系统窗口按钮，供自己绘制按钮的应用使用（[见下](#自定义窗口按钮)）；`"system"`（默认）保留系统按钮。`controlsOffset`（`{ x, y }`）设置隐藏标题栏中 macOS 红绿灯的位置；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里，按钮高度减到 24 点时 `y` 不再增加；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
 | | `frame` | `"default"`，或 `"none"`：没有标题栏和边框，由应用绘制全部内容。 |
-| 尺寸 | `minSize`、`maxSize` | 用户或 `sizeToContent` 能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。 |
+| 外观 | `colorScheme` | `"light"`、`"dark"` 或 `null`（默认）：窗口自己的配色方案，或跟随应用。它的标题栏和边框、背景材质、从它打开的菜单和弹出框，以及窗口内的 `colorScheme()`、`dark()`、`dark:` 类和主题颜色都跟随它。见[窗口的配色方案](#窗口的配色方案)。 |
+| 尺寸 | `minSize`、`maxSize` | 用户或 `sizeToContent` 能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。在 macOS 上（GPUI 应用暂不支持），窗口打开时的尺寸也在两者之间：`defaultSize`（不给时为平台的尺寸）和 `restoreBounds` 恢复的尺寸超出时以它们为准。 |
 | | `aspectRatio` | 用户调整大小时内容保持的比例：宽除以高（`16 / 9`），用户拖动边或角时视频、画布始终铺满窗口。`null` 清除。只限制用户的调整：`setBounds`、`sizeToContent` 和最大化不受它约束；设置后窗口保持当前尺寸，直到用户调整。Windows 和 macOS 支持（GPUI 应用只有 macOS）；Linux 暂不支持（[见下文](#宽高比)）。 |
 | | `sizeToContent` | `true`、`"width"` 或 `"height"`：窗口跟随内容布局后的尺寸，原生完成，不经过 JS。 |
 | 行为 | `resizable`、`movable`、`minimizable`、`maximizable`、`closable` | 用户能对它做什么。应用的请求不受它们限制。 |
@@ -223,6 +224,84 @@ macOS 使用 `NSScreenSaverWindowLevel`（1000）。Windows 上的置顶效果�
 `"overlay"` 默认使用 `"aboveDock"`，点击会穿透。要让浮层接收点击，请设置 `pointerEvents: "auto"`。
 
 平台的窗口没有的属性会被保留，在那里不起作用：Linux Wayland 上由合成器放置窗口和安排层叠，而在 X11 上位置、层级和 `taskbar` 通过 EWMH 提示请求。
+
+### 窗口的配色方案
+
+窗口可以使用自己的配色方案，与应用的不同：例如在浅色主窗口旁边用深色显示查看器或终端，和 SwiftUI 的 `preferredColorScheme`、UIKit 的 `UIWindow.overrideUserInterfaceStyle`、AppKit 的 `NSWindow.appearance`、WinUI 的 `RequestedTheme` 一样。窗口打开时就是这个配色，不会先以应用的配色闪一帧。
+
+```tsx tabs
+import { signal } from "nsh";
+import { currentWindow, Window } from "nsh/desktop";
+
+const dark = signal(true);
+
+function Viewer() {
+  return (
+    <Window id="viewer" title="Viewer" colorScheme={dark() ? "dark" : null}>
+      <ViewerContent />
+    </Window>
+  );
+}
+
+function ViewerContent() {
+  const win = currentWindow();
+  // 也可以像其他属性一样在它的 ref 上设置：`null` 恢复跟随应用。
+  const light = () => win.set({ colorScheme: "light" });
+  // …
+}
+```
+
+```rust tabs
+use nsh_core::platform::ColorScheme;
+
+fn viewer(dark: Signal<bool>) -> impl IntoElement {
+    window()
+        .id("viewer")
+        .title("Viewer")
+        .attributes(move || {
+            let mut attributes = WindowAttributes::default();
+            attributes.color_scheme = Some(dark.get().then_some(ColorScheme::Dark));
+            attributes
+        })
+        .content(viewer_content)
+}
+```
+
+在窗口内，`colorScheme()`、`accentColor()` 的色调、`token()`、`dark:` 类，以及 Rust 中的 `dark()` 和 `theme()` 的颜色都按窗口的配色方案取值，`nsh/base` 的组件也一样。没有设置的窗口跟随应用（`setColorScheme`、`nsh.json` 的 `"appearance"`，否则是系统的），与外层窗口无关。设置它不会改变应用自己的选择。在应用根组件中，`currentWindow()` 就是主窗口：这个属性像对其他窗口一样作用于它。iOS、Android、Web 和终端里没有窗口，它和其他窗口属性一样不起作用。
+
+事件处理函数（`onPress` 等，以及 Rust 的监听函数）读取的是事件所在视图那个窗口的配色方案，所以按一下就能根据读到的值切换它所在的窗口。快捷键和菜单读取它们所属窗口的配色方案：
+
+- 窗口的快捷键（在窗口内组件里调用的 `keymap.bind`，Rust 的 `on_key`）：那个窗口的。
+- `contextMenu` 的菜单项：它所在视图那个窗口的。
+- `Menu.popup` 弹出的菜单项：弹出它的代码所读取的窗口，在按下的处理函数里就是被按下视图那个窗口的。
+- 应用自己的、不属于任何窗口的：用 `scope: "app"` 或在应用根中绑定的快捷键、`keymap.onAction` 的处理函数、应用菜单、Dock 和托盘菜单以及全局快捷键。它们读取获得焦点的窗口（按键所到的窗口、菜单栏所作用的窗口）的配色方案；应用的窗口都没有焦点时读取主窗口的。
+
+之后独立运行的代码，例如定时器回调或 `await` 之后的部分，不属于任何窗口：它读取的是主窗口的。请在处理函数里、第一个 `await` 之前读取，或者把配色方案存在自己的 signal 里再切换它：
+
+```tsx
+import { colorScheme } from "nsh";
+import { Button } from "nsh/base";
+import { currentWindow } from "nsh/desktop";
+
+function SchemeButton() {
+  const win = currentWindow();
+  return (
+    <Button
+      onPress={async () => {
+        // 查看器窗口的配色，在 await 之前读取。
+        const scheme = colorScheme();
+        await saveLayout();
+        win.set({ colorScheme: scheme === "dark" ? "light" : "dark" });
+      }}
+    />
+  );
+}
+```
+
+- **macOS**：设置窗口的 `NSWindow.appearance`，它的标题栏、背景材质、表单和菜单都随之变化，还有它的弹出框面板和根视图后面的背景。
+- **Windows**：边框和标题栏（DWM 的沉浸式深色模式，Mica 和 Acrylic 的色调也随之变化）、标题栏上的按钮和菜单栏、根视图后面的背景，以及它的浮层弹出窗口。
+- **Linux**：窗口的背景和 NSH 绘制的内容、隐藏标题栏时的窗口按钮和右键菜单。GTK 的深色偏好是整个显示器的设置：GTK 主题自己绘制的部分（主题提供的标题栏、文件选择器等 GTK 对话框、应用嵌入的 GTK 控件）保持应用的配色。
+- **GPUI**（嵌入）：窗口里 NSH 的内容跟随它；窗口边框和 GPUI 自己绘制的部分属于宿主应用，保持宿主的外观。
 
 ### 宽高比
 
@@ -733,7 +812,7 @@ if (path) {
 
 `openPath(path)` 用默认应用打开本地文件或文件夹，`revealPath(path)` 在文件管理器（Finder、文件资源管理器、桌面的文件管理器）中选中显示它，`moveToTrash(path)` 把它移到废纸篓（Windows 上为回收站）。它们从 `nsh/desktop` 导入；Rust 代码对应 `nsh_core::prelude` 的 `open_path`、`reveal_path` 和 `move_to_trash`。
 
-`openPath` 和 `revealPath` 接受 `capabilities.fs.read` 授权的绝对路径，或用户选择、保存、粘贴、拖入的路径，否则以 `ERR_ACCESS_DENIED` 拒绝。`openUrl` 不打开 `file:` URL，请用 `openPath`。用 `openPath` 打开程序、脚本或应用包会运行它，和在文件管理器中双击一样，因此 `fs.read` 只授权给应用确实要从中打开文件的文件夹。`moveToTrash` 会移除该项，因此需要 `capabilities.fs.write` 覆盖该绝对路径（或在 `FileDialog.saveFile` 中选定的路径）。系统告知去向时（macOS）返回新路径，否则返回 `null`；符号链接移动的是链接本身，而不是它指向的内容。三者在 iOS、Android 和 Web 上都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
+`openPath` 和 `revealPath` 接受 `capabilities.fs.read` 授权的绝对路径，或用户选择、保存、粘贴、拖入的路径，否则以 `ERR_ACCESS_DENIED` 拒绝。`openUrl` 不打开 `file:` URL，请用 `openPath`。用 `openPath` 打开程序、脚本或应用包会运行它，和在文件管理器中双击一样，因此 `fs.read` 只授权给应用确实要从中打开文件的文件夹。`moveToTrash` 会移除该项，因此需要 `capabilities.fs.write` 覆盖该绝对路径（或在 `FileDialog.saveFile` 中选定的路径）。系统告知去向时（macOS）返回新路径，否则返回 `null`；符号链接移动的是链接本身，而不是它指向的内容。与 `fs/promises` 不同，根目录 `"/"` 在这里不包含 WSL 发行版：三者都以 `ERR_ACCESS_DENIED` 拒绝这类路径。三者在 iOS、Android 和 Web 上都以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝。
 
 ### 单实例
 
@@ -1069,7 +1148,7 @@ const Menu: {
 
 每个应用菜单都会补上平台的标准菜单，应用只需列出自己的菜单：macOS 上，最前面是应用菜单（关于、隐藏、隐藏其他、全部显示、退出），应用第一个菜单之后是编辑菜单，最后是窗口菜单（最小化、缩放、全屏、关闭）；Windows 和 Linux 上，第一个菜单之后是编辑菜单，第一个菜单末尾是退出。编辑角色把撤销、重做、剪切、复制、粘贴和全选交给获得焦点的文本框，补上的菜单项由平台按应用语言显示标签。菜单已有的部分保持不变：任意位置有编辑角色就不再添加编辑菜单，第一个菜单含关于或隐藏就作为应用菜单，有窗口角色就作为窗口菜单。在 macOS 上，其他菜单中的 `quit` 角色（跨平台 File 菜单里的退出）会移到应用菜单。不调用 `setApplicationMenu` 时，macOS 显示标准菜单栏，Windows 和 Linux 不显示菜单栏。
 
-在 iPad 上，应用的菜单会加入系统主菜单，系统主菜单已有编辑命令和关闭。标题与系统菜单相同的菜单（File、View）并入该菜单，含编辑角色的菜单并入编辑菜单。带 `role` 的菜单项不显示，带 `onSelect` 的 `about` 除外。应用的快捷键会取代系统菜单中相同的快捷键（`mod+f`、`mod+,`）；两个菜单项使用同一快捷键时，第一个保留它。`keymap` 绑定了同一个键时，只执行该绑定。文本框保留自己的编辑键，输入法组字时不会选中任何菜单项。在 iPhone 上，快捷键在硬件键盘上有效，但没有列出它们的界面。嵌入其他 iOS 应用时，不会向那个应用的菜单添加内容。
+在 iPad 上，应用的菜单会加入系统主菜单，系统主菜单已有编辑命令和关闭。标题与系统菜单相同的菜单（File、View）并入该菜单，含编辑角色的菜单并入编辑菜单。标题可以用内置菜单翻译支持的任一语言，不必与 iPad 的语言一致，合并后的菜单显示应用的标题。带 `role` 的菜单项不显示，带 `onSelect` 的 `about` 除外。应用的快捷键会取代系统菜单中相同的快捷键（`mod+f`、`mod+,`）；两个菜单项使用同一快捷键时，第一个保留它。`keymap` 绑定了同一个键时，只执行该绑定。文本框保留自己的编辑键，输入法组字时不会选中任何菜单项。在 iPhone 上，快捷键在硬件键盘上有效，但没有列出它们的界面。嵌入其他 iOS 应用时，不会向那个应用的菜单添加内容。
 
 ### 标题栏中的菜单栏
 
