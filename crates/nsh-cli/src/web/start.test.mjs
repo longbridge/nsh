@@ -152,6 +152,19 @@ test("an app with GPU views gets the runtime this browser can draw them with", a
     assert.deepEqual(await run({ requestAdapter: () => Promise.reject(new Error("blocked")) }, true), other);
     // With neither, the usual runtime reports it.
     assert.deepEqual(await run(undefined, false), usual);
+    // The app does not wait for an adapter that never comes: its usual runtime starts it.
+    const { setTimeout: later } = globalThis;
+    const waits = [];
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      waits.push(ms);
+      return later(fn, 0, ...args);
+    };
+    try {
+      assert.deepEqual(await run({ requestAdapter: () => new Promise(() => {}) }, true), usual);
+    } finally {
+      globalThis.setTimeout = later;
+    }
+    assert.ok(waits.includes(1000), `waited ${waits}`);
     // An app without GPU views asks for no adapter.
     const asked = { requestAdapter: () => assert.fail("asked for an adapter") };
     assert.equal((await run(asked, true, {})).webgl, false);

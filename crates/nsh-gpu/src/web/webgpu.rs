@@ -26,9 +26,12 @@ impl Surface {
         &self,
         gpu: &Gpu,
         (width, height): (u32, u32),
-    ) -> Option<wgpu::TextureFormat> {
+    ) -> Result<wgpu::TextureFormat, &'static str> {
         let caps = self.0.get_capabilities(&gpu.adapter);
-        let mut config = self.0.get_default_config(&gpu.adapter, width, height)?;
+        let mut config = self
+            .0
+            .get_default_config(&gpu.adapter, width, height)
+            .ok_or("No compatible WebGPU canvas configuration")?;
         // The canvas's preferred format comes first; the frame is 8-bit
         // RGBA or BGRA, as `GpuFrame::format` promises.
         if let Some(format) = caps.formats.iter().copied().find(|f| {
@@ -46,7 +49,7 @@ impl Surface {
             config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
         }
         self.0.configure(&gpu.device, &config);
-        Some(config.format)
+        Ok(config.format)
     }
 
     /// The texture of the next frame.

@@ -81,10 +81,14 @@ const loadFont = (font) => {
 // Whether an app with GPU views draws them with WebGL 2: this browser has no
 // WebGPU, or has it and gives no adapter (a blocked driver, some systems).
 // Without WebGL 2 either, its usual runtime reports it. Asked as the runtime
-// downloads, which takes longer.
+// downloads, which takes longer; the app does not wait for an answer that
+// does not come, and starts with its usual runtime.
 async function drawsWithWebGl() {
   if (!app.webgl) return false;
-  const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(resolve, 1000, true); });
+  const adapter = await Promise.race([navigator.gpu?.requestAdapter().catch(() => null), late]);
+  clearTimeout(timer);
   return !adapter && !!document.createElement("canvas").getContext("webgl2");
 }
 

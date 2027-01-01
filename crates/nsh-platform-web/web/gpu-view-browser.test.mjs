@@ -5,7 +5,7 @@
 // renders a change, and gets the frames it asks for. Both use one download of the GPU side module; without WebGPU
 // or its adapter the page loads the runtime that draws with WebGL 2, and without WebGL 2 either the views still mount
 // but the page needs no such download. Each failed renderer reports one error; a new renderer can retry a failed
-// download.
+// download. A view larger than WebGL 2 can draw reports it and leaves the rest of the app as it is.
 //
 // Run: nsh package tests/web/gpu-view --target web -o <dir>, then
 //   NSH_GPU_VIEW_SITE=<dir>/<the site> node --test crates/nsh-platform-web/web/gpu-view-browser.test.mjs
@@ -153,6 +153,11 @@ const NO_WEBGL = `const { getContext } = HTMLCanvasElement.prototype;
   HTMLCanvasElement.prototype.getContext = function (id, ...rest) {
     return id === 'webgl2' ? null : getContext.call(this, id, ...rest);
   };`;
+// The views of 200 px are larger than this, those of 60 px are not.
+const SMALL_WEBGL = `const { getParameter } = WebGL2RenderingContext.prototype;
+  WebGL2RenderingContext.prototype.getParameter = function (name) {
+    return name === this.MAX_TEXTURE_SIZE ? 150 : getParameter.call(this, name);
+  };`;
 
 /** The runtimes of the packaged page: the usual one, and the one that draws with WebGL 2. */
 function runtimes() {
@@ -195,7 +200,7 @@ for (const [how, setup] of [['WebGPU'], ['WebGL 2 without WebGPU', NO_WEBGPU], [
           for (const [x, y] of [[45, 10], [15, 30], [45, 30]]) {
             assert.ok(near(shown = await pixel(corner.x + x, corner.y + y), [255, 255, 255]), `around the square ${shown}`);
           }
-          assert.equal(await evaluate("document.querySelectorAll('canvas.nsh-gpu').length"), 4);
+          assert.equal(await evaluate("document.querySelectorAll('canvas.nsh-gpu').length"), 5);
           // A renderer that WebGL 2 cannot run says so.
           const storage = "document.querySelector('[data-testid=storage]')?.textContent";
           if (setup) await until(`${storage} === 'The GPU renderer cannot draw with WebGL 2'`, 'the unsupported renderer');
@@ -279,3 +284,39 @@ test('a renderer that starts to animate while it renders a change gets its next 
       server.close();
     }
   });
+
+test('a GPU view larger than WebGL 2 can draw reports it once, and draws again at a size it can', options, async () => {
+  const server = await serve(site);
+  try {
+    await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, pixel, press, logs }) => {
+      const text = (id) => `document.querySelector('[data-testid=${id}]')?.textContent`;
+      const failures = `${text('failures')}?.split(', ').sort()`;
+      const message = 'The GPU view is larger than WebGL 2 can draw';
+      const shows = async (rgb, what) => {
+        const [x, y] = await evaluate(`(() => { const r = document.querySelector('[data-testid=widened]').getBoundingClientRect();
+          return [r.left + 30, r.top + 20]; })()`);
+        let shown;
+        for (let i = 0; i < 50 && !near(shown = await pixel(x, y), rgb); i++) await new Promise((r) => setTimeout(r, 100));
+        assert.ok(near(shown, rgb), `${what}: ${shown}; console:\n${logs.join('\n')}`);
+      };
+      // Too large from the start: each says so, and the smaller ones draw.
+      await until(`${failures}?.length >= 2`, 'an error from each view that is too large');
+      await until(`${text('corner-drawn')} === 'drawn'`, 'the square');
+      await shows([255, 0, 0], 'the narrow view');
+      // Too large after a frame: none of it is left, rather than a part of the new one.
+      await press('widen');
+      await until(`${text('widen')} === '${message}'`, 'an error from the widened view');
+      await shows([255, 255, 255], 'the widened view');
+      // The app goes on, and the view draws again once narrow.
+      await press('fill');
+      await until(`${text('add')}.includes('#00ff00')`, 'a color change');
+      await press('widen');
+      await shows([0, 255, 0], 'the view narrow again');
+      assert.equal(await evaluate(text('widen')), message);
+      assert.deepEqual(await evaluate(failures), [`fill: ${message}`, `settle: ${message}`]);
+      assert.equal(await evaluate(text('drawn')), 'none');
+    }, NO_WEBGPU + SMALL_WEBGL);
+  } finally {
+    server.close();
+  }
+});

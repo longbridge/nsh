@@ -23,6 +23,8 @@ pub(super) struct Shared {
     context: web_sys::WebGl2RenderingContext,
     surface: wgpu::Surface<'static>,
     config: RefCell<wgpu::SurfaceConfiguration>,
+    /// The longest side it can have, in pixels.
+    longest: u32,
 }
 
 /// A view's canvas, which takes a copy of its frames.
@@ -48,23 +50,29 @@ impl Surface {
         })
     }
 
-    /// Sizes the canvas; the format of its frames.
+    /// Sizes the canvas; the format of its frames. A view too large for the
+    /// shared canvas shows none of them, rather than a part of one.
     pub(super) fn configure(
         &self,
         gpu: &Gpu,
         (width, height): (u32, u32),
-    ) -> Option<wgpu::TextureFormat> {
+    ) -> Result<wgpu::TextureFormat, &'static str> {
+        if width.max(height) > gpu.shared.longest {
+            self.canvas.set_width(0);
+            self.canvas.set_height(0);
+            return Err("The GPU view is larger than WebGL 2 can draw");
+        }
         self.canvas.set_width(width);
         self.canvas.set_height(height);
         // A frame replaces the one before, transparent pixels too. Sizing
         // the canvas reset its context: set here again, not on each frame.
         // The setter does not throw.
         let _ = self.context.set_global_composite_operation("copy");
-        Some(gpu.shared.config.borrow().format)
+        Ok(gpu.shared.config.borrow().format)
     }
 
     /// The texture of the next frame: the shared surface's, at this view's
-    /// size.
+    /// size, one [`Surface::configure`] took.
     pub(super) fn texture(
         &self,
         gpu: &Gpu,
@@ -188,6 +196,7 @@ pub(super) async fn open() -> Result<Gpu, String> {
     config.format = wgpu::TextureFormat::Rgba8Unorm;
     // The first view configures it.
     (config.width, config.height) = (0, 0);
+    let longest = device.limits().max_texture_dimension_2d;
     Ok(Gpu {
         update: std::hint::black_box(Runtime::draw as fn(&'static Runtime, Update)),
         instance,
@@ -199,6 +208,7 @@ pub(super) async fn open() -> Result<Gpu, String> {
             context,
             surface,
             config: RefCell::new(config),
+            longest,
         },
     })
 }

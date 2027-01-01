@@ -472,22 +472,13 @@ pub(crate) fn rust_app_platform(platform: &str) -> String {
 /// code blocks highlighted, whatever `nsh-base`'s defaults are.
 pub(super) const HIGHLIGHT: &str = ", features = [\"highlight\"]";
 
-/// How the crates of the web runtimes name `nsh-gpu`: only that for the
-/// browsers without WebGPU takes it.
-const WEBGL: &str = ", optional = true, features = [\"webgl\"]";
-
 impl Nsh {
-    /// The feature `webgl` of a web runtime's crate and its dependency on
-    /// `nsh-gpu`, for its manifest; nothing with an nsh from before it
-    /// ([`Nsh::has_webgl`]).
-    pub(super) fn webgl(&self) -> (&'static str, String) {
-        if !self.has_webgl() {
-            return ("", String::new());
-        }
-        (
-            "# GPU views draw with WebGL 2, for the browsers without WebGPU.\n\
-             webgl = [\"dep:nsh-gpu\"]\n",
-            format!("nsh-gpu = {}\n", self.dep("nsh-gpu", WEBGL)),
+    /// The dependency on `nsh-gpu` of the web runtime for the browsers
+    /// without WebGPU, for its manifest: GPU views draw with WebGL 2.
+    pub(super) fn webgl_dep(&self) -> String {
+        format!(
+            "# GPU views draw with WebGL 2.\nnsh-gpu = {}\n",
+            self.dep("nsh-gpu", ", features = [\"webgl\"]")
         )
     }
 }

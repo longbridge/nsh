@@ -96,6 +96,9 @@ struct View {
     renderer: Option<Box<dyn GpuRenderer>>,
     /// A permanent setup error was already reported for this renderer.
     failed: bool,
+    /// The error reported is its canvas, not configured at this size:
+    /// the next size is tried.
+    unfit: bool,
     generation: u64,
     prepared: bool,
     surface: Option<backend::Surface>,
@@ -252,7 +255,7 @@ impl Runtime {
         let Some(view) = views.get_mut(&id) else {
             return;
         };
-        if view.failed {
+        if view.failed && !view.unfit {
             return;
         }
         let Some(renderer) = view.renderer.as_mut() else {
@@ -291,13 +294,21 @@ impl Runtime {
             && view.size.0 > 0
             && view.size.1 > 0
         {
-            let Some(format) = surface.configure(&gpu, view.size) else {
-                self.fail(id, view, "No compatible WebGPU canvas configuration");
-                return;
-            };
-            view.format = format;
-            view.configured = true;
-            view.dirty = true;
+            match surface.configure(&gpu, view.size) {
+                Ok(format) => {
+                    view.format = format;
+                    view.configured = true;
+                    view.dirty = true;
+                    if std::mem::take(&mut view.unfit) {
+                        view.failed = false;
+                    }
+                }
+                Err(message) => {
+                    if !std::mem::replace(&mut view.unfit, true) {
+                        self.fail(id, view, message);
+                    }
+                }
+            }
         }
     }
 
@@ -411,7 +422,7 @@ impl Runtime {
                 .views
                 .borrow()
                 .iter()
-                .filter(|(_, v)| !v.configured)
+                .filter(|(_, v)| !v.configured && !v.failed)
                 .map(|(id, _)| *id)
                 .collect();
             for id in ids {
@@ -503,6 +514,7 @@ impl WebGpuViews for Runtime {
             let view = views.entry(id).or_insert_with(|| View {
                 renderer: None,
                 failed: false,
+                unfit: false,
                 generation,
                 prepared: false,
                 surface: None,
@@ -516,6 +528,7 @@ impl WebGpuViews for Runtime {
             });
             view.renderer = renderer;
             view.failed = false;
+            view.unfit = false;
             view.generation = generation;
             view.prepared = false;
             view.made = Instant::now();

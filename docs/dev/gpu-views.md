@@ -120,21 +120,30 @@ running for it. On the web a panic ends the page's engine.
 ### The web without WebGPU
 
 An app's Rust code calls wgpu from the main module, so one that held both of wgpu's web backends would make every
-visitor download both. `nsh package --target web` instead builds the runtime of an app that makes GPU renderers a
-second time, with `nsh-gpu`'s feature `webgl` (`WebKind::WebGl`, `web::publish_webgl`), and the page's script loads that
-one in a browser with no WebGPU, or whose WebGPU gives no adapter (`web/start.js`). The head's script requests the
-runtime before an adapter can be asked for, by `navigator.gpu` alone (`web/prefetch.js`); the page's script ends
-that download when the other runtime is the one to load. The first holds nothing of the second; the build of such an
-app takes longer, and only that of such an app. An app that pins an nsh whose `nsh-gpu` has no `webgl` gets the usual
-runtime alone (`Nsh::has_webgl`). The development host has WebGPU only.
+visitor download both. `nsh package --target web` instead builds the runtime of an app that makes GPU renderers a second
+time, with `nsh-gpu`'s feature `webgl` (`WebKind::WebGl`, `web::publish_webgl`), and the page's script loads that one in
+a browser with no WebGPU, or whose WebGPU gives no adapter (`web/start.js`). The head's script requests the runtime
+before an adapter can be asked for, by `navigator.gpu` alone (`web/prefetch.js`); the page's script ends that download
+when the other runtime is the one to load. It waits a second for the adapter: past that, the app starts with its usual
+runtime. The first holds nothing of the second; the build of such an app takes longer, and only that of such an app. An
+app that pins an nsh whose `nsh-gpu` has no `webgl` gets the usual runtime alone (`Nsh::has_webgl`). The development
+host has WebGPU only.
+
+The second runtime is a member of its own in the app's workspace (`web-webgl`, `rust-web-webgl`;
+`RustApp::web_members`), with the library and features of the first and `nsh-gpu` with `webgl`. Cargo writes a package's
+library to one file whatever its features: as a feature of the first member, each build would replace the other's file,
+and `nsh package` would build both again every time (`BuiltOnce`). `naga` keeps its default features, which are none,
+because `wgpu-core` names them: the two runtimes then share one build of `naga`, and of the nsh crates on it.
 
 `crates/nsh-gpu/src/web.rs` is the same for both; `web/webgpu.rs` and `web/webgl.rs` are what differs. A WebGL context
 draws into one canvas and a page has few of them, so the views share one, on a canvas out of the document, and each
-frame is copied to its view's canvas with `drawImage`, as shaders are. WebGL 2 has no compute passes or storage
-buffers: a renderer whose `prepare` or first frame wgpu refuses there stops, and its view reports `onError`
-("The GPU renderer cannot draw with WebGL 2"). The
-browser does not call back when WebGL is done, so frames go on, drawing nothing, until `on_gpu_done` and buffer
-mappings were answered. A browser with neither shows the view's own style and children, logs once and sends `onError`.
+frame is copied to its view's canvas with `drawImage`, as shaders are. WebGL 2 has no compute passes or storage buffers:
+a renderer whose `prepare` or first frame wgpu refuses there stops, and its view reports `onError` ("The GPU renderer
+cannot draw with WebGL 2"). The shared canvas is no larger than WebGL 2's largest texture (`max_texture_dimension_2d`):
+a view with a longer side shows none of its frames, rather than a part of one, and reports `onError` once ("The GPU view
+is larger than WebGL 2 can draw"); it draws again at a size that fits. The browser does not call back when WebGL is
+done, so frames go on, drawing nothing, until `on_gpu_done` and buffer mappings were answered. A browser with neither
+shows the view's own style and children, logs once and sends `onError`.
 
 A view out of sight (unmapped, or outside a clipping ancestor or the window) renders nothing until it comes into sight.
 
