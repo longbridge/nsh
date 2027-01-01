@@ -81,8 +81,6 @@ pub use nsh_core::{
     FocusDirection, file_type,
     platform::{Appearance, Locale},
 };
-#[doc(hidden)]
-pub use nsh_engine::RUNS_JS;
 pub use nsh_engine::{
     App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Limits, Root,
 };

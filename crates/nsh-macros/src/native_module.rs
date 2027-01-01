@@ -27,14 +27,6 @@ const PUBLIC: &str = "registry";
 /// `rust_app.rs`.
 const SPLIT: &str = "__nsh_native_module_split";
 
-/// The hidden entry a Rust app's runners without JS call instead of
-/// [`ENTRY`]: the crate's set without the components it registers directly.
-/// Nothing looks one up by name there, and Rust code makes each by type, so
-/// registering them would only link the ones the app never uses. It is the
-/// whole set when the rest of the function does anything but register
-/// ([`Split::only_registers`]); keep in sync with `rust_app.rs`.
-const RUST: &str = "__nsh_native_module_rust";
-
 /// The prefix of the hidden function of each part of a set
 /// ([`parts`]), by the part's name, which nsh's generated web runtime
 /// gates one by one (`app::__nsh_native_part_Button`), so a gate links
@@ -180,9 +172,7 @@ pub(crate) fn expand(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream
 fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
     let span = Span::call_site();
     let ui = quote!(::nsh_core::element);
-    let public = syn::Ident::new(PUBLIC, span);
     let split_entry = syn::Ident::new(SPLIT, span);
-    let rust_entry = syn::Ident::new(RUST, span);
     let listed = quote!(::core::option::Option<#ui::description::Split>);
     let Some(split) = split_body(item) else {
         return quote! {
@@ -192,13 +182,6 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
             pub fn #split_entry() -> #listed {
                 ::core::option::Option::None
             }
-
-            /// The crate's UI set for a Rust app's runners: the whole set,
-            /// as `#[native_module]` did not split its function.
-            #[doc(hidden)]
-            pub fn #rust_entry() -> #ui::Registry {
-                #public()
-            }
         };
     };
     let Split {
@@ -206,7 +189,6 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
         uses,
         rest,
         components,
-        only_registers,
     } = split;
     // The function's own lints hold for its statements wherever they go.
     let lints = lint_attrs(&item.attrs);
@@ -215,7 +197,6 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
     // Each part records the crate, so a set made of any of them (a web
     // runtime adds them as their gates run) reports it.
     let set_crate = set_crate();
-    let mut rest_call = None;
     let mut names: Vec<String> = Vec::new();
     let mut fns = Vec::new();
     let mut parts = Vec::new();
@@ -233,7 +214,6 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
                 #(#rest)*
             }
         });
-        rest_call = Some(quote!(#set_fn(&mut registry);));
         parts.push(("__set".to_owned(), set_fn));
     }
     for (ty, at) in &components {
@@ -262,17 +242,6 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
         parts.push((name, part_fn));
     }
     let (names, part_fns): (Vec<String>, Vec<syn::Ident>) = parts.into_iter().unzip();
-    // The rest alone could do something else than after the components.
-    let rust_set = if only_registers {
-        quote! {{
-            let mut registry = #ui::Registry::ui_set(#specifier);
-            registry.defined_by(#set_crate);
-            #rest_call
-            registry
-        }}
-    } else {
-        quote!(#public())
-    };
     quote! {
         #(#fns)*
 
@@ -282,14 +251,6 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
         pub fn #split_entry() -> #listed {
             const PARTS: &[(&str, fn(&mut #ui::Registry))] = &[#((#names, #part_fns)),*];
             ::core::option::Option::Some((#specifier, PARTS))
-        }
-
-        /// The crate's UI set for a Rust app's runners without JS:
-        /// `registry()` without the components registered directly, which
-        /// Rust code makes by type.
-        #[doc(hidden)]
-        pub fn #rust_entry() -> #ui::Registry {
-            #rust_set
         }
     }
 }
@@ -354,10 +315,6 @@ struct Split {
     uses: Vec<syn::Stmt>,
     rest: Vec<syn::Stmt>,
     components: Vec<(syn::Type, Span)>,
-    /// Whether each statement of `rest` is a chain of the registry's own
-    /// methods on the parameter, which registers the same without the
-    /// components. Any other may read what they registered.
-    only_registers: bool,
 }
 
 /// The methods of the registry that register into it and return it
@@ -418,7 +375,6 @@ fn split_body(item: &ItemFn) -> Option<Split> {
     let mut rest = Vec::new();
     let mut components = Vec::new();
     let mut macros = false;
-    let mut only_registers = true;
     for stmt in &item.block.stmts {
         match stmt {
             syn::Stmt::Item(Item::Use(_)) => {
@@ -440,17 +396,11 @@ fn split_body(item: &ItemFn) -> Option<Split> {
                 for link in links {
                     match link {
                         Link::Component(ty, at) => components.push((ty, at)),
-                        Link::Call(stmt) => {
-                            only_registers &= on_param(&stmt, &param);
-                            rest.push(stmt);
-                        }
+                        Link::Call(stmt) => rest.push(stmt),
                     }
                 }
             }
-            None => {
-                only_registers &= on_param(stmt, &param);
-                rest.push(stmt.clone());
-            }
+            None => rest.push(stmt.clone()),
         }
     }
     if components.is_empty() {
@@ -461,7 +411,6 @@ fn split_body(item: &ItemFn) -> Option<Split> {
         uses,
         rest,
         components,
-        only_registers,
     })
 }
 

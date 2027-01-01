@@ -150,11 +150,15 @@ the loader's MSVC library. With the prebuilt runner the app must also be one tha
 `"features"` or its capabilities say so); an app's own runner has web views only then.
 
 A Rust app's runners register `nsh/base`'s core part alone (`rust_app.rs` `rust_sets`), since the app makes each
-component by type, in development as in a package. The sets of its crates and of the nshms they use come without the
-components their `#[native_module]` functions register directly (`registry.register::<C>()`; modules, files and setups
-stay), so such a component library adds only the components the app uses, and those the function registers under an
-attribute (`#[cfg]`). A function that does more than call the registry's own methods, or that the macro
-does not split, keeps its whole set, and so does every set of an app that turns the platform crate's `js` or
-`nshs` feature on to show TSX screens (`RUNS_JS`). The Linux, macOS and Windows runners add `text_view` when the app's
+component by type, in development as in a package. The Linux, macOS and Windows runners add `text_view` when the app's
 code spells `prompt_for_update` (`rust_code_use`): that part's setup installs the prompt's window, and without it the
 core asks in the system's alert, as it always does on iOS and Android.
+
+The sets of its crates (`app_sets`), its nshms' among them, are whole in development. A release build leaves out the
+components they register: the app's code makes each by type, and with no TSX nothing looks one up by name. With the
+generated feature `app-parts`, `app_part_fns` registers, of each set `#[native_module]` splits, only the first part of
+`__nsh_native_module_split()`, `__set` (the files, modules, setups and tokens). The list is a constant, so fat LTO drops
+the other parts with the components only they name. A set stays whole when it is not split, or when its function may
+read what it registered (`only_registers`: it gives its registry to other code, or names it other than to call its
+methods). So does every set of a runner that `cargo tree` says runs TSX (`nsh-engine` with `js-core` or `nshs`,
+`leaves_components_out`).

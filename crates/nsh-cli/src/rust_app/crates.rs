@@ -1016,6 +1016,60 @@ pub(crate) fn specifier_of(dir: &Path) -> Option<String> {
     })
 }
 
+/// Whether the `#[native_module]` function at the root of the crate in
+/// `dir` only calls its registry's methods, each in a statement of its own
+/// (`registry.assets(assets!()).register::<Button>();`): what it registers
+/// then does not depend on what it registered before. Not when it may read
+/// the registry, by a helper function it gives it to or in a format string,
+/// nor when there is no such function there.
+pub(super) fn only_registers(dir: &Path) -> bool {
+    lib_source(dir).is_some_and(|code| only_calls_registry(&code))
+}
+
+pub(super) fn only_calls_registry(code: &str) -> bool {
+    let tokens = code_names::tokens(code);
+    let Some(attr) = tokens
+        .windows(3)
+        .position(|t| matches!(t[0], "[" | "::") && t[1] == "native_module" && t[2] == "(")
+    else {
+        return false;
+    };
+    let tokens = &tokens[attr..];
+    // `fn <name> ( <param> : … ) {`
+    let Some(at) = tokens.iter().position(|t| *t == "fn") else {
+        return false;
+    };
+    let (Some(&"("), Some(&param), Some(&":")) =
+        (tokens.get(at + 2), tokens.get(at + 3), tokens.get(at + 4))
+    else {
+        return false;
+    };
+    let Some(body) = tokens[at..].iter().position(|t| *t == "{") else {
+        return false;
+    };
+    let body = &tokens[at + body..];
+    let mut depth = 0usize;
+    for (i, token) in body.iter().enumerate() {
+        match *token {
+            "{" => depth += 1,
+            "}" => depth -= 1,
+            name if name == param
+                && !(matches!(body[i - 1], "{" | "}" | ";" | "]")
+                    && body.get(i + 1) == Some(&".")) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            // `tokens` leaves the strings out: `"{registry:?}"`.
+            return !code.contains(&format!("{{{param}:"))
+                && !code.contains(&format!("{{{param}}}"));
+        }
+    }
+    false
+}
+
 /// The source of the root of the crate in `dir`: its `[lib] path`, or
 /// `src/lib.rs`.
 pub(super) fn lib_source(dir: &Path) -> Option<String> {

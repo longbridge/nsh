@@ -635,7 +635,10 @@ impl RustApp {
             crate::runtime::other_triple(platform, triple)
         );
         let package = self.bin(dir);
-        let features = self.rust_runner_args(platform, release);
+        let mut features = self.rust_runner_args(platform, release);
+        if release && self.leaves_components_out(dir, &features, triple.or(platform.triple())) {
+            features.extend(["--features".into(), APP_PARTS_FEATURE.into()]);
+        }
         let build = |features: &[String]| {
             let args: Vec<&str> = features.iter().map(String::as_str).collect();
             let built = self.build_profiled(
@@ -693,6 +696,51 @@ impl RustApp {
         features
     }
 
+    /// Whether a Rust app's release runner `dir`, built with `args`, leaves
+    /// out the components its crates' sets register ([`app_part_fns`]). Not
+    /// when a crate of the app turns the platform's `js` or `nshs` on to
+    /// show TSX screens, which import them by name, nor when Cargo cannot
+    /// say.
+    ///
+    /// The answer is kept (`<ws>/.built/<dir>-tsx`) with a fingerprint of
+    /// all it depends on, so packaging the same app again asks Cargo
+    /// nothing.
+    fn leaves_components_out(
+        &self,
+        dir: &str,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        triple: Option<&str>,
+    ) -> bool {
+        if !self.crates.iter().any(|krate| only_registers(&krate.dir)) {
+            return false;
+        }
+        let package = self.bin(dir);
+        let cmd = self.runner_tree_command(&package, args, triple);
+        let record = self.workspace.join(".built").join(format!("{dir}-tsx"));
+        let answer = |tsx: bool| {
+            let once = BuiltOnce::of(&self.workspace, &package, &cmd)?;
+            Some(format!("{} {tsx}", once.fingerprint))
+        };
+        if let Ok(kept) = fs::read_to_string(&record)
+            && let Some((_, tsx)) = kept.rsplit_once(' ')
+            && let Ok(tsx) = tsx.parse()
+            && answer(tsx).as_ref() == Some(&kept)
+        {
+            return !tsx;
+        }
+        let Some(tree) = self.runner_tree(&package, args, triple) else {
+            return false;
+        };
+        let tsx = runs_tsx(&tree);
+        // Not written, the next build asks again.
+        if let Some(answer) = answer(tsx)
+            && fs::create_dir_all(self.workspace.join(".built")).is_ok()
+        {
+            let _ = write(&record, &answer);
+        }
+        !tsx
+    }
+
     /// Whether a Rust app's Windows release runner, built already, links
     /// NSH's shaders (`nsh-engine`'s `shader`), as Cargo resolved it: the
     /// app's code, `nsh.json` or the features its crates turn on may each
@@ -714,16 +762,7 @@ impl RustApp {
         args: &[impl AsRef<std::ffi::OsStr>],
         triple: Option<&str>,
     ) -> Option<String> {
-        let mut cmd = cargo_command();
-        cmd.args(["tree", "--offline", "-e", "normal", "--prefix", "none"])
-            .args(["-f", "{p}|{f}", "-p", package])
-            .args(args)
-            .arg("--manifest-path")
-            .arg(self.workspace.join("Cargo.toml"));
-        if let Some(triple) = triple {
-            cmd.args(["--target", triple]);
-        }
-        match cmd.output() {
+        match self.runner_tree_command(package, args, triple).output() {
             Ok(output) if output.status.success() => {
                 Some(String::from_utf8_lossy(&output.stdout).into_owned())
             }
@@ -741,8 +780,26 @@ impl RustApp {
         }
     }
 
-    /// Says what the release runner `package`, built already (Cargo answers
-    /// offline then), goes without as `nsh.json` asks, and what a crate of the app keeps in it: Cargo builds
+    fn runner_tree_command(
+        &self,
+        package: &str,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        triple: Option<&str>,
+    ) -> Command {
+        let mut cmd = cargo_command();
+        cmd.args(["tree", "-e", "normal", "--prefix", "none"])
+            .args(["-f", "{p}|{f}", "-p", package])
+            .args(args)
+            .arg("--manifest-path")
+            .arg(self.workspace.join("Cargo.toml"));
+        if let Some(triple) = triple {
+            cmd.args(["--target", triple]);
+        }
+        cmd
+    }
+
+    /// Says what the release runner `package`, built already, goes without
+    /// as `nsh.json` asks, and what a crate of the app keeps in it: Cargo builds
     /// `nsh-base` once, with every feature any of them turns on.
     fn note_left_out(
         &self,
@@ -856,7 +913,10 @@ impl RustApp {
             } else {
                 Vec::new()
             };
-            let trimmed: Vec<&str> = trimmed.iter().map(String::as_str).collect();
+            let mut trimmed: Vec<&str> = trimmed.iter().map(String::as_str).collect();
+            if !dev && rust && self.leaves_components_out("rust-android", &trimmed, Some(triple)) {
+                trimmed.extend(["--features", APP_PARTS_FEATURE]);
+            }
             let features: &[&str] = if dev && !rust {
                 // Apps run on either VM, where nshs has the ABI.
                 match self.nsh.has_nshs() && crate::android::has_nshs(&abi) {

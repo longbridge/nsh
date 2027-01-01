@@ -154,12 +154,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::{FileStorage, resolve_data_dir, support_dir};
 
-/// Whether this build's engine runs TSX, on QuickJS or nshs, so that a Rust
-/// app's generated runner keeps the components of its crates' UI sets for it
-/// to import.
-#[doc(hidden)]
-pub const RUNS_JS: bool = cfg!(any(feature = "js-core", feature = "nshs"));
-
 pub use crate::{
     cache::{ByteSize, CacheLocation, CacheOptions, CachePolicy},
     error::{AppError, AppErrorKind, PackageInfo},

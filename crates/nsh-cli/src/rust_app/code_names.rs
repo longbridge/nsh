@@ -421,7 +421,7 @@ fn starts_item(tokens: &[&str]) -> bool {
 /// The tokens of the Rust code `source`: its words (raw identifiers without
 /// `r#`), `::` and each other character. Comments, string and character
 /// literals and lifetimes are left out.
-fn tokens(source: &str) -> Vec<&str> {
+pub(super) fn tokens(source: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = source;
     while let Some(c) = rest.chars().next() {

@@ -47,14 +47,13 @@ fn parts(split: fn() -> Option<Split>) -> Vec<&'static str> {
         .unwrap_or_default()
 }
 
-/// A set's specifier, its `registry()`, its parts, its function as written
-/// and what a Rust app's runners make of it.
+/// A set's specifier, its `registry()`, its parts and its function as
+/// written.
 type Case = (
     &'static str,
     fn() -> Registry,
     fn() -> Option<Split>,
     fn(&mut Registry),
-    fn() -> Registry,
 );
 
 /// The [`Case`] of the set in module `$m`, imported as `$specifier`.
@@ -65,22 +64,19 @@ macro_rules! case {
             $m::registry,
             $m::__nsh_native_module_split,
             $m::whole,
-            $m::__nsh_native_module_rust,
         )
     };
 }
 
 /// Checks that `registry()` registers what the function does, and that
-/// the parts, if any, make the same set. Without parts a Rust app's runners
-/// make it whole too.
-fn registers_as_written((specifier, registry, split, whole, rust): Case) {
+/// the parts, if any, make the same set.
+fn registers_as_written((specifier, registry, split, whole): Case) {
     let mut written = Registry::ui_set(specifier);
     whole(&mut written);
     let written = registered(written);
     assert_eq!(registered(registry()), written, "{specifier}");
-    match made(split) {
-        Some(made) => assert_eq!(registered(made), written, "{specifier}"),
-        None => assert_eq!(registered(rust()), written, "{specifier}"),
+    if let Some(made) = made(split) {
+        assert_eq!(registered(made), written, "{specifier}");
     }
 }
 
@@ -142,28 +138,6 @@ fn the_set_records_the_crate_that_defines_it() {
     );
     // A set made by hand records none.
     assert_eq!(Registry::ui_set("macros-test/ui").defining_crate(), None);
-}
-
-/// A Rust app's runners make the set without the components the function
-/// registers directly, as Rust code makes them by type: the rest of it
-/// (modules, values, files, setups) stays.
-#[test]
-fn a_rust_apps_set_leaves_the_components_out() {
-    let set = crate::__nsh_native_module_rust();
-    assert_eq!(set.native_value_names(), ["First", "Second"]);
-    assert_eq!(
-        set.defining_crate(),
-        crate::registry().defining_crate(),
-        "the set reports its crate"
-    );
-    let rust = registered(set);
-    let whole = registered(crate::registry());
-    let names = |d: &Description| -> Vec<String> {
-        d.sets[0].exports.iter().map(|c| c.name.clone()).collect()
-    };
-    assert_eq!(rust.sets[0].specifier, whole.sets[0].specifier);
-    assert_eq!(names(&whole), ["Badge", "Chip", "First", "Second"]);
-    assert_eq!(names(&rust), ["First", "Second"]);
 }
 
 mod side_effect {
@@ -487,7 +461,6 @@ fn a_body_that_only_reads_the_set_is_split() {
     ];
     for case in sets {
         assert_eq!(parts(case.2), ["__set", "Badge"], "{}", case.0);
-        assert_eq!(registered(case.4()), registered(case.1()), "{}", case.0);
         registers_as_written(case);
     }
 }
@@ -605,7 +578,7 @@ mod own_info {
 /// to register, replaces it, returns early through a macro, or asserts
 /// what it has) is split, but the set its parts make differs from the
 /// function's, or making it panics: nsh's describe program finds it, and
-/// links the set whole. A Rust app's runners make it whole too.
+/// links the set whole.
 #[test]
 fn a_split_that_registers_otherwise_is_found_when_described() {
     let sets: [Case; 6] = [
@@ -616,7 +589,7 @@ fn a_split_that_registers_otherwise_is_found_when_described() {
         case!(own_info, "macros-test/own-info"),
         case!(assert_capture, "macros-test/assert-capture"),
     ];
-    for (specifier, registry, split, whole, rust) in sets {
+    for (specifier, registry, split, whole) in sets {
         let mut written = Registry::ui_set(specifier);
         whole(&mut written);
         assert_eq!(registered(registry()), registered(written), "{specifier}");
@@ -625,7 +598,6 @@ fn a_split_that_registers_otherwise_is_found_when_described() {
             made.is_err() || made.unwrap() != Some(registered(registry())),
             "{specifier}"
         );
-        assert_eq!(registered(rust()), registered(registry()), "{specifier}");
     }
 }
 
@@ -825,4 +797,80 @@ fn parts_are_named_after_the_types_registered() {
     names::__nsh_native_part_type(&mut set);
     assert_eq!(registered(set).sets[0].exports[0].name, "Tag");
     registers_as_written(case!(names, "macros-test/names"));
+}
+
+mod library {
+    use nsh_core::element::Registry;
+
+    use crate::ui::*;
+
+    set!(
+        "macros-test/library",
+        fn native(registry: &mut Registry) {
+            registry
+                .native_values(&["First"])
+                .register::<Badge>()
+                .setup(|| {})
+                .register::<Chip>();
+        }
+    );
+}
+
+mod components_only {
+    use nsh_core::element::Registry;
+
+    use crate::ui::*;
+
+    set!(
+        "macros-test/components-only",
+        fn native(registry: &mut Registry) {
+            registry.register::<Badge>().register::<Chip>();
+        }
+    );
+}
+
+/// The set of a crate as a Rust app's release runner makes it: the code
+/// nsh-cli writes (`rust_app/workspace.rs` `app_part_fns`).
+fn without_components(split: Option<Split>, whole: fn() -> Registry) -> Registry {
+    let Some((specifier, parts)) = split else {
+        return whole();
+    };
+    let mut set = Registry::ui_set(specifier);
+    if let Some(("__set", register)) = parts.first() {
+        register(&mut set);
+    }
+    set
+}
+
+#[test]
+fn a_rust_app_s_release_runner_registers_all_but_the_components() {
+    registers_as_written(case!(library, "macros-test/library"));
+    registers_as_written(case!(components_only, "macros-test/components-only"));
+
+    // All the function does besides them, in order.
+    let set = without_components(library::__nsh_native_module_split(), library::registry);
+    let mut written = Registry::ui_set("macros-test/library");
+    written.native_values(&["First"]).setup(|| {});
+    assert_eq!(set.native_value_names(), ["First"]);
+    assert_eq!(set.defining_crate(), library::registry().defining_crate());
+    assert_eq!(registered(set), registered(written));
+
+    // Nothing besides them: nothing.
+    let set = without_components(
+        components_only::__nsh_native_module_split(),
+        components_only::registry,
+    );
+    let empty = Registry::ui_set("macros-test/components-only");
+    assert_ne!(
+        registered(components_only::registry()),
+        registered(empty.clone())
+    );
+    assert_eq!(registered(set), registered(empty));
+
+    // A function that is not split: the whole set.
+    let set = without_components(
+        early_return::__nsh_native_module_split(),
+        early_return::registry,
+    );
+    assert_eq!(registered(set), registered(early_return::registry()));
 }
