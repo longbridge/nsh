@@ -6524,11 +6524,11 @@ impl<M: TextEngine> Core<M> {
                 {
                     old[j] = None;
                 }
-                let mut e = Expanded::js(0, Part::Filled(name));
+                out.push(Expanded::js(0, Part::Filled(name)));
                 // (A row that is the slot, as with `JsChild` below.)
-                self.components.slot_rows |= el.key.is_some();
-                e.key = el.key;
-                out.push(e);
+                if el.key.is_some() {
+                    self.key_slot_row(&mut el, out);
+                }
             }
             ElKind::Fill(name) => {
                 // Content of the nested component `parent`, as its children
@@ -7788,6 +7788,17 @@ impl<M: TextEngine> Core<M> {
         tooltip.into_iter().collect()
     }
 
+    /// Gives the last of `out`, what fills a slot, the key of its element
+    /// `el`: a row that is the slot itself.
+    #[cold]
+    #[inline(never)]
+    fn key_slot_row(&mut self, el: &mut ElNode, out: &mut [Expanded]) {
+        if let Some(e) = out.last_mut() {
+            self.components.slot_rows = true;
+            e.key = el.key.take();
+        }
+    }
+
     /// Whether the node of `e`, a `Part::Slot`, is no longer where `e` put it:
     /// JS took it out, or a newer element placed it.
     fn slot_left(&self, e: &Expanded) -> bool {
@@ -7883,7 +7894,8 @@ impl<M: TextEngine> Core<M> {
         let children = std::mem::take(&mut el.children);
         el.children.extend(tooltip);
         let mut children = self.reconcile_children(id, old_children, children, host, inst);
-        let (tag, key) = (el.tag, el.key.clone());
+        // (Its key is not a slot's: see `slot_rows`.)
+        let (tag, key) = (el.tag, el.key.take());
         let mut e = self.reconcile_slot(prev, id, el, host, inst);
         if let Ok(k) = self.key(id) {
             self.lay_out_through(k);
