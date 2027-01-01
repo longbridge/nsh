@@ -502,6 +502,8 @@ pub(crate) struct Listbox {
     pub(crate) items: Prop<Vec<SelectItem>>,
     pub(crate) searchable: Prop<bool>,
     query_props: Query,
+    /// A controlled query can change and change back before a combobox opens.
+    pub(crate) query_revision: Stored<u64>,
     /// What the search field holds, while the app sets no query.
     own_query: Signal<String>,
     /// What the items keep for every query.
@@ -594,6 +596,7 @@ impl Listbox {
             items,
             searchable,
             query_props: query,
+            query_revision: stored(0),
             own_query,
             index,
             shown,
@@ -666,11 +669,11 @@ impl Listbox {
         let last = stored(None::<SharedString>);
         effect(move || {
             let now = query.controlled.get();
-            if last.replace(now.clone()) == now
-                || now.is_none()
-                || !lb.open.get()
-                || !lb.searchable.get_untracked()
-            {
+            if last.replace(now.clone()) == now || now.is_none() {
+                return;
+            }
+            lb.query_revision.with(|revision| *revision += 1);
+            if !lb.open.get() || !lb.searchable.get_untracked() {
                 return;
             }
             untracked(|| lb.highlight_first());
