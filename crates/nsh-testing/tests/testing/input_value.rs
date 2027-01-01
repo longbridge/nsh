@@ -93,3 +93,20 @@ fn a_key_typed_right_after_a_shortcut_that_sends_goes_into_the_next_message() {
     let held = app.screen().input_field_text("id:box").unwrap();
     assert_eq!(held.as_deref(), Some("t"));
 }
+
+#[test]
+fn a_message_typed_over_the_one_just_sent_is_sent_whole() {
+    for (first, next) in [("hello", "help"), ("a", "apple"), ("hello", "word")] {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<MessageBox>())).expect("app");
+        app.wait_for("id:box").expect("the box");
+        app.type_text("id:box", first).expect("typed");
+        let next_keys: Vec<String> = next.chars().map(String::from).collect();
+        let mut keys = vec!["mod+a", "enter"];
+        keys.extend(next_keys.iter().map(String::as_str));
+        keys.push("enter");
+        app.press_keys(&keys).expect("pressed");
+        app.settle();
+        let sent = format!("sent: {:?}", [first, next]);
+        assert_eq!(app.screen().texts()[0], sent);
+    }
+}

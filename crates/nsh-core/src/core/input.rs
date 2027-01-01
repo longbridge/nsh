@@ -1,7 +1,7 @@
 //! Native input text changes and composition.
 
 use super::*;
-use crate::text_edit::{char_len, clip_chars};
+use crate::text_edit::{char_len, clip_chars, next_cluster};
 
 /// How many replaced texts an input keeps until its next edit, and the
 /// longest one it keeps (bytes).
@@ -88,7 +88,7 @@ impl Typed {
         let at = self.held(serial);
         let base = at.map(|at| self.replaced.swap_remove(at).text);
         self.replaced.clear();
-        let moved = rebase(&base?, text, value, max);
+        let moved = rebase(&base?, text, value, max)?;
         if moved == text {
             return None;
         }
@@ -177,9 +177,24 @@ fn difference(old: &str, new: &str) -> (usize, usize, usize) {
 /// The edit that made `base` into `edited`, made on `value`, which the app
 /// put in the place of `base`. What was typed into the part the app replaced
 /// goes after what replaced it, cut to what `max` characters leave room for.
-fn rebase(base: &str, edited: &str, value: &str, max: Option<u32>) -> String {
+///
+/// `None` when the edit may have gone over a selection of the replaced part:
+/// `h` typed over `hello` reads as `ello` deleted. The whole text is then what
+/// the user typed.
+fn rebase(base: &str, edited: &str, value: &str, max: Option<u32>) -> Option<String> {
     let (start, end, typed_end) = difference(base, edited);
     let (from, to, value_to) = difference(base, value);
+    let typed_over = if start == end {
+        // The same text typed or pasted over itself.
+        start == typed_end && to == base.len()
+    } else {
+        // A key leaves one cluster, a paste its own text; a deletion leaves
+        // more and puts nothing in.
+        start < to && (start < typed_end || next_cluster(edited, 0) == edited.len())
+    };
+    if typed_over && from < to && !edited.is_empty() {
+        return None;
+    }
     let after = |at: usize| at - to + value_to;
     // What is typed next to what the app put in goes after it; what is
     // deleted up to it ends before it.
@@ -200,7 +215,7 @@ fn rebase(base: &str, edited: &str, value: &str, max: Option<u32>) -> String {
         let kept = char_len(head) + char_len(tail);
         typed = clip_chars(typed, (max as usize).saturating_sub(kept));
     }
-    [head, typed, tail].concat()
+    Some([head, typed, tail].concat())
 }
 
 impl<M: TextEngine> Core<M> {

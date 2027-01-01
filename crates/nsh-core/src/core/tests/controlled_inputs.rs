@@ -611,6 +611,41 @@ fn a_key_typed_before_the_input_was_emptied_stays_alone() {
 }
 
 #[test]
+fn a_text_typed_over_the_one_just_sent_is_kept_whole() {
+    // Selected as Return sent it: what is left reads as a deletion, too.
+    for (sent, first, next) in [
+        ("hello", "h", "he"),
+        ("hello", "o", "ok"),
+        ("hello", "w", "wo"),
+        ("hi", "h", "he"),
+        ("a", "a", "ap"),
+        ("hello", "help", "help!"),
+        ("hello", "hello", "hello!"),
+        ("👍🏽 yes", "👍🏽", "👍🏽!"),
+    ] {
+        let mut app = Apart::new();
+        app.edit(sent);
+        app.set("").unwrap();
+        assert_eq!(app.edit(first), first, "over {sent}");
+        assert_eq!(app.edit(next), next, "over {sent}");
+    }
+    // Deletions of the text sent, and of what was typed since.
+    for (edits, left) in [
+        (&["hell"][..], ""),
+        (&["he"], ""),
+        (&["hellot", "hellotw", "hellot"], "t"),
+        (&["hellot", "hello"], ""),
+        (&["hellot", "helloteh", "hellothe "], "the "),
+    ] {
+        let mut app = Apart::new();
+        app.edit("hello");
+        app.set("").unwrap();
+        let heard = edits.iter().map(|text| app.edit(text)).last();
+        assert_eq!(heard.as_deref(), Some(left), "{edits:?}");
+    }
+}
+
+#[test]
 fn the_text_just_sent_typed_again_is_kept_whole() {
     let mut app = Apart::new();
     app.edit("one");
