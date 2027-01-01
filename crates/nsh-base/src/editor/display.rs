@@ -30,7 +30,10 @@ use std::{
     rc::Rc,
 };
 
-use nsh_core::{Affinity, TextGeometry, TextPosition, geometry::Points};
+use nsh_core::{
+    Affinity, TextGeometry, TextPosition,
+    geometry::{Point, Points},
+};
 use ropey::Rope;
 use rustc_hash::FxHashMap;
 use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
@@ -177,6 +180,19 @@ impl PlacedRow {
             .geometry
             .caret_rect(TextPosition::new(units, affinity))?;
         Some(caret.origin.x.0)
+    }
+
+    /// The offset in `text` the platform finds nearest to `x`.
+    fn nearest(&self, text: &RowText, x: f32) -> usize {
+        let point = Point::new(Points(x), Points(0.0));
+        let mut units = self.geometry.hit_test(point).offset as usize;
+        let past = |(_, c): &(usize, char)| {
+            let left = units.checked_sub(c.len_utf16());
+            units = left.unwrap_or(0);
+            left.is_none()
+        };
+        let found = text.text.char_indices().find(past);
+        found.map_or(text.text.len(), |(at, _)| at)
     }
 }
 
@@ -1697,6 +1713,10 @@ impl DisplayMap {
             .get(index + 1)
             .is_some_and(|next| next.line == row.line && !next.first);
         starts.push(start + text.len());
+        // Near the one the platform finds there: asked in the middle first, a
+        // long row would be read all over.
+        let near = placed.nearest(shown, target);
+        let near = starts.partition_point(|&at| shown.display_offset(at) <= near);
         let mut lost = false;
         let room = self.room_of(row);
         let mut x = |at: usize| match placed.x(shown, at) {
@@ -1709,12 +1729,21 @@ impl DisplayMap {
         // The first character whose middle is right of `target`.
         let units = starts.len() - 1;
         let (mut low, mut high) = (0, units);
+        let (mut next, mut step) = (near.saturating_sub(1).min(units), 1);
         while low < high {
-            let middle = usize::midpoint(low, high);
-            if target < f32::midpoint(x(starts[middle]), x(starts[middle + 1])) {
-                high = middle;
+            let at = next.clamp(low, high - 1);
+            if target < f32::midpoint(x(starts[at]), x(starts[at + 1])) {
+                high = at;
+                next = at.saturating_sub(step);
             } else {
-                low = middle + 1;
+                low = at + 1;
+                next = at + step;
+            }
+            // Further off each time, and in the middle once both ends are
+            // known.
+            step *= 2;
+            if low > 0 && high < units {
+                next = usize::midpoint(low, high);
             }
         }
         if lost {

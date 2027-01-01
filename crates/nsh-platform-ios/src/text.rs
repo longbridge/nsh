@@ -18,6 +18,7 @@ use nsh_platform_apple::{
         trimmed_line_width, truncated_line_growth, truncated_line_x, truncated_rest, underline_key,
     },
     generations::Generations,
+    long_line::LongLine,
 };
 use objc2::{ClassType, msg_send, rc::Retained};
 use objc2_core_foundation::{
@@ -446,6 +447,8 @@ pub(crate) struct LaidLine {
     pub(crate) caret_end: CFIndex,
     /// An ellipsis stands for the text after `range`.
     pub(crate) truncated: bool,
+    /// Answers for `line` where its carets are when it is long.
+    long: Option<LongLine>,
 }
 
 /// A laid out line in content coordinates (y down), for hit testing.
@@ -467,6 +470,11 @@ impl LineBox<'_> {
     /// The x of the caret before character `index`.
     pub(crate) fn x_of(&self, index: usize) -> CGFloat {
         let index = isize::try_from(index).unwrap_or(isize::MAX);
+        if let Some(long) = &self.line.long
+            && let Some((primary, _)) = long.carets(&self.line.line, index)
+        {
+            return self.x + primary;
+        }
         // SAFETY: a valid line; no secondary offset wanted.
         self.x
             + unsafe {
@@ -478,12 +486,14 @@ impl LineBox<'_> {
 
     /// The caret index nearest to `x`.
     pub(crate) fn index_at(&self, x: CGFloat) -> usize {
+        let x = x - self.x;
+        let long = self.line.long.as_ref();
+        let index = long.and_then(|l| l.index_at(&self.line.line, x));
         // SAFETY: a valid line.
-        let index = unsafe {
-            self.line
-                .line
-                .string_index_for_position(CGPoint::new(x - self.x, 0.0))
-        };
+        let index = index.unwrap_or_else(|| unsafe {
+            let at = CGPoint::new(x, 0.0);
+            self.line.line.string_index_for_position(at)
+        });
         usize::try_from(index)
             .unwrap_or(0)
             .clamp(self.start, self.caret_end)
@@ -1985,6 +1995,7 @@ impl TextEngine for CoreTextEngine {
                         range,
                         caret_end,
                         truncated: false,
+                        long: LongLine::new(&prepared.string, range, prepared.writing_direction),
                     }
                 })
                 .collect::<Vec<_>>()
@@ -2038,6 +2049,7 @@ impl TextEngine for CoreTextEngine {
                 }
                 placed_by = Some((line_metrics(&last.line), moved));
                 last.line = truncated;
+                last.long = None;
                 last.caret_end = prepared.length;
                 last.truncated = true;
             }
