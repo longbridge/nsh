@@ -3275,7 +3275,10 @@ impl Cx {
                 // sits nearer to the bottom of its line, which is all its own.
                 let shift = move |height| inline_image_shift(height, scaled(line));
                 let el = match (width, height) {
-                    (_, Some(ImageLength::Points(h))) => el.translate_y(move || shift(h)),
+                    // Nothing else of it changes: the block is made again
+                    // with another base font size, which costs an image
+                    // nothing of its own.
+                    (_, Some(ImageLength::Points(h))) => el.translate_y(shift(h)),
                     (Some(ImageLength::Points(w)), _) => {
                         el.translate_y(move || shift(w / aspect()))
                     }

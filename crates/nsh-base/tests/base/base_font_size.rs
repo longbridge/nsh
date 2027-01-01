@@ -96,3 +96,49 @@ fn text_follows_a_change_and_points_code_and_the_window_stay() {
         assert_eq!(shown[3..], [code, source], "{press}");
     }
 }
+
+const DOT: &str = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+#[component]
+fn Pictures() -> impl IntoElement {
+    let picture =
+        |alt: &str| format!("<img alt=\"{alt}\" src=\"{DOT}\" width=\"12\" height=\"12\">");
+    let [line, item, cell] = ["line", "item", "cell"].map(picture);
+    let markdown =
+        format!("Before {line} after\n\n- An item {item}\n\n| Head |\n| --- |\n| {cell} |\n");
+    view()
+        .child(
+            view()
+                .test_id("larger")
+                .h(px(20.0))
+                .on_press(|| {
+                    let mut theme = nsh_base::Theme::default();
+                    theme.set_number("font-size", 20.0);
+                    set_tokens(theme);
+                })
+                .child(text("Larger")),
+        )
+        .child(text_view().markdown(markdown))
+}
+
+/// A picture in a line sits on the middle of its letters, which are larger.
+#[test]
+fn pictures_in_a_line_follow_a_change() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<Pictures>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("label:cell").unwrap();
+    let moved = |app: &Headless, alt: &str| {
+        let style = app.screen().view_style(&format!("label:{alt}"));
+        format!("{:?}", style.unwrap().unwrap().transform)
+    };
+    let pictures = ["line", "item", "cell"];
+    let before = pictures.map(|alt| moved(&app, alt));
+    app.press("id:larger").unwrap();
+    app.settle().unwrap();
+    for (alt, before) in pictures.into_iter().zip(before) {
+        assert_ne!(moved(&app, alt), before, "{alt}");
+    }
+}

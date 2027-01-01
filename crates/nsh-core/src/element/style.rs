@@ -1173,7 +1173,7 @@ impl StyleRefinement {
         let rems = crate::css::rems_read();
         match key.parse_value(crate::StyleValue::Str(value)) {
             Ok(mut parsed) => {
-                parsed.keep_rem(value, rems);
+                parsed.keep_rem(key, value, rems);
                 self.value(key, parsed);
             }
             Err(_) => log::warn!("invalid value for style `{}`: {value}", key.name()),

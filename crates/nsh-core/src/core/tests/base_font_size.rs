@@ -276,6 +276,39 @@ fn one_inline_length_in_rem_is_the_points_it_stands_for() {
     }
 }
 
+/// Styles written alike share the value kept with its text; another property,
+/// text or a value without a `rem` takes no part in it.
+#[test]
+fn values_written_alike_in_rem_are_kept_once() {
+    use crate::{PropertyValue, StyleKey};
+    let kept = |key: StyleKey, text: &str| {
+        let before = crate::css::rems_read();
+        let mut value = key.parse_value(StyleValue::Str(text)).unwrap();
+        value.keep_rem(key, text, before);
+        value
+    };
+    let shared = |a: &PropertyValue, b: &PropertyValue| match (a, b) {
+        (PropertyValue::Rem(a), PropertyValue::Rem(b)) => std::rc::Rc::ptr_eq(a, b),
+        other => panic!("{other:?}"),
+    };
+    let moved = kept(StyleKey::Transform, "translateX(1rem)");
+    assert!(shared(
+        &moved,
+        &kept(StyleKey::Transform, "translateX(1rem)")
+    ));
+    let other = kept(StyleKey::Transform, "translateX(2rem)");
+    assert!(!shared(&moved, &other));
+    assert_ne!(moved, other);
+    // Many others in between: made again, and equal.
+    for n in 0..40 {
+        kept(StyleKey::ClipPath, &format!("inset({n}rem)"));
+        kept(StyleKey::Transform, &format!("translateY({n}rem)"));
+    }
+    assert_eq!(moved, kept(StyleKey::Transform, "translateX(1rem)"));
+    let points = kept(StyleKey::Transform, "translateX(16px)");
+    assert!(!matches!(points, PropertyValue::Rem(_)));
+}
+
 /// A line height in `rems()` that a `Style` was given as a value.
 #[test]
 fn a_line_height_in_rems_of_a_style_follows() {

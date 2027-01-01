@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
     rc::Rc,
     sync::{Arc, LazyLock, Mutex},
@@ -2959,8 +2960,8 @@ pub enum PropertyValue {
     Deferred(Box<str>, Box<PropertyValue>),
     /// A value written with lengths in `rem`: its text, parsed again at
     /// the base font size when that is not the default, and its value at
-    /// the default.
-    Rem(Box<str>, Box<PropertyValue>),
+    /// the default. Styles written alike share it.
+    Rem(Rc<(StyleKey, Box<str>, PropertyValue)>),
     /// One length written in `rem` (`fontSize: "2rem"`), as most are: as
     /// [`PropertyValue::Rem`], without anything to allocate.
     Rems(crate::geometry::Rems),
@@ -3130,7 +3131,8 @@ impl std::hash::Hash for PropertyValue {
             V::OptBool(b) => b.hash(state),
             V::Bool(b) => b.hash(state),
             V::Color(c) => c.hash(state),
-            V::Deferred(s, _) | V::Rem(s, _) => s.hash(state),
+            V::Deferred(s, _) => s.hash(state),
+            V::Rem(written) => written.1.hash(state),
             V::BorderStyle(s, b) => (discriminant(s), b).hash(state),
             V::ObjectFit(f) => f.as_ref().map(discriminant).hash(state),
             V::ObjectPosition(p) => {
@@ -3233,22 +3235,58 @@ pub enum StyleDecl {
     CurrentColor(StyleKey),
 }
 
+/// The values with a `rem` inside that were written last, by property and
+/// text: the rows of a list are written alike, and one value does for all.
+struct WrittenInRem;
+
+/// What [`PropertyValue::Rem`] holds.
+type Written = Rc<(StyleKey, Box<str>, PropertyValue)>;
+
+thread_local! {
+    static WRITTEN_IN_REM: RefCell<[Option<Written>; 8]> = const { RefCell::new([const { None }; 8]) };
+}
+
+impl WrittenInRem {
+    /// Where among the last ones: another value there is replaced.
+    fn place(key: StyleKey, s: &str) -> usize {
+        (key as usize ^ s.len()) % 8
+    }
+
+    fn find(key: StyleKey, s: &str) -> Option<Written> {
+        WRITTEN_IN_REM.with_borrow(|last| {
+            last[Self::place(key, s)]
+                .as_ref()
+                .filter(|written| written.0 == key && *written.1 == *s)
+                .cloned()
+        })
+    }
+
+    fn keep(key: StyleKey, s: &str, value: PropertyValue) -> Written {
+        let written = Rc::new((key, s.into(), value));
+        // The one it takes the place of is dropped after the borrow.
+        let _before = WRITTEN_IN_REM
+            .with_borrow_mut(|last| last[Self::place(key, s)].replace(written.clone()));
+        written
+    }
+}
+
 impl PropertyValue {
     /// Keeps the lengths in `rem` of `from`, which `self` was just parsed
     /// from: they follow the base font size. `before` is
     /// [`css::rems_read`] of before it was parsed: few values have one, and
     /// the others take this one comparison.
     #[inline]
-    pub(crate) fn keep_rem(&mut self, from: &str, before: u32) {
+    pub(crate) fn keep_rem(&mut self, key: StyleKey, from: &str, before: u32) {
         if css::rems_read() != before {
-            self.keep_rem_of(from);
+            self.keep_rem_of(key, from);
         }
     }
 
     #[cold]
-    fn keep_rem_of(&mut self, s: &str) {
+    fn keep_rem_of(&mut self, key: StyleKey, s: &str) {
         let ends = s.trim_end().as_bytes().last_chunk::<3>();
-        if ends.is_some_and(|unit| unit.eq_ignore_ascii_case(b"rem")) {
+        let ends = ends.is_some_and(|unit| unit.eq_ignore_ascii_case(b"rem"));
+        if ends {
             let rems = |points: f32| crate::geometry::rems(points / REM_SIZE.0);
             if let Some(points) = self.one_length() {
                 *self = PropertyValue::Rems(rems(points));
@@ -3261,11 +3299,16 @@ impl PropertyValue {
                 *self = PropertyValue::FlexRems(grow, shrink, rems(basis.into_raw().value()));
                 return;
             }
-        } else if !css::mentions_rem(s) {
+        }
+        if let Some(written) = WrittenInRem::find(key, s) {
+            *self = PropertyValue::Rem(written);
+            return;
+        }
+        if !ends && !css::mentions_rem(s) {
             return;
         }
         let value = std::mem::replace(self, PropertyValue::Default);
-        *self = PropertyValue::Rem(s.into(), Box::new(value));
+        *self = PropertyValue::Rem(WrittenInRem::keep(key, s, value));
     }
 
     /// The points of a value that is one length, for the properties that take
@@ -3290,7 +3333,7 @@ impl PropertyValue {
         rem: Points,
     ) -> Option<Result<PropertyValue, StyleError>> {
         match self {
-            PropertyValue::Rem(text, _) => Some(key.parse_at(text, rem)),
+            PropertyValue::Rem(written) => Some(key.parse_at(&written.1, rem)),
             PropertyValue::Rems(crate::geometry::Rems(n))
             | PropertyValue::LineHeight(LineHeight::Rems(n)) => {
                 Some(key.length_value(px(n * rem.0).into()))
@@ -3322,7 +3365,7 @@ impl PropertyValue {
         // Three variants in a row: one comparison for all other values.
         matches!(self, V::CurrentColor | V::Deferred(..) | V::Rem(..))
             && match self {
-                V::Rem(_, value) => matches!(**value, V::CurrentColor | V::Deferred(..)),
+                V::Rem(written) => matches!(written.2, V::CurrentColor | V::Deferred(..)),
                 _ => true,
             }
     }
@@ -3417,7 +3460,7 @@ impl StylePatch {
         style.apply_value(key, &parsed)?;
         // One test for both: a number, as most values are, takes no other.
         if let StyleValue::Str(text) = value {
-            parsed.keep_rem(text, rems);
+            parsed.keep_rem(key, text, rems);
             if key == StyleKey::Display && text == "flex" {
                 // A CSS flex container is a row unless a direction is set
                 // (by a class or this style, before or after).
@@ -5184,7 +5227,7 @@ impl Style {
     fn apply_written(&mut self, key: StyleKey, value: &PropertyValue) -> Result<(), StyleError> {
         use PropertyValue as V;
         match value {
-            V::Rem(_, value) => self.apply_value(key, value),
+            V::Rem(written) => self.apply_value(key, &written.2),
             V::Deferred(text, probe) => {
                 self.apply_value(key, probe)?;
                 self.pending.current_values.push((key, text.clone()));

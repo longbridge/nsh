@@ -404,8 +404,8 @@ impl Decl {
                 PropertyValue::Deferred(..) | PropertyValue::CurrentColor,
             )) => deps::CURRENT_COLOR,
             Decl::Ch(..) => deps::CH,
-            Decl::Style(StyleDecl::Set(_, PropertyValue::Rem(_, value)))
-                if value.reads_current_color() =>
+            Decl::Style(StyleDecl::Set(_, PropertyValue::Rem(written)))
+                if written.2.reads_current_color() =>
             {
                 deps::REM | deps::CURRENT_COLOR
             }
