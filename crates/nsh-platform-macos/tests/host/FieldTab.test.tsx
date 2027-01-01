@@ -14,7 +14,7 @@ for (const typed of ["", "ab"]) {
   });
 }
 
-test("a click back in the field hides the focus it leaves", async () => {
+test("a click back in the field hides the focus until the next Tab", async () => {
   const app = await open("./FieldTab.tsx", { width: 400, height: 300 });
   const color = () => app.viewStyle("id:button")?.backgroundColor;
   await app.drag("id:field", { x: 0, y: 0 });
@@ -22,4 +22,6 @@ test("a click back in the field hides the focus it leaves", async () => {
   await app.waitUntil(() => color() === "#00ff00ff");
   await app.drag("id:field", { x: 0, y: 0 });
   await app.waitUntil(() => color() === "#ff0000ff");
+  await app.keyboard.press("tab");
+  await app.waitUntil(() => color() === "#00ff00ff");
 });

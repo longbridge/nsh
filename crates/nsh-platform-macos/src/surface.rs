@@ -906,6 +906,7 @@ impl Surface {
                     engine.control().set_perf_monitor(Some(monitor.clone()));
                 }
                 *self.control.borrow_mut() = Some(engine.control());
+                self.keymap.told.set(false);
                 *self.engine.borrow_mut() = Some(engine);
             }
             Err(err) => log::error!("cannot start the engine: {err}"),
