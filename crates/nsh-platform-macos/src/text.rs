@@ -3624,27 +3624,22 @@ fn paint(
             Some(&cg_color(shadow.color)),
         );
     }
-    // An animated color, or a transition of the text's color: the text
-    // (decorations too) drawn as is into a layer, then painted over in the
-    // color where it drew, so its antialiasing stays; the layer casts the
-    // shadow.
-    if color.is_some() {
+    // One layer casts one shadow. Without it each run blurs its own, which
+    // takes longer than the layer once there are many.
+    let layer = color.is_some() && attributed.shadow.is_some();
+    if layer {
         // SAFETY: no auxiliary info.
         unsafe { CGContext::begin_transparency_layer(c, None) };
     }
     let mut stretches = Stretches::new(attributed);
+    stretches.color = color;
     for line in &text.lines {
         draw_glyphs(cx, line, &mut stretches);
         if text.strikethrough {
             draw_decorations(cx, line, &mut stretches);
         }
     }
-    if let Some(color) = color {
-        CGContext::set_blend_mode(c, objc2_core_graphics::CGBlendMode::SourceIn);
-        CGContext::set_fill_color_with_color(c, Some(&cg_color(color)));
-        // Wherever the text drew (glyphs may reach past the box); the clip
-        // bounds the rest.
-        CGContext::fill_rect(c, CGContext::clip_bounding_box(c));
+    if layer {
         CGContext::end_transparency_layer(c);
     }
     CGContext::restore_g_state(c);
@@ -5234,6 +5229,9 @@ fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
 /// colors, and its boundaries need not be the drawn text's spans'.
 struct Stretches<'a> {
     text: &'a AttributedText,
+    /// Draws all of it in this color, decoration lines too: an animated
+    /// `color`, or a transition of the text's.
+    color: Option<Color>,
     /// The style of an ellipsis: the last character's that is not an
     /// attachment, whose attributes the token copies ([`Prepared::truncate`]).
     ellipsis: Option<ResolvedTextStyle>,
@@ -5249,6 +5247,7 @@ impl<'a> Stretches<'a> {
         }
         Self {
             text,
+            color: None,
             ellipsis: text.span_at(last).map(|s| s.style),
             indices: Vec::new(),
         }
@@ -5317,6 +5316,7 @@ impl<'a> Stretches<'a> {
 fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
     let c = Some(cx);
     let mut fill = None;
+    let color = stretches.color;
     // The identity text matrix the text is drawn in, which each run's
     // replaces while it draws.
     let matrix = CGContext::text_matrix(c);
@@ -5332,12 +5332,13 @@ fn draw_glyphs(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
                 if style.hidden {
                     return;
                 }
-                if style.color.0 & 0xff == 0 {
+                let color = color.unwrap_or(style.color);
+                if color.0 & 0xff == 0 {
                     return;
                 }
-                if fill != Some(style.color) {
-                    fill = Some(style.color);
-                    CGContext::set_fill_color_with_color(c, Some(&cg_color(style.color)));
+                if fill != Some(color) {
+                    fill = Some(color);
+                    CGContext::set_fill_color_with_color(c, Some(&cg_color(color)));
                 }
                 // `CTRunDraw` draws in the context's text matrix, not its
                 // font's: the run's own, which holds a leaning font's shear
@@ -5395,6 +5396,7 @@ struct PieceUnderline {
 /// underlines, each stretch of one span in its decoration color.
 fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'_>) {
     let mut pieces = Vec::new();
+    let color = stretches.color;
     // SAFETY: the line's own run array (of CTRuns) and their attribute
     // dictionaries, whose values have the types set by the text engine;
     // glyph ranges within each run and buffers as long.
@@ -5462,7 +5464,7 @@ fn draw_decorations(cx: &CGContext, line: &LaidLine, stretches: &mut Stretches<'
                     span: std::ptr::from_ref(span),
                     x: line.origin.x + left,
                     width,
-                    color: cg_color(span.decoration_color.unwrap_or(span.color)),
+                    color: cg_color(color.or(span.decoration_color).unwrap_or(span.color)),
                     style,
                     thickness,
                     strike: None,
@@ -6724,6 +6726,80 @@ mod tests {
             blue.iter().min().copied().unwrap_or(0),
         );
         assert!(green_right < blue_left, "{green_right} {blue_left}");
+    }
+
+    /// A text drawn in a color over its own (an animated `color`, a step of
+    /// `transition-colors`) looks as one that has that color: as see-through,
+    /// whatever its own color's alpha, and its emoji in their own colors.
+    #[test]
+    fn a_text_drawn_in_a_color_looks_as_one_that_has_it() {
+        use nsh_core::{Bounds, Color, geometry::point};
+        use nsh_platform_apple::canvas_image::bitmap_context;
+        use objc2_core_graphics::{CGBitmapContextGetData, CGContext};
+        let text = |own: u32| {
+            let style = ResolvedTextStyle {
+                font_size: Points(24.0),
+                color: Color(own),
+                decoration: nsh_core::TextDecoration {
+                    underline: true,
+                    line_through: false,
+                },
+                ..ResolvedTextStyle::default()
+            };
+            let mut text = AttributedText::default();
+            text.push("AVg 中 👍 ", style);
+            text.push(
+                "lean 文",
+                ResolvedTextStyle {
+                    italic: true,
+                    ..style
+                },
+            );
+            let raised = ResolvedTextStyle {
+                baseline_shift: Points(4.0),
+                ..style
+            };
+            text.push("up", raised);
+            // Letters that overlap where they join, with marks off the line.
+            text.push(
+                " مُحَمَّد हिन्दी",
+                ResolvedTextStyle {
+                    italic: true,
+                    ..style
+                },
+            );
+            text
+        };
+        let picture = |own: u32, color: Option<Color>| {
+            let text = text(own);
+            let engine = CoreTextEngine::default();
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let layout = layout
+                .downcast::<super::CoreTextLayout>()
+                .expect("CoreText");
+            let (w, h) = (size.width.0 as usize + 8, size.height.0 as usize + 8);
+            let cx = bitmap_context(w, h).expect("a bitmap");
+            CGContext::translate_ctm(Some(&cx), 4.0, h as f64 - 4.0);
+            CGContext::scale_ctm(Some(&cx), 1.0, -1.0);
+            let content = Bounds::new(point(Points(0.0), Points(0.0)), size);
+            super::paint(&cx, &text, layout, content, None, color);
+            // SAFETY: the context's `w * h * 4` bytes, copied while it lives.
+            unsafe {
+                let data = CGBitmapContextGetData(Some(&cx)).cast::<u8>();
+                std::slice::from_raw_parts(data, w * h * 4).to_vec()
+            }
+        };
+        for over in [0x0000_00ff, 0x0000_0066] {
+            let expected = picture(over, None);
+            assert!(expected.iter().any(|&b| b != 0), "{over:08x} draws");
+            for own in [0x0000_00ff, 0x0000_0066, 0xff00_0000] {
+                let drawn = picture(own, Some(Color(over)));
+                let apart = drawn.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b));
+                assert!(apart.max() <= Some(1), "{own:08x} in {over:08x}");
+            }
+        }
     }
 
     /// A dashed underline starts and ends with a whole dash, its gaps
