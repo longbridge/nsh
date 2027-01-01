@@ -128,15 +128,22 @@ A destination cut off by a scroll view, a `List`, `overflow-hidden` or a `clipPa
 shows; where the pointer is in it is still measured on its whole box. A view that is scaled, rotated or moved by an
 animated `transform`, and the views in it, cut nothing off for a drag.
 
+When the only transforms on a destination and its parents are static translations (`translateX`, `translateY`),
+the destination takes drops at its new position. A scroll view moved this way also scrolls when you drag near
+its visible edge.
+
 A `<Scroll>` can be [zoomed](./scroll.md#zooming), by the user's pinch or by your app (`zoomScale`, `zoomTo`). A
 destination in it takes a drag over its box at the size on screen. The pointer's place in the destination and the
 destination's size stay in unzoomed points, so they are the same at every zoom.
 
 ## Where the pointer is
 
-`onDragOver` and `onDrop` give `x` and `y`: the pointer in the destination, in logical points from the top left corner
-of its border box as laid out, with scrolling counted and its own transforms not applied. `width` and `height` are that
-box's size. `y > height / 2` puts an insertion line after the destination.
+`onDragOver` and `onDrop` measure `x` and `y` in logical points from the top left corner of the destination's
+border box. The origin follows static translations, sticky views and pinned list rows. If NSH cannot determine
+the offset, it uses the layout box for both the drop and the coordinates.
+
+`width` and `height` are the box's size. For example, translate a 40-point row down by 40 points. A drop 10 points
+below its new top gives `y = 10`. Use `y > height / 2` to put the insertion line after the row.
 
 ## The value
 
