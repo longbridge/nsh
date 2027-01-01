@@ -1182,7 +1182,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let mut rules = None;
         // The radii take a while to read, and most do not matter.
         let mut rounds = self.references.rounds(Told::Guess);
-        for told in [Told::Guess, Told::Arcs, Told::Each] {
+        for told in [Told::Guess, Told::Arcs, Told::Short, Told::Each] {
             if told > Told::Guess {
                 // No look tells more.
                 if rounds == Rounds::NONE {
@@ -1190,11 +1190,20 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 }
                 // None makes it less than what is drawn without rules and large arcs. The
                 // exact count reads the radii it needs.
-                if !is_little(Rounds::NONE, Added::default(), total.again.into()) {
+                let least = made.min(total.again.into());
+                if !is_little(Rounds::NONE, Added::default(), least) {
                     return None;
                 }
-                if told == Told::Arcs && !rounds.are_arcs {
+                if told < Told::Each && !rounds.are_arcs {
                     continue;
+                }
+                if told == Told::Short {
+                    let short = rounds.of_short();
+                    let (_, once) = self.added(&total, count, short);
+                    let made = most(short, total.again.into(), once.again);
+                    if !is_little(short, once, made) {
+                        continue;
+                    }
                 }
                 let told = self.references.rounds(told);
                 if told == rounds {

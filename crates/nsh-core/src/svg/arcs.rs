@@ -31,6 +31,10 @@ pub(super) const SHORTEST_OF_MANY: u32 = "M0 0a1e6 1 0 001 1".len() as u32;
 /// has 324.
 pub(super) const MOST_VERTICES: u32 = 27;
 
+/// The same where all numbers are short: an arc of a radius of 2e7 has 26. See
+/// [`more_vertices_or`].
+pub(super) const FEW_VERTICES: u32 = 3;
+
 /// The most degrees that an arc is turned by for [`arc_drift`] not to matter. Nothing that
 /// draws pictures writes more than 360.
 const MAX_TURN: f64 = 1e5;
@@ -807,23 +811,34 @@ fn has_arc(data: Data<'_>) -> bool {
 /// The most vertices of the arcs in `data` that it does not have a byte for, if each byte
 /// counts as one. Few paths have any: most have no arc, or none of a large radius.
 pub(super) fn more_vertices(data: &str) -> u32 {
+    more_vertices_or(data, false).unwrap_or(0)
+}
+
+/// The same. If `may_be_few`, None for data with no more than [`FEW_VERTICES`] for each of its
+/// bytes where that is told without a look at each arc, which takes a fraction.
+pub(super) fn more_vertices_or(data: &str, may_be_few: bool) -> Option<u32> {
     if data.len() < SHORTEST_OF_MANY as usize {
-        return 0;
+        return Some(0);
     }
     let mut padded = [0; PADDED];
     let bytes = Data::new(data.as_bytes(), &mut padded);
-    if !has_arc(bytes)
-        || lots::has_few_curves(bytes)
-        || has_small_arcs(bytes, Some(f64::INFINITY), FEW_CURVES)
-    {
-        return 0;
+    if !has_arc(bytes) {
+        return Some(0);
+    }
+    // One radius is less than 10,000 times the other, and the ends of an arc are less than
+    // 4,000 apart, half of which it grows to.
+    if may_be_few && lots::has_brief_arcs(bytes) {
+        return None;
+    }
+    if lots::has_few_curves(bytes) || has_small_arcs(bytes, Some(f64::INFINITY), FEW_CURVES) {
+        return Some(0);
     }
     let mut more = 0u32;
     any_arc(data, |radius| {
         more = more.saturating_add(arc_vertices(radius).saturating_sub(ARC));
         false
     });
-    more
+    Some(more)
 }
 
 /// The most vertices of an arc of this radius: the curves that kurbo makes of a whole
@@ -2228,7 +2243,7 @@ mod tests {
             state ^= state << 17;
             (state >> 20) as usize % count
         };
-        let (mut few, mut many) = (0, 0);
+        let (mut few, mut many, mut brief) = (0, 0, 0);
         for _ in 0..60_000 {
             // Most have short numbers only, and a few of all kinds.
             let kinds = [14, 17, NUMBERS.len()][any(3)];
@@ -2267,8 +2282,36 @@ mod tests {
             assert!(is_large || more_vertices(&data) == 0, "{data}");
             few += usize::from(told);
             many += usize::from(is_large);
+            // The same look for a few more of them than bytes.
+            if more_vertices_or(&data, true).is_none() {
+                let is_larger = any_arc(&data, |radius| radius.is_nan() || radius > 2e7);
+                assert!(!is_larger, "{data}");
+                let times = 1 + more_vertices(&data).div_ceil(data.len() as u32);
+                assert!(times <= FEW_VERTICES, "{data}");
+                brief += 1;
+            }
         }
-        assert!(few > 20_000 && many > 5_000, "{few} {many}");
+        assert!(
+            few > 20_000 && many > 5_000 && brief > 5_000,
+            "{few} {many} {brief}"
+        );
+        for (data, is_brief) in [
+            ("M10 10a25.5 20 0 0 1 12.5 7.25v9A4,4 0 1 1 9 9", false),
+            ("M10 10A25.5 20 0 0 1 12.5 7.25V9A4,4 0 1 1 9 9z", true),
+            ("M10 10l5 5v9h9a999.1234567 0.1 0 0 1 12.5-999.99z", true),
+            ("M10 10a25.5 .05 0 0 1 12.5 7.25", false),
+            ("M10 10a25.5 1000 0 0 1 12.5 7.25", false),
+            ("M10 10a25.5 1e2 0 0 1 12.5 7.25", false),
+            ("M10 10a25.5 1E2 0 0 1 12.5 7.25", false),
+        ] {
+            // Wherever it is, in a lot or across two.
+            for before in 0..70 {
+                let data = format!("{}{data}", " ".repeat(before));
+                assert_eq!(look(&data, lots::has_brief_arcs), is_brief, "{data}");
+            }
+        }
+        // No arc is none, whatever the numbers are.
+        assert_eq!(more_vertices_or("M10 10h25.5v20h9h9v9h9", true), Some(0));
         // What most path data has is told by the look.
         for data in [
             "M10 10a25.5 25.5 0 0 1 12.5 7.25A4,4 0 1 1 9 9",

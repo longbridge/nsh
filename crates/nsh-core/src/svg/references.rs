@@ -342,8 +342,10 @@ pub(super) struct Rounds {
     pub(super) vertices: u64,
     /// Whether a path may have as many more, and not just a round shape.
     pub(super) are_arcs: bool,
-    /// What is drawn, without what rules add.
+    /// What is drawn, without what rules add: the vertices of a shape on one that a marker
+    /// is on, and so on for so many `levels`.
     pub(super) all: u64,
+    levels: u32,
     /// The most vertices that were counted of the shapes with so many, in the document
     /// and in each resource.
     pub(super) counted: u64,
@@ -354,8 +356,19 @@ impl Rounds {
         vertices: 1,
         are_arcs: false,
         all: 1,
+        levels: 0,
         counted: 0,
     };
+
+    /// The least that [`Told::Short`] may tell of paths with arcs.
+    pub(super) fn of_short(self) -> Self {
+        let vertices = arcs::FEW_VERTICES.into();
+        Self {
+            vertices,
+            all: u64::saturating_pow(vertices, self.levels),
+            ..self
+        }
+    }
 }
 
 /// How far [`References::rounds`] looks.
@@ -365,6 +378,8 @@ pub(super) enum Told {
     Guess,
     /// By whether there is an arc.
     Arcs,
+    /// By each radius, but for the arcs in paths with short numbers.
+    Short,
     /// By each radius.
     Each,
 }
@@ -379,17 +394,19 @@ struct PathArcs {
 }
 
 impl PathArcs {
-    fn read(&mut self, path: Node<'_, '_>) {
+    fn read(&mut self, path: Node<'_, '_>, is_short: bool) {
         for attribute in path
             .attributes()
             .filter(|attribute| attribute.name() == "d")
         {
-            let more = arcs::more_vertices(attribute.value());
-            if more > 0 {
-                let length = attribute.value().len() as u32;
-                self.times = self.times.max(1 + more.div_ceil(length));
-                self.counted += u64::from(length);
-            }
+            let length = attribute.value().len() as u32;
+            let times = match arcs::more_vertices_or(attribute.value(), is_short) {
+                Some(0) => continue,
+                Some(more) => 1 + more.div_ceil(length),
+                None => arcs::FEW_VERTICES,
+            };
+            self.times = self.times.max(times);
+            self.counted += u64::from(length);
         }
     }
 }
@@ -1906,12 +1923,12 @@ impl<'a, 'input> References<'a, 'input> {
         }
         let mut radii = Radii::default();
         let mut paths = PathArcs::default();
-        let is_told = told == Told::Each;
+        let is_told = told >= Told::Short;
         if is_told {
             for node in self.doc.descendants() {
                 let tag = node.tag_name().name();
                 if may_have_arcs && tag == "path" {
-                    paths.read(node);
+                    paths.read(node, told == Told::Short);
                 } else if has_round && is_round(tag) {
                     radii.read(node);
                 }
@@ -1942,7 +1959,7 @@ impl<'a, 'input> References<'a, 'input> {
             return Rounds::NONE;
         }
         let are_arcs = paths.times > 0;
-        let mut all = 1;
+        let mut levels = 0;
         if self.links.iter().any(|link| link.middle) {
             // Again for each marker, as one may be drawn on a shape in another, but only
             // in the document and in each resource that may hold such a shape.
@@ -1951,7 +1968,7 @@ impl<'a, 'input> References<'a, 'input> {
             let may_hold = |&index: &usize| self.may_be_round(index, are_arcs);
             let holders = (0..self.resources.len()).filter(may_hold);
             let more = holders.take(markers.saturating_sub(1)).count();
-            all = vertices.saturating_pow(1 + more as u32);
+            levels = 1 + more as u32;
         }
         // A copy has the vertices of its shapes once more.
         let counted = match is_told && !self.has_uses {
@@ -1961,7 +1978,8 @@ impl<'a, 'input> References<'a, 'input> {
         Rounds {
             vertices,
             are_arcs,
-            all,
+            all: vertices.saturating_pow(levels),
+            levels,
             counted,
         }
     }
@@ -4483,6 +4501,7 @@ mod tests {
                     vertices: 2,
                     are_arcs: false,
                     all,
+                    levels: rounds.levels,
                     counted,
                 };
                 assert_eq!(rounds, expected, "{doc}");
@@ -4512,12 +4531,16 @@ mod tests {
                     vertices: 4,
                     are_arcs: true,
                     all,
+                    levels: rounds.levels,
                     counted,
                 };
                 assert_eq!(rounds, expected, "{doc}");
                 let first = references.rounds(Told::Guess);
                 assert!(first.are_arcs && first.vertices >= 4 && first.all >= all);
                 assert_eq!(references.rounds(Told::Arcs), first, "{doc}");
+                assert_eq!(references.rounds(Told::Short), rounds, "{doc}");
+                let short = first.of_short();
+                assert!(short.vertices == 3 && short.all <= all && first.all >= short.all);
             });
         }
         // Without a large one, a look at each tells, and without any one at all.
@@ -4532,6 +4555,17 @@ mod tests {
                     let told = references.rounds(Told::Arcs);
                     assert_eq!(told != Rounds::NONE, has_arcs, "{shape}");
                     assert_eq!(references.rounds(Told::Each), Rounds::NONE, "{shape}");
+                    // Short numbers are not read, and taken for a few more.
+                    let short = references.rounds(Told::Short);
+                    let expected = if has_arcs {
+                        told.of_short()
+                    } else {
+                        Rounds::NONE
+                    };
+                    assert_eq!(
+                        (short.vertices, short.all),
+                        (expected.vertices, expected.all)
+                    );
                 },
             );
         }

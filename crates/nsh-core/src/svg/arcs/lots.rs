@@ -857,6 +857,46 @@ pub(super) fn may_have_arcs(text: Data<'_>) -> bool {
     any_lot::<false>(text, Arc(text.bytes))
 }
 
+/// Whether each number of `data` is less than 1,000, and zero or 0.1 and more, and no arc
+/// ends at a place while something may lead by distances to where it starts. It is false for
+/// some where that is so too, as for all with an exponent.
+#[inline(always)]
+pub(super) fn has_brief_arcs(data: Data<'_>) -> bool {
+    /// What the lot before has.
+    #[derive(Default)]
+    struct Brief {
+        digits: u64,
+        pairs: u64,
+        fours: u64,
+        points: u64,
+        /// The arcs that end at a place, and the commands in lower case but for a `z`.
+        places: u64,
+        distances: u64,
+    }
+
+    impl Look<false> for &mut Brief {
+        #[inline(always)]
+        fn look(&mut self, lot: Lot<false>, _: usize) -> bool {
+            let (digits, points) = (lot.digits(), lot.equal(b'.'));
+            let pairs = digits & after(digits, self.digits, 1);
+            let fours = pairs & after(pairs, self.pairs, 2);
+            // The first four of a number, which are not after a point.
+            let first = fours & !after(fours, self.fours, 1);
+            let mut found = first & !after(points, self.points, 4);
+            found |= after(points, self.points, 1) & lot.equal(b'0');
+            found |= lot.equal_but(0x20, b'E');
+            (self.digits, self.pairs) = (digits, pairs);
+            (self.fours, self.points) = (fours, points);
+            self.places |= lot.equal(b'A');
+            self.distances |= lot.below(b'a', b'z' - b'a');
+            found != 0
+        }
+    }
+
+    let mut brief = Brief::default();
+    !any_lot::<false>(data, &mut brief) && (brief.places == 0 || brief.distances == 0)
+}
+
 /// Whether no arc of `data` has a radius over [`FEW_CURVES`] for certain. This reads no
 /// number if all are short, each arc has a letter, and its radii are written in the same way.
 /// It is false for much that has none too: see [`has_even_arcs`].
