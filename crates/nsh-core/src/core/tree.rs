@@ -339,6 +339,7 @@ impl<M: TextEngine> Core<M> {
         self.needs_layout = true;
 
         let _ = self.nodes.remove(old_key as usize);
+        self.tab_beside.released(old_key, old_id);
         self.slots.remove(old_id as usize);
         self.layout.remove(old_layout);
         self.components.owners.remove(&old_id);
@@ -1259,7 +1260,7 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_parent_column(key);
         self.forget_child_order(key);
         let node = self.nodes.remove(key as usize);
-        self.tab_beside.released(key);
+        self.tab_beside.released(key, id);
         // Its children, orphaned below, keep what it kept.
         let kept_scheme = if self.taken_out_schemes.is_empty() {
             None

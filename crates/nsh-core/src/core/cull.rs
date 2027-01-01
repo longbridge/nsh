@@ -1410,7 +1410,12 @@ impl<M: TextEngine> Core<M> {
         if let Some((key, _)) = self.focus {
             holders.push(key);
         }
-        holders.extend((self.tab_beside.kept.iter()).filter_map(|&id| self.key(id).ok()));
+        // Inputs stay made anyway.
+        holders.extend(
+            (self.tab_beside.kept.iter())
+                .filter_map(|&id| self.key(id).ok())
+                .filter(|&key| self.nodes[key as usize].kind != Kind::Input),
+        );
         // A reveal is resolved after layout; its target must survive the
         // culling pass until that command has its text attachment's position.
         holders.extend(self.commands.iter().filter_map(|(id, command)| {

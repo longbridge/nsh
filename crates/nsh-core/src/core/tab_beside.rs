@@ -82,12 +82,25 @@ impl TabBeside {
         !self.far.is_empty() && self.find_far(parent, None)
     }
 
-    /// Node `key` is released: another may take its place.
+    /// Node `id` is released: another may take its key.
     #[inline]
-    pub(super) fn released(&mut self, key: Key) {
-        if !self.far.is_empty() {
-            self.far.retain(|f| f.child != key && f.parent != key);
+    pub(super) fn released(&mut self, key: Key, id: NodeId) {
+        if !self.far.is_empty() || !self.kept.is_empty() {
+            self.forget(key, id);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn forget(&mut self, key: Key, id: NodeId) {
+        self.far.retain(|f| f.child != key && f.parent != key);
+        self.stale |= self.kept.contains(&id);
+    }
+
+    /// Whether nothing changed since the stops beside `focus` were found.
+    #[inline]
+    pub(super) fn stands(&self, focus: Option<(Key, NodeId)>) -> bool {
+        self.focus == focus.map(|(_, id)| id) && !self.stale && self.new.is_empty()
     }
 
     /// Mostly there is none: out of line for the loops that ask.
@@ -140,8 +153,9 @@ enum Left {
 }
 
 impl<M: TextEngine> Core<M> {
-    /// Node `key` became a stop of Tab.
-    #[inline]
+    /// Node `key` became a stop of Tab. In a call, for the long functions
+    /// that apply what every node gets.
+    #[inline(never)]
     pub(super) fn note_tab_stop(&mut self, key: Key) {
         let node = &self.nodes[key as usize];
         if node.created {
@@ -210,19 +224,16 @@ impl<M: TextEngine> Core<M> {
                     .any(|&child| self.is_or_holds_stop(child))
     }
 
-    /// Makes the stops of Tab on either side of the focus.
+    /// Makes the stops of Tab on either side of the focus. Asked for unless
+    /// what it found stands ([`TabBeside::stands`]).
+    #[inline(never)]
     pub(super) fn sync_tab_beside(&mut self) {
         let focus = self
             .focus
             .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id));
         let id = focus.map(|(_, id)| id);
-        if !self.tab_beside.new.is_empty() {
-            self.look_at_new_stops();
-        }
-        if id == self.tab_beside.focus
-            && !self.tab_beside.stale
-            && !(self.tab_beside.kept.iter()).any(|&id| self.key(id).is_err())
-        {
+        self.look_at_new_stops();
+        if id == self.tab_beside.focus && !self.tab_beside.stale {
             return;
         }
         self.tab_beside.focus = id;
