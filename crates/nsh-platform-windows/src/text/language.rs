@@ -110,7 +110,8 @@ fn is_kana(unit: u16) -> bool {
     matches!(unit, 0x3041..=0x30FA | 0xFF66..=0xFF9F)
 }
 
-/// Whether `c` is a Han character, or a full-width form set among them.
+/// Whether `c` is a Han character, or a full-width form set among them. A font
+/// draws it one em wide in the forms of every language.
 ///
 /// Not the marks of CJK Symbols and Punctuation (`。`, `《`): Japanese and
 /// Chinese fonts have them in different widths, and a code editor adds up
