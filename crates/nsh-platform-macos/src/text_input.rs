@@ -1003,8 +1003,11 @@ impl Ctx {
             // The scroll views around show the field, as on phones (an
             // offset still showing as a layer transform goes to the bounds
             // first: the caret and the input method's window follow
-            // AppKit's geometry from here on).
-            crate::scroll::reveal(&surface, &view);
+            // AppKit's geometry from here on), but for a focus that leaves
+            // them where they are (`Command::FocusInPlace`).
+            if !crate::input::focusing_in_place() {
+                crate::scroll::reveal(&surface, &view);
+            }
         }
         if focused {
             // `selectTextOnFocus`: a click selects once its `mouseDown:`
