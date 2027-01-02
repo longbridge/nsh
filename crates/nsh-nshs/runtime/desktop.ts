@@ -21,7 +21,7 @@ import {
   unregisterShortcut,
   windowsSupported,
 } from "native:nsh-desktop";
-import { focusedNode } from "nsh:windows";
+import { actingWindow, focusedNode, schemeWindow } from "nsh:windows";
 import { callItem, menuFunction, setDesktopMenus } from "nsh:menus";
 import type {
   GlobalShortcutModule,
@@ -75,6 +75,8 @@ const dock: Slot = new Slot();
 const tray: Slot = new Slot();
 /** The last context menu's. */
 let popup: Functions = none();
+/** The window of the code that showed it, which its items are of (0: none). */
+let popupWindow = 0;
 /** The tray's click, and the replaced tray's. */
 let trayClick = 0;
 let retiredTrayClick = 0;
@@ -113,6 +115,7 @@ class MenuImpl implements MenuModule {
       // menus as one app menu, so the app root keeps them there.
       const target = desktopOs() === "windows" ? focusedNode() : 0;
       popup = functionsOf(popupMenu(target === 0 ? ROOT : target, items, at));
+      popupWindow = schemeWindow();
     } catch (e) {
       return Promise.reject(e);
     }
@@ -225,10 +228,18 @@ setDesktopMenus((event: any): void => {
     return;
   }
   if (id === 0) return;
-  const f: any =
-    app.find(id) ?? popup.get(id) ?? dock.find(id) ?? tray.find(id) ?? menuFunction(id) ?? shortcutOf(id)?.press;
+  let f: any = popup.get(id);
+  let view = f === undefined ? 0 : popupWindow;
+  if (f === undefined) f = app.find(id) ?? dock.find(id) ?? tray.find(id);
+  if (f === undefined) {
+    const item = menuFunction(id);
+    f = item === null ? shortcutOf(id)?.press : item.f;
+    if (item !== null) view = item.view;
+  }
+  // (The app's own menus and shortcuts are of no window.)
+  if (view === 0) view = actingWindow();
   // The tray's click gets `{ bounds }`: the icon's frame, `null` where the
   // platform does not report one.
-  if (id === trayClick || id === retiredTrayClick) callItem(f, { bounds: event.bounds ?? null });
-  else callItem(f);
+  if (id === trayClick || id === retiredTrayClick) callItem(f, view, { bounds: event.bounds ?? null });
+  else callItem(f, view);
 });

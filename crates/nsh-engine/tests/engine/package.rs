@@ -711,7 +711,7 @@ fn a_verified_package_reports_its_headers_app_info() {
 #[cfg(feature = "nshs")]
 #[test]
 fn a_nshs_package_runs_on_another_version() {
-    let _ = env_logger::builder().try_init();
+    crate::logs::capture();
     let dir = std::env::temp_dir().join(format!("nsh-package-nshs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("app")).unwrap();

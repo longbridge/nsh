@@ -1322,7 +1322,10 @@ final class InputBox extends FrameLayout implements Node {
         }
         // A newer value replaces one still waiting for the composition's end.
         pendingText = null;
-        if (count != this.count) return true;
+        // The low bits count edits, the rest number the value (nsh-core's `input_count`), also when it is the text
+        // shown.
+        if (((count ^ this.count) & 0xffffff) != 0) return true;
+        this.count = count;
         if (text.contentEquals(edit.getText())) return false;
         applying = true;
         known = text;
