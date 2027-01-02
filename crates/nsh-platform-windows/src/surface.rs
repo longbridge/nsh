@@ -1888,6 +1888,9 @@ impl Surface {
             self.repaint.set(true);
             return;
         }
+        if crate::window::is_entering_mode(self.hwnd()) {
+            return;
+        }
         struct PaintingGuard<'a>(&'a Cell<bool>);
         impl Drop for PaintingGuard<'_> {
             fn drop(&mut self) {
