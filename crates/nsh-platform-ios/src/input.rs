@@ -45,6 +45,10 @@ use objc2_ui_kit::{
 
 use crate::{target::EventTarget, text};
 
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
+
 /// Limits shared by both input classes, read synchronously by delegate
 /// callbacks (which cannot wait for the mounter).
 pub(crate) struct InputIvars {
@@ -2675,11 +2679,12 @@ impl Input {
             return None;
         }
         let (edits, current) = (self.count, self.text() == self.known);
-        if let Some((text, _)) = self
+        if let Some((text, count)) = self
             .pending
-            .take_if(|(_, count)| current && *count == edits)
+            .take_if(|(_, count)| current && *count & EDITS == edits & EDITS)
         {
             self.composition = None;
+            self.count = count;
             self.set_text(&text);
             return Some((false, String::new()));
         }
@@ -3066,13 +3071,17 @@ impl Input {
             return false;
         }
         self.pending = None;
-        let stale = count != self.count;
+        let stale = count & EDITS != self.count & EDITS;
         self.apply_value(text, count);
         stale
     }
 
     fn apply_value(&mut self, text: &str, count: u32) {
-        if count != self.count || self.text() == text {
+        if count & EDITS != self.count & EDITS {
+            return;
+        }
+        self.count = count;
+        if self.text() == text {
             return;
         }
         self.set_text(text);

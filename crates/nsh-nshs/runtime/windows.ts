@@ -36,7 +36,7 @@ import {
   untracked,
   write,
 } from "nsh-reactive";
-import { ViewNode, closestToEvent, element, insert, live, prop, remove, rootNode, setHandler } from "nsh:dom";
+import { ViewNode, closestToEvent, element, inEventOf, insert, live, prop, remove, rootNode, setHandler } from "nsh:dom";
 import type {
   CloseReason,
   Display,
@@ -201,6 +201,7 @@ function closeOwn(id: number, cause: WindowCloseCause): void {
 function unregister(w: Own): void {
   if (!list.includes(w)) return;
   list = list.filter((o: Own): boolean => o !== w);
+  schemes.delete(w.node.id);
   batch((): void => {
     write(w.state, null);
     if (w.titleBar.value.height !== 0) write(w.titleBar, noTitleBar());
@@ -210,6 +211,86 @@ function unregister(w: Own): void {
   fire(w.node.id, "close", undefined);
   listeners = listeners.filter((l: Listener): boolean => l.window !== w.node.id);
   w.dispose();
+}
+
+// ----- the windows' own color schemes -----
+
+type Scheme = "light" | "dark";
+
+/** The color scheme of its own of each window (`null`: the app's), by its
+ * node: made as a window gets one, or something in it reads `colorScheme()`
+ * once one has. */
+const schemes: Map<number, Cell<Scheme | null>> = new Map<number, Cell<Scheme | null>>();
+/** Whether a window has had one: until then `colorScheme()` and what else
+ * follows it read the app's alone, and look for no window. */
+export let schemesUsed = false;
+/** Written as the first window gets one: what read the app's before runs
+ * again, and reads its window's. */
+export const firstScheme: Cell<boolean> = new Cell<boolean>(false, null, false);
+
+/** Window `id` was given the color scheme `name`, as the host tells it:
+ * `"app"` is the app's, and `""` none said. */
+function setScheme(id: number, name: string): void {
+  if (name === "") return;
+  const own: Scheme | null = name === "light" ? "light" : name === "dark" ? "dark" : null;
+  const cell = schemes.get(id);
+  if (cell !== undefined) write(cell, own);
+  else if (own !== null) schemes.set(id, new Cell<Scheme | null>(own, null, false));
+  if (own !== null && !schemesUsed && windowsSupported()) {
+    schemesUsed = true;
+    write(firstScheme, true);
+  }
+}
+
+/** The window whose color scheme the code running reads, as its node (0:
+ * none of the app's): the one it renders in, or in a handler, which has no
+ * owner, the one around the view whose event runs; the main one's outside
+ * both. */
+export function schemeWindow(): number {
+  if (currentOwner() === null) {
+    const id = closestToEvent((id: number): boolean => id === ROOT || byNode(id) !== null);
+    if (id !== 0 && id !== ROOT) return id;
+  } else {
+    const ref: any = contextRef();
+    if (ref !== null && ref !== surface) {
+      // (The implicit window never opens when the app declares its own: its
+      // ref is then the declared window's of that id.)
+      return (byNode((ref as Handle).node) ?? byKey(ref.id))?.node.id ?? 0;
+    }
+    if (ref === null && inlineRoot()) return 0;
+  }
+  return byKey("main")?.node.id ?? 0;
+}
+
+/** The color scheme of its own of the window the code running is of
+ * ([`schemeWindow`]; reactive), `null` when it follows the app's. */
+export function ownScheme(): Scheme | null {
+  if (!schemesUsed) return null;
+  const id = schemeWindow();
+  if (id === 0) {
+    // Its window may open later, as the app's root renders before its own.
+    track(version);
+    return null;
+  }
+  let cell = schemes.get(id);
+  if (cell === undefined) {
+    cell = new Cell<Scheme | null>(null, null, false);
+    schemes.set(id, cell);
+  }
+  track(cell);
+  return cell.value;
+}
+
+/** The node whose window the handlers of the app's own keys and menus are
+ * of, which no window has: the focused one's. */
+export function actingWindow(): number {
+  const id = focusedNode();
+  return id === 0 ? ROOT : id;
+}
+
+/** Runs `f`, the handler of a key bound in window `id` (0: in any). */
+export function inWindowOf(id: number, f: () => void): void {
+  inEventOf(id === 0 ? actingWindow() : id, f);
 }
 
 // ----- listeners -----
@@ -330,7 +411,7 @@ class Handle implements WindowRef {
   readonly main: boolean;
   readonly parent: WindowRef | null;
   /** Its node. */
-  private readonly node: number;
+  readonly node: number;
   constructor(id: string, node: number, parent: WindowRef | null) {
     this.id = id;
     // `"main"` is the first window's conventional id, with no privilege.
@@ -348,7 +429,7 @@ class Handle implements WindowRef {
   }
 
   set(attributes: Partial<WindowAttributes>): void {
-    if (isOpen(this.node)) setWindowAttributes(this.node, attributes, "WindowRef.set");
+    if (isOpen(this.node)) setScheme(this.node, setWindowAttributes(this.node, attributes, "WindowRef.set"));
   }
 
   show(): void {
@@ -549,7 +630,8 @@ export function whenFirstWindowOpens(f: (id: number) => void): void {
 function openNode(key: string, dispose: () => void, close: ((reason: WindowCloseCause) => void) | null): Own {
   const node = element("modal");
   const id = node.id;
-  const parentKey = openWindow(id);
+  const [parentKey, scheme] = openWindow(id);
+  setScheme(id, scheme);
   const parent = parentKey === "" ? null : byKey(parentKey);
   const ref = new Handle(key, id, parent === null ? null : parent.ref);
   // The platforms that close windows themselves report it so.
@@ -706,7 +788,7 @@ function openElement(props: WindowProps, close: (reason: WindowCloseCause) => vo
       // The attributes follow the props (the core sends what changed).
       renderEffect((): void => {
         try {
-          setWindowAttributes(id, props, "<Window>");
+          setScheme(id, setWindowAttributes(id, props, "<Window>"));
         } catch (e) {
           const message: any = (e as Error).message;
           console.warn(message);
@@ -751,12 +833,14 @@ export function mountRoot(render: () => any): void {
     insert(node, untracked(render));
   } catch (e) {
     opening = 0;
+    schemes.delete(id);
     dropMainWindow();
     remove(rootNode, node);
     throw e;
   }
   opening = 0;
   if (declared > 0) {
+    schemes.delete(id);
     dropMainWindow();
     // A home is not shown: it appears at once, without a dialog's motion.
     prop(node, "animation", "none");

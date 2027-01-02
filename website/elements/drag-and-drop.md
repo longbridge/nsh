@@ -111,6 +111,10 @@ pressing Escape (with Ctrl, Shift or another modifier held too), or the system t
 and nothing is dropped. During a drag, that Escape comes before the app's shortcuts, an open popup and `captureKeys`.
 A disabled view starts no drag and takes no drop.
 
+The source can leave the tree during its drag, as a tab does when holding it over another group shows that group's tabs:
+the drag goes on and drops its value, only without its preview. Clearing its `dragValue`, or closing the window or
+dialog it was in, cancels the drag.
+
 ## canDrop
 
 `canDrop` is asked once per drag for each destination in the source's window: when the drag starts, or when the
