@@ -2292,10 +2292,9 @@ fn clean_owner<H: Host>(h: H, id: u32) {
         && owns
         && !graph.holds
         && finishes_runs::<H>()
-        && let run = stopped_run(graph, id)
-        && run != NONE
+        && stops_a_run(graph, id)
     {
-        return clean_for_run(h, id, run);
+        return clean_for_run(h, id);
     }
     let mut last = (owns && !graph.holds).then(|| Holding::new(h, graph));
     if owns {
@@ -2452,11 +2451,8 @@ fn dispose_companions<H: Host>(h: H, id: u32) {
     for companion in companions.into_iter().rev() {
         if g(h).is_live_slot(companion) {
             #[cfg(any(panic = "abort", test))]
-            if finishes_runs::<H>()
-                && let run = stopped_run(g(h), companion.id)
-                && run != NONE
-            {
-                dispose_during_run(h, companion.id, run);
+            if finishes_runs::<H>() && stops_a_run(g(h), companion.id) {
+                dispose_during_run(h, companion.id);
                 continue;
             }
             dispose(h, companion.id);
@@ -2935,38 +2931,28 @@ pub(crate) fn finishes_runs<H: Host>() -> bool {
     aborts && TypeId::of::<H>() == TypeId::of::<crate::element::reactive::Rust>()
 }
 
-/// The innermost computation that runs and is disposed with `id`, or [`NONE`].
-/// Once one was, every other counts as such until the round ends, as what runs
-/// may read any of them: [`DISPOSED`] then, and where it is not clear which.
+/// Whether disposing `id` disposes a computation that runs. Once one was, so
+/// does every other until the round ends: what runs may read any of them.
 #[cfg(any(panic = "abort", test))]
 #[inline]
-fn stopped_run<H: Host>(graph: &Graph<H>, id: u32) -> u32 {
-    if graph.running == NONE {
-        NONE
-    } else if graph.let_go.is_empty() {
-        find_stopped_run(graph, id)
-    } else {
-        DISPOSED
-    }
+fn stops_a_run<H: Host>(graph: &Graph<H>, id: u32) -> bool {
+    graph.running != NONE && (!graph.let_go.is_empty() || runs_within(graph, id))
 }
 
-/// The rest of [`stopped_run`]: looks through the computations that run.
+/// The rest of [`stops_a_run`]: looks through the computations that run.
 #[cfg(any(panic = "abort", test))]
 #[inline(never)]
-fn find_stopped_run<H: Host>(graph: &Graph<H>, id: u32) -> u32 {
+fn runs_within<H: Host>(graph: &Graph<H>, id: u32) -> bool {
     let (mut run, mut seen, mut steps) = (graph.running, NONE, 0u32);
     while run != NONE {
         let Some(n) = graph.slot(run) else {
-            return DISPOSED;
+            return true;
         };
         // One that ran again inside its own run leads to what ran it then,
         // so back to itself, or to a slot freed and used again since, and no
         // longer to what runs around it: what goes stays then, to be safe.
-        if run == seen || !n.is_computation() || n.last_run == 0 {
-            return DISPOSED;
-        }
-        if is_around(graph, id, run) {
-            return run;
+        if run == seen || !n.is_computation() || n.last_run == 0 || is_around(graph, id, run) {
+            return true;
         }
         if steps.is_power_of_two() {
             seen = run;
@@ -2974,7 +2960,7 @@ fn find_stopped_run<H: Host>(graph: &Graph<H>, id: u32) -> u32 {
         steps += 1;
         run = n.linked;
     }
-    NONE
+    false
 }
 
 /// A run that goes on although its computation went ([`keep_for_run`]).
@@ -3235,8 +3221,9 @@ fn is_around<H: Host>(graph: &Graph<H>, id: u32, run: u32) -> bool {
 #[cfg(any(panic = "abort", test))]
 #[cold]
 #[inline(never)]
-fn dispose_during_run<H: Host>(h: H, id: u32, run: u32) {
+fn dispose_during_run<H: Host>(h: H, id: u32) {
     let graph = g(h);
+    let first = graph.let_go.is_empty();
     if let Some(n) = graph.slot_mut(id)
         && n.is_live()
         && !n.handle
@@ -3247,27 +3234,26 @@ fn dispose_during_run<H: Host>(h: H, id: u32, run: u32) {
         let slot = SlotRef::new(id, n.generation);
         graph.let_go.push(slot);
     }
-    keep_for_run(h, id, run, || dispose(h, id));
+    keep_for_run(h, id, first, || dispose(h, id));
 }
 
-/// [`clean_owner`] for one that `run` goes on in ([`stopped_run`]).
+/// [`clean_owner`] for one that a run goes on in.
 #[cfg(any(panic = "abort", test))]
 #[cold]
 #[inline(never)]
-fn clean_for_run<H: Host>(h: H, id: u32, run: u32) {
-    keep_for_run(h, id, run, || clean_owner(h, id));
+fn clean_for_run<H: Host>(h: H, id: u32) {
+    keep_for_run(h, id, g(h).let_go.is_empty(), || clean_owner(h, id));
 }
 
 /// Runs `f`, which cleans owner `id`: the values that go stay until the round
-/// ends, and the runs within it still see their context. `run` is what
-/// [`stopped_run`] found.
+/// ends, and the runs within it still see their context. `first` of the round:
+/// [`runs_within`] looked then, and found one.
 #[cfg(any(panic = "abort", test))]
 #[cold]
 #[inline(never)]
-fn keep_for_run<H: Host>(h: H, id: u32, run: u32, f: impl FnOnce()) {
+fn keep_for_run<H: Host>(h: H, id: u32, first: bool, f: impl FnOnce()) {
     let graph = g(h);
-    let outermost = |n: &Node<H>| n.linked == NONE && n.is_live();
-    if run != DISPOSED && graph.slot(run).is_some_and(outermost) {
+    if first && let Some(run) = only_outermost_run_within(graph, id) {
         return keep_for_outermost_run(h, run, f);
     }
     let noted = (!has_no_run_to_note(graph, id)).then(|| note_gone_runs(graph, id));
@@ -3277,9 +3263,32 @@ fn keep_for_run<H: Host>(h: H, id: u32, run: u32, f: impl FnOnce()) {
     }
 }
 
+/// The outermost run, if `id` is around that one alone and all that run are
+/// known. [`runs_within`] found one in `id`: the outermost if no other is.
+#[cfg(any(panic = "abort", test))]
+#[inline(never)]
+fn only_outermost_run_within<H: Host>(graph: &Graph<H>, id: u32) -> Option<u32> {
+    let (mut at, mut inner) = (graph.running, u64::MAX);
+    loop {
+        // Runs further out are older, as in [`note_gone_runs`].
+        let n = graph.slot(at).filter(|n| {
+            n.is_live() && n.is_computation() && 0 < n.last_run && n.last_run < inner
+        })?;
+        if n.linked == NONE {
+            debug_assert!(is_around(graph, id, at));
+            return Some(at);
+        }
+        if is_around(graph, id, at) {
+            return None;
+        }
+        (at, inner) = (n.linked, n.last_run);
+    }
+}
+
 /// [`keep_for_run`] for what nearly always goes: `run`, the first of the
-/// round, with no run around it. Then there is nothing to look for. Apart, as
-/// every row that goes with it takes [`keep_for_run`].
+/// round, with no run around it ([`only_outermost_run_within`]). Then there is
+/// nothing to look for. Apart, as every row that goes with it takes
+/// [`keep_for_run`].
 #[cfg(any(panic = "abort", test))]
 #[cold]
 #[inline(never)]
@@ -3322,7 +3331,7 @@ fn keep_values<H: Host>(h: H, f: impl FnOnce()) {
     let graph = g(h);
     let from = graph.kept.len();
     let held = std::mem::replace(&mut graph.holds, true);
-    // Also where nothing is kept: a run goes on ([`stopped_run`]).
+    // Also where nothing is kept: a run goes on ([`stops_a_run`]).
     if graph.let_go.is_empty() {
         graph.let_go.push(NO_SLOT);
     }
@@ -3436,11 +3445,8 @@ fn free_gone_runs<H: Host>(h: H) {
 /// Disposes owner `id`, untracked.
 pub fn dispose_owner<H: Host>(h: H, id: u32) {
     #[cfg(any(panic = "abort", test))]
-    if finishes_runs::<H>()
-        && let run = stopped_run(g(h), id)
-        && run != NONE
-    {
-        return untracked(h, || dispose_during_run(h, id, run));
+    if finishes_runs::<H>() && stops_a_run(g(h), id) {
+        return untracked(h, || dispose_during_run(h, id));
     }
     untracked(h, || dispose(h, id));
 }
