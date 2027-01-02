@@ -3649,11 +3649,18 @@ fn a_translated_child_is_in_the_areas_around_where_it_shows() {
         assert_eq!(frame_of(&batch, 4), None, "{transform}");
         [overflow(&batch, 2), overflow(&batch, 5)]
     };
-    // Above the track, in the card's padding; inside; above again.
-    let above = rect(-20.0, -10.0, 340.0, 80.0);
-    assert_eq!(moved("translateY(-100%)"), [Some(Some(above)), None]);
-    assert_eq!(moved("translate(10px, -50%)"), [None, None]);
-    assert_eq!(moved("translateY(-100%)"), [None, None]);
+    // 10 points above the track, and 256 more for the next steps; farther up
+    // in that room; 270 above the track, and as much more; inside the track.
+    let up = |y, h| Some(Some(rect(-20.0, y, 340.0, h)));
+    assert_eq!(
+        moved("translateY(-100%)"),
+        [up(-266.0, 336.0), up(-216.0, 336.0)]
+    );
+    assert_eq!(moved("translateY(-290px)"), [None, None]);
+    assert_eq!(
+        moved("translateY(-300px)"),
+        [up(-540.0, 610.0), up(-490.0, 610.0)]
+    );
     assert_eq!(moved("translate(10px, -50%)"), [None, None]);
     // The next layout works the areas out anew.
     c.apply(style_op(2, &[("height", StyleValue::Number(70.0))]))

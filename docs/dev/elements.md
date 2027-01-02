@@ -518,8 +518,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `hitSlop`, only when it changes; clipping views, scroll views, lists and stacks have none). When a view is made after
   layout (a paced list row, culled content or a command for it) or reclaimed, the same batch updates the hit areas of
   its ancestors, as it does when hit slop changes without layout, or a relayout boundary laid out on
-  its own covers another area (`Core::flush_overflow`). A translation that changes without layout only widens them
-  until the next one (`Core::transform_changed`): a view that moves beside many others costs no look at those.
+  its own covers another area (`Core::flush_overflow`). A translation that changes without layout only widens them,
+  until the next one (`Core::transform_changed`), and by more than it needs: a view that is dragged costs no look at
+  those beside it, and out of its parent the views around it get another area once in many steps.
   A child's slop reaching out of its parent
   so takes touches through every view around it that does not clip; siblings keep their order (the topmost first). `NshView`'s `hitTest` looks in its subviews when the point is outside its
   bounds (and hit slop) but in that area, and never returns the view itself there; Android's `Box` delivers the touch

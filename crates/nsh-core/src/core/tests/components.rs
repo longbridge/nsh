@@ -11178,9 +11178,10 @@ fn a_bound_translation_takes_the_areas_around_along() {
     });
     c.component_event(knob.unwrap(), EventKind::Press, &EventPayload::None);
     let batch = c.commit().unwrap();
+    // With room for the next steps.
     assert_eq!(
         overflow(&batch, 2),
-        Some(Some(rect(0.0, -20.0, 320.0, 60.0)))
+        Some(Some(rect(0.0, -276.0, 320.0, 316.0)))
     );
 }
 

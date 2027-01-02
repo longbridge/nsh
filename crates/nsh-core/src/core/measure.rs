@@ -63,7 +63,19 @@ struct Covered {
     bottom: f32,
 }
 
+/// The least room that the area around a view which moves out of it gets for
+/// the next steps ([`Covered::make_room`]).
+const ROOM: f32 = 256.0;
+
 impl Covered {
+    /// Taken in, it changes nothing.
+    const NOTHING: Self = Self {
+        left: f32::INFINITY,
+        top: f32::INFINITY,
+        right: f32::NEG_INFINITY,
+        bottom: f32::NEG_INFINITY,
+    };
+
     /// `node`'s own box, in its points.
     #[inline]
     fn own(node: &Node) -> Self {
@@ -98,6 +110,35 @@ impl Covered {
             self.right = self.right.max(x + e.origin.x.0 + e.size.width.0);
             self.bottom = self.bottom.max(y + e.origin.y.0 + e.size.height.0);
         }
+    }
+
+    #[inline(always)]
+    fn union(&mut self, other: &Self) {
+        self.left = self.left.min(other.left);
+        self.top = self.top.min(other.top);
+        self.right = self.right.max(other.right);
+        self.bottom = self.bottom.max(other.bottom);
+    }
+
+    #[inline]
+    fn shifted(self, by: Point<Points>) -> Self {
+        Self {
+            left: self.left + by.x.0,
+            top: self.top + by.y.0,
+            right: self.right + by.x.0,
+            bottom: self.bottom + by.y.0,
+        }
+    }
+
+    /// On each side where it reaches out of `now`, makes it reach twice as
+    /// far out of the view's `own` box. A view that is dragged out step by
+    /// step so changes the areas of all the views around it a few times only.
+    fn make_room(&mut self, now: &Self, own: &Self) {
+        let room = |grows: bool, out: f32| if grows { out.max(ROOM) } else { 0.0 };
+        self.left -= room(self.left < now.left, own.left - self.left);
+        self.top -= room(self.top < now.top, own.top - self.top);
+        self.right += room(self.right > now.right, self.right - own.right);
+        self.bottom += room(self.bottom > now.bottom, self.bottom - own.bottom);
     }
 
     /// Whether it reaches out of `of`.
@@ -2199,23 +2240,31 @@ impl<M: TextEngine> Core<M> {
         self.settle(call, Ok(Box::new(value)));
     }
 
-    /// Where `node` shows in the view around it: at its frame, moved by its
-    /// transform. `None` when that is not a known translation.
+    /// What the transform of `node` moves it by. `None` when that is not a
+    /// known translation.
     #[inline]
-    fn shown_at(&self, node: &Node) -> Option<Point<Points>> {
+    fn moved_by(&self, node: &Node) -> Option<Point<Points>> {
         let (dx, dy) = self.translation_of(node)?;
-        let at = node.frame.origin + point(Points(dx), Points(dy));
-        (dx.is_finite() && dy.is_finite()).then_some(at)
+        (dx + dy)
+            .is_finite()
+            .then_some(point(Points(dx), Points(dy)))
     }
 
-    /// [`Covered::take`] where the transform of `child` shows it: few views
-    /// have one, so the loop over a view's children keeps its registers.
+    /// [`Covered::take`] of a `child` with a transform: where it is laid out,
+    /// where the transform shows it, and what is between. Few views have one,
+    /// so the loop over a view's children keeps its registers.
     #[cold]
     #[inline(never)]
     fn take_moved(&self, mut area: Covered, child: &Node) -> Covered {
-        if let Some(at) = self.shown_at(child) {
-            area.take(child, at);
+        let mut covered = Covered::NOTHING;
+        covered.take(child, child.frame.origin);
+        if let Some(by) = self.moved_by(child) {
+            covered.left += by.x.0.min(0.0);
+            covered.top += by.y.0.min(0.0);
+            covered.right += by.x.0.max(0.0);
+            covered.bottom += by.y.0.max(0.0);
         }
+        area.union(&covered);
         area
     }
 
@@ -2242,9 +2291,10 @@ impl<M: TextEngine> Core<M> {
                 if c.is_layout_root() || c.layout.is_none() || !c.created {
                     continue;
                 }
-                area.take(c, c.frame.origin);
                 if c.has_transform() {
                     area = self.take_moved(area, c);
+                } else {
+                    area.take(c, c.frame.origin);
                 }
             }
             area.exceeds(&own).then(|| area.bounds())
@@ -2275,9 +2325,10 @@ impl<M: TextEngine> Core<M> {
         if node.rare().overflow.is_none() {
             let own = Covered::own(node);
             let mut area = own;
-            area.take(child, child.frame.origin);
             if child.has_transform() {
                 area = self.take_moved(area, child);
+            } else {
+                area.take(child, child.frame.origin);
             }
             if !area.exceeds(&own) {
                 return;
@@ -2289,20 +2340,24 @@ impl<M: TextEngine> Core<M> {
 
     /// `key` has another transform: whether it keeps its native view, and the
     /// areas around it, which take in where it shows now. They only grow
-    /// here, so a view that moves costs no look at the others around it: the
-    /// next layout works them out anew.
-    pub(super) fn transform_changed(&mut self, mut key: Key) {
+    /// here, with some room for the next steps, so a view that moves costs no
+    /// look at the others around it: the next layout works them out anew.
+    pub(super) fn transform_changed(&mut self, key: Key) {
         let node = &self.nodes[key as usize];
-        let shown = self.shown_at(node);
+        let moved = self.moved_by(node);
         // Nothing else that makes a view keep its native one has changed.
-        if shown.is_some() == node.reclaim_self {
+        if moved.is_some() == node.reclaim_self {
             self.sync_reclaim_self(key);
         }
-        let Some(mut at) = shown else { return };
-        loop {
-            let child = &self.nodes[key as usize];
+        let Some(by) = moved else { return };
+        let mut child = &self.nodes[key as usize];
+        // What is to be taken in, in the points of the view around `child`.
+        let mut covered = Covered::NOTHING;
+        covered.take(child, child.frame.origin + by);
+        let mut room = true;
+        while child.created && !child.is_layout_root() {
             let parent = child.parent;
-            if !child.created || parent == NO_KEY || parent == self.root || child.is_layout_root() {
+            if parent == NO_KEY || parent == self.root {
                 return;
             }
             let node = &self.nodes[parent as usize];
@@ -2315,16 +2370,19 @@ impl<M: TextEngine> Core<M> {
                 },
                 None => Covered::own(node),
             };
-            let mut area = now;
-            area.take(child, at);
-            if !area.exceeds(&now) || !node.created || node.clips_hits() {
+            if !covered.exceeds(&now) || !node.created || node.clips_hits() {
                 return;
             }
+            let mut area = now;
+            area.union(&covered);
+            if std::mem::take(&mut room) {
+                area.make_room(&now, &Covered::own(node));
+            }
+            covered = area.shifted(node.frame.origin + self.moved_by(node).unwrap_or_default());
             let (id, extent) = (node.id, Some(area.bounds()));
-            at = self.shown_at(node).unwrap_or(node.frame.origin);
             self.nodes[parent as usize].set_rare(extent, |r| &mut r.overflow);
             self.mount.push(MountItem::Overflow { id, extent });
-            key = parent;
+            child = &self.nodes[parent as usize];
         }
     }
 

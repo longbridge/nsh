@@ -1091,7 +1091,8 @@ pub enum MountItem {
     /// its field) and the slop reaching out of it can be touched. Sent only
     /// when it changes; from layout frames, translations and hit slop (other
     /// transforms and animations are not included). A translation that
-    /// changes without a layout only widens it, until the next layout.
+    /// changes without a layout only widens it, by more than it needs, until
+    /// the next layout.
     Overflow {
         /// View.
         id: NodeId,
