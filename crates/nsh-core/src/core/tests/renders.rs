@@ -1610,7 +1610,9 @@ fn bound_paint_beside_a_part_styles_paint_is_patched_in_place() {
 /// A part of [`RandomParts`]: `(how, kind, n)` of each declaration (`how`:
 /// 0 its own, 1 its own bound, 2 a part style's, 3 a bound part style's, 4
 /// a part style's while the value is odd, 5 and 6 a part style of
-/// [`several`] declarations, static and bound; `kind`: [`declared`]), and
+/// [`several`] declarations, static and bound, 7 its own while the value is
+/// even, 8 a part style of [`several`] while it is odd; `kind`:
+/// [`declared`]), and
 /// its class (0 none, 1 always, 2 while the value's second bit is set, 3 a
 /// decoration's while that bit is set).
 #[derive(Clone, Debug)]
@@ -1721,7 +1723,12 @@ fn RandomParts() -> impl IntoElement {
                     _ => Style::default(),
                 }),
                 5 => part.inline_style(several(kind, n)),
-                _ => part.inline_style(move || several(kind, value.get() as usize + at)),
+                6 => part.inline_style(move || several(kind, value.get() as usize + at)),
+                7 => part.style_when(move || value.get() % 2 == 0, |s| declared(s, kind, n)),
+                _ => part.state_inline_style(move || match value.get() % 2 {
+                    1 => several(kind, n),
+                    _ => Style::default(),
+                }),
             };
         }
         let class = recipe.class;
@@ -1830,7 +1837,9 @@ fn random_parts_draw_what_a_fresh_mount_draws(
 
 /// Part styles of several declarations, static and bound, beside several
 /// bound paint declarations of the element's own (and, among them, some of
-/// the other kinds) draw what a fresh mount draws.
+/// the other kinds) draw what a fresh mount draws; as a value turns odd or
+/// even, the element's own bound declarations grow as the part style's
+/// shrink, or the other way.
 #[test]
 fn several_part_declarations_beside_several_bound_ones_draw_what_a_fresh_mount_draws() {
     // What a paint patch writes: backgrounds, an opacity, the transforms.
@@ -1849,7 +1858,7 @@ fn several_part_declarations_beside_several_bound_ones_draw_what_a_fresh_mount_d
                     .map(|_| (1, PAINT[below(PAINT.len())], below(8)))
                     .collect();
                 for _ in 0..1 + below(3) {
-                    let decl = ([5, 5, 6, 0, 2, 3][below(6)], below(17), below(8));
+                    let decl = ([5, 5, 6, 0, 2, 3, 7, 8][below(8)], below(17), below(8));
                     decls.insert(below(decls.len() + 1), decl);
                 }
                 PartRecipe {

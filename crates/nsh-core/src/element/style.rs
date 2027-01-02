@@ -1934,7 +1934,8 @@ impl StyleRefinement {
     pub(crate) fn extend_resolving(&mut self, variant: Variant, other: StyleRefinement) {
         debug_assert!(other.bound.is_empty(), "a resolved style");
         let mut list = other.entries.into_vec();
-        if other.given.is_some() || list.last().is_some_and(|(v, _)| v.given()) {
+        // Bound parts seldom give a style prop of their own: no call for them.
+        if other.given.is_some() {
             ordered_into(&mut list, other.given);
         }
         for (mut v, d) in list {
@@ -7330,6 +7331,136 @@ mod tests {
             resolved.given.as_ref().unwrap(),
             el.given.as_ref().unwrap()
         ));
+
+        // Bound on both levels: the inner style prop's bound declaration
+        // follows its static one, in a static style prop and in a bound one.
+        let mut outer = s().w(px(3.0));
+        outer.extend_as(Variant::GIVEN, inner);
+        outer.extend_resolving(Variant::GIVEN, s().opacity(0.5));
+        let mut built = s().min_w(px(1.0));
+        built.extend_as(Variant::GIVEN, outer.clone());
+        let mut resolving = s().min_w(px(1.0));
+        resolving.extend_resolving(Variant::default(), s().scale(1.5));
+        resolving.extend_resolving(Variant::GIVEN, outer);
+        let given = [
+            (Variant::GIVEN, decl(s().w(px(3.0)))),
+            (Variant::GIVEN, decl(s().h(px(2.0)))),
+            (Variant::GIVEN, decl(s().opacity(0.5))),
+        ];
+        let own = (Variant::default(), decl(s().min_w(px(1.0))));
+        assert_eq!(
+            built.ordered().concat(),
+            [[own.clone()].as_slice(), &given].concat()
+        );
+        let bound_own = (Variant::default(), decl(s().scale(1.5)));
+        assert_eq!(
+            resolving.ordered().concat(),
+            [[own, bound_own].as_slice(), &given].concat()
+        );
+    }
+
+    /// A paint patch between two resolutions of one style, beside the style
+    /// prop's static declarations they share, draws what a full restyle
+    /// draws: random static and bound declarations of the element's own and
+    /// of the style prop, the bound ones reading other values, gone or come,
+    /// each side's on its own, so one side's grow as the other's shrink.
+    #[test]
+    fn a_paint_patch_beside_a_shared_style_prop_is_what_a_full_restyle_draws() {
+        // Mostly what a patch writes; a height, an adaptive background, a
+        // text color, a decoration, a gradient and a perspective now and then.
+        let kinds = [0, 0, 1, 1, 1, 2, 3, 4, 16, 6, 7, 8, 9, 12, 13];
+        let some = |most: usize, rng: &mut Rng| -> Vec<(usize, usize)> {
+            (0..rng.below(most + 1))
+                .map(|_| (kinds[rng.below(kinds.len())], rng.below(8)))
+                .collect()
+        };
+        // A bound part's declarations as its values change.
+        let next = |list: &[(usize, usize)], rng: &mut Rng| {
+            let mut next: Vec<_> = list
+                .iter()
+                .filter_map(|&(kind, n)| match rng.below(6) {
+                    0 => None,
+                    1..=3 => Some((kind, n + 1 + rng.below(3))),
+                    _ => Some((kind, n)),
+                })
+                .collect();
+            if rng.below(3) == 0 {
+                next.push((kinds[rng.below(kinds.len())], rng.below(8)));
+            }
+            next
+        };
+        let (mut patched, mut refused) = (0, 0);
+        for seed in 0..20_000 {
+            let mut rng = Rng::new(seed);
+            let mut style = s();
+            for (kind, n) in some(2, &mut rng) {
+                style.extend_as(Variant::default(), declaration(kind, n));
+            }
+            let mut prop = s();
+            for (kind, n) in some(2, &mut rng) {
+                prop.extend_as(Variant::default(), declaration(kind, n));
+            }
+            prop.extend_as(
+                Variant::default(),
+                declaration(kinds[rng.below(5)], rng.below(8)),
+            );
+            style.extend_as(Variant::GIVEN, prop);
+            let resolve = |own: &[(usize, usize)], given: &[(usize, usize)]| {
+                let mut out = style.resolved();
+                for &(kind, n) in own {
+                    out.extend_resolving(Variant::default(), declaration(kind, n));
+                }
+                for &(kind, n) in given {
+                    out.extend_resolving(Variant::GIVEN, declaration(kind, n));
+                }
+                out
+            };
+            let (own, given) = (some(3, &mut rng), some(3, &mut rng));
+            let (own_next, given_next) = (next(&own, &mut rng), next(&given, &mut rng));
+            let (a, b) = (resolve(&own, &given), resolve(&own_next, &given_next));
+            // The element's own going one way as the style prop's go the other.
+            let (c, d) = (resolve(&own, &given_next), resolve(&own_next, &given));
+            for (old, new) in [(&a, &b), (&b, &a), (&c, &d), (&d, &c)] {
+                let Some(patch) = new.paint_only_patch(old) else {
+                    refused += 1;
+                    continue;
+                };
+                patched += 1;
+                assert!(
+                    patch_draws_new(old, new, patch),
+                    "seed {seed}: {old:?} to {new:?}: {patch:?}"
+                );
+            }
+        }
+        // Both ways, often enough to mean something.
+        assert!(
+            patched > 10_000 && refused > 10_000,
+            "{patched} patched, {refused} refused"
+        );
+    }
+
+    /// A style prop's bound opacity gone, with one of the element's own come
+    /// under the style prop's static one: the static one is drawn again, so a
+    /// patch that keeps what the bound one drew is wrong. The element's own
+    /// bound declarations grow as the style prop's shrink, and back.
+    #[test]
+    fn a_style_props_bound_opacity_gone_leaves_its_static_one_drawn() {
+        let mut style = s().scale(1.5);
+        style.extend_as(Variant::GIVEN, s().opacity(0.5));
+        let mut prop_bound = style.resolved();
+        prop_bound.extend_resolving(Variant::GIVEN, s().opacity(0.75));
+        prop_bound.extend_resolving(Variant::GIVEN, s().scale(1.2));
+        let mut own_bound = style.resolved();
+        own_bound.extend_resolving(Variant::default(), s().opacity(0.0));
+        own_bound.extend_resolving(Variant::GIVEN, s().scale(1.4));
+        for (old, new) in [(&prop_bound, &own_bound), (&own_bound, &prop_bound)] {
+            if let Some(patch) = new.paint_only_patch(old) {
+                assert!(
+                    patch_draws_new(old, new, patch),
+                    "{old:?} to {new:?}: {patch:?}"
+                );
+            }
+        }
     }
 
     /// A changed background of the element's own under a style prop's
