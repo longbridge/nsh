@@ -517,7 +517,8 @@ and the selection where they are), the column- or
 row-resize cursor, its line (`tableResizeHandle`, the theme's `primary`) on hover and while dragged; a drag previews
 the new size in the grid's tracks and commits `setColumnWidth` / `setRowHeight` once on release (at least
 `cellMinWidth`, rows 16 points). The current cell gets a column grip on the table's top border and a row grip
-on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`). The hovered cell takes precedence
+on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`; the 24 × 12 point grip around a bar
+takes the pointer and is its group, so `group-hover:` styles the bar). The hovered cell takes precedence
 over the selection. In a scrolling table the viewport clips the column grip and its left edge anchors the row grip. A press selects the column or row (a cell selection). A drag on desktops shows the drop line
 (`tableDropIndicator`, `primary`) and moves the column or row with `moveTableColumn` / `moveTableRow` on release.
 A grip let go before the pointer moved `DRAG_SLOP` (4 points, in any direction) is a press, reported after its
