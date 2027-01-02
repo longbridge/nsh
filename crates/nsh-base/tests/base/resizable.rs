@@ -1824,3 +1824,27 @@ fn handles_expose_splitter_role_and_bar_orientation() {
         Some(Axis::Horizontal)
     );
 }
+
+#[component]
+fn InsetDivider() -> impl IntoElement {
+    view().w(px(400.0)).h(px(100.0)).child(
+        h_resizable()
+            .handle_inset(px(32.0))
+            .child(resizable_panel().child(text("Left")))
+            .child(resizable_panel().child(text("Right"))),
+    )
+}
+
+#[test]
+fn the_divider_leaves_the_title_bar_free() {
+    let mut app = start::<InsetDivider>();
+    app.wait_for("role:splitter").unwrap();
+    let band = app
+        .screen()
+        .layout("role:splitter")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert_eq!(band.origin.y, px(32.0));
+    assert_eq!(band.size.height, px(68.0));
+}

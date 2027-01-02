@@ -42,6 +42,10 @@ pub struct ResizablePanelGroupProps {
     /// while the pointer is over the band and while it is pressed or
     /// dragged, and `group-focus-visible:` styles its keyboard focus).
     pub handle_class: Prop<Option<SharedString>>,
+    /// Space before each handle's hit area, from the top in a horizontal
+    /// group or the left in a vertical group. Leaves a title bar draggable.
+    #[prop(default)]
+    pub handle_inset: Prop<Points>,
     /// The style of each handle's indicator, over `handleClass`.
     #[prop(default)]
     pub handle_style: Prop<Style>,
@@ -256,9 +260,10 @@ pub fn ResizablePanelGroup(
                         false => HANDLE_SIZE / 2.0,
                     };
                     let at = spot.get().at + HANDLE_PADDING - straddle(axis) - line;
+                    let inset = props.handle_inset.get().max(Points::ZERO);
                     match axis {
-                        Axis::Horizontal => s.top(px(0.0)).bottom(px(0.0)).left(at),
-                        Axis::Vertical => s.left(px(0.0)).right(px(0.0)).top(at),
+                        Axis::Horizontal => s.top(inset).bottom(px(0.0)).left(at),
+                        Axis::Vertical => s.left(inset).right(px(0.0)).top(at),
                     }
                 })
                 // A terminal draws the band as its own line
