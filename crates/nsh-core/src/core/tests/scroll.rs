@@ -2101,6 +2101,28 @@ fn a_scroll_view_in_a_list_cell_makes_its_content_when_the_cell_is_placed() {
     }
 }
 
+/// A scroll view made after another went, before a commit, can have its slot,
+/// which the core still has in its list of those to look at: it is in it once.
+#[test]
+fn a_scroll_view_in_the_slot_of_one_that_went_is_looked_at_once() {
+    let mut c = culled_rows(80, 50.0);
+    let slot = c.key(2);
+    assert_eq!(c.culling.len(), 1);
+    for _ in 0..3 {
+        let mut ops = vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 2,
+        }];
+        // The scroll view last: the next view made takes its slot.
+        let rows = (0..80).map(|i| 10 + 2 * i);
+        ops.extend(rows.chain([4, 2]).map(|id| Op::Release { id }));
+        apply(&mut c, ops);
+        add_culled_rows(&mut c, 80, 50.0);
+        assert_eq!(c.key(2), slot);
+        assert_eq!(c.culling.len(), 1);
+    }
+}
+
 #[test]
 fn a_fast_scroll_makes_its_content_ahead_by_its_steps() {
     let row = |i: u32| 10 + 2 * i;
