@@ -100,38 +100,44 @@ pub struct Format {
     pub numeric: Numeric,
 }
 
-/// CLDR 49's `fields` relative time patterns, by style and unit.
+/// CLDR 49's `fields` relative time patterns, by style and unit. A unit
+/// `narrow` leaves out is written as in `short`, and one `short` leaves out
+/// as in `long`, as CLDR's styles inherit; `long` has them all.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Relative {
-    pub long: Units,
-    pub short: Units,
-    pub narrow: Units,
+    pub long: Units<UnitPatterns>,
+    #[serde(default)]
+    pub short: Units<Option<UnitPatterns>>,
+    #[serde(default)]
+    pub narrow: Units<Option<UnitPatterns>>,
 }
 
 impl Relative {
-    fn units(&self, style: Style) -> &Units {
-        match style {
-            Style::Long => &self.long,
-            Style::Short => &self.short,
-            Style::Narrow => &self.narrow,
-        }
+    fn get(&self, style: Style, unit: Unit) -> &UnitPatterns {
+        let (short, narrow) = (self.short.get(unit), self.narrow.get(unit));
+        let own = match style {
+            Style::Long => None,
+            Style::Short => short.as_ref(),
+            Style::Narrow => narrow.as_ref().or(short.as_ref()),
+        };
+        own.unwrap_or_else(|| self.long.get(unit))
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct Units {
-    pub second: UnitPatterns,
-    pub minute: UnitPatterns,
-    pub hour: UnitPatterns,
-    pub day: UnitPatterns,
-    pub week: UnitPatterns,
-    pub month: UnitPatterns,
-    pub quarter: UnitPatterns,
-    pub year: UnitPatterns,
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Units<T> {
+    pub second: T,
+    pub minute: T,
+    pub hour: T,
+    pub day: T,
+    pub week: T,
+    pub month: T,
+    pub quarter: T,
+    pub year: T,
 }
 
-impl Units {
-    fn get(&self, unit: Unit) -> &UnitPatterns {
+impl<T> Units<T> {
+    fn get(&self, unit: Unit) -> &T {
         match unit {
             Unit::Second => &self.second,
             Unit::Minute => &self.minute,
@@ -158,7 +164,7 @@ pub struct UnitPatterns {
 /// The parts of `value` in `unit`: the named time when `numeric` is
 /// `auto` and the language names it, else the count in its pattern.
 pub fn format(value: f64, unit: Unit, format: &Format, locale: &Locale) -> Vec<Part> {
-    let patterns = locale.relative.units(format.style).get(unit);
+    let patterns = locale.relative.get(format.style, unit);
     if format.numeric == Numeric::Auto
         && value.fract() == 0.0
         && let Ok(offset) = i32::try_from(value as i64)
@@ -333,7 +339,12 @@ mod tests {
             ("zh-HK", -5.0, Unit::Minute, Narrow, Always, "5分前"),
             ("zh-HK", -1.0, Unit::Day, Long, Auto, "昨日"),
             ("zh-MO", 1.0, Unit::Week, Short, Auto, "下星期"),
+            ("zh-MO", 1.0, Unit::Quarter, Long, Auto, "下一季"),
+            ("zh-MO", 1.0, Unit::Quarter, Short, Auto, "下季"),
+            ("zh-MO", -3.0, Unit::Quarter, Narrow, Always, "-3Q"),
             ("zh-CN", -5.0, Unit::Minute, Long, Always, "5分钟前"),
+            ("zh-CN", -5.0, Unit::Second, Long, Always, "5秒钟前"),
+            ("zh-CN", -5.0, Unit::Second, Narrow, Always, "5秒前"),
             ("zh-SG", 2.0, Unit::Day, Long, Auto, "后天"),
             // The script a tag states comes before its region's.
             ("zh-Hans-TW", 1.0, Unit::Second, Long, Always, "1秒钟后"),
@@ -522,7 +533,7 @@ mod tests {
                     Unit::Quarter,
                     Unit::Year,
                 ] {
-                    let patterns = locale.relative.units(style).get(unit);
+                    let patterns = locale.relative.get(style, unit);
                     for pattern in [
                         &patterns.past.other,
                         &patterns.future.other,

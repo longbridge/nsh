@@ -10,7 +10,9 @@
 //! `Intl.ListFormat` joins with) and `relative` time patterns, and
 //! `regions`: by region (`"CH"`; `""` for a tag without one) the fields
 //! of `numbers` and `dates` that differ there, each replacing the
-//! language's, and its `relative`, which replaces the language's whole.
+//! language's, and its `relative`, which replaces the language's whole. In
+//! `relative`, `short` leaves out the units it writes as `long`, and
+//! `narrow` those it writes as `short` ([`Relative`]).
 //! Every field is present but `plus`, `nan`, `exponential`,
 //! `percentBefore`, `currencyGroup`, `currencyDecimal`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
@@ -586,9 +588,14 @@ impl Languages {
                         .iter()
                         .filter_map(|(system, _)| numbering::system(system))
                         .map(|system| read(&value, &lang, &at, Some(system)));
+                    // The language's patterns are read once, not again for
+                    // each region without its own.
+                    let own = at.is_empty() || region.is_some_and(|r| r.get("relative").is_some());
+                    let patterns = own.then(|| relative(&value, &lang, &at));
                     std::iter::once(read(&value, &lang, &at, None))
                         .chain(with_systems)
                         .find_map(Result::err)
+                        .or_else(|| patterns?.err())
                         .map(|e| (at, e))
                 });
             match invalid {
@@ -645,19 +652,20 @@ impl Languages {
         let value = self.data.get(&lang).unwrap_or_else(|| english());
         // Registered data was read once when added; English is the
         // runtime's own.
-        let (numbers, dates, lists, mut relative) = read(value, &lang, &region, system)
+        let (numbers, dates, lists) = read(value, &lang, &region, system)
             .or_else(|_| read(english(), "en", &region, None))
             .expect("English data");
         // A region's patterns are in the script it writes: a tag that asks for
         // Simplified Chinese there (`zh-Hans-HK`) has the language's.
         let simplified = |part: &str| part.eq_ignore_ascii_case("hans");
-        if !region.is_empty()
-            && tag.as_str().split('-').any(simplified)
-            && let Some(own) = value.get("relative")
-            && let Ok(own) = Relative::deserialize(own)
-        {
-            relative = own;
-        }
+        let written = if tag.as_str().split('-').any(simplified) {
+            ""
+        } else {
+            &region
+        };
+        let relative = relative(value, &lang, written)
+            .or_else(|_| relative(english(), "en", ""))
+            .expect("English data");
         let name: Rc<str> = match system {
             Some((name, _)) => format!("{}-u-nu-{name}", tag.as_str()).into(),
             None => tag.as_str().into(),
@@ -803,9 +811,8 @@ fn root((system, _): numbering::System, numbers: &Value) -> Option<Value> {
     })
 }
 
-/// `data`'s numbers, dates, lists and relative time patterns in `region`:
-/// the language's, with the region's fields over the numbers and dates, and
-/// its relative time patterns, all of them, where it states them.
+/// `data`'s numbers, dates and lists in `region`: the language's, with the
+/// region's fields over the numbers and dates.
 /// With `system`, a numbering system the tag asks for other than the
 /// language's own, numbers are written with its digits and symbols in the
 /// order browsers resolve them: the language's Latin ones (a language whose
@@ -817,7 +824,7 @@ fn read(
     lang: &str,
     region: &str,
     system: Option<numbering::System>,
-) -> Result<(Numbers, Dates, Lists, Relative), serde_json::Error> {
+) -> Result<(Numbers, Dates, Lists), serde_json::Error> {
     let over = data
         .get("regions")
         .and_then(|r| r.get(region_data(lang, region)));
@@ -858,11 +865,22 @@ fn read(
     let dates = Dates::deserialize(merged("dates"))?;
     let mut lists = Lists::deserialize(data.get("lists").unwrap_or(&Value::Null))?;
     lists.spanish = lang == "es";
-    let relative = over
-        .and_then(|o| o.get("relative"))
-        .or_else(|| data.get("relative"));
-    let relative = Relative::deserialize(relative.unwrap_or(&Value::Null))?;
-    Ok((numbers, dates, lists, relative))
+    Ok((numbers, dates, lists))
+}
+
+/// `data`'s relative time patterns in `region`: the region's, all of them,
+/// where it states them, else the language's. Macau writes Hong Kong's, its
+/// parent in CLDR (`parentLocales`).
+fn relative(data: &Value, lang: &str, region: &str) -> Result<Relative, serde_json::Error> {
+    let region = match (lang, region) {
+        ("zh", "MO") => "HK",
+        _ => region_data(lang, region),
+    };
+    let own = data
+        .get("regions")
+        .and_then(|r| r.get(region))
+        .and_then(|r| r.get("relative"));
+    Relative::deserialize(own.or_else(|| data.get("relative")).unwrap_or(&Value::Null))
 }
 
 /// The region whose data `region` of `lang` is written with: Spanish in the
@@ -1401,6 +1419,60 @@ mod tests {
         ] {
             assert!(!supported(fields.clone()), "{fields}");
         }
+    }
+
+    /// A style falls back within the patterns that leave it out: a region's
+    /// `short` to the region's `long`, never to the language's `short`.
+    #[test]
+    fn relative_styles_leave_out_what_a_longer_one_writes() {
+        use crate::relative::{Format, Numeric, Style, Unit, format};
+        let units = |mark: &str| {
+            let forms = serde_json::json!({
+                "past": { "other": format!("{mark} -{{0}}") },
+                "future": { "other": format!("{mark} +{{0}}") },
+            });
+            let names = [
+                "second", "minute", "hour", "day", "week", "month", "quarter", "year",
+            ];
+            Value::Object(
+                names
+                    .map(|n| (n.to_owned(), forms.clone()))
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        let add = |region: Value| {
+            let mut data = english().clone();
+            data["relative"] = serde_json::json!({
+                "long": units("long"),
+                "short": units("short"),
+            });
+            data["regions"] = serde_json::json!({ "YY": { "relative": region } });
+            let mut languages = Languages::default();
+            languages.add([("xx".to_owned(), data)].into_iter().collect());
+            languages
+        };
+        let mut own = units("own");
+        let day = units("own short")["day"].take();
+        let mut languages = add(serde_json::json!({ "long": own, "short": { "day": day } }));
+        for (tag, style, unit, expected) in [
+            ("xx", Style::Long, Unit::Day, "long +2"),
+            ("xx", Style::Short, Unit::Day, "short +2"),
+            ("xx", Style::Narrow, Unit::Day, "short +2"),
+            ("xx-YY", Style::Long, Unit::Day, "own +2"),
+            ("xx-YY", Style::Short, Unit::Day, "own short +2"),
+            ("xx-YY", Style::Narrow, Unit::Day, "own short +2"),
+            ("xx-YY", Style::Short, Unit::Week, "own +2"),
+            ("xx-YY", Style::Narrow, Unit::Week, "own +2"),
+        ] {
+            let locale = languages.resolve(&[tag.to_owned()], "en-US");
+            let numeric = Numeric::Always;
+            let parts = format(2.0, unit, &Format { style, numeric }, &locale);
+            assert_eq!(crate::join(&parts), expected, "{tag} {style:?} {unit:?}");
+        }
+        // `long` has every unit, a region's too.
+        own.as_object_mut().unwrap().remove("week");
+        assert!(!add(serde_json::json!({ "long": own })).supported("xx"));
     }
 
     #[test]
