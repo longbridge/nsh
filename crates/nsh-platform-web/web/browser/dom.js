@@ -1,6 +1,8 @@
 // The JSX facade delegates node ownership, value reconciliation, prop
 // decoding and layout operations to Rust.
 const PLATFORM_PROPS = new Set(["ios", "android", "macos", "windows", "desktop", "web"]);
+// What makes a scroll view's content container when set.
+const CONTENT_PROPS = new Set(["contentStyle", "contentClass"]);
 // The props whose value is an element (`ELEMENT_PROPS` in nsh-js' `dom.rs`).
 // A function may give one (a development bundle's component is its hot
 // proxy's memo): followed as a bound prop. Reading one builds the element
@@ -137,6 +139,11 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (!held) heldProps.set(node, held = new Map());
     if (value === undefined || value === null) held.delete(name); else held.set(name, value);
   };
+  // Whether a binding or a spread gives a scroll view's content prop that has
+  // no value as undefined, which sets nothing, as in QuickJS' renderer
+  // (`bind_prop_run`, `spread_props` in nsh-js' `dom.rs`): set, it would put
+  // the children in a content container, which lays them out differently.
+  const unset = (node, name, value) => value === undefined && CONTENT_PROPS.has(name) && !heldProps.get(node)?.has(name);
   // The props of this platform's object (`web`, and `desktop` in the
   // desktop idiom) are set as the element's own, those its previous object
   // had and this one has not unset; the other platforms' are ignored, as
@@ -213,7 +220,10 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (values.nodeIds.has(child)) call(302, [parent, child, null]);
     else insert(parent, child);
   };
-  const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read(), true));
+  const bindProp = (node, name, read) => reactive.renderEffect(() => {
+    const value = read();
+    if (!unset(node, name, value)) prop(node, name, value, true);
+  });
   // A static subtree the compiler packed, `[tag, props, ...children]` (a
   // child a nested array or raw text), made node by node as `element`,
   // `prop`, `text` and `append` make it: QuickJS' renderer sends each
@@ -330,7 +340,7 @@ export function createDom(invoke, values, reactive, live, wake) {
       const props = given(source) ?? {};
       const next = Object.keys(props).filter(key => !Object.hasOwn(skip, key));
       // The effect of an element that is gone reads that it is.
-      for (const key of keys) if (!next.includes(key) && !bound.has(key)) prop(node, key, undefined);
+      for (const key of keys) if (!next.includes(key) && !bound.has(key) && !unset(node, key, undefined)) prop(node, key, undefined);
       for (const key of next) {
         // `children` builds the content, which the element's own children render.
         if (key === "children") continue;
@@ -338,7 +348,10 @@ export function createDom(invoke, values, reactive, live, wake) {
         // would go over what the user types whenever one of them changed.
         if (key === "value" && inputs.has(node)) bindProp(node, key, () => props[key]);
         else if (apart(props, key)) bindElement(bound, node, key, props, () => given(source)?.[key]);
-        else prop(node, key, props[key]);
+        else {
+          const value = props[key];
+          if (!unset(node, key, value)) prop(node, key, value);
+        }
       }
       keys = next;
     });
