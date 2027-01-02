@@ -78,6 +78,16 @@ pub(crate) struct WindowsNative {
     missed: AtomicBool,
     /// The last primary press, which the next one may follow.
     last_click: Mutex<Option<Click>>,
+    /// The button press held by `drag_and_hold` until `drop_at`.
+    held_drag: Mutex<Option<HeldDrag>>,
+}
+
+/// The window of an active [`Native::drag_and_hold`], kept so
+/// [`Native::drop_at`] releases the same button press in the same window even
+/// if another step changes `target` meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldDrag {
+    target: NodeId,
 }
 
 /// A primary press: where and when, and its place in a run of clicks.
@@ -104,6 +114,7 @@ impl WindowsNative {
             late: AtomicBool::new(false),
             missed: AtomicBool::new(false),
             last_click: Mutex::new(None),
+            held_drag: Mutex::new(None),
         }
     }
 
@@ -175,6 +186,68 @@ impl WindowsNative {
                 .flatten();
             f(s)
         })
+    }
+
+    /// `f` on the main thread with the surface's input entered in window
+    /// `target` (`ROOT_ID`: the main window), returning `None` if the surface
+    /// is gone or app window `target` has closed.
+    fn in_window<R: Send + 'static>(
+        &self,
+        target: NodeId,
+        f: impl FnOnce(&Rc<Surface>) -> R + Send + 'static,
+    ) -> Option<R> {
+        self.on_main(move |s| {
+            let _root = crate::app_window::enter_open(s, target)?;
+            Some(f(s))
+        })
+        .flatten()
+    }
+
+    fn drag_to(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+        held: bool,
+    ) -> Result<(), String> {
+        self.forget_click();
+        let target = self.target.load(Ordering::Relaxed) as NodeId;
+        let hold = options.hold.unwrap_or(nsh_testing::agent::LANDING);
+        run_drag(
+            &self.held_drag,
+            target,
+            from,
+            to,
+            hold,
+            held,
+            |target, at| {
+                let (x, y) = (at.x.0, at.y.0);
+                self.in_window(target, move |s| {
+                    synth::pointer(s, PointerKind::Move, x, y, 0, 0);
+                    synth::pointer(s, PointerKind::Down, x, y, 0, 1);
+                })
+                .ok_or_else(|| self.gone())
+            },
+            |target, at| {
+                let (x, y) = (at.x.0, at.y.0);
+                // The primary button is held: a drag.
+                self.in_window(target, move |s| {
+                    synth::pointer(s, PointerKind::Move, x, y, 0, 1);
+                })
+                .ok_or_else(|| self.gone())
+            },
+            |target| self.in_window(target, |_| ()).ok_or_else(|| self.gone()),
+            |target, at| {
+                let (x, y) = (at.x.0, at.y.0);
+                self.in_window(target, move |s| {
+                    synth::pointer(s, PointerKind::Up, x, y, 0, 0);
+                })
+                .ok_or_else(|| self.gone())
+            },
+            |target| {
+                self.on_main(move |s| clear_lost_press(s, target));
+            },
+        )
     }
 
     /// `f` on the main thread with the surface's input in the window that
@@ -406,25 +479,7 @@ impl Native for WindowsNative {
         to: Point<Points>,
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
-        nsh_testing::agent::refuse_custom_drag("drag", options)?;
-        self.forget_click();
-        let (x, y) = (from.x.0, from.y.0);
-        self.in_target(move |s| {
-            synth::pointer(s, PointerKind::Move, x, y, 0, 0);
-            synth::pointer(s, PointerKind::Down, x, y, 0, 1);
-        });
-        std::thread::sleep(nsh_testing::agent::LANDING);
-        let mut last = from;
-        for at in nsh_testing::agent::drag_path(from, to) {
-            next_frame();
-            let (x, y) = (at.x.0, at.y.0);
-            // The primary button is held: a drag.
-            self.in_target(move |s| synth::pointer(s, PointerKind::Move, x, y, 0, 1));
-            last = at;
-        }
-        let (x, y) = (last.x.0, last.y.0);
-        self.in_target(move |s| synth::pointer(s, PointerKind::Up, x, y, 0, 0));
-        Ok(())
+        self.drag_to(from, to, options, false)
     }
 
     fn drag_and_hold(
@@ -433,20 +488,7 @@ impl Native for WindowsNative {
         to: Point<Points>,
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
-        nsh_testing::agent::refuse_custom_drag("dragAndHold", options)?;
-        self.forget_click();
-        let (x, y) = (from.x.0, from.y.0);
-        self.in_target(move |s| {
-            synth::pointer(s, PointerKind::Move, x, y, 0, 0);
-            synth::pointer(s, PointerKind::Down, x, y, 0, 1);
-        })
-        .ok_or_else(|| self.gone())?;
-        std::thread::sleep(nsh_testing::agent::LANDING);
-        for at in nsh_testing::agent::drag_path(from, to) {
-            next_frame();
-            let (x, y) = (at.x.0, at.y.0);
-            self.in_target(move |s| synth::pointer(s, PointerKind::Move, x, y, 0, 1));
-        }
+        self.drag_to(from, to, options, true)?;
         // The drag is where it is held: its last move waits for no frame.
         self.in_target(|s| crate::input::flush_move(s));
         Ok(())
@@ -454,8 +496,21 @@ impl Native for WindowsNative {
 
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
         let (x, y) = (at.x.0, at.y.0);
-        self.in_target(move |s| synth::pointer(s, PointerKind::Up, x, y, 0, 0))
+        let fallback = self.target.load(Ordering::Relaxed) as NodeId;
+        release_held_drag(&self.held_drag, fallback, |target| {
+            self.on_main(move |s| {
+                if let Some(_root) = crate::app_window::enter_open(s, target) {
+                    synth::pointer(s, PointerKind::Up, x, y, 0, 0);
+                } else {
+                    // The window owning the held press closed while the surface
+                    // stayed alive: cancel any retained pointer session for
+                    // that root and clear synthetic held-button state without
+                    // posting a release to another window.
+                    clear_lost_press(s, target);
+                }
+            })
             .ok_or_else(|| self.gone())
+        })
     }
 
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
@@ -737,6 +792,85 @@ impl Native for WindowsNative {
     }
 }
 
+/// Clears synthetic held-button tracking and cancels any retained pointer
+/// session owned by `target` when its window closed before a release could be
+/// posted.
+fn clear_lost_press(surface: &Rc<Surface>, target: NodeId) {
+    synth::release_agent();
+    crate::input::cancel_pointer_in(surface, target);
+}
+
+/// Runs the pointer down, optional hold, drag steps, and release or held-drag
+/// handoff. Separated from Win32 dispatch so ownership and stationary-hold
+/// edge cases can be unit-tested without pumping a message loop.
+#[allow(clippy::too_many_arguments)]
+fn run_drag(
+    held_drag: &Mutex<Option<HeldDrag>>,
+    target: NodeId,
+    from: Point<Points>,
+    to: Point<Points>,
+    hold: Duration,
+    held: bool,
+    down: impl FnOnce(NodeId, Point<Points>) -> Result<(), String>,
+    mut moved: impl FnMut(NodeId, Point<Points>) -> Result<(), String>,
+    still_alive: impl FnOnce(NodeId) -> Result<(), String>,
+    up: impl FnOnce(NodeId, Point<Points>) -> Result<(), String>,
+    abort: impl FnOnce(NodeId),
+) -> Result<(), String> {
+    down(target, from)?;
+    let outcome = (|| {
+        if !hold.is_zero() {
+            std::thread::sleep(hold);
+        }
+        let mut last = from;
+        // A stationary press-and-hold stays on `PointerKind::Down` without a
+        // spurious zero-displacement move event or an extra frame wait.
+        if from != to {
+            for at in nsh_testing::agent::drag_path(from, to) {
+                next_frame();
+                moved(target, at)?;
+                last = at;
+            }
+        }
+        if held {
+            // Confirm the window did not close while resting on a stationary
+            // hold before recording an owner that later releases cannot reach.
+            if from == to {
+                still_alive(target)?;
+            }
+            *held_drag.lock().unwrap_or_else(|e| e.into_inner()) = Some(HeldDrag { target });
+        } else {
+            up(target, last)?;
+        }
+        Ok(())
+    })();
+    if outcome.is_err() {
+        abort(target);
+        // A drag can close its own window (a panel swiped away). It ended
+        // there. Only a hold needs a window that `drop_at` can still reach.
+        if !held {
+            return Ok(());
+        }
+    }
+    outcome
+}
+
+/// Releases the held drag recorded in `held_drag`, keeping the owner intact if
+/// `release` fails so a subsequent retry can release the same window.
+fn release_held_drag(
+    held_drag: &Mutex<Option<HeldDrag>>,
+    fallback_target: NodeId,
+    release: impl FnOnce(NodeId) -> Result<(), String>,
+) -> Result<(), String> {
+    let target = held_drag
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map_or(fallback_target, |h| h.target);
+    release(target)?;
+    *held_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(())
+}
+
 /// The app window whose root `agent::in_focused` enters (`None` for the
 /// surface's own root): the foreground window when it belongs to `surface`,
 /// else — when another app has the foreground (e.g. `nsh test --attach`) or a
@@ -767,9 +901,7 @@ fn activate(surface: &Surface, window: NodeId) {
             None => return,
         }
     };
-    if !crate::window_state::top_level(hwnd)
-        || crate::window::shell(hwnd).is_some_and(|s| !s.attrs().focusable)
-    {
+    if !crate::window_state::top_level(hwnd) || !crate::window::takes_keyboard(hwnd) {
         return;
     }
     crate::window::set_foreground(hwnd);
@@ -890,7 +1022,7 @@ fn mapped_bounds(
 mod tests {
     use std::{
         io::{Read, Write},
-        sync::Arc,
+        sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
 
@@ -903,9 +1035,11 @@ mod tests {
             DesktopCommand, OpenWindow, WindowAttributes, WindowCloseCause, WindowEvent,
             WindowOptions, WindowRequest,
         },
+        geometry::point,
         keymap::{KeyBinding, Keymap, Keystroke, When},
         platform::Os,
         scroll::ScrollState,
+        tailwind::state::PRESSED,
     };
     use nsh_testing::agent::Native;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -914,7 +1048,8 @@ mod tests {
     };
 
     use super::{
-        WindowsNative, focused_window_id, mouse_button_index, scroll_in_motion, scroll_room_in,
+        HeldDrag, WindowsNative, focused_window_id, mouse_button_index, release_held_drag,
+        run_drag, scroll_in_motion, scroll_room_in,
     };
     use crate::window::UiThread;
 
@@ -2022,6 +2157,261 @@ mod tests {
             let pixel = img.get_pixel(width / 4, height / 4).0;
             assert_eq!(pixel, [255, 0, 0, 255], "{width}x{height}");
 
+            // SAFETY: destroying the test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn held_drag_state_handles_stationary_hold_window_loss_and_retries() {
+        let slot = Mutex::new(None);
+        let at = point(Points(10.0), Points(20.0));
+        let to = point(Points(30.0), Points(20.0));
+        let mut dragged = 0usize;
+        let mut ups = Vec::new();
+        let mut aborted = Vec::new();
+
+        // Stationary hold skips move events and records the owning window.
+        run_drag(
+            &slot,
+            42,
+            at,
+            at,
+            Duration::ZERO,
+            true,
+            |_, _| Ok(()),
+            |_, _| {
+                dragged += 1;
+                Ok(())
+            },
+            |_| Ok(()),
+            |target, _| {
+                ups.push(target);
+                Ok(())
+            },
+            |target| aborted.push(target),
+        )
+        .unwrap();
+        assert_eq!(dragged, 0);
+        assert!(ups.is_empty());
+        assert!(aborted.is_empty());
+        assert_eq!(*slot.lock().unwrap(), Some(HeldDrag { target: 42 }));
+
+        // Failed release keeps the owner intact; a subsequent retry releases
+        // the original window even if the agent now targets another window.
+        assert_eq!(
+            release_held_drag(&slot, 99, |target| {
+                assert_eq!(target, 42);
+                Err("transient failure".into())
+            }),
+            Err("transient failure".into())
+        );
+        assert_eq!(*slot.lock().unwrap(), Some(HeldDrag { target: 42 }));
+        release_held_drag(&slot, 99, |target| {
+            ups.push(target);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ups, [42]);
+        assert_eq!(*slot.lock().unwrap(), None);
+
+        // If the window closes during a stationary hold or mid-drag, run_drag
+        // fails without recording an unreachable owner and cleans up the press.
+        assert_eq!(
+            run_drag(
+                &slot,
+                42,
+                at,
+                at,
+                Duration::ZERO,
+                true,
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+                |_| Err("the window is gone".into()),
+                |_, _| Ok(()),
+                |target| aborted.push(target),
+            ),
+            Err("the window is gone".into())
+        );
+        assert_eq!(*slot.lock().unwrap(), None);
+        assert_eq!(aborted, [42]);
+
+        assert_eq!(
+            run_drag(
+                &slot,
+                77,
+                at,
+                to,
+                Duration::ZERO,
+                true,
+                |_, _| Ok(()),
+                |_, _| Err("the window is gone".into()),
+                |_| Ok(()),
+                |_, _| Ok(()),
+                |target| aborted.push(target),
+            ),
+            Err("the window is gone".into())
+        );
+        assert_eq!(*slot.lock().unwrap(), None);
+        assert_eq!(aborted, [42, 77]);
+
+        // A drag that closes its own window ends there, without an error.
+        let ended = run_drag(
+            &slot,
+            88,
+            at,
+            to,
+            Duration::ZERO,
+            false,
+            |_, _| Ok(()),
+            |_, _| Err("the window is gone".into()),
+            |_| Ok(()),
+            |_, _| Ok(()),
+            |target| aborted.push(target),
+        );
+        assert_eq!(ended, Ok(()));
+        assert_eq!(aborted, [42, 77, 88]);
+    }
+
+    #[test]
+    fn drop_at_tracks_held_window_and_cancels_when_closed() {
+        std::thread::spawn(|| {
+            crate::window::run_in_background();
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            surface.record_events();
+            let native = Arc::new(WindowsNative::new(surface.key(), surface.ui_thread()));
+
+            let open_with_button = |win_id: u32, btn_id: u32| {
+                let mut opts = OpenWindow::default();
+                opts.options = WindowOptions::new(format!("win-{win_id}"));
+                apply(
+                    surface,
+                    &[
+                        MountItem::Create {
+                            id: win_id,
+                            kind: ViewKind::Modal,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: win_id,
+                            before: None,
+                        },
+                        MountItem::Command {
+                            id: win_id,
+                            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(
+                                Box::new(opts),
+                            ))),
+                        },
+                        MountItem::Frame {
+                            id: win_id,
+                            frame: crate::geom::rect(0.0, 0.0, 200.0, 200.0),
+                        },
+                        MountItem::Create {
+                            id: btn_id,
+                            kind: ViewKind::View,
+                        },
+                        MountItem::Insert {
+                            parent: win_id,
+                            child: btn_id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: btn_id,
+                            frame: crate::geom::rect(0.0, 0.0, 100.0, 100.0),
+                        },
+                        MountItem::TrackStates {
+                            id: btn_id,
+                            states: PRESSED,
+                        },
+                    ],
+                );
+                let hwnd = crate::app_window::hwnd_of(surface, win_id).unwrap();
+                crate::window::set_cloaked(hwnd, true);
+                let btn = surface.view(btn_id).unwrap();
+                {
+                    let mut state = btn.state_mut();
+                    state.events.set(EventKind::PressDown, true);
+                    state.events.set(EventKind::PressUp, true);
+                    state.events.set(EventKind::Press, true);
+                    state.events.set(EventKind::MouseUp, true);
+                }
+                btn
+            };
+
+            let btn7 = open_with_button(7, 70);
+            let _btn8 = open_with_button(8, 80);
+            let at = point(Points(20.0), Points(20.0));
+            let zero_hold = nsh_testing::DragOptions::default().hold(Duration::ZERO);
+
+            // 1. Hold in window 7, retarget to window 8, then drop: release
+            //    must still go to window 7, never window 8.
+            let n = native.clone();
+            on_worker(move || n.target_window(7)).unwrap();
+            let _ = surface.take_events();
+            let n = native.clone();
+            on_worker(move || n.drag_and_hold(at, at, zero_hold)).unwrap();
+            assert!(crate::synth::agent_holds());
+            assert_ne!(btn7.state().states & PRESSED, 0);
+
+            let n = native.clone();
+            on_worker(move || n.target_window(8)).unwrap();
+            let _ = surface.take_events();
+            let n = native.clone();
+            on_worker(move || n.drop_at(at)).unwrap();
+            let events = surface.take_events();
+            assert!(!crate::synth::agent_holds());
+            assert_eq!(btn7.state().states & PRESSED, 0);
+            assert!(
+                events
+                    .iter()
+                    .any(|(id, kind, _)| *id == 70 && *kind == EventKind::Press),
+                "drop_at should release window 7's held button, got {events:?}"
+            );
+            assert!(
+                !events.iter().any(|(id, _, _)| *id == 80),
+                "drop_at must not post a stray release to window 8, got {events:?}"
+            );
+
+            // 2. Hold in window 7, switch target to window 8, close window 7,
+            //    then drop: retained press cancels cleanly with no stray Up.
+            let n = native.clone();
+            on_worker(move || n.target_window(7)).unwrap();
+            let n = native.clone();
+            on_worker(move || n.drag_and_hold(at, at, zero_hold)).unwrap();
+            assert!(crate::synth::agent_holds());
+            assert_ne!(btn7.state().states & PRESSED, 0);
+
+            let n = native.clone();
+            on_worker(move || n.target_window(8)).unwrap();
+            crate::app_window::closed(surface, 7, WindowCloseCause::ClosePress);
+            let _ = surface.take_events();
+
+            let n = native.clone();
+            on_worker(move || n.drop_at(at)).unwrap();
+            let events = surface.take_events();
+            assert!(!crate::synth::agent_holds());
+            assert_eq!(btn7.state().states & PRESSED, 0);
+            assert!(
+                events
+                    .iter()
+                    .any(|(id, kind, _)| *id == 70 && *kind == EventKind::PressUp),
+                "cancelled press should finish with PressUp, got {events:?}"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|(id, kind, _)| *id == 70 && *kind == EventKind::Press),
+                "cancelled press must not fire Press, got {events:?}"
+            );
+            assert!(
+                !events.iter().any(|(id, _, _)| *id == 80),
+                "closing window 7 must not send a stray Up to window 8, got {events:?}"
+            );
+
+            crate::app_window::close_all(surface);
             // SAFETY: destroying the test app host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
         })

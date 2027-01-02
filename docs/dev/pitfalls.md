@@ -401,7 +401,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Many iOS keyboards change letters they have typed, and mark nothing** (iOS 27.3): Korean, Vietnamese and Tamil Anjal
   with the next key, a transliteration keyboard (Hindi, Bangla) the whole Latin word when it ends. They can do so only
   while the word is in the field. So the hidden field above keeps the word until it ends, a key that types nothing goes
-  down or the app hears a touch, and reports what the keyboard takes away as Backspace.
+  down or the app hears a touch, and reports what the keyboard takes away as Backspace. A `Terminal`'s field keeps the
+  line, and the program gets a Backspace for each letter that changed (`SinkText` in `nsh-base/src/term`).
 - **An input method's marked range and caret are drawn in the input's tint whatever its colors**: an editor's sink
   (transparent text, `caret={false}`, whose `caretRectForPosition:` is empty) showed UIKit's blue marked range and
   caret at the editor's caret while composing pinyin. An input that draws no caret and no text is tinted clear
@@ -441,7 +442,15 @@ Things that were found the hard way. Read the section of the area you change bef
   the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
   gives no rect (`CGRectNull`, for which UIKit shows no prompt), unless an input method composes in it, whose
-  candidates are placed by its marked text's rect (`sink_text_rect`).
+  candidates are placed by its marked text's rect (`sink_text_rect`). Without the prompt UIKit does not make the
+  correction either as a touch elsewhere ends, which it does in a field that shows one, and a Send button or a menu's
+  item read the word as it was typed. So NSH makes it: UIKit asks for the rect when it would show the prompt, about
+  250 ms after the last letter, and from then on a gesture recognizer that recognizes nothing waits in the window
+  (`PendingCorrection`). As the next touch there ends, or VoiceOver presses a view, the keyboard hears from the sink that
+  the selection changes, and finishes the word. Any touch counts, as in a field, a scroll's too, but not one that UIKit
+  cancels. A press on the bar over the keyboard leaves the word alone in both: the bar is in another window. Without a
+  correction to make the keyboard must not hear of it: that takes milliseconds, and a Korean keyboard, which corrects
+  nothing and marks no text, ends the syllable being typed (하 and ㄴ for 한).
 - **A `UITextView`'s lines are TextKit's, not the core's**: TextKit lays a line out at the font's unrounded line height
   (19.09 points for the 16-point system font, where CoreText, which measures the input, gives 19) and takes no
   `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an
@@ -728,6 +737,25 @@ Things that were found the hard way. Read the section of the area you change bef
   to the new one, so nothing keeps the old activity. Windows of the activity's own (modal dialogs, alerts, menus,
   date pickers) must leave the old activity before it is destroyed, or they leak with it (`WindowLeaked`); code that
   needs the `Activity` unwraps the context (`SystemUi.activity`), never tests `instanceof Activity`.
+- **Android, what is above the app's activity**: in the launch mode `singleTask` the system closes it whenever
+  something starts the activity, also the app's icon: a sign-in page or a file picker was gone when the user came
+  back. So `AppActivity` and `DevActivity` are `singleTop`, and `OpenActivity`, which is `singleTask` and has no window,
+  takes links, shares and files for them. It hands each on in the extras of the icon's intent (`AppTask.handOn`): a
+  task keeps the intent it started with, and the system only brings the task back, with what is above the app, when
+  that intent comes again. So the icon brings the app back however it was started, and a link arrives each time it is
+  opened. `relinquishTaskIdentity` leaves the task's identity to the app's activity, and `resumeWhilePausing` starts
+  the app without waiting for the sender's activity to pause. The system shows no splash screen for an activity
+  without a window, so a link that starts the app shows none. A press in the system's shade, on a notification or the
+  media controls, closes what is above the app too (`Notifications.launch`). Where the system makes a second activity
+  of the app all the same, for an SDK's intent above such a page or a link that names the activity, that one hands on
+  what it was opened with and finishes (`AppTask.leavesToFirst`). An activity made again for a configuration change
+  never does, as it runs the app. `OpenActivity` finishes in `onResume`, not in `onCreate`: a second link that comes
+  while the process starts goes to the same activity (`onNewIntent`), and the system drops it for a finished one.
+  Up to Android 10 the activities have no task affinity (`nsh_task_affinity`, a string by version), so that no other
+  app's page opens in the app's task; `OpenActivity` then runs in a task of its own. From Android 11 an affinity is the
+  app's own, and they keep the default one: without it each link took about 25 ms more, and a page that an SDK starts
+  for a new task was gone when the user came back by the icon.
+  `tests/recents/run.py` checks this on a device or emulator.
 - **Android, bold text** (Android 12+, `Configuration.fontWeightAdjustment`): only `TextView` follows it by itself, and it
   adds to the weight of whatever typeface it is given. `TextLayouts.typeface` adds the same for NSH's own texts,
   canvases and measuring; a `TextView` (an input's `EditText`, a tab's label) is given `plainTypeface` or `weighted`, or
@@ -1650,6 +1678,14 @@ Things that were found the hard way. Read the section of the area you change bef
   (a theme change) sets `shadowOpacity` to 0 on every view under it. `drop-shadow()` lives there, so each view sets it again in
   `viewDidChangeEffectiveAppearance` (`decor::apply_drop_shadow`, `tests/native/image_drop_shadow.rs`). Box shadows have layers of their
   own, which AppKit leaves alone.
+- **Core Graphics takes a shadow's offset and blur in the context's base space**, which no transform reaches: points, y down,
+  in the context of a layer with flipped contents (a view's) and in UIKit's; points, y up, in another layer's; pixels, y up, in a
+  bitmap context. A fixed sign or scale is wrong in one of them: pass the transform to the base space along with the context
+  (`text::paint`, `canvas.rs`), and compare the pictures of each.
+- **Apple, a text layer's space is its view's, and its origin may be negative**: a text with a shadow draws in a layer
+  larger than its view (`text_shadow.rs`), whose `bounds.origin` is then negative. On macOS its anchor point keeps its
+  `position` at the view's origin. Use its `bounds`, never `0..size`, and draw it again when that origin moves: a kept
+  picture is pinned to the layer's top left.
 - **`performWindowDragWithEvent:` moves the window only from the event AppKit is delivering**: given a press whose
   drags a `nextEventMatchingMask:` tracking loop already took off the queue, the window stayed put (#2274); given a
   drag that loop dequeued, it stayed put as well. Called from the view's `mouseDragged:` with that event, the window
@@ -1869,6 +1905,13 @@ Things that were found the hard way. Read the section of the area you change bef
   (`beginWithCompletionHandler:`); `NSAlert` shows on its own only app-modal (`runModal`), as Electron's message boxes
   do without a visible parent (electron/electron#22671). How that modal loop is entered and ended, so the app's batches
   go on while it shows, is in `system::run_alone` and its neighbours' comments (`tests/native/window_alert.rs`).
+- **`+[NSOpenPanel openPanel]` and `+[NSSavePanel savePanel]` can return `nil`** despite AppKit's nonnull header
+  annotations: both are backed by `com.apple.appkit.xpc.openAndSavePanelService`, which can fail to initialize (for
+  example when an app bundle is replaced in place on disk while an older process is still running). Decoding them as
+  non-null `Retained<AnyObject>` panics across ObjC FFI callbacks (`displayLinkDidFire:`, `WKUIDelegate`) and aborts
+  the process. Create panels through `file_requests::new_open_panel` / `new_save_panel` (`Option<Retained<AnyObject>>`,
+  logging a warning on `nil`) and read `-[NSOpenPanel URLs]` through `file_requests::panel_urls`
+  (`Option<Retained<NSArray<NSURL>>>`).
 - While the screen is locked an app cannot become active (`activateIgnoringOtherApps:` does nothing), its windows are
   occluded and the display link stops; events posted to the app's own queue, `sendEvent:` and in-process drawing
   keep working. `CGSessionCopyCurrentDictionary`'s `CGSSessionScreenIsLocked` (present only while locked) and

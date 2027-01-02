@@ -136,6 +136,13 @@ fn held_inside(e: &TouchEvent, me: Option<nsh_core::NodeId>) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) struct InContextMenu;
 
+/// Marker a `TextView` provides on iOS: what the app renders in it can be in
+/// a link that has a menu (an image). UIKit asks at once which menu a held
+/// finger opens, so a [`ContextMenu`] there has told it beforehand that the
+/// hold is its own.
+#[derive(Clone, Copy)]
+pub(crate) struct InTextView;
+
 /// Claims the starting finger `e` for `me` so an enclosing `ContextMenu`
 /// does not also arm its touch-hold timer on the same finger.
 pub(crate) fn claim_touch_hold(e: &TouchEvent, me: Option<nsh_core::NodeId>) {
@@ -2157,7 +2164,13 @@ fn surface(
     let inside = signal(false);
     let surface_ref = if sheet { panel_ref } else { presence.popup() };
     {
-        surface_ref.on_focus_in(move || inside.set(true));
+        surface_ref.on_focus_in(move || {
+            inside.set(true);
+            // The focus came before the items the key that opened the menu
+            // waits for (the app loads them): to the menu's own field, say,
+            // which keeps it once they are there.
+            keyed.replace(None);
+        });
         surface_ref.on_focus_out(move || inside.set(false));
     }
     // A menu opened with no item focused (by the pointer, a tap) takes the
@@ -3279,17 +3292,24 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
     if matches!(os(), Os::Ios | Os::Android) {
         provide_context(InContextMenu);
     }
+    // On the web a right click or a keyboard menu on a link inside the
+    // trigger is the trigger's too, as on the other backends, where a link of
+    // the app's has no menu of its own. On iOS a `TextView`'s link around the
+    // trigger has one, and leaves the held finger to the trigger.
+    let marked = match os() {
+        Os::Web => true,
+        Os::Ios => use_context::<InTextView>().is_some(),
+        _ => false,
+    };
     let opener = change.clone();
     let disabled = props.disabled;
     view()
         .child(props.trigger.place(move |trigger| {
             let on_menu = opener.clone();
             let on_hold = opener.clone();
-            // On the web a right click or a keyboard menu on a link inside
-            // the trigger is the trigger's too, as on the other backends,
-            // where no link has a menu of its own; an enabled trigger only,
-            // so a disabled one leaves the browser's link menu.
-            let trigger = if os() == Os::Web {
+            // An enabled trigger only: a disabled one leaves the link its
+            // menu.
+            let trigger = if marked {
                 trigger.__context_menu_trigger(move || !disabled.get())
             } else {
                 trigger

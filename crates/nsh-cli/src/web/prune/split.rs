@@ -78,8 +78,9 @@ pub(crate) fn split(
     lazy_gates: &[&str],
     bindgen: bool,
 ) -> anyhow::Result<Split> {
-    let module = Module::parse(wasm)?;
+    let mut module = Module::parse(wasm)?;
     let mut extra = Extra::parse(wasm, bindgen)?;
+    let mut later = Later::new(&module);
     let export = |name: &str| -> anyhow::Result<u32> {
         module
             .exports
@@ -120,18 +121,66 @@ pub(crate) fn split(
     }
     let gates: Vec<u32> = lazy.iter().map(|g| export(g)).collect::<Result<_, _>>()?;
 
+    let gpu = lazy.iter().position(|g| *g == GPU_GATE);
+    let webgl = lazy
+        .iter()
+        .position(|g| *g == GPU_WEBGL_GATE)
+        .filter(|_| gpu.is_some());
+    // What the main module keeps whatever (wasm-bindgen's) is its own.
+    for &root in &roots {
+        later.made[root as usize] = false;
+    }
+    if gpu.is_none() {
+        later.made.fill(false);
+    }
+    if webgl.is_none() {
+        later.webgl.fill(false);
+    }
     // Who reaches what: the main module first, then each gate. What a set
     // of several gates shares that is too small to be worth a request of
     // its own goes to the main module, with what it reaches.
     let base = module.data_low();
-    let marks: Vec<super::Live> = gates
-        .iter()
-        .map(|&gate| module.mark_from(vec![gate], Vec::new()))
-        .collect::<Result<_, _>>()?;
+    if webgl.is_some() {
+        let main = module.mark_until(roots.clone(), Vec::new(), &later.made)?;
+        module.keep_shared(&mut later.webgl, &main, &body_relocs)?;
+    }
+    // None goes on into what the GPU gates have; they start there too.
+    let mut stop = later.any();
+    let reach = |stop: &[bool]| -> anyhow::Result<Vec<super::Live>> {
+        let mark = |&gate| module.mark_until(vec![gate], Vec::new(), stop);
+        gates.iter().map(mark).collect()
+    };
+    let mut marks = reach(&stop)?;
+    // Another part that calls wgpu itself may open a WebGL device of its
+    // own, which the page does not know of: then no gate has it apart.
+    let apart = |(k, mark): (usize, &super::Live)| {
+        Some(k) == gpu || Some(k) == webgl || !mark.met.iter().any(|&f| later.webgl[f as usize])
+    };
+    if !marks.iter().enumerate().all(apart) {
+        later.webgl.fill(false);
+        stop = later.any();
+        marks = reach(&stop)?;
+    }
+    let main = module.mark_until(roots.clone(), Vec::new(), &stop)?;
+    let met = |marks: &[super::Live], of: &[bool]| -> Vec<u32> {
+        let met = marks.iter().chain([&main]).flat_map(|mark| &mark.met);
+        met.copied().filter(|&f| of[f as usize]).collect()
+    };
+    if let Some(gpu) = gpu {
+        let mut from = met(&marks, &later.made);
+        from.push(gates[gpu]);
+        marks[gpu] = module.mark_until(from, Vec::new(), &later.webgl)?;
+    }
+    if let Some(webgl) = webgl {
+        let mut from = met(&marks, &later.webgl);
+        from.push(gates[webgl]);
+        marks[webgl] = module.mark_from(from, Vec::new())?;
+    }
+    later.after = gpu.zip(webgl).map(|(gpu, webgl)| (1 << gpu, 1 << webgl));
     let mut data_roots = Vec::new();
-    let (funcs, bytes) = loop {
-        let main = module.mark_from(roots.clone(), data_roots.clone())?;
-        let (funcs, bytes) = owners(&module, &main, &marks);
+    let (funcs, bytes, met) = loop {
+        let main = module.mark_until(roots.clone(), data_roots.clone(), &stop)?;
+        let (funcs, bytes) = owners(&module, &main, &marks, later.after);
         let mut size: BTreeMap<Owner, usize> = BTreeMap::new();
         for (func, owner) in funcs.iter().enumerate() {
             if owner.count_ones() > 1 && *owner != MAIN {
@@ -204,7 +253,7 @@ pub(crate) fn split(
             }
         }
         if !grew {
-            break (funcs, bytes);
+            break (funcs, bytes, main.met);
         }
     };
 
@@ -244,6 +293,9 @@ pub(crate) fn split(
         format!("nsh_shared_{hash:016x}")
     };
     let mut exported = vec![false; module.func_count()];
+    for func in met {
+        later.by_slot[func as usize] = later.webgl[func as usize];
+    }
     let mut plans = Vec::new();
     for &owner in &owners {
         plans.push(Plan::new(
@@ -252,9 +304,14 @@ pub(crate) fn split(
             &funcs,
             &bytes,
             owner,
+            &mut later,
             &mut exported,
         )?);
     }
+    let slots = module.slots();
+    module.added_slots = (0..module.func_count() as u32)
+        .filter(|&f| later.by_slot[f as usize] && slots[f as usize] == u32::MAX)
+        .collect();
     let mut sides = Vec::new();
     for plan in &plans {
         let gate = (plan.owner.count_ones() == 1).then(|| {
@@ -317,6 +374,7 @@ pub(crate) fn split(
         &bytes,
         &remap,
         &exported,
+        &later.by_slot,
         &kept,
         bindgen,
     )?;
@@ -598,7 +656,8 @@ struct Extra {
     /// Number of parameters for each function type.
     arity: Vec<usize>,
     /// Direct calls to these JS imports and generic shims can use a
-    /// forwarding function. Descriptors and externref intrinsics may not.
+    /// forwarding function. Descriptors and the other externref intrinsics
+    /// may not.
     js: Vec<bool>,
     /// Each global's value type (its byte) and whether it is mutable.
     globals: Vec<(u8, bool)>,
@@ -609,7 +668,7 @@ impl Extra {
         let mut extra = Extra::default();
         for payload in Parser::new(0).parse_all(wasm) {
             match payload? {
-                Payload::TypeSection(reader) if bindgen => {
+                Payload::TypeSection(reader) => {
                     for ty in reader.into_iter_err_on_gc_types() {
                         extra.arity.push(ty?.params().len());
                     }
@@ -627,7 +686,10 @@ impl Extra {
                                                 import.name,
                                                 "__wbindgen_object_clone_ref"
                                                     | "__wbindgen_object_drop_ref"
-                                            )),
+                                            ))
+                                        // A number, which dropping any JS value
+                                        // reads (wasm-bindgen 0.2.130).
+                                        || import.name == "__wbindgen_externref_statics_end",
                                 );
                             }
                         }
@@ -657,6 +719,69 @@ impl Extra {
 }
 
 impl Module<'_> {
+    /// Unmarks in `webgl` what need not or must not wait for its module:
+    /// what `main` has, and the functions that reach little code of their
+    /// own. The compiler keeps one of several functions with the same body,
+    /// under any of their names, so a small one named after `wgpu_core` may
+    /// be anyone's.
+    fn keep_shared(
+        &self,
+        webgl: &mut [bool],
+        main: &super::Live,
+        body_relocs: &[Range<usize>],
+    ) -> anyhow::Result<()> {
+        const LITTLE: usize = 4 * 1024;
+        for func in self.imported_funcs..self.func_count() as u32 {
+            if !webgl[func as usize] {
+                continue;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut data = std::collections::BTreeSet::new();
+            let mut next = vec![func];
+            let mut size = 0;
+            while size < LITTLE
+                && let Some(func) = next.pop()
+            {
+                if main.funcs[func as usize] || !seen.insert(func) {
+                    continue;
+                }
+                let Some(defined) = func.checked_sub(self.imported_funcs) else {
+                    continue;
+                };
+                let defined = defined as usize;
+                size += self.bodies[defined].len();
+                next.extend_from_slice(&self.body_calls()?[defined]);
+                let mut entries: Vec<RelocationEntry> =
+                    self.code_relocs[body_relocs[defined].clone()].to_vec();
+                while let Some(entry) = entries.pop() {
+                    match entry.ty {
+                        RelocationType::FunctionIndexLeb
+                        | RelocationType::FunctionIndexI32
+                        | RelocationType::TableIndexSleb
+                        | RelocationType::TableIndexI32 => next.push(self.func_of(&entry)?),
+                        RelocationType::MemoryAddrLeb
+                        | RelocationType::MemoryAddrSleb
+                        | RelocationType::MemoryAddrI32 => {
+                            if let Some(super::Symbol::Data(symbol)) =
+                                self.symbols.get(entry.index as usize)
+                                && data.insert(entry.index)
+                            {
+                                let at = |address| {
+                                    self.data_relocs.partition_point(|r| r.address < address)
+                                };
+                                let relocs = &self.data_relocs[at(symbol.start)..at(symbol.end)];
+                                entries.extend(relocs.iter().map(|r| r.entry));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            webgl[func as usize] = size >= LITTLE;
+        }
+        Ok(())
+    }
+
     /// The lowest address of the data.
     fn data_low(&self) -> u32 {
         self.segments.first().map_or(0, |s| s.address)
@@ -684,6 +809,10 @@ impl Module<'_> {
             for (index, &func) in funcs.iter().enumerate() {
                 slots[func as usize] = *base as u32 + index as u32;
             }
+        }
+        let first = self.table.as_ref().map_or(0, |t| t.initial as u32);
+        for (&func, slot) in self.added_slots.iter().zip(first..) {
+            slots[func as usize] = slot;
         }
         slots
     }
@@ -974,11 +1103,26 @@ fn write_main(
     bytes: &[Owner],
     remap: &[u32],
     exported: &[bool],
+    by_slot: &[bool],
     kept: &[&str],
     bindgen: bool,
 ) -> anyhow::Result<Vec<u8>> {
+    // Never re-export a JS import or shim: wasm-bindgen may change its
+    // signature (e.g. i32 to externref). Append one function of the
+    // original type per such import the sides use, after the kept bodies.
+    // Then one per function called by its slot.
+    let mut forwards = BTreeMap::new();
+    let first = module.imported_funcs + funcs.iter().filter(|&&f| f == MAIN).count() as u32;
+    for (func, &by_slot) in by_slot.iter().enumerate() {
+        if by_slot || (bindgen && extra.js[func] && exported[func]) {
+            forwards.insert(func, first + forwards.len() as u32);
+        }
+    }
     let index = |func: u32| -> anyhow::Result<u32> {
-        let new = remap[func as usize];
+        let mut new = remap[func as usize];
+        if by_slot[func as usize] {
+            new = forwards[&(func as usize)];
+        }
         ensure!(
             new != u32::MAX,
             "the main module calls function {func}, which it does not have"
@@ -997,18 +1141,6 @@ fn write_main(
         patch_funcs(module, b, e, &index)
     })?;
 
-    // Never re-export a JS import or shim: wasm-bindgen may change its
-    // signature (e.g. i32 to externref). Append one function of the
-    // original type per such import the sides use, after the kept bodies.
-    let mut forwards = BTreeMap::new();
-    if bindgen {
-        let first = module.imported_funcs + funcs.iter().filter(|&&f| f == MAIN).count() as u32;
-        for (func, &js) in extra.js.iter().enumerate() {
-            if js && exported[func] {
-                forwards.insert(func, first + forwards.len() as u32);
-            }
-        }
-    }
     let mut out = Vec::with_capacity(module.wasm.len() / 2);
     out.extend_from_slice(&module.wasm[..8]);
     for (id, range, name) in &module.sections {
@@ -1038,6 +1170,12 @@ fn write_main(
                     put_uleb(&mut section, ty.into());
                 }
             }
+            4 if !module.added_slots.is_empty() => {
+                let initial = module.table.as_ref().map_or(0, |t| t.initial);
+                let size = initial + module.added_slots.len() as u64;
+                section.extend_from_slice(&[1, 0x70]);
+                put_limits(&mut section, size, Some(size));
+            }
             7 => {
                 let mut entries: Vec<(String, u8, u32)> = Vec::new();
                 for export in &module.exports {
@@ -1059,7 +1197,10 @@ fn write_main(
                     entries.push((format!("__nsh_g{g}"), 3, g as u32));
                 }
                 for (func, exported) in exported.iter().enumerate() {
-                    if *exported && (func < module.imported_funcs as usize || funcs[func] == MAIN) {
+                    if by_slot[func]
+                        || (*exported
+                            && (func < module.imported_funcs as usize || funcs[func] == MAIN))
+                    {
                         let index = forwards.get(&func).copied().unwrap_or(remap[func]);
                         entries.push((format!("__nsh_f{func}"), 0, index));
                     }
@@ -1094,8 +1235,16 @@ fn write_main(
                         bytes.push(0x20); // local.get
                         put_uleb(&mut bytes, arg as u64);
                     }
-                    bytes.push(0x10); // call
-                    put_uleb(&mut bytes, index(func as u32)?.into());
+                    if by_slot[func] {
+                        bytes.push(0x41); // i32.const
+                        put_sleb(&mut bytes, i64::from(slots[func] as i32));
+                        bytes.push(0x11); // call_indirect
+                        put_uleb(&mut bytes, module.type_of(extra, func as u32).into());
+                        bytes.push(0);
+                    } else {
+                        bytes.push(0x10); // call
+                        put_uleb(&mut bytes, index(func as u32)?.into());
+                    }
                     bytes.push(0x0b); // end
                     put_uleb(&mut section, bytes.len() as u64);
                     section.extend(bytes);
@@ -1129,8 +1278,12 @@ impl Plan {
         funcs: &[Owner],
         bytes: &[Owner],
         owner: Owner,
+        later: &mut Later,
         exported: &mut [bool],
     ) -> anyhow::Result<Plan> {
+        // Whether the module of `has` is loaded wherever `owner`'s is.
+        let after = later.after;
+        let covers = |has: Owner| covers(has, owner, after);
         let own: Vec<u32> = (0..module.func_count() as u32)
             .filter(|&f| funcs[f as usize] == owner)
             .collect();
@@ -1146,7 +1299,7 @@ impl Plan {
                 return Ok(());
             }
             ensure!(
-                has & owner == owner,
+                covers(has),
                 "a side module refers to {what} of a module it may not load before it"
             );
             if !reaches.contains(&has) {
@@ -1164,7 +1317,9 @@ impl Plan {
                 }
                 RelocationType::TableIndexSleb | RelocationType::TableIndexI32 => {
                     let func = module.func_of(entry)?;
-                    if func >= module.imported_funcs {
+                    // Another module fills the slot before it is called.
+                    let later = later.made[func as usize] || later.webgl[func as usize];
+                    if func >= module.imported_funcs && !later {
                         reach(funcs[func as usize], "the table slot of a function")?;
                     }
                 }
@@ -1215,10 +1370,15 @@ impl Plan {
             } else {
                 funcs[func as usize]
             };
+            if later.webgl[func as usize] && has != MAIN && !covers(has) {
+                later.by_slot[func as usize] = true;
+                imports.push((MAIN, func));
+                continue;
+            }
             // What a module reaches, its callees reach with at least the
             // same gates: never a module it is itself imported by.
             ensure!(
-                has == MAIN || (has & owner == owner && has != owner),
+                has == MAIN || (covers(has) && has != owner),
                 "a side module calls function {func}, which no module it may import from has"
             );
             exported[func as usize] = true;
@@ -1294,7 +1454,11 @@ impl Plan {
             .table
             .as_ref()
             .context("the web runtime has no table")?;
-        put_limits(&mut section, table.initial, None);
+        put_limits(
+            &mut section,
+            table.initial + module.added_slots.len() as u64,
+            None,
+        );
         for (g, (ty, mutable)) in extra.globals.iter().enumerate() {
             put_name(&mut section, "main");
             put_name(&mut section, &format!("__nsh_g{g}"));
@@ -1410,6 +1574,7 @@ fn owners(
     module: &Module<'_>,
     main: &super::Live,
     marks: &[super::Live],
+    after: Option<(Owner, Owner)>,
 ) -> (Vec<Owner>, Vec<Owner>) {
     let base = module.data_low();
     let mut funcs = vec![NONE; module.func_count()];
@@ -1433,7 +1598,87 @@ fn owners(
     for (k, mark) in marks.iter().enumerate() {
         claim(mark, 1 << k);
     }
+    // What the second gate shares with the one always loaded before it is
+    // the first one's.
+    if let Some((first, second)) = after {
+        for owner in funcs.iter_mut().chain(&mut bytes) {
+            if *owner != MAIN && *owner & first != 0 {
+                *owner &= !second;
+            }
+        }
+    }
     (funcs, bytes)
+}
+
+/// Whether the module of `has` is loaded wherever `owner`'s is: its gates
+/// are `owner`'s and maybe more, where the second gate of `after` comes
+/// with the first.
+fn covers(has: Owner, owner: Owner, after: Option<(Owner, Owner)>) -> bool {
+    let has = match after {
+        Some((first, second)) if has & first != 0 => has | second,
+        _ => has,
+    };
+    has & owner == owner
+}
+
+/// The GPU views' gate, and the one of what draws them with WebGL 2, which
+/// the page loads after it when WebGPU gives no adapter.
+const GPU_GATE: &str = "nsh_feature_gpu";
+const GPU_WEBGL_GATE: &str = "nsh_feature_gpu_webgl";
+
+/// Functions the modules that refer to them do not call before the page
+/// loaded the GPU gates: they do not follow them, and call them by their
+/// table slots.
+struct Later {
+    /// `nsh-gpu`'s makers of the app's renderers, only ever pointed to.
+    made: Vec<bool>,
+    /// wgpu's own implementation (WebGL 2's), which its types reach in
+    /// every call next to WebGPU's ([`Module::keep_shared`]).
+    webgl: Vec<bool>,
+    /// Of `webgl`, the functions called before their module may be loaded:
+    /// the main module has one for each that calls it by its slot.
+    by_slot: Vec<bool>,
+    /// Both gates' owners, when they are two modules: the page loads the
+    /// second after the first.
+    after: Option<(Owner, Owner)>,
+}
+
+impl Later {
+    fn new(module: &Module<'_>) -> Self {
+        let mut webgl = vec![false; module.func_count()];
+        for &(func, name) in &module.func_names {
+            webgl[func as usize] |= draws_with_webgl(name);
+        }
+        Later {
+            made: module.marked("nsh_gpu_make_renderer"),
+            by_slot: vec![false; webgl.len()],
+            webgl,
+            after: None,
+        }
+    }
+
+    fn any(&self) -> Vec<bool> {
+        let both = self.made.iter().zip(&self.webgl);
+        both.map(|(made, webgl)| made | webgl).collect()
+    }
+}
+
+/// Whether a mangled name (v0) has a path into `wgpu_core`, `wgpu_hal` or
+/// what `wgpu` has for them. Not a part of a name alone: an app's own
+/// module can be called like one. Nor the crate at its end: that one only
+/// made the copy of a generic function every crate may use.
+pub(super) fn draws_with_webgl(name: &str) -> bool {
+    let name = name.split('.').next().unwrap_or(name);
+    // A crate's first mention spells it out: `Cs<hash>_9wgpu_core`.
+    let of_crate = |mark: &str| {
+        name.match_indices(mark).any(|(at, _)| {
+            let hash = name[..at].trim_end_matches(|c: char| c.is_ascii_alphanumeric());
+            name[hash.len()..at].contains("Cs") && at + mark.len() < name.len()
+        })
+    };
+    of_crate("_9wgpu_core")
+        || of_crate("_8wgpu_hal")
+        || (of_crate("_4wgpu") && name.contains("7backend9wgpu_core"))
 }
 
 #[cfg(test)]

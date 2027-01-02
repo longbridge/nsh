@@ -157,6 +157,27 @@ test("a function source returning the same value does not abort or reload", () =
   assert.deepEqual(seen, [true, true, true]);
 });
 
+test("an unset source clears the last load's error", () => {
+  let effect;
+  const signal = value => Object.assign(() => value, { set: next => { value = next; }, update: f => { value = f(value); } });
+  const invoke = op => ({ 800: 1, 801: [1, "pending"], 802: "unresolved", 805: "errored" })[op];
+  const reactive = {
+    signal,
+    batch: fn => fn(),
+    untracked: fn => fn(),
+    renderEffect: fn => { effect = fn; fn(); },
+    cleanup: () => {},
+  };
+  const id = signal(3);
+  const user = createResource(invoke, reactive, () => true, () => {})(id, () => { throw new Error("no user 3"); });
+  assert.equal(user.state(), "errored");
+  assert.equal(user.error().message, "no user 3");
+  id.set(null);
+  effect();
+  assert.equal(user.state(), "unresolved");
+  assert.equal(user.error(), undefined);
+});
+
 // The factories as apps run them. Bundling drops statements without an effect,
 // such as a `void read` meant to keep an object alive, so what a collection
 // takes is checked in the generated file.

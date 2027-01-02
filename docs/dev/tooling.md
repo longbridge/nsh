@@ -108,6 +108,12 @@ Default bundles and packages are `.nsh/out/`; `--out` still overrides that locat
 output only through `nsh-cli`'s `output_dir.rs`, which stays inside it; check a file another program writes there with
 `output_dir::check`. Existing directories are never deleted automatically. Follow the CoC project constraint in `AGENTS.md`.
 
+`nsh build`'s `app.json` describes the app its bundle is built with: the id, links, file types and data and log
+directories come from the `nsh.json` of the app's directory (`nsh_bundler::app_dir::app_dir_of`,
+`package::bundle_config_dir`), whichever module of the app is the entry: the file the bundle's `appInfo()` and
+capabilities come from. The main window and lifecycle options stay the entry's own (`config_dir_of`), as the bundle
+reads them.
+
 ## Output
 
 
@@ -241,13 +247,17 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   else the entry's when it holds an `App.tsx`, else the nearest one up with an `nsh.json`, else the nearest one up with
   an `App.tsx`, else the entry's; the CLI derives `.nsh/`, `read_config` and the Rust crates from it too), for every
   entry of the app: `tests/SubApp.tsx` and `.nsh/test/<path>.run.js` name
-  `assets/dot.png` as `App.tsx` does. An import from outside it fails the build (`NshPlugin::ship`), as a package holds
-  only the app's directory; so does a file that is inside by name but links out (checked on its real path), a
+  `assets/dot.png` as `App.tsx` does. A file the TSX of an nshm outside the app's directory imports (installed, or a
+  `"path"` beside the app) is `asset:/@<package>/<path in the nshm>`, as a Rust nshm's `assets!()` are; it must be in
+  that nshm once real, and a name the app or the nshm's crate has a file of its own at fails the build. An import from
+  anywhere else fails the build (`NshPlugin::ship`), as a package holds
+  only those directories; so does a file that is inside by name but links out (checked on its real path), a
   pixel-density variant found beside an image too, while a link to elsewhere in the app keeps the name it has
   (`logo@2x.png`). The entry made for a test file may be written outside the app (`TestRun::work_dir` is any
   directory): `nsh_testing::compiler` builds it with `BundleOptions::asset_root_from`, the test file, so what the
   test file imports is named from the test file's app (`nsh test` writes it in the app's `.nsh/test`, which roots it
-  alike). What reads assets joins their names to that root: the CLI's `build::Built::asset_root`
+  alike). What reads assets joins their names to that root, an nshm's to its directory in `nsh.lock`
+  (`nsh_bundler::internal::asset_sources`, `DirectoryAssets`; `nsh-nshs` makes the same names in `assets.rs`): the CLI's `build::Built::asset_root`
   (its `assets`' sources), the dev server's media files (`DevServer::set_assets_root`, set by every build of `nsh run`;
   `test_host::serve` starts there), headless runs' `DirectoryAssets` (`nsh_testing::Built::Js`'s `asset_root`, the
   runner protocol's `Reply::Js` `asset_root`), and `examples/embed-gpui`'s build script.
@@ -451,7 +461,7 @@ text after its text). Nothing is trimmed and no label read; an input's text is `
 `text:<text>` where the text reads it), the first character's, including a nested text's background, its resolved line height and letter spacing (points) and the `fontFamily` it was given. `app.spanStyle`
 returns that style; on a real host the agent's model answers it (`TestStep::SpanStyle`, a `protocol::SpanStyle`). `Screen::view_style` reads a view's last `ViewStyle` mount item: `backgroundColor` (absent when transparent), its own `opacity`, `effectiveOpacity` (multiplied through its ancestors), `cornerRadii`, and `borderWidths` with `borderColors` (each absent when the view has none). The protocol response to `app.viewStyle` also reads the resolved `boxShadow` layers from the same mount item, or returns null when nothing matches (`TestStep::ViewStyle`).
 `app.layoutTree()` builds a tree from `Screen::layout_nodes` (which lists each view after its parent) in `module.rs`: type, testID, frame, `hidden`, and `clipped` against the running intersection of ancestors that clip or scroll; headless and on real hosts (`TestStep::LayoutTree`, with views inside scroll views adjusted by `Native::layout_bounds` as `Agent::layout` does).
-`Screen::native_component` reads the name (`MountItem::Component`) and last props (`MountItem::ComponentProps`) of the registered native component a view hosts, which `app.nativeProps` returns; `app.nativeEvent` sends it an `EventKind::NativeEvent` (headless only, `Driver::native_event`). Each native view also records `Command::Native` calls (`MountItem::Command`) while attached to a window, cleared when the view or an ancestor leaves the tree (`MountItem::Remove`, `MountItem::Delete`) or is recreated (`MountItem::Create`), which `app.nativeCommands` reads without clearing (headless only, `Driver::native_commands`). `Screen::layout` and `Screen::accessibility` read `layout_nodes()` (bounds, hidden, clipped by an ancestor that clips) and the role, label and state the screen keeps for each view; `app.layout` and `app.accessibility` return them (`TestStep::Layout`, `TestStep::Accessibility`). It is the value the app set, so an animation reads as its end value, and backgrounds a platform paints itself are not in it. A span's test id is listed on its block's text (`AttributedText::test_ids`). Setting the id
+`Screen::native_component` reads the name (`MountItem::Component`) and last props (`MountItem::ComponentProps`) of the registered native component a view hosts, which `app.nativeProps` returns; `app.nativeEvent` sends it an `EventKind::NativeEvent` (headless only, `Driver::native_event`). Each native view also records `Command::Native` calls (`MountItem::Command`) while attached to a window, cleared when the view or an ancestor leaves the tree (`MountItem::Remove`, `MountItem::Delete`) or is recreated (`MountItem::Create`), which `app.nativeCommands` reads without clearing (headless only, `Driver::native_commands`). `Screen::layout` and `Screen::accessibility` read `layout_nodes()` (bounds, hidden, clipped by an ancestor that clips) and the role, label and state the screen keeps for each view; `app.layout` and `app.accessibility` return them (`TestStep::Layout`, `TestStep::Accessibility`). It is the value the app set, so an animation reads as its end value (one of an animated value too: `bound.rs` runs a copy of the part of the animation graph that moves the view and those around it (`Animator::part`) to its end, headless the one the app runs on, on a real host the one `followed.rs` keeps from the batches, which do not say what a drag or a scroll view sets natively), and backgrounds a platform paints itself are not in it. A span's test id is listed on its block's text (`AttributedText::test_ids`). Setting the id
 later updates the block's metadata and remounts its existing final layout, including fitted font sizes, without
 preparing or laying out the text again or reporting `onTextLayout`. Empty spans have no first character:
 queries report an error, including bare selectors whose test id matches an empty span. Steps acting on a view are strict, as Playwright's: the matches
@@ -540,11 +550,11 @@ views that report it:
   display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
   Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
-  (Linux and Windows with default timing; macOS, iOS and Android with custom timing too). `DragOptions.hold` is total
+  (Linux with default timing; macOS, Windows, iOS and Android with custom timing too). `DragOptions.hold` is total
   milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
   `nsh_testing::DragOptions` (`hold: Option<Duration>`) to `Headless::drag` / `drag_and_hold` and `Native::drag` /
-  `drag_and_hold`. Headless, macOS, iOS and Android honour custom timing; other agents refuse custom timing
+  `drag_and_hold`. Headless, macOS, Windows, iOS and Android honour custom timing; other agents refuse custom timing
   (`agent::refuse_custom_drag`) before putting a new pointer down, and targets without `dragAndHold` reject with
   `ERR_NSH_TEST_UNSUPPORTED` (`Native::drop_at`'s default uses the same code). The headless hold advances display
   frames and dispatches the
@@ -575,7 +585,8 @@ views that report it:
   every key. Any other key goes on: on a desktop, the application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`)
   chooses its item with that shortcut
   (`MenuItem::find_shortcut`, keeping `MenuAction::fires_while_editing` while an input has the focus) and the root
-  hears `Menu`, as the platforms' menus do after the keymap; else, on the desktops (macOS, Windows, Linux), the web and in a
+  hears `Menu`, as the platforms' menus do after the keymap; else, on Windows and Linux, Alt+F4 closes the focused
+  window (`Windows::press_close`); else, on the desktops (macOS, Windows, Linux), the web and in a
   terminal, Tab / Shift+Tab move the keyboard focus between the stops
   (`Screen::tab_stops`: editable inputs and the views `ViewProps::focus_stop` takes, pressables not
   `focusable={false}` and `focusable={true}` views that take no presses, in tree order, around; only the newest
@@ -942,8 +953,10 @@ end of the command (`stop_all`), whatever a timed-out test still holds. A test's
 over by the next one. `--headless` implies `--background`, and does not
 go with `--foreground` or `--attach`.
 
-**Time limits.** A test's 30 s do not count the time `StartHost` takes (`run.rs` `Starts`): launching an app in a
-simulator that just booted can take longer, and a start has limits of its own (`LAUNCH`, `CONNECT`).
+**Time limits.** A test's 30 s do not count the time its apps take to build and `StartHost` takes (`run.rs` `Starts`).
+On nshs the first `open` of an entry compiles the whole app, after the test files that compile theirs (`nshs.rs` `once`),
+which alone can take longer on a small machine. So can launching an app in a simulator that just booted, and a start has
+limits of its own (`LAUNCH`, `CONNECT`); a build has none.
 
 **Attached sessions (`nsh test --attach`).** A developer's `nsh run` window can get into a state a fresh test run
 never reaches (a long session, many hot updates), and an agent cannot see that window. `--attach` takes the same steps
@@ -1349,7 +1362,11 @@ program that describes them, builds the hosts and runners with them, and does ev
   never give theirs. Cargo can reuse compatible versions and resolve additional host dependencies. Later changes to
   the source lock do not replace the generated one. Reading an nshm's lock for this never writes one beside it.
   When nsh's crates come from Git (a nightly) and Cargo cannot resolve the workspace with the copy, it is resolved
-  without it and the command warns (`settle_lock`).
+  without it and the command warns (`lock_conflict`). A lock that another `nsh` left, as the nightly before
+  `nsh upgrade`, stays, and with it the versions it pins, unless Cargo cannot resolve the workspace with it: the
+  workspace then starts over as a new one, from the app's lock, and the command warns too. nsh's own crates move to
+  this `nsh` before that is asked, and Cargo is asked again once it has resolved the workspace without the lock, as
+  its first failure may have been the network's.
   An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
   running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on

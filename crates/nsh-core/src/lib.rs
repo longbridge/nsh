@@ -42,6 +42,7 @@ pub mod i18n;
 pub mod id_table;
 pub mod image;
 pub mod input;
+mod input_count;
 pub mod js;
 pub mod keyboard;
 pub mod keymap;
@@ -58,6 +59,8 @@ pub mod open_url;
 mod ops;
 pub mod overlay;
 pub mod picker;
+#[doc(hidden)]
+pub mod pieces;
 pub mod platform;
 #[doc(hidden)]
 #[cfg(any(target_os = "android", all(test, unix)))]

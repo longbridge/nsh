@@ -174,6 +174,9 @@ impl Sounds {
     /// unload, in order): nothing holds them, so they never keep a load out.
     /// `None` when that is not enough; then none is taken.
     fn make_room(&mut self, bytes: u64) -> Option<Vec<Decoded>> {
+        if self.len(false) > MAX_SOUNDS {
+            return None;
+        }
         let ending: u64 = self
             .sources
             .values()
@@ -186,7 +189,8 @@ impl Sounds {
             return None;
         }
         let mut taken = Vec::new();
-        while self.decoded + bytes > MAX_DECODED_BYTES || self.len(true) > MAX_SOUNDS {
+        while self.decoded.saturating_add(bytes) > MAX_DECODED_BYTES || self.len(true) > MAX_SOUNDS
+        {
             taken.push(self.take_ending()?);
         }
         Some(taken)
@@ -649,10 +653,10 @@ async fn decode(
         sink,
         blob: None,
     }));
-    let unload = || {
-        executor.act(Action::Audio(AudioAction::Command(AudioCommand::Unload {
-            id,
-        })));
+    let mut unload = UnloadGuard {
+        executor: Rc::downgrade(executor),
+        id,
+        armed: true,
     };
     let event = std::future::poll_fn(|cx| events.poll_next(cx)).await;
     match event {
@@ -662,7 +666,6 @@ async fn decode(
             truncated,
         }) => {
             if truncated || duration > MAX_SOUND_DURATION {
-                unload();
                 return Err(AudioFailure::new(
                     AudioError::QuotaExceeded,
                     format!(
@@ -673,7 +676,6 @@ async fn decode(
             }
             let room = executor.sounds.borrow_mut().make_room(bytes);
             let Some(ending) = room else {
-                unload();
                 return Err(AudioFailure::new(
                     AudioError::QuotaExceeded,
                     format!(
@@ -685,7 +687,7 @@ async fn decode(
                 decoded.unload(executor);
             }
             executor.sounds.borrow_mut().decoded += bytes;
-            Ok(Rc::new(Buffer {
+            let buffer = Rc::new(Buffer {
                 decoded: Decoded {
                     id,
                     duration,
@@ -694,24 +696,50 @@ async fn decode(
                 key,
                 ends: Cell::new(None),
                 executor: Rc::downgrade(executor),
-            }))
+            });
+            unload.disarm();
+            Ok(buffer)
         }
-        Some(AudioEvent::Failed { error, message }) => {
-            unload();
-            Err(AudioFailure::new(error, message))
-        }
-        Some(other) => {
-            unload();
+        Some(AudioEvent::Failed { error, message }) => Err(AudioFailure::new(error, message)),
+        Some(other) => Err(AudioFailure::new(
+            AudioError::Failed,
+            format!("the platform answered a load with {other:?}"),
+        )),
+        // The core refused it: the sink said why before it closed.
+        None => {
+            unload.disarm();
             Err(AudioFailure::new(
                 AudioError::Failed,
-                format!("the platform answered a load with {other:?}"),
+                "the sound did not load",
             ))
         }
-        // The core refused it: the sink said why before it closed.
-        None => Err(AudioFailure::new(
-            AudioError::Failed,
-            "the sound did not load",
-        )),
+    }
+}
+
+/// Unloads a sound whose decode did not hand off to a [`Buffer`] (including
+/// when its task is dropped while waiting on the platform).
+struct UnloadGuard {
+    executor: Weak<Executor>,
+    id: u32,
+    armed: bool,
+}
+
+impl UnloadGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UnloadGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(executor) = self.executor.upgrade() {
+            executor.act(Action::Audio(AudioAction::Command(AudioCommand::Unload {
+                id: self.id,
+            })));
+        }
     }
 }
 
@@ -1143,5 +1171,291 @@ mod tests {
         );
         assert!(load("../outside.wav").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When active sounds already exceed `MAX_SOUNDS` (for example, an `Ending`
+    /// sound was promoted back to `Loaded` while loads were in flight),
+    /// `make_room` fails upfront without evicting any `Ending` entry or losing
+    /// its unload timer.
+    #[test]
+    fn make_room_rejects_over_slot_limit_without_evicting_ending() {
+        use std::{
+            cell::Cell,
+            rc::Rc,
+            time::{Duration, SystemTime},
+        };
+
+        use super::{
+            Action, AudioAction, AudioCommand, Buffer, Decoded, Ending, Executor, MAX_SOUNDS,
+            Pending, Source, end_at,
+        };
+
+        let clock = crate::time::Clock::manual(SystemTime::UNIX_EPOCH);
+        let _time = clock.enter();
+        let executor = Rc::new(Executor::default());
+        let runtime = super::super::Runtime::default();
+        runtime.set_services(executor.clone());
+        let _entered = runtime.enter();
+
+        let mut held = Vec::new();
+        {
+            let mut sounds = executor.sounds.borrow_mut();
+            for i in 0..(MAX_SOUNDS - 2) {
+                let key = format!("loaded-{i}");
+                let buffer = Rc::new(Buffer {
+                    decoded: Decoded {
+                        id: (i as u32) + 1,
+                        duration: Duration::from_millis(100),
+                        bytes: 1_000,
+                    },
+                    key: key.clone(),
+                    ends: Cell::new(None),
+                    executor: Rc::downgrade(&executor),
+                });
+                sounds
+                    .sources
+                    .insert(key, Source::Loaded(Rc::downgrade(&buffer)));
+                sounds.decoded += 1_000;
+                held.push(buffer);
+            }
+            for i in 0..2 {
+                let key = format!("ending-{i}");
+                let ends = clock.now() + Duration::from_secs((i as u64) + 1);
+                let timer = end_at(&executor, key.clone(), ends);
+                sounds.sources.insert(
+                    key,
+                    Source::Ending(Ending {
+                        decoded: Decoded {
+                            id: 1_000 + (i as u32),
+                            duration: Duration::from_millis(200),
+                            bytes: 2_000,
+                        },
+                        ends,
+                        _timer: timer,
+                    }),
+                );
+                sounds.decoded += 2_000;
+            }
+            for i in 0..2 {
+                sounds.sources.insert(
+                    format!("loading-{i}"),
+                    Source::Loading(Rc::new(Pending::default())),
+                );
+            }
+            assert_eq!(sounds.len(false), MAX_SOUNDS);
+            assert_eq!(sounds.len(true), MAX_SOUNDS + 2);
+        }
+
+        assert!(executor.poll_ready());
+        assert_eq!(executor.task_count(), 2);
+
+        // Reloading `ending-0` promotes it to `Loaded`, pushing active count to
+        // `MAX_SOUNDS + 1` while `ending-1` stays `Ending`.
+        let promoted = executor
+            .sounds
+            .borrow_mut()
+            .existing("ending-0", &executor)
+            .expect("ending-0 exists")
+            .ok()
+            .expect("ending-0 promotes to Loaded");
+        held.push(promoted);
+
+        let decoded_before = executor.sounds.borrow().decoded;
+        assert_eq!(executor.sounds.borrow().len(false), MAX_SOUNDS + 1);
+        assert_eq!(executor.sounds.borrow().len(true), MAX_SOUNDS + 2);
+        assert_eq!(executor.task_count(), 1);
+
+        // `make_room` rejects upfront without touching `ending-1`, its decoded
+        // byte accounting, or its unload timer.
+        assert!(executor.sounds.borrow_mut().make_room(500).is_none());
+        {
+            let sounds = executor.sounds.borrow();
+            assert_eq!(sounds.decoded, decoded_before);
+            assert!(matches!(
+                sounds.sources.get("ending-1"),
+                Some(Source::Ending(_))
+            ));
+        }
+        assert_eq!(executor.task_count(), 1);
+
+        let due = executor.next_timer().expect("ending-1 timer remains armed");
+        clock.advance_to(due);
+        executor.fire_timers(due);
+        assert!(executor.poll_ready());
+        assert!(!executor.sounds.borrow().sources.contains_key("ending-1"));
+        let unloaded: Vec<u32> = executor
+            .take_actions()
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Audio(AudioAction::Command(AudioCommand::Unload { id })) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(unloaded, vec![1_001]);
+
+        drop(held);
+    }
+
+    /// Dropping `decode()` while awaiting the platform's response emits
+    /// `AudioCommand::Unload` for the opened sound ID.
+    #[test]
+    fn cancelled_decode_unloads_opened_sound() {
+        use std::{
+            future::Future,
+            rc::Rc,
+            task::{Context, Poll, Waker},
+        };
+
+        use super::{Action, AudioAction, AudioCommand, Executor, Fetch, decode};
+        use crate::image::ImageData;
+
+        let executor = Rc::new(Executor::default());
+        let mut future = Box::pin(decode(
+            &executor,
+            Fetch::Bytes(
+                ImageData::new(b"RIFF\0\0\0\0WAVE".as_slice()),
+                "click".into(),
+            ),
+            "click".into(),
+            "click.wav",
+        ));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
+
+        let actions = executor.take_actions();
+        assert_eq!(actions.len(), 1);
+        let (opened_id, _sink) = match actions.into_iter().next().unwrap() {
+            Action::Audio(AudioAction::Open {
+                command: AudioCommand::Load { id, .. },
+                sink,
+                ..
+            }) => (id, sink),
+            _ => panic!("expected AudioAction::Open with Load"),
+        };
+
+        drop(future);
+
+        let after = executor.take_actions();
+        assert_eq!(after.len(), 1);
+        assert!(matches!(
+            after.into_iter().next().unwrap(),
+            Action::Audio(AudioAction::Command(AudioCommand::Unload { id })) if id == opened_id
+        ));
+    }
+
+    /// A successful `decode()` disarms its unload guard and hands ownership to
+    /// `Buffer`, so `AudioCommand::Unload` is sent only when the `Buffer` drops.
+    #[test]
+    fn successful_decode_disarms_guard_and_hands_ownership_to_buffer() {
+        use std::{
+            future::Future,
+            rc::Rc,
+            task::{Context, Poll, Waker},
+            time::Duration,
+        };
+
+        use super::{Action, AudioAction, AudioCommand, AudioEvent, Executor, Fetch, decode};
+        use crate::image::ImageData;
+
+        let executor = Rc::new(Executor::default());
+        let mut future = Box::pin(decode(
+            &executor,
+            Fetch::Bytes(
+                ImageData::new(b"RIFF\0\0\0\0WAVE".as_slice()),
+                "ding".into(),
+            ),
+            "ding".into(),
+            "ding.wav",
+        ));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
+
+        let actions = executor.take_actions();
+        assert_eq!(actions.len(), 1);
+        let (opened_id, sink) = match actions.into_iter().next().unwrap() {
+            Action::Audio(AudioAction::Open {
+                command: AudioCommand::Load { id, .. },
+                sink,
+                ..
+            }) => (id, sink),
+            _ => panic!("expected AudioAction::Open with Load"),
+        };
+
+        assert!(sink.send(AudioEvent::Loaded {
+            duration: Duration::from_millis(250),
+            bytes: 4_096,
+            truncated: false,
+        }));
+
+        let buffer = match future.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(buffer)) => buffer,
+            Poll::Ready(Err(err)) => panic!("expected Ok(Buffer), got Err({err})"),
+            Poll::Pending => panic!("expected decode to complete"),
+        };
+        drop(future);
+
+        assert!(executor.take_actions().is_empty());
+        assert_eq!(executor.sounds.borrow().decoded, 4_096);
+
+        drop(buffer);
+        assert_eq!(executor.sounds.borrow().decoded, 0);
+        let after = executor.take_actions();
+        assert_eq!(after.len(), 1);
+        assert!(matches!(
+            after.into_iter().next().unwrap(),
+            Action::Audio(AudioAction::Command(AudioCommand::Unload { id })) if id == opened_id
+        ));
+    }
+
+    /// When the core refuses/closes the open channel without sending an event,
+    /// `decode()` disarms its unload guard and emits no redundant `Unload`.
+    #[test]
+    fn closed_sink_disarms_decode_unload_guard() {
+        use std::{
+            future::Future,
+            rc::Rc,
+            task::{Context, Poll, Waker},
+        };
+
+        use super::{Action, AudioAction, AudioCommand, AudioError, Executor, Fetch, decode};
+        use crate::image::ImageData;
+
+        let executor = Rc::new(Executor::default());
+        let mut future = Box::pin(decode(
+            &executor,
+            Fetch::Bytes(
+                ImageData::new(b"RIFF\0\0\0\0WAVE".as_slice()),
+                "closed".into(),
+            ),
+            "closed".into(),
+            "closed.wav",
+        ));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
+
+        let actions = executor.take_actions();
+        assert_eq!(actions.len(), 1);
+        let sink = match actions.into_iter().next().unwrap() {
+            Action::Audio(AudioAction::Open {
+                command: AudioCommand::Load { .. },
+                sink,
+                ..
+            }) => sink,
+            _ => panic!("expected AudioAction::Open with Load"),
+        };
+
+        sink.close();
+        let err = match future.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(err)) => err,
+            Poll::Ready(Ok(_)) => panic!("expected Err when sink closes"),
+            Poll::Pending => panic!("expected decode to complete"),
+        };
+        drop(future);
+
+        assert_eq!(err.error, AudioError::Failed);
+        assert!(executor.take_actions().is_empty());
     }
 }

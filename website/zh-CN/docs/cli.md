@@ -264,6 +264,7 @@ nsh build [ENTRY] [-o <OUT>] [--release] [--split]
 | `bundle.nshc` | 编译后的字节码 bundle：应用实际加载的就是它 |
 | `<Chunk>.js`、`<Chunk>.js.map`、`<Chunk>.nshc` | 使用 `--split` 时：每个 chunk、它的 source map 和字节码（`import("./Screen")` 对应 `Screen.js`） |
 | `capabilities.json` | `nsh.json` 中声明的 `capabilities`（未声明时删除） |
+| `app.json` | 宿主在 bundle 旁边读取的应用信息：`id`（决定数据存放在哪里），以及 `schemes`、`links`、`fileTypes`、`dataDir` 和 `logDir`。无论构建应用的哪个模块，这些都取自应用的 `nsh.json`，和 bundle 里 `appInfo()` 读的是同一个文件。`window` 和 `application` 只在入口就在 `nsh.json` 旁边、或是它的 `"entry"` 指定的文件时写入。 |
 | `assets/` | 所有被导入的图片和字体，保持相对于应用根目录的路径 |
 
 ## nsh package
