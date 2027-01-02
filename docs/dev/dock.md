@@ -243,7 +243,8 @@ panel where it was, and the app persists one layout.
 - A panel's `size` is what it wants, within its range: unsized panels share what is left (in proportion to the sizes
   when every panel has one), and when the group is too small the panels shrink (`fixed` ones aside) and come back to
   their sizes when room returns. A drag gives the panels it moved the user's sizes until the app passes a new `size`,
-  and pins the others at the sizes they show at (`Entry::pinned`), until a reset or a size of the app's own;
+  and pins the others at the sizes they show at (`Entry::pinned`), until a reset, a size of the app's own or a panel shown
+  or hidden;
   only drag ends, keyboard steps, screen readers' steps and double-click resets that change sizes report (`onResize`), never a resize of the group or a panel shown or
   hidden on its own (a main-axis resize of the group during an active drag ends the drag and reports its last applied
   sizes).

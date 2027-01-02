@@ -856,6 +856,9 @@ impl Model {
             self.expected = None;
             self.drag = None;
             self.pending_reset = None;
+            // The room a panel leaves or takes is shared between the sizes
+            // the others want, not those a drag among it left them at.
+            self.unpin();
         }
     }
 
@@ -1984,5 +1987,24 @@ mod tests {
                 "a group {length} wide"
             );
         }
+    }
+
+    #[test]
+    fn a_squeezed_panel_comes_back_to_its_size_as_a_panel_is_hidden_after_a_drag() {
+        let mut m = Model::default();
+        m.set_container(rect(0.0, 0.0, 500.0, 100.0));
+        for (id, size) in [(0, Some(300.0)), (1, None), (2, Some(300.0))] {
+            add(&mut m, id, size, 100.0, None);
+        }
+        set_frames(
+            &mut m,
+            &[(0, 0.0, 200.0), (1, 200.0, 100.0), (2, 300.0, 200.0)],
+        );
+        m.step(0, px(-30.0)).expect("step resized");
+        assert_eq!(bases(&m), [Some(px(170.0)), None, Some(px(200.0))]);
+
+        // The sidebar leaves the inspector the room for its 300.
+        m.set_props(0, panel(Some(300.0), 100.0, None, false));
+        assert_eq!(bases(&m), [None, None, Some(px(300.0))]);
     }
 }
