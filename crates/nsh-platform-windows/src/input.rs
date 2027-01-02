@@ -2870,6 +2870,16 @@ fn put(surface: &Surface, p: Pointer) {
     surface.input.pointers.borrow_mut().push(p);
 }
 
+/// Whether `field` is in a popup (an anchored overlay) and a press on `views`
+/// (innermost first) beside it: that ends the editing, as the press usually
+/// closes the popup, and a field that goes with it hears no blur. An overlay
+/// without an anchor is no popup: a `fixed` view of the page is one.
+fn beside_popup_of(field: &NshView, views: &[NshView]) -> bool {
+    std::iter::successors(Some(field.clone()), NshView::parent_view)
+        .find(|view| view.state().props.overlay_anchor.is_some())
+        .is_some_and(|popup| !views.contains(&popup))
+}
+
 /// Any press elsewhere clears a text selection, except on a control, which
 /// may act on it.
 fn clear_selection(surface: &Surface, key: Key, x: f32, y: f32) {
@@ -3023,10 +3033,10 @@ fn down(
                 crate::keyboard::focus_pointer(surface, &target);
             } else {
                 // A press on no stop (blank space, a plain text, a disabled
-                // control) leaves the focus on the view or link that has it:
-                // a window of Win32's gets the focus only when it asks for
-                // it (`SetFocus`), and a dialog's background or a static
-                // text does not.
+                // control) leaves the focus on the view, link or field that
+                // has it: a window of Win32's gets the focus only when it
+                // asks for it (`SetFocus`), and a dialog's background or a
+                // static text does not.
                 let window = crate::app_window::window_of(surface, &hit.view);
                 if matches!(item, Some(Item::Text(_) | Item::Area(..))) {
                     // A text to select takes it, as a read-only edit control
@@ -3043,9 +3053,8 @@ fn down(
                     }
                 } else if let Some(field) = crate::text_input::focused(surface)
                     && crate::app_window::window_of(surface, &field) == window
+                    && beside_popup_of(&field, &chain(&hit.view))
                 {
-                    // It ends the editing of the field of its window (#3846):
-                    // the app's keys then reach the app.
                     crate::text_input::blur(&field);
                 }
             }
@@ -5778,10 +5787,11 @@ mod tests {
         assert_eq!(pressed(60.0), None);
     }
 
-    /// A click on blank space (no stop of the keyboard focus) blurs the
-    /// field that has the focus; a click on the field keeps it.
+    /// A click on blank space (no stop of the keyboard focus) leaves the
+    /// field that has the focus editing, as a click on the field does; one on
+    /// a stop takes it.
     #[test]
-    fn a_click_on_blank_space_blurs_the_field() {
+    fn a_click_leaves_the_field_editing_unless_it_is_on_a_stop() {
         let surface = Surface::new(nsh_core::platform::Environment::default());
         surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
         let field = view(
@@ -5855,6 +5865,42 @@ mod tests {
         assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
         click(350.0, 20.0);
         assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
+        click(200.0, 200.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
+        let stop = view(
+            &surface.root,
+            8,
+            ViewKind::View,
+            rect(0.0, 50.0, 100.0, 40.0),
+        );
+        stop.state_mut().events.set(EventKind::Press, true);
+        click(10.0, 60.0);
+        assert_eq!(crate::text_input::focused(&surface), None);
+        // A field in a popup keeps editing on a press in the popup, and
+        // stops on one beside it, which usually closes the popup.
+        let overlay = view(
+            &surface.root,
+            9,
+            ViewKind::View,
+            rect(200.0, 50.0, 200.0, 50.0),
+        );
+        overlay.state_mut().props.tab_after = Some(nsh_core::TabAfter::View(8));
+        let inner = view(&overlay, 10, ViewKind::Input, rect(0.0, 0.0, 200.0, 20.0));
+        crate::text_input::create(&surface, &inner);
+        click(210.0, 60.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(inner.clone()));
+        click(210.0, 90.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(inner.clone()));
+        // No popup without an anchor: a `fixed` view of the page.
+        click(200.0, 200.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(inner.clone()));
+        overlay.state_mut().props.overlay_anchor = Some(nsh_core::overlay::PlacedAnchor {
+            bounds: rect(200.0, 20.0, 200.0, 30.0),
+            node: None,
+            placement: Default::default(),
+        });
+        click(210.0, 90.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(inner));
         click(200.0, 200.0);
         assert_eq!(crate::text_input::focused(&surface), None);
     }

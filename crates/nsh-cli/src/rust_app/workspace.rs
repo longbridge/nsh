@@ -482,10 +482,7 @@ incremental = false
                 self.nsh.dep("nsh-core", ""),
                 self.nsh.dep("nsh-nshs", ""),
                 // Every part, as a runner on nshs has.
-                self.nsh.dep(
-                    "nsh-base",
-                    ", features = [\"editor\", \"emoji-picker\", \"highlight\", \"math\", \"plot\", \"rich-editor\", \"term\"]"
-                ),
+                self.nsh.dep("nsh-base", ALL_BASE_FEATURES),
                 self.dependencies(),
             ),
         )?;
@@ -501,9 +498,10 @@ incremental = false
     }
 
     /// Writes the crate `<ws>/test`: the app's headless runner (`nsh test`,
-    /// `nsh_testing::runner`) with `nsh/base` and the app's sets, and a
-    /// Rust app's root. It bundles nothing (`nsh-testing` with `js`, without
-    /// `bundle`): `nsh` builds the entries it asks for.
+    /// `nsh_testing::runner`) with every part of `nsh/base`
+    /// ([`ALL_BASE_FEATURES`]), the app's sets and a Rust app's root. It
+    /// bundles nothing (`nsh-testing` with `js`, without `bundle`): `nsh`
+    /// builds the entries it asks for.
     pub(super) fn write_test(&self, ws: &Path) -> anyhow::Result<()> {
         let vms = match self.nsh.has_nshs() {
             true => ", features = [\"js\", \"nshs\"]",
@@ -519,7 +517,7 @@ incremental = false
                 self.bin("test"),
                 self.nsh.dep("nsh-core", ""),
                 self.nsh.dep("nsh-testing", vms),
-                self.nsh.dep("nsh-base", ", features = [\"emoji-picker\"]"),
+                self.nsh.dep("nsh-base", ALL_BASE_FEATURES),
                 self.dependencies(),
                 self.hack_dependency(),
             ),

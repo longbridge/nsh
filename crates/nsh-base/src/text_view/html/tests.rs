@@ -347,6 +347,44 @@ fn lists() {
     );
 }
 
+/// How Chrome's indent command, Gmail and Google Docs write a nested list.
+#[test]
+fn a_list_directly_in_a_list_nests_in_the_item_before_it() {
+    let list = |ordered, items: Vec<Vec<Block>>| Block::List {
+        ordered,
+        start: 1,
+        loose: false,
+        items: items.into_iter().map(ListItem::new).collect(),
+    };
+    assert_eq!(
+        doc("<ol>\n<li>a</li>\n<ol><li>b</li></ol>\n<ul><li>c</li></ul>\n<li>d</li>\n</ol>"),
+        [list(
+            true,
+            vec![
+                vec![
+                    p(vec![t("a")]),
+                    list(true, vec![vec![p(vec![t("b")])]]),
+                    list(false, vec![vec![p(vec![t("c")])]]),
+                ],
+                vec![p(vec![t("d")])],
+            ]
+        )]
+    );
+    // With no item before it, and after other content, it is an item's own.
+    let inner = || list(false, vec![vec![p(vec![t("b")])]]);
+    assert_eq!(
+        doc("<ul><ul><li>b</li></ul><li>a</li>text<ul><li>b</li></ul></ul>"),
+        [list(
+            false,
+            vec![
+                vec![inner()],
+                vec![p(vec![t("a")])],
+                vec![p(vec![t("text")]), inner()],
+            ]
+        )]
+    );
+}
+
 #[test]
 fn task_lists() {
     let blocks = doc(concat!(
@@ -914,6 +952,116 @@ fn images_in_text_and_links() {
             content: vec![sized("a.png", pt(20.0), None)],
         }])]
     );
+}
+
+/// An element around blocks is around the content of each, as a browser
+/// shows it: a card's link, a struck price.
+#[test]
+fn links_and_formatting_around_blocks_are_around_their_content() {
+    let link = |url: &str, content: Vec<Inline>| Inline::Link {
+        url: url.into(),
+        title: None,
+        content,
+    };
+    assert_eq!(
+        doc(concat!(
+            "<a href=\"/post\">\n<h3>Title</h3>\n<pre>code</pre><hr>",
+            "<blockquote>Quote</blockquote>\n <p>Teaser </p>more\n</a> <p>After</p>"
+        )),
+        [
+            Block::Heading {
+                level: 3,
+                content: vec![link("/post", vec![t("Title")])],
+                anchor: Some("title".into()),
+                align: ColumnAlign::None
+            },
+            Block::CodeBlock(CodeBlock::new(None, "code")),
+            Block::Rule,
+            Block::Blockquote {
+                children: vec![p(vec![link("/post", vec![t("Quote")])])],
+                alert: None
+            },
+            p(vec![link("/post", vec![t("Teaser")])]),
+            p(vec![link("/post", vec![t("more")])]),
+            p(vec![t("After")]),
+        ]
+    );
+    // Nested as they are; Google Docs puts what it copies in a `<b>` that
+    // is not bold.
+    assert_eq!(
+        doc(concat!(
+            "<b style=\"font-weight:normal;\"><p>Price</p><del><b><ul><li>old <i>10</i></li></ul></b></del>",
+            "<p>new</p></b>"
+        )),
+        [
+            p(vec![t("Price")]),
+            Block::List {
+                ordered: false,
+                start: 1,
+                loose: false,
+                items: vec![ListItem::new(vec![p(vec![Inline::Strikethrough {
+                    content: vec![Inline::Strong {
+                        content: vec![
+                            t("old "),
+                            Inline::Emphasis {
+                                content: vec![t("10")]
+                            }
+                        ]
+                    }]
+                }])])],
+            },
+            p(vec![t("new")]),
+        ]
+    );
+    // A section's summary opens the section, not the link.
+    assert_eq!(
+        doc("<a href=\"/x\"><b><details><summary>More</summary><p>text</p></details></b></a>"),
+        [Block::Details {
+            open: false,
+            summary: vec![Inline::Strong {
+                content: vec![t("More")]
+            }],
+            children: vec![p(vec![link(
+                "/x",
+                vec![Inline::Strong {
+                    content: vec![t("text")]
+                }]
+            )])],
+        }]
+    );
+    // A link holds no link: a cell with its own keeps it.
+    let blocks = doc(concat!(
+        "<a href=\"/all\"><table><tr><td>All</td><td></td>",
+        "<td>by <a href=\"/ann\">Ann</a></td></tr></table></a>"
+    ));
+    let [Block::Table(table)] = &blocks[..] else {
+        panic!("{blocks:?}");
+    };
+    assert_eq!(
+        table.rows,
+        [vec![
+            TableCell::new(vec![link("/all", vec![t("All")])]),
+            cell(""),
+            TableCell::new(vec![t("by "), link("/ann", vec![t("Ann")])]),
+        ]]
+    );
+}
+
+/// Each element around a block is made again for every block in it: the
+/// input is untrusted, so only so many are read.
+#[test]
+fn formatting_around_blocks_is_bounded() {
+    let blocks = doc(&format!("{}<div><p>x</p></div>", "<b>".repeat(200)));
+    let [Block::Paragraph { content, .. }] = &blocks[..] else {
+        panic!("{blocks:?}");
+    };
+    let mut content = content;
+    let mut around = 0;
+    while let [Inline::Strong { content: inner }] = &content[..] {
+        content = inner;
+        around += 1;
+    }
+    assert_eq!((around, &content[..]), (16, &[t("x")][..]));
 }
 
 #[test]

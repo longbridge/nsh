@@ -28,6 +28,8 @@ use platform::{
 static TICK: AtomicU32 = AtomicU32::new(0);
 /// The open menu showed the new items.
 static SAW: AtomicBool = AtomicBool::new(false);
+/// An item enabled while the menu was open could be chosen in it.
+static ENABLED: AtomicBool = AtomicBool::new(false);
 /// The times the Settings item ran.
 static SETTINGS: AtomicU32 = AtomicU32::new(0);
 
@@ -47,6 +49,7 @@ fn App() -> impl IntoElement {
                     MenuItem::new("Settings").on_select(|| {
                         SETTINGS.fetch_add(1, Ordering::SeqCst);
                     }),
+                    MenuItem::new("Ready").disabled(tick == 1).on_select(|| {}),
                 ])
                 // With an `onClick` the menu is the button's own, which
                 // the test can reach.
@@ -123,6 +126,8 @@ fn click_when_shown(menu: Retained<NSMenu>, want: &'static str, polls: u32) {
         let menu = main.get();
         if first_title(&menu) == want {
             SAW.store(true, Ordering::SeqCst);
+            let ready = menu.itemAtIndex(2).is_some_and(|item| item.isEnabled());
+            ENABLED.store(ready, Ordering::SeqCst);
         } else if polls < 200 {
             return click_when_shown(menu, want, polls + 1);
         }
@@ -181,6 +186,10 @@ pub(super) fn run() {
         SAW.load(Ordering::SeqCst),
         "the open menu kept its old items after the app set its tray again: {:?}",
         first_title(&open)
+    );
+    assert!(
+        ENABLED.load(Ordering::SeqCst),
+        "an item enabled while the menu was open stayed disabled"
     );
     until("the Settings click", || SETTINGS.load(Ordering::SeqCst) > 0);
     // Once: no stale or repeated report follows.
