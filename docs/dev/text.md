@@ -52,7 +52,9 @@
   `onTextLayout` reports the final lines (`TextEngine::lines`: range, box, ascender, descender, cap / x height); Rust
   components can subscribe with `Text::on_text_layout` (`TextGeometry`) to query `lines`, `hit_test`, `caret_rect` and
   `range_rects` directly on the engine's final layout in source UTF-16 offsets (skipping synthetic span-padding
-  spacers and their glue).
+  spacers and their glue). A line cut with an ellipsis ranges over what the ellipsis stands for too, so its `text` does
+  not tell whether the text was cut: to the end of the text, on the web to the end of its paragraph (the terminal's ends
+  at the ellipsis). One cut by `textOverflow: "clip"` ends at its own break.
   An end ellipsis never follows whitespace on any engine: the cut line shows its text up to the last word or character
   that fits. CoreText (macOS, iOS), DirectWrite (Windows) and the web engine's own cut already end there, and tests hold
   them to it. Pango (Linux) and `StaticLayout` (Android) end a line wherever their measurement lands, after a space too,

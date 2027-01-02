@@ -574,15 +574,47 @@ pub(super) fn text_lines<M: TextEngine>(
     text: &AttributedText,
     layout: &TextLayout,
 ) -> EventPayload {
-    let units: Vec<u16> = text.text.encode_utf16().collect();
     let mut lines = engine.lines(layout);
-    for line in &mut lines {
-        let (start, end) = (line.start as usize, (line.end as usize).min(units.len()));
-        if start < end {
-            line.text = String::from_utf16_lossy(&units[start..end]);
-        }
-    }
+    fill_line_texts(&text.text, &mut lines);
     EventPayload::TextLayout(lines)
+}
+
+/// Gives each of `lines` its characters of `text`, by its UTF-16 range. Lines
+/// come in order, so one walk over the text finds them all, and they are
+/// copied without converting it: a cut line can hold much more than it shows.
+fn fill_line_texts(text: &str, lines: &mut [TextLine]) {
+    let ascii = text.is_ascii();
+    let (mut byte, mut unit) = (0, 0u32);
+    // The byte at a UTF-16 offset; `None` inside a surrogate pair.
+    let mut byte_at = |offset: u32| {
+        if ascii {
+            return Some((offset as usize).min(text.len()));
+        }
+        if offset < unit {
+            (byte, unit) = (0, 0);
+        }
+        for c in text[byte..].chars() {
+            if unit >= offset {
+                break;
+            }
+            byte += c.len_utf8();
+            unit += c.len_utf16() as u32;
+        }
+        (unit <= offset).then_some(byte)
+    };
+    for line in lines {
+        if line.start >= line.end {
+            continue;
+        }
+        line.text = match (byte_at(line.start), byte_at(line.end)) {
+            (Some(start), Some(end)) => text[start..end].to_owned(),
+            _ => {
+                let units = text.encode_utf16().skip(line.start as usize);
+                let units: Vec<u16> = units.take((line.end - line.start) as usize).collect();
+                String::from_utf16_lossy(&units)
+            }
+        };
+    }
 }
 
 /// How many equal steps there are from the smallest scale of a fitted text
@@ -2030,5 +2062,44 @@ pub(super) fn definite(size: Size<Points>) -> taffy::Size<AvailableSpace> {
     taffy::Size {
         width: AvailableSpace::Definite(size.width.0),
         height: AvailableSpace::Definite(size.height.0),
+    }
+}
+
+#[cfg(test)]
+mod line_text_tests {
+    use super::*;
+
+    /// Every line gets the characters a conversion of the whole text to
+    /// UTF-16 gives it, in any order and from offsets inside a pair too.
+    #[test]
+    fn lines_get_the_characters_of_their_ranges() {
+        for text in ["", "plain words", "请用 é and 😀😀 end", "مرحبا 😀"] {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let len = units.len() as u32;
+            let mut ranges = Vec::new();
+            for start in 0..=len + 1 {
+                for end in 0..=len + 2 {
+                    ranges.push((start, end));
+                }
+            }
+            let mut lines: Vec<TextLine> = ranges
+                .iter()
+                .map(|&(start, end)| TextLine {
+                    start,
+                    end,
+                    ..Default::default()
+                })
+                .collect();
+            fill_line_texts(text, &mut lines);
+            for line in &lines {
+                let end = line.end.min(len);
+                let expected = if line.start < end {
+                    String::from_utf16_lossy(&units[line.start as usize..end as usize])
+                } else {
+                    String::new()
+                };
+                assert_eq!(line.text, expected, "{text:?} {}..{}", line.start, line.end);
+            }
+        }
     }
 }

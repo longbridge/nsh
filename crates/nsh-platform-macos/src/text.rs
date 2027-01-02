@@ -584,7 +584,7 @@ pub(crate) struct LaidLine {
     /// root strut or its device pixel, or left unexpanded on CoreText's
     /// natural-line-height fast path (`None`: CoreText's own metrics).
     strut_ascent: Option<CGFloat>,
-    /// Its characters in the text (before any ellipsis).
+    /// Its characters in the text, with those an ellipsis on it stands for.
     pub(crate) range: CFRange,
     /// How many of its last characters (UTF-16 units) are a hard line break
     /// (`\n`, `\r\n`, ...): the caret goes before them, never after.
@@ -2678,6 +2678,7 @@ fn lay_out(prepared: &CorePrepared, size: Size<Points>) -> LaidLines {
                 };
                 last.origin.y -= up;
                 moved = up;
+                last.range.length = prepared.length - range.location;
             }
             placed_by = Some((line_metrics(&last.line), moved));
             last.line = truncated;
@@ -7659,8 +7660,10 @@ mod hit_regressions {
             let layout = short.downcast::<CoreTextLayout>().unwrap();
             assert_eq!(layout.lines.len(), 1, "{mode:?}");
             let line = &layout.lines[0];
-            assert!(
-                line.range.location + line.range.length < prepared.as_core().length,
+            // An ellipsis stands for the rest of the text; nothing does for a clipped one.
+            assert_eq!(
+                line.range.location + line.range.length == prepared.as_core().length,
+                mode != EllipsizeMode::Clip,
                 "{mode:?}"
             );
             assert_eq!(
@@ -7685,6 +7688,59 @@ mod hit_regressions {
         );
         assert!(rects[0].origin.x + rects[0].size.width < rects[1].origin.x);
     }
+    /// A cut line reports the characters its ellipsis stands for too: the
+    /// lines of a text cut with one hold all of it.
+    #[test]
+    fn a_cut_line_reports_what_its_ellipsis_stands_for() {
+        let engine = CoreTextEngine::default();
+        let words = "word ".repeat(60);
+        let arabic = "مرحبا بالعالم ".repeat(20);
+        for (content, max_lines) in [
+            (words.trim_end(), 1),
+            (words.trim_end(), 3),
+            (arabic.trim_end(), 1),
+            (arabic.trim_end(), 3),
+            ("a\nb\nc\nd", 3),
+            ("a\n\nc", 2),
+            ("one line", 3),
+            ("a\nb\nc", 3),
+        ] {
+            let len = content.encode_utf16().count() as u32;
+            for mode in [
+                EllipsizeMode::Tail,
+                EllipsizeMode::Head,
+                EllipsizeMode::Middle,
+                EllipsizeMode::Clip,
+            ] {
+                let mut text = AttributedText {
+                    max_lines,
+                    ellipsize: mode,
+                    ..Default::default()
+                };
+                text.push(
+                    content,
+                    ResolvedTextStyle {
+                        font_size: Points(16.0),
+                        ..Default::default()
+                    },
+                );
+                let prepared = engine.prepare(&text);
+                let size = engine.measure(&prepared, Some(Points(200.0)));
+                let lines = engine.lines(&engine.layout(&prepared, size));
+                let case = format!("{content:?} in {max_lines} lines, {mode:?}: {lines:?}");
+                assert_eq!(lines[0].start, 0, "{case}");
+                let last = lines.last().unwrap();
+                let cut = content != "one line" && content != "a\nb\nc";
+                if cut && mode == EllipsizeMode::Clip {
+                    // No ellipsis stands for the lines left out.
+                    assert!(last.end < len, "{case}");
+                } else {
+                    assert_eq!(last.end, len, "{case}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn truncated_lines_keep_visible_suffix_offsets() {
         for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {

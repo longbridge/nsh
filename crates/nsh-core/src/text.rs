@@ -1909,7 +1909,9 @@ pub trait TextEngine {
     /// The lines of a final layout (`onTextLayout`); `text` is left empty
     /// (the core fills it in). Consecutive ranges meet at a soft wrap; a
     /// hard separator may end its line or occupy the gap before the next
-    /// one.
+    /// one. The range of a line cut with an ellipsis holds the characters
+    /// the ellipsis stands for too (on the web those of its paragraph; the
+    /// terminal's ends at the ellipsis).
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
         let _ = layout;
         Vec::new()
