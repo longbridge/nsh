@@ -184,23 +184,31 @@ fn a_composition_over_the_word_before_the_caret_draws_it_once() {
 }
 
 /// A correction an input method makes as a composition, further back than the
-/// caret: what stands between the word and the caret keeps its marks, and a
-/// mention there stays one, while it composes, once it is committed and when
-/// it is cancelled.
+/// caret: the word and what stands between it and the caret keep their marks,
+/// and a mention there stays one, while it composes, also when the word is gone
+/// in between, once it is committed and when it is cancelled.
 #[test]
 fn a_composed_correction_leaves_what_stands_after_the_word() {
     use serde_json::json;
     let text = |text: &str| json!({"type": "text", "text": text});
-    let bold = json!({"type": "text", "text": "now", "marks": [{"type": "bold"}]});
+    let bold = |text: &str| json!({"type": "text", "text": text, "marks": [{"type": "bold"}]});
     let mention = json!({"type": "mention", "attrs": {"id": "a", "label": "Ann"}});
-    for (content, caret, old, new, after, rest) in [
+    for (content, caret, old, new, after, line) in [
         (
-            json!([text("x helllo "), bold, text(" "), mention]),
+            json!([text("x helllo "), bold("now"), text(" "), mention]),
             15,
             "helllo",
             "hello",
             " now \u{fffc}",
-            r#" ", bold("now"), " ", mention"#,
+            r#""x @ ", bold("now"), " ", mention"#,
+        ),
+        (
+            json!([text("x "), bold("teh"), text(" now")]),
+            10,
+            "teh",
+            "the",
+            " now",
+            r#""x ", bold("@"), " now""#,
         ),
         // A letter more, right before the mention.
         (
@@ -209,11 +217,11 @@ fn a_composed_correction_leaves_what_stands_after_the_word() {
             "yo",
             "you",
             "\u{fffc}",
-            r#"", mention"#,
+            r#""x @", mention"#,
         ),
     ] {
         let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": content}]});
-        let tree = |word: &str| format!(r#"doc(paragraph("x {word}{rest}))"#);
+        let tree = |word: &str| format!("doc(paragraph({}))", line.replace('@', word));
         for (os, end) in [
             (Os::Ios, new),
             (Os::Ios, old),
@@ -229,7 +237,9 @@ fn a_composed_correction_leaves_what_stands_after_the_word() {
             compose(&mut app, true, new);
             sink_text(&mut app, &format!("x {new}{after}"));
             assert_eq!(editor.state().doc().to_string(), tree(new), "{os:?}");
+            sink_text(&mut app, &format!("x {after}"));
             sink_text(&mut app, &format!("x {end}{after}"));
+            assert_eq!(editor.state().doc().to_string(), tree(end), "{os:?}");
             compose(&mut app, false, "");
             see(&mut app, &format!("Tree {}", tree(end)));
             assert!(!editor.composing(), "{os:?}");

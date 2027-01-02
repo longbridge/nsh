@@ -7320,6 +7320,7 @@ pub(super) fn composed_transaction(
         tr
     } else {
         let (from, to) = caret_text_range(state, before, after)?;
+        let (before, text) = changed_text(before, after, text);
         let mut tr = state.tr();
         if let Some(replaced) = &edit.restores
             && restore(&mut tr, from, to, &replaced.0).is_some()
@@ -7327,11 +7328,11 @@ pub(super) fn composed_transaction(
             // Back as it was before the composition.
         } else if text.is_empty() {
             // What is composed next keeps the marks turned on for it.
+            let to = from + utf16_len(before) + utf16_len(after);
             let marks = state.doc().resolve(to).ok()?.marks();
             tr.delete(from, to).ok()?;
             tr.ensure_marks(marks);
         } else {
-            let (before, text) = changed_text(before, after, text);
             insert_over(&mut tr, text, from, before, after);
         }
         tr
@@ -7426,11 +7427,14 @@ fn caret_text_range(state: &EditorState, before: &str, after: &str) -> Option<(u
 }
 
 /// Whether the text `before` the caret is one text, without other marks in it
-/// or a node such as a mention.
+/// or a node such as a mention, and a text in its place has its marks.
 fn reads_as_one(state: &EditorState, before: &str) -> bool {
-    caret_text_range(state, before, "")
-        .and_then(|(from, to)| state.doc().slice(from, to, false).ok())
-        .is_none_or(|slice| slice.content.child_count() == 1 && slice.content.child(0).is_text())
+    let slice = caret_text_range(state, before, "")
+        .and_then(|(from, to)| state.doc().slice(from, to, false).ok());
+    state.stored_marks().is_none()
+        && slice.is_none_or(|slice| {
+            slice.content.child_count() == 1 && slice.content.child(0).is_text()
+        })
 }
 
 /// The text `before` the caret and the `text` that replaces it and the text
