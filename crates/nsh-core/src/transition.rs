@@ -610,7 +610,11 @@ pub fn restyle_supported(
         if !filters {
             props.0 &= !TransitionProps::FILTER;
         }
-        ((filters || differs(old, style, props))
+        let shadows = props.has(TransitionProps::SHADOW) && box_shadows_change(old, style);
+        if !shadows {
+            props.0 &= !TransitionProps::SHADOW;
+        }
+        ((filters || shadows || differs(old, style, props))
             // A view's first style does not transition from the defaults.
             && *old != UNSTYLED)
             .then_some((t, props))
@@ -1231,10 +1235,12 @@ struct StyleTrack {
 impl StyleTrack {
     /// Whether it moves the values `new` does, to the same end.
     fn same_end(&self, new: &StyleTrack) -> bool {
-        // `restyle` leaves the filters out once they are at their end.
+        // `restyle` leaves filters and shadows out when they do not
+        // interpolate or are already at their end.
+        const LIST_PROPS: u8 = TransitionProps::FILTER | TransitionProps::SHADOW;
         let props = TransitionProps(self.props.0 | new.props.0);
         let (a, b) = (&*self.to, &*new.to);
-        (self.props.0 | TransitionProps::FILTER) == (new.props.0 | TransitionProps::FILTER)
+        (self.props.0 | LIST_PROPS) == (new.props.0 | LIST_PROPS)
             && (a.opacity == b.opacity || !props.has(TransitionProps::OPACITY))
             && !values_differ(a, b, props)
             && (!has_effects(a, b) || same_effects(a, b, props))
@@ -1745,6 +1751,28 @@ fn box_shadows(s: &ViewStyle) -> &[BoxShadow] {
     s.effects.as_deref().map_or(&[], |e| &e.box_shadows)
 }
 
+/// Whether two box shadow lists differ in a way [`mix_box_shadows`] can
+/// interpolate: matching `inset` flags at shared indices, and at least one
+/// paired layer that differs (missing layers padded with [`none_like`]).
+#[inline(always)]
+fn box_shadows_change(a: &ViewStyle, b: &ViewStyle) -> bool {
+    a.effects.as_ref().map(Arc::as_ptr) != b.effects.as_ref().map(Arc::as_ptr)
+        && shadow_lists_change(a, b)
+}
+
+fn shadow_lists_change(a: &ViewStyle, b: &ViewStyle) -> bool {
+    let (sa, sb) = (box_shadows(a), box_shadows(b));
+    if sa == sb || sa.iter().zip(sb).any(|(x, y)| x.inset != y.inset) {
+        return false;
+    }
+    let n = sa.len().max(sb.len());
+    (0..n).any(|i| match (sa.get(i), sb.get(i)) {
+        (Some(x), Some(y)) => x != y,
+        (Some(x), None) | (None, Some(x)) => *x != none_like(x),
+        (None, None) => unreachable!("i < the longer length"),
+    })
+}
+
 fn filters(s: &ViewStyle) -> &[Filter] {
     s.effects.as_deref().map_or(&[], |e| &e.filters)
 }
@@ -1872,7 +1900,7 @@ fn has_effects(a: &ViewStyle, b: &ViewStyle) -> bool {
 /// [`differs`] for the effects, out of line: few views have any.
 #[inline(never)]
 fn effects_differ(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
-    (props.has(TransitionProps::SHADOW) && box_shadows(a) != box_shadows(b))
+    (props.has(TransitionProps::SHADOW) && box_shadows_change(a, b))
         || (props.has(TransitionProps::FILTER) && filters_change(a, b))
         // To or from `none`, or another kind of shape, it changes at once,
         // as in CSS.
@@ -3224,6 +3252,158 @@ mod tests {
         assert_eq!(out[0].color, Color::rgba(0, 0, 0, 50));
         let inset = BoxShadow { inset: true, ..s };
         assert!(mix_box_shadows(&[inset], &[s], &mut Mix::at(0.5)).is_none());
+    }
+
+    fn shadow_style(shadows: Vec<BoxShadow>, properties: u8) -> Box<ViewStyle> {
+        let mut style = transitioning(properties);
+        style.effects = crate::effects::shared(Effects {
+            box_shadows: shadows,
+            ..Default::default()
+        });
+        Box::new(style)
+    }
+
+    #[test]
+    fn box_shadow_transition_skips_mismatched_inset_and_noop_padding() {
+        let outer = BoxShadow {
+            offset_x: Points(0.0),
+            offset_y: Points(4.0),
+            blur: Points(12.0),
+            spread: Points(0.0),
+            color: Color::rgba(0, 0, 0, 120),
+            inset: false,
+        };
+        let inset = BoxShadow {
+            inset: true,
+            ..outer
+        };
+        let zero_outer = none_like(&outer);
+        let zero_inset = none_like(&inset);
+
+        for (name, from_shadows, to_shadows) in [
+            ("outer -> inset", vec![outer], vec![inset]),
+            ("inset -> outer", vec![inset], vec![outer]),
+            (
+                "[outer, outer] -> [outer, inset]",
+                vec![outer, outer],
+                vec![outer, inset],
+            ),
+            ("[] -> [zero outer]", vec![], vec![zero_outer]),
+            ("[zero outer] -> []", vec![zero_outer], vec![]),
+            ("[] -> [zero inset]", vec![], vec![zero_inset]),
+            ("[zero inset] -> []", vec![zero_inset], vec![]),
+            (
+                "[outer] -> [outer, zero outer]",
+                vec![outer],
+                vec![outer, zero_outer],
+            ),
+        ] {
+            for props in [TransitionProps::SHADOW, TransitionProps::ALL] {
+                let from = shadow_style(from_shadows.clone(), props);
+                let mut to = shadow_style(to_shadows.clone(), props);
+                assert!(
+                    !differs(&from, &to, TransitionProps(props)),
+                    "{name} (props={props})"
+                );
+                assert!(
+                    restyle(&from, &mut to, false).is_none(),
+                    "{name} (props={props}) must not start a transition"
+                );
+                assert_eq!(box_shadows(&to), to_shadows.as_slice(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn box_shadow_transition_interpolates_compatible_layers() {
+        let outer1 = BoxShadow {
+            offset_x: Points(0.0),
+            offset_y: Points(4.0),
+            blur: Points(10.0),
+            spread: Points(0.0),
+            color: Color::rgba(0, 0, 0, 100),
+            inset: false,
+        };
+        let outer2 = BoxShadow {
+            offset_x: Points(0.0),
+            offset_y: Points(20.0),
+            blur: Points(30.0),
+            spread: Points(0.0),
+            color: Color::rgba(0, 0, 0, 200),
+            inset: false,
+        };
+        let inset1 = BoxShadow {
+            inset: true,
+            ..outer1
+        };
+        let inset2 = BoxShadow {
+            inset: true,
+            ..outer2
+        };
+        let mid_both = |inset| BoxShadow {
+            offset_x: Points(0.0),
+            offset_y: Points(12.0),
+            blur: Points(20.0),
+            spread: Points(0.0),
+            color: Color::rgba(0, 0, 0, 150),
+            inset,
+        };
+        let mid_from_none = |inset| BoxShadow {
+            offset_x: Points(0.0),
+            offset_y: Points(10.0),
+            blur: Points(15.0),
+            spread: Points(0.0),
+            color: Color::rgba(0, 0, 0, 100),
+            inset,
+        };
+
+        for (name, from_shadows, to_shadows, halfway) in [
+            (
+                "outer -> outer",
+                vec![outer1],
+                vec![outer2],
+                vec![mid_both(false)],
+            ),
+            (
+                "inset -> inset",
+                vec![inset1],
+                vec![inset2],
+                vec![mid_both(true)],
+            ),
+            (
+                "[] -> [visible outer]",
+                vec![],
+                vec![outer2],
+                vec![mid_from_none(false)],
+            ),
+            (
+                "[] -> [visible inset]",
+                vec![],
+                vec![inset2],
+                vec![mid_from_none(true)],
+            ),
+            (
+                "[outer1] -> [outer1, outer2]",
+                vec![outer1],
+                vec![outer1, outer2],
+                vec![outer1, mid_from_none(false)],
+            ),
+        ] {
+            let from = shadow_style(from_shadows, TransitionProps::SHADOW);
+            let mut style = shadow_style(to_shadows.clone(), TransitionProps::SHADOW);
+            let mut live = Live::default();
+            let r = restyle(&from, &mut style, false)
+                .unwrap_or_else(|| panic!("{name} should start a transition"));
+            live.restyle(r);
+            let mut frame = Bounds::default();
+            assert!(!live.step(0.0, &mut frame, &mut style).finished, "{name}");
+            let step = live.step(75.0, &mut frame, &mut style);
+            assert!(step.restyled && !step.finished, "{name}");
+            assert_eq!(box_shadows(&style), halfway.as_slice(), "{name} halfway");
+            let end = live.step(150.0, &mut frame, &mut style);
+            assert!(end.finished && live.idle(), "{name} finished");
+            assert_eq!(box_shadows(&style), to_shadows.as_slice(), "{name} end");
+        }
     }
 
     #[test]

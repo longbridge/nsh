@@ -608,6 +608,84 @@ fn a_transition_goes_on_while_another_property_changes() {
 }
 
 #[test]
+fn mismatched_shadow_snaps_without_interrupting_running_opacity_transition() {
+    let write: fn(&mut Style, f32) = |s, v| {
+        for (key, value) in [
+            ("transitionProperty", StyleValue::Str("opacity, box-shadow")),
+            ("opacity", StyleValue::Number(v)),
+            ("boxShadow", StyleValue::Str("0 4px 12px #000000")),
+        ] {
+            s.set(key, value).unwrap();
+        }
+    };
+    for (timing, delay, switch_at) in [
+        ("ease", 0.0, 15),
+        ("ease", 100.0, 5),
+        ("ease", 100.0, 20),
+        (SPRING, 0.0, 15),
+    ] {
+        let run = |switch_to_inset: bool| {
+            let view = Restyled::new(timing, 0.0, write, |s| s.opacity);
+            frames(view, 70, |view, i| {
+                if i == 0 {
+                    let mut new = view.style_at(1.0);
+                    new.transition.as_mut().unwrap().delay = delay;
+                    view.set(new);
+                } else if switch_to_inset && i == switch_at {
+                    let mut new = view.style_at(1.0);
+                    new.transition.as_mut().unwrap().delay = delay;
+                    let effects = Arc::make_mut(new.effects.get_or_insert_with(Default::default));
+                    effects.box_shadows[0].inset = true;
+                    view.set(new);
+                    assert!(box_shadows(&view.style)[0].inset);
+                    assert!(!view.live.idle());
+                } else if switch_to_inset && i > switch_at {
+                    assert!(box_shadows(&view.style)[0].inset);
+                }
+            })
+        };
+        let (_, undisturbed) = run(false);
+        let (view, values) = run(true);
+        same(&values, &undisturbed);
+        assert_eq!(values.last(), Some(&1.0));
+        assert!(box_shadows(&view.style)[0].inset);
+        assert!(view.live.idle());
+    }
+
+    // When both opacity and shadow (`none -> outer`) are actively transitioning,
+    // switching to `inset` snaps the shadow immediately and keeps it snapped on
+    // subsequent frames while opacity finishes smoothly.
+    let write_both: fn(&mut Style, f32) = |s, v| {
+        s.set("transitionProperty", StyleValue::Str("all")).unwrap();
+        s.set("opacity", StyleValue::Number(v)).unwrap();
+        if v > 0.0 {
+            s.set("boxShadow", StyleValue::Str("0 8px 16px #000000"))
+                .unwrap();
+        }
+    };
+    let view = Restyled::new("ease", 0.0, write_both, |s| s.opacity);
+    let (view, values) = frames(view, 80, |view, i| match i {
+        0 => view.aim(1.0),
+        12 => {
+            let mut new = view.style_at(1.0);
+            let effects = Arc::make_mut(new.effects.get_or_insert_with(Default::default));
+            effects.box_shadows[0].inset = true;
+            view.set(new);
+            assert!(box_shadows(&view.style)[0].inset);
+            assert_eq!(box_shadows(&view.style)[0].offset_y, Points(8.0));
+            assert!(!view.live.idle());
+        }
+        i if i > 12 => {
+            assert!(box_shadows(&view.style)[0].inset);
+            assert_eq!(box_shadows(&view.style)[0].offset_y, Points(8.0));
+        }
+        _ => {}
+    });
+    assert_eq!(values.last(), Some(&1.0));
+    assert!(view.live.idle());
+}
+
+#[test]
 fn colors_on_a_spring_keep_their_speed() {
     let mut text = TextColor::default();
     let to = |to, from| {
