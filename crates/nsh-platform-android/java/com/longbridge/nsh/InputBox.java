@@ -780,7 +780,13 @@ final class InputBox extends FrameLayout implements Node {
         tintHandles(hasSelectionColor ? selectionColor : null);
         boolean first = !configured;
         configured = true;
-        if (first && autoFocus) post(this::focus);
+        if (first && autoFocus) {
+            post(() -> {
+                mounter.autoFocusRuns(this);
+                // What the app did with the focus since `takeKey` stays.
+                if (!tookKey || edit.hasFocus()) focus();
+            });
+        }
         // The keyboard reads the action key when the input connects.
         if (restart && editable && edit.hasFocus()) {
             InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
@@ -2063,6 +2069,20 @@ final class InputBox extends FrameLayout implements Node {
         // Whoever asked (`ref.focus()` or `autoFocus`), this is now
         // the latest request: a newer one or a blur ends the wait.
         if (mounter != null) mounter.inputFocusWaits(this);
+    }
+
+    /** {@link #takeKey} gave it the focus. */
+    private boolean tookKey;
+
+    /**
+     * A key came before this field's {@code autoFocus} ran: it takes the focus now, for the key. Not as soon as it is
+     * made: the software keyboard would connect to it then, and the text that often follows (what was typed last in the
+     * field it replaces) ends that connection, with the keys on their way.
+     */
+    void takeKey() {
+        if (mounter.disabled(this) || !edit.isShown() || !edit.hasWindowFocus()) return;
+        // Not a field with no size, which some versions focus: `focus()` waits until it has one.
+        tookKey = edit.getWidth() > 0 && edit.getHeight() > 0 && edit.requestFocus();
     }
 
     /** {@link #focus()} waiting for the field to be shown in a focused window. */
