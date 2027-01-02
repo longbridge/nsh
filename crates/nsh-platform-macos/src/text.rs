@@ -31,6 +31,7 @@ use nsh_platform_apple::{
         underline_key,
     },
     generations::Generations,
+    long_line::LongLine,
     text_shadow::{glyph_clip, glyph_rise, in_text_space, shadowed_box},
 };
 use objc2::{ClassType, msg_send, rc::Retained};
@@ -59,6 +60,7 @@ use objc2_core_text::{
 use objc2_quartz_core::CAShapeLayer;
 
 mod ascii;
+mod blur;
 mod raster;
 
 #[cfg(test)]
@@ -465,7 +467,9 @@ pub(super) struct CorePrepared {
     /// Held while the framesetter works: the engine may measure a text at
     /// a new width while the main thread lays it out at the old one
     /// ([`CoreTextLayout`]), and a framesetter is not documented safe for
-    /// that. Uncontended but for that text, for the time of one layout.
+    /// that. Uncontended but for that text, for the time of one layout. A
+    /// long line goes on using its typesetter ([`LongLine`]), under this as
+    /// well for as long as the text is kept.
     /// It keeps the frame the last measure typeset, which laying the text
     /// out in the box it measured takes instead of typesetting it again,
     /// along with any cached truncation growth.
@@ -595,6 +599,8 @@ pub(crate) struct LaidLine {
     pub(crate) break_len: CFIndex,
     /// End of the source a truncated line can display, including its suffix.
     hit_end: CFIndex,
+    /// Answers for `line` where its carets are when it is long.
+    long: Option<LongLine<Typesetting>>,
 }
 
 /// A text's final layout, made when first read: drawing it, or anything
@@ -607,8 +613,9 @@ pub(crate) struct CoreTextLayout {
     /// What typesets the lines, until they are made: the framesetter,
     /// string and measuring frame it shares with the core's [`Prepared`].
     /// Taken then, so that a layout the core and views keep holds only its
-    /// lines: the core releases its [`Prepared`] once a text is laid out,
-    /// which frees the typesetting only once this lets it go too.
+    /// lines (and what typeset a single long one): the core releases its
+    /// [`Prepared`] once a text is laid out, which frees the typesetting only
+    /// once this lets it go too.
     source: std::sync::Mutex<Option<Prepared>>,
     line_height: CGFloat,
     size: Size<Points>,
@@ -2295,7 +2302,12 @@ impl TextEngine for CoreTextEngine {
         {
             return size.width;
         }
-        Points(prepared.as_core().advance_width() as f32)
+        let prepared = prepared.as_core();
+        let _typesetting = prepared
+            .typesetting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Points(prepared.advance_width() as f32)
     }
 
     fn first_baseline(&self, prepared: &Prepared, width: Points) -> Option<Points> {
@@ -2638,6 +2650,13 @@ fn lay_out(prepared: &CorePrepared, size: Size<Points>) -> LaidLines {
                     range,
                     break_len: break_len(attributed, range),
                     hit_end: range.location + range.length,
+                    long: LongLine::new(
+                        attributed,
+                        || prepared.typesetter(),
+                        &prepared.typesetting,
+                        range,
+                        prepared.writing_direction,
+                    ),
                 }
             })
             .collect::<Vec<_>>()
@@ -2687,6 +2706,7 @@ fn lay_out(prepared: &CorePrepared, size: Size<Points>) -> LaidLines {
             }
             placed_by = Some((line_metrics(&last.line), moved));
             last.line = truncated;
+            last.long = None;
             last.hit_end = prepared.length;
             last.break_len = 0;
         }
@@ -3316,6 +3336,7 @@ pub(crate) fn draw(
         layer
     };
     let content = drawn.content;
+    let base = Some(base);
     paint_in(cx, &drawn.text, text, content, selected, color, base, plain);
 }
 
@@ -3674,12 +3695,17 @@ fn paint(
     color: Option<Color>,
     base: CGAffineTransform,
 ) {
-    let all = CGSize::new(CGFloat::INFINITY, CGFloat::INFINITY);
+    let (base, all) = (
+        Some(base),
+        CGSize::new(CGFloat::INFINITY, CGFloat::INFINITY),
+    );
     paint_in(cx, attributed, text, content, selected, color, base, all);
 }
 
 /// [`paint`], in a layer that is `plain` large without the text's shadow:
-/// only the shadow shows past it.
+/// only the shadow shows past it. Without `base`, the glyphs alone: what is
+/// under them (the span backgrounds and the shadow) goes there later
+/// ([`raster`]).
 #[allow(clippy::too_many_arguments)]
 fn paint_in(
     cx: &CGContext,
@@ -3688,20 +3714,20 @@ fn paint_in(
     content: nsh_core::Bounds<nsh_core::Points>,
     selected: Option<(u32, u32)>,
     color: Option<Color>,
-    base: CGAffineTransform,
+    base: Option<CGAffineTransform>,
     plain: CGSize,
 ) {
     let c = Some(cx);
     CGContext::save_g_state(c);
     let clip = attributed
         .shadow
-        .and_then(|_| glyph_clip(content, &text.lines, |l| (&l.line, l.origin), plain));
+        .and_then(|_| clip_of(content, text, plain));
     if let Some(clip) = clip {
         CGContext::save_g_state(c);
         CGContext::clip_to_rect(c, clip);
     }
-    if attributed.has_backgrounds() {
-        draw_backgrounds(cx, attributed, text, content);
+    if base.is_some() && attributed.has_backgrounds() {
+        draw_backgrounds(cx, attributed, text, content, false);
     }
     if let Some(range) = selected {
         CGContext::set_fill_color_with_color(c, Some(&cg_color(selection_tint(attributed))));
@@ -3734,7 +3760,8 @@ fn paint_in(
         (content.origin.y.0 + content.size.height.0) as CGFloat,
     );
     CGContext::scale_ctm(c, 1.0, -1.0);
-    if let Some(shadow) = attributed.shadow {
+    let shadow = attributed.shadow.zip(base);
+    if let Some((shadow, base)) = shadow {
         // `base` scales and flips, never turns.
         CGContext::set_shadow_with_color(
             c,
@@ -3751,7 +3778,7 @@ fn paint_in(
     // color where it drew, so its antialiasing stays; the layer casts the
     // shadow. So does one around clipped glyphs, which the clip inside it
     // leaves whole.
-    let layered = color.is_some() || clip.is_some();
+    let layered = color.is_some() || (clip.is_some() && shadow.is_some());
     if layered {
         // SAFETY: no auxiliary info.
         unsafe { CGContext::begin_transparency_layer(c, None) };
@@ -3783,22 +3810,39 @@ fn paint_in(
     CGContext::restore_g_state(c);
 }
 
+/// Where the glyphs of a text with a shadow may show in a layer that is
+/// `plain` large without it ([`glyph_clip`]).
+fn clip_of(
+    content: nsh_core::Bounds<nsh_core::Points>,
+    text: &CoreTextLayout,
+    plain: CGSize,
+) -> Option<CGRect> {
+    glyph_clip(content, &text.lines, |l| (&l.line, l.origin), plain)
+}
+
 /// Fills the span backgrounds of `layout` (view coordinates, y down),
 /// behind the selection and the glyphs: per line, its runs (CoreText
 /// splits them where a background starts or ends) joined by
 /// [`nsh_core::BackgroundBox::join`], as tall as their fonts.
+/// Lines shorter than their font overlap, the later one on top: painted under
+/// what is there, they go `last_first`.
 fn draw_backgrounds(
     cx: &CGContext,
     text: &AttributedText,
     layout: &CoreTextLayout,
     content: nsh_core::Bounds<nsh_core::Points>,
+    last_first: bool,
 ) {
     let c = Some(cx);
     let bottom = (content.origin.y.0 + content.size.height.0) as CGFloat;
     // The color the context fills with, once a box has set it. It holds from
     // line to line: nothing else in here sets one, or restores the context.
     let mut filled = None;
-    let lines = layout.lines.iter().map(|line| (&*line.line, line.origin));
+    let count = layout.lines.len();
+    let lines = (0..count).map(|i| {
+        let line = &layout.lines[if last_first { count - 1 - i } else { i }];
+        (&*line.line, line.origin)
+    });
     background_boxes(text, lines, |y, b| {
         let rect = CGRect::new(
             CGPoint::new(
@@ -3824,6 +3868,7 @@ fn draw_backgrounds(
 /// [`CoreTextLayout::lines`] are reported in).
 struct LineBox<'a> {
     line: &'a CTLine,
+    long: Option<&'a LongLine<Typesetting>>,
     /// Its characters.
     start: CFIndex,
     end: CFIndex,
@@ -3848,6 +3893,7 @@ impl<'a> LineBox<'a> {
         let end = l.hit_end.max(start);
         LineBox {
             line: &l.line,
+            long: l.long.as_ref(),
             start,
             end,
             content_end: end.saturating_sub(l.break_len).max(start),
@@ -3884,21 +3930,26 @@ impl<'a> LineBox<'a> {
 
     /// The x of the caret before character `index`.
     fn x_of(&self, index: CFIndex) -> CGFloat {
-        // SAFETY: a valid line; no secondary offset wanted.
-        self.x
-            + unsafe {
-                self.line
-                    .offset_for_string_index(index, std::ptr::null_mut())
-            }
+        self.x + self.carets(index).0
+    }
+
+    /// The x of the primary and of the secondary caret at `index`, from the
+    /// line's origin.
+    fn carets(&self, index: CFIndex) -> (CGFloat, CGFloat) {
+        if let Some(carets) = self.long.and_then(|l| l.carets(self.line, index)) {
+            return carets;
+        }
+        let mut secondary = CGFloat::NAN;
+        // SAFETY: a valid line and out pointer.
+        let primary = unsafe { self.line.offset_for_string_index(index, &mut secondary) };
+        (primary, secondary)
     }
 
     /// The x of the caret at `index`: where the characters before it end
     /// (`upstream`) or the ones after it start, which differ where
     /// bidirectional text meets.
     fn caret_x(&self, index: CFIndex, upstream: bool) -> CGFloat {
-        let mut secondary = CGFloat::NAN;
-        // SAFETY: a valid line and out pointer.
-        let primary = unsafe { self.line.offset_for_string_index(index, &mut secondary) };
+        let (primary, secondary) = self.carets(index);
         // CoreText may leave the secondary offset alone where there is none.
         self.x
             + if upstream && secondary.is_finite() {
@@ -3910,11 +3961,12 @@ impl<'a> LineBox<'a> {
 
     /// The caret index nearest to `x`.
     fn caret_at(&self, x: CGFloat) -> CFIndex {
+        let x = x - self.x;
+        let index = self.long.and_then(|l| l.index_at(self.line, x));
         // SAFETY: a valid line.
-        let index = unsafe {
-            self.line
-                .string_index_for_position(CGPoint::new(x - self.x, 0.0))
-        };
+        let index = index.unwrap_or_else(|| unsafe {
+            self.line.string_index_for_position(CGPoint::new(x, 0.0))
+        });
         index.clamp(self.start, self.end)
     }
 

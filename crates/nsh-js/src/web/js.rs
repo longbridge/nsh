@@ -8,7 +8,7 @@
 
 use std::{
     borrow::Cow,
-    ffi::{CStr, CString, c_int, c_void},
+    ffi::{CStr, CString, c_char, c_int, c_void},
     mem::MaybeUninit,
     ptr::{self, NonNull},
 };
@@ -266,13 +266,36 @@ pub(crate) fn string(cx: Ctx, s: &str) -> R<V> {
 /// which QuickJS hands out as 3-byte WTF-8 sequences, become one U+FFFD
 /// each.
 pub(crate) fn to_string(cx: Ctx, v: Raw) -> R<String> {
-    // SAFETY: a live value; the C string is freed below.
+    let mut len = 0;
+    // SAFETY: a live value; the C string is the reader's.
+    unsafe { take_c_string(cx, qjs::JS_ToCStringLen(cx, &mut len, v), len) }
+}
+
+/// The name of property key `atom`, read as [`to_string`] reads a value: all
+/// of it (a NUL does not end it), always UTF-8.
+/// [`rquickjs::Atom::to_string`], and so `String` keys of
+/// [`rquickjs::Object::props`], promise neither.
+pub(crate) fn atom_to_string(cx: Ctx, atom: qjs::JSAtom) -> R<String> {
+    let mut len = 0;
+    // SAFETY: a live atom; the C string is the reader's.
     unsafe {
-        let mut len = 0usize;
-        let p = qjs::JS_ToCStringLen(cx, &mut len, v);
-        if p.is_null() {
-            return Err(Throw);
-        }
+        let text = qjs::JS_AtomToCStringLen(cx, &mut len, atom);
+        take_c_string(cx, text, len as usize)
+    }
+}
+
+/// The text of a C string QuickJS made, which is freed; null is a throw.
+///
+/// # Safety
+///
+/// `p` is null or an owned C string of `cx`, `len` bytes long.
+#[inline]
+unsafe fn take_c_string(cx: Ctx, p: *const c_char, len: usize) -> R<String> {
+    if p.is_null() {
+        return Err(Throw);
+    }
+    // SAFETY: as the caller promises.
+    unsafe {
         let bytes = std::slice::from_raw_parts(p.cast::<u8>(), len);
         let s = match std::str::from_utf8(bytes) {
             Ok(s) => s.to_owned(),
@@ -321,24 +344,25 @@ pub(crate) fn to_wtf8(cx: Ctx, v: Raw) -> R<Vec<u8>> {
 }
 
 /// WTF-8 (UTF-8 with encoded surrogates) as UTF-8, a U+FFFD for each
-/// surrogate.
+/// surrogate. Apart from the callers' code, for which it is the rare case.
+#[inline(never)]
 pub(crate) fn from_wtf8(bytes: &[u8]) -> String {
-    let mut out = Vec::with_capacity(bytes.len());
+    // Both take three bytes, so each is replaced where it is.
+    const REPLACEMENT: &[u8; 3] = b"\xEF\xBF\xBD";
+    let mut out = bytes.to_vec();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0xED
-            && i + 2 < bytes.len()
-            && (0xA0..=0xBF).contains(&bytes[i + 1])
-            && (0x80..=0xBF).contains(&bytes[i + 2])
+    while i + 2 < out.len() {
+        if out[i] == 0xED
+            && (0xA0..=0xBF).contains(&out[i + 1])
+            && (0x80..=0xBF).contains(&out[i + 2])
         {
-            out.extend_from_slice("\u{FFFD}".as_bytes());
+            out[i..i + 3].copy_from_slice(REPLACEMENT);
             i += 3;
         } else {
-            out.push(bytes[i]);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// `ToString(v)` unless `v` is undefined (then `None`).

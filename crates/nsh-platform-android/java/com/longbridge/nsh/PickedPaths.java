@@ -58,4 +58,20 @@ final class PickedPaths {
             if (!complete && !file.delete()) file.deleteOnExit();
         }
     }
+
+    /**
+     * Copies {@code in} into a new {@code file} inside a new folder {@code parent}.
+     * The caller owns the stream. Never leaves a partial copy or an empty folder on failure.
+     */
+    static void copyIntoFolder(InputStream in, File parent, File file) throws IOException {
+        if (in == null) throw new IOException("no stream for picked file");
+        if (!parent.mkdir()) throw new IOException("cannot create the dropped file's folder");
+        boolean complete = false;
+        try {
+            copy(in, file);
+            complete = true;
+        } finally {
+            if (!complete && !parent.delete()) parent.deleteOnExit();
+        }
+    }
 }

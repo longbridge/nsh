@@ -74,6 +74,7 @@ mod selectable_view;
 mod session;
 mod shader;
 mod shell;
+mod startup;
 mod surface;
 #[cfg(feature = "dev")]
 mod synth;

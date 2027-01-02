@@ -932,6 +932,11 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         #[cfg(feature = "dev")]
         AppSource::DevServer(_) => None,
     };
+    if !options.headless
+        && let Some(app) = &app
+    {
+        crate::startup::begin(app.app_id(), options.data_dir.as_deref());
+    }
     // A development host's window waits for its app, which brings the
     // window's options ([`crate::dev`]).
     let held = app.is_none();
@@ -977,6 +982,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     let view = match AppView::make(None, options.clone(), composed, hidden_host) {
         Ok(view) => view,
         Err(err) => {
+            crate::startup::end();
             fatal_error(&format!("Cannot open a window: {err}"));
             return std::process::ExitCode::FAILURE;
         }
@@ -1036,6 +1042,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         view.show();
     }
     let code = crate::window::run_loop();
+    crate::startup::end();
     view.stop();
     drop(view);
     // SAFETY: pairs the `OleInitialize` above; nothing on this thread uses

@@ -14,13 +14,19 @@
 //! is ready once the GPU finished the work submitted with it, and shows
 //! from the next [`Surfaces::collect`]; the one it replaces goes back to
 //! the pool. With all of them busy the frame is skipped, as a read-back one
-//! is when both buffers are on their way.
+//! is when both buffers are on their way. The window server may keep the
+//! frames replaced (macOS, the screen locked and a picture of the window
+//! taken): after [`HELD`] the oldest is rendered into all the same, or the
+//! view would stay as it is.
 //!
 //! [`ShaderView::show_on_surfaces`]: crate::shader::ShaderView::show_on_surfaces
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
@@ -41,6 +47,11 @@ pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// renders every display frame with three found none free one tick in three
 /// and ran at 40 fps on a 60 Hz display.
 const SLOTS: usize = 4;
+
+/// How long a view waits for the window server to let one of its surfaces
+/// go: well past the two frames it keeps on a display at work, so the one
+/// reused is no longer on screen.
+const HELD: Duration = Duration::from_millis(250);
 
 /// `'BGRA'`: 8 bits a channel, premultiplied, blue first in memory.
 const BGRA: i32 = 0x4247_5241;
@@ -73,6 +84,11 @@ pub(crate) struct Surfaces {
     slots: Vec<Slot>,
     /// The slot whose frame shows.
     shown: Option<usize>,
+    /// Since when the window server has held every surface a frame could go
+    /// into.
+    held_since: Option<Instant>,
+    /// Frames show before the GPU finished them ([`Self::present`]).
+    presents: bool,
 }
 
 // SAFETY: IOSurfaces are kernel objects any thread may use (Core Video and
@@ -94,23 +110,50 @@ impl Surfaces {
             height,
             slots: Vec::with_capacity(SLOTS),
             shown: None,
+            held_since: None,
+            presents: false,
         }
     }
 
     /// A free surface to render into, one the window server let go, made
-    /// on `device` while there are fewer than [`SLOTS`]; `Ok(None)` when
-    /// all are busy.
+    /// on `device` while there are fewer than [`SLOTS`], or the oldest it
+    /// has held for [`HELD`]; `Ok(None)` when all are busy.
     pub(crate) fn free(&mut self, device: &wgpu::Device) -> Result<Option<usize>, Unavailable> {
         let free = self
             .slots
             .iter()
             .position(|s| s.state.load(Ordering::Acquire) == state::IDLE && !s.surface.is_in_use());
-        if free.is_some() || self.slots.len() == SLOTS {
+        if free.is_some() {
+            self.held_since = None;
             return Ok(free);
+        }
+        if self.slots.len() == SLOTS {
+            return Ok(self.long_held(Instant::now()));
         }
         self.slots
             .push(slot(device, self.width, self.height).ok_or(Unavailable)?);
         Ok(Some(self.slots.len() - 1))
+    }
+
+    /// The oldest surface only the window server uses, once it has held all
+    /// of them for [`HELD`]. A frame on its way frees one when it shows. None
+    /// where frames show before they are done: the GPU may be what holds
+    /// them, and a view it is behind on must wait.
+    fn long_held(&mut self, now: Instant) -> Option<usize> {
+        if self.presents || self.pending() {
+            self.held_since = None;
+            return None;
+        }
+        let since = *self.held_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < HELD {
+            return None;
+        }
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state.load(Ordering::Acquire) == state::IDLE)
+            .min_by_key(|(_, s)| s.serial)
+            .map(|(i, _)| i)
     }
 
     /// The view of slot `i`'s texture.
@@ -121,6 +164,7 @@ impl Surfaces {
     /// The frame `serial` goes into slot `i`, rendering from now on; ready
     /// once the GPU did the work submitted with it ([`Submitted`]).
     pub(crate) fn submitting(&mut self, i: usize, serial: u64) -> Submitted {
+        self.held_since = None;
         let slot = &mut self.slots[i];
         slot.serial = serial;
         slot.state.store(state::RENDERING, Ordering::Release);
@@ -176,6 +220,7 @@ impl Surfaces {
     /// and older frames done go back to the pool (reused only once the
     /// window server lets them go). Returns its surface.
     pub(crate) fn present(&mut self, i: usize) -> CFRetained<IOSurfaceRef> {
+        self.presents = true;
         let serial = self.slots[i].serial;
         for (j, s) in self.slots.iter().enumerate() {
             if j != i && s.serial <= serial && s.state.load(Ordering::Acquire) == state::DONE {
@@ -433,5 +478,51 @@ mod tests {
         assert!(surfaces.collect());
         assert_eq!(surfaces.shown().unwrap().id(), second_id);
         assert!(!surfaces.pending());
+    }
+
+    /// The window server may keep every frame replaced (seen on a locked Mac
+    /// after a picture of the window): the view must not stop for good.
+    #[test]
+    fn a_surface_the_window_server_keeps_is_reused_in_the_end() {
+        let Some((device, _)) = Renderer::metal_device_for_test() else {
+            eprintln!("no Metal GPU: skipped");
+            return;
+        };
+        let mut surfaces = Surfaces::new(1, 1);
+        // A frame the GPU finished, shown.
+        let show = |surfaces: &mut Surfaces, slot: usize, serial| {
+            drop(surfaces.submitting(slot, serial));
+            surfaces.slots[slot]
+                .state
+                .store(state::DONE, Ordering::Release);
+            assert!(surfaces.collect());
+        };
+        for serial in 1..=SLOTS as u64 {
+            let slot = surfaces.free(&device).unwrap().unwrap();
+            show(&mut surfaces, slot, serial);
+            // In use, as the window server has it.
+            surfaces.slots[slot].surface.increment_use_count();
+        }
+        assert_eq!(surfaces.free(&device).unwrap(), None);
+        let now = surfaces.held_since.expect("waits");
+        assert_eq!(surfaces.long_held(now + HELD / 2), None);
+        // Asked twice for a frame (its format, then its destination).
+        let later = now + HELD * 2;
+        let oldest = surfaces.long_held(later).unwrap();
+        assert_eq!(surfaces.slots[oldest].serial, 1);
+        assert_eq!(surfaces.long_held(later), Some(oldest));
+        // The next one waits again, and not while a frame is on its way.
+        drop(surfaces.submitting(oldest, 5));
+        assert_eq!(surfaces.long_held(later), None);
+        show(&mut surfaces, oldest, 6);
+        assert_eq!(surfaces.long_held(later), None);
+        assert!(surfaces.long_held(later + HELD).is_some());
+        // Nor where frames show before the GPU finished them.
+        surfaces.presents = true;
+        assert_eq!(surfaces.long_held(later + HELD * 2), None);
+        // One let go is taken at once.
+        let free = surfaces.slots.iter().position(|s| s.serial == 3).unwrap();
+        surfaces.slots[free].surface.decrement_use_count();
+        assert_eq!(surfaces.free(&device).unwrap(), Some(free));
     }
 }
