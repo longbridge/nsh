@@ -259,7 +259,9 @@ are `focusable(false)`, and so are its columns' resize handles in a terminal, wh
 (or previous) row as a spreadsheet's (`Nav::tab`, which `loopSelection` does not wrap); past the last cell, before the
 first, and with only rows or columns selectable they are not bound (`Dt::tab_edges`) and move the focus out,
 WAI-ARIA's grid. Escape clears the selection, then gives the keyboard back and blurs the hit layer, so
-`focus-within:` styles follow; Enter /
+`focus-within:` styles follow; outside a terminal, an unused Escape also passes on so an
+outer binding or enclosing dialog can handle it. All of the table's keyboard bindings use
+`for_focus` so a covering dialog suppresses them. Enter /
 Return activates the selection's row (`onRowActivate`), or sorts a selected sortable column as its sort button does
 (Space too), bound like a list's (`for_focus`) and not while a
 text input edits or a control inside the table has the focus; a terminal binds them the same (`docs/dev/tui.md`
