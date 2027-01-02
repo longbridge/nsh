@@ -785,6 +785,13 @@ impl Ed {
     pub(crate) fn follow_completion(&self) {
         let ed = self.clone();
         effect(move || {
+            if !ed.props.completion.get() {
+                untracked(|| {
+                    ed.hide_completions();
+                    ed.hide_inline_completion();
+                });
+                return;
+            }
             if !ed.completion.open.get() {
                 return;
             }
@@ -1281,8 +1288,7 @@ impl Ed {
         items: Vec<EditorCompletionItem>,
         incomplete: bool,
     ) {
-        // Ignore in-flight completion answers once the editor is read-only.
-        if self.read_only() {
+        if !self.completion_on() || self.read_only() {
             self.hide_completions();
             return;
         }
@@ -1447,6 +1453,9 @@ impl Ed {
     /// Accepts hit `index` (the selected one with `None`): its text
     /// replaces its range, as one undo step.
     fn accept_completion(&self, index: Option<usize>) {
+        if !self.completion_on() {
+            return;
+        }
         // Never start a snippet, move selections, or emit CompletionAccept on a
         // read-only editor even if an accept arrives before the prop effect runs.
         if self.read_only() {
@@ -1933,7 +1942,7 @@ impl Ed {
     /// The pause ended: asks, unless the caret or the text moved on or the
     /// list shows.
     fn request_inline_completion(&self) {
-        if self.read_only() {
+        if !self.completion_on() || self.read_only() {
             self.hide_inline_completion();
             return;
         }
@@ -1970,8 +1979,7 @@ impl Ed {
     /// The app's answer to inline request `id`: its text shows at the
     /// caret, unless stale.
     pub(crate) fn present_inline_completion(&self, id: u32, text: String) {
-        // Ignore in-flight inline answers once the editor is read-only.
-        if self.read_only() {
+        if !self.completion_on() || self.read_only() {
             self.hide_inline_completion();
             return;
         }
@@ -2013,6 +2021,9 @@ impl Ed {
 
     /// Mod+Right inserts one word, Tab the whole remaining suggestion.
     fn accept_inline_completion(&self, word: bool) {
+        if !self.completion_on() {
+            return;
+        }
         if self.read_only() {
             self.hide_inline_completion();
             self.end_snippet();

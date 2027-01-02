@@ -296,7 +296,7 @@ events! {
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
     MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
     TextInput = "onTextInput": "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly (payload: `text`). Text inputs report edits as `onChangeText` instead. Raised only while the view holds the focus; nothing while it composes.",
-    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops, Android and the Web).",
+    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops, iOS, Android and the Web).",
     MouseDown = "onMouseDown": "A mouse button went down over the view or a view inside it (payload: [`EventPayload::Mouse`], its `button` naming the one pressed, with where and the modifiers), before the `onPressDown` or `onContextMenu` of the same press. The view hears that button's [`EventKind::MouseUp`] wherever it is released.",
 }
 
@@ -1566,9 +1566,10 @@ pub enum EventPayload {
     Text {
         /// The whole text.
         text: String,
-        /// Number of edits the input has reported so far. A value set by JS
-        /// based on an older edit is stale and must not overwrite newer
-        /// typing.
+        /// Number of edits the input has reported so far, in the low 24 bits;
+        /// the rest are those of the last value it took
+        /// ([`crate::MountItem::InputValue`]). A value set by JS based on an
+        /// older edit is stale and must not overwrite newer typing.
         count: u32,
     },
     /// Touches (`onTouch`).
@@ -4456,7 +4457,8 @@ pub enum Prop {
     SheetScrollHandoff(bool),
     /// Internal (components): the view is `nsh-base`'s `ContextMenu`
     /// trigger. The web gives it the context menu of a link inside it,
-    /// which a plain view's `onContextMenu` leaves to the browser.
+    /// which a plain view's `onContextMenu` leaves to the browser. iOS opens
+    /// no menu of the link around it, a linked image of `TextView`.
     #[doc(hidden)]
     ContextMenuTrigger(bool),
     /// Internal (components): scales a fitted canvas's natural size by

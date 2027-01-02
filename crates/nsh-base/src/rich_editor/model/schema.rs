@@ -1172,7 +1172,12 @@ impl NodeType {
 
     /// Whether `content` is valid content for it, its marks included.
     pub fn valid_content(&self, content: &Fragment) -> bool {
-        self.valid_sequence(content) && content.iter().all(|c| self.allows_marks(c.marks()))
+        self.valid_sequence(content) && self.allows_marks_of(content.nodes())
+    }
+
+    /// Whether the marks of all of `nodes` are allowed in its content.
+    pub(super) fn allows_marks_of(&self, nodes: &[Node]) -> bool {
+        self.data().mark_set.is_none() || nodes.iter().all(|node| self.allows_marks(node.marks()))
     }
 
     /// Whether the sequence of `content`'s child types matches its content
