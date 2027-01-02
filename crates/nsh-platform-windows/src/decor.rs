@@ -823,7 +823,11 @@ pub(crate) fn draw_background_interior(cx: &mut DrawCx<'_>, state: &ViewState) {
     let bg = if clip_text {
         Color::TRANSPARENT
     } else {
-        solid_backdrop_fill(state).unwrap_or_else(|| state.background())
+        // Only a view with a backdrop filter can have a replacement fill.
+        effects
+            .filter(|e| !e.backdrop_filters.is_empty())
+            .and_then(|_| solid_backdrop_fill(state))
+            .unwrap_or_else(|| state.background())
     };
     let gradients = match effects {
         Some(e) if !clip_text => &e.background_images[..],
