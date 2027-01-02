@@ -2543,6 +2543,142 @@ fn a_pressed_task_box_reports_its_place_in_the_document_and_the_state_asked_for(
         .unwrap();
 }
 
+/// A reply with a task in a disclosure, which the app ticks in its Markdown
+/// when its box is pressed; buttons that end the reply and write `open`.
+#[component]
+fn DisclosureWithTask() -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    let done = signal(false);
+    let streaming = signal(true);
+    let open = signal(false);
+    view()
+        .flex_col()
+        .child(text("End").on_press(move || streaming.set(false)))
+        .child(text("Write open").on_press(move || open.set(true)))
+        .child(text(move || {
+            format!(
+                "done {}, streaming {}, open {}",
+                done.get(),
+                streaming.get(),
+                open.get()
+            )
+        }))
+        .child(
+            text_view()
+                .options(move || MarkdownOptions {
+                    streaming: streaming.get(),
+                    ..Default::default()
+                })
+                .markdown(move || {
+                    let open = if open.get() { " open" } else { "" };
+                    let mark = if done.get() { "x" } else { " " };
+                    Some(SharedString::from(format!(
+                        "<details{open}>\n<summary>More</summary>\n\n- [{mark}] hidden\n\n</details>"
+                    )))
+                })
+                .on_task_press(move |e: &TextViewTaskPressEvent| done.set(e.checked)),
+        )
+}
+
+#[test]
+fn a_disclosure_stays_as_the_reader_left_it_when_its_block_is_made_again() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DisclosureWithTask,
+    >()))
+    .unwrap();
+    app.wait_for("More").unwrap();
+    assert!(!app.shows("hidden"));
+    app.press("More").unwrap();
+    app.wait_for("hidden").unwrap();
+    // A task ticked in it changes its block, the reply's end its options.
+    app.press("label:hidden").unwrap();
+    app.wait_for("done true, streaming true, open false")
+        .unwrap();
+    assert!(app.shows("hidden"), "closed by its task");
+    app.press("End").unwrap();
+    app.wait_for("done true, streaming false, open false")
+        .unwrap();
+    assert!(app.shows("hidden"), "closed by the reply's end");
+    // Closed by the reader, it opens when the document says so.
+    app.press("More").unwrap();
+    assert!(!app.shows("hidden"));
+    app.press("Write open").unwrap();
+    app.wait_for("hidden").unwrap();
+}
+
+/// A reply streamed into a disclosure inside one with the same summary.
+#[component]
+fn StreamedDisclosures() -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    let words = signal(1usize);
+    view()
+        .flex_col()
+        .child(text("Token").on_press(move || words.set(words.get_untracked() + 1)))
+        .child(text(move || format!("{} words", words.get())))
+        .child(
+            text_view()
+                .options(|| MarkdownOptions {
+                    streaming: true,
+                    ..Default::default()
+                })
+                .markdown(move || {
+                    Some(SharedString::from(format!(
+                        "<details>\n<summary>Step</summary>\n\nouter\n\n<details>\n\
+                         <summary>Step</summary>\n\ninner{}\n\n</details>\n\n</details>",
+                        " word".repeat(words.get())
+                    )))
+                }),
+        )
+}
+
+#[test]
+fn a_disclosure_stays_open_as_a_reply_streams_into_it() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        StreamedDisclosures,
+    >()))
+    .unwrap();
+    app.wait_for("1 words").unwrap();
+    app.press("Step").unwrap();
+    app.wait_for("outer").unwrap();
+    assert!(!app.shows("inner word"), "opened with the one it is in");
+    app.press("Token").unwrap();
+    app.wait_for("2 words").unwrap();
+    assert!(app.shows("outer"), "closed by a token");
+    assert!(!app.shows("inner word word"));
+}
+
+/// One document, then another with a disclosure in the same place.
+#[component]
+fn DisclosureOfAnotherDocument() -> impl IntoElement {
+    let second = signal(false);
+    view()
+        .flex_col()
+        .child(text("Next").on_press(move || second.set(true)))
+        .child(text_view().markdown(move || {
+            let (summary, body) = match second.get() {
+                false => ("Question 1", "answer 1"),
+                true => ("Question 2", "answer 2"),
+            };
+            Some(SharedString::from(format!(
+                "<details>\n<summary>{summary}</summary>\n\n{body}\n\n</details>"
+            )))
+        }))
+}
+
+#[test]
+fn a_disclosure_of_another_document_starts_as_that_has_it() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DisclosureOfAnotherDocument,
+    >()))
+    .unwrap();
+    app.wait_for("Question 1").unwrap();
+    app.press("Question 1").unwrap();
+    app.wait_for("answer 1").unwrap();
+    app.press("Next").unwrap();
+    app.wait_for("Question 2").unwrap();
+    assert!(!app.shows("answer 2"), "opened by the one before it");
+}
+
 /// A numbered list with a bulleted one nested in its second item.
 #[component]
 fn NestedLists() -> impl IntoElement {
