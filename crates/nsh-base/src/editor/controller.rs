@@ -145,10 +145,14 @@ pub(crate) struct Ed {
     /// scrolls sideways to it once it has, which may draw it further on,
     /// unless the user or the app scrolls first.
     unplaced: Rc<Cell<Option<(usize, u64)>>>,
-    /// How wide the rows' box has to be for the primary caret's row as the
-    /// platform draws it ([`State::drawn_width`]), and the buffer's version
-    /// then.
-    pub(crate) drawn_width: Signal<(u64, Points)>,
+    /// [`State::drawn_width`] is not what the rows' box was made for: the
+    /// platform laid out the primary caret's row, or the caret went to
+    /// another one.
+    drawn_rev: Signal<u64>,
+    /// The [`State::drawn_width`] the box was made for.
+    drawn_width: Rc<Cell<Option<Points>>>,
+    /// How wide the box was made.
+    made_width: Rc<Cell<Points>>,
     /// The selections changed.
     pub(crate) sel_rev: Signal<u64>,
     /// Diagnostics, decorations or search matches changed.
@@ -284,7 +288,9 @@ impl Ed {
             placed_rev: signal(0),
             placing: Rc::default(),
             unplaced: Rc::default(),
-            drawn_width: signal((0, px(0.0))),
+            drawn_rev: signal(0),
+            drawn_width: Rc::default(),
+            made_width: Rc::default(),
             sel_rev: signal(0),
             marks_rev: signal(0),
             current_match_rev: signal(0),
@@ -1554,6 +1560,7 @@ impl Ed {
         }
         self.bump_selection();
         self.report_selections();
+        self.widen_to_placed();
         // Past the viewport's edge the view scrolls on its own, rather than
         // jumping to the caret.
         self.follow_drag_edge(page);
@@ -1970,15 +1977,46 @@ impl Ed {
         // Where lines wrap, nothing scrolls sideways, and before the first
         // layout nothing scrolls at all.
         let scrolls = !self.props.soft_wrap.get_untracked() && self.laid_out();
-        let (point, height, again) = {
+        let (point, height, again, short) = {
             let st = self.st.borrow();
             let (point, height, row) = st.caret_place(offset);
             let again = scrolls && offset == st.primary_head() && !st.is_placed(row);
-            (point, height, again.then(|| (offset, st.buffer.version())))
+            let short = st.is_short(row, self.text_width.get_untracked());
+            (
+                point,
+                height,
+                again.then(|| (offset, st.buffer.version())),
+                short,
+            )
         };
         self.unplaced.set(again);
+        // Finding where the platform draws the end of a long row costs as much
+        // as moving the caret there: only one near the box's edge needs it.
+        let edge = self.made_width.get() - self.st.borrow().line_height() * 2.0;
+        if scrolls && (short || point.x > edge) {
+            self.widen_to_placed();
+        }
         self.scroll_into_view(point, height);
         (point, height)
+    }
+
+    /// How wide the rows' box is where lines do not wrap: as the widths of the
+    /// rows add up, or as the primary caret's row is drawn if that is wider;
+    /// and the [`State::drawn_width`] that is for.
+    fn rows_width(&self) -> (Points, Option<Points>) {
+        let st = self.st.borrow();
+        let width = st.content_size().width;
+        let drawn = st.drawn_width(self.text_width.get_untracked());
+        (drawn.map_or(width, |drawn| drawn.max(width)), drawn)
+    }
+
+    /// [`Self::rows_width`], for the box.
+    pub(crate) fn make_rows_width(&self) -> Points {
+        self.drawn_rev.get();
+        let (width, drawn) = self.rows_width();
+        self.drawn_width.set(drawn);
+        self.made_width.set(width);
+        width
     }
 
     /// Makes the rows' box as wide as the primary caret's row is drawn.
@@ -1986,15 +2024,9 @@ impl Ed {
         if self.props.soft_wrap.get_untracked() {
             return;
         }
-        let drawn = {
-            let st = self.st.borrow();
-            st.drawn_width(self.text_width.get_untracked())
-                .map(|width| (st.buffer.version(), width))
-        };
-        if let Some(drawn) = drawn
-            && self.drawn_width.get_untracked() != drawn
-        {
-            self.drawn_width.set(drawn);
+        let room = self.text_width.get_untracked();
+        if self.st.borrow().drawn_width(room) != self.drawn_width.get() {
+            self.drawn_rev.update(|r| *r += 1);
         }
     }
 
@@ -2520,11 +2552,13 @@ impl Ed {
             }
         }
         if speed.x.0 != 0.0 {
-            let width = self.st.borrow().content_size().width;
+            let (width, _) = self.rows_width();
             let max = (self.rows_left.get_untracked() + width - self.text_width.get_untracked())
                 .max(px(0.0));
             let from = self.scroll_x.get_untracked();
-            let to = (from + speed.x).min(max).max(px(0.0));
+            // The view can be further right, at a row drawn past its measured
+            // width.
+            let to = (from + speed.x).min(max.max(from)).max(px(0.0));
             if to != from {
                 self.scroll_x.set(to);
                 self.hscroll.scroll_to(Point::new(to, px(0.0)), false);

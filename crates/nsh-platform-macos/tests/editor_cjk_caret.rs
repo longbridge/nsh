@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use nsh_base::{
     EditorPosition,
-    editor::{Editor, EditorApi, EditorSelection, editor},
+    editor::{Editor, EditorApi, EditorEvent, EditorSelection, editor},
 };
 use nsh_core::{
     Affinity, AttributedText, FontFamily, MountItem, Points, ResolvedTextStyle, Size, TextEngine,
@@ -355,13 +355,15 @@ fn typing_past_the_edge_keeps_the_caret_in_view() {
 fn ScrolledAway() -> impl IntoElement {
     let ed = component_ref::<Editor>();
     let row = "我们使用NSH写App调用API返回JSON并解析".repeat(5);
-    let lines: Vec<String> = (0..260)
+    let lines: Vec<String> = (0..1260)
         .map(|i| match i {
             15 | 200 => row.clone(),
             _ => format!("第{i}行"),
         })
         .collect();
     let at = signal(String::new());
+    let size = signal(13.0f32);
+    let content = signal(0.0f32);
     let button = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
         view()
             .test_id(id)
@@ -377,11 +379,18 @@ fn ScrolledAway() -> impl IntoElement {
                     .component_ref(&ed)
                     .default_value(lines.join("\n"))
                     .soft_wrap(false)
-                    .font_size(px(13.0))
+                    .font_size(move || px(size.get()))
+                    .on_scroll(move |e: &EditorEvent| {
+                        if let EditorEvent::Scroll(_, of, _) = e {
+                            content.set(of.width.0);
+                        }
+                    })
                     .size_full(),
             ),
         )
         .child(text(move || at.get()))
+        .child(text(move || format!("wide {}", content.get())))
+        .child(button("smaller", Box::new(move |_| size.set(3.0))))
         .child(button(
             "select",
             Box::new(move |api| api.set_selections(caret(200))),
@@ -430,6 +439,16 @@ fn open_scrolled_away() -> Headless {
     app
 }
 
+/// How wide what the editor of [`ScrolledAway`] scrolls over is.
+fn wide(app: &Headless) -> f32 {
+    let screen = app.screen();
+    let wide = screen
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("wide "));
+    wide.unwrap().parse().unwrap()
+}
+
 /// Where the editor of [`ScrolledAway`] is scrolled to.
 fn scrolled_to(app: &mut Headless) -> (f32, f32) {
     app.press("id:read").unwrap();
@@ -465,6 +484,58 @@ fn a_caret_row_laid_out_later_does_not_take_a_scroll_back() {
     app.press("id:select").unwrap();
     assert_eq!(x, scrolled_to(&mut app).0);
     assert!(x > 0.0);
+}
+
+#[test]
+fn a_drag_to_the_right_never_scrolls_left() {
+    let mut app = open_scrolled_away();
+    app.press("id:select").unwrap();
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("cmd+right").unwrap();
+    let (end, _) = scrolled_to(&mut app);
+    app.drag_and_hold("id:editor", point(px(500.0), px(0.0)), Default::default())
+        .unwrap();
+    for _ in 0..5 {
+        app.wait(std::time::Duration::from_millis(100)).unwrap();
+        // The widths of the row add up to less than where it is now.
+        assert!(scrolled_to(&mut app).0 >= end);
+    }
+}
+
+#[test]
+fn a_caret_row_scrolled_out_of_view_moves_nothing_sideways() {
+    let mut app = open_scrolled_away();
+    app.press("id:select").unwrap();
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("cmd+right").unwrap();
+    let (x, y) = scrolled_to(&mut app);
+    let at_row = wide(&app);
+    // So far that other rows are laid out in its views.
+    for _ in 0..3 {
+        app.wheel("id:editor", point(px(0.0), px(5000.0))).unwrap();
+    }
+    assert_eq!(scrolled_to(&mut app), (x, y + 15000.0));
+    assert_eq!(wide(&app), at_row);
+}
+
+#[test]
+fn the_box_of_the_rows_is_as_wide_as_the_caret_s_row() {
+    let mut app = open_scrolled_away();
+    let at_first = wide(&app);
+    app.press("id:select").unwrap();
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("cmd+right").unwrap();
+    let at_row = wide(&app);
+    assert!(at_row > at_first);
+    // The caret on a row that is laid out already.
+    app.press_key("up").unwrap();
+    assert!(wide(&app) < at_row);
+    app.press_key("down").unwrap();
+    app.press_key("cmd+right").unwrap();
+    assert_eq!(wide(&app), at_row);
+    // No edit: the row fits now.
+    app.press("id:smaller").unwrap();
+    assert_eq!(wide(&app), 400.0);
 }
 
 #[test]

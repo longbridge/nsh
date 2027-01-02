@@ -98,7 +98,7 @@ impl Typesetter {
     fn asked(self: &Arc<Self>) {
         ASKED_LAST.with_borrow_mut(|asked| {
             let this = Arc::as_ptr(self);
-            if asked.back().is_some_and(|last| last.as_ptr() == this) {
+            if asked.back().is_some_and(|last| last.as_ptr() == this) || self.get().is_none() {
                 return;
             }
             asked.retain(|one| one.as_ptr() != this);
@@ -295,6 +295,7 @@ impl<T> LongLine<T> {
         // Asked so often, the line itself is cheaper: it answers quickly from
         // its second time on.
         if state.pieces * PIECE >= self.end {
+            self.typesetter.let_go();
             return None;
         }
         let found = self.find(&mut state.last, line, of, index).and_then(|new| {

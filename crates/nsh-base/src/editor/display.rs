@@ -227,6 +227,9 @@ pub(crate) struct DisplayMap {
     /// The last answer of [`Self::places`] and the rows it is of, until the
     /// rows change.
     places: RefCell<Option<Places>>,
+    /// The row [`Self::drawn_end`] answered for last and what it said, until
+    /// the rows change.
+    drawn_end: Cell<Option<(usize, Points)>>,
     /// A line's text while it is wrapped, reused.
     scratch: String,
     /// A setting changed since the last rebuild: an edit lays everything
@@ -271,6 +274,7 @@ impl DisplayMap {
             long_row: RefCell::default(),
             placed: RefCell::default(),
             places: RefCell::default(),
+            drawn_end: Cell::default(),
             scratch: String::new(),
             dirty: false,
             cells: false,
@@ -282,6 +286,7 @@ impl DisplayMap {
     pub(crate) fn set_cells(&mut self, cells: bool) {
         self.cells = cells;
         *self.places.get_mut() = None;
+        self.drawn_end.set(None);
     }
 
     /// Whether presses land on whole Cells (a terminal's text).
@@ -1587,6 +1592,9 @@ impl DisplayMap {
     /// The platform laid out the text of display row `row`, in the view's
     /// slot `slot`.
     pub(crate) fn place_row(&self, slot: usize, row: usize, geometry: TextGeometry) {
+        if self.drawn_end.get().is_some_and(|(of, _)| of == row) {
+            self.drawn_end.set(None);
+        }
         let mut placed = self.placed.borrow_mut();
         placed.retain(|p| p.slot != slot);
         placed.push(PlacedRow {
@@ -1601,6 +1609,7 @@ impl DisplayMap {
     /// its row's text again.
     fn recheck_placed(&mut self) {
         *self.places.get_mut() = None;
+        self.drawn_end.set(None);
         for placed in self.placed.get_mut() {
             placed.text.take();
         }
@@ -1691,6 +1700,22 @@ impl DisplayMap {
     /// ([`Self::place_row`]).
     pub(crate) fn is_placed(&self, buffer: &Buffer, index: usize) -> bool {
         self.placed(buffer.rope(), index, |_, _| Some(())).is_some()
+    }
+
+    /// Where the platform draws the end of row `index`. Kept for the last row
+    /// that has one, also when it goes out of view, until the rows change.
+    pub(crate) fn drawn_end(&self, buffer: &Buffer, index: usize) -> Option<Points> {
+        if let Some((of, end)) = self.drawn_end.get()
+            && of == index
+        {
+            return Some(end);
+        }
+        if !self.is_placed(buffer, index) {
+            return None;
+        }
+        let end = self.x_in(buffer, index, self.drawn(buffer, index).end);
+        self.drawn_end.set(Some((index, end)));
+        Some(end)
     }
 
     /// The measured width of row `index` with its indent; `None` when it is

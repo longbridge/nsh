@@ -884,15 +884,8 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
                 return None;
             }
             let rows = ed.visible_rows();
-            let st = ed.st.borrow();
-            st.display.measure_rows(rows);
-            let (version, drawn) = ed.drawn_width.get();
-            let width = st.content_size().width;
-            Some(if version == st.buffer.version() && drawn > width {
-                drawn
-            } else {
-                width
-            })
+            ed.st.borrow().display.measure_rows(rows);
+            Some(ed.make_rows_width())
         }
     };
     let height = {

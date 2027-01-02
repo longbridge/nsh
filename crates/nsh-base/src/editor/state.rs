@@ -1181,15 +1181,20 @@ impl State {
     /// draws it, where that is not within `room`: its text can end past its
     /// measured width.
     pub(crate) fn drawn_width(&self, room: Points) -> Option<Points> {
-        let before = self.buffer.snapshot();
-        let layout = self.display.layout(&before);
-        let (row, _) = layout.locate(self.primary_head());
-        // The platform draws a row at most this much wider.
-        if self.display.measured_width(row)? * 1.25 < room.0 || !self.is_placed(row) {
+        let row = self.display.row_of(&self.buffer, self.primary_head());
+        if self.is_short(row, room) {
             return None;
         }
-        let (_, end) = layout.locate(self.display.drawn(&self.buffer, row).end);
+        let end = self.display.drawn_end(&self.buffer, row)?;
         Some(end + self.display.space_width() * 2.0)
+    }
+
+    /// Whether display row `row` is within `room` however the platform draws
+    /// it, which is at most a quarter wider than measured; also when it is not
+    /// measured.
+    pub(crate) fn is_short(&self, row: usize, room: Points) -> bool {
+        let width = self.display.measured_width(row);
+        width.is_none_or(|width| width * 1.25 < room.0)
     }
 
     /// Whether carets on display row `row` are where the platform draws its
