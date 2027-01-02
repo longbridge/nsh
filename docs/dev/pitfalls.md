@@ -1527,8 +1527,9 @@ Things that were found the hard way. Read the section of the area you change bef
   not with `shot`, which renders a fresh frame; `GSK_DEBUG=full-redraw` tells a damage bug from a drawing one.
 - **GSK's cairo renderer paints text outside its node's bounds**: a text node is bounded by the unhinted ink, cairo
   draws the glyphs hinted with the baseline on the pixel grid, a pixel or so beyond. A view with text (or a text field)
-  adds a clear node `TEXT_OVERHANG` around its bounds that changes with each `NshView::changed`, so its damage covers
-  that (`ViewState::draw_overhang`).
+  adds a node `TEXT_OVERHANG` around its bounds that changes with each `NshView::changed`, so its damage covers
+  that (`ViewState::draw_overhang`). It is an empty tile (`gsk::RepeatNode`), which GSK skips; a clear color it fills
+  with a shader on every frame.
 - **GSK cuts hinted glyphs whose metrics are not hinted**: its GPU renderers keep of a glyph what its extents hold, and
   cairo reports the unhinted ones with `HintMetrics::Off`, GTK's automatic font rendering included. FreeType's hinter
   moves the strokes of CFF fonts (Noto Sans CJK) out of them, so characters lose their top or bottom row. Fonts that

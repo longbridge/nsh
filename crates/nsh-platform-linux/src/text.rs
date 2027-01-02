@@ -2993,10 +2993,10 @@ pub(crate) struct DrawnText {
     pub(crate) content: Bounds<Points>,
     /// The engine's layout of it.
     pub(crate) layout: TextLayout,
-    /// The render node, built on first draw ([`kept`]).
-    node: OnceCell<gsk::RenderNode>,
-    /// The `node` with room ([`with_room`]), built when first drawn into an
-    /// image: under an animated color, or clipped to continuous corners.
+    /// The render node, built on first draw ([`nothing`] if it draws nothing).
+    node: Cell<Option<gsk::RenderNode>>,
+    /// The `node` with room ([`with_room`]), built when an animated color first draws it
+    /// into an image.
     roomy: OnceCell<gsk::RenderNode>,
     /// Where a `node` with a shadow paints ([`draw_shadowed`]).
     shadowed: OnceCell<Box<Shadowed>>,
@@ -3021,6 +3021,9 @@ struct Placed {
     overflow: (f32, f32),
     /// The lines at the top and the bottom edge of the frame ([`edge_lines`]).
     edges: [EdgeLine; 2],
+    /// Not of the frame, but here it takes no room: whether the text's `node` has an
+    /// animated color ([`recolored`]) and not its own.
+    in_motion: bool,
 }
 
 impl Default for Placed {
@@ -3029,6 +3032,7 @@ impl Default for Placed {
             height: f32::NAN,
             overflow: (0.0, 0.0),
             edges: [EdgeLine::Free; 2],
+            in_motion: false,
         }
     }
 }
@@ -3046,9 +3050,17 @@ impl DrawnText {
             height,
             overflow: layout_vertical_overflow(&self.text, layout, top, height),
             edges: edge_lines(&self.text, layout, top, height),
+            in_motion: placed.in_motion,
         };
         self.placed.set(placed);
         placed
+    }
+
+    fn set_in_motion(&self, in_motion: bool) {
+        self.placed.set(Placed {
+            in_motion,
+            ..self.placed.get()
+        });
     }
 }
 
@@ -3082,7 +3094,7 @@ pub(crate) fn set(
         text: text.clone(),
         content,
         layout: layout.clone(),
-        node: OnceCell::new(),
+        node: Cell::new(None),
         roomy: OnceCell::new(),
         shadowed: OnceCell::new(),
         mask: OnceCell::new(),
@@ -3326,13 +3338,20 @@ fn kept(
     cell: &OnceCell<gsk::RenderNode>,
     build: impl FnOnce() -> Option<gsk::RenderNode>,
 ) -> Option<&gsk::RenderNode> {
-    thread_local! {
-        static NOTHING: gsk::RenderNode = gsk::ContainerNode::new(&[]).upcast();
-    }
-    let node = cell.get_or_init(|| build().unwrap_or_else(|| NOTHING.with(Clone::clone)));
-    NOTHING
-        .with(|n| n.as_ptr() != node.as_ptr())
-        .then_some(node)
+    let node = cell.get_or_init(|| build().unwrap_or_else(nothing));
+    (!is_nothing(node)).then_some(node)
+}
+
+thread_local! {
+    static NOTHING: gsk::RenderNode = gsk::ContainerNode::new(&[]).upcast();
+}
+
+fn nothing() -> gsk::RenderNode {
+    NOTHING.with(Clone::clone)
+}
+
+fn is_nothing(node: &gsk::RenderNode) -> bool {
+    NOTHING.with(|n| n.as_ptr() == node.as_ptr())
 }
 
 /// Paints the view's background (`paint`) inside its text's glyphs only,
@@ -3406,16 +3425,54 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edge
             );
         }
     }
-    let node = kept(&drawn.node, || {
-        let layout = drawn.layout.downcast::<LinuxLayout>()?;
+    let color = animated_color(state);
+    let moving = drawn.placed.get().in_motion;
+    // An animation keeps only the node it drew last, and goes on from that.
+    let last = drawn.node.take().filter(|_| !moving || color.is_some());
+    let mut node = last.unwrap_or_else(|| {
+        drawn.set_in_motion(false);
         let room = drawn.text.shadow.is_some();
-        build(&drawn.text, layout, drawn.content, room)
+        let layout = drawn.layout.downcast::<LinuxLayout>();
+        layout
+            .and_then(|layout| build(&drawn.text, layout, drawn.content, room))
+            .unwrap_or_else(nothing)
     });
-    let Some(node) = node else { return };
-    match cut {
-        Some(cut) => draw_shadowed(snapshot, state, drawn, node, cut),
-        None => append(snapshot, state, node, Some(&drawn.roomy)),
+    if is_nothing(&node) {
+        drawn.node.set(Some(node));
+        return;
     }
+    let recolors = color.and_then(|color| {
+        let alpha = one_alpha(&drawn.text)?;
+        let mut color = crate::decor::rgba(color);
+        color.set_alpha(color.alpha() * alpha);
+        recolored(&node, &color)
+    });
+    if let Some(recolored) = recolors {
+        drawn.set_in_motion(true);
+        node = recolored;
+        append_still(snapshot, state, &node);
+    } else {
+        match cut {
+            Some(cut) => draw_shadowed(snapshot, state, drawn, &node, cut),
+            None => append(snapshot, state, &node, Some(&drawn.roomy)),
+        }
+    }
+    drawn.node.set(Some(node));
+}
+
+/// The color an animation (`AnimationProp::Color`) or a transition gives the text.
+fn animated_color(state: &ViewState) -> Option<nsh_core::Color> {
+    (state.anim.color).or_else(|| state.live.as_ref()?.text_color())
+}
+
+/// The alpha of the text's colors, if it is the same for all.
+fn one_alpha(text: &AttributedText) -> Option<f32> {
+    let mut all = text
+        .spans
+        .iter()
+        .map(|s| crate::decor::rgba(s.style.color).alpha());
+    let first = all.next().unwrap_or(1.0);
+    (first > 0.0 && all.all(|alpha| alpha == first)).then_some(first)
 }
 
 /// The left, top, right and bottom edges of a rectangle (points).
@@ -3505,6 +3562,61 @@ fn with_room(node: &gsk::RenderNode) -> gsk::RenderNode {
     gsk::ContainerNode::new(&[room_around(&node.bounds(), HINTED_INK), node.clone()]).upcast()
 }
 
+/// The glyphs of `node`, one of [`build`], in another color; `None` if it draws
+/// anything else, as color emoji, decorations or a shadow, or is a long text, whose
+/// glyphs take longer to measure again than one image to draw. GSK draws these from its
+/// cache as those of any text, where a color matrix needs an image on every frame.
+fn recolored(node: &gsk::RenderNode, color: &gtk::gdk::RGBA) -> Option<gsk::RenderNode> {
+    const MOST_RUNS: u32 = 32;
+    if let Some(run) = node.downcast_ref::<gsk::TextNode>() {
+        return match run {
+            run if run.has_color_glyphs() => None,
+            run if run.color() == *color => Some(node.clone()),
+            run => recolored_run(run, color),
+        };
+    }
+    let all = node.downcast_ref::<gsk::ContainerNode>()?;
+    if all.n_children() > MOST_RUNS {
+        return None;
+    }
+    let mut same = true;
+    for i in 0..all.n_children() {
+        let run = all.child(i).downcast::<gsk::TextNode>().ok()?;
+        if run.has_color_glyphs() {
+            return None;
+        }
+        same &= run.color() == *color;
+    }
+    if same {
+        return Some(node.clone());
+    }
+    let nodes: Option<Vec<_>> = (0..all.n_children())
+        .map(|i| recolored_run(all.child(i).downcast_ref()?, color))
+        .collect();
+    Some(gsk::ContainerNode::new(&nodes?).upcast())
+}
+
+fn recolored_run(text: &gsk::TextNode, color: &gtk::gdk::RGBA) -> Option<gsk::RenderNode> {
+    use gtk::glib::translate::{ToGlibPtr, from_glib_full};
+    let node: *const gsk::ffi::GskTextNode = text.to_glib_none().0;
+    // SAFETY: the glyphs and the font are those of a live node, which GSK reads and
+    // copies into the new one.
+    unsafe {
+        let mut count = 0;
+        let glyphs = gsk::ffi::gsk_text_node_get_glyphs(node as *mut _, &mut count);
+        let mut string = pango::ffi::PangoGlyphString {
+            num_glyphs: i32::try_from(count).ok()?,
+            glyphs: glyphs as *mut _,
+            log_clusters: std::ptr::null_mut(),
+            space: 0,
+        };
+        let font = gsk::ffi::gsk_text_node_get_font(node as *mut _);
+        let offset = gsk::ffi::gsk_text_node_get_offset(node as *mut _);
+        let node = gsk::ffi::gsk_text_node_new(font, &mut string, color.to_glib_none().0, offset);
+        (!node.is_null()).then(|| from_glib_full(node as *mut gsk::ffi::GskRenderNode))
+    }
+}
+
 /// The clear node for a text of these bounds. Texts of a height at the same place
 /// in their views, as the labels of a list, share one.
 fn room_around(bounds: &graphene::Rect, room: f32) -> gsk::RenderNode {
@@ -3534,8 +3646,8 @@ fn roomy_edges(bounds: &graphene::Rect, room: f32) -> Edges {
     [x, (y0 - room).floor(), x, (y1 + room).ceil()]
 }
 
-/// Appends the text's node in the color it has now. `roomy` keeps the node
-/// with room; `None` for one that a cut changes, whose shadow has it.
+/// Appends the text's node in the color it has now. `roomy` keeps the node with room
+/// that an animated color needs; `None` for a node that a cut changes.
 fn append(
     snapshot: &gtk::Snapshot,
     state: &ViewState,
@@ -3545,11 +3657,7 @@ fn append(
     // An animated color (`AnimationProp::Color`) or a transition of the
     // text's color recolors the cached glyphs, keeping their coverage,
     // rather than building them again on every frame.
-    match state
-        .anim
-        .color
-        .or_else(|| state.live.as_ref()?.text_color())
-    {
+    match animated_color(state) {
         Some(c) => {
             let c = crate::decor::rgba(c);
             let matrix = graphene::Matrix::from_float([
@@ -3573,15 +3681,27 @@ fn append(
             let offset = graphene::Vec4::new(c.red(), c.green(), c.blue(), 0.0);
             // A node of its own rather than `push_color_matrix`, which takes a
             // container apart and makes another on every frame.
-            let node = roomy.map_or(node, |roomy| roomy.get_or_init(|| with_room(node)));
+            let own;
+            let node = match roomy {
+                Some(roomy) => roomy.get_or_init(|| with_room(node)),
+                None => {
+                    own = with_room(node);
+                    &own
+                }
+            };
             snapshot.append_node(gsk::ColorMatrixNode::new(node, &matrix, &offset));
         }
-        // Masked with a path, whole or at the corners.
-        None if state.clips() && state.style.continuous_corners => {
-            snapshot.append_node(roomy.map_or(node, |roomy| roomy.get_or_init(|| with_room(node))));
-        }
-        None => snapshot.append_node(node),
+        None => append_still(snapshot, state, node),
     }
+}
+
+/// [`append`] for a node that has its color.
+fn append_still(snapshot: &gtk::Snapshot, state: &ViewState, node: &gsk::RenderNode) {
+    // Masked with a path, whole or at the corners: with room, as [`with_room`].
+    if state.clips() && state.style.continuous_corners {
+        snapshot.append_node(room_around(&node.bounds(), HINTED_INK));
+    }
+    snapshot.append_node(node);
 }
 
 /// The render node of a laid out text: glyph runs split where the color
@@ -3754,17 +3874,15 @@ fn build(
     // The pieces of one span side by side (its text in several fonts) make
     // one line, whose dashes run on across them.
     if !pieces.is_empty() {
-        let snapshot = gtk::Snapshot::new();
         nsh_core::decoration_strokes(
             &pieces,
             |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
             |run, left, right| {
                 for piece in run {
-                    decorate(&snapshot, piece, (left.0, (right - left).0));
+                    decorate(&mut nodes, piece, (left.0, (right - left).0));
                 }
             },
         );
-        nodes.extend(snapshot.to_node());
     }
     if let Some(ink) = ink {
         nodes.push(room_around(&ink, IMAGE_ROOM));
@@ -3957,7 +4075,7 @@ fn glyph_band(font: &pango::Font, glyph: u32, band: &nsh_core::SkipInk) -> Optio
     })
 }
 
-/// Draws the underline / strikethrough of `piece`, part of a line `extent`
+/// Adds the nodes of the underline / strikethrough of `piece`, part of a line `extent`
 /// (left edge and width) its dashes are laid out over.
 ///
 /// Thicknesses, gaps and offsets are whole device pixels (at least one):
@@ -3968,7 +4086,7 @@ fn glyph_band(font: &pango::Font, glyph: u32, band: &nsh_core::SkipInk) -> Optio
 /// ink of the glyphs drawn over it crosses it, as CoreText and browsers
 /// draw one (`text-decoration-skip-ink: auto`): the descenders of
 /// `g j p q y` stand in a gap instead of running through the line.
-fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32, f32)) {
+fn decorate(nodes: &mut Vec<gsk::RenderNode>, piece: &DecorationPiece<'_>, extent: (f32, f32)) {
     let &DecorationPiece {
         style,
         font,
@@ -3985,7 +4103,10 @@ fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32,
     let px = device_pixel();
     let pixels = |v: f32| (v / px).round().max(1.0) * px;
     let color = crate::decor::rgba(style.decoration_color.unwrap_or(style.color));
-    let line = |top: f32, thickness: f32, ink: Option<&UnderInk<'_>>| {
+    let bar = |x: f32, y: f32, width: f32, height: f32| {
+        gsk::ColorNode::new(&color, &graphene::Rect::new(x, y, width, height)).upcast()
+    };
+    let mut line = |top: f32, thickness: f32, ink: Option<&UnderInk<'_>>| {
         let thickness = pixels(style.decoration_thickness.map_or(thickness, |t| t.0));
         // The line's top below the baseline before rounding: the same on
         // every line, so each glyph's ink is measured once.
@@ -3998,7 +4119,7 @@ fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32,
                     .map(|ink| ink.gaps(below, thickness))
                     .unwrap_or_default();
                 for (l, r) in nsh_core::SkipInk::pieces(x, x + width, &mut gaps) {
-                    snapshot.append_color(&color, &graphene::Rect::new(l, top, r - l, thickness));
+                    nodes.push(bar(l, top, r - l, thickness));
                 }
             }
             DecorationStyle::Double => {
@@ -4006,7 +4127,7 @@ fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32,
                 // centered where the single line goes: below it, the
                 // second line of small text would fall out of its box.
                 for y in [top - thickness, top + thickness] {
-                    snapshot.append_color(&color, &graphene::Rect::new(x, y, width, thickness));
+                    nodes.push(bar(x, y, width, thickness));
                 }
             }
             DecorationStyle::Dashed => {
@@ -4019,8 +4140,7 @@ fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32,
                 for (start, end) in dashes.within(Points(x - left), Points(x + width - left)) {
                     let (start, end) = (edge(left + start.0), edge(left + end.0));
                     if end > start {
-                        let dash = graphene::Rect::new(start, top, end - start, thickness);
-                        snapshot.append_color(&color, &dash);
+                        nodes.push(bar(start, top, end - start, thickness));
                     }
                 }
             }
@@ -4053,7 +4173,9 @@ fn decorate(snapshot: &gtk::Snapshot, piece: &DecorationPiece<'_>, extent: (f32,
                     };
                     stroke.set_dash(&dash);
                 }
+                let snapshot = gtk::Snapshot::new();
                 snapshot.append_stroke(&path.to_path(), &stroke, &color);
+                nodes.extend(snapshot.to_node());
             }
         }
     };
@@ -5995,6 +6117,56 @@ mod tests {
                 at(0.0, 100.0 + y as f32);
             }
             assert_ne!(at(0.4, 3.2).as_ptr(), room.as_ptr());
+        });
+    }
+
+    /// An animated color draws the glyphs themselves, and leaves one node behind.
+    #[test]
+    fn an_animated_color_needs_no_image() {
+        use gtk::prelude::*;
+        crate::gtk_test::run(|| {
+            let engine = PangoTextEngine::new("Noto Sans CJK SC".into());
+            let style = ResolvedTextStyle {
+                font_size: Points(14.0),
+                line_height: Points(20.0),
+                color: Color(0x000000ff),
+                ..ResolvedTextStyle::default()
+            };
+            let underlined = {
+                let mut style = style;
+                style.decoration.underline = true;
+                style
+            };
+            let kind = |view: &NshView, color: Option<u32>| {
+                view.state_mut().anim.color = color.map(Color);
+                let snapshot = gtk::Snapshot::new();
+                draw(&snapshot, &view.state(), None);
+                let node = snapshot.to_node().expect("a node");
+                let color = node.downcast_ref::<gsk::TextNode>().map(|n| n.color());
+                (node.type_().name(), color)
+            };
+            for (style, matrix) in [(style, false), (underlined, true)] {
+                let t = text(&[("签盒", style)]);
+                let prepared = engine.prepare(&t);
+                let measured = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, measured);
+                let view = NshView::new(1, nsh_core::ViewKind::Text);
+                set(
+                    &view,
+                    &Arc::new(t),
+                    &layout,
+                    Bounds::new(Default::default(), measured),
+                );
+                let still = kind(&view, None);
+                for color in [0xff0000ff, 0x00ff0080, 0x00000000, 0x0000ffff] {
+                    let (name, drawn) = kind(&view, Some(color));
+                    assert_eq!(name == "GskColorMatrixNode", matrix, "{name}");
+                    if !matrix {
+                        assert_eq!(drawn, Some(crate::decor::rgba(Color(color))));
+                    }
+                }
+                assert_eq!(kind(&view, None), still, "the text's own color is back");
+            }
         });
     }
 
