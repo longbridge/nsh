@@ -4,10 +4,10 @@
 //! The library holds the nshm and its own copy of `nsh-core`, whatever
 //! release that is, so nothing of Rust crosses between it and the app: each
 //! gives the other a table of C functions ([`Library`], [`App`]). A call
-//! reads its arguments and makes its result in the app's JS engine, by asking
-//! the app ([`LibraryHost`]): each conversion does what it does in an app
-//! built from source, and nothing is copied between the two that is not
-//! copied there. A later release of nsh reads the libraries of the earlier
+//! reads its arguments and makes its result in the app's JS engine, with the
+//! functions the app lends it ([`Values`]): each conversion does what it does
+//! in an app built from source, and nothing is copied between the two that is
+//! not copied there. A later release of nsh reads the libraries of the earlier
 //! ones: a change to the tables or the encoding takes a new [`ABI`], and the
 //! old ones stay readable.
 //!
@@ -98,8 +98,8 @@ impl Buffer {
 
 /// What a poll or a task's `give` answers, and a call that gives no value:
 /// [`VALUE`] with one of the host's (a poll: with none, as the task keeps it
-/// until `give`), [`ERROR`]
-/// with a buffer, [`TASK`] with a task, [`PENDING`] with none of them.
+/// until `give`), [`ERROR`] and [`FIELDS`] with a buffer, [`TASK`] with a
+/// task, [`PENDING`] with none of them.
 #[repr(C)]
 pub struct Answer {
     kind: u32,
@@ -123,12 +123,29 @@ impl Task {
 
 /// The call's value.
 const VALUE: u32 = 0;
-/// What it throws.
+/// What it throws: the message, and in the value's first word the place of its
+/// class in [`ERRORS`].
 const ERROR: u32 = 1;
 /// A task to poll: its arguments were converted.
 const TASK: u32 = 2;
 /// The task waits: it wakes the [`Waking`] it was polled with.
 const PENDING: u32 = 3;
+/// An [`ERROR`] with fields of its own: encoded, the message, and the name and
+/// the value of each.
+const FIELDS: u32 = 5;
+/// The call threw it in the app's engine ([`Steps::throw`]).
+const THROWN: u32 = 6;
+
+const ERRORS: [ErrorClass; 3] = [ErrorClass::Error, ErrorClass::Type, ErrorClass::Range];
+
+fn place_of_class(class: ErrorClass) -> u32 {
+    ERRORS.iter().position(|c| *c == class).unwrap_or(0) as u32
+}
+
+fn class_at(place: u64) -> ErrorClass {
+    let class = ERRORS.get(place as usize).copied();
+    class.unwrap_or(ErrorClass::Error)
+}
 
 impl Answer {
     const PENDING: Answer = Answer {
@@ -146,10 +163,26 @@ impl Answer {
         }
     }
 
-    fn thrown(thrown: &Thrown) -> Answer {
+    fn thrown(thrown: Thrown) -> Answer {
+        let (kind, class, bytes) = match thrown {
+            Thrown::Error(message) => (ERROR, ErrorClass::Error, message.into_bytes()),
+            Thrown::Type(message) => (ERROR, ErrorClass::Type, message.into_bytes()),
+            Thrown::Range(message) => (ERROR, ErrorClass::Range, message.into_bytes()),
+            Thrown::Fields(error) => {
+                let mut out = Writer::default();
+                out.key(&error.message);
+                out.len(error.fields.len());
+                for (key, value) in &error.fields {
+                    out.key(key);
+                    out.json(value);
+                }
+                (FIELDS, error.class, out.0)
+            }
+        };
         Answer {
-            kind: ERROR,
-            buffer: Buffer::of(encode(&json_of_thrown(thrown))),
+            kind,
+            value: JsRaw([u64::from(place_of_class(class)), 0]),
+            buffer: Buffer::of(bytes),
             ..Answer::PENDING
         }
     }
@@ -167,43 +200,14 @@ pub struct Waking {
     drop: extern "C" fn(*const c_void),
 }
 
-/// What a call asks the app while it runs, of what has no step of its own:
-/// about a value of its host ([`Steps::ask`]), or about the app ([`App::ask`]).
-/// The numbers stay. One the app does not know is an error, which the call
-/// throws: a library that can do without the answer looks at [`App`]'s version
-/// first.
+/// What a library asks the app about itself ([`App::ask`]). The numbers stay.
+/// One the app does not know is an error, which the call throws: a library
+/// that can do without the answer looks at [`App`]'s version first.
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u32)]
 enum Question {
-    /// Given to the [`Taking`] `with` points at, which copies it where it
-    /// belongs: the app lends what it has.
-    Bytes,
-    /// The bytes of any buffer, as [`Question::Bytes`].
-    Buffer,
-    Date,
-    /// The length of an array.
-    Len,
-    /// The names of the fields: an encoded array.
-    Keys,
-    /// As `JSON.stringify` sees it: put in the [`Building`] `with` points at.
-    Json,
-    /// The text errors show for it.
-    Describe,
-    /// Its place in [`CLASSES`], or nothing; of a view also the name.
-    Class,
-    /// Whether it is the value `with`.
-    Same,
-    /// What it yields, owned: the values, as they are in memory.
-    Iterate,
-    /// What its method named by the text returns, owned, called with the
-    /// values `with` points at: a value.
-    Invoke,
-    /// Each makes a value, owned. Of the bits in `with`.
-    NewDate,
-    /// Of the text.
-    NewBytes,
     /// The app's directories as [`AppDirs`] has them, and its log file:
-    /// paths, or nothing. Of the calling thread's engine, and no value's.
+    /// paths, or nothing. Of the calling thread's engine.
     DataDir,
     CacheDir,
     LogFile,
@@ -214,20 +218,7 @@ enum Question {
     ClockUnix,
 }
 
-const QUESTIONS: [Question; 18] = [
-    Question::Bytes,
-    Question::Buffer,
-    Question::Date,
-    Question::Len,
-    Question::Keys,
-    Question::Json,
-    Question::Describe,
-    Question::Class,
-    Question::Same,
-    Question::Iterate,
-    Question::Invoke,
-    Question::NewDate,
-    Question::NewBytes,
+const QUESTIONS: [Question; 5] = [
     Question::DataDir,
     Question::CacheDir,
     Question::LogFile,
@@ -235,7 +226,7 @@ const QUESTIONS: [Question; 18] = [
     Question::ClockUnix,
 ];
 
-/// Takes the bytes of a string (UTF-8) or a buffer, which the app lends for
+/// Takes the bytes of a text (UTF-8) or a buffer, which the app lends for
 /// this call of `take`.
 #[repr(C)]
 struct Taking {
@@ -254,6 +245,59 @@ impl Taking {
         Taking {
             take,
             taken: Vec::new(),
+        }
+    }
+
+    /// Taken of a `str`.
+    fn text(self) -> String {
+        // SAFETY: the caller asked for one.
+        unsafe { String::from_utf8_unchecked(self.taken) }
+    }
+}
+
+/// Takes the names of an object's fields, one by one: the app lends each, and
+/// says how many there are.
+#[repr(C)]
+struct Naming {
+    name: extern "C" fn(naming: *mut Naming, of: usize, ptr: *const u8, len: usize),
+    names: Vec<String>,
+}
+
+impl Naming {
+    fn new() -> Naming {
+        extern "C" fn name(naming: *mut Naming, of: usize, ptr: *const u8, len: usize) {
+            // SAFETY: of the library, which waits for the answer, and a `str`
+            // the app lends.
+            let (names, name) = unsafe { (&mut (*naming).names, text_at(ptr, len)) };
+            if names.capacity() == 0 {
+                names.reserve_exact(of);
+            }
+            names.push(name.to_owned());
+        }
+        Naming {
+            name,
+            names: Vec::new(),
+        }
+    }
+}
+
+/// Takes the values something yields, at once: they are the library's then.
+#[repr(C)]
+struct Yielding {
+    take: extern "C" fn(yielding: *mut Yielding, values: *const JsRaw, len: usize),
+    values: Vec<JsRaw>,
+}
+
+impl Yielding {
+    fn new() -> Yielding {
+        extern "C" fn take(yielding: *mut Yielding, values: *const JsRaw, len: usize) {
+            // SAFETY: of the library, which waits for the answer, and values
+            // the app gives.
+            unsafe { (*yielding).values = std::slice::from_raw_parts(values, len).to_vec() };
+        }
+        Yielding {
+            take,
+            values: Vec::new(),
         }
     }
 }
@@ -277,7 +321,7 @@ fn place_of(kind: JsKind) -> u32 {
     KINDS.iter().position(|k| *k == kind).unwrap_or(other) as u32
 }
 
-/// How [`Question::Class`] says a class, as [`KINDS`]: one a library does not
+/// How [`Steps::class`] says a class, as [`KINDS`]: one a library does not
 /// know is an object to it.
 const CLASSES: [JsClass; 9] = [
     JsClass::Object,
@@ -291,8 +335,18 @@ const CLASSES: [JsClass; 9] = [
     JsClass::ArrayBuffer,
 ];
 
-/// How [`Question::Class`] says a view, whose name the buffer has.
+/// How [`Steps::class`] says a view, whose name it gives.
 const VIEW: u32 = u32::MAX;
+/// How it says that the value is no object.
+const NO_CLASS: u32 = u32::MAX - 1;
+
+/// What a step whose method cannot fail says when it panicked in the app: the
+/// call does too, as "nothing" would be an answer.
+const BROKEN: u32 = u32::MAX - 2;
+
+/// How [`Steps::len`] says that the value is no array, and that it failed.
+const NO_ARRAY: i64 = -1;
+const NO_LEN: i64 = -2;
 
 /// A value as it crosses: what its second word has in the low 32 bits says
 /// what it is, as QuickJS says it, whose values cross as they are
@@ -312,15 +366,17 @@ pub mod tag {
     pub const FAILED: u32 = 6;
     /// The bits of a number.
     pub const FLOAT: u32 = 8;
-    /// A string; one may also be an [`OTHER`].
+    /// A string, and one of parts the engine has not joined yet; either may
+    /// also be an [`OTHER`].
     pub const STRING: u32 = -7_i32 as u32;
+    pub const ROPE: u32 = -6_i32 as u32;
     /// What refers to something, in an engine that does not say to what.
     pub const OTHER: u32 = -1_i32 as u32;
 }
 
 const FAILED: JsRaw = tagged(0, tag::FAILED);
 const UNDEFINED: JsRaw = tagged(0, tag::UNDEFINED);
-/// Where a question or an answer has no value.
+/// Where an answer has no value.
 const NO_VALUE: JsRaw = JsRaw([0; 2]);
 
 #[inline(always)]
@@ -419,27 +475,27 @@ impl Told {
     };
 }
 
-/// A string the app lends until the library takes its next step; with no
-/// address, what its length says: [`NO_TEXT`], [`TAKEN`] or [`NOT_READ`].
+/// Bytes the app lends until the library takes its next step; with no
+/// address, what their length says: [`NO_BYTES`], [`TAKEN`] or [`NOT_READ`].
 #[repr(C)]
-pub struct Text {
+pub struct Lent {
     ptr: *const u8,
     len: usize,
 }
 
-impl Text {
+impl Lent {
     #[inline(always)]
-    const fn none(why: usize) -> Text {
-        Text {
+    const fn none(why: usize) -> Lent {
+        Lent {
             ptr: std::ptr::null(),
             len: why,
         }
     }
 }
 
-/// It is no string.
-const NO_TEXT: usize = 0;
-/// The [`Taking`] got it: the engine has it otherwise than as UTF-8.
+/// The value has none.
+const NO_BYTES: usize = 0;
+/// The [`Taking`] got them: the engine has none of its own to lend.
 const TAKEN: usize = 1;
 /// The step failed.
 const NOT_READ: usize = 2;
@@ -483,6 +539,11 @@ pub struct Values {
     /// The first argument of the others.
     host: *const c_void,
     steps: &'static Steps,
+    /// How many items and fields the call has read, which the host counts too,
+    /// and how many it reads at most. Of an engine that has
+    /// [`Direct::is_array`].
+    read: *const Cell<usize>,
+    most: usize,
 }
 
 /// The steps an engine may have functions of its own for. They never unwind.
@@ -502,6 +563,33 @@ pub struct Direct {
     /// when it fails.
     pub new_array:
         unsafe extern "C" fn(engine: *mut c_void, len: c_int, items: *const JsRaw) -> JsRaw,
+    /// Makes a `Date` of milliseconds since the Unix epoch.
+    pub new_date: unsafe extern "C" fn(engine: *mut c_void, millis: f64) -> JsRaw,
+    /// Makes a `Uint8Array` of a copy of the bytes.
+    pub new_bytes: unsafe extern "C" fn(engine: *mut c_void, bytes: *const u8, len: usize) -> JsRaw,
+    /// The text of a string, until `free_text`: UTF-8 (`cesu8` is false), but
+    /// for lone surrogates, which are three bytes each. No address of an engine
+    /// that has [`Steps::string`] alone.
+    pub text: unsafe extern "C" fn(
+        engine: *mut c_void,
+        len: *mut usize,
+        string: JsRaw,
+        cesu8: bool,
+    ) -> *const u8,
+    /// Gives a text back.
+    pub free_text: unsafe extern "C" fn(engine: *mut c_void, text: *const u8),
+    /// Whether a value is an array, whose `length` is to be read and counted
+    /// ([`Values::read`]). One of an engine that has [`Steps::len`] alone never
+    /// is.
+    pub is_array: unsafe extern "C" fn(value: JsRaw) -> bool,
+    /// The length of an array. Less than 0: it failed.
+    pub length: unsafe extern "C" fn(engine: *mut c_void, array: JsRaw, len: *mut i64) -> c_int,
+    /// Whether a value is a `Date`, which `to_number` reads; as `is_array`, of
+    /// [`Steps::date`].
+    pub is_date: unsafe extern "C" fn(value: JsRaw) -> bool,
+    /// The number of a value. Less than 0: it has none.
+    pub to_number:
+        unsafe extern "C" fn(engine: *mut c_void, number: *mut f64, value: JsRaw) -> c_int,
 }
 
 /// The functions of [`Values`]. A later version only adds to the end.
@@ -521,24 +609,51 @@ struct Steps {
         len: usize,
         value: JsRaw,
     ) -> u32,
-    /// The place in [`KINDS`] of a value that refers to something.
+    /// The place in [`KINDS`] of a value that refers to something, or
+    /// [`BROKEN`].
     kind: extern "C" fn(*const c_void, value: JsRaw) -> u32,
-    /// A string, lent or given to `taking`.
-    string: extern "C" fn(*const c_void, value: JsRaw, taking: *mut Taking) -> Text,
-    /// Answers as [`App::ask`] with the error the last step that failed
-    /// failed with.
-    why: extern "C" fn(*const c_void, told: *mut Told) -> u32,
-    /// Answers [`Question`] `question` about `value`. `with`, `text` and `len`
-    /// are the question's.
-    ask: extern "C" fn(
+    /// A string, given to `taking`. 0: it is none, or [`BROKEN`].
+    string: extern "C" fn(*const c_void, value: JsRaw, taking: *mut Taking) -> u32,
+    /// The bytes of a `Uint8Array`, or (`any` is not 0) of any buffer, lent or
+    /// given to `taking`.
+    bytes: extern "C" fn(*const c_void, value: JsRaw, any: u32, taking: *mut Taking) -> Lent,
+    /// The length of an array, [`NO_ARRAY`] or [`NO_LEN`].
+    len: extern "C" fn(*const c_void, value: JsRaw) -> i64,
+    /// Gives `naming` the names of the fields. 0: it failed.
+    keys: extern "C" fn(*const c_void, value: JsRaw, naming: *mut Naming) -> u32,
+    /// The number a `Date` stands for, `undefined`, or [`tag::FAILED`] as
+    /// [`BROKEN`].
+    date: extern "C" fn(*const c_void, value: JsRaw) -> JsRaw,
+    /// As `JSON.stringify` sees it: put in `building`. 0: it failed.
+    json: extern "C" fn(*const c_void, value: JsRaw, building: *mut Building) -> u32,
+    /// The place in [`CLASSES`], [`NO_CLASS`], [`VIEW`] with its name given to
+    /// `taking`, or [`BROKEN`].
+    class: extern "C" fn(*const c_void, value: JsRaw, taking: *mut Taking) -> u32,
+    /// Whether the two are the same value, or [`BROKEN`].
+    same: extern "C" fn(*const c_void, a: JsRaw, b: JsRaw) -> u32,
+    /// Gives `yielding` what the value yields: [`VALUE`]; [`NOTHING`] of one
+    /// that is not iterable, or [`ERROR`].
+    iterate: extern "C" fn(*const c_void, value: JsRaw, yielding: *mut Yielding) -> u32,
+    /// What its method named by the text returns, owned, called with the
+    /// `given` values at `args` (borrowed).
+    invoke: extern "C" fn(
         host: *const c_void,
-        question: u32,
         value: JsRaw,
-        with: JsRaw,
         text: *const u8,
         len: usize,
-        told: *mut Told,
-    ) -> u32,
+        args: *const JsRaw,
+        given: usize,
+    ) -> JsRaw,
+    /// Gives `taking` the text errors show for it.
+    describe: extern "C" fn(*const c_void, value: JsRaw, taking: *mut Taking),
+    /// Gives `taking` the error the last step that failed failed with.
+    why: extern "C" fn(*const c_void, taking: *mut Taking),
+    /// Makes the error the call is to throw, of the class in place `class` of
+    /// [`ERRORS`]. `undefined`: a step that failed has thrown one already, and
+    /// [`tag::FAILED`]: the host makes none, the answer says it.
+    error: extern "C" fn(*const c_void, class: u32, text: *const u8, len: usize) -> JsRaw,
+    /// Has the call throw the error, which it takes.
+    throw: extern "C" fn(*const c_void, error: JsRaw),
 }
 
 /// What the entry of a library returns, for as long as the process runs.
@@ -584,10 +699,10 @@ pub type Entry = unsafe extern "C" fn(app: *const App) -> *const Library;
 
 // --- Data ------------------------------------------------------------------------
 
-/// JSON that crosses at once: the description, an error. Encoded as a tag
-/// byte, then: a number as 8 bytes, a string as its length (4 bytes) and
-/// itself, an array as its length and its items, an object as its length and
-/// its keys, each before its value. All little-endian.
+/// JSON that crosses at once: the description, an error's fields. Encoded as
+/// a tag byte, then: a number as 8 bytes, a string as its length (4 bytes)
+/// and itself, an array as its length and its items, an object as its length
+/// and its keys, each before its value. All little-endian.
 #[derive(Default)]
 struct Writer(Vec<u8>);
 
@@ -828,14 +943,33 @@ pub trait Lend: JsHost {
     /// Its own functions for these steps, of one that is [`Lend::TAGGED`].
     const DIRECT: Option<Direct> = None;
 
+    /// Where it counts the items and fields a call reads, and the most it
+    /// reads, of one with [`Lend::DIRECT`].
+    fn budget(&self) -> (*const Cell<usize>, usize) {
+        (std::ptr::null(), 0)
+    }
+
     /// What [`Lend::DIRECT`] get first.
     fn engine(&self) -> *mut c_void {
         std::ptr::null_mut()
     }
 
-    /// The error of a [`Lend::DIRECT`] that failed.
-    fn thrown(&self) -> PropError {
-        malformed()
+    /// The error of a step that failed with an empty one, or of a
+    /// [`Lend::DIRECT`].
+    fn thrown(&self) -> &'static str {
+        "the engine failed"
+    }
+
+    /// Makes the error a call throws ([`Lend::throw`]), or gives `undefined` if
+    /// it is to throw another already. `None`: it makes none.
+    fn new_error(&self, class: ErrorClass, message: &str) -> Option<JsRaw> {
+        let _ = (class, message);
+        None
+    }
+
+    /// Has the call throw `error`, which it takes, whatever it answers.
+    fn throw(&self, error: JsRaw) {
+        self.free(error);
     }
 
     /// `host` as one of these, if it is one.
@@ -856,17 +990,20 @@ pub trait Lend: JsHost {
         &[]
     }
 
-    /// Hands `take` what [`JsHost::string`] gives, or gives where it has it as
-    /// UTF-8 until the next step. `None`: it is no string.
-    fn lend_string(&self, v: JsRaw, take: &mut dyn FnMut(&[u8])) -> Option<Option<&[u8]>> {
-        let text = self.string(v)?;
-        take(text.as_bytes());
+    /// Hands `take` what [`JsHost::bytes`] gives (`any`: [`JsHost::buffer`]),
+    /// or gives where it has them until the next step. `None`: it has none.
+    fn lend_bytes(&self, v: JsRaw, any: bool, take: impl FnOnce(&[u8])) -> Option<Option<&[u8]>> {
+        let bytes = if any { self.buffer(v) } else { self.bytes(v) };
+        take(&bytes?);
         Some(None)
     }
 
-    /// Hands `take` what [`JsHost::bytes`] gives. False: it is none of it.
-    fn lend_bytes(&self, v: JsRaw, take: &mut dyn FnMut(&[u8])) -> bool {
-        self.bytes(v).map(|bytes| take(&bytes)).is_some()
+    /// Hands `take` what [`JsHost::keys`] gives, one by one, each with how many
+    /// there are.
+    fn lend_keys(&self, v: JsRaw, mut take: impl FnMut(usize, &str)) -> Result<(), PropError> {
+        let keys = self.keys(v)?;
+        keys.iter().for_each(|key| take(keys.len(), key));
+        Ok(())
     }
 
     /// [`JsHost::field`], of a library: it asks for the few names of its
@@ -970,50 +1107,16 @@ fn decode(bytes: &[u8]) -> Result<JsonValue, PropError> {
     reader.0.is_empty().then_some(json).ok_or_else(malformed)
 }
 
-/// What a call throws, as it crosses.
-fn json_of_thrown(thrown: &Thrown) -> JsonValue {
-    let (class, fields): (_, &[_]) = match thrown {
-        Thrown::Type(_) => (ErrorClass::Type, &[]),
-        Thrown::Range(_) => (ErrorClass::Range, &[]),
-        Thrown::Error(_) => (ErrorClass::Error, &[]),
-        Thrown::Fields(error) => (error.class, &error.fields),
-    };
-    let class = match class {
-        ErrorClass::Type => "TypeError",
-        ErrorClass::Range => "RangeError",
-        ErrorClass::Error => "Error",
-    };
-    let fields = fields.iter();
-    let fields = fields.map(|(key, value)| ((*key).to_owned(), value.clone()));
-    json!({
-        "class": class,
-        "message": thrown.message(),
-        "fields": JsonValue::Object(fields.collect()),
-    })
-}
-
-fn thrown_of(json: &JsonValue) -> Thrown {
-    let message = str_of(json, "message").to_owned();
-    let class = match str_of(json, "class") {
-        "TypeError" => ErrorClass::Type,
-        "RangeError" => ErrorClass::Range,
-        _ => ErrorClass::Error,
-    };
-    match &json["fields"] {
-        JsonValue::Object(fields) if !fields.is_empty() => Thrown::Fields(Box::new(ErrorFields {
-            class,
-            message,
-            fields: fields
-                .iter()
-                .map(|(key, value)| (name(key), value.clone()))
-                .collect(),
-        })),
-        _ => match class {
-            ErrorClass::Type => Thrown::Type(message),
-            ErrorClass::Range => Thrown::Range(message),
-            ErrorClass::Error => Thrown::Error(message),
-        },
-    }
+/// An error with fields of its own, as [`Answer::thrown`] encoded it.
+fn with_fields(class: ErrorClass, bytes: &[u8]) -> Result<Thrown, PropError> {
+    let mut reader = Reader(bytes);
+    let message = reader.text()?;
+    let fields = (0..reader.count()?).map(|_| Ok((name(&reader.text()?), reader.json(0)?)));
+    Ok(Thrown::Fields(Box::new(ErrorFields {
+        class,
+        message,
+        fields: fields.collect::<Result<_, PropError>>()?,
+    })))
 }
 
 fn str_of<'a>(json: &'a JsonValue, key: &str) -> &'a str {
@@ -1125,14 +1228,6 @@ impl Reply {
         match std::str::from_utf8(self.bytes()) {
             Ok(text) => text.to_owned(),
             Err(_) => String::from_utf8_lossy(self.bytes()).into_owned(),
-        }
-    }
-
-    /// Itself, or the error it is.
-    fn checked(self) -> Result<Reply, PropError> {
-        match self.how {
-            ERROR => Err(PropError(self.text())),
-            _ => Ok(self),
         }
     }
 
@@ -1492,14 +1587,22 @@ extern "C" fn call(
     /// Apart: a call that gives a value has none of it.
     #[cold]
     #[inline(never)]
-    fn instead(answer: *mut Answer, what: Result<Running, Thrown>) -> JsRaw {
+    fn instead(
+        host: &LibraryHost<'_>,
+        answer: *mut Answer,
+        what: Result<Running, Thrown>,
+    ) -> JsRaw {
         let what = match what {
             Ok(task) => Answer {
                 kind: TASK,
                 task: task.into_task(),
                 ..Answer::PENDING
             },
-            Err(thrown) => Answer::thrown(&thrown),
+            Err(thrown) if host.throw(&thrown) => Answer {
+                kind: THROWN,
+                ..Answer::PENDING
+            },
+            Err(thrown) => Answer::thrown(thrown),
         };
         // SAFETY: the app's room for one.
         unsafe { answer.write(what) };
@@ -1507,32 +1610,30 @@ extern "C" fn call(
     }
     set_log_level(log);
     let _called = Called::enter();
-    let called = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: what `function` gave, and the app's, which live until this
-        // returns.
-        let (function, values, args) = unsafe {
-            (
-                &*function.cast::<FunctionCall>(),
-                &*values,
-                std::slice::from_raw_parts(args, given),
-            )
-        };
-        let host = LibraryHost { values, args };
-        match function {
-            FunctionCall::Sync(f) => match f(&host) {
-                Ok(value) => value,
-                Err(thrown) => instead(answer, Err(thrown)),
-            },
-            FunctionCall::Async(start) | FunctionCall::Start(start) => {
-                instead(answer, start(&host).map(Running::Start))
-            }
-            FunctionCall::Op(_) | FunctionCall::Library(_) => instead(
-                answer,
-                Err("this function cannot run in a prebuilt nshm".into()),
-            ),
+    // SAFETY: what `function` gave, and the app's, which live until this
+    // returns.
+    let (function, values, args) = unsafe {
+        (
+            &*function.cast::<FunctionCall>(),
+            &*values,
+            std::slice::from_raw_parts(args, given),
+        )
+    };
+    let host = LibraryHost { values, args };
+    let called = catch_unwind(AssertUnwindSafe(|| match function {
+        FunctionCall::Sync(f) => match f(&host) {
+            Ok(value) => value,
+            Err(thrown) => instead(&host, answer, Err(thrown)),
+        },
+        FunctionCall::Async(start) | FunctionCall::Start(start) => {
+            instead(&host, answer, start(&host).map(Running::Start))
+        }
+        FunctionCall::Op(_) | FunctionCall::Library(_) => {
+            let error = "this function cannot run in a prebuilt nshm";
+            instead(&host, answer, Err(error.into()))
         }
     }));
-    called.unwrap_or_else(|payload| instead(answer, Err(panic_message(payload).into())))
+    called.unwrap_or_else(|payload| instead(&host, answer, Err(panic_message(payload).into())))
 }
 
 /// A clone of the app's waker, as one of this library's.
@@ -1603,7 +1704,7 @@ extern "C" fn poll(task: *mut Task, waking: *const Waking, log: u32) -> Answer {
             *task = Running::Future(start());
         }
         let Running::Future(future) = task else {
-            return Answer::thrown(&"the task ended already".into());
+            return Answer::thrown("the task ended already".into());
         };
         let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&waker)) else {
             return Answer::PENDING;
@@ -1614,10 +1715,10 @@ extern "C" fn poll(task: *mut Task, waking: *const Waking, log: u32) -> Answer {
                 *task = Running::Ready(value);
                 Answer::value(JsRaw([0; 2]))
             }
-            Err(thrown) => Answer::thrown(&thrown),
+            Err(thrown) => Answer::thrown(thrown),
         }
     }));
-    polled.unwrap_or_else(|payload| Answer::thrown(&panic_message(payload).into()))
+    polled.unwrap_or_else(|payload| Answer::thrown(panic_message(payload).into()))
 }
 
 extern "C" fn give(task: Task, values: *const Values, log: u32) -> Answer {
@@ -1636,7 +1737,7 @@ extern "C" fn give(task: Task, values: *const Values, log: u32) -> Answer {
     }));
     given
         .unwrap_or_else(|payload| Err(panic_message(payload).into()))
-        .unwrap_or_else(|thrown: Thrown| Answer::thrown(&thrown))
+        .unwrap_or_else(Answer::thrown)
 }
 
 extern "C" fn drop_task(task: Task) {
@@ -1659,15 +1760,6 @@ fn cannot(what: &str) -> PropError {
     PropError(format!("{what} cannot cross from a prebuilt nshm"))
 }
 
-/// `values` as a question points at them.
-fn pointer_to(values: &[JsRaw]) -> JsRaw {
-    JsRaw([values.as_ptr() as u64, values.len() as u64])
-}
-
-fn app() -> &'static App {
-    APP.get().expect("the app gives its table before it calls")
-}
-
 impl LibraryHost<'_> {
     /// What a step gave.
     #[inline(always)]
@@ -1683,26 +1775,60 @@ impl LibraryHost<'_> {
     #[inline(never)]
     fn refused(&self) -> PropError {
         let Values { host, steps, .. } = *self.values;
-        PropError(Reply::to(app(), |told| (steps.why)(host, told)).text())
-    }
-
-    fn about(&self, question: Question, v: JsRaw) -> Reply {
-        self.ask(question, v, NO_VALUE, &[])
-    }
-
-    fn ask(&self, question: Question, v: JsRaw, with: JsRaw, text: &[u8]) -> Reply {
-        Reply::to(app(), |told| {
-            let Values { host, steps, .. } = *self.values;
-            let (question, len) = (question as u32, text.len());
-            (steps.ask)(host, question, v, with, text.as_ptr(), len, told)
-        })
-    }
-
-    fn taken_of(&self, question: Question, v: JsRaw) -> Option<Vec<u8>> {
         let mut taking = Taking::new();
-        let with = JsRaw([&raw mut taking as u64, 0]);
-        self.ask(question, v, with, &[]).some()?;
-        Some(taking.taken)
+        (steps.why)(host, &raw mut taking);
+        PropError(taking.text())
+    }
+
+    /// Has the call throw `thrown` in the app's engine; false: the answer has
+    /// to say it.
+    fn throw(&self, thrown: &Thrown) -> bool {
+        let Values { host, steps, .. } = *self.values;
+        let (class, fields): (_, &[_]) = match thrown {
+            Thrown::Type(_) => (ErrorClass::Type, &[]),
+            Thrown::Range(_) => (ErrorClass::Range, &[]),
+            Thrown::Error(_) => (ErrorClass::Error, &[]),
+            Thrown::Fields(error) => (error.class, &error.fields),
+        };
+        let (class, message) = (place_of_class(class), thrown.message());
+        let error = (steps.error)(host, class, message.as_ptr(), message.len());
+        match tag_of(error) {
+            tag::FAILED => return false,
+            tag::UNDEFINED => return true,
+            _ => {}
+        }
+        for (key, value) in fields {
+            if let Ok(value) = self.json(value) {
+                let _ = self.set_field(error, key, value);
+            }
+        }
+        (steps.throw)(host, error);
+        true
+    }
+
+    /// What a step whose method cannot fail answered.
+    #[inline(always)]
+    fn unbroken(&self, answer: u32) -> u32 {
+        if answer == BROKEN {
+            panic!("{}", self.refused().0);
+        }
+        answer
+    }
+
+    fn bytes_of(&self, v: JsRaw, any: bool) -> Option<Vec<u8>> {
+        if is_plain(v) {
+            return None;
+        }
+        let Values { host, steps, .. } = *self.values;
+        let mut taking = Taking::new();
+        let Lent { ptr, len } = (steps.bytes)(host, v, u32::from(any), &raw mut taking);
+        match len {
+            // SAFETY: lent until the next step.
+            len if !ptr.is_null() => Some(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()),
+            NO_BYTES => None,
+            TAKEN => Some(taking.taken),
+            _ => panic!("{}", self.refused().0),
+        }
     }
 
     #[inline]
@@ -1742,12 +1868,6 @@ impl LibraryHost<'_> {
             }
         })
     }
-
-    /// Has the app make a value.
-    fn make(&self, question: Question, with: JsRaw, text: &[u8]) -> Result<JsRaw, PropError> {
-        let reply = self.ask(question, NO_VALUE, with, text);
-        Ok(reply.checked()?.told.value)
-    }
 }
 
 /// Values a library owns, freed unless they are taken out.
@@ -1772,11 +1892,12 @@ impl JsHost for LibraryHost<'_> {
             tag::UNDEFINED => JsKind::Undefined,
             tag::NULL => JsKind::Null,
             tag::BOOL => JsKind::Bool,
-            tag::STRING => JsKind::String,
+            tag::STRING | tag::ROPE => JsKind::String,
             _ => {
                 let Values { host, steps, .. } = *self.values;
-                let kind = KINDS.get((steps.kind)(host, v) as usize);
-                kind.copied().unwrap_or(JsKind::Other)
+                let kind = self.unbroken((steps.kind)(host, v));
+                let kind = KINDS.get(kind as usize).copied();
+                kind.unwrap_or(JsKind::Other)
             }
         }
     }
@@ -1799,51 +1920,116 @@ impl JsHost for LibraryHost<'_> {
         if is_plain(v) {
             return None;
         }
-        let Values { host, steps, .. } = *self.values;
+        let Values {
+            engine,
+            host,
+            steps,
+            ..
+        } = *self.values;
+        if let tag::STRING | tag::ROPE = tag_of(v) {
+            let (mut len, direct) = (0, &steps.direct);
+            // SAFETY: the engine's functions, with what they get first, and a
+            // text of theirs until it is given back.
+            unsafe {
+                let text = (direct.text)(engine, &raw mut len, v, false);
+                if !text.is_null() {
+                    let bytes = std::slice::from_raw_parts(text, len);
+                    let string = std::str::from_utf8(bytes).ok().map(str::to_owned);
+                    (direct.free_text)(engine, text);
+                    if string.is_some() {
+                        return string;
+                    }
+                }
+            }
+        }
+        // One with lone surrogates, or of an engine without these.
         let mut taking = Taking::new();
-        let Text { ptr, len } = (steps.string)(host, v, &raw mut taking);
-        let bytes = match len {
-            // SAFETY: lent until the next step.
-            len if !ptr.is_null() => unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec(),
-            NO_TEXT => return None,
-            TAKEN => taking.taken,
-            _ => panic!("{}", self.refused().0),
-        };
-        // SAFETY: the app lends a `str`.
-        Some(unsafe { String::from_utf8_unchecked(bytes) })
+        let taken = self.unbroken((steps.string)(host, v, &raw mut taking));
+        (taken != 0).then(|| taking.text())
     }
 
     fn bytes(&self, v: JsRaw) -> Option<Vec<u8>> {
-        self.taken_of(Question::Bytes, v)
+        self.bytes_of(v, false)
     }
 
     fn buffer(&self, v: JsRaw) -> Option<Vec<u8>> {
-        self.taken_of(Question::Buffer, v)
+        self.bytes_of(v, true)
     }
 
+    #[inline]
     fn date(&self, v: JsRaw) -> Option<f64> {
-        Some(self.about(Question::Date, v).some()?.told.number)
+        let Values {
+            engine,
+            host,
+            steps,
+            ..
+        } = *self.values;
+        // SAFETY: the engine's functions, with what they get first.
+        unsafe {
+            if (steps.direct.is_date)(v) {
+                let mut number = 0.0;
+                let read = (steps.direct.to_number)(engine, &raw mut number, v);
+                return (read >= 0).then_some(number);
+            }
+        }
+        let date = (steps.date)(host, v);
+        if tag_of(date) == tag::FAILED {
+            self.unbroken(BROKEN);
+        }
+        self.number(date)
     }
 
     fn class(&self, v: JsRaw) -> Option<JsClass> {
-        let reply = self.about(Question::Class, v).some()?;
-        Some(match reply.told.number as u32 {
-            VIEW => JsClass::View(name(&reply.text())),
-            place => CLASSES
-                .get(place as usize)
-                .copied()
-                .unwrap_or(JsClass::Object),
-        })
+        let Values { host, steps, .. } = *self.values;
+        let mut taking = Taking::new();
+        Some(
+            match self.unbroken((steps.class)(host, v, &raw mut taking)) {
+                NO_CLASS => return None,
+                VIEW => JsClass::View(name(&taking.text())),
+                place => CLASSES
+                    .get(place as usize)
+                    .copied()
+                    .unwrap_or(JsClass::Object),
+            },
+        )
     }
 
     fn same_value(&self, a: JsRaw, b: JsRaw) -> bool {
-        let reply = self.ask(Question::Same, a, b, &[]).some();
-        reply.is_some_and(|reply| reply.told.number != 0.0)
+        let Values { host, steps, .. } = *self.values;
+        self.unbroken((steps.same)(host, a, b)) != 0
     }
 
+    #[inline]
     fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError> {
-        let reply = self.about(Question::Len, v).checked()?;
-        Ok(reply.some().map(|reply| reply.told.number as usize))
+        let Values {
+            engine,
+            host,
+            steps,
+            read,
+            most,
+        } = *self.values;
+        // SAFETY: the engine's functions, with what they get first, and the
+        // host's count, which the call has to itself until it returns.
+        unsafe {
+            if (steps.direct.is_array)(v) {
+                let mut len = 0;
+                if (steps.direct.length)(engine, v, &raw mut len) < 0 {
+                    return Err(self.refused());
+                }
+                let len = len.max(0) as usize;
+                let total = (*read).get().saturating_add(len);
+                if total <= most {
+                    (*read).set(total);
+                    return Ok(Some(len));
+                }
+                // The step says why not.
+            }
+        }
+        match (steps.len)(host, v) {
+            NO_ARRAY => Ok(None),
+            NO_LEN => Err(self.refused()),
+            len => Ok(Some(len as usize)),
+        }
     }
 
     #[inline]
@@ -1860,37 +2046,52 @@ impl JsHost for LibraryHost<'_> {
     }
 
     fn keys(&self, v: JsRaw) -> Result<Vec<String>, PropError> {
-        let reply = self.about(Question::Keys, v).checked()?;
-        let mut reader = Reader(reply.bytes());
-        (0..reader.count()?).map(|_| reader.text()).collect()
+        let Values { host, steps, .. } = *self.values;
+        let mut naming = Naming::new();
+        match (steps.keys)(host, v, &raw mut naming) {
+            0 => Err(self.refused()),
+            _ => Ok(naming.names),
+        }
     }
 
     fn iterate(&self, v: JsRaw) -> Result<Option<Vec<JsRaw>>, PropError> {
-        let Some(reply) = self.about(Question::Iterate, v).checked()?.some() else {
-            return Ok(None);
-        };
-        let (values, _) = reply.bytes().as_chunks::<16>();
-        let word = |bytes: &[u8]| u64::from_ne_bytes(bytes.try_into().expect("8 bytes"));
-        let values = values.iter().map(|v| JsRaw([word(&v[..8]), word(&v[8..])]));
-        Ok(Some(values.collect()))
+        let Values { host, steps, .. } = *self.values;
+        let mut yielding = Yielding::new();
+        match (steps.iterate)(host, v, &raw mut yielding) {
+            VALUE => Ok(Some(yielding.values)),
+            NOTHING => Ok(None),
+            _ => Err(self.refused()),
+        }
     }
 
     fn invoke(&self, v: JsRaw, name: &str, args: &[JsRaw]) -> Result<JsRaw, PropError> {
-        let reply = self.ask(Question::Invoke, v, pointer_to(args), name.as_bytes());
-        Ok(reply.checked()?.told.value)
+        let Values { host, steps, .. } = *self.values;
+        let (text, len) = (name.as_ptr(), name.len());
+        self.gave((steps.invoke)(
+            host,
+            v,
+            text,
+            len,
+            args.as_ptr(),
+            args.len(),
+        ))
     }
 
     fn to_json(&self, v: JsRaw) -> Result<JsonValue, PropError> {
+        let Values { host, steps, .. } = *self.values;
         let mut building = Building::new();
-        let with = JsRaw([&raw mut building as u64, 0]);
-        self.ask(Question::Json, v, with, &[]).checked()?;
-        building.done.ok_or_else(malformed)
+        match (steps.json)(host, v, &raw mut building) {
+            0 => Err(self.refused()),
+            _ => building.done.ok_or_else(malformed),
+        }
     }
 
     /// As the app's host shows it.
     fn describe(&self, v: JsRaw) -> String {
-        let reply = self.about(Question::Describe, v).some();
-        reply.map(|reply| reply.text()).unwrap_or_default()
+        let Values { host, steps, .. } = *self.values;
+        let mut taking = Taking::new();
+        (steps.describe)(host, v, &raw mut taking);
+        taking.text()
     }
 
     fn style(&self, _v: JsRaw) -> Result<crate::StylePatch, PropError> {
@@ -1951,7 +2152,9 @@ impl JsHost for LibraryHost<'_> {
     }
 
     fn new_date(&self, millis: f64) -> Result<JsRaw, PropError> {
-        self.make(Question::NewDate, JsRaw([millis.to_bits(), 0]), &[])
+        let Values { engine, steps, .. } = *self.values;
+        // SAFETY: the engine's function, with what it gets first.
+        self.gave(unsafe { (steps.direct.new_date)(engine, millis) })
     }
 
     #[inline]
@@ -1962,7 +2165,9 @@ impl JsHost for LibraryHost<'_> {
     }
 
     fn new_bytes(&self, bytes: &[u8]) -> Result<JsRaw, PropError> {
-        self.make(Question::NewBytes, NO_VALUE, bytes)
+        let Values { engine, steps, .. } = *self.values;
+        // SAFETY: the engine's function, with what it gets first.
+        self.gave(unsafe { (steps.direct.new_bytes)(engine, bytes.as_ptr(), bytes.len()) })
     }
 
     fn new_array(&self, items: Vec<JsRaw>) -> Result<JsRaw, PropError> {
@@ -2041,46 +2246,35 @@ static THIS_APP: App = App {
     log: log_line,
 };
 
-/// Answers in `told` with what `answer` does: [`VALUE`], [`NOTHING`] where it
-/// finds nothing, or [`ERROR`], also of a panic, which must not unwind into
-/// the library.
-#[inline(always)]
-fn answer(told: *mut Told, answer: impl FnOnce(&mut Told) -> Result<Option<()>, PropError>) -> u32 {
+/// Answers in `told` about the app: [`VALUE`], [`NOTHING`] where there is none,
+/// or [`ERROR`], also of a panic, which must not unwind into the library.
+extern "C" fn ask(question: u32, told: *mut Told) -> u32 {
     // SAFETY: the library's, for this answer.
     let told = unsafe { &mut *told };
-    match catch_unwind(AssertUnwindSafe(|| answer(told))) {
-        Ok(Ok(Some(()))) => VALUE,
-        Ok(Ok(None)) => NOTHING,
-        Ok(Err(refused)) => refuse(told, refused.0),
-        Err(payload) => refuse(told, panic_message(payload)),
-    }
-}
-
-#[cold]
-fn refuse(told: &mut Told, error: String) -> u32 {
+    let answered = catch_unwind(AssertUnwindSafe(|| {
+        let question = QUESTIONS.get(question as usize).copied();
+        let question = question.ok_or("a prebuilt nshm asks what this nsh does not know")?;
+        Ok::<_, &str>(about_app(question, told))
+    }));
+    let error = match answered {
+        Ok(Ok(Some(()))) => return VALUE,
+        Ok(Ok(None)) => return NOTHING,
+        Ok(Err(unknown)) => unknown.to_owned(),
+        Err(payload) => panic_message(payload),
+    };
     told.buffer = Buffer::of(error.into_bytes());
     ERROR
 }
 
-fn question_of(question: u32) -> Result<Question, PropError> {
-    let question = QUESTIONS.get(question as usize).copied();
-    question.ok_or_else(|| PropError("a prebuilt nshm asks what this nsh does not know".to_owned()))
-}
-
-extern "C" fn ask(question: u32, told: *mut Told) -> u32 {
-    answer(told, |told| Ok(about_app(question_of(question)?, told)))
-}
-
-/// The text at `ptr`, which lives until the answer.
+/// The text at `ptr`.
 ///
 /// # Safety
 ///
-/// `len` bytes of the library's are there.
+/// A `str` of the other side's is there, for as long as the caller uses it.
 #[inline(always)]
-unsafe fn text_at<'a>(ptr: *const u8, len: usize) -> Result<&'a str, PropError> {
+unsafe fn text_at<'a>(ptr: *const u8, len: usize) -> &'a str {
     // SAFETY: the caller's word.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    std::str::from_utf8(bytes).map_err(|_| malformed())
+    unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) }
 }
 
 /// A host while a library's call reads and makes its values.
@@ -2111,7 +2305,10 @@ impl<H: Lend + ?Sized> Lending<'_, H> {
     #[inline(always)]
     fn values<const TAGGED: bool>(&self) -> Values {
         let host = std::ptr::from_ref(self).cast::<c_void>();
+        let (read, most) = self.host.budget();
         Values {
+            read,
+            most,
             engine: match H::DIRECT {
                 Some(_) => self.host.engine(),
                 None => host.cast_mut(),
@@ -2171,7 +2368,7 @@ impl Steps {
             // SAFETY: this table's host.
             unsafe { lending::<H>(host) }.step(FAILED, |host| {
                 // SAFETY: the library's string.
-                let made = host.new_string(unsafe { text_at(text, len) }?)?;
+                let made = host.new_string(unsafe { text_at(text, len) })?;
                 Ok(give::<H, TAGGED>(host, made))
             })
         }
@@ -2197,6 +2394,45 @@ impl Steps {
                 Ok(give::<H, TAGGED>(host, host.new_array(items.collect())?))
             })
         }
+        unsafe extern "C" fn new_date<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *mut c_void,
+            millis: f64,
+        ) -> JsRaw {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(FAILED, |host| {
+                Ok(give::<H, TAGGED>(host, host.new_date(millis)?))
+            })
+        }
+        unsafe extern "C" fn new_bytes<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *mut c_void,
+            bytes: *const u8,
+            len: usize,
+        ) -> JsRaw {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(FAILED, |host| {
+                // SAFETY: the library's bytes.
+                let made = host.new_bytes(unsafe { std::slice::from_raw_parts(bytes, len) })?;
+                Ok(give::<H, TAGGED>(host, made))
+            })
+        }
+        unsafe extern "C" fn no_text(
+            _: *mut c_void,
+            _: *mut usize,
+            _: JsRaw,
+            _: bool,
+        ) -> *const u8 {
+            std::ptr::null()
+        }
+        unsafe extern "C" fn no_free_text(_: *mut c_void, _: *const u8) {}
+        unsafe extern "C" fn is_not(_: JsRaw) -> bool {
+            false
+        }
+        unsafe extern "C" fn no_length(_: *mut c_void, _: JsRaw, _: *mut i64) -> c_int {
+            -1
+        }
+        unsafe extern "C" fn no_number(_: *mut c_void, _: *mut f64, _: JsRaw) -> c_int {
+            -1
+        }
         extern "C" fn field<H: Lend + ?Sized, const TAGGED: bool>(
             host: *const c_void,
             object: JsRaw,
@@ -2206,7 +2442,7 @@ impl Steps {
             // SAFETY: this table's host.
             unsafe { lending::<H>(host) }.step(FAILED, |host| {
                 // SAFETY: the field's name.
-                let key = unsafe { text_at(text, len) }?;
+                let key = unsafe { text_at(text, len) };
                 let value =
                     lent::<H, TAGGED, _>(host, object, |object| host.named_field(object, key));
                 Ok(give::<H, TAGGED>(host, value?))
@@ -2222,7 +2458,7 @@ impl Steps {
             // SAFETY: this table's host.
             unsafe { lending::<H>(host) }.step(0, |host| {
                 // SAFETY: the field's name.
-                let key = unsafe { text_at(text, len) }?;
+                let key = unsafe { text_at(text, len) };
                 let value = if TAGGED { value } else { arrived(host, value) };
                 lent::<H, TAGGED, _>(host, object, |object| {
                     host.set_named_field(object, key, value)
@@ -2235,64 +2471,218 @@ impl Steps {
             value: JsRaw,
         ) -> u32 {
             // SAFETY: this table's host.
-            unsafe { lending::<H>(host) }.step(KINDS.len() as u32, |host| {
+            unsafe { lending::<H>(host) }.step(BROKEN, |host| {
                 Ok(lent::<H, TAGGED, _>(host, value, |v| {
                     place_of(host.kind(v))
                 }))
             })
         }
+        /// One that refers to something, which is not freed with what is lent
+        /// of it.
+        #[inline(always)]
+        fn referring<const TAGGED: bool>(v: JsRaw) -> JsRaw {
+            if TAGGED { v } else { JsRaw([v.0[0], 0]) }
+        }
         extern "C" fn string<H: Lend + ?Sized, const TAGGED: bool>(
             host: *const c_void,
             value: JsRaw,
             taking: *mut Taking,
-        ) -> Text {
+        ) -> u32 {
             // SAFETY: this table's host.
-            unsafe { lending::<H>(host) }.step(Text::none(NOT_READ), |host| {
-                // Not a value of none, which would go with its text.
-                let value = if TAGGED {
-                    value
-                } else {
-                    JsRaw([value.0[0], 0])
-                };
-                Ok(
-                    match host.lend_string(value, &mut |lent| give_to(taking, lent)) {
-                        Some(Some(text)) => Text {
-                            ptr: text.as_ptr(),
-                            len: text.len(),
-                        },
-                        Some(None) => Text::none(TAKEN),
-                        None => Text::none(NO_TEXT),
-                    },
-                )
+            unsafe { lending::<H>(host) }.step(BROKEN, |host| {
+                let text = host.string(referring::<TAGGED>(value));
+                Ok(text.map_or(0, |text| {
+                    give_to(taking, text.as_bytes());
+                    1
+                }))
             })
         }
-        extern "C" fn why<H: Lend + ?Sized>(host: *const c_void, told: *mut Told) -> u32 {
-            answer(told, |_| {
-                // SAFETY: this table's host.
-                let lending = unsafe { lending::<H>(host) };
-                let error = lending.error.take().map(PropError);
-                Err(error.unwrap_or_else(|| lending.host.thrown()))
-            })
-        }
-        extern "C" fn ask<H: Lend + ?Sized, const TAGGED: bool>(
+        extern "C" fn bytes<H: Lend + ?Sized, const TAGGED: bool>(
             host: *const c_void,
-            question: u32,
             value: JsRaw,
-            with: JsRaw,
+            any: u32,
+            taking: *mut Taking,
+        ) -> Lent {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(Lent::none(NOT_READ), |host| {
+                let take = |lent: &[u8]| give_to(taking, lent);
+                let lent = host.lend_bytes(referring::<TAGGED>(value), any != 0, take);
+                Ok(match lent {
+                    Some(Some(bytes)) => Lent {
+                        ptr: bytes.as_ptr(),
+                        len: bytes.len(),
+                    },
+                    Some(None) => Lent::none(TAKEN),
+                    None => Lent::none(NO_BYTES),
+                })
+            })
+        }
+        extern "C" fn len<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *const c_void,
+            value: JsRaw,
+        ) -> i64 {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(NO_LEN, |host| {
+                let len = lent::<H, TAGGED, _>(host, value, |v| host.len(v))?;
+                Ok(len.map_or(NO_ARRAY, |len| len as i64))
+            })
+        }
+        extern "C" fn keys<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *const c_void,
+            value: JsRaw,
+            naming: *mut Naming,
+        ) -> u32 {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(0, |host| {
+                // SAFETY: the library's, which waits for the answer.
+                let name = unsafe { (*naming).name };
+                let take = |of, key: &str| name(naming, of, key.as_ptr(), key.len());
+                lent::<H, TAGGED, _>(host, value, |v| host.lend_keys(v, take))?;
+                Ok(1)
+            })
+        }
+        extern "C" fn date<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *const c_void,
+            value: JsRaw,
+        ) -> JsRaw {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(FAILED, |host| {
+                let date = lent::<H, TAGGED, _>(host, value, |v| host.date(v));
+                Ok(date.map_or(UNDEFINED, |date| tagged(date.to_bits(), tag::FLOAT)))
+            })
+        }
+        extern "C" fn json<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *const c_void,
+            value: JsRaw,
+            building: *mut Building,
+        ) -> u32 {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(0, |host| {
+                // SAFETY: the library's, which waits for the answer.
+                let put = unsafe { (*building).put };
+                let out = &mut JsonOut { building, put };
+                lent::<H, TAGGED, _>(host, value, |v| host.put_json(v, out))?;
+                Ok(1)
+            })
+        }
+        extern "C" fn class<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *const c_void,
+            value: JsRaw,
+            taking: *mut Taking,
+        ) -> u32 {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(BROKEN, |host| {
+                Ok(match lent::<H, TAGGED, _>(host, value, |v| host.class(v)) {
+                    None => NO_CLASS,
+                    Some(JsClass::View(name)) => {
+                        give_to(taking, name.as_bytes());
+                        VIEW
+                    }
+                    // One that is not in the list yet says nothing a library
+                    // would know.
+                    Some(class) => CLASSES.iter().position(|c| *c == class).unwrap_or(0) as u32,
+                })
+            })
+        }
+        extern "C" fn same<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *const c_void,
+            a: JsRaw,
+            b: JsRaw,
+        ) -> u32 {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(BROKEN, |host| {
+                let same = lent::<H, TAGGED, _>(host, a, |a| {
+                    lent::<H, TAGGED, _>(host, b, |b| host.same_value(a, b))
+                });
+                Ok(u32::from(same))
+            })
+        }
+        extern "C" fn iterate<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *const c_void,
+            value: JsRaw,
+            yielding: *mut Yielding,
+        ) -> u32 {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(ERROR, |host| {
+                let values = lent::<H, TAGGED, _>(host, value, |v| host.iterate(v))?;
+                let Some(mut values) = values else {
+                    return Ok(NOTHING);
+                };
+                for value in &mut values {
+                    *value = give::<H, TAGGED>(host, *value);
+                }
+                // SAFETY: the library's, which waits for the answer.
+                unsafe { ((*yielding).take)(yielding, values.as_ptr(), values.len()) };
+                Ok(VALUE)
+            })
+        }
+        extern "C" fn invoke<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *const c_void,
+            value: JsRaw,
             text: *const u8,
             len: usize,
-            told: *mut Told,
-        ) -> u32 {
-            answer(told, |told| {
-                // SAFETY: this table's host.
-                let host = unsafe { lending::<H>(host) }.host;
-                let question = question_of(question)?;
-                // SAFETY: bytes of the library's, which live until this
-                // returns.
-                let text = unsafe { std::slice::from_raw_parts(text, len) };
-                lent::<H, TAGGED, _>(host, value, |value| {
-                    about_value::<H, TAGGED>(host, question, value, with, text, told)
-                })
+            args: *const JsRaw,
+            given: usize,
+        ) -> JsRaw {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(FAILED, |host| {
+                // SAFETY: the library's name and values.
+                let (name, crossed) =
+                    unsafe { (text_at(text, len), std::slice::from_raw_parts(args, given)) };
+                let arrive = |v: &JsRaw| if TAGGED { *v } else { arrived(host, *v) };
+                let args: Vec<_> = crossed.iter().map(arrive).collect();
+                let result = lent::<H, TAGGED, _>(host, value, |v| host.invoke(v, name, &args));
+                if !TAGGED {
+                    let made = crossed.iter().zip(args).filter(|(v, _)| is_plain(**v));
+                    made.for_each(|(_, made)| host.free(made));
+                }
+                Ok(give::<H, TAGGED>(host, result?))
+            })
+        }
+        extern "C" fn describe<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *const c_void,
+            value: JsRaw,
+            taking: *mut Taking,
+        ) {
+            // SAFETY: this table's host.
+            let lending = unsafe { lending::<H>(host) };
+            lending.step((), |host| {
+                let text = lent::<H, TAGGED, _>(host, value, |v| host.describe(v));
+                give_to(taking, text.as_bytes());
+                Ok(())
+            });
+            // An error without that text is still the one to throw.
+            lending.error.set(None);
+        }
+        extern "C" fn why<H: Lend + ?Sized>(host: *const c_void, taking: *mut Taking) {
+            // SAFETY: this table's host.
+            let lending = unsafe { lending::<H>(host) };
+            let error = lending.error.take().filter(|error| !error.is_empty());
+            let error = error.as_deref().unwrap_or_else(|| lending.host.thrown());
+            give_to(taking, error.as_bytes());
+        }
+        extern "C" fn error<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *const c_void,
+            class: u32,
+            text: *const u8,
+            len: usize,
+        ) -> JsRaw {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step(FAILED, |host| {
+                // SAFETY: the library's message.
+                let message = unsafe { text_at(text, len) };
+                let error = host.new_error(class_at(u64::from(class)), message);
+                Ok(error.map_or(FAILED, |error| give::<H, TAGGED>(host, error)))
+            })
+        }
+        extern "C" fn throw<H: Lend + ?Sized, const TAGGED: bool>(
+            host: *const c_void,
+            error: JsRaw,
+        ) {
+            // SAFETY: this table's host.
+            unsafe { lending::<H>(host) }.step((), |host| {
+                host.throw(referring::<TAGGED>(error));
+                Ok(())
             })
         }
         Steps {
@@ -2305,14 +2695,33 @@ impl Steps {
                     new_string: new_string::<H, TAGGED>,
                     new_object: new_object::<H, TAGGED>,
                     new_array: new_array::<H, TAGGED>,
+                    new_date: new_date::<H, TAGGED>,
+                    new_bytes: new_bytes::<H, TAGGED>,
+                    text: no_text,
+                    free_text: no_free_text,
+                    is_array: is_not,
+                    length: no_length,
+                    is_date: is_not,
+                    to_number: no_number,
                 },
             },
             field: field::<H, TAGGED>,
             set_field: set_field::<H, TAGGED>,
             kind: kind::<H, TAGGED>,
             string: string::<H, TAGGED>,
+            bytes: bytes::<H, TAGGED>,
+            len: len::<H, TAGGED>,
+            keys: keys::<H, TAGGED>,
+            date: date::<H, TAGGED>,
+            json: json::<H, TAGGED>,
+            class: class::<H, TAGGED>,
+            same: same::<H, TAGGED>,
+            iterate: iterate::<H, TAGGED>,
+            invoke: invoke::<H, TAGGED>,
+            describe: describe::<H, TAGGED>,
             why: why::<H>,
-            ask: ask::<H, TAGGED>,
+            error: error::<H, TAGGED>,
+            throw: throw::<H, TAGGED>,
         }
     }
 }
@@ -2339,97 +2748,9 @@ fn about_app(question: Question, told: &mut Told) -> Option<()> {
             told.number = clock()?.1;
             return Some(());
         }
-        _ => return None,
     };
     told.buffer = Buffer::of(bytes_of(path));
     Some(())
-}
-
-/// The answer to one about value `v` of `host`, or to make one, of what has
-/// no step of its own.
-fn about_value<H: Lend + ?Sized, const TAGGED: bool>(
-    host: &H,
-    question: Question,
-    v: JsRaw,
-    with: JsRaw,
-    text: &[u8],
-    told: &mut Told,
-) -> Result<Option<()>, PropError> {
-    // SAFETY: asked of a question whose `with` points at values, which live
-    // until this returns.
-    let values =
-        || unsafe { std::slice::from_raw_parts(with.0[0] as *const JsRaw, with.0[1] as usize) };
-    let arrive = |v: &JsRaw| if TAGGED { *v } else { arrived(host, *v) };
-    let give = |v| if TAGGED { v } else { given(host, v) };
-    let mut hand = |bytes: &[u8]| give_to(with.0[0] as *mut Taking, bytes);
-    match question {
-        Question::Bytes => return Ok(host.lend_bytes(v, &mut hand).then_some(())),
-        Question::Buffer => return Ok(host.buffer(v).map(|bytes| hand(&bytes))),
-        Question::Date => match host.date(v) {
-            Some(date) => told.number = date,
-            None => return Ok(None),
-        },
-        Question::Len => match host.len(v)? {
-            Some(len) => told.number = len as f64,
-            None => return Ok(None),
-        },
-        Question::Keys => {
-            let keys = host.keys(v)?;
-            let mut out = Writer::default();
-            out.len(keys.len());
-            for key in keys {
-                out.key(&key);
-            }
-            told.buffer = Buffer::of(out.0);
-        }
-        Question::Json => {
-            let building = with.0[0] as *mut Building;
-            // SAFETY: the library's, which waits for the answer.
-            let put = unsafe { (*building).put };
-            host.put_json(v, &mut JsonOut { building, put })?;
-        }
-        Question::Describe => told.buffer = Buffer::of(host.describe(v).into_bytes()),
-        Question::Class => {
-            let Some(class) = host.class(v) else {
-                return Ok(None);
-            };
-            told.number = f64::from(match class {
-                JsClass::View(name) => {
-                    told.buffer = Buffer::of(name.into());
-                    VIEW
-                }
-                // One that is not in the list yet says nothing a library
-                // would know.
-                _ => CLASSES.iter().position(|c| *c == class).unwrap_or(0) as u32,
-            });
-        }
-        Question::Same => {
-            let same = lent::<H, TAGGED, _>(host, with, |with| host.same_value(v, with));
-            told.number = f64::from(same);
-        }
-        Question::Iterate => {
-            let Some(values) = host.iterate(v)? else {
-                return Ok(None);
-            };
-            let words = values.into_iter().flat_map(|value| give(value).0);
-            told.buffer = Buffer::of(words.flat_map(u64::to_ne_bytes).collect());
-        }
-        Question::Invoke => {
-            let name = std::str::from_utf8(text).map_err(|_| malformed())?;
-            let args: Vec<_> = values().iter().map(arrive).collect();
-            let result = host.invoke(v, name, &args);
-            if !TAGGED {
-                let made = values().iter().zip(args).filter(|(v, _)| is_plain(**v));
-                made.for_each(|(_, made)| host.free(made));
-            }
-            told.value = give(result?);
-        }
-        Question::NewDate => told.value = give(host.new_date(f64::from_bits(with.0[0]))?),
-        Question::NewBytes => told.value = give(host.new_bytes(text)?),
-        // `about_app` answers the others.
-        _ => return Ok(None),
-    }
-    Ok(Some(()))
 }
 
 extern "C" fn log_line(
@@ -2495,6 +2816,10 @@ impl LibraryFunction {
         #[cold]
         #[inline(never)]
         fn thrown(f: &LibraryFunction, answer: Answer, give: Give) -> Thrown {
+            if answer.kind == THROWN {
+                // The host has it.
+                return Thrown::Error(String::new());
+            }
             match (f.instead)(f.library, answer, give) {
                 Ok(_) => "the prebuilt nshm answered with a task where a value was expected".into(),
                 Err(thrown) => thrown,
@@ -2564,7 +2889,7 @@ impl LibraryFunction {
 /// throws.
 fn instead(library: &'static Library, answer: Answer, give: Give) -> Result<TaskStart, Thrown> {
     if answer.kind != TASK {
-        return Err(error_of(library, answer.buffer));
+        return Err(error_of(library, answer));
     }
     let task = LibraryTask {
         library,
@@ -2579,17 +2904,33 @@ fn instead(library: &'static Library, answer: Answer, give: Give) -> Result<Task
 fn value_of(library: &'static Library, answer: Answer) -> Result<JsRaw, Thrown> {
     match answer.kind {
         VALUE => Ok(answer.value),
-        ERROR => Err(error_of(library, answer.buffer)),
-        _ => Err(malformed().into()),
+        _ => Err(error_of(library, answer)),
     }
 }
 
 #[cold]
-fn error_of(library: &'static Library, buffer: Buffer) -> Thrown {
-    let bytes = Bytes { library, buffer };
-    match decode(bytes.as_slice()) {
-        Ok(json) => thrown_of(&json),
-        Err(malformed) => malformed.into(),
+fn error_of(library: &'static Library, answer: Answer) -> Thrown {
+    let Answer {
+        kind,
+        value,
+        buffer,
+        ..
+    } = answer;
+    let class = class_at(value.0[0]);
+    let bytes = match kind {
+        ERROR | FIELDS => Bytes { library, buffer },
+        // The host has it.
+        THROWN => return Thrown::Error(String::new()),
+        _ => return malformed().into(),
+    };
+    if kind == FIELDS {
+        return with_fields(class, bytes.as_slice()).unwrap_or_else(Thrown::from);
+    }
+    let message = String::from_utf8_lossy(bytes.as_slice()).into_owned();
+    match class {
+        ErrorClass::Type => Thrown::Type(message),
+        ErrorClass::Range => Thrown::Range(message),
+        ErrorClass::Error => Thrown::Error(message),
     }
 }
 

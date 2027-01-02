@@ -784,11 +784,8 @@ fn an_unknown_question_is_an_error() {
     let how = ask(1000, &raw mut told);
     let app = &THIS_APP;
     let reply = Reply { app, how, told };
-    assert!(
-        reply
-            .checked()
-            .is_err_and(|e| e.0.contains("does not know"))
-    );
+    assert_eq!(reply.how, ERROR);
+    assert!(reply.text().contains("does not know"));
     for (i, question) in QUESTIONS.into_iter().enumerate() {
         assert_eq!(question as usize, i);
     }
@@ -1027,6 +1024,8 @@ fn libraries_of_earlier_releases_still_run() {
         for given in [json, Node::Bytes(vec![1]), Node::Date(1.0), string("a")] {
             assert_eq!(called("look", given.clone()), Ok(looked(given)));
         }
+        let named = |a, b| fields(vec![("a", Node::Number(a)), ("b", Node::Number(b))]);
+        assert_eq!(called("fields", named(1.0, 2.5)), Ok(named(2.0, 5.0)));
         assert_eq!(called("later", string("a")), Ok(string("later")));
         assert_eq!(called("works", Node::Undefined), Ok(Node::Number(42.0)));
         {
@@ -1058,7 +1057,17 @@ fn libraries_of_earlier_releases_still_run() {
         }
         let refused = |name, arg| called(name, arg).unwrap_err().message().to_owned();
         assert_eq!(refused("later", string("")), "nothing to say");
-        assert_eq!(refused("refuse", string("/a")), "too far");
+        for name in ["refuse", "refuseLater"] {
+            let Err(Thrown::Fields(error)) = called(name, string("/a")) else {
+                panic!("{name} did not fail with fields")
+            };
+            assert_eq!(error.class, ErrorClass::Range);
+            assert_eq!(error.message, "too far");
+            assert_eq!(
+                error.fields,
+                [("code", json!("EFAR")), ("path", json!("/a"))]
+            );
+        }
         assert_eq!(refused("boom", Node::Undefined), "boom");
         assert!(refused("next", string("a")).contains("expected"));
         assert!(refused("allowed", Node::Undefined).contains("build the nshm from source"));

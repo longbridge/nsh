@@ -11,7 +11,6 @@ use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     mem::MaybeUninit,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use rquickjs::qjs;
@@ -310,92 +309,49 @@ pub(crate) struct StringText {
     cx: Ctx,
     text: *const c_char,
     len: usize,
-    /// The string's own bytes, which QuickJS gives of ASCII only.
-    own: bool,
 }
 
 impl StringText {
     /// Of the live string `v`; `None` when QuickJS has no memory for it.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn of(cx: Ctx, v: Raw) -> Option<StringText> {
-        /// How far after the address of a string its own text starts, the
-        /// same for each. 0: not known yet.
-        static TEXT_AT: AtomicUsize = AtomicUsize::new(0);
-
-        #[cold]
-        #[inline(never)]
-        fn text_at(cx: Ctx) -> usize {
-            let Ok(ascii) = string(cx, "text") else {
-                let _ = take_exception(cx);
-                return usize::MAX;
-            };
-            let Some(text) = text_of(cx, ascii.raw()) else {
-                return usize::MAX;
-            };
-            let at = text.offset(ascii.raw());
-            TEXT_AT.store(at, Ordering::Relaxed);
-            at
-        }
-
-        #[inline(always)]
-        fn text_of(cx: Ctx, v: Raw) -> Option<StringText> {
-            let mut len = 0;
-            // SAFETY: a live string, whose text is freed on drop.
-            let text = unsafe { qjs::JS_ToCStringLen(cx, &mut len, v) };
-            (!text.is_null()).then_some(StringText {
-                cx,
-                text,
-                len,
-                own: false,
-            })
-        }
-
-        let mut text = text_of(cx, v)?;
-        let at = match TEXT_AT.load(Ordering::Relaxed) {
-            0 => text_at(cx),
-            at => at,
-        };
-        // SAFETY: an inline tag check. (A rope's text is another string's.)
-        let plain = unsafe { qjs::JS_VALUE_GET_TAG(v) } == qjs::JS_TAG_STRING;
-        // No other string's text fits that close after this one's start.
-        text.own = plain && text.offset(v) == at;
-        Some(text)
+        let mut len = 0;
+        // SAFETY: a live string, whose text is freed on drop.
+        let text = unsafe { qjs::JS_ToCStringLen(cx, &mut len, v) };
+        (!text.is_null()).then_some(StringText { cx, text, len })
     }
 
-    #[inline(always)]
-    fn offset(&self, v: Raw) -> usize {
-        // SAFETY: an address of a live string, not read.
-        let start = unsafe { qjs::JS_VALUE_GET_PTR(v) } as usize;
-        (self.text as usize).wrapping_sub(start)
+    /// Of the live atom `name`, as [`StringText::of`].
+    #[inline]
+    pub(crate) fn of_atom(cx: Ctx, name: qjs::JSAtom) -> Option<StringText> {
+        let mut len = 0;
+        // SAFETY: as above.
+        let text = unsafe { qjs::JS_AtomToCStringLen(cx, &mut len, name) };
+        let len = len as usize;
+        (!text.is_null()).then_some(StringText { cx, text, len })
     }
 
     /// UTF-8, but for lone surrogates as 3-byte sequences.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: what QuickJS gave, until it is freed.
         unsafe { std::slice::from_raw_parts(self.text.cast(), self.len) }
     }
 
     /// The text, if it has no lone surrogates.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn utf8(&self) -> Result<&str, std::str::Utf8Error> {
-        if self.own {
-            // SAFETY: ASCII.
-            return Ok(unsafe { std::str::from_utf8_unchecked(self.bytes()) });
+        let bytes = self.bytes();
+        if bytes.is_ascii() {
+            // SAFETY: just checked. (Names are short: this takes less.)
+            return Ok(unsafe { std::str::from_utf8_unchecked(bytes) });
         }
-        std::str::from_utf8(self.bytes())
-    }
-
-    /// Where the string itself has the text, which stays there as long as the
-    /// string: of ASCII only.
-    #[inline(always)]
-    pub(crate) fn own(&self) -> Option<*const [u8]> {
-        self.own.then(|| std::ptr::from_ref(self.bytes()))
+        std::str::from_utf8(bytes)
     }
 }
 
 impl Drop for StringText {
-    #[inline(always)]
+    #[inline]
     fn drop(&mut self) {
         // SAFETY: QuickJS's, freed once.
         unsafe { qjs::JS_FreeCString(self.cx, self.text) };

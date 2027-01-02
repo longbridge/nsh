@@ -1,6 +1,7 @@
 //! The nshm of the prebuilt libraries kept in this directory, one for each
 //! release that changed how they are called: every later nsh runs them.
 use std::{
+    collections::BTreeMap,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
@@ -57,6 +58,10 @@ impl Abi {
     pub fn echo(value: JsonValue) -> JsonValue {
         value
     }
+    /// The same fields, each twice its number.
+    pub fn fields(all: BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+        all.into_iter().map(|(name, n)| (name, n * 2.0)).collect()
+    }
     /// What it is, by every question a value answers.
     pub fn look(given: Look) -> Look {
         given
@@ -66,6 +71,10 @@ impl Abi {
         Err(JsError::Range("too far".to_owned())
             .with_code("EFAR")
             .with("path", path))
+    }
+    /// Fails later.
+    pub async fn refuse_later(path: String) -> Result<(), JsError> {
+        Self::refuse(path)
     }
     /// Panics.
     pub fn boom() {

@@ -141,13 +141,17 @@ impl Classes {
 
 /// The atoms of the names prebuilt libraries read and set fields by, each in
 /// the place its text gives: this spares a library's field the search for the
-/// atom, which makes up for the call across. One whose place is taken is
-/// searched for each time.
+/// atom, which makes up for the call across. Some of the names that find another
+/// there take its place. Where most do, as the keys of a large map, the names are
+/// left alone for a while: each is searched for, as from source.
 struct LibraryNames {
     cx: Ctx,
-    /// How many names found their place taken: the keys of a large map fill
-    /// the places, and would keep the names of types out for good.
-    missed: Cell<usize>,
+    /// How many names found another in their place.
+    misses: Cell<u32>,
+    /// How many more of them lately than found their own.
+    missed: Cell<u32>,
+    /// How many of the next names are not looked at.
+    skipped: Cell<u32>,
     names: Box<[Cell<LibraryName>; LibraryNames::LEN]>,
 }
 
@@ -160,46 +164,28 @@ struct LibraryName {
     atom: qjs::JSAtom,
 }
 
+impl LibraryName {
+    const NONE: LibraryName = LibraryName {
+        text: [0; LibraryNames::LONGEST],
+        len: 0,
+        atom: qjs::JS_ATOM_NULL,
+    };
+}
+
 impl LibraryNames {
     const LEN: usize = 256;
     const LONGEST: usize = 27;
+    /// So many names missed leave so many alone.
+    const MISSED: u32 = 16;
+    const SKIPPED: u32 = 1024;
 
     fn new(cx: Ctx) -> Self {
-        let none = LibraryName {
-            text: [0; Self::LONGEST],
-            len: 0,
-            atom: qjs::JS_ATOM_NULL,
-        };
         Self {
             cx,
+            misses: Cell::new(0),
             missed: Cell::new(0),
-            names: Box::new(std::array::from_fn(|_| Cell::new(none))),
-        }
-    }
-
-    /// Many missed names get places, but not in a call inside another: that
-    /// one may be at a field, whose atom has to stay.
-    fn miss(&self) {
-        self.missed.set(self.missed.get() + 1);
-        if self.missed.get() > Self::LEN {
-            let Classes { depth, reading, .. } = classes(self.cx);
-            if depth.get() + reading.get() == 1 {
-                self.clear();
-            }
-        }
-    }
-
-    #[cold]
-    fn clear(&self) {
-        self.missed.set(0);
-        for name in self.names.iter() {
-            let none = LibraryName {
-                text: [0; Self::LONGEST],
-                len: 0,
-                atom: qjs::JS_ATOM_NULL,
-            };
-            // SAFETY: the reference `keep` took; freeing none is nothing.
-            unsafe { qjs::JS_FreeAtom(self.cx, name.replace(none).atom) };
+            skipped: Cell::new(0),
+            names: Box::new(std::array::from_fn(|_| Cell::new(LibraryName::NONE))),
         }
     }
 
@@ -218,45 +204,80 @@ impl LibraryNames {
     /// The atom of `name`, if it is kept (or is from now on).
     #[inline(always)]
     fn atom(&self, name: &str) -> Option<qjs::JSAtom> {
-        let place = &self.names[Self::place(name)];
-        // SAFETY: of this thread, and only `keep` and `clear` write one,
-        // neither while it is read.
-        let kept = unsafe { &*place.as_ptr() };
-        if kept.atom == qjs::JS_ATOM_NULL {
-            return self.keep(place, name);
+        let skipped = self.skipped.get();
+        if skipped != 0 {
+            self.skipped.set(skipped - 1);
+            return None;
         }
+        let place = &self.names[Self::place(name)];
+        // SAFETY: of this thread, and only `keep` writes one, not while it is
+        // read.
+        let kept = unsafe { &*place.as_ptr() };
         let len = name.len();
         let same = len == usize::from(kept.len)
             && len <= Self::LONGEST
             && kept.text[..len] == *name.as_bytes();
-        if !same {
-            self.miss();
-            return None;
+        if !same || kept.atom == qjs::JS_ATOM_NULL {
+            return self.keep(place, name);
+        }
+        let missed = self.missed.get();
+        if missed != 0 {
+            self.missed.set(missed - 1);
         }
         Some(kept.atom)
     }
 
     #[cold]
+    #[inline(never)]
     fn keep(&self, place: &Cell<LibraryName>, name: &str) -> Option<qjs::JSAtom> {
+        let before = place.get().atom;
+        if before != qjs::JS_ATOM_NULL {
+            self.missed.set(self.missed.get() + 1);
+            if self.missed.get() == Self::MISSED {
+                self.missed.set(0);
+                self.skipped.set(Self::SKIPPED);
+            }
+            // One in four: that is less work, and enough for the names of types
+            // to get their places back.
+            self.misses.set(self.misses.get().wrapping_add(1));
+            if self.misses.get() % 4 != 0 {
+                return None;
+            }
+            // The call this one is in may be at a field, whose atom has to
+            // stay.
+            let Classes { depth, reading, .. } = classes(self.cx);
+            if depth.get() + reading.get() > 1 {
+                return None;
+            }
+        }
         // Of another name `JS_NewAtomLen` may give another atom another time:
         // it compares bytes.
         let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic());
         if !plain || name.len() > Self::LONGEST {
             return None;
         }
-        // (A failure stays pending for the search to fail with again.)
-        let atom = js::new_atom(self.cx, name).ok()?;
+        let Ok(atom) = js::new_atom(self.cx, name) else {
+            // The search fails with it again.
+            let _ = js::take_exception(self.cx);
+            return None;
+        };
         let mut text = [0; Self::LONGEST];
         text[..name.len()].copy_from_slice(name.as_bytes());
         let len = name.len() as u8;
         place.set(LibraryName { text, len, atom });
+        // SAFETY: the reference an earlier `keep` took; freeing none is
+        // nothing.
+        unsafe { qjs::JS_FreeAtom(self.cx, before) };
         Some(atom)
     }
 }
 
 impl Drop for LibraryNames {
     fn drop(&mut self) {
-        self.clear();
+        for name in self.names.iter() {
+            // SAFETY: as in `keep`.
+            unsafe { qjs::JS_FreeAtom(self.cx, name.get().atom) };
+        }
     }
 }
 
@@ -692,17 +713,22 @@ pub(crate) fn error_value(cx: Ctx, thrown: &Thrown) -> V {
         Thrown::Error(m) => (ErrorClass::Error, m, &[][..]),
         Thrown::Fields(f) => (f.class, &f.message, &f.fields[..]),
     };
-    let _ = match class {
-        ErrorClass::Type => js::type_error(cx, message),
-        ErrorClass::Range => js::range_error(cx, message),
-        ErrorClass::Error => throw_error(cx, message),
-    };
-    let error = js::take_exception(cx);
+    let error = new_error(cx, class, message);
     for (key, value) in fields {
         let value = V::own(cx, crate::host::json_to_js(cx, value));
         let _ = js::define(cx, error.raw(), key, value, true);
     }
     error
+}
+
+fn new_error(cx: Ctx, class: nsh_core::element::ErrorClass, message: &str) -> V {
+    use nsh_core::element::ErrorClass;
+    let _ = match class {
+        ErrorClass::Type => js::type_error(cx, message),
+        ErrorClass::Range => js::range_error(cx, message),
+        ErrorClass::Error => throw_error(cx, message),
+    };
+    js::take_exception(cx)
 }
 
 pub(crate) fn throw_error(cx: Ctx, message: &str) -> Throw {
@@ -770,6 +796,9 @@ pub(crate) struct CallHost<'a> {
     view: Option<nsh_core::NodeId>,
 }
 
+/// The error of an operation that threw.
+const THREW: &str = "a JS exception was thrown";
+
 impl<'a> CallHost<'a> {
     pub(crate) fn new(cx: Ctx, this: Raw, new_target: Raw, args: js::Args<'a>) -> Self {
         Self {
@@ -800,7 +829,7 @@ impl<'a> CallHost<'a> {
     /// pending).
     fn threw(&self) -> PropError {
         self.pending.set(true);
-        PropError("a JS exception was thrown".to_owned())
+        PropError(THREW.to_owned())
     }
 
     fn checked(&self, r: R<V>) -> Result<JsRaw, PropError> {
@@ -985,6 +1014,7 @@ const _: () = assert!(
             && qjs::JS_TAG_EXCEPTION as u32 == tag::FAILED
             && qjs::JS_TAG_FLOAT64 as u32 == tag::FLOAT
             && qjs::JS_TAG_STRING as u32 == tag::STRING
+            && qjs::JS_TAG_STRING_ROPE as u32 == tag::ROPE
             && align_of::<Raw>() == align_of::<JsRaw>()
 );
 
@@ -1024,6 +1054,38 @@ impl Lend for CallHost<'_> {
                     unsafe extern "C" fn(Ctx, c_int, *const Raw) -> Raw,
                     unsafe extern "C" fn(*mut c_void, c_int, *const JsRaw) -> JsRaw,
                 >(qjs::JS_NewArrayFrom),
+                new_date: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, f64) -> Raw,
+                    unsafe extern "C" fn(*mut c_void, f64) -> JsRaw,
+                >(qjs::JS_NewDate),
+                new_bytes: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, *const u8, qjs::size_t) -> Raw,
+                    unsafe extern "C" fn(*mut c_void, *const u8, usize) -> JsRaw,
+                >(qjs::JS_NewUint8ArrayCopy),
+                text: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, *mut qjs::size_t, Raw, bool) -> *const c_char,
+                    unsafe extern "C" fn(*mut c_void, *mut usize, JsRaw, bool) -> *const u8,
+                >(qjs::JS_ToCStringLen2),
+                free_text: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, *const c_char),
+                    unsafe extern "C" fn(*mut c_void, *const u8),
+                >(qjs::JS_FreeCString),
+                is_array: std::mem::transmute::<
+                    unsafe extern "C" fn(Raw) -> bool,
+                    unsafe extern "C" fn(JsRaw) -> bool,
+                >(qjs::JS_IsArray),
+                length: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, Raw, *mut i64) -> c_int,
+                    unsafe extern "C" fn(*mut c_void, JsRaw, *mut i64) -> c_int,
+                >(qjs::JS_GetLength),
+                is_date: std::mem::transmute::<
+                    unsafe extern "C" fn(Raw) -> bool,
+                    unsafe extern "C" fn(JsRaw) -> bool,
+                >(qjs::JS_IsDate),
+                to_number: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, *mut f64, Raw) -> c_int,
+                    unsafe extern "C" fn(*mut c_void, *mut f64, JsRaw) -> c_int,
+                >(qjs::JS_ToFloat64),
             })
         },
         false => None,
@@ -1033,8 +1095,25 @@ impl Lend for CallHost<'_> {
         self.cx.cast()
     }
 
-    fn thrown(&self) -> PropError {
-        self.threw()
+    fn budget(&self) -> (*const Cell<usize>, usize) {
+        (&self.entries, crate::protocol::JSON_ENTRIES)
+    }
+
+    fn thrown(&self) -> &'static str {
+        self.pending.set(true);
+        THREW
+    }
+
+    fn new_error(&self, class: nsh_core::element::ErrorClass, message: &str) -> Option<JsRaw> {
+        Some(match self.pending.get() {
+            true => self.undefined(),
+            false => to_raw(new_error(self.cx, class, message).take()),
+        })
+    }
+
+    fn throw(&self, error: JsRaw) {
+        js::throw(self.cx, V::own(self.cx, from_raw(error)));
+        self.pending.set(true);
     }
 
     unsafe fn of<'h>(host: &'h (dyn JsHost + 'h)) -> Option<&'h Self> {
@@ -1055,67 +1134,94 @@ impl Lend for CallHost<'_> {
         unsafe { std::slice::from_raw_parts(args.as_ptr().cast(), args.len()) }
     }
 
-    fn lend_string(&self, v: JsRaw, take: &mut dyn FnMut(&[u8])) -> Option<Option<&[u8]>> {
-        let v = from_raw(v);
-        // SAFETY: a tag check of a live value.
-        if !unsafe { qjs::JS_IsString(v) } {
-            return None;
+    fn lend_bytes(&self, raw: JsRaw, any: bool, take: impl FnOnce(&[u8])) -> Option<Option<&[u8]>> {
+        let v = from_raw(raw);
+        let uint8 = qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as c_int;
+        // SAFETY: a class check of a live value, whose bytes are lent until the
+        // library's next step: no JS runs before it, which could detach them.
+        unsafe {
+            if (any || qjs::JS_GetTypedArrayType(v) == uint8)
+                && let Some(bytes) = js::bytes_of(self.cx, v)
+            {
+                return Some(Some(bytes));
+            }
         }
-        let text = js::StringText::of(self.cx, v)?;
-        if let Some(own) = text.own() {
-            // SAFETY: it stays when QuickJS has the text back, until `v` goes.
-            return Some(Some(unsafe { &*own }));
-        }
-        match text.utf8() {
-            Ok(text) => take(text.as_bytes()),
-            Err(_) => take(js::from_wtf8(text.bytes()).as_bytes()),
-        }
+        // Of a large file, read from it, or none.
+        let bytes = if any {
+            self.buffer(raw)
+        } else {
+            self.bytes(raw)
+        };
+        take(&bytes?);
         Some(None)
     }
 
-    fn lend_bytes(&self, raw: JsRaw, take: &mut dyn FnMut(&[u8])) -> bool {
-        let v = from_raw(raw);
-        #[cfg(not(target_arch = "wasm32"))]
-        if crate::web::file_bytes::pieces(self.cx, v).is_some() {
-            return self.bytes(raw).map(|bytes| take(&bytes)).is_some();
+    fn lend_keys(&self, v: JsRaw, mut take: impl FnMut(usize, &str)) -> Result<(), PropError> {
+        let keys = crate::dom::OwnKeys::of(self.cx, from_raw(v)).map_err(|_| self.threw())?;
+        self.read(keys.len())?;
+        for key in keys.atoms() {
+            let text = js::StringText::of_atom(self.cx, key).ok_or_else(|| self.threw())?;
+            match text.utf8() {
+                Ok(key) => take(keys.len(), key),
+                Err(_) => take(keys.len(), &js::from_wtf8(text.bytes())),
+            }
         }
-        let uint8 = Some(qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as c_int);
-        if js::view(self.cx, v).is_none_or(|view| view.kind != uint8) {
-            return false;
-        }
-        // SAFETY: lent for `take` only, which runs no JS that could detach
-        // the buffer.
-        unsafe { js::bytes_of(self.cx, v) }.map(take).is_some()
+        Ok(())
     }
 
+    #[inline]
     fn named_field(&self, v: JsRaw, name: &str) -> Result<JsRaw, PropError> {
-        let names = self.library_names();
+        // (An empty error: the exception that is pending.)
+        let threw = || {
+            self.pending.set(true);
+            PropError(String::new())
+        };
         let object = from_raw(v);
-        // SAFETY: an inline tag check.
-        if unsafe { qjs::JS_IsObject(object) }
-            && let Some(atom) = names.atom(name)
-        {
-            self.read(1)?;
-            // SAFETY: a live object (getters may run JS).
-            let value = unsafe { qjs::JS_GetProperty(self.cx, object, atom) };
-            // SAFETY: an inline tag check.
-            return match unsafe { qjs::JS_IsException(value) } {
-                true => Err(self.threw()),
-                false => Ok(to_raw(value)),
-            };
+        if !js::is_object(object) {
+            return self.field(v, name);
         }
-        self.field(v, name)
+        self.read(1)?;
+        let kept = self.library_names().atom(name);
+        let atom = match kept {
+            Some(atom) => atom,
+            None => js::new_atom(self.cx, name).map_err(|Throw| threw())?,
+        };
+        // SAFETY: a live object (getters may run JS), and an atom that is kept
+        // or ours to free.
+        let value = unsafe {
+            let value = qjs::JS_GetProperty(self.cx, object, atom);
+            if kept.is_none() {
+                qjs::JS_FreeAtom(self.cx, atom);
+            }
+            value
+        };
+        // SAFETY: an inline tag check.
+        match unsafe { qjs::JS_IsException(value) } {
+            true => Err(threw()),
+            false => Ok(to_raw(value)),
+        }
     }
 
+    #[inline]
     fn set_named_field(&self, obj: JsRaw, name: &str, value: JsRaw) -> Result<(), PropError> {
-        let names = self.library_names();
-        let Some(atom) = names.atom(name) else {
-            return self.set_field(obj, name, value);
+        let kept = self.library_names().atom(name);
+        let atom = match kept {
+            Some(atom) => atom,
+            None => js::new_atom(self.cx, name).map_err(|Throw| {
+                self.free(value);
+                self.threw()
+            })?,
         };
-        // SAFETY: a live object, which takes the value.
+        // SAFETY: a live object, which takes the value, and an atom that is
+        // kept or ours to free.
         let set = unsafe {
+            let (object, value) = (from_raw(obj), from_raw(value));
             let flags = qjs::JS_PROP_C_W_E as c_int;
-            qjs::JS_DefinePropertyValue(self.cx, from_raw(obj), atom, from_raw(value), flags)
+            let set = qjs::JS_DefinePropertyValue(self.cx, object, atom, value, flags);
+            if kept.is_none() {
+                qjs::JS_FreeAtom(self.cx, atom);
+            }
+            set
         };
         if set < 0 { Err(self.threw()) } else { Ok(()) }
     }
@@ -3110,6 +3216,29 @@ pub(crate) mod tests {
                 numbers.values().sum()
             }
 
+            /// As they came.
+            pub(crate) fn same(
+                numbers: std::collections::BTreeMap<String, f64>,
+            ) -> std::collections::BTreeMap<String, f64> {
+                numbers
+            }
+
+            /// As they came.
+            pub(crate) fn lists(lists: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+                lists
+            }
+
+            /// As they came.
+            pub(crate) fn times(times: Vec<std::time::SystemTime>) -> Vec<std::time::SystemTime> {
+                times
+            }
+
+            /// Fails.
+            pub(crate) fn fail(why: String) -> Result<(), nsh_core::element::JsError> {
+                let error = nsh_core::element::JsError::Range(why).with_code("ENO");
+                Err(error.with("at", nsh_core::JsonValue::from(vec![1, 2])))
+            }
+
             /// As it came.
             pub(crate) fn echo(value: nsh_core::JsonValue) -> nsh_core::JsonValue {
                 value
@@ -3218,6 +3347,28 @@ pub(crate) mod tests {
                 for (const value of ["half \ud83d", { get a() { throw new RangeError("getter"); } }, deep])
                     show(attempt(() => Orders.echo(value)));
                 show(attempt(() => Orders.echo(Array(2000000))));
+                // What is thrown: of its class, with its fields, and what a
+                // getter threw as it is.
+                const mine = new RangeError("mine");
+                const thrown = (f) => {
+                    try { f(); } catch (e) {
+                        const { message, ...fields } = Object.getOwnPropertyDescriptors(e);
+                        delete fields.stack;
+                        return JSON.stringify([e === mine, e.name, message.value, fields]);
+                    }
+                };
+                for (const why of ["no", "", "half \ud83d\0"]) show(thrown(() => Orders.fail(why)));
+                show(thrown(() => Orders.show({ get name() { throw mine; } })));
+                show(thrown(() => Orders.same(new Proxy({}, { ownKeys() { throw mine; } }))));
+                show(thrown(() => Orders.lists([new Proxy([], { get() { throw mine; } })])));
+                show(thrown(() => Orders.show({ get name() { thrown(() => Orders.fail("")); return 1; } })));
+                // Lists and dates, which the engine's own functions read.
+                class Seven extends Date { valueOf() { return 7; } }
+                class Never extends Date { valueOf() { throw mine; } }
+                for (const lists of [[[1, -0], []], [1], [{ length: 1, 0: 1 }], [Array(1 << 20)], [Array(1 << 19).fill(1), Array(1 << 19)]])
+                    show(attempt(() => Orders.lists(lists)).slice(0, 200));
+                for (const time of [new Date(5), new Date(NaN), new Seven(1), new Never(1), 5, null, {}])
+                    show(attempt(() => Orders.times([time])));
                 // A text of many parts, which the engine joins when it is read.
                 let parts = "";
                 for (let i = 0; i < 3000; i++) parts += `${i} a part of a text that is long `;
@@ -3229,6 +3380,7 @@ pub(crate) mod tests {
                     get total() { return Orders.sum(names); },
                 });
                 for (let i = 0; i < 3; i++) {
+                    show(attempt(() => Object.entries(Orders.same(names)).every(([key, n]) => key === `key${n}`)));
                     show(attempt(() => Orders.sum(names)));
                     show(attempt(() => Orders.show(inside(2))));
                     show(attempt(() => Orders.show(new Proxy({}, { get: () => (Orders.sum(names), undefined) }))));
@@ -3337,12 +3489,19 @@ pub(crate) mod tests {
             // SAFETY: an entry of this process.
             let prebuilt = unsafe { registry(entry) }.unwrap();
             let source = shown(set());
-            assert_eq!(source.len(), 42, "{source:#?}");
+            assert_eq!(source.len(), 64, "{source:#?}");
             assert_eq!(source[0], r#""Some(\"book\") Some(42.0)""#);
             assert_eq!(source[12], "\"half \u{fffd}\"");
             assert_eq!(source[16], r#""[3, 4]""#);
             assert_eq!(source[21], "300000");
-            assert_eq!(source[33], "1999000");
+            let has = |start: &str| source.iter().any(|line| line.starts_with(start));
+            assert!(
+                has(r#"[false,"RangeError","no",{"code":{"value":"ENO""#),
+                "{source:#?}"
+            );
+            assert!(has(r#"[true,"RangeError","mine",{}"#), "{source:#?}");
+            assert!(has(r#"["1970-01-01T00:00:00.007Z"]"#), "{source:#?}");
+            assert!(has("1999000"), "{source:#?}");
             assert_eq!(shown(prebuilt), source);
         }
     }
