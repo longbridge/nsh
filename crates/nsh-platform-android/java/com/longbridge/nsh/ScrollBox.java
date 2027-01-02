@@ -1619,6 +1619,11 @@ final class ScrollBox extends FrameLayout implements Node {
     private int owedX, owedY;
     /** Some of it is a {@code scrollToPx}'s, which may wait for content to come. */
     private boolean owedToCommand;
+    /**
+     * How far short of what this batch's {@code scrollByPx} asked the view stayed (px). A list's rows are led by what
+     * it asked, to stay where they show: {@link Mounter} takes this back from where they start to slide.
+     */
+    int missedX, missedY;
 
     void scrollByPx(int dx, int dy) {
         applied++;
@@ -1634,6 +1639,8 @@ final class ScrollBox extends FrameLayout implements Node {
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
         capOwed();
+        missedX += fromX + dx - scroller.getScrollX();
+        missedY += fromY + dy - scroller.getScrollY();
         // A fling in flight moves with the view: its next frame continues from here
         if (scroller instanceof VScroll) ((VScroll) scroller).glide.shift(scroller.getScrollY() - fromY);
         else if (scroller instanceof HScroll) ((HScroll) scroller).glide.shift(scroller.getScrollX() - fromX);
