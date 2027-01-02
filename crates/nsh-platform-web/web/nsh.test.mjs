@@ -4721,6 +4721,92 @@ test("alerts stay above a dialog presented over the window after them", () => {
   });
 });
 
+test("stop() cancels pending modal enter, show, and dismiss timers so no stale events fire", (t) => {
+  const { document, requestAnimationFrame, cancelAnimationFrame, setTimeout, clearTimeout } = globalThis;
+  const rafs = [];
+  const timers = new Map();
+  let nextTimer = 1;
+  globalThis.document = { activeElement: null, body: {}, fullscreenElement: null };
+  globalThis.requestAnimationFrame = (fn) => {
+    rafs.push(fn);
+    return rafs.length;
+  };
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.setTimeout = (fn, ms) => {
+    const id = nextTimer++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    timers.delete(id);
+  };
+  t.after(() => {
+    Object.assign(globalThis, { document, requestAnimationFrame, cancelAnimationFrame, setTimeout, clearTimeout });
+  });
+
+  const makeModal = (id) => {
+    const el = fakeElement("div");
+    el._id = id;
+    el._kind = "modal";
+    el._modal = { animation: "fade" };
+    el._events = new Set(["onShow", "onDismiss"]);
+    el.isConnected = true;
+    el.remove = () => {};
+    return el;
+  };
+
+  const { player, sent } = fakePlayer();
+  player.root = fakeElement("div");
+  player.root.children = [];
+  player.root.contains = () => false;
+  player.placeModal = () => {};
+  player.hideModal = () => {};
+  player.scopeFocus = () => {};
+  player.syncHistorySoon = () => {};
+  player.topModal = () => null;
+  player.wheelGone = () => {};
+  player.endNavShader = () => {};
+  player.releaseFrame = () => {};
+  player.dropLeftWith = () => {};
+
+  // Case 1: modal stopped while still waiting on rAF / _enterTimer.
+  const enteringModal = makeModal(2);
+  player.present(enteringModal);
+  assert.equal(Boolean(enteringModal._entering), true);
+  assert.equal(timers.size, 1);
+
+  // Case 2: modal stopped while waiting on _showTimer (350ms).
+  const showingModal = makeModal(3);
+  player.present(showingModal);
+  // Drain the two frames so `enter` runs and schedules `_showTimer`.
+  while (rafs.length > 0) rafs.shift()();
+  assert.ok(showingModal._showTimer > 0);
+
+  // Case 3: modal stopped while waiting on _dismissTimer (350ms).
+  const dismissingModal = makeModal(4);
+  player.present(dismissingModal);
+  player.dismiss(dismissingModal);
+  assert.ok(dismissingModal._dismissTimer > 0);
+
+  (player.goneModals ??= new Set()).add(enteringModal);
+  const sentBeforeStop = events(sent).length;
+
+  player.stop();
+  assert.equal(enteringModal._entering, false);
+  assert.equal(enteringModal._enterTimer, 0);
+  assert.equal(showingModal._showTimer, 0);
+  assert.equal(dismissingModal._leaving, false);
+  assert.equal(dismissingModal._dismissTimer, 0);
+  assert.equal(player.modalViews?.size ?? 0, 0);
+  assert.equal(player.goneModals?.size ?? 0, 0);
+  assert.equal(timers.size, 0, "all modal timers cleared on stop");
+
+  // Draining any queued rAF callbacks after stop must not schedule timers or emit events.
+  while (rafs.length > 0) rafs.shift()();
+  assert.equal(timers.size, 0);
+  assert.equal(events(sent).length, sentBeforeStop);
+});
+
 test("an alert describes its message, unless the message is its title", () => {
   const saved = globalThis.document;
   globalThis.document = {
