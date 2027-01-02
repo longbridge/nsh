@@ -3881,6 +3881,57 @@ fn a_list_below_a_header_renders_the_rows_in_the_pages_viewport() {
     assert_eq!(frame_of(&batch, cell), Some(rect(0.0, 2000.0, 320.0, 50.0)));
 }
 
+/// A zoomed page shows less of its content, or more: a list in its viewport
+/// renders the rows that show then, and what it asks of the page is in the
+/// points the page scrolls by.
+#[test]
+fn a_list_in_a_zoomed_page_renders_the_rows_that_show() {
+    let mut c = core();
+    page(&mut c, 100.0, &[100]);
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(crate::ops::ScrollProp::MaxZoom(2.0)),
+    })
+    .unwrap();
+    c.commit();
+    // 1000 to 1200 of the content show, which is 900 to 1100 of the list,
+    // and as much more is rendered on either side.
+    c.set_zoom(2, 2.0);
+    c.set_scroll_offset(2, point(px(0.0), px(2000.0)), 0);
+    c.commit();
+    assert_eq!(bound_items(&c, 4), (14..=26).collect::<Vec<_>>());
+    // The four rows above row 18 are 10 taller than estimated: it stays in
+    // its place on the screen.
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 60.0);
+    let batch = c.commit().unwrap();
+    assert_eq!(page_scrolls(&batch), [(false, 80.0)]);
+
+    let to_row = |index| Op::Command {
+        id: 4,
+        command: Command::ScrollToIndex {
+            index,
+            animated: false,
+            view_position: crate::geometry::Percentage(0.0),
+            view_offset: px(0.0),
+        },
+    };
+    let mut c = core();
+    page(&mut c, 100.0, &[100]);
+    c.commit();
+    // Zoomed out, the first 800 of the content show without a scroll.
+    c.set_zoom(2, 0.5);
+    c.commit();
+    assert_eq!(bound_items(&c, 4), (0..=30).collect::<Vec<_>>());
+
+    c.set_zoom(2, 2.0);
+    c.apply(to_row(10)).unwrap();
+    assert_eq!(page_scrolls(&c.commit().unwrap()), [(true, 1200.0)]);
+    // As far as the page scrolls.
+    c.apply(to_row(99)).unwrap();
+    assert_eq!(page_scrolls(&c.commit().unwrap()), [(true, 9820.0)]);
+}
+
 #[test]
 fn a_list_far_below_the_viewport_renders_nothing() {
     let mut c = core();
