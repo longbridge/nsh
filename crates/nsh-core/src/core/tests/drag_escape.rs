@@ -241,7 +241,7 @@ fn escape_cancels_the_drag_while_a_shortcut_is_recorded() {
         // As `suspend_shortcuts` does.
         let mut keys = c.components.executor.keys.borrow_mut();
         keys.suspended += 1;
-        keys.changed = true;
+        keys.list.changes += 1;
     }
     commit(&mut c, &mut mounted);
     assert_eq!(fired(&mounted, false), [None; 16], "the recorder's");

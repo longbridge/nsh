@@ -1,33 +1,24 @@
 //! `keymap` (`nsh`) on nshs: the host side of `runtime/keymap.ts`. As on
 //! nsh-js (`nsh-js/src/keymap.rs`), the keystrokes are parsed and labelled
 //! by the core (`nsh_core::keymap`), the action keymap is the core's
-//! [`ActionKeymap`], and every change sends the surface's whole table to
-//! the core (`Prop::Keymap` on the root); the platform reports the binding
-//! that fired with the root's `onKeyCommand`, which `runtime/keymap.ts`
-//! listens to. The handlers stay in TypeScript, keyed by the ids given
-//! here.
+//! [`ActionKeymap`], and a turn that changed them sends the surface's whole
+//! table to the core (`Prop::Keymap` on the root); the platform reports the
+//! binding that fired with the root's `onKeyCommand`, which
+//! `runtime/keymap.ts` listens to. The handlers stay in TypeScript, keyed by
+//! the ids given here.
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
     NodeId, Op, Prop, ROOT_ID,
     actions::{Action, ActionKeymap},
-    keymap::{KeyBinding, Keystroke, OverFocused, When, apple_keys},
+    keymap::{KeyBinding, KeyBindings, Keystroke, OverFocused, When, apple_keys},
     platform::Environment,
 };
 use nshs::{HostError, HostModule};
 use serde_json::{Value, json};
 
 use crate::{Json, Shared};
-
-/// A binding made by `keymap.bind(keystroke, handler)`.
-struct Binding {
-    id: u32,
-    keystroke: Keystroke,
-    options: Options,
-    /// The window it fires in, as its root node (`None`: any).
-    window: Option<NodeId>,
-}
 
 /// How a binding fires: `keymap.bind`'s options.
 #[derive(Clone, Copy)]
@@ -70,16 +61,20 @@ struct ActionHandler {
 /// The keymap's part of [`Shared`].
 #[derive(Default)]
 pub(crate) struct Keymap {
-    /// Oldest first.
-    bindings: Vec<Binding>,
-    /// The last id given.
-    next: u32,
+    /// Those of `keymap.bind(keystroke, handler)`, by who makes each (a
+    /// number of `runtime/keymap.ts`, which has what they run).
+    bindings: KeyBindings<u32, ()>,
     /// The action keymap: the platform's defaults and the app's tables
     /// (made on first use).
     actions: Option<ActionKeymap>,
     /// Oldest first.
     handlers: Vec<ActionHandler>,
-    /// The keystrokes sent for actions, by `id - ACTION_IDS`.
+    /// The last id given to one of them.
+    last_handler: u32,
+    /// An action's keystroke or handler came or went since the last table.
+    actions_changed: bool,
+    /// The keystrokes of the action keymap at the last table, by `id -
+    /// ACTION_IDS`. It only grows, so one has the same id in every table.
     action_keys: Vec<Keystroke>,
 }
 
@@ -108,45 +103,31 @@ impl Keymap {
     fn table(&mut self, env: &Environment) -> nsh_core::keymap::Keymap {
         // Contexts come from the focus chain; until elements carry them,
         // only root bindings (no context) fire here (as on nsh-js).
-        self.action_keys = if self.handlers.is_empty() {
-            Vec::new()
-        } else {
-            let handlers = std::mem::take(&mut self.handlers);
-            let actions = self.actions(env);
-            let keys = actions
-                .keystrokes()
-                .into_iter()
-                .filter(|key| {
-                    actions
-                        .resolve(key, &[])
-                        .is_some_and(|action| handlers.iter().any(|h| h.name == action.name()))
-                })
-                .collect();
-            self.handlers = handlers;
-            keys
-        };
-        let mut table: Vec<KeyBinding> = self
-            .action_keys
-            .iter()
-            .enumerate()
-            .map(|(i, key)| KeyBinding::new(ACTION_IDS + i as u32, *key, When::Auto, false))
-            .collect();
-        table.extend(self.bindings.iter().map(|b| {
-            let binding = KeyBinding::new(b.id, b.keystroke, b.options.when, b.options.repeat)
-                .passing_through(b.options.pass_through)
-                .focus_keys(b.options.for_focus)
-                .over_focused(b.options.over_focused);
-            match b.window {
-                Some(window) => binding.in_window(window),
-                None => binding,
+        let most = self.bindings.iter().size_hint().1.unwrap_or_default();
+        let mut table = Vec::with_capacity(most);
+        if !self.handlers.is_empty() {
+            let keys = self.actions(env).keystrokes();
+            let actions = self.actions.as_ref();
+            for (id, &key) in (ACTION_IDS..).zip(&keys) {
+                let action = actions.and_then(|a| a.resolve(&key, &[]));
+                if action.is_some_and(|a| self.handlers.iter().any(|h| h.name == a.name())) {
+                    table.push(KeyBinding::new(id, key, When::Auto, false));
+                }
             }
-        }));
+            self.action_keys = keys;
+        }
+        table.extend(self.bindings.iter().map(|(&binding, ..)| binding));
         nsh_core::keymap::Keymap::new(table)
     }
 }
 
-/// Sends the table to the core.
-fn send(s: &mut Shared) {
+/// Sends the table to the core, if it is another than the last one. Once a
+/// turn, as its ops are taken: a binding that an effect makes again as it
+/// runs again leaves the same table.
+pub(crate) fn send(s: &mut Shared) {
+    if !(s.keymap.bindings.settle() | std::mem::take(&mut s.keymap.actions_changed)) {
+        return;
+    }
     let env = s.env;
     let table = s.keymap.table(&env);
     s.ops.push(Op::SetProp {
@@ -243,13 +224,17 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         let keys = s.keymap.actions(&env).keystrokes_for(&name, &[]);
         Value::Array(keys.iter().map(|k| json!(k.to_string())).collect()).to_string()
     });
-    // Binds the keystrokes of `keys` (a JSON array) with `options` (JSON,
-    // `""`: none) in window `window` (0: at the app root): the id of the
-    // first (the others follow it). Every one is checked before any is made.
+    // Binds the keystrokes `keys` with `options` (JSON, `""`: none) in window
+    // `window` (0: at the app root): their ids, which are the ones they had if
+    // `by` undid them in this turn. Every one is checked before any is made.
     let s = shared.clone();
     let module = module.func(
         "bind",
-        move |keys: String, options: String, window: f64| -> Result<f64, HostError> {
+        move |keys: Vec<String>,
+              options: String,
+              window: f64,
+              by: f64|
+              -> Result<Vec<f64>, HostError> {
             let options = parse_options(&options)?;
             // (Negative: in a `<Window>` that is the app's one surface.)
             let one_surface = window < 0.0;
@@ -264,8 +249,6 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
                 }
                 _ => window,
             };
-            let keys: Vec<String> =
-                serde_json::from_str(&keys).map_err(|e| error(format!("keymap.bind: {e}")))?;
             let mut s = s.borrow_mut();
             let (os, apple) = (s.env.os, apple(&s.env));
             let parsed = keys
@@ -281,50 +264,33 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
                     }
                 })
                 .collect::<Result<Vec<Keystroke>, HostError>>()?;
-            let k = &mut s.keymap;
-            let first = k.next + 1;
-            k.next += parsed.len() as u32;
-            k.bindings.extend(
-                parsed
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, keystroke)| Binding {
-                        id: first + i as u32,
-                        keystroke,
-                        options,
-                        window,
-                    }),
-            );
-            send(&mut s);
-            Ok(f64::from(first))
+            let ids = parsed.into_iter().map(|keystroke| {
+                let binding = KeyBinding {
+                    window,
+                    ..KeyBinding::new(0, keystroke, options.when, options.repeat)
+                        .passing_through(options.pass_through)
+                        .focus_keys(options.for_focus)
+                        .over_focused(options.over_focused)
+                };
+                f64::from(s.keymap.bindings.bind(by as u32, binding, ()))
+            });
+            Ok(ids.collect())
         },
     );
-    // The bindings with ids `first..first + count` are those of `window`.
+    // The bindings `ids` are those of `window`.
     let s = shared.clone();
-    let module = module.func("scopeTo", move |first: f64, count: f64, window: f64| {
-        let ids = first as u32..(first + count) as u32;
-        let mut s = s.borrow_mut();
-        let mut found = false;
-        for b in &mut s.keymap.bindings {
-            if ids.contains(&b.id) {
-                b.window = Some(window as NodeId);
-                found = true;
-            }
-        }
-        if found {
-            send(&mut s);
+    let module = module.func("scopeTo", move |ids: Vec<f64>, window: f64| {
+        let bindings = &mut s.borrow_mut().keymap.bindings;
+        for id in ids {
+            bindings.update(id as u32, |b| b.in_window(window as NodeId));
         }
     });
-    // Removes the bindings with ids `first..first + count` (once: later
-    // calls find none).
+    // Undoes the bindings `ids`, the newest first, as an owner undoes its own.
     let s = shared.clone();
-    let module = module.func("unbind", move |first: f64, count: f64| {
-        let ids = first as u32..(first + count) as u32;
-        let mut s = s.borrow_mut();
-        let before = s.keymap.bindings.len();
-        s.keymap.bindings.retain(|b| !ids.contains(&b.id));
-        if s.keymap.bindings.len() != before {
-            send(&mut s);
+    let module = module.func("unbind", move |ids: Vec<f64>| {
+        let bindings = &mut s.borrow_mut().keymap.bindings;
+        for id in ids.into_iter().rev() {
+            bindings.undo(id as u32);
         }
     });
     // `bind(keystroke, action | null, { context })`: `action` and
@@ -350,7 +316,7 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
                 .actions(&env)
                 .bind(&keys, action, context.as_deref())
                 .map_err(|e| error(format!("keymap.bind: {e}")))?;
-            send(&mut s);
+            s.keymap.actions_changed = true;
             Ok(())
         },
     );
@@ -364,28 +330,26 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
             .actions(&env)
             .load_json(&json)
             .map_err(|e| error(format!("keymap.load: {e}")))?;
-        send(&mut s);
+        s.keymap.actions_changed = true;
         Ok(())
     });
     // `onAction(name, ..)`: the handler's id.
     let s = shared.clone();
     let module = module.func("onAction", move |name: String| -> Result<f64, HostError> {
         Action::new(&name).map_err(|e| error(format!("keymap.onAction: {e}")))?;
-        let mut s = s.borrow_mut();
-        s.keymap.next += 1;
-        let id = s.keymap.next;
-        s.keymap.handlers.push(ActionHandler { id, name });
-        send(&mut s);
+        let keymap = &mut s.borrow_mut().keymap;
+        keymap.last_handler += 1;
+        let id = keymap.last_handler;
+        keymap.handlers.push(ActionHandler { id, name });
+        keymap.actions_changed = true;
         Ok(f64::from(id))
     });
     let s = shared.clone();
     let module = module.func("offAction", move |id: f64| {
-        let mut s = s.borrow_mut();
-        let before = s.keymap.handlers.len();
-        s.keymap.handlers.retain(|h| f64::from(h.id) != id);
-        if s.keymap.handlers.len() != before {
-            send(&mut s);
-        }
+        let keymap = &mut s.borrow_mut().keymap;
+        let before = keymap.handlers.len();
+        keymap.handlers.retain(|h| f64::from(h.id) != id);
+        keymap.actions_changed |= keymap.handlers.len() != before;
     });
     // What binding `id` the platform reported runs, when it is an action's:
     // `{ action, args?, keystroke }` as JSON, `""` when none (a binding of

@@ -50,6 +50,9 @@ pub(crate) struct Shared {
     /// Whether the app may answer an input's edit by writing the text the
     /// input had, which queues no op ([`Host::take_ops`] looks for it).
     pub(crate) watches_texts: Cell<bool>,
+    /// Whether shortcuts changed since the last table was queued
+    /// ([`Host::take_ops`] queues the next one).
+    pub(crate) keymap_changed: Cell<bool>,
     /// Whether a `Command::LayoutAnimation` was queued since the last
     /// [`Host::take_ops`]; render-slot recycling falls back to fresh nodes
     /// for that turn so frame animations never run across different items.
@@ -1044,6 +1047,9 @@ impl Host {
         if self.shared.watches_texts.get() {
             self.rewrite_texts();
         }
+        if self.shared.keymap_changed.take() {
+            self.send_keymap();
+        }
         let mut taken = nsh_core::TakenOps::default();
         self.shared.prop_runs.borrow_mut().take(0, &mut taken.runs);
         self.move_ops(&mut taken.ops);
@@ -1065,6 +1071,19 @@ impl Host {
                 true
             });
             self.shared.watches_texts.set(watching);
+        });
+    }
+
+    /// Queues the shortcuts' table ([`crate::keymap::send`]). Here, once for
+    /// all the turn bound and unbound: a shortcut that an effect binds again
+    /// as it runs again leaves nothing to queue.
+    fn send_keymap(&self) {
+        if !self.cx.is_live() {
+            return;
+        }
+        self.cx.with(|cx| {
+            let sent = crate::keymap::send(cx.as_raw().as_ptr());
+            self.report(&cx, sent.map_err(|_| rquickjs::Error::Exception));
         });
     }
 
@@ -1465,6 +1484,7 @@ impl Host {
         !self.shared.ops.borrow().is_empty()
             || !self.shared.releases.borrow().is_empty()
             || !self.shared.animation_releases.borrow().is_empty()
+            || self.shared.keymap_changed.get()
             || self.has_rewritten_texts()
     }
 

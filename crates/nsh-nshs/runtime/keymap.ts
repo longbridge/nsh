@@ -2,7 +2,8 @@
 // nsh-js, the host (`native:nsh-keymap`, src/keymap.rs) parses the
 // keystrokes with the core's parser, keeps the action keymap and sends the
 // surface's whole table to the core; the handlers stay here, by the ids the
-// host gives, and run when the root's `onKeyCommand` reports a binding.
+// host gives, and run when the root's `onKeyCommand` reports a binding. An
+// effect that runs again gets the ids it had.
 import {
   action as actionOf,
   bind as bindKeys,
@@ -15,7 +16,7 @@ import {
   scopeTo,
   unbind,
 } from "native:nsh-keymap";
-import { undoWithOwner } from "nsh-reactive";
+import { currentOwner, undoWithOwner } from "nsh-reactive";
 import { setRootHandler } from "nsh:rt";
 import { currentWindowNode, focusWindow, whenFirstWindowOpens } from "nsh:windows";
 // The declarations' types (the module imports `nsh:impl`, which imports
@@ -26,11 +27,9 @@ type KeyHandler = (e: { keystroke: string }) => void;
 
 /** A binding's handler, with its keystroke as written. */
 class Binding {
-  id: number;
   keystroke: string;
   handler: KeyHandler;
-  constructor(id: number, keystroke: string, handler: KeyHandler) {
-    this.id = id;
+  constructor(keystroke: string, handler: KeyHandler) {
     this.keystroke = keystroke;
     this.handler = handler;
   }
@@ -49,6 +48,11 @@ class ActionHandler {
 }
 
 const bindings: Map<number, Binding> = new Map<number, Binding>();
+/** The owners that made a binding, by the numbers the host knows them by (as
+ * strings: nshs compiles `WeakMap` again for each kind of value, at every
+ * start, and the runtime already has one of strings). */
+const makers: WeakMap<object, string> = new WeakMap<object, string>();
+let lastMaker = 0;
 /** Oldest first. */
 let actionHandlers: ActionHandler[] = [];
 let listening = false;
@@ -82,6 +86,18 @@ function onKeyCommand(id: number): void {
       return;
     }
   }
+}
+
+/** Who makes a binding now: the current owner, which makes it again each time
+ * it runs. Without one (an event handler, a module's top level) nobody makes
+ * it again: each call is another. */
+function maker(): number {
+  const owner = currentOwner();
+  const known = owner !== null ? makers.get(owner) : undefined;
+  if (known !== undefined) return Number(known);
+  lastMaker += 1;
+  if (owner !== null) makers.set(owner, String(lastMaker));
+  return lastMaker;
 }
 
 function optionsJson(options: any): string {
@@ -125,21 +141,18 @@ function bindAny(first: any, second: any, third: any): (() => void) | null {
     }
   }
   const focus = options !== undefined && options !== null && !!options.forFocus && (options.scope === undefined || options.scope === null);
-  const firstId = bindKeys(JSON.stringify(keys), json, focus ? focusWindow() : currentWindowNode());
-  const count = keys.length;
+  const ids = bindKeys(keys, json, focus ? focusWindow() : currentWindowNode(), maker());
   // (Bound as the implicit first window renders, before it is one: the keys
   // of a focus are of that window once it opens.)
-  if (focus) whenFirstWindowOpens((id: number): void => scopeTo(firstId, count, id));
-  for (let i = 0; i < count; i++) {
-    bindings.set(firstId + i, new Binding(firstId + i, keys[i], handlers[i]));
-  }
+  if (focus) whenFirstWindowOpens((id: number): void => scopeTo(ids, id));
+  for (let i = 0; i < ids.length; i++) bindings.set(ids[i], new Binding(keys[i], handlers[i]));
   listen();
   let done = false;
   const remove = (): void => {
     if (done) return;
     done = true;
-    for (let i = 0; i < count; i++) bindings.delete(firstId + i);
-    unbind(firstId, count);
+    for (const id of ids) bindings.delete(id);
+    unbind(ids);
     listen();
   };
   undoWithOwner(remove);

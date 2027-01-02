@@ -134,6 +134,8 @@ const errors: string[] = [];
 for (const k of ["cmd+kk", "mod+q"]) {
   try { keymap.bind(k, () => {}); } catch (e) { errors.push(String(e.message)); }
 }
+// Of an object with one that cannot be bound none is.
+try { keymap.bind({ "mod+y": () => {}, "mod+q": () => {} }); } catch (e) { errors.push("none"); }
 say(errors.join(" | "));
 
 keymap.bind("mod+k", ({ keystroke: k }) => say(`k ${k}`));
@@ -162,6 +164,7 @@ fn key_commands_run_their_handlers() {
     let errors = seen.texts.iter().find(|t| t.starts_with("log ")).unwrap();
     assert!(errors.contains("invalid keystroke \"cmd+kk\": unknown key \"kk\""));
     assert!(errors.contains("\"mod+q\" cannot be bound: it quits the app"));
+    assert!(errors.ends_with(" | none"));
     let keymap = seen.keymap.expect("a table");
     // mod+k, mod+s, escape (always), alt+down (repeats), Mod+Shift+J,
     // mod+p (the panel's).
@@ -230,6 +233,67 @@ fn bindings_go_when_unbound_and_with_their_component() {
     // The panel goes, and its binding with it.
     let gone = next(&rx, |s| s.keymap.as_ref().is_some_and(|k| k.is_empty()));
     assert!(gone.keymap.unwrap().is_empty());
+}
+
+/// Tab is bound again each time Mod+K counts.
+const AGAIN: &str = r#"import { effect, keymap, mount, signal, Text } from "nsh";
+import { Window } from "nsh/desktop";
+
+const count = signal(0);
+const log = signal("none");
+keymap.bind("mod+k", () => {
+  count.set(count() + 1);
+  // The next key comes meanwhile.
+  for (const end = performance.now() + 5; performance.now() < end; );
+});
+effect(() => {
+  const n = count();
+  keymap.bind("tab", () => log.set(`tab ${n}`), { when: "always" });
+});
+
+mount(() => (
+  <Window id="main">
+    <Text>{`count ${count()}`}</Text>
+    <Text>{`log ${log()}`}</Text>
+  </Window>
+));
+"#;
+
+#[test]
+fn a_shortcut_bound_again_hears_a_key_the_platform_matched_before() {
+    let (engine, rx) = start(AGAIN);
+    let keymap = table_of(&rx, 2);
+    // Handled in one turn, then in one after the other.
+    press(&engine, &keymap, "cmd+k", false);
+    press(&engine, &keymap, "tab", true);
+    assert!(shows(&rx, "log tab 1"));
+    press(&engine, &keymap, "cmd+k", false);
+    assert!(shows(&rx, "count 2"));
+    press(&engine, &keymap, "tab", true);
+    assert!(shows(&rx, "log tab 2"));
+}
+
+/// Close goes once it ran, and Save has its place among the actions.
+const ACTIONS: &str = r#"import { keymap, mount, signal, Text } from "nsh";
+
+const log = signal("ran");
+keymap.load([{ bindings: { "mod+k": "app::Close", "mod+s": "app::Save" } }]);
+const close = keymap.onAction("app::Close", () => {
+  log.set(`${log()} close`);
+  close();
+});
+keymap.onAction("app::Save", () => log.set(`${log()} save`));
+mount(() => <Text>{log()}</Text>);
+"#;
+
+#[test]
+fn an_action_hears_a_key_the_platform_matched_before_another_one_went() {
+    let (engine, rx) = start(ACTIONS);
+    let keymap = table_of(&rx, 2);
+    press(&engine, &keymap, "cmd+k", false);
+    assert!(shows(&rx, "ran close"));
+    press(&engine, &keymap, "cmd+s", false);
+    assert!(shows(&rx, "ran close save"));
 }
 
 /// Escape bound by JS and Shift+Enter by a Rust view (`test/ui`'s

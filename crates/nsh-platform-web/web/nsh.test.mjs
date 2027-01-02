@@ -3919,6 +3919,18 @@ test("a letter a binding of typed characters takes in a field is not the field's
   }
 });
 
+test("a key fires the shortcut the app bound again after an await", () => {
+  const { player } = fakePlayer();
+  // An effect undid binding 1 and made it again as 2: the pump it asked for mounts that.
+  let mounted = 1;
+  player.wasm.nsh_key = () => mounted;
+  player.wasm.nsh_pump = () => { mounted = 2; };
+  const tab = { key: "Tab", code: "Tab" };
+  assert.equal(player.shortcut(tab, false), 1);
+  player.pumpRequested = true;
+  assert.equal(player.shortcut(tab, false), 2);
+});
+
 test("a submit that rebinds Return does not fire the new binding on the same key", () => {
   const { player, sent } = fakePlayer();
   // The app binds Return outside text fields (binding 7) until the field

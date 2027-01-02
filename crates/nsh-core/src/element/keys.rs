@@ -11,7 +11,8 @@
 
 use std::rc::Rc;
 
-use crate::keymap::KeyBinding;
+use super::SharedString;
+use crate::keymap::{KeyBinding, KeyBindings};
 
 /// A view's shortcut handler: it gets the keystroke as written.
 pub(crate) type KeyHandler = Rc<dyn Fn(&str)>;
@@ -19,10 +20,11 @@ pub(crate) type KeyHandler = Rc<dyn Fn(&str)>;
 /// The first id of a view's binding.
 pub(crate) const FIRST_ID: u32 = 1 << 31;
 
-/// A view's binding: what the platform matches, the keystroke as written
-/// (what the handler gets), the handler and the window it was bound in.
+/// Who made a view's binding, and where it fires.
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct ViewKey {
-    pub(crate) binding: KeyBinding,
+    /// The owner it was bound under.
+    pub(crate) owner: super::Owner,
     /// The dialog root of the Rust `window()` whose tree bound it; `None`
     /// outside one, also in a window JS opened (the window is then where
     /// its owner's component is: [`ViewKeys::bindings`]).
@@ -30,22 +32,15 @@ pub(crate) struct ViewKey {
     /// It is the app's (`KeyScope::App`): every window's, wherever it is
     /// bound; `window` is not resolved.
     pub(crate) app: bool,
-    /// The owner it was bound under.
-    pub(crate) owner: super::Owner,
-    pub(crate) text: Rc<str>,
-    pub(crate) handler: KeyHandler,
     /// It takes typed characters ([`super::on_key_char`]), not its
     /// keystroke; its handler gets the text typed.
     pub(crate) typed: bool,
 }
 
 /// The views' bindings, oldest first (the newest that may fire wins).
-#[derive(Default)]
 pub(crate) struct ViewKeys {
-    next: u32,
-    pub(crate) list: Vec<ViewKey>,
-    /// The list changed since the core last made the table.
-    pub(crate) changed: bool,
+    /// Each runs its handler with the keystroke as written.
+    pub(crate) list: KeyBindings<ViewKey, (SharedString, KeyHandler)>,
     /// The tree topology changed while bindings exist; re-check attached owners.
     pub(crate) tree_changed: bool,
     /// The last table left out a binding whose window was not mounted
@@ -59,62 +54,19 @@ pub(crate) struct ViewKeys {
     pub(crate) suspended: u32,
 }
 
-impl ViewKeys {
-    /// Adds a binding; its id.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add(
-        &mut self,
-        make: impl FnOnce(u32) -> KeyBinding,
-        text: Rc<str>,
-        handler: KeyHandler,
-        window: Option<super::ElementRef>,
-        app: bool,
-        owner: super::Owner,
-        typed: bool,
-    ) -> u32 {
-        let id = FIRST_ID + self.next;
-        self.next += 1;
-        self.list.push(ViewKey {
-            binding: make(id),
-            text,
-            handler,
-            window,
-            app,
-            owner,
-            typed,
-        });
-        self.changed = true;
-        id
-    }
-
-    /// Removes the bindings with ids from `first` up to `end`, in one pass
-    /// over the list; returns them so they are dropped outside the borrow.
-    pub(crate) fn remove_range(&mut self, first: u32, end: u32) -> Vec<ViewKey> {
-        // Ids only grow, so the list is in their order.
-        let from = self.list.partition_point(|k| k.binding.id < first);
-        let to = self.list.partition_point(|k| k.binding.id < end);
-        self.changed |= from < to;
-        self.list.drain(from..to).collect()
-    }
-
-    /// Updates `pass_through` on binding `id` in place without changing its id.
-    pub(crate) fn set_pass_through(&mut self, id: u32, pass_through: bool) {
-        if let Some(key) = self.list.iter_mut().find(|k| k.binding.id == id)
-            && key.binding.pass_through != pass_through
-        {
-            key.binding.pass_through = pass_through;
-            self.changed = true;
+impl Default for ViewKeys {
+    fn default() -> Self {
+        ViewKeys {
+            list: KeyBindings::after(FIRST_ID - 1),
+            tree_changed: false,
+            unplaced: false,
+            host_windows: Vec::new(),
+            suspended: 0,
         }
     }
+}
 
-    /// Removes binding `id`; returns it so it is dropped outside the borrow
-    /// (its handler may own what removes others).
-    pub(crate) fn remove(&mut self, id: u32) -> Option<ViewKey> {
-        let i = self.list.iter().position(|k| k.binding.id == id)?;
-        self.changed = true;
-        Some(self.list.remove(i))
-    }
-
+impl ViewKeys {
     /// The bindings as the platform matches them, each in its window's
     /// root node; those of a window not mounted yet are left out (and
     /// [`Self::unplaced`] set). One bound outside a window's own context
@@ -153,42 +105,39 @@ impl ViewKeys {
             }
             window
         };
-        let bindings: Vec<(bool, KeyBinding)> = self
-            .list
-            .iter()
-            .filter_map(|k| {
-                let typed = k.typed;
-                // A component host detached from the tree (`Op::Remove` before
-                // `Op::Release`) must not keep active shortcuts in any window.
-                let owner_window = resolve_owner(k.owner)?;
-                if k.app {
-                    return Some((typed, k.binding));
-                }
-                let window = match k.window {
-                    None => owner_window,
-                    Some(element) => match element.node() {
-                        Some(node) => node,
-                        None => {
-                            unplaced = true;
-                            return None;
-                        }
-                    },
-                };
-                // The focus in the main window stays while another window has
-                // the keyboard, whose keys are not that focus' own.
-                if window == crate::ROOT_ID && !(desktop && k.binding.for_focus) {
-                    return Some((typed, k.binding));
-                }
-                Some((typed, k.binding.in_window(window)))
-            })
-            .collect();
+        let bindings = self.list.iter().filter_map(|(&binding, k, _)| {
+            let typed = k.typed;
+            // A component host detached from the tree (`Op::Remove` before
+            // `Op::Release`) must not keep active shortcuts in any window.
+            let owner_window = resolve_owner(k.owner)?;
+            if k.app {
+                return Some((typed, binding));
+            }
+            let window = match k.window {
+                None => owner_window,
+                Some(element) => match element.node() {
+                    Some(node) => node,
+                    None => {
+                        unplaced = true;
+                        return None;
+                    }
+                },
+            };
+            // The focus in the main window stays while another window has
+            // the keyboard, whose keys are not that focus' own.
+            if window == crate::ROOT_ID && !(desktop && binding.for_focus) {
+                return Some((typed, binding));
+            }
+            Some((typed, binding.in_window(window)))
+        });
+        let most = bindings.size_hint().1.unwrap_or_default();
+        let (mut keys, mut typed) = (Vec::with_capacity(most), Vec::new());
+        for (is_typed, binding) in bindings {
+            if is_typed { &mut typed } else { &mut keys }.push(binding);
+        }
         self.unplaced = unplaced;
         self.host_windows = hosts;
-        let (typed, keys): (Vec<_>, Vec<_>) = bindings.into_iter().partition(|(t, _)| *t);
-        (
-            keys.into_iter().map(|(_, b)| b).collect(),
-            typed.into_iter().map(|(_, b)| b).collect(),
-        )
+        (keys, typed)
     }
 
     /// Clears cached host-window resolutions when no view keys are active.
@@ -219,101 +168,12 @@ impl ViewKeys {
             .iter()
             .any(|&(host, last)| window_of_host(host) != last)
     }
-
-    /// Binding `id`'s keystroke as written and its handler.
-    pub(crate) fn handler(&self, id: u32) -> Option<(Rc<str>, KeyHandler)> {
-        self.list
-            .iter()
-            .find(|k| k.binding.id == id)
-            .map(|k| (k.text.clone(), k.handler.clone()))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keymap::{Keystroke, When};
-
-    #[test]
-    fn set_pass_through_updates_in_place_without_changing_id() {
-        let runtime = crate::element::Runtime::default();
-        let _entered = runtime.enter();
-        let (owner, ()) = crate::element::create_root(|| ());
-        let key = Keystroke::parse_with("ctrl+c", false).unwrap();
-        let mut keys = ViewKeys::default();
-        let id = keys.add(
-            |id| KeyBinding::new(id, key, When::Always, false).passing_through(true),
-            Rc::from("ctrl+c"),
-            Rc::new(|_| {}),
-            None,
-            false,
-            owner,
-            false,
-        );
-        keys.changed = false;
-
-        // Setting the same pass_through value leaves changed untouched.
-        keys.set_pass_through(id, true);
-        assert!(!keys.changed);
-
-        // Flipping pass_through marks changed while preserving id and handler.
-        keys.set_pass_through(id, false);
-        assert!(keys.changed);
-        assert!(keys.handler(id).is_some());
-        let (published, _) = keys.bindings(false, |_| (Some(1), Some(crate::ROOT_ID)));
-        assert_eq!(published.len(), 1);
-        assert_eq!(published[0].id, id);
-        assert!(!published[0].pass_through);
-
-        // Removing and re-adding allocates a fresh id.
-        assert!(keys.remove(id).is_some());
-        let id2 = keys.add(
-            |id| KeyBinding::new(id, key, When::Always, false),
-            Rc::from("ctrl+c"),
-            Rc::new(|_| {}),
-            None,
-            false,
-            owner,
-            false,
-        );
-        assert_ne!(id2, id);
-        owner.dispose();
-    }
-
-    #[test]
-    fn a_range_of_ids_is_removed_and_no_other() {
-        let runtime = crate::element::Runtime::default();
-        let _entered = runtime.enter();
-        let (owner, ()) = crate::element::create_root(|| ());
-        let key = Keystroke::parse_with("f1", false).unwrap();
-        let mut keys = ViewKeys::default();
-        let ids: Vec<u32> = (0..5)
-            .map(|_| {
-                keys.add(
-                    |id| KeyBinding::new(id, key, When::Always, false),
-                    Rc::from("f1"),
-                    Rc::new(|_| {}),
-                    None,
-                    false,
-                    owner,
-                    false,
-                )
-            })
-            .collect();
-        // One of them is gone already.
-        assert!(keys.remove(ids[2]).is_some());
-        keys.changed = false;
-        let removed = keys.remove_range(ids[1], ids[3] + 1);
-        assert_eq!(removed.len(), 2);
-        assert!(keys.changed);
-        let left: Vec<u32> = keys.list.iter().map(|k| k.binding.id).collect();
-        assert_eq!(left, [ids[0], ids[4]]);
-        // Nothing left of it: nothing changes.
-        keys.changed = false;
-        assert!(keys.remove_range(ids[1], ids[3] + 1).is_empty());
-        assert!(!keys.changed);
-        owner.dispose();
-    }
 
     #[test]
     fn the_keys_of_the_main_windows_focus_stay_in_it_on_a_desktop() {
@@ -324,14 +184,15 @@ mod tests {
         let key = Keystroke::parse_with("backspace", false).unwrap();
         let fires = |for_focus: bool, desktop: bool, window: crate::NodeId| {
             let mut keys = ViewKeys::default();
-            keys.add(
-                |id| KeyBinding::new(id, key, When::Always, false).focus_keys(for_focus),
-                Rc::from("backspace"),
-                Rc::new(|_| {}),
-                None,
-                false,
-                owner,
-                false,
+            keys.list.bind(
+                ViewKey {
+                    window: None,
+                    app: false,
+                    owner,
+                    typed: false,
+                },
+                KeyBinding::new(0, key, When::Always, false).focus_keys(for_focus),
+                ("backspace".into(), Rc::new(|_| {})),
             );
             let (published, _) = keys.bindings(desktop, |_| (Some(1), Some(crate::ROOT_ID)));
             let found = Keymap::new(published).find_with(window, key, KeyFocus::default(), false);

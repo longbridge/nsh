@@ -6954,6 +6954,133 @@ fn a_views_shortcuts_join_jss_and_run_in_the_core() {
     assert_eq!(tables(&c.commit().unwrap()), [vec![1]]);
 }
 
+/// Six shortcuts, each in an effect that binds it again with every press; one
+/// shows its number and how many presses there were.
+#[component]
+fn ShortcutsBoundAgain() -> impl IntoElement {
+    let presses = signal(0);
+    let shown = signal(String::new());
+    for number in 1..=6 {
+        effect(move || {
+            let presses = presses.get();
+            on_key(&format!("mod+{number}"), move |_| {
+                shown.set(format!("{number} after {presses}"));
+            });
+        });
+    }
+    view()
+        .on_press(move |_: &()| presses.update(|n| *n += 1))
+        .child(text(move || shown.get()))
+}
+
+/// The shortcut tables `batch` mounts: the ids in each.
+fn shortcut_tables(batch: Option<MountBatch>) -> Vec<Vec<u32>> {
+    let items = batch.into_iter().flat_map(|b| b.items);
+    let tables = items.filter_map(|i| match i {
+        MountItem::Keymap(k) => Some(k.bindings().iter().map(|b| b.id).collect()),
+        _ => None,
+    });
+    tables.collect()
+}
+
+/// A key the platform matched as its binding `id` comes, as an engine hears it.
+fn hear_shortcut(c: &mut Core<FakeEngine>, id: u32) {
+    let key = EventPayload::Value(crate::PayloadValue::Number(f64::from(id)));
+    let (root, key) = c.event_target(ROOT_ID, EventKind::KeyCommand, key);
+    assert!(c.component_event(root, EventKind::KeyCommand, &key));
+}
+
+#[test]
+fn a_shortcut_bound_again_hears_a_key_the_platform_matched_before() {
+    let mut c = core();
+    c.mount_root(&Root::new::<ShortcutsBoundAgain>(|| ()));
+    let batch = c.commit().unwrap();
+    let host = root_host(&batch);
+    let table = shortcut_tables(Some(batch)).pop().expect("a table");
+    assert_eq!(table.len(), 6);
+    // (The effects run in another order after a few presses.)
+    for presses in 1..=6 {
+        assert!(c.component_event(host, EventKind::Press, &EventPayload::None));
+        for (number, &id) in (1..).zip(&table) {
+            hear_shortcut(&mut c, id);
+            let batch = c.commit().unwrap();
+            assert_eq!(texts(&batch), [format!("{number} after {presses}")]);
+            assert!(shortcut_tables(Some(batch)).is_empty(), "it has this table");
+        }
+    }
+}
+
+thread_local! {
+    /// The pages Mod+K reached.
+    static REACHED: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[component]
+fn FirstPage() -> impl IntoElement {
+    on_key("mod+k", |_| REACHED.with_borrow_mut(|r| r.push("first")));
+    view()
+}
+
+#[component]
+fn SecondPage() -> impl IntoElement {
+    on_key("mod+k", |_| REACHED.with_borrow_mut(|r| r.push("second")));
+    view()
+}
+
+/// The pages of an app take turns, kept while they do not show.
+#[test]
+fn a_key_reaches_the_page_it_was_pressed_on() {
+    let mut c = core();
+    let mut reg = Registry::new();
+    reg.register::<FirstPage>();
+    reg.register::<SecondPage>();
+    c.set_components(reg);
+    let (first, second) = (10, 20);
+    for (id, page) in [
+        (first, std::any::type_name::<FirstPage>()),
+        (second, std::any::type_name::<SecondPage>()),
+    ] {
+        let prop = Prop::Component(page.into());
+        let tag = Tag::View;
+        apply(
+            &mut c,
+            vec![Op::Create { id, tag }, Op::SetProp { id, prop }],
+        );
+    }
+    // Goes from one page to another; the id Mod+K has then.
+    let mut shown = None;
+    let mut show = |c: &mut Core<FakeEngine>, page: Option<NodeId>| {
+        let parent = ROOT_ID;
+        if let Some(child) = std::mem::replace(&mut shown, page) {
+            apply(c, vec![Op::Remove { parent, child }]);
+        }
+        if let Some(child) = page {
+            let before = None;
+            apply(
+                c,
+                vec![Op::Insert {
+                    parent,
+                    child,
+                    before,
+                }],
+            );
+        }
+        let table = shortcut_tables(c.commit()).pop().expect("a table");
+        table.first().copied()
+    };
+    let on_first = show(&mut c, Some(first)).unwrap();
+    let on_second = show(&mut c, Some(second)).unwrap();
+    // Pressed on the first page, heard on the second.
+    hear_shortcut(&mut c, on_first);
+    assert_eq!(REACHED.take(), ["first"]);
+    // Pressed on the second page, heard when the first is back.
+    assert_eq!(show(&mut c, None), None);
+    assert_eq!(show(&mut c, Some(first)), Some(on_first));
+    hear_shortcut(&mut c, on_second);
+    assert_eq!(REACHED.take(), ["second"]);
+}
+
 #[component]
 fn DetachedShortcutOwner() -> impl IntoElement {
     on_key("escape", |_| {});

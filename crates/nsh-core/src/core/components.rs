@@ -3432,7 +3432,8 @@ impl<M: TextEngine> Core<M> {
                 enabled,
             } => {
                 self.components.js_keys = enabled;
-                let rust = !self.components.executor.keys.borrow().list.is_empty();
+                let keys = self.components.executor.keys.borrow();
+                let rust = keys.list.iter().next().is_some();
                 Ok(Some(Op::Listen {
                     id: crate::ROOT_ID,
                     event: EventKind::KeyCommand,
@@ -10056,14 +10057,14 @@ impl<M: TextEngine> Core<M> {
     /// Runs the handler of a view's binding, with the text typed or else the
     /// keystroke as written.
     fn run_view_key(&mut self, binding: u32, typed: Option<String>) {
-        let (found, app) = {
+        let found = {
             let keys = self.components.executor.keys.borrow();
-            let app = keys.list.iter().any(|k| k.binding.id == binding && k.app);
-            (keys.handler(binding), app)
+            let found = keys.list.get(binding);
+            found.map(|(_, by, (text, handler))| (text.clone(), handler.clone(), by.app))
         };
         // A binding removed since the platform matched it.
-        if let Some((text, handler)) = found {
-            let text = typed.map_or(text, Rc::from);
+        if let Some((text, handler, app)) = found {
+            let text = typed.map_or(text, SharedString::from);
             // One of every window's reads the focused window's scheme; a
             // window's own runs under its owner, in that window.
             let _window = app.then(|| self.app_window()).flatten();
@@ -10178,8 +10179,8 @@ impl<M: TextEngine> Core<M> {
     fn window_of_binding(&self, id: u32) -> Option<NodeId> {
         let owner = {
             let keys = self.components.executor.keys.borrow();
-            let key = keys.list.iter().find(|k| k.binding.id == id && !k.app)?;
-            key.owner
+            let (_, by, _) = keys.list.get(id).filter(|(_, by, _)| !by.app)?;
+            by.owner
         };
         self.host_and_window_of_owner(owner).1
     }
@@ -11986,11 +11987,11 @@ impl<M: TextEngine> Core<M> {
         let escape_to_focus = self.focus_takes_escape();
         if escape_to_focus != self.overlay_state.escape_to_focus {
             self.overlay_state.escape_to_focus = escape_to_focus;
-            self.components.executor.keys.borrow_mut().changed = true;
+            self.components.executor.keys.borrow_mut().list.changes += 1;
         }
         let needs_update = {
             let mut keys = self.components.executor.keys.borrow_mut();
-            let changed = std::mem::take(&mut keys.changed);
+            let changed = keys.list.settle();
             let tree_changed = std::mem::take(&mut keys.tree_changed);
             // A binding of a window that was not mounted yet is placed
             // once it is; a tracked host detached/re-inserted updates its
@@ -12028,7 +12029,7 @@ impl<M: TextEngine> Core<M> {
             // apart from a popup's Escape and a drag's.
             return Arc::new(crate::keymap::Keymap::new(overlay));
         }
-        if keys.list.is_empty() && overlay.is_empty() {
+        if keys.list.iter().next().is_none() && overlay.is_empty() {
             keys.unplaced = false;
             keys.clear_host_windows();
             return self.components.js_keymap.clone();
@@ -12051,15 +12052,12 @@ impl<M: TextEngine> Core<M> {
         // `OverFocused::Always` come after both, so they win over the components';
         // the overlays' Escape (a popup closing) and a drag's stay last.
         let js = self.components.js_keymap.bindings();
-        let bindings = js
-            .iter()
-            .filter(|b| !b.comes_after_views())
-            .chain(views.iter().filter(|b| !b.comes_after_views()))
-            .chain(js.iter().filter(|b| b.comes_after_views()))
-            .chain(views.iter().filter(|b| b.comes_after_views()))
-            .copied()
-            .chain(overlay)
-            .collect();
+        let mut bindings = Vec::with_capacity(js.len() + views.len() + overlay.len());
+        for last in [false, true] {
+            let these = js.iter().chain(&views);
+            bindings.extend(these.filter(|b| b.comes_after_views() == last));
+        }
+        bindings.extend(overlay);
         Arc::new(crate::keymap::Keymap::new(bindings).with_typed(typed))
     }
 

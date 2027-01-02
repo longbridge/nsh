@@ -576,6 +576,10 @@ fn modifier<'a>(
 }
 
 pub(crate) fn parse_key(text: &str, key: &str) -> Result<Key, KeystrokeError> {
+    // Most keys: none of these is a name, nor typed with Shift.
+    if let [c @ (b'a'..=b'z' | b'0'..=b'9')] = *key.as_bytes() {
+        return Ok(Key::Char(c.into()));
+    }
     if let Some(&(_, named)) = NAMED.iter().find(|(name, _)| *name == key) {
         return Ok(named);
     }
@@ -1206,6 +1210,231 @@ impl Keymap {
     }
 }
 
+/// The bindings one side of an app makes (its views, its JS), oldest first,
+/// with the ids the platform reports them by. `B` is who makes one, with
+/// whatever else tells it from another, and `T` what it runs.
+///
+/// The app hears of a key after the platform matched it. An effect may have
+/// run again meanwhile, which undoes its bindings and makes them anew. So a
+/// binding the same `B` makes again in the same turn keeps its id, and that
+/// key runs it. It keeps its place too, so the table is still the one the
+/// platform has. No other binding ever gets its id.
+#[doc(hidden)]
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct KeyBindings<B, T> {
+    list: Vec<Bound<B, T>>,
+    /// The last id given.
+    last: u32,
+    /// Those undone in this turn, the one undone last at the end.
+    undone: Vec<Undone>,
+    /// How many were made in a row since, and are none of these.
+    others: usize,
+    /// How many changes the table took since the last [`Self::settle`]. One
+    /// that is undone and made again in its place takes its own back.
+    pub(crate) changes: u32,
+}
+
+/// One of [`KeyBindings`].
+#[derive(Debug)]
+struct Bound<B, T> {
+    by: B,
+    binding: KeyBinding,
+    /// `None` once undone: it goes with the turn.
+    runs: Option<T>,
+}
+
+/// Where one that is undone is in the list.
+#[derive(Debug, Clone, Copy)]
+struct Undone {
+    at: usize,
+    /// Up to here all behind it is undone too.
+    behind: usize,
+}
+
+/// An effect makes its bindings again in the order they had, but for a few
+/// that come and go. So one is looked for among this many of those undone last,
+/// and after this many others in a row no more.
+const NEAR: usize = 8;
+
+impl<B, T> Default for KeyBindings<B, T> {
+    fn default() -> Self {
+        Self::after(0)
+    }
+}
+
+impl<B, T> KeyBindings<B, T> {
+    /// None yet; their ids come after `id`.
+    pub(crate) fn after(id: u32) -> Self {
+        KeyBindings {
+            list: Vec::new(),
+            last: id,
+            undone: Vec::new(),
+            others: 0,
+            changes: 0,
+        }
+    }
+
+    /// The bindings, those of a keystroke oldest first, with who made each and
+    /// what it runs.
+    pub fn iter(&self) -> impl Iterator<Item = (&KeyBinding, &B, &T)> {
+        let bound = self.list.iter();
+        bound.filter_map(|b| Some((&b.binding, &b.by, b.runs.as_ref()?)))
+    }
+
+    /// Binding `id`, with who made it and what it runs.
+    pub fn get(&self, id: u32) -> Option<(&KeyBinding, &B, &T)> {
+        let bound = &self.list[self.position(id)?];
+        Some((&bound.binding, &bound.by, bound.runs.as_ref()?))
+    }
+
+    /// Where binding `id` is in `list`.
+    fn position(&self, id: u32) -> Option<usize> {
+        let list = &self.list;
+        let is_it = |at: &usize| list.get(*at).is_some_and(|b| b.binding.id == id);
+        // An owner's are neighbours, and undone from the newest on.
+        let end = self.undone.last().map_or(list.len(), |last| last.at);
+        let first = list.first()?.binding.id;
+        (Some(end.wrapping_sub(1)).filter(is_it))
+            // Where it is if none before it is gone.
+            .or_else(|| Some(id.wrapping_sub(first) as usize).filter(is_it))
+            // Their ids ascend, but for those that changed places.
+            .or_else(|| Some(list.partition_point(|b| b.binding.id < id)).filter(is_it))
+            .or_else(|| (0..list.len()).find(is_it))
+    }
+
+    /// Adds `binding`, whose id is given here, as the newest of its
+    /// keystroke. Returns the id.
+    pub fn bind(&mut self, by: B, binding: KeyBinding, runs: T) -> u32
+    where
+        B: PartialEq,
+    {
+        if let Some(undone) = self.take_undone(&by, &binding) {
+            return self.bind_again(undone, runs);
+        }
+        self.last += 1;
+        let id = self.last;
+        self.list.push(Bound {
+            by,
+            binding: KeyBinding { id, ..binding },
+            runs: Some(runs),
+        });
+        self.changes += 1;
+        id
+    }
+
+    fn bind_again(&mut self, Undone { mut at, behind }: Undone, runs: T) -> u32 {
+        let bound = &mut self.list[at];
+        bound.runs = Some(runs);
+        let KeyBinding { id, keystroke, .. } = bound.binding;
+        self.changes -= 1;
+        // The newer ones of its keystroke each move a place down.
+        for i in behind..self.list.len() {
+            let newer = &self.list[i];
+            if newer.runs.is_some() && newer.binding.keystroke == keystroke {
+                self.list.swap(at, i);
+                at = i;
+                self.changes += 1;
+            }
+        }
+        id
+    }
+
+    /// Takes `binding` of `by` from those undone in this turn.
+    fn take_undone(&mut self, by: &B, binding: &KeyBinding) -> Option<Undone>
+    where
+        B: PartialEq,
+    {
+        // An owner that runs again has undone its own just before. Another's
+        // here are not worth going through: this owner undid none.
+        let newest = self.undone.last()?;
+        if self.list[newest.at].by != *by {
+            return None;
+        }
+        let key = binding.keystroke.key;
+        let first = self.undone.len().saturating_sub(NEAR);
+        let found = self.undone[first..].iter().rposition(|undone| {
+            let bound = &self.list[undone.at];
+            bound.binding.keystroke.key == key && bound.is(by, binding)
+        });
+        let Some(found) = found else {
+            self.others += 1;
+            if self.others == NEAR {
+                self.drop_undone();
+            }
+            return None;
+        };
+        self.others = 0;
+        let undone = self.undone.remove(first + found);
+        for later in &mut self.undone[first + found..] {
+            if later.at < undone.at {
+                later.behind = later.behind.min(undone.at);
+            }
+        }
+        Some(undone)
+    }
+
+    /// Undoes binding `id`. Returns what it ran, to be dropped with no
+    /// borrow held.
+    pub fn undo(&mut self, id: u32) -> Option<T> {
+        let at = self.position(id)?;
+        let runs = self.list[at].runs.take()?;
+        let behind = match self.undone.last() {
+            Some(last) if last.at == at + 1 => last.behind,
+            _ => at + 1,
+        };
+        self.undone.push(Undone { at, behind });
+        self.others = 0;
+        self.changes += 1;
+        Some(runs)
+    }
+
+    /// Makes binding `id` what `change` makes of it.
+    pub fn update(&mut self, id: u32, change: impl FnOnce(KeyBinding) -> KeyBinding) {
+        let Some(at) = self.position(id) else {
+            return;
+        };
+        let binding = &mut self.list[at].binding;
+        let new = change(*binding);
+        self.changes += u32::from(new != *binding);
+        *binding = new;
+    }
+
+    /// The turn is over: what was undone in it is gone. Returns whether the
+    /// table is another than at the last call.
+    pub fn settle(&mut self) -> bool {
+        if std::mem::take(&mut self.changes) == 0 {
+            return false;
+        }
+        self.drop_undone();
+        true
+    }
+
+    fn drop_undone(&mut self) {
+        let Some(&Undone { at, behind }) = self.undone.last() else {
+            return;
+        };
+        if behind - at < self.undone.len() {
+            self.list.retain(|bound| bound.runs.is_some());
+        } else if behind < self.list.len() {
+            self.list.drain(at..behind);
+        } else {
+            self.list.truncate(at);
+        }
+        self.undone.clear();
+    }
+}
+
+impl<B: PartialEq, T> Bound<B, T> {
+    /// Whether it is `binding` of `by`, whatever their ids. (Not inlined: few
+    /// of those asked get here, and it has much to compare.)
+    #[inline(never)]
+    fn is(&self, by: &B, binding: &KeyBinding) -> bool {
+        let id = self.binding.id;
+        self.binding == KeyBinding { id, ..*binding } && self.by == *by
+    }
+}
+
 /// Whether `text`, typed with `modifiers`, is text a binding of typed
 /// characters takes ([`Keymap::find_typed`]).
 fn is_typed_text(text: &str, modifiers: Modifiers, apple: bool) -> bool {
@@ -1234,6 +1463,138 @@ pub fn typed_payload(id: u32, text: &str) -> crate::EventPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn on(key: &str) -> KeyBinding {
+        let keystroke = Keystroke::parse_with(key, false).unwrap();
+        KeyBinding::new(0, keystroke, When::Auto, false)
+    }
+
+    /// What `keys` holds, oldest first: the ids and what they run.
+    fn listed(keys: &KeyBindings<&str, u32>) -> Vec<(u32, u32)> {
+        keys.iter().map(|(b, _, &runs)| (b.id, runs)).collect()
+    }
+
+    #[test]
+    fn a_binding_made_again_keeps_its_id_and_its_place() {
+        let mut keys = KeyBindings::default();
+        let ids = ["tab", "enter", "f1"].map(|key| keys.bind("effect", on(key), 1));
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(keys.settle());
+        // One of them, then all in another order: the table stays.
+        assert_eq!(keys.undo(2), Some(1));
+        assert_eq!(keys.bind("effect", on("enter"), 2), 2);
+        assert!(!keys.settle());
+        for id in ids {
+            assert!(keys.undo(id).is_some());
+        }
+        assert_eq!(listed(&keys), []);
+        for (key, id) in [("f1", 3), ("tab", 1), ("enter", 2)] {
+            assert_eq!(keys.bind("effect", on(key), 3), id);
+        }
+        assert_eq!(listed(&keys), [(1, 3), (2, 3), (3, 3)]);
+        assert!(!keys.settle());
+        // One of them is not: the others keep theirs.
+        for id in ids.into_iter().rev() {
+            keys.undo(id);
+        }
+        for (key, id) in [("tab", 1), ("f1", 3)] {
+            assert_eq!(keys.bind("effect", on(key), 4), id);
+        }
+        assert!(keys.settle());
+        assert_eq!(listed(&keys), [(1, 4), (3, 4)]);
+        // New ones come before them: they keep theirs.
+        for id in [3, 1] {
+            keys.undo(id);
+        }
+        for (key, id) in [("f2", 4), ("f3", 5), ("tab", 1), ("f1", 3)] {
+            assert_eq!(keys.bind("effect", on(key), 5), id);
+        }
+        assert!(keys.settle());
+        assert_eq!(listed(&keys), [(1, 5), (3, 5), (4, 5), (5, 5)]);
+    }
+
+    /// As a panel that shows another page's shortcuts.
+    #[test]
+    fn an_owner_that_binds_many_others_gives_up_what_it_undid() {
+        let mut keys = KeyBindings::default();
+        let tab = keys.bind("panel", on("tab"), 1);
+        keys.bind("page", on("escape"), 1);
+        assert!(keys.settle());
+        keys.undo(tab);
+        let others = (1..=NEAR as u32).map(|f| keys.bind("panel", on(&format!("f{f}")), 2));
+        let last = others.last().unwrap();
+        assert_eq!(keys.bind("panel", on("tab"), 3), last + 1);
+        assert!(keys.settle());
+        let mut want = vec![(2, 1)];
+        want.extend((3..=last).map(|id| (id, 2)));
+        want.push((last + 1, 3));
+        assert_eq!(listed(&keys), want);
+    }
+
+    #[test]
+    fn a_binding_made_again_is_found_beside_another_ones_that_is_gone() {
+        let mut keys = KeyBindings::default();
+        let ids = ["first", "second", "third"].map(|by| keys.bind(by, on("tab"), 1));
+        assert!(keys.settle());
+        // The effects run one after the other, and only the second binds again.
+        assert_eq!(keys.undo(ids[0]), Some(1));
+        assert_eq!(keys.undo(ids[1]), Some(1));
+        assert_eq!(keys.bind("second", on("tab"), 2), ids[1]);
+        assert_eq!(keys.undo(ids[2]), Some(1));
+        assert!(keys.settle());
+        assert_eq!(listed(&keys), [(ids[1], 2)]);
+    }
+
+    #[test]
+    fn no_other_binding_gets_the_id_of_one() {
+        let mut keys = KeyBindings::default();
+        let first = keys.bind("effect", on("tab"), 1);
+        keys.undo(first);
+        // Another's, and one that fires otherwise.
+        assert_eq!(keys.bind("other", on("tab"), 2), 2);
+        let repeats = KeyBinding {
+            repeat: true,
+            ..on("tab")
+        };
+        assert_eq!(keys.bind("effect", repeats, 3), 3);
+        assert_eq!(keys.get(first), None);
+        assert!(keys.settle());
+        // The table without it was sent.
+        assert_eq!(keys.bind("effect", on("tab"), 4), 4);
+        assert_eq!(keys.undo(first), None);
+        assert_eq!(listed(&keys), [(2, 2), (3, 3), (4, 4)]);
+    }
+
+    #[test]
+    fn a_binding_made_again_is_the_newest_of_its_keystroke() {
+        let mut keys = KeyBindings::default();
+        let old = keys.bind("page", on("escape"), 1);
+        keys.bind("page", on("tab"), 1);
+        keys.bind("popup", on("escape"), 1);
+        assert!(keys.settle());
+        keys.undo(old);
+        assert_eq!(keys.bind("page", on("escape"), 2), old);
+        assert_eq!(listed(&keys), [(3, 1), (2, 1), (old, 2)]);
+        assert!(keys.settle(), "the newest that may fire wins");
+        assert_eq!(keys.undo(old), Some(2));
+    }
+
+    #[test]
+    fn a_binding_changed_in_place_keeps_its_id() {
+        let mut keys = KeyBindings::default();
+        let id = keys.bind("effect", on("escape"), 1);
+        assert!(keys.settle());
+        keys.update(id, |b| b.passing_through(false));
+        assert!(!keys.settle());
+        keys.update(id, |b| b.passing_through(true));
+        assert!(keys.settle());
+        assert!(keys.get(id).unwrap().0.pass_through);
+        // Also one that is undone then, and made again as it is now.
+        keys.undo(id);
+        keys.update(id, |b| b.passing_through(false));
+        assert_eq!(keys.bind("effect", on("escape"), 2), id);
+        assert!(keys.settle());
+    }
 
     fn typed_table() -> Keymap {
         let any = Keystroke::parse_with("a", false).unwrap();
