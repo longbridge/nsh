@@ -125,6 +125,11 @@ held pointer's moves and release do nothing. With no drag the binding is gone an
 An open overlay's plain Escape comes before every binding, so the compact drawer's `onCancel` cancels a running drag itself
 and stays open; with no drag it dismisses the drawer.
 
+In an area that lays out right to left (`AreaCx::is_rtl`, its own view's direction) the layout's order runs from the
+right, while touches, measured bounds and a resizable group's sizes stay left to right: a bar's slots count from its
+right end, a drop on a group's left half comes after it in the split, and a resized row's sizes go to its children from
+the last. `DockDropIndicator::side` is the side that shows.
+
 The drag watches each strip's scroll offset for its lifetime. Near an edge, the strip under the pointer
 scrolls at a quarter of the editors' edge speed. Each reported offset shifts the measured tabs in page
 coordinates and updates the insertion slot even when the pointer stays still. The clock stops outside

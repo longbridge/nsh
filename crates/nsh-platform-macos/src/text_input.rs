@@ -3253,11 +3253,16 @@ pub(crate) fn taken_out(window: &objc2_app_kit::NSWindow) -> Option<NshView> {
 }
 
 /// The input that has the keyboard focus, if one of the app's has it.
-#[cfg(feature = "dev")]
-pub(crate) fn test_focused(window: &objc2_app_kit::NSWindow) -> Option<nsh_core::NodeId> {
-    with_focused(window, |_, cx| cx.get().map(|(_, view, _)| view.id()))
+pub(crate) fn focused_in(window: &objc2_app_kit::NSWindow) -> Option<NshView> {
+    with_focused(window, |_, cx| cx.get().map(|(_, view, _)| view))
         .ok()
         .flatten()
+}
+
+/// [`focused_in`]'s node.
+#[cfg(feature = "dev")]
+pub(crate) fn test_focused(window: &objc2_app_kit::NSWindow) -> Option<nsh_core::NodeId> {
+    focused_in(window).map(|view| view.id())
 }
 
 /// A test's input method (`nsh test --target macos`): composes `text` in
