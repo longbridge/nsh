@@ -27,7 +27,7 @@ public final class KeyboardListRegression extends Instrumentation {
     private static final int INSERT = 1, FRAME = 4, LAYOUT_ANIMATION = 20;
     private static final int SCROLL_CONTENT = 10, SCROLL_BY = 11;
     private static final int ROOT = 1, LIST = 10, ROW = 20;
-    private static final float HEIGHT = 400, KEYBOARD = 250, ROW_HEIGHT = 40, MOVE_MS = 400;
+    private static final float HEIGHT = 400, KEYBOARD = 250, ROW_HEIGHT = 40, MOVE_MS = 800;
     /** Only an update phase, linear. */
     private static final int[] SLIDE = {LAYOUT_ANIMATION, 0, 1, 0, 0, 0, f(MOVE_MS), 0, 0};
     private HostActivity host;
@@ -167,9 +167,18 @@ public final class KeyboardListRegression extends Instrumentation {
             list.getViewTreeObserver().addOnPreDrawListener(each);
             list.invalidate();
         });
-        Thread.sleep((long) MOVE_MS + 300);
+        AtomicReference<Boolean> moving = new AtomicReference<>(true);
+        for (int i = 0; i < 500 && moving.get(); i++) {
+            Thread.sleep(20);
+            onMain(() -> moving.set(Box.frame(list).mover != null));
+        }
+        require(!moving.get(), "the list arrives");
+        // The frame it arrives in is drawn too.
+        waitForIdleSync();
+        Thread.sleep(100);
+        onMain(() -> frames.add(ends(list, count)));
         onMain(() -> list.getViewTreeObserver().removeOnPreDrawListener(each));
-        require(frames.size() > 5, "the change is drawn in steps: " + frames.size());
+        require(frames.size() > 5, "the change is drawn in steps (is the animator duration scale 0?): " + frames.size());
         return frames;
     }
 
