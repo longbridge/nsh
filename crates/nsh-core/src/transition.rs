@@ -369,10 +369,11 @@ impl Live {
     /// shows. One whose values still go where they were going runs on, as
     /// in CSS: only other values changed.
     pub fn restyle(&mut self, mut restyle: Restyle) {
+        let mut goes_on = false;
         if let (Some(old), Some(new)) = (&mut self.style, &mut restyle.track) {
-            if old.same_end(new) {
+            goes_on = old.same_end(new);
+            if goes_on {
                 std::mem::swap(&mut old.to, &mut new.to);
-                std::mem::swap(old, new);
             } else {
                 new.timing.take_over(&old.timing, |mix| {
                     mix_style(&mut old.to.clone(), &old.from, &old.to, old.props, mix);
@@ -380,7 +381,9 @@ impl Live {
                 new.realign_speeds();
             }
         }
-        self.style = restyle.track;
+        if !goes_on {
+            self.style = restyle.track;
+        }
         if let Some(animation) = restyle.keyframes {
             self.keyframes = animation.map(|animation| KeyframeRun {
                 animation,
@@ -620,7 +623,8 @@ pub fn restyle_supported(
         let to = style.clone();
         mix_style(style, old, &to, props, &mut Mix::at(0.0));
         StyleTrack {
-            from: Box::new(old.clone()),
+            // Cloned in place, not on the stack first.
+            from: Box::write(Box::new_uninit(), old.clone()),
             to,
             props,
             timing: Timing::transition(&t),
@@ -992,11 +996,10 @@ impl Timing {
         if self.delay > 0.0 {
             return;
         }
-        let (Some(_), Some((zeta, omega)), Some(_)) = (
-            self.curve.oscillator(self.duration),
-            old.curve.oscillator(old.duration),
-            old.last,
-        ) else {
+        if old.last.is_none() || self.curve.oscillator(self.duration).is_none() {
+            return;
+        }
+        let Some((zeta, omega)) = old.curve.oscillator(old.duration) else {
             return;
         };
         let elapsed = old.elapsed();
@@ -1232,11 +1235,9 @@ impl StyleTrack {
         let props = TransitionProps(self.props.0 | new.props.0);
         let (a, b) = (&*self.to, &*new.to);
         (self.props.0 | TransitionProps::FILTER) == (new.props.0 | TransitionProps::FILTER)
-            && !differs(a, b, props)
-            // What `differs` takes as the same where it changes at once.
-            && (!props.has(TransitionProps::FILTER) || filters(a) == filters(b))
-            && (!props.has(TransitionProps::CLIP_PATH) || a.clip_path() == b.clip_path())
-            && (!props.has(TransitionProps::MASK) || mask_images(a) == mask_images(b))
+            && (a.opacity == b.opacity || !props.has(TransitionProps::OPACITY))
+            && !values_differ(a, b, props)
+            && (!has_effects(a, b) || same_effects(a, b, props))
     }
 
     /// The speeds it took over ([`Timing::take_over`]) are those of the
@@ -1863,16 +1864,15 @@ fn mix_masks(a: &[Gradient], b: &[Gradient], mix: &mut Mix) -> Option<Vec<Gradie
     mixed
 }
 
-/// Whether the selected property groups have an interpolable change.
-fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
-    (props.has(TransitionProps::COLORS)
-        && (a.background_color != b.background_color
-            || a.borders.colors != b.borders.colors
-            || a.outline.color != b.outline.color
-            || a.tint_color != b.tint_color))
-        || (props.has(TransitionProps::OPACITY) && a.opacity != b.opacity)
-        || (props.has(TransitionProps::TRANSFORM) && a.transform != b.transform)
-        || (props.has(TransitionProps::SHADOW) && box_shadows(a) != box_shadows(b))
+/// Whether one of them has shadows, filters, a clip path or a mask.
+fn has_effects(a: &ViewStyle, b: &ViewStyle) -> bool {
+    a.effects.is_some() || b.effects.is_some()
+}
+
+/// [`differs`] for the effects, out of line: few views have any.
+#[inline(never)]
+fn effects_differ(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
+    (props.has(TransitionProps::SHADOW) && box_shadows(a) != box_shadows(b))
         || (props.has(TransitionProps::FILTER) && filters_change(a, b))
         // To or from `none`, or another kind of shape, it changes at once,
         // as in CSS.
@@ -1883,6 +1883,31 @@ fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
             let (ma, mb) = (mask_images(a), mask_images(b));
             ma != mb && mix_masks(ma, mb, &mut Mix::at(0.0)).is_some()
         })
+}
+
+/// Whether the effects `props` selects are equal: also those that change at
+/// once, which [`effects_differ`] leaves out.
+fn same_effects(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
+    (!props.has(TransitionProps::SHADOW) || box_shadows(a) == box_shadows(b))
+        && (!props.has(TransitionProps::FILTER) || filters(a) == filters(b))
+        && (!props.has(TransitionProps::CLIP_PATH) || a.clip_path() == b.clip_path())
+        && (!props.has(TransitionProps::MASK) || mask_images(a) == mask_images(b))
+}
+
+/// Whether the selected property groups have an interpolable change.
+fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
+    values_differ(a, b, props) || (has_effects(a, b) && effects_differ(a, b, props))
+}
+
+/// [`differs`] without the effects.
+fn values_differ(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
+    (props.has(TransitionProps::COLORS)
+        && (a.background_color != b.background_color
+            || a.borders.colors != b.borders.colors
+            || a.outline.color != b.outline.color
+            || a.tint_color != b.tint_color))
+        || (props.has(TransitionProps::OPACITY) && a.opacity != b.opacity)
+        || (props.has(TransitionProps::TRANSFORM) && a.transform != b.transform)
         || (props.has(TransitionProps::SHAPE)
             && (a.border_radius != b.border_radius
                 || a.corner_radius != b.corner_radius
