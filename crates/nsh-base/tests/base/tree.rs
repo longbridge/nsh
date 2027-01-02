@@ -719,6 +719,103 @@ fn reveal_item_only_expands_the_items_above_a_shown_one() {
     assert_eq!(log(&app), "expanded=src,src/ui expand=src/ui");
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct LongTreeProps {
+    /// The app sets `expanded`, following the events.
+    controlled: bool,
+}
+
+/// A folder `top` of 100 files, `File 0` to `File 29`, a folder `near` of 3
+/// files, `File 30` to `File 59`, the folders collapsed, 15 rows in view.
+/// F5 reveals `File 33`, F6 `Near 1` and F7 `Top 25`.
+#[component]
+fn LongTree(props: LongTreeProps) -> impl IntoElement {
+    let folder = |id: &'static str, label: &'static str, files: usize| {
+        TreeItem::new(id, label).children(
+            (0..files).map(|i| TreeItem::new(format!("{id}/{i}"), format!("{label} {i}"))),
+        )
+    };
+    let file = |i: usize| TreeItem::new(format!("{i}"), format!("File {i}"));
+    let mut items = vec![folder("top", "Top", 100)];
+    items.extend((0..30).map(file));
+    items.push(folder("near", "Near", 3));
+    items.extend((30..60).map(file));
+    let expanded = signal(Vec::<SharedString>::new());
+    let r = component_ref::<nsh_base::Tree>();
+    for (keys, id) in [("f5", "33"), ("f6", "near/1"), ("f7", "top/25")] {
+        on_key(keys, move |_| {
+            if let Some(api) = r.api::<TreeApi>() {
+                api.reveal_item(id.into());
+            }
+        });
+    }
+    let controlled = props.controlled;
+    tree()
+        .items(items)
+        .expanded(move || controlled.then(|| expanded.get()))
+        .on_expanded_change(move |ids: &Vec<SharedString>| expanded.set(ids.clone()))
+        .item_class("h-[20px]")
+        .component_ref(&r)
+        .w(px(300.0))
+        .h(px(300.0))
+}
+
+/// [`LongTree`], scrolled until `File 33` is the last row in view.
+fn start_long_tree(controlled: bool) -> Headless {
+    let mut app = launch(nsh_testing::windowed_root_with::<LongTree>(move || {
+        LongTreeProps { controlled }
+    }));
+    app.wait_for("role:treeitem[Top]").unwrap();
+    key(&mut app, "f5");
+    see_in_view(&mut app, "File 33");
+    app.settle();
+    app.clear_commands();
+    app
+}
+
+/// Waits until the row of `label` shows whole.
+fn see_in_view(app: &mut Headless, label: &str) {
+    let row = format!("role:treeitem[{label}]");
+    app.wait_until(
+        &format!("{label} in view"),
+        Duration::from_secs(5),
+        |screen| {
+            let row = screen.layout(&row).unwrap();
+            row.is_some_and(|row| !row.clipped)
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn reveal_item_scrolls_to_an_item_whose_folder_opens_above_the_rows_in_view() {
+    for controlled in [false, true] {
+        let mut app = start_long_tree(controlled);
+        // Its row, 26, is among those in view (21 to 35) before the folder
+        // opens, and far above them after.
+        key(&mut app, "f7");
+        see_in_view(&mut app, "Top 25");
+    }
+}
+
+#[test]
+fn reveal_item_does_not_scroll_to_an_item_whose_folder_opens_in_view() {
+    for controlled in [false, true] {
+        let mut app = start_long_tree(controlled);
+        key(&mut app, "f6");
+        see_in_view(&mut app, "Near 1");
+        app.settle();
+        let commands = app.screen().commands();
+        let scrolled = commands
+            .iter()
+            .any(|(_, command)| matches!(command, Command::ScrollTo { .. }));
+        assert!(
+            !scrolled,
+            "the rows in view stay (controlled: {controlled})"
+        );
+    }
+}
+
 #[test]
 fn keys_on_a_hidden_selection_act_on_the_row_it_is_hidden_under() {
     let mut app = start(HarnessProps {

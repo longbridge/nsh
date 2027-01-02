@@ -777,10 +777,11 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
     // there once it says.
     let visible = stored(None::<(usize, usize)>);
     let pending_row = stored(None::<usize>);
-    // An item to bring into view once it shows (`revealItem`): at the
+    // An item to bring into view once it shows (`revealItem`), with what
+    // `first_in_view` said before the items above it were expanded: at the
     // first change of the rows after the request, then never (an app that
     // refused the expansion does not see its list jump later).
-    let pending = stored(None::<SharedString>);
+    let pending = stored(None::<(SharedString, Option<(SharedString, usize)>)>);
     let typeahead = stored(Typeahead::default());
 
     let scroll_to = move |row: usize, (first, last): (usize, usize)| {
@@ -797,16 +798,40 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
             pending_row.replace(Some(row));
         }
     };
+    // The item at the first row wholly in view, and that row.
+    let first_in_view = move || -> Option<(SharedString, usize)> {
+        let (first, _) = visible.get()?;
+        let node = shown.with_untracked(|s| s.rows.get(first).copied())?;
+        let id = flat.with_untracked(|f| f.0.id(node as usize))?;
+        Some((id, first))
+    };
+    // `bring` for `revealItem`, whose expansion may have put rows above the
+    // ones in view. The list keeps those where they are on screen and says
+    // which rows they are now once it is laid out: until then, they moved
+    // on by as many rows as the first of them (`was`) did.
+    let bring_revealed = move |row: usize, was: Option<(SharedString, usize)>| {
+        let now = was.as_ref().and_then(|(id, _)| {
+            let node = flat.with_untracked(|f| f.0.find(id))?;
+            shown.with_untracked(|s| s.row_of(node))
+        });
+        match (visible.get(), was, now) {
+            (Some((first, last)), Some((_, was)), Some(now)) => {
+                let moved = |row: usize| (row + now).saturating_sub(was);
+                scroll_to(row, (moved(first), moved(last)));
+            }
+            _ => bring(row),
+        }
+    };
     // The rows changed after `revealItem`: to its item's row, if it shows.
     effect(move || {
         shown.with(|_| ());
         untracked(|| {
-            let Some(id) = pending.replace(None) else {
+            let Some((id, was)) = pending.replace(None) else {
                 return;
             };
             let row = flat.with(|f| f.0.find(&id).and_then(|n| shown.with(|s| s.row_of(n))));
             if let Some(row) = row {
-                bring(row);
+                bring_revealed(row, was);
             }
         });
     });
@@ -1028,9 +1053,10 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
             });
             let added: Vec<SharedString> = added.into_iter().filter(|a| !ids.contains(a)).collect();
             let expanding = !added.is_empty();
+            let was = first_in_view();
             if expanding {
                 // Before the change: the rows may change while it is made.
-                pending.replace(Some(SharedString::from(id.to_owned())));
+                pending.replace(Some((SharedString::from(id.to_owned()), was.clone())));
                 ids.extend(added.iter().cloned());
                 expanded.change(ids.clone());
                 cx.emit(TreeEvent::ExpandedChange(ids));
@@ -1045,7 +1071,7 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
                 && let Some(row) = shown.with_untracked(|s| s.row_of(node))
             {
                 pending.replace(None);
-                bring(row);
+                bring_revealed(row, was);
             }
             true
         }),
