@@ -1839,8 +1839,10 @@ fn ensure_confined_dir(anchor: &Path, rel: &[&str]) -> Result<PathBuf, String> {
             anchor.display()
         ));
     }
+    // As the system gives it, for every length: the plain form Windows has for
+    // short paths alone is not the start of a long one.
     let canonical_anchor =
-        nsh_core::access::canonicalize(anchor).map_err(|e| format!("{}: {e}", anchor.display()))?;
+        std::fs::canonicalize(anchor).map_err(|e| format!("{}: {e}", anchor.display()))?;
     let mut cur = anchor.to_path_buf();
     for segment in rel {
         if segment.is_empty()
@@ -1867,7 +1869,7 @@ fn ensure_confined_dir(anchor: &Path, rel: &[&str]) -> Result<PathBuf, String> {
         }
     }
     let canonical_cur =
-        nsh_core::access::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+        std::fs::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
     if !canonical_cur.starts_with(&canonical_anchor) {
         return Err(format!(
             "{}: escaped confined directory {}",
@@ -1928,7 +1930,7 @@ fn read_confined_file(anchor: &Path, rel: &[&str], max_bytes: usize) -> Result<V
         return Err(format!("{}: refusing to follow symlink", cur.display()));
     }
     let canonical_anchor =
-        nsh_core::access::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+        std::fs::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
     for segment in parents {
         if segment.is_empty()
             || *segment == "."
@@ -1967,7 +1969,7 @@ fn read_confined_file(anchor: &Path, rel: &[&str], max_bytes: usize) -> Result<V
         ));
     }
     let canonical_file =
-        nsh_core::access::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+        std::fs::canonicalize(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
     if !canonical_file.starts_with(&canonical_anchor) {
         return Err(format!("{}: escaped confined directory", cur.display()));
     }
@@ -4753,6 +4755,52 @@ mod tests {
         // r3 still promotes cleanly under its own matching receipt.
         assert!(r3.trial.try_accept());
         assert!(ext_dir.join(CURRENT).exists());
+    }
+
+    /// Windows has a plain form for paths under 260 characters alone. The
+    /// files below a short directory may have longer ones.
+    #[test]
+    fn an_extension_is_kept_whatever_the_length_of_its_path() {
+        let ext_keys = extension_keys(&["com.example.app.*"]);
+        let dir = nsh_core::access::canonicalize(&temp("ext-long-path")).unwrap();
+        let config = serde_json::json!({
+            "id": ID,
+            "version": "1.0.0",
+            "github": "o/r",
+            "build": 1,
+            "extensions": { "api": "1.4", "roots": [ext_keys.root.public().to_base64()] },
+        })
+        .to_string();
+        let host = runtime_host_for(&config, Policy::default());
+        let package = ext_keys.extension(Ext::default());
+        let trial = |updates: &Path| {
+            let name = format!("{TRYING_PREFIX}{}.nshpkg", "0".repeat(64));
+            updates.join(EXTENSIONS).join(EXT).join(name)
+        };
+        // Two directories: a name has 255 characters at most.
+        let half = dir.join("u".repeat(20));
+        let shortest = trial(&half).as_os_str().len() + 1;
+        // The last two: the extension's directory is long too, then all are.
+        for length in [259, 260, 320, 360, 420] {
+            let updates = half.join("u".repeat(length - shortest));
+            assert_eq!(trial(&updates).as_os_str().len(), length);
+            let installed = install_extension_runtime(
+                nsh_core::runtime::extension_requests::Source::Bytes(package.clone()),
+                &updates,
+                &host,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap_or_else(|err| panic!("{length}: {err}"));
+            assert!(installed.trial.try_accept(), "{length}");
+            // As the next launch reads it.
+            let current = updates.join(EXTENSIONS).join(EXT);
+            let trust = host.trust(&updates).unwrap();
+            assert!(
+                current_extension_info(&current, EXT, &trust, &host).is_some(),
+                "{length}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
