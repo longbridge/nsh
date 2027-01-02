@@ -7384,6 +7384,13 @@ impl<M: TextEngine> Core<M> {
                     self.key(a)
                         .is_ok_and(|k| Some(self.nodes[k as usize].parent) == parent_key)
                 });
+                // Views of the fill that went may still be listed in a long
+                // parent ([`Self::flush_detached_node`]).
+                if let Some(key) = parent_key
+                    && !nodes.is_empty()
+                {
+                    self.flush_detached_node(key);
+                }
                 for &child in nodes.iter().rev() {
                     if !self.precedes(parent, child, before) {
                         let _ = self.apply_op(Op::Insert {

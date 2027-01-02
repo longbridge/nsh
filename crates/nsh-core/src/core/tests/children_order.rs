@@ -245,6 +245,82 @@ fn a_region_stays_before_what_rust_fills_a_slot_with() {
     stays_before_what_rust_passes(Root::of::<FillsSlot>);
 }
 
+/// A slot in a region of its first row, with a row after it.
+#[component]
+fn LabeledRows(props: LabeledProps) -> impl IntoElement {
+    let label = props.label;
+    view().test_id("row").child(each(
+        || [0u32, 1],
+        |&i| i,
+        move |i, _| {
+            if i.get_untracked() == 0 {
+                let label = label.clone();
+                when(|| true, move || label.clone().place(|s| s)).into_element()
+            } else {
+                view().test_id("next").into_element()
+            }
+        },
+    ))
+}
+
+/// Fills the slot of a [`LabeledRows`].
+#[component]
+fn FillsRowSlot() -> impl IntoElement {
+    view().child(LabeledRows::element(LabeledProps::default()).fill("label", kids()))
+}
+
+/// Many views in a slot: those that go are only marked in the row's children
+/// until they are compacted, and the rest of the fill is placed before that.
+#[test]
+fn many_views_in_a_slot_come_and_go() {
+    let mut wrong = Wrong::default();
+    let roots: [(&str, fn() -> Root, &str); 2] = [
+        (
+            "slot",
+            || Root::new::<FillsSlot>(|| ()),
+            "previous page-0 page-1 ",
+        ),
+        ("slot in a row", || Root::new::<FillsRowSlot>(|| ()), ""),
+    ];
+    for (name, root, before) in roots {
+        for passed in [Passed::Dynamic, Passed::Each] {
+            PASSED.with(|s| s.set(passed));
+            let mut c = core();
+            c.mount_root(&root());
+            let _ = c.commit();
+            let all: Vec<u32> = (0..60).collect();
+            let without = |gone: &[u32]| -> Vec<u32> {
+                all.iter().copied().filter(|i| !gone.contains(i)).collect()
+            };
+            let steps = [
+                ("all in", all.clone()),
+                ("the last out", without(&[59])),
+                ("the last back", all.clone()),
+                ("the first and one amid out", without(&[0, 30])),
+                ("both back", all.clone()),
+                ("the first out, a new one last", {
+                    let mut kids = without(&[0]);
+                    kids.push(60);
+                    kids
+                }),
+                ("half out", (0..30).collect()),
+                ("all out", Vec::new()),
+                ("all back", all.clone()),
+            ];
+            for (step, kids) in steps {
+                write(&mut c, || set_kids(&kids));
+                let shown: String = kids.iter().map(|i| format!("kid-{i} ")).collect();
+                wrong.check(
+                    &c,
+                    format!("{name}, {passed:?}: {step}"),
+                    &format!("{before}{shown}next"),
+                );
+            }
+        }
+    }
+    wrong.finish();
+}
+
 /// JS's component `name` on node 2, with `children`.
 fn mount_js<C: Component>(children: &[NodeId]) -> Core<FakeEngine> {
     let mut c = core();
