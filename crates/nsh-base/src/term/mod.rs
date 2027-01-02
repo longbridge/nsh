@@ -418,6 +418,13 @@ impl SinkText {
             None => String::new(),
         }
     }
+
+    /// Whether an input method composes what the program has not got: a key
+    /// then is the input method's. Live, the program has each letter already,
+    /// and a key goes after them.
+    fn withholds(&self) -> bool {
+        self.composing && !self.live
+    }
 }
 
 impl Term {
@@ -571,10 +578,11 @@ impl Term {
     /// or ended: drawn at the cursor, hidden while it lasts; its end sends
     /// what it committed.
     fn sink_composed(&self, c: &Composition, live: bool) {
+        let active = c.composing && !self.read_only.get_untracked();
         // Sent as it changes, the program echoes it: not drawn as well.
         self.composition
-            .set((c.composing && !live).then(|| c.text.clone()));
-        if !self.read_only.get_untracked() && c.composing && !c.text.is_empty() {
+            .set((active && !live).then(|| c.text.clone()));
+        if active {
             self.scroll_to_end();
         }
         let typed = {
@@ -635,6 +643,9 @@ impl Term {
                     ..Default::default()
                 },
                 move |pressed| {
+                    if term.sink_text.borrow().withholds() {
+                        return;
+                    }
                     let Some(&(_, bytes)) = table.iter().find(|(keys, _)| keys == pressed) else {
                         return;
                     };
@@ -667,10 +678,10 @@ fn font_css(family: &str, size: Points) -> String {
     )
 }
 
-fn foreground(props: TerminalProps) -> AdaptiveColor {
-    props
-        .palette
-        .with(|palette| palette.as_ref().and_then(|p| p.foreground))
+/// The color of text that names none.
+fn foreground(palette: Option<&TerminalPalette>) -> AdaptiveColor {
+    palette
+        .and_then(|p| p.foreground)
         .map_or_else(|| theme().foreground, AdaptiveColor::from)
 }
 
@@ -874,7 +885,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         .overflow_hidden()
         .font_family(family)
         .text_size(move || Length::from(props.font_size.get()))
-        .text_color(move || foreground(props))
+        .text_color(move || props.palette.with(|p| foreground(p.as_ref())))
         .on_press(move |_: &PressEvent| press_term.focus())
         // A press focuses the sink: Tab goes to the sink, not to the box.
         .focusable(false)
@@ -1067,7 +1078,7 @@ fn cursor_view(
             });
         }
     });
-    let color = move || foreground(props).opacity(0.6);
+    let color = move || props.palette.with(|p| foreground(p.as_ref())).opacity(0.6);
     view()
         .test_id("terminal-cursor")
         .absolute()
@@ -1263,12 +1274,10 @@ fn backgrounds(line: &TerminalLine, cell: f32, palette: &TerminalPalette) -> Vec
 }
 
 /// A segment's text: its runs as spans, or a lone run's text and style on
-/// the text itself (a node fewer). A dim or hidden lone run stays a span,
-/// so its opacity is its glyphs' and not a selection's over them.
+/// the text itself (a node fewer).
 fn segment_view(mut runs: Vec<TerminalRun>, palette: &TerminalPalette) -> Text {
-    if runs.len() == 1 && !runs[0].style.dim && !runs[0].style.hidden {
-        let run = runs.pop().expect("one run");
-        return styled(text(run.text), run.style, palette);
+    if runs.len() == 1 {
+        return run_view(runs.pop().expect("one run"), palette);
     }
     text("").children(
         runs.into_iter()
@@ -1277,9 +1286,20 @@ fn segment_view(mut runs: Vec<TerminalRun>, palette: &TerminalPalette) -> Text {
     )
 }
 
-/// `el` in a run's style: its colors, weight, slant and lines.
-fn styled(mut el: Text, s: TerminalStyle, palette: &TerminalPalette) -> Text {
-    if let (Some(fg), _) = colors(s, palette) {
+/// A run's text in its style: its colors, weight, slant and lines.
+fn run_view(run: TerminalRun, palette: &TerminalPalette) -> Text {
+    let s = run.style;
+    let mut el = text(run.text);
+    let (mut fg, _) = colors(s, palette);
+    // In the color: a span has no opacity of its own.
+    if s.dim || s.hidden {
+        let opacity = if s.hidden { 0.0 } else { 0.6 };
+        fg = Some(
+            fg.unwrap_or_else(|| foreground(Some(palette)))
+                .opacity(opacity),
+        );
+    }
+    if let Some(fg) = fg {
         el = el.text_color(fg);
     }
     if s.bold {
@@ -1295,15 +1315,6 @@ fn styled(mut el: Text, s: TerminalStyle, palette: &TerminalPalette) -> Text {
         el = el.line_through();
     }
     el
-}
-
-fn run_view(run: TerminalRun, palette: &TerminalPalette) -> AnyElement {
-    let s = run.style;
-    let mut el = styled(text(run.text), s, palette);
-    if s.dim || s.hidden {
-        el = el.opacity(if s.hidden { 0.0 } else { 0.6 });
-    }
-    el.into_element()
 }
 
 /// The 16 ANSI colors: VS Code's terminal palette, readable on light and
@@ -1365,7 +1376,8 @@ fn sink(
     );
     // The cursor's cell in the terminal's points: the rows end at the
     // bottom of their frame (the list follows the end), what is left of a
-    // row's height above them.
+    // row's height above them. Clamped to the frame so a pending-wrap cursor
+    // (`col == cols`) keeps the 1pt sink inside `rows_frame`.
     let place = {
         let term = term.clone();
         computed(move || {
@@ -1376,9 +1388,11 @@ fn sink(
             let lh = lh.get();
             let rows = term.screen_size(emu.as_ref()).rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
+            let max_x = (frame.origin.x + frame.size.width - px(1.0)).max(frame.origin.x);
+            let max_y = (frame.origin.y + frame.size.height - lh).max(frame.origin.y);
             point(
-                frame.origin.x + cell_width.get() * at.col as f32,
-                frame.origin.y + above + lh * at.row as f32,
+                (frame.origin.x + cell_width.get() * at.col as f32).clamp(frame.origin.x, max_x),
+                (frame.origin.y + above + lh * at.row as f32).clamp(frame.origin.y, max_y),
             )
         })
     };
@@ -1435,6 +1449,9 @@ fn sink(
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
         .on_key_press(move |k: &str| key.sink_key(k))
         .on_submit(move |_: &str| {
+            if submit.sink_text.borrow().withholds() {
+                return;
+            }
             submit.typed("\r");
             submit.clear_input();
         })
@@ -1443,7 +1460,19 @@ fn sink(
             focus.sink_text.borrow_mut().doubt();
             focus.focused.set(true);
         })
-        .on_blur(move || blur.focused.set(false))
+        .on_blur(move || {
+            blur.focused.set(false);
+            if untracked(|| blur.composition.with(Option::is_some)) {
+                blur.composition.set(None);
+            }
+            // The composition ends here if its end was not reported. A browser
+            // whose tab goes to the back reports that end after the blur, and
+            // no change with it: what was composed is sent now.
+            let typed = blur.sink_text.borrow_mut().composed(false);
+            if !typed.is_empty() {
+                blur.typed(&typed);
+            }
+        })
 }
 
 #[cfg(test)]
@@ -2004,6 +2033,19 @@ mod tests {
             Compose(false),
         ];
         assert_eq!(sent_live(&events), ["a", "你"]);
+    }
+
+    #[test]
+    fn an_end_the_platform_reports_twice_sends_what_was_composed_once() {
+        let mut sink = SinkText::default();
+        assert_eq!(sink.changed("ab"), "ab");
+        assert_eq!(sink.composed(true), "");
+        assert_eq!(sink.changed("abni"), "");
+        // The blur ends it, then the platform's own end comes.
+        assert_eq!(sink.composed(false), "ni");
+        assert!(!sink.composing);
+        assert_eq!(sink.composed(false), "");
+        assert_eq!(sink.changed("a"), "\u{7f}\u{7f}\u{7f}");
     }
 
     #[test]

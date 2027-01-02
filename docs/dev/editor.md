@@ -223,6 +223,14 @@ made once the commit is in the text (`Ed::after_composition`).
 can replace the text or remove the editor. A text the app sets (`value`, `setValue`) whose change reaches the line
 composed in ends the composition (`Ed::replace_text`, `end_composition_for_app`), as `RichEditor` does: the sink gets
 `commit_composition`, and what the platform reports before that end is not typed into the new text (`Sink::ending`).
+Incremental programmatic edits, selection moves and `run(command)` (`insert`, `paste`, `edit`, `setSelections`,
+`replace`, `goToLine`, `run`) instead commit any active composition in place first via `after_composition_action`
+(FIFO queue with a `COMPOSITION_END_WAIT` fallback, or a synchronous commit before `replaceAll`), preserving composed
+words such as Latin typing on Android. If the editor loses focus while a composition is still open (blur without
+`CompositionChange(false)`), `focus_changed(false)` types what the sink holds, clears the preedit and composing state (or
+commits before draining any already-queued programmatic actions) and emits `CompositionChange(false)`. A browser tab or
+window that goes to the back reports the blur first and the end after it, with no change: the held text is all there is
+of the word.
 A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
 forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
 access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when
@@ -232,7 +240,10 @@ whole lines.
 ### Keys
 
 The bindings of `keymap.rs` are registered with `on_key_with` in an effect that runs while the editor has the focus
-(`focused`), so arrows and Tab reach other inputs when it does not. They are data: `default_bindings(apple)` gives
+(`focused`), so arrows and Tab reach other inputs when it does not. Both the editor's key closures and completion /
+snippet / choice / inline-completion key closures return early while `is_composing()` is true, so platforms that still
+deliver `When::Always` shortcuts during composition leave preedit keys to the input method without rebuilding the key
+table on every composed word. They are data: `default_bindings(apple)` gives
 macOS and iOS their conventions (Option moves by words, Command to line and text ends, Cocoa's Emacs keys) and the
 others theirs (Control by words, Home / End, Control+Home / End), on a common VS Code set. The commands the
 controller runs itself (find next / previous, folding, `findWithSelection`, the selection history, expanding) are bound

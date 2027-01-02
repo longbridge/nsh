@@ -416,7 +416,7 @@ text_view()
 
 ### 链接的菜单
 
-在 iOS 和 Android 上，长按链接或链接图片会打开系统的 context menu，包含 **Open Link** 和 **Copy Link**，不再选中链接的文字。在 iOS 上被抬起的是链接本身，不会加载网页；菜单标题是链接的 scheme、主机和端口。长按其他位置仍然选择文字。
+在 iOS 和 Android 上，长按链接或链接图片会打开系统的 context menu，包含 **Open Link** 和 **Copy Link**，不再选中链接的文字。在 iOS 上被抬起的是链接本身，不会加载网页；菜单标题是链接的 scheme、主机和端口。长按其他位置仍然选择文字。链接里的视图（例如 `renderImage` 画的图片）如果自己监听 `onLongPress` 或带有 [`ContextMenu`](./menu.md)，长按就归这个视图，不打开链接的菜单。
 
 `linkMenus` 为链接设置应用自己的菜单，在这两个平台和桌面平台（右键点击）上都有效。它接受与 [`ContextMenu` 的 `items`](./menu.md) 相同的项：id、文字、图标、子菜单和分组。id 为 `openLink` 和 `copyLink` 的项会打开和复制链接，每次选择都会通过 `onContextMenuSelect` 报告 `id` 和链接的 `url`。
 

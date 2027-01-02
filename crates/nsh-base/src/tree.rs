@@ -39,6 +39,7 @@
 //! tree takes the keyboard focus.
 
 use std::{
+    cell::OnceCell,
     hash::{Hash, Hasher},
     rc::Rc,
 };
@@ -973,6 +974,8 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
     };
 
     let active = computed(move || focused.get() && !props.disabled.get());
+    let owner = Owner::current();
+    let list_rtl = OnceCell::new();
     effect(move || {
         if !active.get() {
             return;
@@ -980,7 +983,8 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
         // The rows run from the right in a right-to-left layout: Left and
         // Right trade places (WAI-ARIA's tree view). Read only while
         // bound: a direction change binds the keys again.
-        let rtl = layout_rtl();
+        let watched = list_rtl.get_or_init(|| owner.run(|| list.layout_rtl()));
+        let rtl = watched.get().unwrap_or_else(layout_rtl);
         let bind = |keys: &str, repeat: bool, f: Rc<dyn Fn()>| {
             on_key_with(
                 keys,

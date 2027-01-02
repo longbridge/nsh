@@ -1681,7 +1681,8 @@ mod tests {
                 CGContext::set_should_smooth_fonts(c, true);
                 CGContext::translate_ctm(c, 0.0, h as CGFloat);
                 CGContext::scale_ctm(c, scale, -scale);
-                crate::text::paint(&cx, &text, core_layout, content, None, None);
+                let base = crate::text::raster::pixel_space(scale);
+                crate::text::paint(&cx, &text, core_layout, content, None, None, base);
                 CGContext::flush(c);
             }
 
