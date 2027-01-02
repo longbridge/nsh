@@ -4863,6 +4863,36 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// Zones elsewhere have North America's abbreviations (China's and
+    /// Cuba's `CST`, the Philippines' `PST`) at offsets of their own, and
+    /// its zones have names of other forms (`US/Eastern`).
+    #[test]
+    fn only_north_american_zones_are_written_by_name() {
+        let host = host_with_zones(&[
+            "America/Havana",
+            "Asia/Manila",
+            "Asia/Shanghai",
+            "US/Eastern",
+        ]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            for (const zone of ["Asia/Shanghai", "Asia/Manila", "America/Havana", "US/Eastern"])
+                report(["short", "long"]
+                    .map(style => time(zone, style).format(Date.UTC(2026, 0, 15, 12, 0))).join());
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "20:00 GMT+8,20:00 GMT+08:00",
+                "20:00 GMT+8,20:00 GMT+08:00",
+                "07:00 GMT-5,07:00 GMT-05:00",
+                "07:00 EST,07:00 Eastern Standard Time",
+            ]
+        );
+    }
+
     /// `Intl.supportedValuesOf("timeZone")` lists the shipped zones,
     /// sorted, as a new array.
     #[test]

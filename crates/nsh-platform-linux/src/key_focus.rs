@@ -3166,6 +3166,100 @@ mod tests {
         });
     }
 
+    /// A press on no stop leaves a field editing, and one on a stop takes the
+    /// focus from it. A field in a popup stops editing when the press is
+    /// beside the popup, which usually closes with it.
+    #[test]
+    #[cfg(feature = "dev")]
+    fn a_press_ends_the_editing_of_a_field_only_on_a_stop_or_beside_its_popup() {
+        use crate::input::{Simulated, simulate};
+        run(|| {
+            let surface = surface();
+            let mut press = EventMask::default();
+            press.set(EventKind::Press, true);
+            // A field (2), a button (3), a disabled one (4), and an overlay
+            // (5) with a field (6) in it; blank space beside them.
+            let mut items = Vec::new();
+            for (id, parent, kind, y, height) in [
+                (2, ROOT_ID, ViewKind::Input, 0.0, 30.0),
+                (3, ROOT_ID, ViewKind::View, 40.0, 30.0),
+                (4, ROOT_ID, ViewKind::View, 80.0, 30.0),
+                (5, ROOT_ID, ViewKind::View, 120.0, 80.0),
+                (6, 5, ViewKind::Input, 0.0, 30.0),
+            ] {
+                items.extend([
+                    MountItem::Create { id, kind },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, y, 100.0, height),
+                    },
+                ]);
+                if kind == ViewKind::Input {
+                    items.push(MountItem::Input {
+                        id,
+                        config: Box::default(),
+                    });
+                }
+            }
+            items.extend([3, 4].map(|id| MountItem::Events { id, events: press }));
+            apply(&surface, &items);
+            props(&surface, 4, |props| {
+                props.accessibility.state.disabled = true;
+            });
+            props(&surface, 5, |props| {
+                props.tab_after = Some(nsh_core::TabAfter::View(3));
+            });
+            let window = show(&surface);
+            let (field, button) = (view(&surface, 2), view(&surface, 3));
+            let inner = view(&surface, 6);
+            // The press picks by what GTK has allocated.
+            assert!(wait_until(|| field.is_mapped()
+                && inner.is_mapped()
+                && button.width() > 0));
+            let click = |x: f32, y: f32| {
+                simulate(&surface, Simulated::Down(x, y));
+                simulate(&surface, Simulated::Up(x, y));
+            };
+            let editing = |field: &NshView| {
+                GtkWindowExt::focus(&window).is_some_and(|f| f.is_ancestor(field))
+            };
+            crate::text_input::focus(&field);
+            assert!(editing(&field));
+            for (x, y, on) in [
+                (10.0, 90.0, "a disabled control"),
+                (150.0, 90.0, "blank space"),
+            ] {
+                click(x, y);
+                assert!(editing(&field), "a press on {on} ended the editing");
+            }
+            click(10.0, 50.0);
+            assert!(button.is_focus(), "a button takes the focus");
+
+            crate::text_input::focus(&inner);
+            click(10.0, 180.0);
+            assert!(editing(&inner), "a press in the overlay ended the editing");
+            click(150.0, 90.0);
+            assert!(editing(&inner), "a press beside a `fixed` view");
+            props(&surface, 5, |props| {
+                props.overlay_anchor = Some(nsh_core::overlay::PlacedAnchor {
+                    bounds: frame(0.0, 40.0, 100.0, 30.0),
+                    node: None,
+                    placement: Default::default(),
+                });
+            });
+            click(10.0, 180.0);
+            assert!(editing(&inner), "a press in the popup ended the editing");
+            click(150.0, 90.0);
+            assert!(!editing(&inner), "a press beside the popup");
+            window.destroy();
+        });
+    }
+
     /// A removed field takes the focus with it, as a removed DOM element
     /// does: GTK would hand it to another field, where the app's
     /// `notEditing` shortcuts stop firing.
