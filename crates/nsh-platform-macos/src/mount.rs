@@ -26,6 +26,9 @@ pub(crate) struct Mounter {
     pub(crate) views: FxHashMap<NodeId, NshView>,
     /// The root view.
     pub(crate) root: NshView,
+    /// The overlays shown in panels the batch being applied may change
+    /// ([`changed_panels`]).
+    changed_panels: Option<Vec<NodeId>>,
     /// Animates the frame changes, insertions and removals of the rest of
     /// the batch.
     pub(crate) layout_animation: Option<LayoutAnimation>,
@@ -264,6 +267,56 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
     )
 }
 
+/// The overlays shown in panels ([`crate::popup`]) that `items` may change,
+/// asked while the views are still where they were. The core marks a backdrop
+/// reader in one ([`MountItem::ShaderInput`]) for what changed in the window
+/// below or in another panel too, which is no part of its backdrop. `None`:
+/// any may have changed, or nothing asks.
+fn changed_panels(views: &FxHashMap<NodeId, NshView>, items: &[MountItem]) -> Option<Vec<NodeId>> {
+    use MountItem as M;
+    if !crate::popup::any_open() || !items.iter().any(|i| matches!(i, M::ShaderInput { .. })) {
+        return None;
+    }
+    let mut changed = Vec::new();
+    // A view not made yet shows once inserted, which tells of its parent.
+    let mut tell = |id: &NodeId| {
+        if let Some(overlay) = views.get(id).and_then(crate::popup::overlay_of)
+            && !changed.contains(&overlay)
+        {
+            changed.push(overlay);
+        }
+    };
+    for item in items {
+        match item {
+            // They change no pixels.
+            M::ShaderInput { .. }
+            | M::Events { .. }
+            | M::Gestures { .. }
+            | M::Keymap(_)
+            | M::AccessibilityLabel { .. }
+            | M::LayoutAnimation(_)
+            | M::Animation(_)
+            | M::ComponentPropSlots { .. }
+            | M::Directions(_)
+            | M::InputContent { .. } => {}
+            // A view that moves leaves where it was with no `Remove`.
+            M::Insert { parent, child, .. } => {
+                tell(parent);
+                tell(child);
+            }
+            M::ProjectStates { id, .. }
+            | M::ScrollConfig { id, .. }
+            | M::ScrollBy { id, .. }
+            | M::StickyCells { id, .. }
+            | M::ScrollBehavior { id, .. }
+            | M::Refreshing { id, .. }
+            | M::AnimationBindings { id, .. } => tell(id),
+            _ => tell(&item.view()?),
+        }
+    }
+    Some(changed)
+}
+
 /// Whether applying `item` itself tells [`crate::sight`] what it moves, shows
 /// or uncovers, so a batch of such items alone needs no pass over the views
 /// put off ([`Surface::revisit_after_batch`]). An item not listed counts as a
@@ -397,6 +450,7 @@ impl Mounter {
         let mut views = FxHashMap::default();
         views.insert(ROOT_ID, root.clone());
         Mounter {
+            changed_panels: None,
             views,
             root,
             layout_animation: None,
@@ -706,6 +760,7 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        self.changed_panels = changed_panels(&self.views, items);
         crate::view::begin_bare_leaves();
         self.selection_dirty.set(
             items
@@ -1447,7 +1502,7 @@ impl Mounter {
             }
             MountItem::ShaderInput { id } => {
                 if let Some(view) = self.get(*id) {
-                    crate::shader::input_changed(surface, view);
+                    crate::shader::input_changed(surface, view, self.changed_panels.as_deref());
                 }
             }
             MountItem::NavShader { id, shader } => {

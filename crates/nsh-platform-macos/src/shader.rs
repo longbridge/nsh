@@ -372,6 +372,21 @@ fn host(surface: &Surface, view: &NshView, role: ShaderRole) -> NshView {
     }
 }
 
+/// The layer of the top view of what shows in `view`'s window, which its
+/// backdrop is a picture of: the host of the panel it shows in
+/// ([`crate::popup`]: an overlay's views are their root view's, but their
+/// layers are not in its tree), else its root view.
+fn backdrop_root(
+    surface: &Surface,
+    view: &NshView,
+    window: &objc2_app_kit::NSWindow,
+) -> Option<Retained<CALayer>> {
+    if let Some(host) = crate::popup::host_in(window) {
+        return host.layer();
+    }
+    crate::window::root_containing(surface, view)?.ns().layer()
+}
+
 /// Hides `host`'s children while a shader drawing them hides them
 /// ([`ShaderState::masked`]): its own, or any of the surface's screen
 /// effects and transitions, which share the root's.
@@ -557,8 +572,17 @@ pub(crate) fn hide_masked(
 
 /// The core says what `view`'s shader reads changed
 /// ([`nsh_core::MountItem::ShaderInput`]): its pictures are taken again on
-/// the next display frame.
-pub(crate) fn input_changed(surface: &Rc<Surface>, view: &NshView) {
+/// the next display frame. A backdrop in an overlay's panel holds only what
+/// shows there, which the batch leaves as it is unless the overlay is one of
+/// `changed_panels`.
+pub(crate) fn input_changed(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    changed_panels: Option<&[nsh_core::NodeId]>,
+) {
+    let same_backdrop = changed_panels.is_some_and(|changed| {
+        crate::popup::overlay_of(view).is_some_and(|overlay| !changed.contains(&overlay))
+    });
     let marked = view.state_mut().shader.as_mut().is_some_and(|s| {
         let inputs = s
             .view
@@ -566,7 +590,9 @@ pub(crate) fn input_changed(surface: &Rc<Surface>, view: &NshView) {
             .map(|l| l.shader.inputs())
             .unwrap_or_default();
         s.stale = s.reads_children();
-        s.backdrop_stale = inputs.contains(ShaderInput::Backdrop);
+        // One due already stays so.
+        s.backdrop_stale =
+            inputs.contains(ShaderInput::Backdrop) && (!same_backdrop || s.backdrop_stale);
         s.stale || s.backdrop_stale
     });
     if marked && tick_due(view) {
@@ -1067,19 +1093,26 @@ thread_local! {
 /// what it holds or what draws over it), and what its tree draws, clipped
 /// by its ancestors that clip (a scroll view), meets the reader's box
 /// grown by `overflow` points. Unsure (no layer, no tree in common, a
-/// filter, a tree too large to look through): yes.
+/// filter, a tree too large to look through): yes. Nothing is behind what
+/// shows in another window, an overlay's panel ([`crate::popup`]) too.
 fn behind(changed: &NshView, reader: &NshView, overflow: f32) -> bool {
-    match (changed.ns().layer(), reader.ns().layer()) {
-        (Some(changed), Some(reader)) => layer_behind(&changed, &reader, overflow),
+    let layers = (changed.ns().layer(), reader.ns().layer());
+    if let (Some(changed), Some(reader)) = layers
+        && let Some(behind) = layer_behind(&changed, &reader, overflow)
+    {
+        return behind;
+    }
+    match (changed.shown_in(), reader.shown_in()) {
+        (Some(changed), Some(reader)) => changed == reader,
         _ => true,
     }
 }
 
-/// [`behind`] for the views' layers.
-fn layer_behind(changed: &CALayer, reader: &CALayer, overflow: f32) -> bool {
+/// [`behind`] for the views' layers; `None`: they have no tree in common.
+fn layer_behind(changed: &CALayer, reader: &CALayer, overflow: f32) -> Option<bool> {
     WAYS.with(|ways| {
         let Ok(mut ways) = ways.try_borrow_mut() else {
-            return true;
+            return Some(true);
         };
         let (from, to) = &mut *ways;
         way_up(changed, from);
@@ -1090,9 +1123,9 @@ fn layer_behind(changed: &CALayer, reader: &CALayer, overflow: f32) -> bool {
             |a, b| same(a, b),
             |p, a, b| stacks_before(p, a, b),
         ) {
-            None => true,
-            Some(false) => false,
-            Some(true) => meets_reader(&from[..], reader, overflow),
+            None => None,
+            Some(false) => Some(false),
+            Some(true) => Some(meets_reader(&from[..], reader, overflow)),
         };
         from.clear();
         to.clear();
@@ -1363,9 +1396,9 @@ fn take_pictures(surface: &Surface, view: &NshView, renderer: &Renderer, now: In
         return;
     }
     let host = host(surface, view, role);
-    if host.ns().window().is_none() {
+    let Some(window) = host.ns().window() else {
         return;
-    }
+    };
     let scale = crate::view::backing_scale_of(host.ns());
     let size = host.state().frame.size;
     // The canvases leave the state while they draw (rendering lays out
@@ -1394,8 +1427,8 @@ fn take_pictures(surface: &Surface, view: &NshView, renderer: &Renderer, now: In
         pictures.push((input, p));
     }
     if backdrop
-        && let Some(root) = crate::window::root_containing(surface, view)
-        && let (Some(root), Some(layer)) = (root.ns().layer(), view.ns().layer())
+        && let (Some(root), Some(layer)) =
+            (backdrop_root(surface, view, &window), view.ns().layer())
         && let Some(picture) = picture_size(size, overflow, scale)
         && let Some(backdrop) = Canvas::of(&mut backdrop_canvas, picture)
         && let Some(pixels) = backdrop_picture(backdrop, &root, &layer, overflow, &mut over)
@@ -1491,14 +1524,12 @@ fn share_backdrops(
             }
             (shader.view.overflow().0, state.frame.size)
         };
-        if view.ns().window().is_none() {
-            continue;
-        }
-        let scale = crate::view::backing_scale_of(view.ns());
-        let Some(root) = crate::window::root_containing(surface, view) else {
+        let Some(window) = view.ns().window() else {
             continue;
         };
-        let (Some(root), Some(layer)) = (root.ns().layer(), view.ns().layer()) else {
+        let scale = crate::view::backing_scale_of(view.ns());
+        let (Some(root), Some(layer)) = (backdrop_root(surface, view, &window), view.ns().layer())
+        else {
             continue;
         };
         // A picture the renderer's limit scales down is taken on its own.
@@ -2988,6 +3019,11 @@ mod tests {
             parent.addSublayer(&layer);
         }
         layer
+    }
+
+    /// Whether `changed` may be behind `reader`; unsure: yes.
+    fn layer_behind(changed: &CALayer, reader: &CALayer, overflow: f32) -> bool {
+        super::layer_behind(changed, reader, overflow).unwrap_or(true)
     }
 
     #[test]
