@@ -344,9 +344,17 @@ impl Windows {
             };
             w.attributes.merge(attributes);
         }
-        // A window that can no longer have the focus loses it.
+        // A window that can no longer have the focus loses it, and closes
+        // with that when it closes on blur.
         if attributes.focusable == Some(false) && self.focused == Some(root) {
             self.blur_to_next(root);
+            if self
+                .own
+                .iter()
+                .any(|w| w.root == root && w.attributes.close_on_blur == Some(true))
+            {
+                self.close_by_policy(root, WindowCloseCause::Blur);
+            }
         }
     }
 
@@ -1266,6 +1274,18 @@ mod tests {
         request(&mut w, NOTES, WindowRequest::Hide);
         assert_eq!(w.focused(), None);
         assert!(!w.main().focused);
+    }
+
+    #[test]
+    fn a_close_on_blur_window_closes_when_it_can_no_longer_have_the_focus() {
+        let mut w = windows();
+        open(&mut w, POPUP, "popup", WindowKind::Popup);
+        assert_eq!(w.focused(), Some(POPUP));
+        w.take_reports();
+        set_focusable(&mut w, POPUP, false);
+        assert_eq!(closed(&w.take_reports()), [(POPUP, WindowCloseCause::Blur)]);
+        assert!(!w.state(POPUP).unwrap().visible);
+        assert_eq!(w.focused(), Some(ROOT_ID));
     }
 
     #[test]
