@@ -3325,11 +3325,13 @@ impl StylePatch {
         } else {
             key.logical_counterparts()
         };
-        let Some(at) = self
-            .decls
-            .iter()
-            .position(|d| matches!(d, StyleDecl::Set(k, _) if after.contains(k)))
-        else {
+        let at = if after.is_empty() {
+            None
+        } else {
+            let over = |d: &StyleDecl| matches!(d, StyleDecl::Set(k, _) if after.contains(k));
+            self.decls.iter().position(over)
+        };
+        let Some(at) = at else {
             self.decls.push(decl);
             return Ok(());
         };
@@ -3690,11 +3692,19 @@ const BORDER_ALL_BITS: u16 = BORDER_PHYSICAL_BITS | BORDER_LOGICAL_BITS;
 /// The bits of [`CURRENT_KEYS`] color property `key` sets (`borderColor`:
 /// every physical and logical side's), if it takes `currentColor`.
 fn current_bits(key: StyleKey) -> Option<u16> {
-    if key == StyleKey::BorderColor {
-        return Some(BORDER_ALL_BITS);
-    }
-    let bit = CURRENT_KEYS.iter().position(|k| *k == key)?;
-    Some(1 << bit)
+    /// By key, 0 for one that does not take it: asked for every value set.
+    static BITS: [u16; 256] = {
+        let mut bits = [0; 256];
+        let mut i = 0;
+        while i < CURRENT_KEYS.len() {
+            bits[CURRENT_KEYS[i] as usize] = 1 << i;
+            i += 1;
+        }
+        bits[StyleKey::BorderColor as usize] = BORDER_ALL_BITS;
+        bits
+    };
+    let bits = BITS[key as usize];
+    (bits != 0).then_some(bits)
 }
 
 /// A minimum size: unset is 0, as in Yoga, so that flex items shrink
@@ -5031,6 +5041,54 @@ impl Style {
         self.apply_value(key, &value)
     }
 
+    /// Drops what waits for the color in `key` and its longhands: a later
+    /// value takes its place.
+    #[inline(never)]
+    fn forget_current_values(&mut self, key: StyleKey) {
+        let longhands = key.longhands();
+        self.pending
+            .current_values
+            .retain(|(k, _)| *k != key && !longhands.contains(k));
+    }
+
+    /// [`Style::apply_value`] for the values that no property takes as they
+    /// are: the default, `currentColor` and one that waits for the color.
+    #[inline(never)]
+    fn apply_indirect(&mut self, key: StyleKey, value: &PropertyValue) -> Result<(), StyleError> {
+        match value {
+            PropertyValue::Default => {
+                if key == StyleKey::Overflow {
+                    self.view.overflow_hidden = false;
+                    self.view.overflow_visible = false;
+                    return Ok(());
+                }
+                return self.apply_value(key, &key.default_value());
+            }
+            PropertyValue::Deferred(text, probe) => {
+                self.apply_value(key, probe)?;
+                self.pending.current_values.push((key, text.clone()));
+            }
+            _ => {
+                if let Some(bits) = current_bits(key) {
+                    if key == StyleKey::BorderColor {
+                        self.pending.current_colors = (self.pending.current_colors
+                            & !BORDER_LOGICAL_BITS)
+                            | BORDER_PHYSICAL_BITS;
+                    } else {
+                        self.pending.current_colors |= bits;
+                    }
+                    self.record_border_color_order(key);
+                } else if key == StyleKey::Color {
+                    // CSS: `color: currentColor` is the inherited color.
+                    self.text.color = None;
+                } else {
+                    return Err(StyleError::InvalidValue);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Sets property `key` to `value`, parsed before ([`StyleKey::parse_value`])
     /// or made typed (classes, Rust's styles). A value of another property's
     /// kind is rejected.
@@ -5038,50 +5096,14 @@ impl Style {
         use PropertyValue as V;
         use StyleKey as K;
         if !self.pending.current_values.is_empty() {
-            let longhands = key.longhands();
-            self.pending
-                .current_values
-                .retain(|(k, _)| *k != key && !longhands.contains(k));
+            self.forget_current_values(key);
         }
-        match value {
-            V::Default => {
-                if key == K::Overflow {
-                    self.view.overflow_hidden = false;
-                    self.view.overflow_visible = false;
-                    return Ok(());
-                }
-                return self.apply_value(key, &key.default_value());
-            }
-            V::Deferred(text, probe) => {
-                self.apply_value(key, probe)?;
-                self.pending.current_values.push((key, text.clone()));
-                return Ok(());
-            }
-            _ => {}
+        if matches!(value, V::Default | V::CurrentColor | V::Deferred(..)) {
+            return self.apply_indirect(key, value);
         }
-        let current = matches!(value, V::CurrentColor);
-        if let Some(bits) = current_bits(key) {
-            // The last value wins: `currentColor` is filled in once the
-            // style is in place, another value takes its place.
-            if current {
-                if key == K::BorderColor {
-                    self.pending.current_colors =
-                        (self.pending.current_colors & !BORDER_LOGICAL_BITS) | BORDER_PHYSICAL_BITS;
-                } else {
-                    self.pending.current_colors |= bits;
-                }
-                self.record_border_color_order(key);
-                return Ok(());
-            }
-            self.pending.current_colors &= !bits;
-        } else if current {
-            if key != K::Color {
-                return Err(StyleError::InvalidValue);
-            }
-            // CSS: `color: currentColor` is the inherited color.
-            self.text.color = None;
-            return Ok(());
-        }
+        // The last value wins: `currentColor` is filled in once the style is
+        // in place, another value takes its place.
+        self.pending.current_colors &= !current_bits(key).unwrap_or(0);
         let l = &mut self.layout;
         match (key, value) {
             // Layout
