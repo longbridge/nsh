@@ -89,7 +89,7 @@ use crate::{
         JsEvent,
         task::{Action, Task, act_after, spawn_raw},
     },
-    geometry::{Bounds, Point, Points, Size, point},
+    geometry::{Bounds, Point, Points, point},
     ops::OverlayProp,
     overlay::{Align, OverlayAnchor, Placement},
     props::PointerEvents,
@@ -430,15 +430,14 @@ impl<M: TextEngine> Core<M> {
     fn drop_at(&mut self, at: Point<Points>) {
         self.drag_move(at);
         // Looked at again from the last layout, whatever the last move found.
-        if let Some((target, position, size)) = self.resolve_drag()
+        if let Some((key, position)) = self.resolve_drag()
             && let Some(drag) = self.drag.active.as_mut()
         {
+            let size = self.nodes[key as usize].frame.size;
             let event = DragEvent::new(drag.value.clone()).at(position, size);
             drag.over = None;
-            if let Ok(key) = self.key(target) {
-                self.set_drag_flag(key, DRAG_OVER, false);
-            }
-            self.raise_drag(target, EventKind::Drop, event);
+            self.set_drag_flag(key, DRAG_OVER, false);
+            self.raise_drag(key, EventKind::Drop, event);
         }
         self.end_drag();
     }
@@ -458,11 +457,8 @@ impl<M: TextEngine> Core<M> {
         let Some(drag) = self.drag.active.take() else {
             return;
         };
-        if let Some((over, _)) = drag.over
-            && let Ok(key) = self.key(over)
-        {
-            self.set_drag_flag(key, DRAG_OVER, false);
-            self.raise_drag(over, EventKind::DragLeave, DragEvent::new(drag.value));
+        if let Some((over, _)) = drag.over {
+            self.leave_destination(over, drag.value, false);
         }
         if let Ok(key) = self.key(drag.source) {
             self.set_drag_flag(key, DRAGGING, false);
@@ -481,16 +477,26 @@ impl<M: TextEngine> Core<M> {
         true
     }
 
-    /// Raises `kind` on view `id` with `event`, when it listens. A
-    /// destination that left the tree hears no leave, released or not yet.
-    fn raise_drag(&mut self, id: NodeId, kind: EventKind, event: DragEvent) {
-        let listens = self.key(id).is_ok_and(|key| {
-            self.nodes[key as usize].events.contains(kind)
-                && (kind != EventKind::DragLeave || self.in_tree(key))
-        });
-        if listens {
+    /// Destination `id` is not under the drag of `value` any more. One that
+    /// left the tree hears no leave, released or not yet: looked up unless
+    /// the caller knows it is `in_tree`.
+    #[inline]
+    fn leave_destination(&mut self, id: NodeId, value: DragValue, in_tree: bool) {
+        let Ok(key) = self.key(id) else {
+            return;
+        };
+        self.set_drag_flag(key, DRAG_OVER, false);
+        if in_tree || self.in_tree(key) {
+            self.raise_drag(key, EventKind::DragLeave, DragEvent::new(value));
+        }
+    }
+
+    /// Raises `kind` on view `key` with `event`, when it listens.
+    fn raise_drag(&mut self, key: Key, kind: EventKind, event: DragEvent) {
+        let node = &self.nodes[key as usize];
+        if node.events.contains(kind) {
             self.events.push(JsEvent::Event(
-                id,
+                node.id,
                 kind,
                 EventPayload::Drag(Box::new(event)),
             ));
@@ -500,7 +506,7 @@ impl<M: TextEngine> Core<M> {
     /// Finds the destination under the pointer that takes the value (asking
     /// the destinations not asked yet), and tells the destinations it left
     /// and came to, and where the pointer is in it.
-    fn resolve_drag(&mut self) -> Option<(NodeId, Point<Points>, Size<Points>)> {
+    fn resolve_drag(&mut self) -> Option<(Key, Point<Points>)> {
         let drag = self.drag.active.as_deref()?;
         // Every answer, even a pending one, belongs to a current target.
         // Only a new or rebound target can still need asking.
@@ -526,7 +532,9 @@ impl<M: TextEngine> Core<M> {
         let area = |b: &Bounds<Points>| b.size.width.0 * b.size.height.0;
         let resolved_at = self.drag_geometry_epoch();
         let mut destinations = drag.destinations.take();
-        if drag.resolved_at != resolved_at {
+        // Any change to a node, as taking one out of the tree, is a new one.
+        let unchanged = drag.resolved_at == resolved_at;
+        if !unchanged {
             drag.no_edge.set(false);
             destinations.clear();
             destinations.reserve_exact(drag.answers.len());
@@ -561,32 +569,29 @@ impl<M: TextEngine> Core<M> {
         }
         let now = best.map(|(id, on)| {
             let position = in_own_points(at, &on.shown, self.shown_scale(on.key));
-            (id, position, self.nodes[on.key as usize].frame.size)
+            (id, position, on.key)
         });
         drag.destinations.set(destinations);
         let value = drag.value.clone();
         let before = drag.over;
         if now.map(|n| n.0) != before.map(|b| b.0) {
             if let Some((old, _)) = before {
-                if let Ok(key) = self.key(old) {
-                    self.set_drag_flag(key, DRAG_OVER, false);
-                }
-                self.raise_drag(old, EventKind::DragLeave, DragEvent::new(value.clone()));
+                // It was in the tree when it was found.
+                self.leave_destination(old, value.clone(), unchanged);
             }
-            if let Some((new, ..)) = now {
-                if let Ok(key) = self.key(new) {
-                    self.set_drag_flag(key, DRAG_OVER, true);
-                }
+            if let Some((.., new)) = now {
+                self.set_drag_flag(new, DRAG_OVER, true);
                 self.raise_drag(new, EventKind::DragEnter, DragEvent::new(value.clone()));
             }
         }
         // Where the pointer is in it, when that changed: a tick that moved
         // nothing tells nothing.
-        if let Some((id, position, size)) = now
+        if let Some((id, position, key)) = now
             && before != Some((id, position))
         {
+            let size = self.nodes[key as usize].frame.size;
             self.raise_drag(
-                id,
+                key,
                 EventKind::DragOver,
                 DragEvent::new(value).at(position, size),
             );
@@ -595,7 +600,7 @@ impl<M: TextEngine> Core<M> {
             drag.over = now.map(|(id, position, _)| (id, position));
             drag.resolved_at = resolved_at;
         }
-        now
+        now.map(|(_, position, key)| (key, position))
     }
 
     /// Root and clip checks can wait until the pointer is inside this box.
@@ -764,10 +769,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if let Some(over) = over {
-            if let Ok(key) = self.key(over) {
-                self.set_drag_flag(key, DRAG_OVER, false);
-            }
-            self.raise_drag(over, EventKind::DragLeave, DragEvent::new(value));
+            self.leave_destination(over, value, false);
         }
     }
 
