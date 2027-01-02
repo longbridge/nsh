@@ -256,7 +256,7 @@ mod tests {
             masks,
         ] {
             let stack = taken(&tree(&content));
-            assert!(stack > 2 * NODES + (count - 2) * PART, "{content}: {stack}");
+            assert!(stack > NODES + (count - 1) * PART, "{content}: {stack}");
         }
     }
 
