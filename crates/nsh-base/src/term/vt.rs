@@ -22,36 +22,42 @@ use super::emulator::{
     TerminalModes, TerminalMouseTracking, TerminalRun, TerminalSize, TerminalStyle,
 };
 
-/// How much of a character a cell holds.
+/// How much of a character a cell holds, and in a row's last column whether
+/// the row goes on in the next. Both are bits: each printed character asks
+/// for the first twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
 enum Width {
     /// A character one column wide, or a blank.
     #[default]
-    Narrow,
+    Narrow = 0,
     /// The left half of a wide character: the next cell is its
     /// [`Width::SpacerTail`].
-    Wide,
+    Wide = 1,
     /// The right half of a wide character, drawn by the cell before it.
-    SpacerTail,
+    SpacerTail = Self::TAIL,
     /// The last column, left blank because the wide character printed
     /// there did not fit and wrapped to the next row.
-    SpacerHead,
+    SpacerHead = Self::WRAPS | 1,
     /// [`Width::Narrow`] in the last column of a row that goes on in the
     /// next: the character printed after it wrapped.
-    NarrowWrap,
+    NarrowWrap = Self::WRAPS,
     /// [`Width::SpacerTail`] there.
-    TailWrap,
+    TailWrap = Self::TAIL | Self::WRAPS,
 }
 
 impl Width {
+    const WRAPS: u8 = 2;
+    const TAIL: u8 = 4;
+
     /// The right half of a wide character.
     fn is_tail(self) -> bool {
-        matches!(self, Self::SpacerTail | Self::TailWrap)
+        self as u8 & Self::TAIL != 0
     }
 
     /// Whether the row it ends goes on in the next.
     fn wraps(self) -> bool {
-        matches!(self, Self::SpacerHead | Self::NarrowWrap | Self::TailWrap)
+        self as u8 & Self::WRAPS != 0
     }
 }
 
