@@ -31,8 +31,9 @@ paragraph before another block, the writer puts that block on the indented line 
 A blank line there would end the item.
 
 Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
-and `-` and `+` between adjacent bullet or task lists of the same type, also with empty paragraphs between them.
-Each container starts its own sequence.
+and `-` and `+` between adjacent bullet or task lists of the same type, also with empty paragraphs between them. A
+bullet list and a task list alternate too where empty paragraphs are between them. Each container starts its own
+sequence.
 
 Blocks are one blank line apart, so an empty paragraph is two more blank lines. The reader makes empty paragraphs of
 them by the lines the syntax tree's nodes are on: between the blocks of any container, and at the ends of the

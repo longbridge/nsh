@@ -1704,10 +1704,18 @@ impl Writer<'_> {
         let mut parts = Vec::new();
         // Blank lines can separate items of one loose list, those of empty
         // paragraphs as well. Only a change of marker separates lists of
-        // the same type with no other text between them.
+        // the same type with no other text between them. A bullet list and a
+        // task list are told apart by their items, but would lose the empty
+        // paragraphs between them.
         let mut last: Option<(&Node, bool)> = None;
         for node in nodes {
-            let other = last.is_some_and(|(before, other)| !other && before.ty() == node.ty());
+            let other = last.is_some_and(|(before, other)| {
+                let alike = before.ty() == node.ty()
+                    || parts.last().is_some_and(String::is_empty)
+                        && self.is_dashed(before)
+                        && self.is_dashed(node);
+                !other && alike
+            });
             let part = self.block(node, other);
             if !part.is_empty() {
                 last = Some((node, other));
@@ -1719,6 +1727,12 @@ impl Writer<'_> {
             parts.push(part);
         }
         parts.join("\n\n")
+    }
+
+    /// Whether `node` is a list of bullets or tasks, whose items begin alike.
+    fn is_dashed(&self, node: &Node) -> bool {
+        let name = node.ty().name();
+        name == self.names.bullet_list || name == self.names.task_list
     }
 
     fn block(&self, node: &Node, alternate_list_marker: bool) -> String {
@@ -4900,6 +4914,8 @@ mod tests {
             "- a\n\n\n\n+ b\n\n\n\n\n\n- c\n",
             "1. a\n\n\n\n1) b\n\n- c\n",
             "- a\n\nText\n\n\n\n- b\n",
+            "- a\n\n\n\n+ [x] b\n\n\n\n- c\n",
+            "- [x] a\n\n\n\n+ b\n\n- [ ] c\n",
         ] {
             let (doc, out) = round_trip(md);
             let lists = doc
