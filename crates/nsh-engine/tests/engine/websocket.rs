@@ -376,6 +376,57 @@ fn a_handshake_redirect_fails_without_contacting_its_target() {
 }
 
 #[test]
+fn a_handshake_in_many_pieces_opens() {
+    use std::io::{Read, Write};
+    // Each piece is a read of its own, 2 ms after the last: many more reads
+    // and far more time than one poll has. Were the share of the socket not
+    // renewed for each poll, the rest of the answer would never be read.
+    const PIECES: usize = 40;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        let request = String::from_utf8(request).unwrap();
+        let key = request
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+            .unwrap()
+            .1;
+        let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+        let answer = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        let (first, rest) = answer.as_bytes().split_at(answer.len() - PIECES + 1);
+        for piece in std::iter::once(first).chain(rest.chunks(1)) {
+            stream.write_all(piece).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Until the client is gone.
+        let _ = stream.read(&mut [0]);
+    });
+    let (engine, rx) = start(
+        &format!(
+            r#"connect("ws://{address}/").then(() => report("opened"), (e) => report(`${{e.code}} ${{e}}`));"#
+        ),
+        LOOPBACK,
+    );
+    assert_eq!(shown(&rx, "done"), "done opened");
+    drop(engine);
+    server.join().unwrap();
+}
+
+#[test]
 fn messages_that_came_before_the_peer_closed_are_read_then_null() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

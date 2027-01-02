@@ -33,7 +33,10 @@ use super::{
     CloseStatus, ConnectOptions, Data, busy, check_protocol, closed, denied, exceeded, slot,
     timed_out, too_long,
 };
-use crate::element::{Held, JsError, Later, Spawned, System, io_code, spawn};
+use crate::{
+    element::{Held, JsError, Later, Spawned, System, io_code, spawn},
+    read_share::{ReadShare, SharedStream},
+};
 
 /// The largest message one write sends or one read returns.
 const LIMIT: usize = 8 * 1024 * 1024;
@@ -55,6 +58,10 @@ const PENDING_WRITES: usize = LIMIT;
 /// start the count again: with [`UNREAD`] of them waiting the socket is not
 /// polled.
 const FRAMES_PER_TURN: usize = 32;
+/// How long one poll of a connection goes on reading ([`ReadShare`]). The core
+/// polls a task that wakes itself many times in a turn, so this is less than
+/// a poll could afford.
+const READ_SHARE: Duration = Duration::from_micros(500);
 /// The close code of a close frame without one (RFC 6455 7.1.5).
 const NO_STATUS: u16 = 1005;
 
@@ -260,8 +267,9 @@ fn failure(context: &str, error: tokio_tungstenite::tungstenite::Error) -> JsErr
     }
 }
 
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<SharedStream<tokio::net::TcpStream>>,
+>;
 
 /// Resolves, connects and shakes hands within [`TIMEOUT`].
 async fn open(
@@ -345,9 +353,15 @@ async fn open(
     } else {
         None
     };
+    let share = ReadShare::new(READ_SHARE);
     let (socket, response) = tokio::time::timeout_at(
         deadline,
-        tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), connector),
+        share.run(tokio_tungstenite::client_async_tls_with_config(
+            request,
+            share.stream(stream),
+            Some(config),
+            connector,
+        )),
     )
     .await
     .map_err(|_| timed_out("WebSocket handshake"))?
@@ -361,7 +375,7 @@ async fn open(
     check_protocol(&protocol, &protocols)?;
     let (commands, receiver) = mpsc::channel(UNREAD);
     let status = Rc::<RefCell<Option<CloseStatus>>>::default();
-    let driver = spawn(drive(socket, receiver, held, status.clone()));
+    let driver = spawn(share.run(drive(socket, receiver, held, status.clone())));
     Ok(WebSocketConnection {
         commands,
         reading: Rc::default(),
@@ -659,21 +673,26 @@ mod tests {
         std::thread::JoinHandle<()>,
     ) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let raw = stream.try_clone().unwrap();
             let _open = tokio_tungstenite::tungstenite::accept(stream).unwrap();
             serve(raw);
         });
-        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let share = ReadShare::new(READ_SHARE);
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (socket, _) = share
+            .run(tokio_tungstenite::client_async_tls(
+                format!("ws://{address}"),
+                share.stream(stream),
+            ))
+            .await
+            .unwrap();
         let (commands, receiver) = mpsc::channel(UNREAD);
         let held = slot(&System::default()).unwrap();
-        (
-            commands,
-            drive(socket, receiver, held, Rc::default()),
-            server,
-        )
+        let drive = drive(socket, receiver, held, Rc::default());
+        (commands, share.run(drive), server)
     }
 
     /// The answer to a read, when it comes within `limit`.
@@ -786,5 +805,63 @@ mod tests {
         let (ended, ()) = tokio::join!(closed, driver);
         assert!(ended.expect("no pong").is_err());
         server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn pieces_of_an_unfinished_message_let_the_engine_run() {
+        use std::{
+            io::Write,
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+            task::Poll,
+        };
+        /// More than one poll reads and the sockets buffer: a peer that sends
+        /// as much meanwhile is read without an end. In bytes, not time, so
+        /// that a busy machine does not look like it.
+        const HELD: usize = 32 * 1024 * 1024;
+        // Text without an end: its reader hears of no frame.
+        for piece in [&[0x00, 0x00][..], &[0x00, 0x01, b'a']] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let held = Arc::new(AtomicBool::new(false));
+            let (poll, holds) = (polls.clone(), held.clone());
+            let (commands, driver, server) = connected(move |mut peer| {
+                peer.write_all(&[0x01, 0x00]).unwrap();
+                let burst = piece.repeat(16 * 1024);
+                let (mut during, mut sent) = (0, 0);
+                // Until the connection is dropped.
+                while peer.write_all(&burst).is_ok() {
+                    let now = poll.load(Relaxed);
+                    sent = if now == during { sent + burst.len() } else { 0 };
+                    during = now;
+                    if sent > HELD {
+                        holds.store(true, Relaxed);
+                        break;
+                    }
+                }
+            })
+            .await;
+            // As the core polls tasks: without tokio's budget.
+            let mut driver = Box::pin(tokio::task::unconstrained(driver));
+            let mut turns = async |count: usize| {
+                for _ in 0..count {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    std::future::poll_fn(|cx| {
+                        polls.fetch_add(1, Relaxed);
+                        let polled = driver.as_mut().poll(cx);
+                        assert!(!held.load(Relaxed), "{piece:?}: a poll read all of it");
+                        assert!(polled.is_pending(), "{piece:?}: ended");
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+            };
+            turns(20).await;
+            // Closing waits for a close frame that never comes.
+            let (reply, _closed) = oneshot::channel();
+            let sent = commands.try_send(Command::Close(CloseStatus::abnormal(), reply));
+            assert!(sent.is_ok());
+            turns(20).await;
+            drop(driver);
+            server.join().unwrap();
+        }
     }
 }

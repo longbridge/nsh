@@ -7,12 +7,16 @@
 use std::{cell::Cell, rc::Rc};
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use nsh_core::__websocket::{futures_util, rustls, rustls_platform_verifier, tokio_tungstenite};
+use nsh_core::{
+    __websocket::{futures_util, rustls, rustls_platform_verifier, tokio_tungstenite},
+    read_share::{ReadShare, SharedStream},
+};
 use rquickjs::{Ctx, Exception, Function, Object, Result, Value, function::Func};
-use tokio::sync::mpsc;
+use tokio::{net::TcpStream, sync::mpsc};
 use tokio_tungstenite::tungstenite::{
-    Message,
+    self, Message,
     client::IntoClientRequest,
+    handshake::client::{Request, Response},
     protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
 };
 
@@ -21,6 +25,10 @@ const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// pings and pongs it takes: a peer can send those without end, and JS sees
 /// none. Counted apart, so that pings between messages do not end turns early.
 const FRAMES_PER_TURN: usize = 32;
+/// How long one poll of a socket goes on reading ([`ReadShare`]): the pieces
+/// of an unfinished message are no frames the loop below could count. The
+/// app's handlers run in the same poll and do not count.
+const READ_SHARE: std::time::Duration = std::time::Duration::from_millis(4);
 /// How long sending a message or a pong may take.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long closing may take: sending the close frame, and waiting for the
@@ -92,6 +100,31 @@ fn allowed(cx: &Ctx<'_>, url: &url::Url) -> bool {
         .system_access
         .borrow()
         .allows_websocket(url.as_str())
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<SharedStream<TcpStream>>>;
+
+/// Connects to `url`, whose handshake is `request`, over a stream that
+/// reads `share`.
+async fn handshake(
+    url: &url::Url,
+    request: Request,
+    config: WebSocketConfig,
+    tls: tokio_tungstenite::Connector,
+    share: &ReadShare,
+) -> tungstenite::Result<(Socket, Response)> {
+    use tungstenite::error::{Error, UrlError};
+    let host = match url.host().ok_or(Error::Url(UrlError::NoHostName))? {
+        url::Host::Domain(name) => name.to_owned(),
+        url::Host::Ipv4(address) => address.to_string(),
+        url::Host::Ipv6(address) => address.to_string(),
+    };
+    let port = url
+        .port_or_known_default()
+        .ok_or(Error::Url(UrlError::UnsupportedUrlScheme))?;
+    let stream = share.stream(TcpStream::connect((host, port)).await?);
+    tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), Some(tls)).await
 }
 
 enum Command {
@@ -295,9 +328,10 @@ fn open<'js>(
     cx.spawn(async move {
         let _slot = slot;
         let _abort_lifetime = abort;
+        let share = ReadShare::new(READ_SHARE);
         let operation = async {
             let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
-            let handshake = tokio::time::timeout(std::time::Duration::from_secs(30), tokio_tungstenite::connect_async_tls_with_config(request, Some(config), false, Some(tls()?)));
+            let handshake = tokio::time::timeout(std::time::Duration::from_secs(30), handshake(&parsed, request, config, tls()?, &share));
             let (mut socket, response) = tokio::select! {
                 result = handshake => result.map_err(|_| "WebSocket handshake timed out".to_string())?.map_err(|e| e.to_string())?,
                 command = rx.recv() => {
@@ -357,8 +391,8 @@ fn open<'js>(
                             None => Ok(Some(socket.next().await)),
                         }
                     } => { let Some(incoming) = incoming? else { pong = None; continue; }; match incoming {
-                        Some(Ok(Message::Text(text))) => { delivered += 1; emit(&callback, "message", rquickjs::String::from_str(task_cx.clone(), text.as_str()).map_err(|e| e.to_string())?.into_value()).map_err(|e| e.to_string())?; },
-                        Some(Ok(Message::Binary(bytes))) => { delivered += 1; let buffer = rquickjs::ArrayBuffer::new_copy(task_cx.clone(), &bytes).map_err(|e| e.to_string())?; emit(&callback, "message", buffer.into_value()).map_err(|e| e.to_string())?; },
+                        Some(Ok(Message::Text(text))) => { delivered += 1; share.handed(text.len()); let text = rquickjs::String::from_str(task_cx.clone(), text.as_str()).map_err(|e| e.to_string())?; emit(&callback, "message", text.into_value()).map_err(|e| e.to_string())?; },
+                        Some(Ok(Message::Binary(bytes))) => { delivered += 1; share.handed(bytes.len()); let buffer = rquickjs::ArrayBuffer::new_copy(task_cx.clone(), &bytes).map_err(|e| e.to_string())?; emit(&callback, "message", buffer.into_value()).map_err(|e| e.to_string())?; },
                         Some(Ok(Message::Close(frame))) => { let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.flush()).await; closed(&task_cx, &callback, frame, true).map_err(|e| e.to_string())?; return Ok(()); },
                         Some(Ok(Message::Ping(_))) => {
                             taken += 1;
@@ -379,7 +413,7 @@ fn open<'js>(
         let outcome: std::result::Result<(), String> = tokio::select! {
             biased;
             _ = abort_rx => return,
-            result = operation => result,
+            result = share.run(operation) => result,
         };
         if let Err(error) = outcome {
             if let Ok(message) = rquickjs::String::from_str(task_cx.clone(), &error) { let _ = emit(&callback, "error", message.into_value()); }

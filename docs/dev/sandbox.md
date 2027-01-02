@@ -217,7 +217,8 @@ are checked as GETs over `http` / `https` (or under their own scheme, for rules 
 URL the handshake then connects
 to, before DNS; redirects are rejected; both APIs share one cap of 32 per VM (the `Quotas` kind `runtime::WEBSOCKETS`). A
 `websocket` connection's unread messages are bounded by back pressure: it stops reading from the network while 8
-messages or 8 MiB wait (`runtime/websocket.rs`), so the native memory one keeps stays under 16 MiB. Raw TCP
+messages or 8 MiB wait (`runtime/websocket.rs`), so the native memory one keeps stays under 16 MiB. How long both APIs'
+native clients read at a time is bounded too (`read_share.rs`), so a peer that never stops sending cannot hold the engine. Raw TCP
 `net.connect({ host, port })` requires an exact `network.sockets` entry (`"host:port"`, no patterns, port 1 to 65535): a socket
 bypasses every HTTP rule, so neither `hosts` nor `http` grants imply one, and `Capabilities::all()` (apps without a
 declaration) has none. Sockets are capped at 32 per VM (the call's `System` quotas) and 4 MiB of pending writes each;

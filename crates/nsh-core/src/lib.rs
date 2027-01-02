@@ -67,6 +67,9 @@ pub mod pooled_tls;
 pub mod prelude;
 mod props;
 pub mod reactive;
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub mod read_share;
 pub mod resource;
 #[doc(hidden)]
 pub mod restart;

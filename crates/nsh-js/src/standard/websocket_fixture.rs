@@ -1,6 +1,10 @@
 //! Real loopback protocol regressions; no external network service or temp files.
 use std::{
     net::TcpListener,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -423,4 +427,243 @@ fn a_flood_of_pongs_cannot_hold_one_turn() {
     );
     drop(host);
     server.join().unwrap();
+}
+
+#[test]
+fn large_messages_go_on_after_a_share_of_reading() {
+    use std::io::Write;
+    // Each half of a message is more than a poll reads before its clock
+    // starts, and more than a share passes before the next: a connection whose
+    // share is not renewed for each poll never reads again. However long it
+    // takes, one that is reads them all. Between two messages would not do:
+    // that time may be a handler's.
+    const MESSAGES: usize = 5;
+    const SIZE: usize = 256 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut ws = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
+        // One frame of text, its length in eight bytes.
+        let mut message = vec![0x81, 127];
+        message.extend((SIZE as u64).to_be_bytes());
+        message.resize(message.len() + SIZE, b'a');
+        for _ in 0..MESSAGES {
+            // The client asks for each.
+            ws.read().unwrap();
+            for half in message.chunks(message.len().div_ceil(2)) {
+                std::thread::sleep(super::READ_SHARE * 2);
+                ws.get_mut().write_all(half).unwrap();
+            }
+        }
+        // Until the client is gone.
+        let _ = ws.read();
+    });
+    let host = host(true);
+    host.eval_source(&format!(
+        "globalThis.sizes = []; globalThis.socket = new WebSocket('ws://{address}/');
+        socket.onopen = () => socket.send('next');
+        socket.onmessage = (event) => {{ sizes.push(event.data.length); if (sizes.length < {MESSAGES}) socket.send('next'); else globalThis.wsDone = true; }};"
+    ))
+    .unwrap();
+    finish(&host);
+    host.eval_source(&format!(
+        "if (sizes.some((size) => size !== {SIZE})) throw Error(JSON.stringify(sizes));"
+    ))
+    .unwrap();
+    drop(host);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_slow_handler_does_not_end_a_turns_reading() {
+    use tokio_tungstenite::tungstenite::{Message, accept};
+    // Each handler takes longer than a share, and each message is more than
+    // the protocol reads ahead, so the clock is looked at between any two.
+    // Were the handler's time the socket's, a poll would end after one or
+    // two. The peer may be slow at times, so one poll with many will do.
+    const SIZE: usize = 160 * 1024;
+    const MANY: usize = 6;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut ws = accept(tcp).unwrap();
+        let _ = ws.read();
+        let messages = [
+            Message::text("a".repeat(SIZE)),
+            Message::binary(vec![7; SIZE]),
+        ];
+        // Until the client is gone.
+        while messages.iter().all(|m| ws.send(m.clone()).is_ok()) {}
+    });
+    let host = host(true);
+    // A job the handler leaves runs once the poll it was called in is over.
+    host.eval_source(&format!(
+        "globalThis.most = 0; let count = 0; globalThis.socket = new WebSocket('ws://{address}/');
+        socket.onopen = () => {{ socket.send('go'); globalThis.wsDone = true; }};
+        socket.onmessage = () => {{
+            if (count++ === 0) Promise.resolve().then(() => {{ count = 0; }});
+            most = Math.max(most, count);
+            for (const end = Date.now() + {}; Date.now() < end;);
+        }};",
+        2 * super::READ_SHARE.as_millis()
+    ))
+    .unwrap();
+    finish(&host);
+    let end = Instant::now() + Duration::from_secs(60);
+    while host
+        .eval_source(&format!("if (most < {MANY}) throw Error('pending');"))
+        .is_err()
+    {
+        assert!(Instant::now() < end, "no poll went on after its handlers");
+        host.run_jobs();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(host);
+    server.join().unwrap();
+}
+
+/// Pieces of a text without an end: the reader hears of no frame.
+const PIECES: [&[u8]; 2] = [&[0x00, 0x00], &[0x00, 0x01, b'a']];
+
+/// Sends the start of a message and `piece` after `piece` until the client is
+/// gone. Whether one of the client's `turns` read it without an end: more than
+/// a turn reads and the sockets buffer was sent meanwhile. In bytes, not time,
+/// so that a busy machine does not look like it.
+fn holds_a_turn(peer: &mut impl std::io::Write, piece: &[u8], turns: &AtomicUsize) -> bool {
+    const HELD: usize = 32 * 1024 * 1024;
+    peer.write_all(&[0x01, 0x00]).unwrap();
+    let burst = piece.repeat(16 * 1024);
+    let (mut during, mut sent) = (0, 0);
+    while peer.write_all(&burst).is_ok() {
+        let now = turns.load(Relaxed);
+        sent = if now == during { sent + burst.len() } else { 0 };
+        during = now;
+        if sent > HELD {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn pieces_of_an_unfinished_message_cannot_hold_a_turn() {
+    // The app closes at once, or once its timers ran during the flood.
+    // Without an end to it, only empty pieces last until closing gives up.
+    for (piece, closing) in [(PIECES[0], false), (PIECES[1], false), (PIECES[0], true)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let turns = Arc::new(AtomicUsize::new(0));
+        let turn = turns.clone();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ws = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
+            let _ = ws.read();
+            holds_a_turn(ws.get_mut(), piece, &turn)
+        });
+        let host = host(true);
+        host.eval_source(&format!(
+            "globalThis.ticks = 0; globalThis.events = []; globalThis.socket = new WebSocket('ws://{address}/');
+            socket.onopen = () => {{ socket.send('go'); globalThis.wsDone = true; setInterval(() => ticks++, 1); if ({closing}) socket.close(); }};
+            socket.onerror = (e) => events.push(e.message); socket.onclose = (e) => events.push(e.code, e.wasClean);"
+        ))
+        .unwrap();
+        finish(&host);
+        let done = if closing {
+            "events.length === 3"
+        } else {
+            "ticks >= 10"
+        };
+        let end = Instant::now() + Duration::from_secs(60);
+        while host
+            .eval_source(&format!("if (!({done})) throw Error('pending');"))
+            .is_err()
+        {
+            assert!(Instant::now() < end, "never: {done}");
+            turns.fetch_add(1, Relaxed);
+            host.run_jobs();
+            host.run_timers(nsh_core::time::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if closing {
+            host.eval_source("if (JSON.stringify(events) !== '[\"WebSocket close timed out\",1006,false]') throw Error(JSON.stringify(events));").unwrap();
+        }
+        drop(host);
+        assert!(
+            !server.join().unwrap(),
+            "{piece:?}, closing {closing}: a turn read all of it"
+        );
+    }
+}
+
+#[test]
+fn pieces_of_an_unfinished_message_cannot_hold_a_poll_over_tls() {
+    use std::{future::Future, task::Context};
+
+    use nsh_core::__websocket::futures_util::StreamExt;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig};
+
+    use super::{READ_SHARE, ReadShare, handshake};
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certificate = CertificateDer::from_pem_slice(UNTRUSTED_CERTIFICATE.as_bytes()).unwrap();
+    let key = PrivateKeyDer::from_pem_slice(UNTRUSTED_KEY.as_bytes()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate.clone()).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let poll = polls.clone();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        let mut ws =
+            tokio_tungstenite::tungstenite::accept(rustls::StreamOwned::new(tls, tcp)).unwrap();
+        holds_a_turn(ws.get_mut(), PIECES[0], &poll)
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let url = url::Url::parse(&format!("wss://{address}/")).unwrap();
+    let share = ReadShare::new(READ_SHARE);
+    let request = url.as_str().into_client_request().unwrap();
+    let tls = tokio_tungstenite::Connector::Rustls(Arc::new(client));
+    let (mut socket, _) = runtime
+        .block_on(share.run(handshake(
+            &url,
+            request,
+            WebSocketConfig::default(),
+            tls,
+            &share,
+        )))
+        .unwrap();
+    let _io = runtime.enter();
+    let mut reading = Box::pin(share.run(socket.next()));
+    // QuickJS' scheduler polls without tokio's budget, as here.
+    for _ in 0..20 {
+        polls.fetch_add(1, Relaxed);
+        let polled = reading
+            .as_mut()
+            .poll(&mut Context::from_waker(std::task::Waker::noop()));
+        assert!(polled.is_pending(), "{polled:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(reading);
+    drop(socket);
+    assert!(!server.join().unwrap(), "a poll read all of it");
 }
