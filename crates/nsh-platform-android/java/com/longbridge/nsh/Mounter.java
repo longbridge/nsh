@@ -2106,8 +2106,9 @@ final class Mounter {
         Animator running = layoutAnimators.get(id);
         if (moves && !missed.isEmpty()) {
             startShort(v, f);
-            // All of its way is the list's to scroll: it stands in its place already.
-            if (running == null && taken == null && f.left == to[0] && f.top == to[1] && f.right == to[2] && f.bottom == to[3]) {
+            // All of its way is the list's to scroll: it stands in its place already, but for a pixel of rounding.
+            if (running == null && taken == null && Math.abs(f.left - to[0]) <= 1 && Math.abs(f.top - to[1]) <= 1
+                    && Math.abs(f.right - to[2]) <= 1 && Math.abs(f.bottom - to[3]) <= 1) {
                 moves = false;
             } else if (t.delay > 0) {
                 Box.place(v);  // The animation places it as it starts, after the delay.
