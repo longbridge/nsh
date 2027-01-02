@@ -831,8 +831,6 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         let (term, top) = (term.clone(), Cell::new(0));
         // As of the last output: the lines dropped, and how many there were.
         let last = Cell::new((0, 0));
-        // The top line's number when the rows last stayed in place.
-        let stayed_at = Cell::new(0);
         computed(move || {
             term.rev.get();
             let emu = term.emu.borrow();
@@ -846,14 +844,11 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
             let (gone, count) = (dropped.get(), emu.line_count());
             let (last_gone, last_count) = last.replace((gone, count));
             // Output that replaces most of a screen at the end: to change
-            // the rows' text in place takes less than to make new rows. A
-            // selection kept until now would be of other lines then.
+            // the rows' text in place takes less than to make new rows.
             let written = (gone + count).saturating_sub(last_gone + last_count);
             let rows = term.screen_size(emu.as_ref()).rows as usize;
             if gone == last_gone || !at_end.get() || written * 2 <= rows {
                 top.set(top.get() + gone - last_gone);
-            } else if stayed_at.replace(top.get()) != top.get() {
-                term.list.clear_selection();
             }
             (top.get(), count)
         })

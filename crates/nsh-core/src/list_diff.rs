@@ -486,6 +486,23 @@ impl ListDiff {
         Some(diff)
     }
 
+    /// How many of the first rows went, when the others stayed and any new
+    /// ones came after them. Tells so of a diff made of runs only.
+    pub(crate) fn dropped_front(&self) -> Option<u32> {
+        if self.matched.is_some() {
+            return None;
+        }
+        match *self.runs() {
+            [DiffRun::Kept { from, len }]
+            | [DiffRun::Kept { from, len }, DiffRun::Inserted { .. }]
+                if from > 0 && from + len == self.old_len =>
+            {
+                Some(from)
+            }
+            _ => None,
+        }
+    }
+
     /// The diff of rows inside a list: `before` rows before them and
     /// `after` rows after them stayed as they were.
     pub fn widened(self, before: u32, after: u32) -> Self {
