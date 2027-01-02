@@ -347,6 +347,44 @@ fn lists() {
     );
 }
 
+/// How Chrome's indent command, Gmail and Google Docs write a nested list.
+#[test]
+fn a_list_directly_in_a_list_nests_in_the_item_before_it() {
+    let list = |ordered, items: Vec<Vec<Block>>| Block::List {
+        ordered,
+        start: 1,
+        loose: false,
+        items: items.into_iter().map(ListItem::new).collect(),
+    };
+    assert_eq!(
+        doc("<ol>\n<li>a</li>\n<ol><li>b</li></ol>\n<ul><li>c</li></ul>\n<li>d</li>\n</ol>"),
+        [list(
+            true,
+            vec![
+                vec![
+                    p(vec![t("a")]),
+                    list(true, vec![vec![p(vec![t("b")])]]),
+                    list(false, vec![vec![p(vec![t("c")])]]),
+                ],
+                vec![p(vec![t("d")])],
+            ]
+        )]
+    );
+    // With no item before it, and after other content, it is an item's own.
+    let inner = || list(false, vec![vec![p(vec![t("b")])]]);
+    assert_eq!(
+        doc("<ul><ul><li>b</li></ul><li>a</li>text<ul><li>b</li></ul></ul>"),
+        [list(
+            false,
+            vec![
+                vec![inner()],
+                vec![p(vec![t("a")])],
+                vec![p(vec![t("text")]), inner()],
+            ]
+        )]
+    );
+}
+
 #[test]
 fn task_lists() {
     let blocks = doc(concat!(
