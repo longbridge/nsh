@@ -1660,9 +1660,10 @@ impl NshView {
     }
 
     /// The view is a `ContextMenu`'s trigger in a linked image
-    /// (`ViewProps::context_menu_trigger`).
+    /// (`ViewProps::context_menu_trigger`), and not `disabled`.
     pub(crate) fn is_menu_trigger(&self) -> bool {
-        self.ivars().props.borrow().context_menu_trigger
+        let props = self.ivars().props.borrow();
+        props.context_menu_trigger && !props.disabled
     }
 
     /// The view is a text that continues the one before it
