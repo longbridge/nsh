@@ -81,33 +81,61 @@ pub(crate) fn to_mdast(text: &str, mut options: ParseOptions) -> Result<Node, St
         options.constructs.frontmatter = frontmatter(start) > 0;
     }
     let returns = has_lone_return(text);
-    let mut left_out = deep_markers(text, returns);
+    let code = options.constructs.code_indented;
+    let mut left_out = deep_markers(text, returns, code);
     if left_out.is_empty() {
         return read_whole(text, &options, returns);
     }
-    let mut root = read_whole(&without(text, &left_out, &[]), &options, returns)?;
-    // In code, or in a paragraph that they cannot end, they are text.
-    let mut places = Vec::with_capacity(left_out.len());
-    let mut before = 0;
-    for range in &left_out {
-        places.push(range.start - before);
-        before += range.len();
-    }
-    let (deep, shown): (Vec<_>, Vec<_>) = std::iter::zip(left_out, &places)
-        .partition(|(range, at)| is_deep(&root, **at, &text[range.start..], &places));
-    let [deep, shown] = [deep, shown].map(|found| found.into_iter().map(|(range, _)| range));
-    left_out = deep.collect();
-    let shown: Vec<_> = shown.collect();
-    if !shown.is_empty() {
-        drop(Mdast(root));
-        root = read_whole(&without(text, &left_out, &shown), &options, returns)?;
-        // Characters of the text's own among them cannot be told apart.
-        if !text.bytes().any(|b| marker_of(b).is_some()) {
-            show_markers(&mut root);
+    // In code, or in a paragraph that they cannot end, they are text. That may
+    // change what the lines after are, so those are looked at once more.
+    let mut shown = Vec::new();
+    for last in [false, false, true] {
+        let read = without(text, &left_out, &shown);
+        let mut root = read_whole(&read, &options, returns)?;
+        let texts = if last {
+            Vec::new()
+        } else {
+            texts(&root, &read, text, &left_out)
+        };
+        if texts.is_empty() {
+            // Characters of the text's own among them cannot be told apart.
+            if !shown.is_empty() && !text.bytes().any(|b| marker_of(b).is_some()) {
+                show_markers(&mut root);
+            }
+            restore_positions(&mut root, text, &left_out);
+            return Ok(root);
         }
+        drop(Mdast(root));
+        // The second time, all are.
+        let all = !shown.is_empty();
+        left_out.retain(|range| {
+            let is_text = all || texts.binary_search(&range.start).is_ok();
+            if is_text {
+                shown.push(range.clone());
+            }
+            !is_text
+        });
+        shown.sort_unstable_by_key(|range| range.start);
     }
-    restore_positions(&mut root, text, &left_out);
-    Ok(root)
+    unreachable!("the last is returned")
+}
+
+/// Where those of the ranges `left_out` of `text` start that are no containers
+/// in the tree of `read`, the text without them.
+fn texts(root: &Node, read: &str, text: &str, left_out: &[Range<usize>]) -> Vec<usize> {
+    let mut before = 0;
+    let places: Vec<_> = left_out
+        .iter()
+        .map(|range| {
+            let at = range.start - before;
+            before += range.len();
+            at
+        })
+        .collect();
+    std::iter::zip(left_out, &places)
+        .filter(|(range, at)| !is_deep(root, &read[..**at], &text[range.start..], &places))
+        .map(|(range, _)| range.start)
+        .collect()
 }
 
 /// How many quotes, list items and footnotes one line may start or go on with:
@@ -116,8 +144,9 @@ pub(crate) fn to_mdast(text: &str, mut options: ParseOptions) -> Result<Node, St
 const MAX_LINE_CONTAINERS: usize = 64;
 
 /// The ranges of the markers after the first [`MAX_LINE_CONTAINERS`] of each
-/// line of `text`, which [`has_lone_return`] if `returns`.
-fn deep_markers(text: &str, returns: bool) -> Vec<Range<usize>> {
+/// line of `text`, which [`has_lone_return`] if `returns`. `code` is whether
+/// indented lines are code.
+fn deep_markers(text: &str, returns: bool, code: bool) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
     let mut at = text.len() - text.strip_prefix('\u{feff}').unwrap_or(text).len();
@@ -141,7 +170,7 @@ fn deep_markers(text: &str, returns: bool) -> Vec<Range<usize>> {
         if returns && let Some(len) = find_byte(&bytes[at..end], b'\r') {
             end = at + len + 1;
         }
-        line_markers(&bytes[at..end], |range| {
+        line_markers(&bytes[at..end], code, |range| {
             found.push(at + range.start..at + range.end);
         });
         at = end;
@@ -151,12 +180,15 @@ fn deep_markers(text: &str, returns: bool) -> Vec<Range<usize>> {
 
 /// Gives `add` the ranges of [`deep_markers`] in `line`, with the spaces after
 /// them.
-fn line_markers(line: &[u8], mut add: impl FnMut(Range<usize>)) {
+fn line_markers(line: &[u8], code: bool, mut add: impl FnMut(Range<usize>)) {
     let spaces = |at: usize| {
         let blank = |b: &&u8| matches!(b, b' ' | b'\t');
         at + line[at..].iter().take_while(blank).count()
     };
-    let trimmed = line.trim_ascii_end();
+    // To its end but for the blanks that Markdown knows.
+    let is_end = |b: &u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    let end = line.iter().rposition(|b| !is_end(b)).map_or(0, |i| i + 1);
+    let trimmed = &line[..end];
     let mut at = spaces(0);
     let mut count = 0;
     let mut outer = 0;
@@ -180,12 +212,21 @@ fn line_markers(line: &[u8], mut add: impl FnMut(Range<usize>)) {
                 end
             }
             b'[' if line.get(at + 1) == Some(&b'^') => {
-                // A label has no blank or bracket in it.
-                let ends = |b: &u8| matches!(b, b'[' | b']') || b.is_ascii_whitespace();
-                match line[at + 2..].iter().position(ends) {
-                    Some(len @ 1..) if line[at + 2 + len..].starts_with(b"]:") => at + len + 4,
-                    _ => break,
+                // No blank is in a label, nor a bracket but after a backslash.
+                let label = &line[at + 2..];
+                let mut len = 0;
+                while let Some(&b) = label.get(len) {
+                    let escape = |next: &u8| matches!(next, b'\\' | b'[' | b']');
+                    match b {
+                        b'\\' if label.get(len + 1).is_some_and(escape) => len += 2,
+                        b'[' | b']' | b' ' | b'\t' | b'\r' | b'\n' => break,
+                        _ => len += 1,
+                    }
                 }
+                if len == 0 || !label[len..].starts_with(b"]:") {
+                    break;
+                }
+                at + len + 4
             }
             _ => break,
         };
@@ -198,7 +239,12 @@ fn line_markers(line: &[u8], mut add: impl FnMut(Range<usize>)) {
         // Five columns after an item's is indented code, in which there are
         // none. After a quote's they may be an item's that goes on.
         let tabs = line[end..next].iter().filter(|&&b| b == b'\t').count();
-        if !matches!(marker, b'[' | b'>') && next - end + 3 * tabs.saturating_sub(1) >= 5 {
+        if code && !matches!(marker, b'[' | b'>') && next - end + 3 * tabs.saturating_sub(1) >= 5 {
+            break;
+        }
+        // An item with nothing in it is none after a paragraph, and one more is
+        // not deep.
+        if count == MAX_LINE_CONTAINERS && marker != b'>' && next >= trimmed.len() {
             break;
         }
         if count >= MAX_LINE_CONTAINERS {
@@ -315,10 +361,11 @@ fn show_markers(root: &mut Node) {
     }
 }
 
-/// Whether the markers left out at `offset`, those `markers` starts with, are
-/// containers in [`MAX_LINE_CONTAINERS`] others. `places` are the
+/// Whether the markers left out after the text `before`, those `markers` starts
+/// with, are containers in [`MAX_LINE_CONTAINERS`] others. `places` are the
 /// offsets of all that were left out.
-fn is_deep(root: &Node, offset: usize, markers: &str, places: &[usize]) -> bool {
+fn is_deep(root: &Node, before: &str, markers: &str, places: &[usize]) -> bool {
+    let offset = before.len();
     let child_at = |node: &'_ Node| -> Option<usize> {
         let starts = |n: &Node| n.position().is_some_and(|p| p.start.offset <= offset);
         let children = node.children()?;
@@ -337,7 +384,14 @@ fn is_deep(root: &Node, offset: usize, markers: &str, places: &[usize]) -> bool 
             // were left out on a line before, or is a paragraph they end.
             _ => {
                 let start = node.position().map_or(0, |p| p.start.offset);
+                // Four columns on after a quote's, nothing ends one.
+                let blanks = before
+                    .bytes()
+                    .rev()
+                    .take_while(|b| matches!(b, b' ' | b'\t'));
+                let columns: usize = blanks.map(|b| if b == b'\t' { 3 } else { 1 }).sum();
                 let ends = matches!(node, Node::Paragraph(_))
+                    && columns < 5
                     && (markers.starts_with(['>', '-', '*', '+'])
                         || markers.starts_with("1.")
                         || markers.starts_with("1)"));
@@ -1858,7 +1912,7 @@ mod tests {
             }
         }
         for text in texts {
-            assert!(deep_markers(&text, false).is_empty(), "{text}");
+            assert!(deep_markers(&text, false, true).is_empty(), "{text}");
             let [read, alone] = read_both(&text);
             assert!(*read == *alone, "{text}");
         }
@@ -1950,15 +2004,22 @@ mod tests {
             format!("![a\n{numbers}b](u \"c\n{numbers}d\")\n"),
             // In the deepest container too.
             format!("{last}a\n{last}1984. b\n"),
+            format!("{last}a\n{last}    - b\n"),
+            format!("{last}```\n{last}- ```\n{last}- x\n{last}```\n"),
             format!("{last}```\n{last}- a\n{last}```\n"),
             format!("{last}<pre>\n{last}> a\n{last}</pre>\n"),
         ] {
-            assert!(!deep_markers(&text, false).is_empty(), "{text}");
+            assert!(!deep_markers(&text, false, true).is_empty(), "{text}");
             let [read, alone] = read_both(&text);
             assert!(*read == *alone, "{text}");
         }
         let text = format!("{last}[^1] see [a]: yes\n");
-        assert!(deep_markers(&text, false).is_empty());
+        assert!(deep_markers(&text, false, true).is_empty());
+        for end in ["+", "2.", "*", "-"] {
+            let text = format!("{last}a\n{last}{end}\n{last}b\n");
+            let [read, alone] = read_both(&text);
+            assert!(*read == *alone, "{text}");
+        }
         // Beside ones that are.
         let deep = "> ".repeat(200);
         let text = format!("```\n{line}x\n```\n\n{deep}a\n\n    {line}y\n");
@@ -1984,6 +2045,9 @@ mod tests {
             format!("{dashes}{}", many("> ")),
             format!("> {dashes}{}", many("> ")),
             format!("{dashes}{}--", many("> - ")),
+            format!("{}x", many("[^\\]]: ")),
+            format!("{}x", many("[^a\u{c}]: ")),
+            format!("{}\u{c}", many("- ")),
             // What ends the comment is left out first.
             format!("<!--\n{quotes}[^-->]: x\n{}x", many("- ")),
             // The quote goes on, and the item in it.
@@ -1999,6 +2063,9 @@ mod tests {
             }
             assert!(deepest < 3 * MAX_LINE_CONTAINERS, "{text:.200}: {deepest}");
         }
+        // Where indented lines are no code, as in MDX.
+        let left_out = deep_markers(&format!("{}x", many("-     ")), false, false);
+        assert_eq!(left_out.len(), 1);
     }
 
     /// What `markdown-rs` still panics on is an error.
