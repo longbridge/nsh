@@ -23,7 +23,7 @@ use super::{
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
-    search::TextViewRange,
+    search::{MARKED_CODE, TextViewRange},
     selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
 };
 use crate::{
@@ -400,6 +400,7 @@ pub enum TextViewEvent {
 pub struct TextViewApi {
     document: Memo<Parsed>,
     props: TextViewProps,
+    no_plugins: bool,
     reported: Rc<std::cell::RefCell<Reported>>,
     blocks: Rows,
 }
@@ -428,8 +429,17 @@ impl TextViewApi {
         } else {
             Source::None
         };
-        self.document
-            .with_untracked(|doc| selected(&doc.document(), &source, &reported, format))
+        let custom_as_content =
+            self.no_plugins && self.props.render_custom.with_untracked(Option::is_none);
+        self.document.with_untracked(|doc| {
+            selected(
+                &doc.document(),
+                &source,
+                &reported,
+                format,
+                custom_as_content,
+            )
+        })
     }
 
     /// Scrolls the scroll views around the view so `range` of its plain
@@ -476,6 +486,7 @@ pub(super) type Rows = Rc<RowsShown>;
 /// block keeps this one pointer.
 pub(super) struct RowsShown {
     props: TextViewProps,
+    document: Memo<Parsed>,
     os: Os,
     /// The texts holding each search match the view draws, by the match's
     /// place: what `revealRange` brings into view.
@@ -676,26 +687,42 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     // they show no more until the app gives new ones.
     let given = std::cell::RefCell::new(None::<(Vec<TextViewRange>, Parsed)>);
     let no_plugins = plugins.is_empty();
-    let shown_document = computed(move || {
-        let current = props.current_search_match.get();
+    let search = computed(move || {
         let ranges = props.search_matches.get();
-        let custom_as_content = no_plugins && props.render_custom.with(Option::is_none);
+        if ranges.is_empty() {
+            *given.borrow_mut() = None;
+            return None;
+        }
+        let custom = no_plugins && props.render_custom.with(Option::is_none);
         document.with(|d| {
             let mut given = given.borrow_mut();
             if given.as_ref().is_none_or(|(old, _)| *old != ranges) {
                 *given = Some((ranges, d.clone()));
             }
             match &*given {
-                Some((ranges, of)) if of == d => {
-                    super::search::mark(d, ranges, current, custom_as_content)
-                }
-                _ => d.clone(),
+                Some((ranges, of)) if of == d => Some(super::search::Marker::new(ranges, custom)),
+                _ => None,
             }
         })
+    });
+    let body = computed(move || {
+        document.with(|d| match search.get() {
+            Some(marker) => marker.body(d, || props.current_search_match.get()),
+            None => (d.blocks.clone(), None),
+        })
+    });
+    // A change of the current match can update body rows without
+    // changing the ranges or the place where the footnotes start.
+    let tail = computed(move || body.with(|(_, tail)| tail.clone()));
+    let marked_notes = computed(move || {
+        tail.get()
+            .map(|marker| document.with(|d| marker.notes(d)))
+            .unwrap_or_default()
     });
     let os = os();
     let blocks: Rows = Rc::new(RowsShown {
         props,
+        document,
         os,
         found: Default::default(),
         roots: Default::default(),
@@ -705,15 +732,14 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let (touch, links) = (is_touch(os), blocks.clone());
     let row_links = links.clone();
     let rows = computed(move || {
-        shown_document.with(|d| {
+        body.with(|(blocks, _)| {
             let mut kept = kept.borrow_mut();
             let terminal = is_terminal();
-            let count = d.blocks.len();
+            let count = blocks.len();
             // The last block before this one that shows (`shown_before`).
             let mut shown = None;
             let mut tasks = 0;
-            let rows = d
-                .blocks
+            let rows = blocks
                 .iter()
                 .enumerate()
                 .map(|(index, block)| {
@@ -779,6 +805,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     cx.methods(TextViewApi {
         document,
         props,
+        no_plugins,
         reported: reported.clone(),
         blocks: blocks.clone(),
     });
@@ -960,8 +987,10 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             if notes.is_empty() {
                 return Vec::from_iter(menu);
             }
-            let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, blocks.clone());
-            cx.task.set(tasks.get());
+            let mut cx = Cx::read(&props, cx, plugins.clone(), math_loaded, blocks.clone());
+            cx.matches = cx.footnote_matches();
+            let cx = Rc::new(cx);
+            let mut tasks_before = tasks.get();
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
                 .flex_col()
@@ -970,26 +999,98 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 .line_height(px(SMALL_SIZE * 1.6))
                 .text_color(move || theme().muted_foreground);
             let gap = is_terminal().then(|| view().h(crate::terminal::cell_height()));
-            let footnotes =
-                cx.part(footnotes.child(gap), Part::Footnotes)
-                    .children(notes.iter().map(|note| {
-                        let key = format!("f{}", note.index);
-                        cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
-                            .child(cx.part(
-                                cx.chrome(text(format!("{}.", note.index))),
-                                Part::FootnoteLabel,
-                            ))
-                            .child(cx.with_line(SMALL_SIZE * 1.6, || {
-                                cx.blocks(
-                                    view().flex_col().flex_1().gap(px(4.0)),
-                                    &note.children,
-                                    &key,
-                                    false,
-                                )
-                            }))
-                    }));
+            // Regions of up to 16 notes, each made again when one of its
+            // notes gains or loses matches. A note that holds state of its
+            // own (an open `<details>`) is alone in its region. Unlike a
+            // lazy Each, every note has a target even outside a culled
+            // viewport.
+            let mut runs = Vec::new();
+            let mut from = 0;
+            while from < notes.len() {
+                let mut end = from + 1;
+                if !holds_state(&notes[from].children) {
+                    while end < notes.len()
+                        && end - from < NOTES_PER_REGION
+                        && !holds_state(&notes[end].children)
+                    {
+                        end += 1;
+                    }
+                }
+                let before = tasks_before;
+                tasks_before += notes[from..end]
+                    .iter()
+                    .flat_map(|note| &note.children)
+                    .map(Block::tasks)
+                    .sum::<u32>();
+                let marked = computed(move || {
+                    marked_notes.with(|n| {
+                        let n = n.get(from..end.min(n.len())).unwrap_or_default();
+                        n.iter().any(Option::is_some).then(|| n.to_vec())
+                    })
+                });
+                let (notes, cx) = (notes.clone(), cx.clone());
+                runs.push(dynamic(move || {
+                    let marked = marked.get().unwrap_or_default();
+                    cx.task.set(before);
+                    notes[from..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, note)| {
+                            let marked = marked.get(i).and_then(Option::as_deref);
+                            cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
+                                .child(cx.part(
+                                    cx.chrome(text(format!("{}.", note.index))),
+                                    Part::FootnoteLabel,
+                                ))
+                                .child(cx.with_line(SMALL_SIZE * 1.6, || {
+                                    cx.blocks(
+                                        view().flex_col().flex_1().gap(px(4.0)),
+                                        marked.unwrap_or(&note.children),
+                                        &format!("f{}", note.index),
+                                        false,
+                                    )
+                                }))
+                                .into_element()
+                        })
+                        .collect::<Vec<_>>()
+                }));
+                from = end;
+            }
+            let footnotes = cx
+                .part(footnotes.child(gap), Part::Footnotes)
+                .children(runs);
             Vec::from_iter([Some(footnotes.into_element()), menu].into_iter().flatten())
         }))
+}
+
+/// How many footnotes without state of their own share a region.
+const NOTES_PER_REGION: usize = 16;
+
+/// Whether making `blocks` again could lose what the reader did in them.
+fn holds_state(blocks: &[Block]) -> bool {
+    fn inlines(content: &[Inline]) -> bool {
+        content.iter().any(|inline| match inline {
+            Inline::Strong { content }
+            | Inline::Emphasis { content }
+            | Inline::Strikethrough { content }
+            | Inline::Underline { content }
+            | Inline::Highlight { content, .. }
+            | Inline::TextStyle { content, .. }
+            | Inline::Superscript { content }
+            | Inline::Subscript { content }
+            | Inline::Small { content }
+            | Inline::Link { content, .. } => inlines(content),
+            Inline::Custom(_) | Inline::Image(_) => true,
+            _ => false,
+        })
+    }
+    blocks.iter().any(|block| match block {
+        Block::Paragraph { content, .. } | Block::Heading { content, .. } => inlines(content),
+        Block::Blockquote { children, .. } => holds_state(children),
+        Block::List { items, .. } => items.iter().any(|item| holds_state(&item.children)),
+        Block::Rule | Block::Math { .. } => false,
+        _ => true,
+    })
 }
 
 /// Whether a long press opens a link's menu on `os`, not a right click.
@@ -1057,12 +1158,24 @@ impl std::fmt::Debug for CodeHighlighter {
     }
 }
 
+/// Body rows are remade when the current match moves. Footnotes stay
+/// mounted, so their spans follow the current index directly.
+#[derive(Clone)]
+enum Matches {
+    Body,
+    Footnote,
+    /// The two parts can differ in more than their background. Share one
+    /// context for applying them to the marked text across all the notes.
+    StyledFootnote(Rc<Cx>),
+}
+
 /// What the blocks of one run are made with: the props read.
 #[derive(Clone)]
 struct Cx {
     classes: TextViewClasses,
     styles: TextViewStyles,
     selectable: bool,
+    matches: Matches,
     // The props only some blocks need are read by those.
     code_scroll_indicator: Prop<bool>,
     /// Whether a terminal's code block names its language above it.
@@ -1118,6 +1231,7 @@ impl Cx {
             classes: props.classes.get(),
             styles: props.styles.get(),
             selectable: props.selectable.get(),
+            matches: Matches::Body,
             code_scroll_indicator: props.code_block_scrollbar,
             code_language_label: props.code_block_language_label,
             table_scrollbar: props.table_scrollbar,
@@ -1335,9 +1449,12 @@ impl Cx {
             .borrow_mut()
             .extend(held.iter().map(|&i| (i, target)));
         cleanup(move || {
-            rows.found
-                .borrow_mut()
-                .retain(|i, t| !(held.contains(i) && *t == target));
+            let mut found = rows.found.borrow_mut();
+            for i in held {
+                if found.get(&i) == Some(&target) {
+                    found.remove(&i);
+                }
+            }
         });
         el.element_ref(&target)
     }
@@ -2287,6 +2404,23 @@ impl Cx {
         })
     }
 
+    fn table_actions(&self, table: &Table, key: &str) -> Option<View> {
+        let render = self.render_table_actions.get()?;
+        // The app gets the original cells. The view's search marks are
+        // private, and cannot be serialized for a JS renderer.
+        let table = if self.rows.props.search_matches.with_untracked(Vec::is_empty) {
+            table.clone()
+        } else {
+            self.rows
+                .document
+                .with_untracked(|doc| source_table(doc, key).cloned())?
+        };
+        Some(
+            self.chrome(view())
+                .child(render.render(format!("table:{key}"), table)),
+        )
+    }
+
     /// A table in a terminal: its rows one after the other, each column as
     /// many Cells wide as its widest cell's text, ruled in box drawing
     /// (`┌─┬─┐` above, `│` between the cells, `├─┼─┤` under the header,
@@ -2365,10 +2499,7 @@ impl Cx {
             }
         }
         lines.push(ruled(['└', '┴', '┘']));
-        let actions = self.render_table_actions.get().map(|r| {
-            self.chrome(view())
-                .child(r.render(format!("table:{key}"), table.clone()))
-        });
+        let actions = self.table_actions(table, key);
         let table_view = view().flex_col().on_layout(move |frame: &Bounds<Points>| {
             let n = crate::terminal::columns_in(frame.size.width, cell);
             if room.get_untracked() != n {
@@ -2498,10 +2629,7 @@ impl Cx {
                     .into_element()
             }));
         }
-        let actions = self.render_table_actions.get().map(|r| {
-            self.chrome(view())
-                .child(r.render(format!("table:{key}"), table.clone()))
-        });
+        let actions = self.table_actions(table, key);
         self.grid_frame(
             tracks,
             Length::from(rems(floors.iter().sum())),
@@ -2916,6 +3044,21 @@ impl Cx {
         text("").children(self.inlines(content, key))
     }
 
+    fn footnote_matches(&self) -> Matches {
+        if [Part::SearchMatch, Part::CurrentSearchMatch]
+            .into_iter()
+            .any(|part| {
+                self.typed.has(part)
+                    || self.classes.get(part).is_some()
+                    || self.styles.get(part).is_some()
+            })
+        {
+            Matches::StyledFootnote(Rc::new(self.clone()))
+        } else {
+            Matches::Footnote
+        }
+    }
+
     fn inline(&self, inline: &Inline, key: &str) -> AnyElement {
         match inline {
             Inline::Text { text: t } => text(t.clone()).into_element(),
@@ -2950,23 +3093,49 @@ impl Cx {
                 };
                 self.part(span, Part::Highlight).into_element()
             }
+            // Footnotes keep their rows when the current match moves.
+            // Reapply custom parts through the same path as body text.
+            Inline::SearchMatch { content, index, .. }
+                if !matches!(self.matches, Matches::Body) =>
+            {
+                let (current, index) = (self.rows.props.current_search_match, *index);
+                let selected = computed(move || current.get() == Some(index));
+                if let Matches::StyledFootnote(cx) = &self.matches {
+                    let (cx, content, key) = (cx.clone(), content.clone(), key.to_owned());
+                    dynamic(move || {
+                        cx.inline(
+                            &Inline::SearchMatch {
+                                content: content.clone(),
+                                index,
+                                current: selected.get(),
+                            },
+                            &key,
+                        )
+                    })
+                } else {
+                    self.span(content, key)
+                        .bg(move || search_background(selected.get()))
+                        .rounded(px(2.0))
+                        .into_element()
+                }
+            }
             // A search match: a background behind its glyphs (as the
             // `Editor`'s: amber, stronger on the current one), its text as
             // it is.
             Inline::SearchMatch {
                 content, current, ..
             } => {
-                let opacity = if *current { 0.55 } else { 0.25 };
+                let selected = *current;
                 let span = self
                     .span(content, key)
-                    .bg(move || SEARCH_MATCH.opacity(opacity))
+                    .bg(move || search_background(selected))
                     .rounded(px(2.0));
-                let part = if *current {
-                    Part::CurrentSearchMatch
+                let parts: &[Part] = if *current {
+                    &[Part::SearchMatch, Part::CurrentSearchMatch]
                 } else {
-                    Part::SearchMatch
+                    &[Part::SearchMatch]
                 };
-                self.part(span, part).into_element()
+                self.parts(span, parts).into_element()
             }
             // A span in the document's color, which the app's `textStyle`
             // part can override (a theme's own colors in dark appearance).
@@ -2999,6 +3168,9 @@ impl Cx {
                 .into_element(),
             Inline::Code { code } => self
                 .part(code_span(text(code.clone())), Part::Code)
+                .into_element(),
+            Inline::Custom(node) if is_marked_code(node) => self
+                .part(code_span(self.span(&node.content, key)), Part::Code)
                 .into_element(),
             Inline::Keyboard { text: keys } => self
                 .part(code_span(text(keys.clone())), Part::Keyboard)
@@ -3616,6 +3788,10 @@ fn alert_color(alert: Alert) -> AdaptiveColor {
 /// current one's at 55%.
 const SEARCH_MATCH: AdaptiveColor = AdaptiveColor::rgb(0xfbbf24, 0xd97706);
 
+fn search_background(current: bool) -> AdaptiveColor {
+    SEARCH_MATCH.opacity(if current { 0.55 } else { 0.25 })
+}
+
 /// Highlighted text's background, at 40% (`==text==`, `<mark>`): a
 /// marker's yellow.
 const HIGHLIGHT: AdaptiveColor = AdaptiveColor::rgb(0xfde047, 0xca8a04);
@@ -4044,6 +4220,15 @@ impl BlockKey {
     }
 }
 
+/// A name alone could intercept an app's own node before its renderer.
+fn is_marked_code(node: &CustomNode) -> bool {
+    node.name == MARKED_CODE
+        && node
+            .content
+            .iter()
+            .any(|part| matches!(part, Inline::SearchMatch { .. }))
+}
+
 /// Inlines whose rendered copy is exactly their document text.
 fn copyable_inlines(inlines: &[Inline]) -> bool {
     inlines.iter().all(|inline| match inline {
@@ -4058,6 +4243,7 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         | Inline::Superscript { content }
         | Inline::Subscript { content }
         | Inline::Small { content } => copyable_inlines(content),
+        Inline::Custom(node) if is_marked_code(node) => copyable_inlines(&node.content),
         _ => false,
     })
 }
@@ -4174,6 +4360,35 @@ impl Heading {
             Before::Block | Before::Alert => self.above,
         };
         (self.size * above - BLOCK_GAP).max(0.0)
+    }
+}
+
+/// Marking changes inlines, not block positions. Follow the same key as
+/// `blocks` and `list_rows` in the document before marking.
+fn source_table<'a>(doc: &'a Parsed, key: &str) -> Option<&'a Table> {
+    let mut path = key.split('.');
+    let root = path.next()?;
+    let mut path = path.map(str::parse::<usize>);
+    let mut block: &Block = if let Some(number) = root.strip_prefix('f') {
+        let index = number.parse::<u32>().ok()?;
+        let note = doc.footnotes.iter().find(|note| note.index == index)?;
+        note.children.get(path.next()?.ok()?)?
+    } else {
+        doc.blocks.get(root.parse::<usize>().ok()?)?
+    };
+    while let Some(index) = path.next() {
+        let index = index.ok()?;
+        block = match block {
+            Block::Blockquote { children, .. }
+            | Block::Details { children, .. }
+            | Block::Custom(CustomNode { children, .. }) => children.get(index)?,
+            Block::List { items, .. } => items.get(index)?.children.get(path.next()?.ok()?)?,
+            _ => return None,
+        };
+    }
+    match block {
+        Block::Table(table) => Some(table),
+        _ => None,
     }
 }
 
@@ -4381,6 +4596,25 @@ mod tests {
     use nsh_core::geometry::Points;
 
     use super::*;
+
+    #[test]
+    fn marked_code_stays_copyable_but_a_custom_node_of_the_same_name_does_not() {
+        use crate::text_view::search::mark;
+
+        let doc = Document::new(vec![Block::paragraph(vec![
+            Inline::Code { code: "abc".into() },
+            Inline::Custom(CustomNode::new(MARKED_CODE).with_text("abc")),
+        ])])
+        .into();
+        for custom in [false, true] {
+            let shown = mark(&doc, &[TextViewRange::new(1, 5)], None, custom);
+            let Block::Paragraph { content, .. } = &*shown.blocks[0] else {
+                panic!()
+            };
+            assert!(copyable_inlines(&content[..1]));
+            assert!(!copyable_inlines(&content[1..]));
+        }
+    }
 
     #[test]
     fn context_menu_link_schemes() {

@@ -2,9 +2,10 @@
 // rounded box to its `color` prop) in a headless Chromium with WebGPU. What the page shows is read back from a
 // screenshot: the renderer's color inside the box, the page's outside its rounded corner, the new color after a press
 // changes the prop, and the renderer's `drawn` events reaching the app. A second renderer starts to animate while it
-// renders a change, and gets the frames it asks for. Both use one download of the GPU side module; without WebGPU
-// the views still mount but the page needs no such download. Each failed renderer reports one error; a new
-// renderer can retry a failed download.
+// renders a change, and gets the frames it asks for. Both use one download of the GPU side module; where WebGPU gives
+// no device the page also loads the module that draws with WebGL 2, and without WebGL 2 either the views still mount
+// but the page needs no such download. Each failed renderer reports one error; a new renderer can retry a failed
+// download. A view larger than WebGL 2 can draw reports it and leaves the rest of the app as it is.
 //
 // Run: nsh package tests/web/gpu-view --target web -o <dir>, then
 //   NSH_GPU_VIEW_SITE=<dir>/<the site> node --test crates/nsh-platform-web/web/gpu-view-browser.test.mjs
@@ -28,12 +29,12 @@ const site = process.env.NSH_GPU_VIEW_SITE;
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm',
   '.json': 'application/json', '.css': 'text/css' };
 
-/** Serves `root` on a free port. */
-async function serve(root, failFirstGpu = false) {
+/** Serves `root` on a free port; the first request `failFirst` matches fails. */
+async function serve(root, failFirst) {
   const server = createServer((req, res) => {
     let path = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/^(\.\.[/\\])+/, '');
-    if (failFirstGpu && GPU.test(req.url)) {
-      failFirstGpu = false;
+    if (failFirst?.test(req.url)) {
+      failFirst = undefined;
       res.writeHead(503);
       res.end();
       return;
@@ -146,45 +147,78 @@ async function withPage(url, fn, setup) {
 const options = { skip: (!chromium || !site) && 'needs NSH_GPU_VIEW_SITE (a packaged tests/web/gpu-view) and a Chromium' };
 const near = (pixel, rgb) => rgb.every((c, i) => Math.abs(pixel[i] - c) <= 8);
 const GPU = /\/nsh-gpu\.[^/]+\.wasm$/;
+const GPU_WEBGL = /\/nsh-gpu-webgl\.[^/]+\.wasm$/;
+const NO_WEBGPU = "Object.defineProperty(navigator, 'gpu', { value: undefined });";
+const NO_ADAPTER = 'GPU.prototype.requestAdapter = async () => null;';
+const NO_DEVICE = `window.deviceRequests = 0;
+  GPUAdapter.prototype.requestDevice = async () => { window.deviceRequests++; throw Error('device refused'); };`;
+const NO_WEBGL = `const { getContext } = HTMLCanvasElement.prototype;
+  HTMLCanvasElement.prototype.getContext = function (id, ...rest) {
+    return id === 'webgl2' ? null : getContext.call(this, id, ...rest);
+  };`;
+// The views of 200 px are larger than this, those of 60 px are not.
+const SMALL_WEBGL = `const { getParameter } = WebGL2RenderingContext.prototype;
+  WebGL2RenderingContext.prototype.getParameter = function (name) {
+    return name === this.MAX_TEXTURE_SIZE ? 150 : getParameter.call(this, name);
+  };`;
 
-test('a GPU view draws its renderer\'s frames into a WebGPU canvas in its rounded box, again when a prop changes',
-  options, async () => {
-    const server = await serve(site);
-    try {
-      await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, pixel, click, logs, requests }) => {
-        assert.ok(await until('!!navigator.gpu', 'navigator.gpu'), 'this Chromium has no WebGPU');
-        await until("document.querySelector('[data-testid=fill] > canvas.nsh-gpu')", 'the GPU view\'s canvas');
-        const box = await evaluate(`(() => { const r = document.querySelector('[data-testid=fill]').getBoundingClientRect();
-          return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`);
-        assert.equal(box.w, 200);
-        assert.equal(box.h, 100);
-        // The renderer's event comes back to the app.
-        await until("document.querySelector('[data-testid=drawn]')?.textContent === '#ff0000'", 'drawn #ff0000');
-        const center = [box.x + box.w / 2, box.y + box.h / 2];
-        let shown;
-        for (let i = 0; i < 50 && !near(shown = await pixel(...center), [255, 0, 0]); i++) await new Promise((r) => setTimeout(r, 100));
-        assert.ok(near(shown, [255, 0, 0]), `center ${shown}; console:\n${logs.join('\n')}`);
-        // Its corner is rounded: the page's white shows there.
-        assert.ok(near(await pixel(box.x + 1, box.y + 1), [255, 255, 255]), 'the corner is not rounded');
-        // A press changes the prop: a new frame in the new color.
-        await click(...center);
-        await until("document.querySelector('[data-testid=drawn]')?.textContent === '#00ff00'", 'drawn #00ff00');
-        for (let i = 0; i < 50 && !near(shown = await pixel(...center), [0, 255, 0]); i++) await new Promise((r) => setTimeout(r, 100));
-        assert.ok(near(shown, [0, 255, 0]), `center after the press ${shown}`);
-        assert.equal(await evaluate("document.querySelectorAll('canvas.nsh-gpu').length"), 2);
-        assert.equal(requests.filter((r) => GPU.test(r)).length, 1, 'both views share one GPU module');
-      });
-    } finally {
-      server.close();
-    }
-  });
+for (const [how, setup] of [['WebGPU'], ['WebGL 2 without WebGPU', NO_WEBGPU], ['WebGL 2 without a WebGPU adapter', NO_ADAPTER],
+  ['WebGL 2 without a WebGPU device', NO_DEVICE]]) {
+  test(`a GPU view draws its renderer's frames with ${how} in its rounded box, again when a prop changes`,
+    options, async () => {
+      const server = await serve(site);
+      try {
+        await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, pixel, click, logs, requests }) => {
+          if (!setup) assert.ok(await until('!!navigator.gpu', 'navigator.gpu'), 'this Chromium has no WebGPU');
+          await until("document.querySelector('[data-testid=fill] > canvas.nsh-gpu')", 'the GPU view\'s canvas');
+          const box = await evaluate(`(() => { const r = document.querySelector('[data-testid=fill]').getBoundingClientRect();
+            return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`);
+          assert.equal(box.w, 200);
+          assert.equal(box.h, 100);
+          // The renderer's event comes back to the app.
+          await until("document.querySelector('[data-testid=drawn]')?.textContent === '#ff0000'", 'drawn #ff0000');
+          const center = [box.x + box.w / 2, box.y + box.h / 2];
+          let shown;
+          for (let i = 0; i < 50 && !near(shown = await pixel(...center), [255, 0, 0]); i++) await new Promise((r) => setTimeout(r, 100));
+          assert.ok(near(shown, [255, 0, 0]), `center ${shown}; console:\n${logs.join('\n')}`);
+          // Its corner is rounded: the page's white shows there.
+          assert.ok(near(await pixel(box.x + 1, box.y + 1), [255, 255, 255]), 'the corner is not rounded');
+          // A press changes the prop: a new frame in the new color.
+          await click(...center);
+          await until("document.querySelector('[data-testid=drawn]')?.textContent === '#00ff00'", 'drawn #00ff00');
+          for (let i = 0; i < 50 && !near(shown = await pixel(...center), [0, 255, 0]); i++) await new Promise((r) => setTimeout(r, 100));
+          assert.ok(near(shown, [0, 255, 0]), `center after the press ${shown}`);
+          // A pipeline's square is at the top left of its view, the rest of it clear.
+          await until("document.querySelector('[data-testid=corner-drawn]')?.textContent === 'drawn'", 'the square');
+          const corner = await evaluate(`(() => { const r = document.querySelector('[data-testid=corner]').getBoundingClientRect();
+            return { x: r.left, y: r.top }; })()`);
+          for (let i = 0; i < 50 && !near(shown = await pixel(corner.x + 15, corner.y + 10), [0, 0, 255]); i++) await new Promise((r) => setTimeout(r, 100));
+          assert.ok(near(shown, [0, 0, 255]), `the square ${shown}`);
+          for (const [x, y] of [[45, 10], [15, 30], [45, 30]]) {
+            assert.ok(near(shown = await pixel(corner.x + x, corner.y + y), [255, 255, 255]), `around the square ${shown}`);
+          }
+          assert.equal(await evaluate("document.querySelectorAll('canvas.nsh-gpu').length"), 5);
+          // A renderer that WebGL 2 cannot run says so.
+          const storage = "document.querySelector('[data-testid=storage]')?.textContent";
+          if (setup) await until(`${storage} === 'The GPU renderer cannot draw with WebGL 2'`, 'the unsupported renderer');
+          else assert.equal(await evaluate(storage), 'none');
+          // One runtime for every browser, and WebGL 2's code only where it draws.
+          const loaded = (name) => requests.filter((r) => name.test(r)).length;
+          assert.equal(loaded(/\/nsh\.[^/]+\.wasm$/), 1);
+          assert.equal(loaded(GPU), 1, 'the views share one GPU module');
+          assert.equal(loaded(GPU_WEBGL), setup ? 1 : 0);
+        }, setup);
+      } finally {
+        server.close();
+      }
+    });
+}
 
 for (const { reason, setup, download, missing } of [
-  { reason: 'no WebGPU', missing: true, setup: "Object.defineProperty(navigator, 'gpu', { value: undefined })" },
-  { reason: 'a rejected device request', setup: `
-    window.deviceRequests = 0;
-    GPUAdapter.prototype.requestDevice = async () => { window.deviceRequests++; throw Error("device refused"); };` },
-  { reason: 'a failed GPU module download', download: true },
+  { reason: 'no WebGPU nor WebGL 2', missing: true, setup: NO_WEBGPU + NO_WEBGL },
+  { reason: 'a rejected device request without WebGL 2', setup: NO_DEVICE + NO_WEBGL },
+  { reason: 'a failed GPU module download', download: GPU },
+  { reason: 'a failed WebGL 2 module download', download: GPU_WEBGL, setup: NO_WEBGPU },
 ]) {
   test(`GPU views report ${reason} once per renderer, even when a prop changes`, options, async () => {
     const server = await serve(site, download);
@@ -192,7 +226,8 @@ for (const { reason, setup, download, missing } of [
       await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, press, logs, requests }) => {
         const text = (id) => `document.querySelector('[data-testid=${id}]')?.textContent`;
         const failures = `${text('failures')}?.split(', ').sort()`;
-        const message = download ? 'Could not load the WebGPU module' : 'No GPU device is available';
+        const message = download ? `Could not load the ${download === GPU ? 'WebGPU' : 'WebGL 2'} module`
+          : 'No GPU device is available';
         const expected = [`fill: ${message}`, `settle: ${message}`];
         await until(`${failures}?.length >= 2`, 'an error from each renderer');
         assert.deepEqual(await evaluate(failures), expected);
@@ -219,7 +254,8 @@ for (const { reason, setup, download, missing } of [
           assert.equal(await evaluate("document.querySelector('canvas.nsh-gpu')"), null);
           assert.deepEqual(requests.filter((r) => GPU.test(r)), []);
         } else {
-          assert.equal(requests.filter((r) => GPU.test(r)).length, download ? 2 : 1);
+          assert.equal(requests.filter((r) => (download ?? GPU).test(r)).length, download ? 2 : 1);
+          if (!download) assert.deepEqual(requests.filter((r) => GPU_WEBGL.test(r)), []);
           if (!download) assert.equal(await evaluate('window.deviceRequests'), 1);
         }
       }, setup);
@@ -245,3 +281,39 @@ test('a renderer that starts to animate while it renders a change gets its next 
       server.close();
     }
   });
+
+test('a GPU view larger than WebGL 2 can draw reports it once, and draws again at a size it can', options, async () => {
+  const server = await serve(site);
+  try {
+    await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, pixel, press, logs }) => {
+      const text = (id) => `document.querySelector('[data-testid=${id}]')?.textContent`;
+      const failures = `${text('failures')}?.split(', ').sort()`;
+      const message = 'The GPU view is larger than WebGL 2 can draw';
+      const shows = async (rgb, what) => {
+        const [x, y] = await evaluate(`(() => { const r = document.querySelector('[data-testid=widened]').getBoundingClientRect();
+          return [r.left + 30, r.top + 20]; })()`);
+        let shown;
+        for (let i = 0; i < 50 && !near(shown = await pixel(x, y), rgb); i++) await new Promise((r) => setTimeout(r, 100));
+        assert.ok(near(shown, rgb), `${what}: ${shown}; console:\n${logs.join('\n')}`);
+      };
+      // Too large from the start: each says so, and the smaller ones draw.
+      await until(`${failures}?.length >= 2`, 'an error from each view that is too large');
+      await until(`${text('corner-drawn')} === 'drawn'`, 'the square');
+      await shows([255, 0, 0], 'the narrow view');
+      // Too large after a frame: none of it is left, rather than a part of the new one.
+      await press('widen');
+      await until(`${text('widen')} === '${message}'`, 'an error from the widened view');
+      await shows([255, 255, 255], 'the widened view');
+      // The app goes on, and the view draws again once narrow.
+      await press('fill');
+      await until(`${text('add')}.includes('#00ff00')`, 'a color change');
+      await press('widen');
+      await shows([0, 255, 0], 'the view narrow again');
+      assert.equal(await evaluate(text('widen')), message);
+      assert.deepEqual(await evaluate(failures), [`fill: ${message}`, `settle: ${message}`]);
+      assert.equal(await evaluate(text('drawn')), 'none');
+    }, NO_WEBGPU + SMALL_WEBGL);
+  } finally {
+    server.close();
+  }
+});

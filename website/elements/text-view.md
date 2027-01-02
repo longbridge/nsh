@@ -298,11 +298,15 @@ Some nodes are several parts, which apply in order: a level 2 heading is `headin
 
 `searchMatches` draws ranges of the document's plain text as search matches, the way a find bar shows its results:
 a background behind their glyphs (the `searchMatch` part, a translucent amber), and a stronger one behind
-`currentSearchMatch` (the `currentSearchMatch` part). The text keeps its own styling (bold, links, code spans), a
-match that wraps is drawn on each of its lines, and nothing is laid out again: changing the ranges or the current
-match only redraws the matches. Selection, copying and link presses work over them as elsewhere. The ref's
+`currentSearchMatch` (the `currentSearchMatch` part). Bold text and links keep their styles. A match inside inline
+code keeps the code font and changes the background of just the matching characters. A match that wraps shows
+on each line. Changing the ranges or the current match redraws the matches without changing the layout.
+Selection, copying and link presses work over them as elsewhere. The ref's
 `revealRange(range)` scrolls the scroll views around the view so the paragraph holding a range of the plain text
 (pass the current match's) shows in their middle.
+
+A background on the `searchMatch` part also overrides the current match's default amber background.
+To keep the current match distinct, set a different background on `currentSearchMatch`.
 
 The ranges are offsets into `TextView.plainText(document)` in UTF-16 code units, which is how JS strings index, so the
 matches of a plain `indexOf` loop can be passed as they are. An emoji or another character of two code units is never
@@ -310,6 +314,9 @@ split: a range that cuts one takes all of it. Ranges inside code blocks, formula
 but are not drawn. Ranges inside custom nodes are drawn where the nodes show as their content; with `renderCustom` or
 Markdown plugins, which may show them another way, they only count. Ranges belong to the text they were given with:
 when the text changes, they stop showing until new ranges are given.
+
+Footnote text follows the body in `TextView.plainText(document)`. You can highlight a match in a footnote and
+scroll to it with `revealRange` just as you would in the body.
 
 ```tsx
 const text = TextView.plainText(TextView.parse(reply));
