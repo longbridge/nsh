@@ -770,9 +770,12 @@ not.
   the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
   the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing
   "3 of 12" counts `get_match_highlights`.
-- Commands: `findNext` searches from the selection's end to the range's end, then (wrapping) from the range's start
-  to the selection's start; `findPrev` the other way. A scan starts at its start, so an earlier match does not hide
-  one overlapping it. `replaceNext` replaces the match the selection is exactly on
+- When the selection covers a match in the plugin's list, `findNext` and `findPrev` step through that list,
+  wrapping at its ends unless asked to stop. Otherwise they scan from the selection so they can find a match
+  that overlaps an earlier one. In either case the empty remainder of a match (such as `x*` after matching
+  `xx`) is never a separate result. For `xx|$` in `xxx`, the list used by `replaceAll` contains `[1, 3]` and
+  `[4, 4]`. A scan from position 2 finds `[2, 4]` instead, so `findNextNoWrap` skips `[4, 4]` as its empty
+  remainder. `replaceNext` replaces the match the selection is exactly on
   and selects the next one, found before the replacement and mapped through it (with none, the replacement stays
   selected; with no match selected it selects the next, as `findNext`); `replaceCurrent` replaces it and
   keeps the replacement selected; `replaceAll` replaces every match from the last to the first in **one**
