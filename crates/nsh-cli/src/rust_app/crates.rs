@@ -2671,13 +2671,8 @@ pub(super) fn seed_lock(workspace: &Path, root: &Path) -> std::io::Result<()> {
 ///
 /// `None` too when Cargo cannot resolve the workspace without the lock either
 /// (no network, a wrong manifest), or only cannot fetch a crate: the build
-/// reports the reason.
-pub(super) fn lock_conflict(workspace: &Path) -> anyhow::Result<Option<String>> {
-    lock_conflict_with(workspace, cargo_command)
-}
-
-/// [`lock_conflict`] with the `cargo` that `cargo` makes.
-pub(super) fn lock_conflict_with(
+/// reports the reason. `cargo` makes the commands ([`cargo_command`]).
+pub(super) fn lock_conflict(
     workspace: &Path,
     cargo: impl Fn() -> Command,
 ) -> anyhow::Result<Option<String>> {

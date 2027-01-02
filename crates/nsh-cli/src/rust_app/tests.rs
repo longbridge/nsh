@@ -286,7 +286,7 @@ fn a_seeded_lock_cargo_cannot_resolve_is_not_used() {
         write_crate(&workspace, "host", "", &deps);
         fs::write(&lock, &pinned).unwrap();
         let run = std::cell::Cell::new(0);
-        let conflict = super::lock_conflict_with(&workspace, || {
+        let conflict = super::lock_conflict(&workspace, || {
             let mut cargo = super::cargo_command();
             if run.replace(run.get() + 1) < failures {
                 cargo.arg("--no-such-option");
@@ -370,7 +370,8 @@ fn a_lock_stays_where_only_its_crates_cannot_be_fetched() {
     );
     let lock = workspace.join("Cargo.lock");
     fs::write(&lock, &locked).unwrap();
-    assert_eq!(super::lock_conflict(&workspace).unwrap(), None);
+    let conflict = super::lock_conflict(&workspace, super::cargo_command);
+    assert_eq!(conflict.unwrap(), None);
     let locked = fs::read_to_string(&lock).unwrap();
     assert_eq!(locked_version(&locked, "dep"), "1.5.1", "{locked}");
     fs::remove_dir_all(dir).unwrap();
@@ -412,7 +413,7 @@ fn the_lock_of_a_release_stays_with_a_nightly() {
     super::resolve_anew(&ws).unwrap();
     let lock = ws.join("Cargo.lock");
     let locked = fs::read_to_string(&lock).unwrap();
-    fs::write(&lock, locked.replace("1.0.1", "1.0.0")).unwrap();
+    let released = locked.replace("1.0.1", "1.0.0");
 
     // The nightly's asks for an older `dep` than `hash` is locked with, and
     // only that moves with it.
@@ -425,10 +426,22 @@ fn the_lock_of_a_release_stays_with_a_nightly() {
     let core = format!("nsh-core = {{ git = \"{url}\", rev = \"{rev}\" }}\n");
     build_with(&format!("{core}\n[patch.crates-io]\n{core}"));
     app.nsh = Nsh::Nightly(rev.leak());
-    app.share_nsh(&ws).unwrap();
-    let locked = fs::read_to_string(&lock).unwrap();
-    let versions = ["dep", "own"].map(|name| locked_version(&locked, name));
-    assert_eq!(versions, ["1.5.1", "1.0.0"], "{locked}");
+    // Also where the first command fails, as without a network.
+    for failures in [0, 1] {
+        fs::write(&lock, &released).unwrap();
+        let run = std::cell::Cell::new(0);
+        app.share_nsh_with(&ws, || {
+            let mut cargo = super::cargo_command();
+            if run.replace(run.get() + 1) < failures {
+                cargo.arg("--no-such-option");
+            }
+            cargo
+        })
+        .unwrap();
+        let locked = fs::read_to_string(&lock).unwrap();
+        let versions = ["dep", "own"].map(|name| locked_version(&locked, name));
+        assert_eq!(versions, ["1.5.1", "1.0.0"], "{failures} {locked}");
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 

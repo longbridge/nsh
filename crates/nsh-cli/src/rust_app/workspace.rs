@@ -326,10 +326,19 @@ incremental = false
     /// has any (built against a checkout, or a nightly with nshm), or at the
     /// release its generated crates ask crates.io for.
     pub(super) fn share_nsh(&self, ws: &Path) -> anyhow::Result<()> {
+        self.share_nsh_with(ws, cargo_command)
+    }
+
+    /// [`Self::share_nsh`] with the `cargo` that `cargo` makes.
+    pub(super) fn share_nsh_with(
+        &self,
+        ws: &Path,
+        cargo: impl Fn() -> Command,
+    ) -> anyhow::Result<()> {
         let names: Vec<&str> = NSH_CRATES.iter().chain(OWN_NSHM).copied().collect();
         let patched = self.nsh.source().is_some() || self.nightly_patched();
         let follow_patches = || match patched {
-            true => crate::nsh_lock::follow_patches(ws, &names),
+            true => crate::nsh_lock::follow_patches(ws, &names, &cargo),
             false => Vec::new(),
         };
         let lock = ws.join("Cargo.lock");
@@ -341,9 +350,19 @@ incremental = false
         // Git, or from crates.io at the version a nightly had, it does not,
         // and every later build would fail with such a lock. The workspace
         // starts over as a new one then.
-        if self.lock_is_another_nshs(ws)
-            && let Some(reason) = lock_conflict(ws)?
-        {
+        let mut conflict = None;
+        if self.lock_is_another_nshs(ws) {
+            conflict = lock_conflict(ws, &cargo)?;
+            // The network may have failed that first step, which leaves nsh's
+            // crates of a release in the lock: once more, now it is there.
+            if conflict.is_some() && !left.is_empty() {
+                left = follow_patches();
+                if !self.lock_is_another_nshs(ws) {
+                    conflict = None;
+                }
+            }
+        }
+        if let Some(reason) = conflict {
             ui::warn(format_args!(
                 "the versions in {} do not go with this nsh's crates, so they are resolved anew: {reason}",
                 ui::path(&lock),
@@ -359,7 +378,7 @@ incremental = false
         }
         if matches!(self.nsh, Nsh::Nightly(_) | Nsh::Git { .. })
             && self.lock_is_the_apps(ws)
-            && let Some(reason) = lock_conflict(ws)?
+            && let Some(reason) = lock_conflict(ws, &cargo)?
         {
             ui::warn(format_args!(
                 "the versions in the Cargo.lock of the app's crates do not go with nsh's crates, so this build does not start from them: {reason} Run `cargo update` for those crates to move them.",
