@@ -1416,7 +1416,7 @@ fn nearest_keeps_the_viewport_inside_a_longer_view() {
 
 /// `"nearest"` brings a view between the bars the content insets keep room
 /// for, and leaves one that is there; the other alignments go to the edges
-/// of the viewport. The browser host keeps no room for them.
+/// of the viewport.
 #[test]
 fn nearest_keeps_clear_of_the_content_insets() {
     let around = |os, height| {
@@ -1443,15 +1443,14 @@ fn nearest_keeps_clear_of_the_content_insets() {
         scrolls_of_scroll_view(c)
     };
     // The view is from 420 to 450, the viewport 300 tall: 160 are clear.
-    let mut c = around(crate::platform::Os::MacOs, 30.0);
-    assert_eq!(from(&mut c, 0.0), vec![230.0]);
-    assert_eq!(from(&mut c, 200.0), vec![230.0]);
-    assert_eq!(from(&mut c, 230.0), Vec::<f32>::new());
-    assert_eq!(from(&mut c, 360.0), Vec::<f32>::new());
-    assert_eq!(from(&mut c, 400.0), vec![360.0]);
-    let mut c = around(crate::platform::Os::Web, 30.0);
-    assert_eq!(from(&mut c, 0.0), vec![150.0]);
-    assert_eq!(from(&mut c, 400.0), Vec::<f32>::new());
+    for os in [crate::platform::Os::MacOs, crate::platform::Os::Web] {
+        let mut c = around(os, 30.0);
+        assert_eq!(from(&mut c, 0.0), vec![230.0], "{os:?}");
+        assert_eq!(from(&mut c, 200.0), vec![230.0], "{os:?}");
+        assert_eq!(from(&mut c, 230.0), Vec::<f32>::new(), "{os:?}");
+        assert_eq!(from(&mut c, 360.0), Vec::<f32>::new(), "{os:?}");
+        assert_eq!(from(&mut c, 400.0), vec![360.0], "{os:?}");
+    }
     // Taller than what is clear: it stays while it covers that.
     let mut c = around(crate::platform::Os::MacOs, 200.0);
     assert_eq!(from(&mut c, 380.0), Vec::<f32>::new());

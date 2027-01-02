@@ -1785,3 +1785,130 @@ test('releaseSnap honors oneStep and clamps fast fling overshoot on snapOffsets 
   assert.equal(p.releaseSnap(make(interval, [], 0), 10), undefined);
   assert.equal(p.releaseSnap(make(interval, null, 0), 10), undefined);
 });
+
+test('contentInset offsets layer, spacer, scroll commands, reports, sticky tracks, snap markers and fading edges', () => {
+  const { p, el, cell } = list();
+  el._frame = [0, 0, 300, 200];
+  el._events = new Set(['onScrollEnd']);
+  el._applied = 0;
+  el.scrollLeft = 0;
+  el.scrollTop = 0;
+  el.scrollTo = ({ left, top }) => {
+    el.scrollLeft = Math.max(0, left);
+    el.scrollTop = Math.max(0, top);
+  };
+  el.style.setProperty = () => {};
+  const calls = [];
+  p.schedule = () => {};
+  p.changedStacks = new Set();
+  p.removals = [];
+  p.appearing = [];
+  p.disappearing = [];
+  p.wasm = {
+    nsh_scroll: (...args) => (calls.push(['scroll', ...args]), -1),
+    nsh_scroll_ended: (id) => (calls.push(['end', id]), -1),
+  };
+
+  p.apply([
+    ['scs', 0, 300, 1000],
+    ['sticky', 0, [[1, -40, 960]]],
+    ['sbh', 0, { enabled: true, snapOffsets: [0, 200], minZoom: 1, maxZoom: 1, inset: [40, 0, 32, 0] }],
+  ]);
+  // Layer is made without blocking native wheeling (`_layerMoves` stays falsy).
+  assert.ok(el._layer);
+  assert.equal(el._layerMoves, undefined);
+  assert.equal(el._spacer.style.height, '1072px');
+  assert.equal(el._layer.style.transform, 'translate(0px, 40px)');
+  assert.equal(el.style.scrollPadding, '40px 0px 32px 0px');
+  assert.deepEqual(el._snapPoints, [40, 240]);
+  // Sticky header compensates for the layer's translateY(40px): 0 - (-40) - 40 = 0px.
+  assert.equal(cell(1).style.top, '0px');
+  // Inset change reports the new offset and rests when idle.
+  assert.deepEqual(calls, [['scroll', 0, 0, -40, 0], ['end', 0]]);
+
+  // ScrollTo converts core offset to DOM scrollTop and back.
+  calls.length = 0;
+  p.scrollCommand(el, 0, 240, false);
+  assert.equal(el.scrollTop, 280);
+  assert.equal(p.offsetY(el), 240);
+  // Growing top inset from 40 to 96 updates offset (280 - 96 = 184) and reports rest.
+  p.apply([
+    ['sbh', 0, { enabled: true, snapOffsets: [0, 200], minZoom: 1, maxZoom: 1, inset: [96, 0, 32, 0] }],
+  ]);
+  assert.equal(el._spacer.style.height, '1128px');
+  assert.equal(el._layer.style.transform, 'translate(0px, 96px)');
+  assert.equal(cell(1).style.top, '-56px');
+  assert.deepEqual(calls, [['scroll', 0, 0, 184, 1], ['end', 0]]);
+
+  // While a drag holds the scroll view, inset change reports the offset without ending the scroll.
+  calls.length = 0;
+  el._touchDrag = true;
+  p.apply([
+    ['sbh', 0, { enabled: true, snapOffsets: [], minZoom: 1, maxZoom: 1, inset: [60, 0, 32, 0] }],
+  ]);
+  assert.deepEqual(calls, [['scroll', 0, 0, 220, 1]]);
+  el._touchDrag = false;
+});
+
+test('scrollToEnd and animated scrollTo clamp to DOM bounds with positive, negative and mirrored contentInset', (t) => {
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  // Vertical positive and negative leading insets (both instant and animated).
+  for (const animated of [false, true]) {
+    for (const [inset, scrollHeight, wantDom, wantCore] of [
+      [[40, 0, 32, 0], 1072, 872, 832],
+      [[-250, 0, 0, 0], 250, 50, 300],
+    ]) {
+      const { p, el } = scroller();
+      el._behavior = { enabled: true, minZoom: 1, maxZoom: 1, inset };
+      el.scrollHeight = scrollHeight;
+      el.clientHeight = 200;
+      el.scrollTop = 0;
+      p.op_cmd(['cmd', 1, 'scrollToEnd', animated]);
+      runFrames();
+      assert.equal(el.scrollTop, wantDom, `vertical animated=${animated} inset=${inset}`);
+      assert.equal(p.offsetY(el), wantCore, `vertical core offset animated=${animated} inset=${inset}`);
+    }
+  }
+
+  // Mirrored horizontal list with positive and negative leading inset, settling pending mirror updates first.
+  for (const animated of [false, true]) {
+    for (const [inset, wantMirrorMax] of [
+      [[0, 20, 0, 40], 760],
+      [[0, 20, 0, -40], 680],
+    ]) {
+      const { p, el } = scroller();
+      el._horizontal = true;
+      el._mirrored = true;
+      el._mirrorMax = 0;
+      el._told = -inset[3];
+      el._frame = [0, 0, 300, 200];
+      el._content = [1000, 200];
+      el._behavior = { enabled: true, minZoom: 1, maxZoom: 1, inset };
+      el.clientWidth = 300;
+      el.scrollWidth = 1000 + inset[1] + inset[3];
+      el.scrollLeft = 0;
+      el.style.setProperty = () => {};
+      // Mirror change pending before scrollToEnd arrives.
+      p.mirrors = new Map([[el, 0]]);
+      p.op_cmd(['cmd', 1, 'scrollToEnd', animated]);
+      runFrames();
+      assert.equal(el._mirrorMax, wantMirrorMax);
+      assert.equal(el.scrollLeft, 0, `mirrored animated=${animated} inset=${inset}`);
+      assert.equal(p.offsetX(el), wantMirrorMax - inset[3]);
+    }
+  }
+
+  // Animated scrollTo clamped at the current edge reports the held offset.
+  const { p, el } = scroller();
+  const reports = [];
+  p.wasm.nsh_scroll = (...args) => (reports.push(args), -1);
+  el._behavior = { enabled: true, minZoom: 1, maxZoom: 1, inset: [40, 0, 0, 0] };
+  el.scrollTop = 0;
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, -200, true]);
+  assert.equal(el._smooth.y, 0);
+  runFrames();
+  assert.equal(el.scrollTop, 0);
+  assert.deepEqual(reports, [[1, 0, -40, 1]]);
+});
