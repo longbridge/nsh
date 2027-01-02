@@ -1101,8 +1101,9 @@ struct ComponentType {
 #[derive(Clone)]
 struct ModuleType {
     spec: Arc<ModuleSpec>,
-    /// As [`ComponentType::describe`].
-    describe: fn(TsTypes) -> ModuleSpec,
+    /// As [`ComponentType::describe`]; none for a prebuilt library's, whose
+    /// nshm has a description of its own.
+    describe: Option<fn(TsTypes) -> ModuleSpec>,
     /// The type that implements it.
     type_name: &'static str,
 }
@@ -1358,7 +1359,7 @@ impl Registry {
             M::NAME,
             ModuleType {
                 spec: Arc::new(ModuleSpec::of::<M>(TsTypes::left_out())),
-                describe: ModuleSpec::of::<M>,
+                describe: Some(ModuleSpec::of::<M>),
                 type_name,
             },
         );
@@ -1367,6 +1368,46 @@ impl Registry {
             (f.refs)(&mut refs);
         }
         self.classes_named(refs)
+    }
+
+    /// Registers module `spec` of a prebuilt library
+    /// ([`super::prebuilt::registry`]), which has each name once.
+    pub(crate) fn library_module(&mut self, spec: ModuleSpec) {
+        Arc::make_mut(&mut self.modules).insert(
+            spec.name,
+            ModuleType {
+                spec: Arc::new(spec),
+                describe: None,
+                type_name: "a prebuilt library",
+            },
+        );
+    }
+
+    /// What the set has beside components, classes and modules, in words:
+    /// what a prebuilt library cannot carry ([`super::prebuilt::source_only`]).
+    pub(crate) fn beyond_modules(&self) -> Vec<&'static str> {
+        let (values, types) = self.reexports();
+        [
+            (
+                !values.is_empty() || !types.is_empty(),
+                "values it re-exports",
+            ),
+            (!self.native_values.is_empty(), "native values"),
+            (!self.provides.is_empty(), "runtime parts (`provides`)"),
+            (!self.assets.is_empty(), "files it ships (`assets`)"),
+            (self.tokens.is_some(), "design tokens"),
+            (self.scrollbars.is_some(), "scroll bars"),
+            (!self.submodules.is_empty(), "submodules"),
+            (!self.setups.is_empty(), "a setup (`Registry::setup`)"),
+            (
+                !self.fakes.is_empty(),
+                "stand-ins for tests (`Registry::fake`)",
+            ),
+            (!self.gpu_renderers.is_empty(), "GPU renderers"),
+        ]
+        .into_iter()
+        .filter_map(|(has, what)| has.then_some(what))
+        .collect()
     }
 
     /// Registers class `C` (`#[class]`): a JS class named [`Class::DEF`]'s
@@ -1837,7 +1878,9 @@ impl Registry {
             ty.spec = Arc::new((ty.describe)(TsTypes::default()));
         }
         for module in Arc::make_mut(&mut out.modules).values_mut() {
-            module.spec = Arc::new((module.describe)(TsTypes::default()));
+            if let Some(describe) = module.describe {
+                module.spec = Arc::new(describe(TsTypes::default()));
+            }
         }
         for class in Arc::make_mut(&mut out.classes).values_mut() {
             class.spec = Arc::new(ClassSpec::of(class.spec.def, TsTypes::default()));

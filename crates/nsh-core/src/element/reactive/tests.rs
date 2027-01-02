@@ -2586,7 +2586,7 @@ fn a_shared_resize_value_is_static() {
 /// Debug builds report a signal written inside an effect or a component
 /// body, whichever way the Rust code writes it: `set` as much as `update`.
 #[cfg(debug_assertions)]
-mod write_warnings {
+pub(crate) mod write_warnings {
     use std::sync::Once;
 
     use super::*;
@@ -2599,7 +2599,9 @@ mod write_warnings {
 
     impl log::Log for Capture {
         fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-            metadata.target() == "nsh_core::reactive" && metadata.level() == log::Level::Warn
+            // And what a prebuilt library logs (`prebuilt_tests.rs`).
+            matches!(metadata.target(), "nsh_core::reactive" | "acme_abi")
+                && metadata.level() == log::Level::Warn
         }
 
         fn log(&self, record: &log::Record<'_>) {
@@ -2613,7 +2615,7 @@ mod write_warnings {
 
     static CAPTURE: Capture = Capture;
 
-    fn capture() {
+    pub(crate) fn capture() {
         static INSTALL: Once = Once::new();
         INSTALL.call_once(|| {
             if log::set_logger(&CAPTURE).is_ok() {
@@ -2623,7 +2625,7 @@ mod write_warnings {
         WARNINGS.with_borrow_mut(Vec::clear);
     }
 
-    fn take() -> Vec<String> {
+    pub(crate) fn take() -> Vec<String> {
         WARNINGS.with_borrow_mut(std::mem::take)
     }
 

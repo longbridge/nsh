@@ -108,7 +108,16 @@ impl Drop for EngineContextGuard {
 /// ([`EngineContext::with`]), on the engine's thread and in the work it
 /// gives to `blocking`; `None` without one, or on another thread.
 pub fn engine_context<T: Send + Sync + 'static>() -> Option<Arc<T>> {
+    entered().or_else(|| super::prebuilt::missing_context(entered_context()))
+}
+
+/// [`engine_context`] of the context entered on this thread alone.
+pub(crate) fn entered<T: Send + Sync + 'static>() -> Option<Arc<T>> {
     CURRENT.with(|current| current.borrow().as_ref()?.get::<T>())
+}
+
+fn entered_context() -> Option<EngineContext> {
+    CURRENT.with(|current| current.borrow().clone())
 }
 
 /// The host owns the surface ([`EngineContext::with_inline_root`]).
@@ -136,7 +145,7 @@ pub fn inline_root() -> bool {
 /// thread it runs its work on; `None` without one.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn current_context() -> Option<EngineContext> {
-    CURRENT.with(|current| current.borrow().clone())
+    entered_context().or_else(super::prebuilt::context)
 }
 
 #[cfg(test)]

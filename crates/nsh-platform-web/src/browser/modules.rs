@@ -229,6 +229,7 @@ impl Modules {
                 }));
                 Ok(Value(0))
             }
+            FunctionCall::Library(_) => Err(Thrown::Type("a prebuilt nshm in a browser".into())),
         })
     }
     pub(super) fn member(

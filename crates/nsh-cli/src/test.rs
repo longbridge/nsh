@@ -384,8 +384,12 @@ pub(crate) fn test(
             in_runners(&app, &request, jobs, release, &shown, &mut tally)
         }
         None => {
+            let mut ui_sets = crate::own_sets().to_vec();
+            if host.is_none() {
+                ui_sets.extend(crate::prebuilt::load()?);
+            }
             let run = TestRun {
-                ui_sets: crate::own_sets().to_vec(),
+                ui_sets,
                 // On a host the test files run here, without the app's
                 // crates: what they import of them gets placeholders.
                 compile: compiler(

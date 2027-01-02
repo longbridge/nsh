@@ -22,6 +22,8 @@ fn main() -> std::process::ExitCode {
         if let Some(extra) = extra_parts::registry() {
             sets.push(extra);
         }
+        #[cfg(feature = "link-gates")]
+        prebuilt::add_to(&mut sets);
         nsh_platform_macos::set_ui_sets(sets);
     }
     nsh_macos_app::main()
@@ -99,6 +101,7 @@ mod feature_gates {
         fn nsh_feature_highlight();
         #[cfg(feature = "math")]
         fn nsh_feature_math();
+        pub(crate) fn nsh_feature_prebuilt();
     }
 
     #[cfg(feature = "shader")]
@@ -145,6 +148,75 @@ mod feature_gates {
         unsafe {
             nsh_feature_math();
         }
+    }
+}
+
+/// The prebuilt nshm `nsh package` links into the runner
+/// (`nsh_core::element::prebuilt`), each reached through a slot the link
+/// points at its entry. The runner of an app without one has its gate at
+/// `nsh_feature_none`, and nothing of this.
+#[cfg(all(target_os = "macos", feature = "link-gates"))]
+mod prebuilt {
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    use nsh_core::element::{
+        Registry,
+        prebuilt::{App, Library, registry},
+    };
+
+    /// The app's sets, while [`add_to`] has the gate add to them: a gate
+    /// takes no argument, and what is not the gate's stays in every runner.
+    static SETS: AtomicPtr<Vec<Registry>> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// The entry of a slot no nshm takes.
+    #[unsafe(no_mangle)]
+    extern "C" fn nsh_library_none(_: *const App) -> *const Library {
+        std::ptr::null()
+    }
+
+    macro_rules! slots {
+        ($($slot:ident)*) => {
+            unsafe extern "C" {
+                $(fn $slot(app: *const App) -> *const Library;)*
+            }
+            const SLOTS: &[nsh_core::element::prebuilt::Entry] = &[$($slot),*];
+        };
+    }
+    slots!(
+        nsh_library_0 nsh_library_1 nsh_library_2 nsh_library_3
+        nsh_library_4 nsh_library_5 nsh_library_6 nsh_library_7
+        nsh_library_8 nsh_library_9 nsh_library_10 nsh_library_11
+        nsh_library_12 nsh_library_13 nsh_library_14 nsh_library_15
+    );
+
+    #[unsafe(no_mangle)]
+    fn nsh_have_feature_prebuilt() {
+        let none = nsh_library_none as *const ();
+        let linked = SLOTS.iter().filter(|slot| **slot as *const () != none);
+        let sets = linked.filter_map(|slot| {
+            // SAFETY: the link points the slot at the entry of a library `nsh`
+            // checked, which is part of this executable.
+            unsafe { registry(*slot) }
+                .inspect_err(|why| {
+                    // The runner has no logger yet.
+                    nsh_engine::logging::at_start(format!("a prebuilt nshm is not used: {why}"));
+                })
+                .ok()
+        });
+        // SAFETY: `add_to`'s, which waits for this call and does not touch it.
+        if let Some(all) = unsafe { SETS.load(Ordering::Relaxed).as_mut() } {
+            all.extend(sets);
+        }
+        nsh_js::standard_gates::enable_prebuilt();
+    }
+
+    /// Adds the sets of the libraries linked into this runner to `sets`.
+    pub(crate) fn add_to(sets: &mut Vec<Registry>) {
+        SETS.store(sets, Ordering::Relaxed);
+        // SAFETY: the linker resolves the gate to `nsh_have_feature_prebuilt`
+        // or `nsh_feature_none`, both `fn()`.
+        unsafe { super::feature_gates::nsh_feature_prebuilt() };
+        SETS.store(std::ptr::null_mut(), Ordering::Relaxed);
     }
 }
 

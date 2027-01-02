@@ -146,7 +146,7 @@ updater = ["dep:nsh-updater"]
 # Native socket/file implementations. Browser WebSockets and files use
 # the host services; their shared checks do not need these dependencies.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true, features = ["net", "io-util", "sync", "macros"] }
+tokio = { workspace = true, features = ["net", "io-util", "sync", "macros", "rt-multi-thread"] }
 cap-std.workspace = true
 # The native WebSocket client (feature `websocket`).
 futures-util = { workspace = true, optional = true }

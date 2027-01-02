@@ -275,6 +275,8 @@ nsh package [ENTRY] --target ios|ios-simulator|android|macos|linux|windows|web|t
 
 以 release 模式构建可安装的应用。Rust 应用（`nsh.json` 中有 `"root"`）用它自己的运行器打包，运行器由 Cargo 用你的 crate 和 NSH 的 crate 构建，挂载根组件，不带 QuickJS（见[用 Rust 开发](./rust.md)）；TSX 应用使用预构建的运行时。整个过程不需要 Xcode 工程或 Gradle 构建：NSH 自己组装应用包，并使用 Xcode 的 `actool` 和 `codesign`（iOS）或 SDK 中的 `aapt2`、`zipalign` 和 `apksigner`（Android）；macOS 则组装一个 `.app`，传 `--sign` 时用 `codesign` 签名（图标用 `sips` 转换）；Linux 则复制运行器并用 `tar` 生成 `.tar.gz`；Windows 则复制运行器、嵌入图标并生成 `.zip`，不需要任何工具；Web 则写出一个静态站点，同样不需要任何工具。元数据来自 `nsh.json`，可被参数覆盖。
 
+在 Rust nshm 的目录里，`nsh package --target macos` 改为生成它的[预编译库](./nshm.md#预编译库)。
+
 | 参数 | 说明 |
 |---|---|
 | `--target <TARGET>` | 必填。`ios`：iOS 设备，签名的 `.ipa`（不带 `--sign` 时为未签名的 `.app`）。`ios-simulator`：ad hoc 签名的 `.app`。`android`：签名的 `.apk`。`macos`：签名的 `.app` 及其更新压缩包（不带 `--sign` 时为未签名的 `.app`；`--sign -` 为 ad hoc 签名）（[macOS](./macos.md#打包)）。`linux`：一个目录 `<Name>/`（可执行文件、`nsh/`、`.desktop` 文件）和 `<Name>.tar.gz`（[Linux](./linux.md#打包)）。`windows`：一个目录 `<Name>\`（`<Name>.exe`、`nsh\`）、`<Name>.zip`、安装程序的脚本 `<Name>.iss`，以及装有 [NSH Setup](./packaging.md#nsh-setup) 或 Inno Setup 时生成的安装程序 `<Name>-setup.exe`（[Windows](./windows.md#打包)）。`web`：一个目录 `<Name>/`，即静态站点（`index.html` 和以内容命名的文件）（[Web](./web.md#发布应用)）。`tui`：当前机器的一个目录 `<Name>/`（终端可执行文件、`nsh/`）和 `<Name>.tar.gz`（[TUI](./tui.md#打包)）。其他名字为在 NSH 之外构建的同名平台打包（[外部 target](#外部-target)）。 |

@@ -267,7 +267,7 @@ nsh remove nsh-omarchy     # 从 nsh.json、nsh.lock 和应用的 crate 中移�
 
 如果某个目标平台的 Rust 依赖全部来自已安装的 nshm，框架会在 `~/.nsh/builds` 中以优化方式构建一次，供使用相同 nshm 的应用共享。第一次 `nsh run` 之后，直到 nshm 或 nsh 有更新才需要重新编译。切换到这个平台时，其他平台链接应用自有 crate 所用的本地 Cargo 工作区会保留。共享构建连续 30 天未使用后会被清理。
 
-应用有自己的 crate 时，Rust nshm 还会加入该 crate 的 `[dependencies]`，应用的 Rust 代码可以直接使用。只要应用的 nshm 里有 Rust nshm，nsh 就会像对带 crate 的应用一样用它构建宿主，因此开发机和 CI 需要 Rust 工具链（[用 Rust 开发](./rust.md)）。nshm 全是 TSX 的应用只需 `nsh` 即可构建。
+应用有自己的 crate 时，Rust nshm 还会加入该 crate 的 `[dependencies]`，应用的 Rust 代码可以直接使用。只要应用的 nshm 里有 Rust nshm，nsh 就会像对带 crate 的应用一样用它构建宿主，因此开发机和 CI 需要 Rust 工具链（[用 Rust 开发](./rust.md)）。nshm 全是 TSX 的应用只需 `nsh` 即可构建；为 Apple 芯片的 macOS 构建、且所有 Rust nshm 都带[预编译库](#预编译库)的应用也是如此。
 
 Rust 只来自 nshm 的应用，宿主用运行它的那个 nsh 构建：正式版用 crates.io 上它那个版本的 crate，nightly 用它自己那个提交的 crate，在源码目录里构建的 `nsh` 用该目录里的 crate。`nsh-extra` 与 nsh 一起发布，所以按版本要求依赖它的应用拿到的就是同一个 nsh 的 `nsh-extra`（有自己 crate 的应用，则是该 crate 所用 nsh 的那一份），并记录在 `nsh.lock` 中。为更早 nsh 写的要求（如 nsh 0.8 下的 `"^0.7"`）使用当前 nsh 的版本，`nsh update` 会把要求改成该版本；要求更新的 nsh 时会报错，同时指出两者，并提示用 `nsh upgrade` 升级 nsh（与 `bun upgrade` 升级 Bun 一致）。写了 `"path"`、`"github"` 或 `"git"` 的条目按原样使用。
 
@@ -1058,6 +1058,41 @@ nshm 在自己的 `nsh.json` 的 `"dependencies"` 中列出需要的 nshm，写�
 - **列出的 Rust nshm 要在 crate 根有 `#[native_module]`。** 不向 TSX 导出内容时，函数体留空即可。
 - **发布 crate 时带上 `nsh.json`。** 如果 `Cargo.toml` 写了 `include`，把这个文件加进去。
 
+### 预编译库
+
+Rust nshm 可以附带编译好的库，使用它的应用就不需要 Rust 工具链。nshm 和应用的代码都不用改。在 nshm 的目录里运行：
+
+```sh
+nsh package --target macos
+```
+
+命令会在 `prebuilt/macos/` 中写入两个文件：`library.o` 是 nshm 和它需要的全部代码，`library.json` 是对它的描述。把它们提交并随 nshm 一起发布。每发布一个版本，都要重新运行一次。
+
+目前只支持 Apple 芯片的 macOS。同时满足以下条件时，应用会使用预编译库：
+
+- 用安装版的 `nsh`，为 Apple 芯片的 macOS 构建。
+- 应用没有自己的 Rust（`nsh.json` 里没有 `"rust"`）。
+- 链接的每个 Rust nshm 都有 macOS 的库，来自 crates.io 或 Git，并且没有写 `"features"`。
+
+否则整个应用照常从源码构建。`nsh-extra` 和用本地 `"path"` 引用的 nshm 始终从源码构建，`nsh publish` 和带 `--nshs` 的命令也是。
+
+库里只能有参数和返回值都是普通数据的函数：数字、字符串、布尔值、字节、日期、数组和对象。函数可以是 `async`，可以返回 `Result`，也可以封装 C 代码。遇到不支持的内容，`nsh package` 会停下并写出名字：
+
+| 不能放进库 | 原因 |
+|---|---|
+| 组件和类 | 它们运行在应用的引擎里。 |
+| 接收回调或 `ModuleCx` 的函数 | 应用里的值传不进库。 |
+| 文件（`assets!`）和 `[package.metadata.nsh]` 中的 macOS 配置 | 应用打包时会缺少它们。 |
+| 不属于 macOS 的动态库 | 用户的机器上没有。 |
+| 它依赖的另一个 Rust nshm | 库里会有一份它的副本，状态与应用里的不相通。 |
+
+库带着自己的一份 NSH 核心，用到的每个 crate 也各有一份：
+
+- **应用的目录和日志照常可用**：`nsh_core::data_dir()`、`nsh_core::cache_dir()` 和 `log` 的宏。
+- **`async` 代码也照常可用**：`background`、`blocking`，以及 tokio 的定时器、IO 和 `spawn`。它们运行在库自己的 tokio runtime 上。
+- **向应用要其他东西会失败**：`access()`、`fetch`、`timer`、剪贴板或 signal。调用会在 TSX 中抛出说明原因的错误。
+- **两个库都用到的 crate 有两份**。一份里的 `static` 值与另一份无关。
+
 ### 构建脚本
 
 当应用的 crate 或它使用的 nshm 要求的 NSH 版本与正在构建它的 `nsh` 不同时，nsh 会以*重定向*（retarget）方式构建它：在构建自己的工作区中生成一份清单副本，源代码、构建脚本和 features 都不变，只把 NSH 依赖换成当前版本。此时 Cargo 交给构建脚本的 `CARGO_MANIFEST_DIR` 是这个生成的文件夹，而不是 crate 自己的文件夹，Cargo 也没有任何设置可以改变这一点。按 crate 相对路径读取文件的构建脚本（`Cargo.toml` 旁的文件、用于读取版本的工作区根清单）可以从生成的清单旁的 `nsh-source-dir` 文件中找到自己的文件夹：其中是 UTF-8 编码的绝对路径。只有重定向构建才有这个文件，因此脚本应回退到 `CARGO_MANIFEST_DIR`：
@@ -1101,3 +1136,7 @@ nshm 可以提供自己的 target，例如 NSH 不构建的平台：在 `nsh.jso
 ## 安全
 
 nshm 的构建脚本和过程宏会在应用构建时执行，它的代码（无论 TSX 还是 Rust）以应用的权限运行。应用依赖图里的任何 crate 还能通过 `[package.metadata.nsh]` 给打包的应用加系统权限、清单组件、Java 库和 Android 库（连同其中的原生代码）、entitlements 以及链接器参数。请像审查应用自己的代码一样审查它的源码和 `nsh.lock` 的变更。
+
+[预编译库](#预编译库)无法这样审查。NSH 不能判断它是否由旁边的源码编译而来；应用一旦调用它，它就拥有应用的全部权限。nshm 带有库时，`nsh add` 和 `nsh update` 会提示。`nsh.lock` 在 `"prebuilt"` 中锁定库的文件，已安装的文件与锁定的不一致时，构建会停止。替换应用自身代码、或向链接器下指令的库也会被拒绝。这些检查能发现被改动的文件，但不能保证库里的代码安全。
+
+想使用自己审查过的源码，可以把 nshm 复制到自己的仓库，用 `"path"` 引用。不允许项目使用预编译库时，让 CI 在 `nsh.lock` 出现 `"prebuilt"` 时失败即可。

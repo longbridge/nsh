@@ -216,6 +216,11 @@ pub(crate) fn link(
         // Metal) once dead-stripping removes all symbol references to them.
         args.push("-dead_strip_dylibs".to_owned());
     }
+    if os == Os::Macos
+        && let Some(libraries) = crate::prebuilt::current()
+    {
+        libraries.add_to_link(&mut args)?;
+    }
     run(os, kit, &args, out)?;
     Ok(left_out)
 }
@@ -283,7 +288,7 @@ fn read_template(kit: &Path) -> anyhow::Result<String> {
 }
 
 /// Runs `kit`'s linker with `args`, which write `out`.
-fn run(os: Os, kit: &Path, args: &[String], out: &Path) -> anyhow::Result<()> {
+pub(crate) fn run(os: Os, kit: &Path, args: &[String], out: &Path) -> anyhow::Result<()> {
     let rsp = arguments(out);
     crate::output_dir::write(
         out.parent().context("runner directory")?,

@@ -19,7 +19,7 @@
 //! ordinary crates a Rust nshm depends on stay Cargo's (`~/.cargo`).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{self, Read as _},
     path::{Path, PathBuf},
@@ -83,6 +83,19 @@ pub(crate) trait Fetch {
         origin: &Origin,
         candidate: &Candidate,
     ) -> anyhow::Result<String>;
+    /// The files of the prebuilt libraries `candidate` has
+    /// ([`super::Locked::prebuilt`]), from its source as fetched and checked;
+    /// an error when those installed in `rel` are others.
+    fn prebuilt(
+        &mut self,
+        name: &str,
+        origin: &Origin,
+        candidate: &Candidate,
+        rel: &str,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        let _ = (name, origin, candidate, rel);
+        Ok(BTreeMap::new())
+    }
     /// The installation root.
     fn root(&self) -> &Path;
     /// Downloads, all at once, what [`Self::install`] will take of these
@@ -105,6 +118,9 @@ pub(crate) struct Net {
     /// `.crate` files downloaded ahead ([`Fetch::prefetch`]), by
     /// `<name>-<version>`: taken by `install`.
     downloaded: HashMap<String, Vec<u8>>,
+    /// The prebuilt files of the crates this run downloaded, by
+    /// `<name>-<version>`.
+    prebuilt: HashMap<String, BTreeMap<String, String>>,
 }
 
 impl Net {
@@ -115,6 +131,7 @@ impl Net {
             index: HashMap::new(),
             fetched: HashSet::new(),
             downloaded: HashMap::new(),
+            prebuilt: HashMap::new(),
         }
     }
 
@@ -309,6 +326,62 @@ impl Fetch for Net {
         }
     }
 
+    fn prebuilt(
+        &mut self,
+        name: &str,
+        origin: &Origin,
+        candidate: &Candidate,
+        rel: &str,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        let dir = self.root.join(rel).join(PREBUILT);
+        if own_crate(name, origin).is_some() || !dir.is_dir() {
+            return Ok(BTreeMap::new());
+        }
+        let files = match origin {
+            Origin::Registry => {
+                let version = candidate.version.as_ref().context("a crate's version")?;
+                let key = format!("{name}-{version}");
+                match self.prebuilt.get(&key) {
+                    Some(files) => files.clone(),
+                    // Installed before: what is there now may have changed.
+                    None => {
+                        let url = format!("{DOWNLOADS}/{name}/{key}.crate");
+                        let body = self
+                            .get(&url)?
+                            .with_context(|| format!("{name} v{version} is not on crates.io"))?;
+                        let actual = checksum(&body);
+                        if Some(actual.as_str()) != candidate.checksum.as_deref() {
+                            bail!("{name} v{version}: the download's checksum is not the index's");
+                        }
+                        prebuilt_in_crate(&body, &key)?
+                    }
+                }
+            }
+            Origin::Git { url, .. } => {
+                let commit = candidate.commit.as_deref().context("a commit")?;
+                let repo = self.repository_with(url, commit)?;
+                let blobs = prebuilt_blobs(&repo, commit)?;
+                let hashed = blobs
+                    .iter()
+                    .map(|(path, bytes)| (path.clone(), checksum(bytes)));
+                hashed.collect()
+            }
+            Origin::Path(_) => return Ok(BTreeMap::new()),
+        };
+        for (path, expected) in &files {
+            let installed = fs::read(dir.join(path)).map(|bytes| checksum(&bytes));
+            if installed.ok().as_ref() != Some(expected) {
+                bail!(
+                    "{name}: {} is not the file {} has: remove {} and run the command again",
+                    dir.join(path).display(),
+                    origin.describe(),
+                    self.root.join(rel).display()
+                );
+            }
+        }
+        Ok(files)
+    }
+
     fn install(
         &mut self,
         name: &str,
@@ -378,6 +451,10 @@ impl Fetch for Net {
                     let _ = fs::remove_dir_all(&tmp);
                     bail!("{name} v{version}: the download's checksum is {actual}, not {expected}");
                 }
+                let key = format!("{name}-{version}");
+                let prebuilt = prebuilt_in_crate(&body, &key)
+                    .with_context(|| format!("reading {name} v{version}"))?;
+                self.prebuilt.insert(key, prebuilt);
                 tar::Archive::new(flate2::read::GzDecoder::new(&body[..]))
                     .unpack(&tmp)
                     .with_context(|| format!("unpacking {name} v{version}"))?;
@@ -395,6 +472,12 @@ impl Fetch for Net {
                 if let Err(error) = unpack_output(&mut archive, &tmp) {
                     let _ = fs::remove_dir_all(&tmp);
                     return Err(error.context(format!("git archive {commit} of {url}")));
+                }
+                if sub.is_none()
+                    && let Err(error) = write_prebuilt(&repo, commit, &tmp)
+                {
+                    let _ = fs::remove_dir_all(&tmp);
+                    return Err(error);
                 }
                 tmp.clone()
             }
@@ -449,6 +532,146 @@ impl Fetch for Net {
         status("Installed", format!("{shown}{at}"));
         Ok(rel)
     }
+}
+
+/// An nshm's directory of prebuilt libraries, one directory per target.
+pub(super) const PREBUILT: &str = "prebuilt";
+
+/// The directories of `prebuilt/`, among its files `paths`, that hold a
+/// library ([`crate::prebuilt`]): an nshm may have one of that name for
+/// something else.
+fn library_dirs<'a>(paths: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
+    let mut found: BTreeMap<&str, usize> = BTreeMap::new();
+    for (dir, file) in paths.filter_map(|path| path.split_once('/')) {
+        if crate::prebuilt::FILES.contains(&file) {
+            *found.entry(dir).or_default() += 1;
+        }
+    }
+    found
+        .into_iter()
+        .filter(|(_, files)| *files == crate::prebuilt::FILES.len())
+        .map(|(dir, _)| dir.to_owned())
+        .collect()
+}
+
+/// Whether `path`, in `prebuilt/`, is in one of `dirs`.
+fn is_in(path: &str, dirs: &BTreeSet<String>) -> bool {
+    path.split_once('/')
+        .is_some_and(|(dir, _)| dirs.contains(dir))
+}
+
+/// The files of the libraries in `prebuilt/` of the crate `body` (its
+/// checksum checked), whose files are all in the directory `top`.
+fn prebuilt_in_crate(body: &[u8], top: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    // `None`: no file, or not one by a plain path.
+    let mut files: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(body));
+    let dir = Path::new(top).join(PREBUILT);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let Ok(path) = path.strip_prefix(&dir) else {
+            continue;
+        };
+        if entry.header().entry_type().is_dir() {
+            continue;
+        }
+        let is_file = entry.header().entry_type().is_file();
+        match slashed(path) {
+            Ok(path) if is_file => {
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes)?;
+                files.insert(path, Some(checksum(&bytes)));
+            }
+            _ => {
+                files.insert(path.to_string_lossy().into_owned(), None);
+            }
+        }
+    }
+    let dirs = library_dirs(files.keys());
+    files
+        .into_iter()
+        .filter(|(path, _)| is_in(path, &dirs))
+        .map(|(path, hash)| match hash {
+            Some(hash) => Ok((path, hash)),
+            None => bail!("{PREBUILT}/{path} is not a file"),
+        })
+        .collect()
+}
+
+/// `path`, plain names only, with `/` between them.
+fn slashed(path: &Path) -> anyhow::Result<String> {
+    let names = path.components().map(|c| match c {
+        std::path::Component::Normal(name) => name.to_str(),
+        _ => None,
+    });
+    let names: Option<Vec<&str>> = names.collect();
+    Ok(names
+        .with_context(|| format!("{PREBUILT}/{}: not a plain path", path.display()))?
+        .join("/"))
+}
+
+/// The files of the libraries in `prebuilt/` of `commit` in the bare clone
+/// `repo`, as they are in it: a checkout or `git archive` may convert line
+/// ends.
+fn prebuilt_blobs(repo: &Path, commit: &str) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
+    let output = |args: &[&str]| -> anyhow::Result<Vec<u8>> {
+        let out = clone_command(repo).args(args).output()?;
+        if !out.status.success() {
+            bail!(
+                "git {}: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(out.stdout)
+    };
+    let listed = output(&["ls-tree", "-r", "-z", commit, "--", &format!("{PREBUILT}/")])?;
+    let mut objects: BTreeMap<String, Option<String>> = BTreeMap::new();
+    // `<mode> blob <object>\t<path>`, each ended by a NUL.
+    for line in listed.split(|b| *b == 0).filter(|line| !line.is_empty()) {
+        let line = String::from_utf8_lossy(line);
+        let (about, path) = line.split_once('\t').context("git ls-tree")?;
+        let about: Vec<&str> = about.split(' ').collect();
+        let object = match about[..] {
+            [mode, "blob", object] if mode.starts_with("100") => Some(object.to_owned()),
+            _ => None,
+        };
+        let path = Path::new(path).strip_prefix(PREBUILT)?;
+        match slashed(path) {
+            Ok(path) => objects.insert(path, object),
+            Err(_) => objects.insert(path.to_string_lossy().into_owned(), None),
+        };
+    }
+    let dirs = library_dirs(objects.keys());
+    let mut blobs = BTreeMap::new();
+    for (path, object) in objects.into_iter().filter(|(path, _)| is_in(path, &dirs)) {
+        let object = object.with_context(|| format!("{PREBUILT}/{path} is not a file"))?;
+        blobs.insert(path, output(&["cat-file", "blob", &object])?);
+    }
+    Ok(blobs)
+}
+
+/// Writes the libraries' files of `commit` into the nshm unpacked in `dir`,
+/// over what `git archive` made of them.
+fn write_prebuilt(repo: &Path, commit: &str, dir: &Path) -> anyhow::Result<()> {
+    let within = fs::canonicalize(dir)?;
+    for (path, bytes) in prebuilt_blobs(repo, commit)? {
+        let to = dir.join(PREBUILT).join(&path);
+        let parent = to.parent().context("a file's directory")?;
+        // Where names differ by case only, a link may stand for one of its
+        // directories: looked at before any is made.
+        let there = parent.ancestors().find(|dir| dir.exists());
+        if !fs::canonicalize(there.context("a file's directory")?)?.starts_with(&within) {
+            bail!("{PREBUILT}/{path} is not in the nshm");
+        }
+        fs::create_dir_all(parent)?;
+        if fs::symlink_metadata(&to).is_ok() {
+            fs::remove_file(&to)?;
+        }
+        fs::write(&to, bytes)?;
+    }
+    Ok(())
 }
 
 /// The bodies of `urls` (`(key, url)`), up to [`PARALLEL_DOWNLOADS`] at a
@@ -722,7 +945,7 @@ fn unpack_to_end(mut from: impl io::Read, dir: &Path) -> io::Result<()> {
 }
 
 /// `sha256-<hex>` of `bytes`.
-fn checksum(bytes: &[u8]) -> String {
+pub(crate) fn checksum(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     format!("sha256-{hex}")
@@ -1341,6 +1564,115 @@ mod tests {
         // Nothing left beside it.
         assert_eq!(fs::read_dir(root.join("acme")).unwrap().count(), 1);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The hashes of prebuilt files are the source's: an installed file that
+    /// changed is an error, never a new hash.
+    #[test]
+    fn prebuilt_files_are_hashed_from_their_source() {
+        let Some(fixture) = git_fixture("prebuilt") else {
+            return;
+        };
+        let macos = fixture.upstream.join("prebuilt/macos");
+        fs::create_dir_all(&macos).unwrap();
+        fs::write(macos.join("library.o"), b"\xcf\xfa\0object\r\n").unwrap();
+        fs::write(macos.join("library.json"), "{\n}\n").unwrap();
+        // For its `build.rs`: no library of nsh's.
+        let other = fixture.upstream.join("prebuilt/linux");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("libacme.a"), "archive").unwrap();
+        // `git archive` writes CRLF, as it does with `core.autocrlf`.
+        let attributes = fixture.upstream.join(".gitattributes");
+        fs::write(attributes, "*.json text eol=crlf\n").unwrap();
+        git(
+            Some(&fixture.upstream),
+            &["add", "prebuilt", ".gitattributes"],
+        )
+        .unwrap();
+        let commit = commit_file(&fixture.upstream, "1", "one");
+        let origin = Origin::Git {
+            url: fixture.url.clone(),
+            reference: Ref::Rev(commit.clone()),
+        };
+        let candidate = Candidate {
+            version: None,
+            commit: Some(commit),
+            checksum: None,
+            yanked: false,
+        };
+        let mut net = Net::new(fixture.cache.clone());
+        let rel = net.install("acme", &origin, &candidate).unwrap();
+        let files = net.prebuilt("acme", &origin, &candidate, &rel).unwrap();
+        let expected = checksum(b"\xcf\xfa\0object\r\n");
+        assert_eq!(
+            files,
+            BTreeMap::from([
+                ("macos/library.json".to_owned(), checksum(b"{\n}\n")),
+                ("macos/library.o".to_owned(), expected),
+            ])
+        );
+        fs::write(
+            fixture.cache.join(&rel).join("prebuilt/macos/library.o"),
+            "x",
+        )
+        .unwrap();
+        let error = Net::new(fixture.cache.clone())
+            .prebuilt("acme", &origin, &candidate, &rel)
+            .unwrap_err();
+        assert!(error.to_string().contains("is not the file"), "{error}");
+        fs::remove_dir_all(&fixture.base).unwrap();
+    }
+
+    #[test]
+    fn prebuilt_files_of_a_crate_are_plain_files() {
+        let crate_with = |others: &[(tar::EntryType, &str)]| {
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            let file = tar::EntryType::Regular;
+            let library = [
+                (file, "prebuilt/macos/library.o"),
+                (file, "prebuilt/macos/library.json"),
+            ];
+            for (kind, path) in library.iter().chain(others) {
+                let path = format!("acme-1.0.0/{path}");
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(*kind);
+                header.set_mode(0o644);
+                if *kind == tar::EntryType::Symlink {
+                    header.set_size(0);
+                    tar.append_link(&mut header, path, "/etc/hosts").unwrap();
+                } else {
+                    header.set_size(4);
+                    tar.append_data(&mut header, path, &b"body"[..]).unwrap();
+                }
+            }
+            tar.into_inner().unwrap().finish().unwrap()
+        };
+        let (file, link) = (tar::EntryType::Regular, tar::EntryType::Symlink);
+        let body = checksum(b"body");
+        let library = BTreeMap::from([
+            ("macos/library.json".to_owned(), body.clone()),
+            ("macos/library.o".to_owned(), body),
+        ]);
+        // What is no library's is not nsh's to judge.
+        let others = [
+            (file, "src/prebuilt/a"),
+            (file, "prebuilt/linux/library.o"),
+            (link, "prebuilt/include/a.h"),
+        ];
+        assert_eq!(
+            prebuilt_in_crate(&crate_with(&others), "acme-1.0.0").unwrap(),
+            library
+        );
+        assert!(
+            prebuilt_in_crate(&crate_with(&[]), "acme-2.0.0")
+                .unwrap()
+                .is_empty()
+        );
+        let with_link = crate_with(&[(link, "prebuilt/macos/a")]);
+        assert!(prebuilt_in_crate(&with_link, "acme-1.0.0").is_err());
     }
 
     /// Downloads run at once; one that fails is left out (for `install`

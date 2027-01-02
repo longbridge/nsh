@@ -59,6 +59,8 @@ pub(crate) mod menus;
 pub(crate) mod module;
 mod once;
 pub mod palette;
+#[doc(hidden)]
+pub mod prebuilt;
 mod prop;
 pub(crate) mod quit;
 pub mod reactive;

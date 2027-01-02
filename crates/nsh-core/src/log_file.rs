@@ -11,6 +11,25 @@ use std::{
 
 static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
 
+type WritePanic = Box<dyn Fn(&str) + Send + Sync>;
+
+static PANICS: OnceLock<WritePanic> = OnceLock::new();
+
+/// Has `write` take the panics of prebuilt nshm, which have a standard
+/// library and so a panic hook of their own: for the logger whose file has
+/// the process's other panics. The first call holds.
+#[doc(hidden)]
+pub fn set_panics(write: impl Fn(&str) + Send + Sync + 'static) {
+    let _ = PANICS.set(Box::new(write));
+}
+
+/// Writes a prebuilt nshm's panic where [`set_panics`] says, if anywhere.
+pub(crate) fn write_panic(text: &str) {
+    if let Some(write) = PANICS.get() {
+        write(text);
+    }
+}
+
 /// The file the process's logger writes, `None` when it writes none (a
 /// development host, an embedding app, mobile, the web).
 pub fn path() -> Option<&'static Path> {

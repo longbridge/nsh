@@ -1,0 +1,10 @@
+[package]
+name = "acme-abi"
+version = "1.0.0"
+edition = "2024"
+description = "What a prebuilt library can have, for nsh's own tests"
+license = "Apache-2.0"
+
+[dependencies]
+nsh-core = { version = "0.12", default-features = false }
+log = "0.4"

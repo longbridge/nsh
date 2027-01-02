@@ -486,6 +486,7 @@ pub(crate) fn run(
                 .args(["-ApplePersistenceIgnoreState", "YES"])
                 .args(config.macos_host_args(&work))
                 .args(window.args());
+            crate::prebuilt::pass_to_host(&mut command)?;
             off_screen.apply(&mut command);
             command.arg("--").args(&app_args);
             run_local(&session, &mut command, "the macOS host")

@@ -172,6 +172,12 @@ fn package(dir: &Path) -> anyhow::Result<Package> {
     package_of(&metadata, &manifest)
 }
 
+/// The name and version of the package in `dir`.
+pub(crate) fn name_and_version(dir: &Path) -> anyhow::Result<(String, String)> {
+    let package = package(dir)?;
+    Ok((package.name, package.version))
+}
+
 /// The package of `metadata` (`cargo metadata` JSON) whose manifest is
 /// `manifest`: in a workspace, every member is listed.
 fn package_of(metadata: &serde_json::Value, manifest: &Path) -> anyhow::Result<Package> {

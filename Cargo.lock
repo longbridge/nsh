@@ -4362,6 +4362,7 @@ dependencies = [
  "base64 0.22.1",
  "dunce",
  "futures-util",
+ "libloading",
  "log",
  "nsh-core",
  "nsh-dev",

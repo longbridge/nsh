@@ -908,6 +908,8 @@ fn view_name(name: &str) -> Option<&'static str> {
     VIEWS.into_iter().find(|v| *v == name)
 }
 
+impl nsh_core::element::prebuilt::Lend for ValueHost {}
+
 impl JsHost for ValueHost {
     fn kind(&self, v: JsRaw) -> JsKind {
         cx(|cx| {

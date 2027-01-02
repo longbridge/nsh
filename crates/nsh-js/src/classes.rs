@@ -31,7 +31,7 @@
 use std::{
     any::{Any, TypeId},
     cell::{Cell, RefCell},
-    ffi::{CString, c_int, c_void},
+    ffi::{CString, c_char, c_int, c_void},
     rc::Rc,
 };
 
@@ -41,6 +41,7 @@ use nsh_core::{
         CallbackHandle, ClassDef, ClassInstance, Exception, JsCall, JsClass, JsHost, JsIn, JsKind,
         JsRaw, Member, MemberCall, MemberKind, Posts, PropError, RowField, RustCall, RustOp,
         SharedString, SyncCall, Thrown, Tracer,
+        prebuilt::{Direct, JsonOut, Lend, LibraryFunction, tag},
     },
 };
 use rquickjs::qjs;
@@ -105,6 +106,12 @@ pub(crate) struct Classes {
     /// memory) a callback ended with: the synchronous call around it
     /// rethrows it, whatever Rust returned.
     uncatchable: RefCell<Option<V>>,
+    /// Made by the first field a prebuilt library reads or sets.
+    library_names: std::cell::OnceCell<LibraryNames>,
+    /// How many `async` functions of prebuilt libraries are reading their
+    /// arguments or making their results, which [`Classes::depth`] does not
+    /// count.
+    reading: Cell<u32>,
 }
 
 impl Classes {
@@ -117,6 +124,8 @@ impl Classes {
             functions: Rc::default(),
             depth: Cell::new(0),
             uncatchable: RefCell::default(),
+            library_names: std::cell::OnceCell::new(),
+            reading: Cell::new(0),
         }
     }
 
@@ -125,8 +134,180 @@ impl Classes {
         self.built.borrow_mut().clear();
         self.functions.free_all();
         self.uncatchable.borrow_mut().take();
+        self.library_names.take();
         // Queued calls are dropped (their replies say JS stopped).
         self.posts.close();
+    }
+}
+
+/// The atoms of the names prebuilt libraries read and set fields by, each in
+/// the place its text gives: this spares a library's field the search for the
+/// atom, which makes up for the call across. Some of the names that find another
+/// there take its place. Where most do, as the keys of a large map, the names are
+/// left alone for a while: each is searched for, as from source.
+struct LibraryNames {
+    cx: Ctx,
+    /// How many names found another in their place.
+    misses: Cell<u32>,
+    /// How many more of them lately than found their own.
+    missed: Cell<u32>,
+    /// How many of the next names are not looked at.
+    skipped: Cell<u32>,
+    names: Box<[Cell<LibraryName>; LibraryNames::LEN]>,
+}
+
+#[derive(Clone, Copy)]
+struct LibraryName {
+    /// The name, at the start, and its length.
+    text: [u8; LibraryNames::LONGEST],
+    len: u8,
+    /// Its atom (one reference), or `JS_ATOM_NULL`.
+    atom: qjs::JSAtom,
+}
+
+impl LibraryName {
+    const NONE: LibraryName = LibraryName {
+        text: [0; LibraryNames::LONGEST],
+        len: 0,
+        atom: qjs::JS_ATOM_NULL,
+    };
+}
+
+impl LibraryNames {
+    const LEN: usize = 256;
+    /// So that one is 64 bytes.
+    const LONGEST: usize = 59;
+    /// So many names missed leave so many alone.
+    const MISSED: u32 = 16;
+    const SKIPPED: u32 = 1024;
+
+    fn new(cx: Ctx) -> Self {
+        Self {
+            cx,
+            misses: Cell::new(0),
+            missed: Cell::new(0),
+            skipped: Cell::new(0),
+            names: Box::new(std::array::from_fn(|_| Cell::new(LibraryName::NONE))),
+        }
+    }
+
+    /// The place of `name`: its first bytes and its last tell most apart.
+    #[inline(always)]
+    fn place(name: &str) -> usize {
+        let text = name.as_bytes();
+        let (Some(first), Some(last)) = (text.first(), text.last()) else {
+            return 0;
+        };
+        let middle = text[text.len() / 2];
+        let hash = usize::from(*first) ^ usize::from(middle) << 2 ^ usize::from(*last) << 4;
+        (hash ^ text.len() << 1) % Self::LEN
+    }
+
+    /// The atom of `name`, if it is kept (or is from now on).
+    #[inline(always)]
+    fn atom(&self, name: &str) -> Option<qjs::JSAtom> {
+        let len = name.len();
+        if len > Self::LONGEST {
+            return None;
+        }
+        let skipped = self.skipped.get();
+        if skipped != 0 {
+            self.skipped.set(skipped - 1);
+            return None;
+        }
+        let place = &self.names[Self::place(name)];
+        // SAFETY: of this thread, and only `keep` writes one, not while it is
+        // read.
+        let kept = unsafe { &*place.as_ptr() };
+        let same = len == usize::from(kept.len) && kept.text[..len] == *name.as_bytes();
+        if !same || kept.atom == qjs::JS_ATOM_NULL {
+            return self.keep(place, name);
+        }
+        let missed = self.missed.get();
+        if missed != 0 {
+            self.missed.set(missed - 1);
+        }
+        Some(kept.atom)
+    }
+
+    /// Another name was not found: after [`Self::MISSED`] of them the next are
+    /// not looked for.
+    #[inline(always)]
+    fn miss(&self) {
+        self.missed.set(self.missed.get() + 1);
+        if self.missed.get() == Self::MISSED {
+            self.missed.set(0);
+            self.skipped.set(Self::SKIPPED);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keep(&self, place: &Cell<LibraryName>, name: &str) -> Option<qjs::JSAtom> {
+        let before = place.get().atom;
+        if before != qjs::JS_ATOM_NULL {
+            self.miss();
+            // One in four: that is less work, and enough for the names of types
+            // to get their places back.
+            self.misses.set(self.misses.get().wrapping_add(1));
+            if self.misses.get() % 4 != 0 {
+                return None;
+            }
+            // The call this one is in may be at a field, whose atom has to
+            // stay.
+            let Classes { depth, reading, .. } = classes(self.cx);
+            if depth.get() + reading.get() > 1 {
+                return None;
+            }
+        }
+        // Of another name `JS_NewAtomLen` may give another atom another time:
+        // it compares bytes.
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic()) {
+            if before == qjs::JS_ATOM_NULL {
+                self.miss();
+            }
+            return None;
+        }
+        let Ok(atom) = js::new_atom(self.cx, name) else {
+            // The search fails with it again.
+            let _ = js::take_exception(self.cx);
+            return None;
+        };
+        let mut text = [0; Self::LONGEST];
+        text[..name.len()].copy_from_slice(name.as_bytes());
+        let len = name.len() as u8;
+        place.set(LibraryName { text, len, atom });
+        // SAFETY: the reference an earlier `keep` took; freeing none is
+        // nothing.
+        unsafe { qjs::JS_FreeAtom(self.cx, before) };
+        Some(atom)
+    }
+}
+
+impl Drop for LibraryNames {
+    fn drop(&mut self) {
+        for name in self.names.iter() {
+            // SAFETY: as in `keep`.
+            unsafe { qjs::JS_FreeAtom(self.cx, name.get().atom) };
+        }
+    }
+}
+
+/// Counts in [`Classes::reading`] until it drops.
+struct Reading(Ctx);
+
+impl Reading {
+    fn of(cx: Ctx) -> Reading {
+        let reading = &classes(cx).reading;
+        reading.set(reading.get() + 1);
+        Reading(cx)
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let reading = &classes(self.0).reading;
+        reading.set(reading.get() - 1);
     }
 }
 
@@ -468,6 +649,35 @@ pub(crate) fn send(
     CallHost::new(cx, this, UNDEFINED, args).send(promise, make)
 }
 
+/// Calls function `f` of an nshm's prebuilt library: in this call, or as the
+/// start of a task ([`send`]).
+pub(crate) fn library(cx: Ctx, this: Raw, args: js::Args<'_>, f: &LibraryFunction) -> Raw {
+    let host = CallHost::new(cx, this, UNDEFINED, args);
+    if f.is_async() {
+        host.send(true, |_| {
+            let _reading = Reading::of(cx);
+            f.task(&host).map(RustCall::Task)
+        })
+    } else {
+        // As `run_sync`, with the host as it is, not as a `dyn JsHost`, as the
+        // library's steps are compiled for it, and what is left to do after a
+        // call that went well here: this makes up for the call across.
+        let classes = classes(cx);
+        classes.depth.set(classes.depth.get() + 1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.value(&host)))
+            .unwrap_or_else(|payload| Err(Thrown::Error(panic_message(payload))));
+        classes.depth.set(classes.depth.get() - 1);
+        let quiet = !host.pending.get() && {
+            let interrupted = classes.uncatchable.try_borrow();
+            interrupted.is_ok_and(|e| e.is_none())
+        };
+        match result {
+            Ok(value) if quiet => from_raw(value),
+            result => host.finish(result),
+        }
+    }
+}
+
 /// The pending exception as a rejected promise (an uncatchable one, an
 /// interrupt, stays thrown).
 fn rejected_with_exception(cx: Ctx) -> Raw {
@@ -530,17 +740,25 @@ pub(crate) fn error_value(cx: Ctx, thrown: &Thrown) -> V {
         Thrown::Error(m) => (ErrorClass::Error, m, &[][..]),
         Thrown::Fields(f) => (f.class, &f.message, &f.fields[..]),
     };
-    let _ = match class {
-        ErrorClass::Type => js::type_error(cx, message),
-        ErrorClass::Range => js::range_error(cx, message),
-        ErrorClass::Error => throw_error(cx, message),
-    };
-    let error = js::take_exception(cx);
+    let error = new_error(cx, class, message);
     for (key, value) in fields {
         let value = V::own(cx, crate::host::json_to_js(cx, value));
         let _ = js::define(cx, error.raw(), key, value, true);
     }
     error
+}
+
+/// A new error of `class`. (Inlined: [`error_value`] is on the path of each call
+/// that fails, also of an app without a library.)
+#[inline(always)]
+fn new_error(cx: Ctx, class: nsh_core::element::ErrorClass, message: &str) -> V {
+    use nsh_core::element::ErrorClass;
+    let _ = match class {
+        ErrorClass::Type => js::type_error(cx, message),
+        ErrorClass::Range => js::range_error(cx, message),
+        ErrorClass::Error => throw_error(cx, message),
+    };
+    js::take_exception(cx)
 }
 
 pub(crate) fn throw_error(cx: Ctx, message: &str) -> Throw {
@@ -608,6 +826,9 @@ pub(crate) struct CallHost<'a> {
     view: Option<nsh_core::NodeId>,
 }
 
+/// The error of an operation that threw.
+const THREW: &str = "a JS exception was thrown";
+
 impl<'a> CallHost<'a> {
     pub(crate) fn new(cx: Ctx, this: Raw, new_target: Raw, args: js::Args<'a>) -> Self {
         Self {
@@ -638,7 +859,7 @@ impl<'a> CallHost<'a> {
     /// pending).
     fn threw(&self) -> PropError {
         self.pending.set(true);
-        PropError("a JS exception was thrown".to_owned())
+        PropError(THREW.to_owned())
     }
 
     fn checked(&self, r: R<V>) -> Result<JsRaw, PropError> {
@@ -809,6 +1030,246 @@ impl<'a> CallHost<'a> {
     }
 }
 
+/// Whether a [`Raw`] and a [`JsRaw`] are the same two words, which a library
+/// reads as QuickJS does: on a 64-bit machine. On the others a value is one
+/// word.
+const TAGGED: bool = size_of::<Raw>() == size_of::<JsRaw>();
+
+const _: () = assert!(
+    !TAGGED
+        || qjs::JS_TAG_INT as u32 == tag::INT
+            && qjs::JS_TAG_BOOL as u32 == tag::BOOL
+            && qjs::JS_TAG_NULL as u32 == tag::NULL
+            && qjs::JS_TAG_UNDEFINED as u32 == tag::UNDEFINED
+            && qjs::JS_TAG_EXCEPTION as u32 == tag::FAILED
+            && qjs::JS_TAG_FLOAT64 as u32 == tag::FLOAT
+            && qjs::JS_TAG_STRING as u32 == tag::STRING
+            && qjs::JS_TAG_STRING_ROPE as u32 == tag::ROPE
+            && align_of::<Raw>() == align_of::<JsRaw>()
+);
+
+impl CallHost<'_> {
+    #[inline(always)]
+    fn library_names(&self) -> &LibraryNames {
+        let names = &classes(self.cx).library_names;
+        names.get_or_init(|| LibraryNames::new(self.cx))
+    }
+}
+
+impl Lend for CallHost<'_> {
+    const TAGGED: bool = TAGGED;
+
+    const DIRECT: Option<Direct> = match TAGGED {
+        // SAFETY: functions of C with the same parameters: a context is a
+        // pointer, and a `JsRaw` is there what a `Raw` is.
+        true => unsafe {
+            Some(Direct {
+                index: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, Raw, u32) -> Raw,
+                    unsafe extern "C" fn(*mut c_void, JsRaw, u32) -> JsRaw,
+                >(qjs::JS_GetPropertyUint32),
+                free: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, Raw),
+                    unsafe extern "C" fn(*mut c_void, JsRaw),
+                >(qjs::JS_FreeValue),
+                new_string: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, *const c_char, qjs::size_t) -> Raw,
+                    unsafe extern "C" fn(*mut c_void, *const u8, usize) -> JsRaw,
+                >(qjs::JS_NewStringLen),
+                new_object: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx) -> Raw,
+                    unsafe extern "C" fn(*mut c_void) -> JsRaw,
+                >(qjs::JS_NewObject),
+                new_array: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, c_int, *const Raw) -> Raw,
+                    unsafe extern "C" fn(*mut c_void, c_int, *const JsRaw) -> JsRaw,
+                >(qjs::JS_NewArrayFrom),
+                new_date: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, f64) -> Raw,
+                    unsafe extern "C" fn(*mut c_void, f64) -> JsRaw,
+                >(qjs::JS_NewDate),
+                new_bytes: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, *const u8, qjs::size_t) -> Raw,
+                    unsafe extern "C" fn(*mut c_void, *const u8, usize) -> JsRaw,
+                >(qjs::JS_NewUint8ArrayCopy),
+                text: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, *mut qjs::size_t, Raw, bool) -> *const c_char,
+                    unsafe extern "C" fn(*mut c_void, *mut usize, JsRaw, bool) -> *const u8,
+                >(qjs::JS_ToCStringLen2),
+                free_text: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, *const c_char),
+                    unsafe extern "C" fn(*mut c_void, *const u8),
+                >(qjs::JS_FreeCString),
+                is_array: std::mem::transmute::<
+                    unsafe extern "C" fn(Raw) -> bool,
+                    unsafe extern "C" fn(JsRaw) -> bool,
+                >(qjs::JS_IsArray),
+                length: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, Raw, *mut i64) -> c_int,
+                    unsafe extern "C" fn(*mut c_void, JsRaw, *mut i64) -> c_int,
+                >(qjs::JS_GetLength),
+                is_date: std::mem::transmute::<
+                    unsafe extern "C" fn(Raw) -> bool,
+                    unsafe extern "C" fn(JsRaw) -> bool,
+                >(qjs::JS_IsDate),
+                to_number: std::mem::transmute::<
+                    unsafe extern "C" fn(Ctx, *mut f64, Raw) -> c_int,
+                    unsafe extern "C" fn(*mut c_void, *mut f64, JsRaw) -> c_int,
+                >(qjs::JS_ToFloat64),
+            })
+        },
+        false => None,
+    };
+
+    fn engine(&self) -> *mut c_void {
+        self.cx.cast()
+    }
+
+    fn budget(&self) -> (*const Cell<usize>, usize) {
+        (&self.entries, crate::protocol::JSON_ENTRIES)
+    }
+
+    fn thrown(&self) -> &'static str {
+        self.pending.set(true);
+        THREW
+    }
+
+    fn new_error(&self, class: nsh_core::element::ErrorClass, message: &str) -> Option<JsRaw> {
+        Some(match self.pending.get() {
+            true => self.undefined(),
+            false => to_raw(new_error(self.cx, class, message).take()),
+        })
+    }
+
+    fn throw(&self, error: JsRaw) {
+        js::throw(self.cx, V::own(self.cx, from_raw(error)));
+        self.pending.set(true);
+    }
+
+    unsafe fn of<'h>(host: &'h (dyn JsHost + 'h)) -> Option<&'h Self> {
+        let it = std::ptr::from_ref(host).cast::<Self>();
+        let own = of_any_engine(it.cast());
+        // Of one address, they differ in the methods alone, which
+        // `any_engine` gave it from the same place.
+        #[allow(ambiguous_wide_pointer_comparisons)]
+        let same = std::ptr::eq(std::ptr::from_ref(host), own);
+        // SAFETY: it has the methods of a `CallHost`, so it is one, and the
+        // caller does not read its arguments.
+        same.then(|| unsafe { &*it })
+    }
+
+    fn giving<R>(&self, give: impl FnOnce() -> R) -> R {
+        let _reading = Reading::of(self.cx);
+        give()
+    }
+
+    fn args(&self) -> &[JsRaw] {
+        let args = self.args.all();
+        // SAFETY: asked where `TAGGED` says they are the same.
+        unsafe { std::slice::from_raw_parts(args.as_ptr().cast(), args.len()) }
+    }
+
+    fn lend_bytes(&self, raw: JsRaw, any: bool, take: impl FnOnce(&[u8])) -> Option<Option<&[u8]>> {
+        let v = from_raw(raw);
+        let uint8 = qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as c_int;
+        // SAFETY: a class check of a live value, whose bytes are lent until the
+        // library's next step: no JS runs before it, which could detach them.
+        unsafe {
+            if (any || qjs::JS_GetTypedArrayType(v) == uint8)
+                && let Some(bytes) = js::bytes_of(self.cx, v)
+            {
+                return Some(Some(bytes));
+            }
+        }
+        // Of a large file, read from it, or none.
+        let bytes = if any {
+            self.buffer(raw)
+        } else {
+            self.bytes(raw)
+        };
+        take(&bytes?);
+        Some(None)
+    }
+
+    fn lend_keys(&self, v: JsRaw, mut take: impl FnMut(usize, &str)) -> Result<(), PropError> {
+        let keys = crate::dom::OwnKeys::of(self.cx, from_raw(v)).map_err(|_| self.threw())?;
+        self.read(keys.len())?;
+        for key in keys.atoms() {
+            let text = js::StringText::of_atom(self.cx, key).ok_or_else(|| self.threw())?;
+            match text.utf8() {
+                Ok(key) => take(keys.len(), key),
+                Err(_) => take(keys.len(), &js::from_wtf8(text.bytes())),
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn named_field(&self, v: JsRaw, name: &str) -> Result<JsRaw, PropError> {
+        // (An empty error: the exception that is pending.)
+        let threw = || {
+            self.pending.set(true);
+            PropError(String::new())
+        };
+        let object = from_raw(v);
+        if !js::is_object(object) {
+            return self.field(v, name);
+        }
+        self.read(1)?;
+        let kept = self.library_names().atom(name);
+        let atom = match kept {
+            Some(atom) => atom,
+            None => js::new_atom(self.cx, name).map_err(|Throw| threw())?,
+        };
+        // SAFETY: a live object (getters may run JS), and an atom that is kept
+        // or ours to free.
+        let value = unsafe {
+            let value = qjs::JS_GetProperty(self.cx, object, atom);
+            if kept.is_none() {
+                qjs::JS_FreeAtom(self.cx, atom);
+            }
+            value
+        };
+        // SAFETY: an inline tag check.
+        match unsafe { qjs::JS_IsException(value) } {
+            true => Err(threw()),
+            false => Ok(to_raw(value)),
+        }
+    }
+
+    #[inline]
+    fn set_named_field(&self, obj: JsRaw, name: &str, value: JsRaw) -> Result<(), PropError> {
+        let kept = self.library_names().atom(name);
+        let atom = match kept {
+            Some(atom) => atom,
+            None => js::new_atom(self.cx, name).map_err(|Throw| {
+                self.free(value);
+                self.threw()
+            })?,
+        };
+        // SAFETY: a live object, which takes the value, and an atom that is
+        // kept or ours to free.
+        let set = unsafe {
+            let (object, value) = (from_raw(obj), from_raw(value));
+            let flags = qjs::JS_PROP_C_W_E as c_int;
+            let set = qjs::JS_DefinePropertyValue(self.cx, object, atom, value, flags);
+            if kept.is_none() {
+                qjs::JS_FreeAtom(self.cx, atom);
+            }
+            set
+        };
+        if set < 0 { Err(self.threw()) } else { Ok(()) }
+    }
+
+    fn put_json(&self, v: JsRaw, out: &mut JsonOut) -> Result<(), PropError> {
+        // SAFETY: a context reference and a dup for the converter.
+        let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(self.cx)) };
+        let value =
+            unsafe { rquickjs::Value::from_raw(cx, qjs::JS_DupValue(self.cx, from_raw(v))) };
+        crate::protocol::put_json(&value, out).map_err(|_| self.threw())
+    }
+}
+
 impl JsHost for CallHost<'_> {
     fn kind(&self, v: JsRaw) -> JsKind {
         let v = from_raw(v);
@@ -902,7 +1363,11 @@ impl JsHost for CallHost<'_> {
     fn index(&self, v: JsRaw, i: usize) -> Result<JsRaw, PropError> {
         // SAFETY: a property read of a live value (getters may run JS).
         let item = unsafe { qjs::JS_GetPropertyUint32(self.cx, from_raw(v), i as u32) };
-        self.checked(V::checked(self.cx, item))
+        // SAFETY: an inline tag check.
+        match unsafe { qjs::JS_IsException(item) } {
+            true => Err(self.threw()),
+            false => Ok(to_raw(item)),
+        }
     }
 
     fn field(&self, v: JsRaw, key: &str) -> Result<JsRaw, PropError> {
@@ -1942,6 +2407,20 @@ pub(crate) fn host_outside_calls<'a>(cx: Ctx) -> CallHost<'a> {
     CallHost::new(cx, UNDEFINED, UNDEFINED, args(0, std::ptr::null_mut()))
 }
 
+/// `host` for a value made outside a call, which [`Lend::of`] finds to be a
+/// [`CallHost`].
+pub(crate) fn any_engine<'h>(host: &'h CallHost<'_>) -> &'h dyn JsHost {
+    // SAFETY: what the reference points at.
+    unsafe { &*of_any_engine(std::ptr::from_ref(host).cast()) }
+}
+
+/// Not inlined: each place that makes a `dyn` may have a table of the methods
+/// of its own.
+#[inline(never)]
+fn of_any_engine(host: *const CallHost<'static>) -> *const dyn JsHost {
+    host
+}
+
 /// The host converting a prop of view `view`, outside calls.
 pub(crate) fn host_of_view<'a>(cx: Ctx, view: nsh_core::NodeId) -> CallHost<'a> {
     CallHost {
@@ -2730,6 +3209,401 @@ pub(crate) mod tests {
                 _ => None,
             })
             .collect())
+    }
+
+    /// What a prebuilt library's functions read of an object is what they read
+    /// in an app built from source: each field asked for, and nothing else.
+    mod prebuilt {
+        use nsh_core::element::{
+            JsHost, RustCall, RustOp,
+            prebuilt::{App, Library, library, registry},
+        };
+
+        use super::*;
+
+        /// An order.
+        #[derive(Clone, JsObject)]
+        pub(crate) struct Order {
+            name: Option<String>,
+            total: Option<f64>,
+        }
+
+        /// Orders.
+        #[module]
+        pub(crate) struct Orders;
+
+        #[module]
+        impl Orders {
+            /// As text.
+            pub(crate) fn show(order: Order) -> String {
+                format!("{:?} {:?}", order.name, order.total)
+            }
+
+            /// How many.
+            pub(crate) fn count(orders: Vec<Order>) -> usize {
+                orders.len()
+            }
+
+            /// The text, as it was read.
+            pub(crate) fn text(text: String) -> String {
+                text
+            }
+
+            /// The bytes, as they were read.
+            pub(crate) fn bytes(bytes: Vec<u8>) -> String {
+                format!("{bytes:?}")
+            }
+
+            /// All of it.
+            pub(crate) fn sum(numbers: std::collections::BTreeMap<String, f64>) -> f64 {
+                numbers.values().sum()
+            }
+
+            /// As they came.
+            pub(crate) fn same(
+                numbers: std::collections::BTreeMap<String, f64>,
+            ) -> std::collections::BTreeMap<String, f64> {
+                numbers
+            }
+
+            /// As they came.
+            pub(crate) fn lists(lists: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+                lists
+            }
+
+            /// As they came.
+            pub(crate) fn times(times: Vec<std::time::SystemTime>) -> Vec<std::time::SystemTime> {
+                times
+            }
+
+            /// Fails.
+            pub(crate) fn fail(why: String) -> Result<(), nsh_core::element::JsError> {
+                let error = nsh_core::element::JsError::Range(why).with_code("ENO");
+                Err(error.with("at", nsh_core::JsonValue::from(vec![1, 2])))
+            }
+
+            /// As it came.
+            pub(crate) fn echo(value: nsh_core::JsonValue) -> nsh_core::JsonValue {
+                value
+            }
+
+            /// As they came, when JS gets them.
+            pub(crate) async fn later(orders: Vec<Order>) -> Vec<Order> {
+                orders
+            }
+
+            /// All of one size: what gives up, gives what it has made back.
+            pub(crate) async fn odd(names: Vec<String>) -> Vec<Odd> {
+                names.into_iter().map(Odd).collect()
+            }
+
+            /// Fails.
+            pub(crate) async fn refuse(why: String) -> Result<(), String> {
+                Err(why)
+            }
+
+            /// The field `name` of an array.
+            pub(crate) async fn read(name: String) -> OfArray {
+                OfArray(name)
+            }
+        }
+
+        /// A text that is no value when it is empty, or a panic when it is
+        /// "boom".
+        pub(crate) struct Odd(String);
+
+        impl nsh_core::element::JsValue for Odd {
+            fn from_js(value: nsh_core::element::JsIn<'_>) -> Result<Self, PropError> {
+                String::from_js(value).map(Odd)
+            }
+
+            fn to_js<'a>(
+                &self,
+                host: &'a dyn JsHost,
+            ) -> Result<nsh_core::element::JsOwned<'a>, PropError> {
+                match &*self.0 {
+                    "" => Err(PropError("no text".to_owned())),
+                    "boom" => panic!("boom"),
+                    text => text.to_owned().to_js(host),
+                }
+            }
+
+            fn ts_type(_: &mut nsh_core::element::TsTypes) -> String {
+                "string".to_owned()
+            }
+        }
+
+        /// The name of a field, which it reads of an array as JS gets it.
+        pub(crate) struct OfArray(String);
+
+        impl nsh_core::element::JsValue for OfArray {
+            fn from_js(value: nsh_core::element::JsIn<'_>) -> Result<Self, PropError> {
+                String::from_js(value).map(OfArray)
+            }
+
+            fn to_js<'a>(
+                &self,
+                host: &'a dyn JsHost,
+            ) -> Result<nsh_core::element::JsOwned<'a>, PropError> {
+                let array = Vec::<f64>::new().to_js(host)?;
+                let field = array.get().field(&self.0)?;
+                String::from_js(field.get())?.to_js(host)
+            }
+
+            fn ts_type(_: &mut nsh_core::element::TsTypes) -> String {
+                "string".to_owned()
+            }
+        }
+
+        fn set() -> Registry {
+            let mut set = Registry::ui_set("test/orders");
+            set.module::<Orders>();
+            set
+        }
+
+        extern "C" fn entry(app: *const App) -> *const Library {
+            // SAFETY: what `registry` calls it with.
+            unsafe { library(app, set) }
+        }
+
+        fn shown(set: Registry) -> Vec<String> {
+            let host = Host::with_options(HostOptions {
+                ui_sets: vec![set],
+                ..HostOptions::default()
+            });
+            let host = host.unwrap();
+            let code = r#"
+                import { text as show } from "nsh:rt";
+                import { Orders } from "test/orders";
+                const attempt = (f) => { try { return JSON.stringify(f()); } catch (e) { return String(e); } };
+                class Book { name = "book"; get total() { return 42; } }
+                const own = { name: "own", total: 1 };
+                own.self = own;
+                let deep = null;
+                for (let i = 0; i < 1000; i++) deep = [deep];
+                const values = [
+                    new Book(),
+                    own,
+                    { name: "deep", deep },
+                    Object.create({ name: "inherited" }),
+                    new Proxy({}, { get: (_, key) => (key === "name" ? "proxied" : 3) }),
+                    { get name() { throw new RangeError("from the getter"); } },
+                    { name: 5 },
+                    () => 1,
+                    new Map(),
+                ];
+                for (const value of values) show(attempt(() => Orders.show(value)));
+                // What the engine lends: text of one and two bytes a unit, half
+                // a pair, and a part of a buffer.
+                for (const text of ["", "plain", "caf\u00e9 \u{1f600}", "half \ud83d", 5, null])
+                    show(attempt(() => Orders.text(text)));
+                const buffer = new Uint8Array([1, 2, 3, 4, 5, 255]);
+                for (const bytes of [buffer, buffer.subarray(2, 4), new Uint8Array(), new Uint16Array(2), buffer.buffer, "text"])
+                    show(attempt(() => Orders.bytes(bytes)));
+                // As many entries as a call reads, which undeclared fields do
+                // not count in.
+                const wide = { name: "a", b: 1, c: 2, d: 3, e: 4, f: 5, g: 6 };
+                show(attempt(() => Orders.count(Array(300000).fill(wide))));
+                show(attempt(() => Orders.count(Array(400000).fill(wide))).slice(-50));
+                show(attempt(() => Orders.echo({ b: [1.5, null, new Book()], a: undefined, f() {} })));
+                show(attempt(() => Orders.echo(own)));
+                show(attempt(() => Orders.echo(Symbol("s"))));
+                // Each kind of value, as JSON.
+                const kinds = [NaN, -0, 1e300, 2 ** 53, true, 1n, "caf\u00e9", new Date(5), () => 1, Book,
+                    Promise.resolve(1), new Error("no"), new Proxy({ a: 1 }, {}), new Proxy([1], {}), [, 2],
+                    JSON.parse('{ "__proto__": { "a": [[], {}] }, "": 1, "0": 2, "\u00fc": 3 }')];
+                show(attempt(() => Orders.echo(kinds)));
+                show(attempt(() => Orders.echo(Object.fromEntries(kinds.map((kind, i) => [i, kind])))));
+                for (const value of [["half \ud83d", { "\ud83d": "\ude00\0" }], { get a() { throw new RangeError("getter"); } }, deep])
+                    show(attempt(() => Orders.echo(value)));
+                show(attempt(() => Orders.echo(Array(2000000))));
+                // What is thrown: of its class, with its fields, and what a
+                // getter threw as it is.
+                const mine = new RangeError("mine");
+                const thrown = (f) => {
+                    try { f(); } catch (e) {
+                        const { message, ...fields } = Object.getOwnPropertyDescriptors(e);
+                        delete fields.stack;
+                        return JSON.stringify([e === mine, e.name, message.value, fields]);
+                    }
+                };
+                for (const why of ["no", "", "half \ud83d\0"]) show(thrown(() => Orders.fail(why)));
+                for (const name of ["half \ud83d", "\ude00 both \ud83d", "\ud83d\ude00\ud83d", "\ud83d\ud83d\u884c"])
+                    show(attempt(() => Orders.show({ name })));
+                show(thrown(() => Orders.show({ get name() { throw mine; } })));
+                show(thrown(() => Orders.same(new Proxy({}, { ownKeys() { throw mine; } }))));
+                show(thrown(() => Orders.lists([new Proxy([], { get() { throw mine; } })])));
+                show(thrown(() => Orders.show({ get name() { thrown(() => Orders.fail("")); return 1; } })));
+                // Lists and dates, which the engine's own functions read.
+                class Seven extends Date { valueOf() { return 7; } }
+                class Never extends Date { valueOf() { throw mine; } }
+                for (const lists of [[[1, -0], []], [1], [{ length: 1, 0: 1 }], [Array(1 << 20)], [Array(1 << 19).fill(1), Array(1 << 19)]])
+                    show(attempt(() => Orders.lists(lists)).slice(0, 200));
+                for (const time of [new Date(5), new Date(NaN), new Seven(1), new Never(1), 5, null, {}])
+                    show(attempt(() => Orders.times([time])));
+                // A text of many parts, which the engine joins when it is read.
+                let parts = "";
+                for (let i = 0; i < 3000; i++) parts += `${i} a part of a text that is long `;
+                show(attempt(() => Orders.text(parts)));
+                // More names than are kept, and a call inside a field.
+                const names = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`key${i}`, i]));
+                const inside = (depth) => ({
+                    get name() { Orders.sum(names); return depth ? Orders.show(inside(depth - 1)) : "end"; },
+                    get total() { return Orders.sum(names); },
+                });
+                for (let i = 0; i < 3; i++) {
+                    show(attempt(() => Object.entries(Orders.same(names)).every(([key, n]) => key === `key${n}`)));
+                    show(attempt(() => Orders.sum(names)));
+                    show(attempt(() => Orders.show(inside(2))));
+                    // Names of lengths up to more than is kept, and not ASCII.
+                    const long = Object.fromEntries(Array.from({ length: 70 }, (_, n) => [(n % 9 ? "k" : "é").repeat(n), n]));
+                    show(attempt(() => Object.entries(Orders.same(long)).every(([key, n]) => key.length === n)));
+                    show(attempt(() => Orders.show(new Proxy({}, { get: () => (Orders.sum(names), undefined) }))));
+                }
+            "#;
+            host.eval_source(code).unwrap();
+            let texts = host.take_ops().ops.into_iter().filter_map(|op| match op {
+                nsh_core::Op::CreateText { text, .. } => Some(text.to_string()),
+                _ => None,
+            });
+            texts.collect()
+        }
+
+        /// What JS gets of the tasks: made by the engine whose call it was.
+        fn shown_later(set: Registry, code: &str) -> Vec<String> {
+            let host = Host::with_options(HostOptions {
+                ui_sets: vec![set],
+                ..HostOptions::default()
+            });
+            let host = host.unwrap();
+            host.eval_source(code).unwrap();
+            let mut texts = Vec::new();
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            loop {
+                let ops = host.take_ops().ops;
+                if ops.is_empty() {
+                    return texts;
+                }
+                for op in ops {
+                    match op {
+                        nsh_core::Op::CreateText { text, .. } => texts.push(text.to_string()),
+                        nsh_core::Op::Rust(RustOp {
+                            call,
+                            run: RustCall::Task(start),
+                        }) => {
+                            let std::task::Poll::Ready(result) = start().as_mut().poll(&mut cx)
+                            else {
+                                panic!("it has nothing to wait for")
+                            };
+                            host.deliver(nsh_core::element::JsEvent::Reply { call, result });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_librarys_tasks_give_what_the_sources_do() {
+            // SAFETY: an entry of this process.
+            let prebuilt = unsafe { registry(entry) }.unwrap();
+            let code = r#"
+                import { text as show } from "nsh:rt";
+                import { Orders } from "test/orders";
+                const told = (p) => p.then((v) => show(JSON.stringify(v)), (e) => show(String(e)));
+                told(Orders.later([{ name: "a", total: 1.5 }, {}, { name: "caf\u00e9", total: -0 }]));
+                told(Orders.later([]));
+                told(Orders.odd(["a", "b"]));
+                told(Orders.odd(["a", ""]));
+                told(Orders.odd(["a", "boom"]));
+                told(Orders.refuse("not today"));
+                told(Orders.later([{ name: 5 }]));
+            "#;
+            let source = shown_later(set(), code);
+            assert_eq!(source.len(), 7, "{source:#?}");
+            assert_eq!(shown_later(prebuilt, code), source);
+        }
+
+        /// The field is read outside a call, and the getter it finds calls the
+        /// library with more names than are kept: the one it is at stays.
+        #[test]
+        fn a_librarys_task_keeps_the_name_it_reads() {
+            // SAFETY: an entry of this process.
+            let prebuilt = unsafe { registry(entry) }.unwrap();
+            let code = r#"
+                import { text as show } from "nsh:rt";
+                import { Orders } from "test/orders";
+                let n = 0;
+                const name = (_, i) => [(n++).toString(36).padStart(6, "abcdef"[i % 6]), i];
+                const many = () => Object.fromEntries(Array.from({ length: 700 }, name));
+                const fields = new Proxy({}, {
+                    get: (_, key) => String(key).startsWith("fresh") ? `its ${String(key)}` : Object.prototype[key],
+                });
+                const calls = { get get() { for (let i = 0; i < 250; i++) Orders.sum(many()); } };
+                for (let i = 0; i < 3; i++) Orders.read("fresh" + i).then(show, (e) => show(String(e)));
+                Object.setPrototypeOf(Array.prototype, new Proxy(fields, calls));
+            "#;
+            let source = shown_later(set(), code);
+            assert_eq!(source.len(), 3, "{source:#?}");
+            assert!(source[0].contains("its fresh0"), "{source:#?}");
+            assert_eq!(shown_later(prebuilt, code), source);
+        }
+
+        /// The engine's own steps are for its own host alone.
+        #[test]
+        fn a_host_is_found_to_be_one_of_the_engine() {
+            use nsh_core::element::prebuilt::Lend;
+
+            host().with_raw(|cx| {
+                let call = super::super::host_outside_calls(cx);
+                let any = super::super::any_engine(&call);
+                // SAFETY: nothing is read of it.
+                assert!(unsafe { super::super::CallHost::of(any) }.is_some());
+            });
+        }
+
+        /// [`crate::protocol::to_json`] has such a key as it is, which is no
+        /// UTF-8, and one with a NUL up to that.
+        #[test]
+        fn a_library_gets_utf8_of_any_key() {
+            // SAFETY: an entry of this process.
+            let set = unsafe { registry(entry) }.unwrap();
+            let host = Host::with_options(HostOptions {
+                ui_sets: vec![set],
+                ..HostOptions::default()
+            });
+            let code = r#"
+                import { Orders } from "test/orders";
+                const same = (a, b) => { if (a !== b) throw new Error(`${a} is not ${b}`); };
+                same(Object.keys(Orders.echo({ "half \ud83d": 1 }))[0], "half \ufffd");
+                same(Object.keys(Orders.echo({ "a\0b": 1 }))[0], "a\0b");
+                // A name that is kept, and one that only starts with it.
+                same(Orders.sum({ abqp: 1, "abqp\0\0": 2 }), 3);
+                same(Orders.sum({ abqp: 1, "abqp\0\0": 2 }), 3);
+            "#;
+            host.unwrap().eval_source(code).unwrap();
+        }
+
+        #[test]
+        fn a_librarys_functions_read_as_the_source_does() {
+            // SAFETY: an entry of this process.
+            let prebuilt = unsafe { registry(entry) }.unwrap();
+            let source = shown(set());
+            assert_eq!(source.len(), 71, "{source:#?}");
+            assert_eq!(source[0], r#""Some(\"book\") Some(42.0)""#);
+            assert_eq!(source[12], "\"half \u{fffd}\"");
+            assert_eq!(source[16], r#""[3, 4]""#);
+            assert_eq!(source[21], "300000");
+            let has = |start: &str| source.iter().any(|line| line.starts_with(start));
+            assert!(
+                has(r#"[false,"RangeError","no",{"code":{"value":"ENO""#),
+                "{source:#?}"
+            );
+            assert!(has(r#"[true,"RangeError","mine",{}"#), "{source:#?}");
+            assert!(has(r#"["1970-01-01T00:00:00.007Z"]"#), "{source:#?}");
+            assert!(has("1999000"), "{source:#?}");
+            assert_eq!(shown(prebuilt), source);
+        }
     }
 
     fn retained_test_rows(host: &Host) -> nsh_core::element::Rows {

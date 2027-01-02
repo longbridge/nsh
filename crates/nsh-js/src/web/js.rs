@@ -327,6 +327,60 @@ pub(crate) fn with_usv_str<T>(cx: Ctx, v: Raw, f: impl FnOnce(&str) -> T) -> Opt
     }
 }
 
+/// The UTF-8 QuickJS gives of a string, until this drops.
+pub(crate) struct StringText {
+    cx: Ctx,
+    text: *const c_char,
+    len: usize,
+}
+
+impl StringText {
+    /// Of the live string `v`; `None` when QuickJS has no memory for it.
+    #[inline]
+    pub(crate) fn of(cx: Ctx, v: Raw) -> Option<StringText> {
+        let mut len = 0;
+        // SAFETY: a live string, whose text is freed on drop.
+        let text = unsafe { qjs::JS_ToCStringLen(cx, &mut len, v) };
+        (!text.is_null()).then_some(StringText { cx, text, len })
+    }
+
+    /// Of the live atom `name`, as [`StringText::of`].
+    #[inline]
+    pub(crate) fn of_atom(cx: Ctx, name: qjs::JSAtom) -> Option<StringText> {
+        let mut len = 0;
+        // SAFETY: as above.
+        let text = unsafe { qjs::JS_AtomToCStringLen(cx, &mut len, name) };
+        let len = len as usize;
+        (!text.is_null()).then_some(StringText { cx, text, len })
+    }
+
+    /// UTF-8, but for lone surrogates as 3-byte sequences.
+    #[inline]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: what QuickJS gave, until it is freed.
+        unsafe { std::slice::from_raw_parts(self.text.cast(), self.len) }
+    }
+
+    /// The text, if it has no lone surrogates.
+    #[inline]
+    pub(crate) fn utf8(&self) -> Result<&str, std::str::Utf8Error> {
+        let bytes = self.bytes();
+        if bytes.is_ascii() {
+            // SAFETY: just checked. (Names are short: this takes less.)
+            return Ok(unsafe { std::str::from_utf8_unchecked(bytes) });
+        }
+        std::str::from_utf8(bytes)
+    }
+}
+
+impl Drop for StringText {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: QuickJS's, freed once.
+        unsafe { qjs::JS_FreeCString(self.cx, self.text) };
+    }
+}
+
 /// `ToString(v)` as WTF-8: UTF-8 with lone surrogates as 3-byte
 /// sequences (for code that pairs surrogates across strings).
 pub(crate) fn to_wtf8(cx: Ctx, v: Raw) -> R<Vec<u8>> {
@@ -808,6 +862,11 @@ impl<'a> Args<'a> {
 
     pub(crate) fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// All that were given.
+    pub(crate) fn all(&self) -> &'a [Raw] {
+        self.0
     }
 }
 

@@ -96,6 +96,17 @@ pub fn log_directory(
     }
 }
 
+/// Errors from before the process had its logger ([`at_start`]).
+static AT_START: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Logs `error` once [`install`] has made the logger: for a runner's code
+/// that runs before it.
+#[doc(hidden)]
+pub fn at_start(error: String) {
+    let mut errors = AT_START.lock().unwrap_or_else(PoisonError::into_inner);
+    errors.push(error);
+}
+
 /// Makes the runners' logger the process's logger, filtered by `RUST_LOG`
 /// when it is set, and records its file for `nsh_core::element::log_file`.
 /// Returns whether it did: `false` when the process has a logger already.
@@ -114,9 +125,14 @@ pub fn install(options: LogOptions) -> bool {
     if let Some(file) = &logger.file {
         nsh_core::log_file::set(file.lock().unwrap_or_else(PoisonError::into_inner).path());
         std::panic::set_hook(log_panics(logger, std::panic::take_hook()));
+        nsh_core::log_file::set_panics(|text| logger.write_panic(text));
     }
     if let Some(error) = &logger.filter_error {
         log::warn!("{FILTER_VARIABLE} is not a filter ({error}); the default levels apply");
+    }
+    let errors = std::mem::take(&mut *AT_START.lock().unwrap_or_else(PoisonError::into_inner));
+    for error in errors {
+        log::error!("{error}");
     }
     true
 }

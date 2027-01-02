@@ -854,9 +854,8 @@ pub(crate) fn has_tab_bar() -> bool {
 /// else `None`: for code that also runs outside an engine (a unit test of
 /// a component's model).
 pub fn try_os() -> Option<Os> {
-    super::reactive::try_with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
-        .flatten()
-        .map(|env| env.with_untracked(|e| e.os))
+    let env = super::reactive::try_with_data(|d| d.ambient.env.as_ref().map(|e| e.env));
+    super::prebuilt::of_app(env.flatten()).map(|env| env.with_untracked(|e| e.os))
 }
 
 /// The OS version: major and minor on iOS, the API level and 0 on Android
@@ -1047,7 +1046,7 @@ pub fn global<G: Default + 'static>() -> Signal<G> {
 /// while it runs Rust code), else `None`: for code that also runs outside
 /// an engine (a unit test of a component's model).
 pub fn try_global<G: Default + 'static>() -> Option<Signal<G>> {
-    super::reactive::try_with_data(|_| ())?;
+    super::prebuilt::of_app(super::reactive::try_with_data(|_| ()))?;
     Some(global::<G>())
 }
 
@@ -1162,7 +1161,7 @@ pub fn app_info() -> Option<crate::platform::AppInfo> {
 /// }
 /// ```
 pub fn access() -> Option<Arc<crate::access::Access>> {
-    super::reactive::try_with_data(|d| d.ambient.access.clone()).flatten()
+    super::prebuilt::of_app(super::reactive::try_with_data(|d| d.ambient.access.clone()).flatten())
 }
 
 /// An engine of the process ([`engine_id`]): opaque, and never the same
@@ -1188,7 +1187,7 @@ impl EngineId {
 /// let displaced_by_another_app = running.owner != engine_id();
 /// ```
 pub fn engine_id() -> Option<EngineId> {
-    super::reactive::try_with_data(|d| d.ambient.engine_id).flatten()
+    super::prebuilt::of_app(super::reactive::try_with_data(|d| d.ambient.engine_id).flatten())
 }
 
 /// What Rust code checks for updates with: the engine's, `None` where the
@@ -1209,7 +1208,8 @@ pub(crate) fn updater_host() -> Option<std::sync::Arc<dyn crate::runtime::Update
 /// let folder = log_file().and_then(|file| file.parent().map(Path::to_path_buf));
 /// ```
 pub fn log_file() -> Option<std::path::PathBuf> {
-    crate::log_file::path().map(std::path::Path::to_path_buf)
+    let own = crate::log_file::path().map(std::path::Path::to_path_buf);
+    own.or_else(super::prebuilt::log_file)
 }
 
 /// Opens `url` outside the app (TS: `openUrl` of `nsh/device`): a web page
@@ -2229,6 +2229,7 @@ impl Future for Delay {
             }
             #[cfg(not(target_arch = "wasm32"))]
             None => {
+                super::prebuilt::refuse_without_app();
                 let sleep = self
                     .elsewhere
                     .insert(Box::pin(tokio::time::sleep_until(at.into())));
@@ -2435,8 +2436,8 @@ pub fn apple_keys() -> bool {
 
 /// [`apple_keys`] where an engine runs, else `None` (as [`try_os`]).
 pub fn try_apple_keys() -> Option<bool> {
-    super::reactive::try_with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
-        .flatten()
+    let env = super::reactive::try_with_data(|d| d.ambient.env.as_ref().map(|e| e.env));
+    super::prebuilt::of_app(env.flatten())
         .map(|env| env.with_untracked(|e| crate::keymap::apple_keys(e.os, e.apple_keyboard)))
 }
 

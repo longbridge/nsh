@@ -268,7 +268,7 @@ Each version is installed once per machine, in `~/.nsh/nshms` (`NSH_HOME` moves 
 
 A target whose Rust comes entirely from installed nshm builds them once, optimized, in `~/.nsh/builds`. Apps with the same nshm share that build. After the first `nsh run`, the next start skips compiling until an nshm or nsh changes. Switching to this target keeps the local Cargo workspace for targets that link the app's own crates. Shared builds unused for 30 days are removed.
 
-A Rust nshm is also added to the `[dependencies]` of the app's own crate when it has one, so the app's Rust uses it directly. An app whose nshm include a Rust one gets hosts built with it, as an app with a crate of its own does, so its development machine and CI need the Rust toolchain ([Building with Rust](./rust.md)). An app whose nshm are all TSX builds with `nsh` alone.
+A Rust nshm is also added to the `[dependencies]` of the app's own crate when it has one, so the app's Rust uses it directly. An app whose nshm include a Rust one gets hosts built with it, as an app with a crate of its own does, so its development machine and CI need the Rust toolchain ([Building with Rust](./rust.md)). An app whose nshm are all TSX builds with `nsh` alone. So does an app for macOS on Apple silicon whose Rust nshm all bring a [prebuilt library](#prebuilt-libraries).
 
 The hosts of an app whose Rust comes from nshm only are built with the nsh that runs the app: a release with its crates from crates.io, a nightly with those of its own commit, an `nsh` built in a checkout with the checkout's. `nsh-extra` is released together with nsh, so an app that asks for it by version gets the `nsh-extra` of that same nsh (an app with a crate of its own, the one of the nsh its crate uses), and `nsh.lock` records which. A requirement written for an earlier nsh (`"^0.7"` under nsh 0.8) takes this nsh's, and `nsh update` moves the requirement to that version; one for a later nsh is an error that names both and asks to upgrade nsh with `nsh upgrade`, as `bun upgrade` upgrades Bun. A `"path"`, `"github"` or `"git"` entry for it is used as written.
 
@@ -1261,6 +1261,41 @@ An app that installs only the scanner then links both, and the camera's `#[nativ
 - **The Rust nshm you list needs a `#[native_module]` at its crate's root.** Leave the function empty when it exports nothing to TSX.
 - **Publish the `nsh.json` with the crate.** If `Cargo.toml` has an `include` list, add the file to it.
 
+### Prebuilt libraries
+
+A Rust nshm can ship a compiled library, so the apps that use it need no Rust toolchain. The code of the nshm and of the app stays the same. In the nshm's directory, run:
+
+```sh
+nsh package --target macos
+```
+
+This writes two files to `prebuilt/macos/`: `library.o`, the nshm with everything it needs, and `library.json`, which describes it. Commit them and publish them with the nshm. Run the command again for each version you publish.
+
+Libraries are for macOS on Apple silicon so far. An app uses them when all of these are true:
+
+- It is built for macOS on Apple silicon, by an installed `nsh`.
+- It has no Rust of its own (`"rust"` in `nsh.json`).
+- Each Rust nshm it links has a library for macOS, comes from crates.io or Git, and is listed without `"features"`.
+
+Otherwise the whole app builds from source, as it does without libraries. `nsh-extra` and nshm from a local `"path"` always build from source. So do `nsh publish` and commands with `--nshs`.
+
+A library can only have functions whose parameters and results are plain data: numbers, strings, booleans, bytes, dates, arrays and objects. Functions may be `async`, return a `Result` and wrap C code. `nsh package` stops and names what does not fit:
+
+| Not in a library | Why |
+|---|---|
+| Components and classes | They live inside the app's engine. |
+| Functions that take a callback or a `ModuleCx` | The app's values cannot cross into the library. |
+| Files (`assets!`) and `[package.metadata.nsh]` keys for macOS | The app would ship without them. |
+| Dynamic libraries that are not part of macOS | The app's machine does not have them. |
+| Another Rust nshm it depends on | The library would have a copy of it with its own state, apart from the app's. |
+
+A library has its own copy of NSH's core and of every crate it uses:
+
+- **The app's directories and log work as usual**: `nsh_core::data_dir()`, `nsh_core::cache_dir()` and the `log` macros.
+- **So does `async` code**: `background`, `blocking`, and tokio's timers, IO and `spawn`. They run on a tokio runtime of the library's own.
+- **Code that asks the app for anything else fails**: `access()`, `fetch`, `timer`, the clipboard or a signal. The call throws an error in TSX that says so.
+- **A crate that two libraries use exists twice.** Its `static` values in one are not those in the other.
+
 ### Build scripts
 
 When an app's crate, or an nshm it uses, asks for another NSH version than the `nsh` building it, nsh builds it
@@ -1315,3 +1350,7 @@ After `nsh add nsh-harmony`, the app's `nsh run`, `nsh dev`, `nsh test` and `nsh
 ## Security
 
 An nshm's build scripts and procedural macros run when the app builds, and its code, TSX or Rust, runs with the app's permissions. Any crate in the app's dependency graph can also add system permissions, manifest components, Java and Android libraries (with their native code), entitlements and linker arguments to the packaged app through `[package.metadata.nsh]`. Review its source and the changes to `nsh.lock` as you review the app's own code.
+
+You cannot review a [prebuilt library](#prebuilt-libraries) that way. NSH cannot tell whether it was built from the source beside it, and once the app calls it, it can do what the app can. `nsh add` and `nsh update` say when an nshm brings one. `nsh.lock` pins its files under `"prebuilt"`, and a build stops when an installed file is not the pinned one. NSH also refuses a library that replaces the app's own code or gives the linker instructions. These checks catch a changed file; they do not make its code safe.
+
+To build an nshm from source that you have reviewed, copy it into your repository and list it by `"path"`. To keep libraries out of a project, fail its CI when `nsh.lock` has a `"prebuilt"` key.

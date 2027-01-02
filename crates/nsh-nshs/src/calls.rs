@@ -362,6 +362,10 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
                     FunctionCall::Async(start) | FunctionCall::Start(start) => {
                         Called::Run(RustCall::Task(start(host)?))
                     }
+                    FunctionCall::Library(f) if f.is_async() => {
+                        Called::Run(RustCall::Task(f.task(host)?))
+                    }
+                    FunctionCall::Library(f) => Called::Value(f.value(host)?),
                 })
             })
         },

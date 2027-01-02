@@ -497,6 +497,9 @@ fn describe_with(
                 value["crate"] = json!({ "name": krate.name, "version": krate.version });
             }
         }
+        // What keeps the set out of a prebuilt library: `nsh package` in an
+        // nshm's directory refuses with it.
+        values[0]["source_only"] = json!(super::prebuilt::source_only(&set));
         // The set's submodules follow it, each saying the set that serves
         // it: a set of `sets` may be imported by a path under another's
         // specifier too, so the paths alone cannot tell.

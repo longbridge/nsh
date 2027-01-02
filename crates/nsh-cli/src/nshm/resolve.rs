@@ -34,6 +34,9 @@ use crate::rust_app::{NSH_REPOSITORY, Nsh, OWN_NSHM, VERSION};
 
 /// The version of `nsh.lock`'s format.
 const LOCK_VERSION: u64 = 2;
+/// The format of a lock that pins a prebuilt library ([`Locked::prebuilt`]):
+/// an nsh that knows no such libraries says to update it.
+const LOCK_VERSION_PREBUILT: u64 = 3;
 
 /// `nsh.lock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,9 +65,9 @@ impl Lock {
         let value: serde_json::Value =
             serde_json::from_str(&text).with_context(|| format!("{} is not JSON", super::LOCK))?;
         match value.get("version").and_then(|v| v.as_u64()) {
-            Some(LOCK_VERSION) => serde_json::from_value(value)
+            Some(LOCK_VERSION | LOCK_VERSION_PREBUILT) => serde_json::from_value(value)
                 .with_context(|| format!("{} is not valid", super::LOCK)),
-            Some(v) if v > LOCK_VERSION => bail!(
+            Some(v) if v > LOCK_VERSION_PREBUILT => bail!(
                 "{} is of a newer nsh (format {v}): update nsh (`nsh upgrade`)",
                 super::LOCK
             ),
@@ -81,8 +84,13 @@ impl Lock {
     pub(crate) fn of(resolved: &[Resolved]) -> Self {
         let mut packages: Vec<Locked> = resolved.iter().map(|r| r.locked.clone()).collect();
         packages.sort_by(|a, b| a.name.cmp(&b.name));
+        let prebuilt = packages.iter().any(|p| !p.prebuilt.is_empty());
         Lock {
-            version: LOCK_VERSION,
+            version: if prebuilt {
+                LOCK_VERSION_PREBUILT
+            } else {
+                LOCK_VERSION
+            },
             packages,
         }
     }
@@ -119,6 +127,12 @@ pub(crate) struct Locked {
     pub exports: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// The files of its prebuilt libraries, for every target it has one for:
+    /// `sha256-<hex>` by the path in `prebuilt/` ([`crate::prebuilt`]).
+    /// Taken from what the resolution fetched, never from the installed
+    /// directory, which a build checks against them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prebuilt: BTreeMap<String, String>,
     /// The packages it depends on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<String>,
@@ -360,7 +374,9 @@ impl Search<'_> {
                     }
                     _ => self.fetch.install(name, &origin, &candidate)?,
                 };
-                let resolved = self.installed(name, &origin, candidate, rel)?;
+                let prebuilt = locked.prebuilt.clone();
+                let mut resolved = self.installed(name, &origin, candidate, rel)?;
+                resolved.locked.prebuilt = prebuilt;
                 if self.choose(name, reqs, resolved, chosen)? {
                     return Ok(true);
                 }
@@ -371,7 +387,9 @@ impl Search<'_> {
                 continue;
             }
             let rel = self.fetch.install(name, &origin, &candidate)?;
-            let resolved = self.installed(name, &origin, candidate, rel)?;
+            let prebuilt = self.fetch.prebuilt(name, &origin, &candidate, &rel)?;
+            let mut resolved = self.installed(name, &origin, candidate, rel)?;
+            resolved.locked.prebuilt = prebuilt;
             if self.choose(name, reqs, resolved, chosen)? {
                 return Ok(true);
             }
@@ -713,6 +731,7 @@ fn finish(
             module: manifest.module.clone(),
             exports: manifest.exports.clone(),
             platform: manifest.platform.clone(),
+            prebuilt: BTreeMap::new(),
             dependencies,
         },
         origin: origin.clone(),
@@ -872,8 +891,33 @@ mod tests {
             module: None,
             exports: BTreeMap::new(),
             platform: None,
+            prebuilt: BTreeMap::new(),
             dependencies: deps.iter().map(|d| (*d).to_owned()).collect(),
         }
+    }
+
+    /// An nsh from before prebuilt libraries says to update it; a lock
+    /// without one stays as every nsh reads it.
+    #[test]
+    fn a_lock_with_a_prebuilt_library_has_a_format_of_its_own() {
+        let dir = crate::temp::dir("lock-format").unwrap();
+        let mut package = locked("acme", "1.0.0", &[]);
+        let mut lock = Lock {
+            version: LOCK_VERSION,
+            packages: vec![package.clone()],
+        };
+        lock.write(&dir).unwrap();
+        assert_eq!(Lock::read(&dir).unwrap(), lock);
+        assert!(!serde_json::to_string(&lock).unwrap().contains("prebuilt"));
+        let hash = ("macos/library.o".to_owned(), "sha256-0".to_owned());
+        package.prebuilt = BTreeMap::from([hash]);
+        lock = Lock {
+            version: LOCK_VERSION_PREBUILT,
+            packages: vec![package],
+        };
+        lock.write(&dir).unwrap();
+        assert_eq!(Lock::read(&dir).unwrap(), lock);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// What a full lock has and is not installed is downloaded ahead; a
