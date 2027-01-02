@@ -596,6 +596,45 @@ fn a_tables_columns_line_up_across_rows() {
     }
 }
 
+/// A fill that the app gives `tableRow` is the row's own, so variants know
+/// the row: `even:` colors every other one, also past the blocks of 32 rows
+/// that a table being written has.
+#[test]
+fn a_tables_rows_take_the_apps_fill() {
+    static LONG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let rows = (1..=40).map(|n| format!("\n| Row {n} | {n} |"));
+        format!("| Name | Size |\n|---|---:|{}", rows.collect::<String>())
+    });
+    for streaming in [false, true] {
+        let root = nsh_testing::windowed_root_with::<RowsTable>(move || RowsProps {
+            source: LONG.as_str().into(),
+            streaming,
+            row: Some("even:bg-[#ff0000]".into()),
+        });
+        let mut config = EngineConfig::new(root);
+        config.environment.os = Os::MacOs;
+        let mut app = Headless::start(config).unwrap();
+        let fills = Arc::new(Mutex::new(rustc_hash::FxHashMap::default()));
+        let into = fills.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::ViewStyle { id, style } = item {
+                    into.lock().unwrap().insert(*id, style.background_color);
+                }
+            }
+        });
+        app.wait_for("Row 40").unwrap();
+        let screen = app.screen();
+        let fills = fills.lock().unwrap();
+        for r in 1..=40 {
+            let row = screen.id(&format!("role:row >> nth={r}")).unwrap();
+            let red = fills.get(&row) == Some(&Color(0xff00_00ff));
+            assert_eq!(red, r % 2 == 1, "row {r}, streaming: {streaming}");
+        }
+        assert_eq!(fills.values().filter(|c| c.0 == 0xff00_00ff).count(), 20);
+    }
+}
+
 #[component]
 fn GrowingTable() -> impl IntoElement {
     use nsh_base::text_view::MarkdownOptions;

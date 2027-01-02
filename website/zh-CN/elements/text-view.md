@@ -236,7 +236,7 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 | `table` | `Table` | 表格：`renderTableActions` 的内容，然后是单元格的滚动视图。 |
 | `tableScroll` | `TableScroll` | 表格单元格的横向滚动视图：空间足够时各列适应内容宽度，较窄时换行收缩到每列的下限，再窄则横向滚动。 |
 | `tableGrid` | `TableGrid` | 表格单元格所在的网格，位于 `tableScroll` 内。它绘制表格的上边线和左边线，每个单元格绘制自己的右边线和下边线；应用自己的外框（四边、圆角）设在这里。每一行都是这个视图里的一个独立网格，`gap` 等网格设置不作用于单元格；线条请通过 `tableCell` 设置。 |
-| `tableRow` | `TableRow` | 表格的每一行：位于单元格后面的视图，用于背景和边框（文本样式设在 `tableCell` 上）。 |
+| `tableRow` | `TableRow` | 表格的每一行，用于背景和边框（文本样式设在 `tableCell` 上）。只有 `bg-…` 类时，变体读取的是行本身：`even:bg-muted` 让表格隔行着色，`hover:bg-muted` 给指针所在的行着色。其他样式由单元格后面的视图绘制，变体读取的是那个视图。 |
 | `tableHead` | `TableHead` | 表头行，在 `tableRow` 之后。 |
 | `tableCell` | `TableCell` | 每个单元格。 |
 | `tableHeaderCell` | `TableHeaderCell` | 表头行的单元格（字号较小，颜色淡），在 `tableCell` 之后。 |

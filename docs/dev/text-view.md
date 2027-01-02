@@ -87,9 +87,11 @@ colored with the theme's tokens; the app restyles each part over it.
   `display: contents` and text has no min-content (longest word) measure, so the floor is computed in the component
   (`column_floor`): about half the column's widest line, estimated from the cells' text (wide characters an em, the
   rest about half), clamped to 10–30 rem, or the whole line plus 2 rem for padding when that is narrower. What an app
-  gives `tableRow` / `tableHead` goes on a view behind the row's cells (`row_start`, `col_span_full`, before them in the
-  grid; only a row with such styles has it), so they draw backgrounds and borders and their padding moves no cell; their
-  text styles do not reach the cells, which are siblings (`tableCell` / `tableHeaderCell` take them).
+  gives `tableRow` / `tableHead` goes on the row when it is fills only (`Cx::only_fills`: `bg-…` classes, a
+  `background_color`), so `even:` stripes the rows and `hover:` colors one. Anything else goes, whole, on a view behind
+  the row's cells (`row_start`, `col_span_full`, before them in the grid; only such a row has it): it draws backgrounds
+  and borders, its padding moves no cell, and its text styles do not reach the cells, which are siblings (`tableCell` /
+  `tableHeaderCell` take them).
 - **The caret slot** (`streamingCaret`, `streaming_caret`, `Option<Slot>`) is placed inline at the end of the last text of the last block
   (descending into quotes, lists and custom nodes' content; after the code of a code block; a table's last cell), else
   on a line of its own after the last block (a rule, a render function's content, an image-only list item or table

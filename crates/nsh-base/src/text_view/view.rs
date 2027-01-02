@@ -1450,6 +1450,26 @@ impl Cx {
         })
     }
 
+    /// Whether what the app gives `parts` is fills and nothing else.
+    fn only_fills(&self, parts: &[Part]) -> bool {
+        use nsh_core::{StyleDecl, StyleKey};
+        parts.iter().all(|p| {
+            let classes = self.classes.get(*p).map_or("", SharedString::as_ref);
+            let mut classes = classes.split_whitespace();
+            let style = self.styles.get(*p);
+            !self.typed.has(*p)
+                && classes.all(|class| {
+                    let (variants, utility) = class.rsplit_once(':').unwrap_or(("", class));
+                    // A variant may name what is in the view.
+                    utility.starts_with("bg-") && !variants.contains(['*', '['])
+                })
+                && style.is_none_or(|style| {
+                    let fill = |d: &_| matches!(d, StyleDecl::Set(StyleKey::BackgroundColor, _));
+                    !style.is_typed() && style.decls().iter().all(fill)
+                })
+        })
+    }
+
     /// `el` with the classes and styles of `parts`, in order.
     fn parts<E: Element>(&self, mut el: E, parts: &[Part]) -> E {
         if !self.typed.is_empty() {
@@ -1491,9 +1511,9 @@ impl Cx {
 
     /// A text of the block's inline content, selectable when asked.
     fn paragraph(&self, content: &[Inline], key: &str, tail: bool) -> Text {
-        let mut el = text("")
-            .when(self.selectable, |t| t.select_text())
-            .children(self.inlines(content, key));
+        let mut el = self
+            .span(content, key)
+            .when(self.selectable, |t| t.select_text());
         let mut held = Vec::new();
         Self::match_indices(content, &mut held);
         if !held.is_empty() {
@@ -2223,9 +2243,7 @@ impl Cx {
                     } else {
                         String::new()
                     };
-                    text("")
-                        .when(!marker.is_empty(), |t| t.child(text(marker)))
-                        .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
+                    cx.span_after(marker, content, &format!("{key}.{}.0", from + i))
                         .when(cx.selectable, |t| t.select_text())
                 });
                 vec![
@@ -2728,6 +2746,7 @@ impl Cx {
             .chain(&table.rows)
             .flatten()
             .any(|cell| cell.span() > 1);
+        let style = Self::row_style(tracks);
         let mut grid = Vec::with_capacity(last_row + 1);
         // Row 0 is the header's, when there is one.
         let headless = usize::from(table.head.is_empty());
@@ -2743,7 +2762,7 @@ impl Cx {
                     .when(spans, |v| self.table_role(v, AccessibilityRole::Cell))
                     .child(content)
             });
-            grid.push(self.grid_row(r, tracks.clone()).children(cells));
+            grid.push(self.grid_row(r, style.clone()).children(cells));
         }
         let minimum = Length::from(rems(floors.iter().sum()));
         let grid = self.grid_frame(minimum).children(grid);
@@ -2777,7 +2796,9 @@ impl Cx {
         let widths = computed(move || {
             projection.with(|rows| rows.last().map(|r| r.widths.clone()).unwrap_or_default())
         });
-        let tracks = computed(move || floors.with(|f| widths.with(|w| grid_tracks(f, w))));
+        let style = Self::row_style(computed(move || {
+            floors.with(|f| widths.with(|w| grid_tracks(f, w)))
+        }));
         // Rows in fixed blocks: a change in the row being written lays out
         // its block only, and the settled blocks answer from the layout
         // cache.
@@ -2804,6 +2825,7 @@ impl Cx {
                 let cx = cx.clone();
                 let key = key.clone();
                 let align = align.clone();
+                let style = style.clone();
                 let rows = each(
                     move || chunk.with(|c| c.rows.clone()),
                     |r| r.index,
@@ -2832,7 +2854,7 @@ impl Cx {
                                 })
                             }))
                         });
-                        cx.grid_row(r, tracks).children(cells)
+                        cx.grid_row(r, style.clone()).children(cells)
                     },
                 );
                 view().flex_col().child(rows)
@@ -2960,27 +2982,44 @@ impl Cx {
         el.when(self.rows.os != Os::Ios, |el| el.role(role))
     }
 
-    /// Row `r` of a table, a grid of its own on the table's `tracks`, so
-    /// that screen readers know it as a row. Every row is as wide as the
-    /// table and the tracks' widths do not depend on the cells, so the
-    /// columns line up across rows, also past a cell that spans some.
-    fn grid_row(&self, r: usize, tracks: impl IntoReactive<SharedString>) -> View {
-        let parts = Self::row_parts(r);
-        let row = self
-            .table_role(view(), AccessibilityRole::Row)
+    /// The style of the rows of a table, each a grid of its own on the
+    /// table's `tracks`. Every row is as wide as the table and the tracks'
+    /// widths do not depend on the cells, so the columns line up across
+    /// rows, also past a cell that spans some.
+    fn row_style(tracks: impl IntoReactive<SharedString>) -> StyleRefinement {
+        StyleRefinement::default()
             .grid()
             .grid_template_columns(tracks)
             // As high as `auto`, which lays every cell out a second time
             // for its max-content height: at a given width the same.
-            .grid_template_rows("min-content");
+            .grid_template_rows("min-content")
+    }
+
+    /// Whether row `r` of a table has a view behind its cells for what the
+    /// app gives it (padding, lines, a text color), to keep it off them: a
+    /// fill is the row's own.
+    fn row_has_back(&self, r: usize) -> bool {
+        let parts = Self::row_parts(r);
+        self.has_styles(parts) && !self.only_fills(parts)
+    }
+
+    /// Row `r` of a table with the [`Self::row_style`] of its rows, a view so
+    /// that screen readers know it as a row.
+    fn grid_row(&self, r: usize, style: StyleRefinement) -> View {
+        let parts = Self::row_parts(r);
+        let mut row = self.table_role(view(), AccessibilityRole::Row);
+        *row.style() = style;
+        // For its cells to take.
+        let row = row.when(r == 0, |v| {
+            v.text_size(px(CODE_SIZE))
+                .text_color(move || theme().muted_foreground)
+        });
         let muted = |v: View| v.when(r == 0, |v| v.bg(move || theme().muted));
-        if !self.has_styles(parts) {
-            return muted(row);
+        if !self.row_has_back(r) {
+            return self.parts(muted(row), parts);
         }
-        // What the app gives a row (padding, lines, a text color) stays off
-        // its cells: it goes on a view behind them, in every column.
-        let behind = view().row_start(1).col_span_full();
-        row.child(self.parts(muted(behind), parts))
+        let back = view().row_start(1).col_span_full();
+        row.child(self.parts(muted(back), parts))
     }
 
     fn grid_content(
@@ -3008,8 +3047,19 @@ impl Cx {
     }
 
     fn grid_cell(&self, r: usize, c: usize, span: usize) -> View {
-        let head = r == 0;
-        let (role, cell_parts): (_, &[Part]) = if head {
+        nsh_core::pooled_thread_local! {
+            /// What all cells share: each would keep a copy of its own as
+            /// long as it is shown. A cell draws its right and bottom lines,
+            /// the view around the rows the top and left ones: no line is
+            /// drawn twice.
+            static STYLE: StyleRefinement = StyleRefinement::default()
+                .py(px(8.0))
+                .px(px(12.0))
+                .border_r_1()
+                .border_b_1()
+                .border_color(move || theme().border);
+        }
+        let (role, cell_parts): (_, &[Part]) = if r == 0 {
             (
                 AccessibilityRole::ColumnHeader,
                 &[Part::TableCell, Part::TableHeaderCell],
@@ -3020,27 +3070,15 @@ impl Cx {
         // A cell takes its row's next place by itself. One that spans
         // columns is placed, as are those of a row with a view behind them,
         // which has all the places.
-        let placed = span > 1 || self.has_styles(Self::row_parts(r));
-        // On the cell, so its classes can set another weight. Each
-        // cell draws its right and bottom lines, the grid the top
-        // and left ones: no line is drawn twice.
-        let cell = self
-            .table_role(view(), role)
-            .when(placed, |v| {
-                // Start and end lines: a span would replace the start.
-                v.row_start(1)
-                    .col_start(i16::try_from(c + 1).unwrap_or(i16::MAX))
-                    .col_end(i16::try_from(c + 1 + span).unwrap_or(i16::MAX))
-            })
-            .py(px(8.0))
-            .px(px(12.0))
-            .border_r_1()
-            .border_b_1()
-            .border_color(move || theme().border)
-            .when(head, |v| {
-                v.text_size(px(CODE_SIZE))
-                    .text_color(move || theme().muted_foreground)
-            });
+        let placed = span > 1 || self.row_has_back(r);
+        let mut cell = self.table_role(view(), role);
+        *cell.style() = STYLE.with(Clone::clone);
+        let cell = cell.when(placed, |v| {
+            // Start and end lines: a span would replace the start.
+            v.row_start(1)
+                .col_start(i16::try_from(c + 1).unwrap_or(i16::MAX))
+                .col_end(i16::try_from(c + 1 + span).unwrap_or(i16::MAX))
+        });
         self.parts(cell, cell_parts)
     }
 
@@ -3157,17 +3195,23 @@ impl Cx {
             .into_element()
     }
 
-    /// The spans of `content`.
-    fn inlines(&self, content: &[Inline], key: &str) -> Vec<AnyElement> {
-        content
-            .iter()
-            .enumerate()
-            .map(|(i, inline)| self.inline(inline, &format!("{key}.{i}")))
-            .collect()
+    /// A text of `content`.
+    fn span(&self, content: &[Inline], key: &str) -> Text {
+        self.span_after(String::new(), content, key)
     }
 
-    fn span(&self, content: &[Inline], key: &str) -> Text {
-        text("").children(self.inlines(content, key))
+    /// A text of `content` after `lead`. Plain text at its start is the
+    /// text's own, not an element in it: most paragraphs are nothing else.
+    fn span_after(&self, mut lead: String, content: &[Inline], key: &str) -> Text {
+        let rest = match content {
+            [Inline::Text { text }, ..] => {
+                lead.push_str(text);
+                1
+            }
+            _ => 0,
+        };
+        let inlines = content.iter().enumerate().skip(rest);
+        text(lead).children(inlines.map(|(i, inline)| self.inline(inline, &format!("{key}.{i}"))))
     }
 
     fn footnote_matches(&self) -> Matches {
