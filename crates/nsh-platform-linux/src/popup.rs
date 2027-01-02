@@ -28,12 +28,11 @@
 //! ([`root_point`]). The popover does not take the keyboard (it is not
 //! `autohide`), so the window keeps it.
 //!
-//! A popup shows only while its window does, from the frame after the
-//! window mapped ([`watch`]). GTK maps a popover by waiting for the
-//! compositor to place it, in a loop that serves nothing else, and a
-//! compositor may leave a popup of a window it does not show without an
-//! answer: sway does before the window's first frame and while the window is
-//! in the scratchpad. A mapped window opens its popups at once, and
+//! A popup shows only while its window does ([`watch`]). GTK waits for
+//! the compositor to place a popover in a loop that serves nothing else.
+//! On Wayland that answer may never come if the compositor has yet to
+//! take the window's first frame (Hyprland, sway) or the window is in
+//! sway's scratchpad. A window already showing opens popups at once, and
 //! [`crate::popup_present`] ends the loop where no answer comes: the popup
 //! is then taken back, until the compositor took a frame of the window
 //! ([`wait`]), which it does once the window shows. The overlay stays open
@@ -229,10 +228,9 @@ pub(crate) fn watch(surface: &Rc<Surface>, root: &NshView) {
     });
 }
 
-/// Shows the popups of `root`, and the menus opened meanwhile, once its
-/// window shows: with the first frame after it mapped just now, or, after a
-/// popup of it was `refused`, once the compositor took one. GDK draws a
-/// window again only then, so with the second frame.
+/// Shows the popups of `root` and the menus opened meanwhile once its
+/// window shows. On Wayland we wait for the compositor to take the first
+/// frame after mapping. After a refusal we need a fresh frame too.
 fn wait(surface: &Rc<Surface>, root: &NshView, refused: bool) {
     let Some(clock) = root.frame_clock() else {
         return;
@@ -241,6 +239,7 @@ fn wait(surface: &Rc<Surface>, root: &NshView, refused: bool) {
     // Mapped during a frame (a batch taken before the paint), that one
     // still ends, with nothing drawn for the window as mapped now.
     let mapped_in = clock.frame_counter();
+    let wait_for_compositor = Cell::new(root.display().backend().is_wayland());
     let refused = refused.then(|| {
         let refused = Rc::new(Refused {
             root: root.downgrade(),
@@ -274,6 +273,14 @@ fn wait(surface: &Rc<Surface>, root: &NshView, refused: bool) {
                 .is_some_and(|s| s.is_mapped());
             if clock.frame_counter() == mapped_in || !configured {
                 root.queue_draw();
+                return;
+            }
+            // The first after-paint can run while the GPU is still drawing.
+            // Hyprland can leave a popup requested then without a configure,
+            // blocking GTK. GDK resumes the clock on the Wayland frame
+            // callback. Ask for that next turn without redrawing the window.
+            if wait_for_compositor.take() {
+                clock.request_phase(gdk::FrameClockPhase::AFTER_PAINT);
                 return;
             }
         }
@@ -2165,6 +2172,50 @@ mod tests {
             menu.clone()
         });
         eprintln!("[step] menu closed {} times", closed.get());
+    }
+
+    /// GTK can finish painting before the compositor takes the window's
+    /// buffer. Ask for the popup only after the window's Wayland frame
+    /// callback, both on first show and when bringing the window back.
+    #[test]
+    #[ignore = "requires sway"]
+    fn a_popup_opened_with_its_window_waits_for_the_compositor() {
+        const NAME: &str = "popup::tests::a_popup_opened_with_its_window_waits_for_the_compositor";
+        if let Some(log) = gtk_test::in_sway(NAME) {
+            for step in ["show", "remap"] {
+                let requests = log
+                    .split_once(&format!("[{step}]\n"))
+                    .and_then(|(_, rest)| rest.split_once("[mapped]\n"))
+                    .unwrap_or_else(|| panic!("no {step}:\n{log}"))
+                    .0;
+                let before_popup = requests
+                    .split_once(".get_popup(")
+                    .unwrap_or_else(|| panic!("no popup on {step}:\n{requests}"))
+                    .0;
+                // Match the callback's id: a wl_display.sync also gets a done.
+                let (callback, rest) = before_popup
+                    .split_once(".frame(new id ")
+                    .and_then(|(_, rest)| rest.split_once(')'))
+                    .unwrap_or_else(|| panic!("no frame on {step}:\n{requests}"));
+                assert!(
+                    rest.contains(&format!("{callback}.done(")),
+                    "popup before the window's frame callback on {step}:\n{requests}"
+                );
+            }
+            return;
+        }
+        gtk::init().expect("a Wayland display");
+        eprintln!("[show]");
+        let (_surface, window, popover) = with_popup();
+        assert!(wait_until(|| popover.is_mapped()));
+        eprintln!("[mapped]");
+        window.set_visible(false);
+        assert!(!popover.get_visible());
+        eprintln!("[remap]");
+        window.set_visible(true);
+        assert!(wait_until(|| popover.is_mapped()));
+        eprintln!("[mapped]");
+        window.destroy();
     }
 
     #[test]
