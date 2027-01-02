@@ -3705,7 +3705,15 @@ fn append_still(snapshot: &gtk::Snapshot, state: &ViewState, node: &gsk::RenderN
     if state.clips() && state.style.continuous_corners {
         snapshot.append_node(room_around(&node.bounds(), HINTED_INK));
     }
-    snapshot.append_node(node);
+    // A snapshot takes a container apart, and every level around it makes another: a
+    // text of many nodes was copied several times on every draw. In a transform that
+    // changes nothing it goes in as one.
+    let container = node.downcast_ref::<gsk::ContainerNode>();
+    if container.is_some_and(|all| all.n_children() > 3) {
+        snapshot.append_node(gsk::TransformNode::new(node, None));
+    } else {
+        snapshot.append_node(node);
+    }
 }
 
 /// The render node of a laid out text: glyph runs split where the color
@@ -6123,6 +6131,36 @@ mod tests {
                 at(0.0, 100.0 + y as f32);
             }
             assert_ne!(at(0.4, 3.2).as_ptr(), room.as_ptr());
+        });
+    }
+
+    /// A text of many nodes goes into a snapshot as the one that is kept.
+    #[test]
+    fn a_text_of_many_nodes_is_not_copied() {
+        use gtk::prelude::*;
+        crate::gtk_test::run(|| {
+            let engine = PangoTextEngine::new("Noto Sans CJK SC".into());
+            let bold = ResolvedTextStyle {
+                font_weight: 700,
+                ..ResolvedTextStyle::default()
+            };
+            let t = text(&[("签盒", bold), ("签盒", ResolvedTextStyle::default())].repeat(2));
+            let prepared = engine.prepare(&t);
+            let measured = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, measured);
+            let view = NshView::new(1, nsh_core::ViewKind::Text);
+            let content = Bounds::new(Default::default(), measured);
+            set(&view, &Arc::new(t), &layout, content);
+            let drawn = || {
+                let snapshot = gtk::Snapshot::new();
+                draw(&snapshot, &view.state(), None);
+                let node = snapshot.to_node().expect("a node");
+                let node = node.downcast::<gsk::TransformNode>().expect("one node");
+                node.child()
+            };
+            let all = drawn().downcast::<gsk::ContainerNode>().expect("the runs");
+            assert_eq!(all.n_children(), 4);
+            assert_eq!(drawn().as_ptr(), all.upcast().as_ptr());
         });
     }
 
