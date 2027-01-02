@@ -301,6 +301,10 @@ impl Ed {
             untracked(|| super::languages::resolve(name.as_deref().unwrap_or("")));
         let options = options_of(&props, language);
         let mut state = State::new(&text, language, options, font, measure);
+        // Neither Pango nor the engine GPUI draws with there has the space.
+        if os() == Os::Linux {
+            state.display.draws_no_spaces();
+        }
         state.font_scaling = untracked(font_scaling);
         state.set_measure_font(Rc::new(|font: &Font| measurer(font)));
         state.set_language(language, syntax);

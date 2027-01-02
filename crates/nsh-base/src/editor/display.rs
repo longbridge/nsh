@@ -272,6 +272,7 @@ impl DisplayMap {
     pub(crate) fn new(measure: Rc<dyn Fn(&str) -> Points>, tab_size: u32) -> DisplayMap {
         DisplayMap {
             fonts: Fonts {
+                may_space: true,
                 base: Metrics::new(measure, tab_size),
                 faces: Vec::new(),
                 runs: Vec::new(),
@@ -315,6 +316,12 @@ impl DisplayMap {
     /// Whether presses land on whole Cells (a terminal's text).
     pub(crate) fn cells(&self) -> bool {
         self.cells
+    }
+
+    /// The platform never draws Chinese or Japanese apart from other text
+    /// ([`Fonts::spacing`]). Takes effect with the next [`Self::rebuild`].
+    pub(crate) fn draws_no_spaces(&mut self) {
+        self.fonts.may_space = false;
     }
 
     /// A new font: the widths measured are dropped. Takes effect with the
@@ -2379,19 +2386,26 @@ fn wrap_line(
     stop: &mut dyn FnMut(usize) -> bool,
     out: &mut Laid,
 ) {
+    let none = Spacing::None;
     if text.is_ascii() {
-        wrap::<true>(fonts, width, line, start, text, from, stop, out);
-    } else {
-        wrap::<false>(fonts, width, line, start, text, from, stop, out);
+        return wrap::<true, false>(fonts, none, width, line, start, text, from, stop, out);
+    }
+    match fonts.spacing(text) {
+        Spacing::None => {
+            wrap::<false, false>(fonts, none, width, line, start, text, from, stop, out)
+        }
+        spacing => wrap::<false, true>(fonts, spacing, width, line, start, text, from, stop, out),
     }
 }
 
-/// [`wrap_line`] for an ASCII line (`ASCII`) or another: a copy each, so
-/// the loop over an ASCII line's graphemes carries nothing of the search
-/// other lines need.
+/// [`wrap_line`] for an ASCII line (`ASCII`), one with the space between
+/// Chinese and other text (`SPACED`, [`Fonts::spacing`]) or another: a copy
+/// each, so the loop over a line's graphemes carries nothing of the search
+/// and the spaces that only others need.
 #[allow(clippy::too_many_arguments)]
-fn wrap<const ASCII: bool>(
+fn wrap<const ASCII: bool, const SPACED: bool>(
     fonts: &Fonts,
+    spacing: Spacing,
     width: Points,
     line: usize,
     start: usize,
@@ -2430,19 +2444,19 @@ fn wrap<const ASCII: bool>(
     let mut break_at: Option<(usize, f32)> = None;
     let mut at_offset = from;
     let mut at_start_x = 0.0;
-    let spacing = match ascii {
-        true => Spacing::None,
-        false => fonts.spacing(text),
+    let spacing = match SPACED {
+        true => spacing,
+        false => Spacing::None,
     };
     let mut before = Side::None;
     let mut row = RowSides::default();
     // The part of x that is space between Chinese and other text: a tab is
     // as wide as without it ([`DisplayMap::row_text`]).
     let mut spaces = 0.0;
-    // An ASCII line has none, and does not add up zeros for each character.
-    let spaced_advance = |space: f32, advance: f32| match ascii {
-        true => advance,
-        false => space + advance,
+    // A line without any does not add up zeros for each character.
+    let spaced_advance = |space: f32, advance: f32| match SPACED {
+        true => space + advance,
+        false => advance,
     };
     for (at, unit, label) in Units::new(&text[from..], ascii, start + from, &fonts.replaced, true) {
         let at = from + at;
@@ -2460,7 +2474,7 @@ fn wrap<const ASCII: bool>(
                 row = RowSides::default();
                 label.width
             }
-            None if ascii => faced.advance(start + at, unit, x),
+            None if !SPACED => faced.advance(start + at, unit, x),
             None => {
                 let metrics = faced.at(start + at);
                 match spacing {
@@ -3206,6 +3220,10 @@ impl Metrics {
 /// The fonts the text is measured in: the editor's, and those the app's
 /// decorations set on stretches of it.
 struct Fonts {
+    /// Whether the platform may draw Chinese or Japanese apart from other
+    /// text. Where it never does it is not asked, nor is a line looked
+    /// through.
+    may_space: bool,
     /// The editor's font.
     base: Metrics,
     /// The decorations' fonts ([`FontRun::face`]).
@@ -3273,6 +3291,9 @@ impl Fonts {
     /// it ([`may_be_spaced`]) pays for none, and the platform is asked at the
     /// first line with one.
     fn spacing(&self, text: &str) -> Spacing {
+        if !self.may_space {
+            return Spacing::None;
+        }
         let drawn = |metrics: &Metrics| metrics.spaces.get() != Some(&Spacing::None);
         let faces = || self.faces.iter().any(|face| drawn(&face.metrics));
         if !drawn(&self.base) && !faces() || !may_be_spaced(text) {
@@ -3979,6 +4000,19 @@ mod tests {
             assert!(map.rows.len() > 3, "{text:?}");
             assert_eq!(chinese.get(), 0, "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_platform_that_never_draws_the_space_is_not_asked() {
+        // 60 points, and 75 with the space these widths have, which would
+        // show if it were looked for.
+        let buffer = Buffer::new("中a文b");
+        assert_eq!(ranges(&spaced_map(&buffer, 61.0)).len(), 2);
+        let mut map = DisplayMap::new(spaced(&Rc::default()), 4);
+        map.draws_no_spaces();
+        map.set_wrap_width(Some(px(61.0)));
+        map.rebuild(&buffer);
+        assert_eq!(ranges(&map), vec![0..8]);
     }
 
     #[test]
