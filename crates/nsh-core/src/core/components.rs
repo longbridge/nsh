@@ -1743,8 +1743,9 @@ pub(super) struct Components {
     /// must not take it away (as `Fill::placement_version` for fills).
     pub(super) slot_placements: FxHashMap<NodeId, u32>,
     pub(super) slot_placement_generation: u32,
-    /// Whether a slot was ever placed with a key, as a row of an `each` that
-    /// is the slot itself ([`Core::empty_left_slots`]).
+    /// Whether the region being reconciled placed a slot with a key, as a row
+    /// of an `each` that is the slot itself, now or before
+    /// (`RegionState::slot_rows`).
     pub(super) slot_rows: bool,
     /// An anchor asked for was a slot that left ([`Core::after_left`]): who
     /// has it keeps what it is now.

@@ -143,6 +143,9 @@ pub(super) struct RegionState {
     /// The branch of a `when` or a `catch_error` its elements are of, as
     /// applied.
     branch: Option<bool>,
+    /// Whether one of its elements may be, or was, a slot itself with a key:
+    /// a row of an `each` ([`Core::empty_left_slots`]).
+    slot_rows: bool,
 }
 
 impl RegionState {
@@ -520,6 +523,7 @@ impl<M: TextEngine> Core<M> {
                     .filter(|&(nested, _)| nested == parent)
                     .map(|(_, name)| name),
                 branch: None,
+                slot_rows: false,
             },
         );
         // Lazy only where culling makes the rows as they come near: a
@@ -1612,6 +1616,7 @@ impl<M: TextEngine> Core<M> {
             Run::Item(_) => (None, InItem::Same),
         };
         let in_item = std::mem::replace(&mut self.components.in_item, in_item);
+        let outer_slot_rows = std::mem::replace(&mut self.components.slot_rows, state.slot_rows);
         let (mut out, placeholder) = if stay == children.len() && stay == elements.len() {
             (children, None)
         } else {
@@ -1653,7 +1658,9 @@ impl<M: TextEngine> Core<M> {
         };
         self.components.in_item = in_item;
         // (What comes back to a row that stays is not in its place yet.)
-        let back = self.components.slot_rows && self.settle_slot_rows(&mut out, &mut inst);
+        let slot_rows = self.components.slot_rows;
+        self.components.slot_rows |= outer_slot_rows;
+        let back = slot_rows && self.settle_slot_rows(&mut out, &mut inst);
         #[cfg(test)]
         {
             self.components.cleanup_work.regions += 1;
@@ -1724,6 +1731,7 @@ impl<M: TextEngine> Core<M> {
                 placeholder_index: None,
                 fill: state.fill,
                 branch,
+                slot_rows,
             },
         );
         // Part of what fills a nested component's slot: it goes where the
@@ -1973,6 +1981,9 @@ impl<M: TextEngine> Core<M> {
 
             // General path: 0 elements, >1 elements, nested regions, nested
             // component parents, slot fills, or special nodes.
+            state.slot_rows |= out
+                .iter()
+                .any(|e| matches!(e.part, Part::Slot | Part::Filled(_)));
             let old_id = state.children[slot].id;
             let tail_anchor =
                 self.anchor_after(&state.children[slot + 1..], host, &inst, state.anchor);
