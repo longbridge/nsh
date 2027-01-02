@@ -59,6 +59,8 @@ mod file_panels;
 #[cfg(target_os = "macos")]
 mod fitting_input;
 #[cfg(target_os = "macos")]
+mod focus_in_place;
+#[cfg(target_os = "macos")]
 mod focus_selection;
 #[cfg(target_os = "macos")]
 mod fps_collapse;
@@ -132,6 +134,8 @@ mod menu_copy;
 mod menu_labels;
 #[cfg(target_os = "macos")]
 mod menu_lifetime;
+#[cfg(target_os = "macos")]
+mod menu_update;
 #[cfg(target_os = "macos")]
 mod modal_fade;
 #[cfg(target_os = "macos")]
@@ -445,6 +449,9 @@ fn main() {
             } else if std::env::var_os("NSH_MENU_LIFETIME_CHECK_ONLY").is_some() {
                 window_press::run();
                 menu_lifetime::run();
+            } else if std::env::var_os("NSH_MENU_UPDATE_CHECK_ONLY").is_some() {
+                window_press::run();
+                menu_update::run();
             } else if std::env::var_os("NSH_POPUP_MENU_DISPATCH_CHECK_ONLY").is_some() {
                 window_press::run();
                 popup_menu_dispatch::run();
@@ -517,6 +524,8 @@ fn main() {
                 removed_focus::run();
             } else if std::env::var_os("NSH_BLUR_FOCUS_CHECK_ONLY").is_some() {
                 blur_focus::run();
+            } else if std::env::var_os("NSH_FOCUS_IN_PLACE_CHECK_ONLY").is_some() {
+                focus_in_place::run();
             } else if std::env::var_os("NSH_INPUT_HIDDEN_CHECK_ONLY").is_some() {
                 input_hidden::run();
             } else if std::env::var_os("NSH_INPUT_LINE_HEIGHT_CHECK_ONLY").is_some() {
@@ -763,6 +772,7 @@ fn main() {
                 menu_labels::run();
                 menu_backspace::run();
                 menu_lifetime::run();
+                menu_update::run();
                 popup_menu_dispatch::run();
                 menu_copy::run();
                 editor_selection_copy::run();
@@ -817,6 +827,7 @@ fn main() {
                 scrollbar_selection::run();
                 removed_focus::run();
                 blur_focus::run();
+                focus_in_place::run();
                 focus_selection::run();
                 text_view_selection::run();
                 fps_collapse::run();

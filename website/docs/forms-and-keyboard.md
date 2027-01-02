@@ -199,7 +199,7 @@ input()
 An input is **uncontrolled** without a value: it keeps its own text, starting at its default value (`.default_value(..)`, TSX `defaultValue`), and you read it from the change or submit event when you need it. Use this for fields you only read on submit, such as a password.
 
 > [!NOTE]
-> A controlled input never loses keystrokes. Every native edit carries an edit count, and a `value` coming back from JS is applied only if it answers the latest edit. If JS is slow and the user has typed more in the meantime, the stale value is dropped instead of overwriting the newer text.
+> A controlled input never loses keystrokes. Every native edit carries an edit count, and a `value` coming back from JS is applied only if it answers the latest edit. If the user has typed more in the meantime, the value does not overwrite it: what was typed is kept on top of a text your app replaced, and `onChange` reports both together. So setting `value` to `""` is how a message box empties itself after a send: a key that lands first goes into the next message, and what was sent is not sent again.
 
 ### Hardware keys and the input
 
@@ -429,7 +429,9 @@ On macOS, the web and Android, `focus()` and `blur()` on the ref of a view that 
 
 On macOS and Windows, `focus()` on a [`WebView`](./web-view-and-video.md)'s ref gives its page the keyboard, and the user types on where the page's caret was (after an app's dialog over the page closes); `blur()` takes it back.
 
-`dismiss_keyboard()` in Rust and `Keyboard.dismiss()` from `nsh` in TSX unfocus whichever input has focus:
+On macOS, Windows and Linux a click moves the focus as the system's own windows do. A click on blank space, a text (one to select too) or a disabled control leaves the input editing. So does a click on a button on macOS, where controls take no focus from the mouse; on Windows and Linux the button takes the focus. A click on another input or on a `focusable` view moves the focus there, and a click beside the popover an input is in ends its editing. In a browser a click outside the input ends its editing, as on a web page.
+
+Do not rely on `onBlur` alone to save what was typed: keep the value from `onChange`. Where a click should end the editing, such as a list whose rows have keyboard shortcuts of their own, end it in the row's press. `dismiss_keyboard()` in Rust and `Keyboard.dismiss()` from `nsh` in TSX unfocus whichever input has focus:
 
 ```tsx tabs
 import { View, Keyboard } from "nsh";

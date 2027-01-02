@@ -440,7 +440,7 @@ const EXTENSIONS: &[Extension] = &[Extension {
 /// re-export, the declarations' type re-export.
 const HAND_WRITTEN: &[(&str, &str, &str)] = &[(
     "nsh/mobile",
-    "export { Icon, InputAccessoryView, isAvailable } from \"nsh:mobile\";",
+    "export { Icon, InputAccessoryView, isAvailable, setSupportedOrientations } from \"nsh:mobile\";",
     "export type { InputAccessoryViewProps } from \"nsh:mobile\";",
 )];
 
