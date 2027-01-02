@@ -440,7 +440,11 @@ a drag extends through `create_selection_between`. After a double or triple pres
 the pressed word or textblock. As in a long press's sweep, dragging back past it anchors at its end.
 Past the viewport's top or bottom the drag scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step;
 a drag from a press that selected a node keeps the node selected, and moves nothing, until the pointer gets past the
-node (`at_pressed_node`), so a click whose pointer wobbles is still a click. Paste: HTML through `transform_pasted_html` and the
+node (`at_pressed_node`), so a click whose pointer wobbles is still a click. A handle in a node view (JS's responder, or
+a view with a pan) has its drag to itself: the content, the responder of the components' side, ends the one its press
+began (`Rv::leave_press`, by `touches_taken_inside`), but goes on with a block the app carries (`dragBlock`), which it
+drops as the button goes up. Touches the platform takes away (the responder's termination: a scroll view in a node view
+scrolls with the finger) move nothing (`Rv::cancel_move`). Paste: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries
 `data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again,
 at most as deep as HTML is read),

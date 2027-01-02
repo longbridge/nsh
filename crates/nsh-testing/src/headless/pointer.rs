@@ -370,13 +370,12 @@ impl Headless {
             if !input::waits(&finger.candidates, finger.gate.as_ref(), tx, ty) {
                 finger.mode = Mode::Free;
             }
-            let started = if self.screen.js_block() {
-                None
-            } else if finger.gate.is_none() {
-                let candidates = self.yielding_scrolls(&finger.candidates, tx, ty);
+            let free = input::in_responder(&finger.candidates, |&view| self.screen.drag_free(view));
+            let started = if finger.gate.is_none() {
+                let candidates = self.yielding_scrolls(free, tx, ty);
                 input::startable(&candidates, None, tx, ty).cloned()
             } else {
-                input::startable(&finger.candidates, finger.gate.as_ref(), tx, ty).cloned()
+                input::startable(free, finger.gate.as_ref(), tx, ty).cloned()
             };
             match started {
                 Some((view, Candidate::Pan { .. })) => {
@@ -468,13 +467,16 @@ impl Headless {
     }
 
     /// What a JS responder granted since the last frame does to the drag:
-    /// it takes over from the press, and a blocking one ends the pan.
+    /// it takes over from the press, and a blocking one ends a pan around it.
     fn responder_granted(&mut self, finger: &mut Finger) {
-        for block in self.screen.take_js_grants() {
+        for blocking in self.screen.take_js_grants() {
             if finger.moved {
                 self.cancel_press(finger);
             }
-            if block && let Mode::Pan(view) = finger.mode {
+            if let Some(responder) = blocking
+                && let Mode::Pan(view) = finger.mode
+                && !self.screen.chain(view).contains(&responder)
+            {
                 self.pan_end(view, finger);
                 finger.mode = Mode::Free;
             }

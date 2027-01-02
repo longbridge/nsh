@@ -11,7 +11,10 @@ use nsh_base::rich_editor::{
     state::{EditorState, EditorStateConfig},
     view::{EditorSession, NodeView, NodeViewCx, NodeViews, rich_editor},
 };
-use nsh_core::{platform::Os, prelude::*};
+use nsh_core::{
+    EventKind, EventPayload, PointerType, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
+    platform::Os, prelude::*,
+};
 use nsh_engine::EngineConfig;
 use nsh_testing::{DragOptions, Headless};
 use serde_json::json;
@@ -33,6 +36,22 @@ impl NodeView for Chip {
                 true => "Chip selected",
                 false => "Chip idle",
             }))
+            .into_element()
+    }
+}
+
+/// Renders them as a handle that pans by itself, once the pointer is this far
+/// down.
+struct Handle(f32);
+
+impl NodeView for Handle {
+    fn create(&self, _cx: &NodeViewCx, _node: &Node) -> AnyElement {
+        view()
+            .test_id("handle")
+            .w(px(60.0))
+            .h(px(16.0))
+            .pan_activation(PanActivation::default().active_offset_y(px(self.0)))
+            .on_pan_end(|_: &PanEvent| {})
             .into_element()
     }
 }
@@ -79,18 +98,23 @@ fn Chips(props: ChipsProps) -> impl IntoElement {
 
 /// A paragraph `ab`, a chip (at 3) and `cd`.
 fn start() -> Headless {
+    start_with(Arc::new(Chip), 0)
+}
+
+/// The chip as `node_view` renders it, with `more` paragraphs below.
+fn start_with(node_view: Arc<dyn NodeView>, more: usize) -> Headless {
     let schema = schema();
+    let mut content = vec![json!({"type": "paragraph", "content": [
+        {"type": "text", "text": "ab"},
+        {"type": "tag"},
+        {"type": "text", "text": "cd"}
+    ]})];
+    content.resize(1 + more, json!({"type": "paragraph"}));
     let doc = schema
-        .node_from_json(
-            &json!({"type": "doc", "content": [{"type": "paragraph", "content": [
-                {"type": "text", "text": "ab"},
-                {"type": "tag"},
-                {"type": "text", "text": "cd"}
-            ]}]}),
-        )
+        .node_from_json(&json!({"type": "doc", "content": content}))
         .unwrap();
     let state = EditorState::create(EditorStateConfig::new(schema).doc(doc)).unwrap();
-    let session = EditorSession::new(state, NodeViews::new().with("tag", Arc::new(Chip)));
+    let session = EditorSession::new(state, NodeViews::new().with("tag", node_view));
     let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
         ..EngineConfig::new(nsh_testing::windowed_root_with::<Chips>(move || {
@@ -223,4 +247,69 @@ fn a_drag_of_a_selected_inline_view_moves_it() {
     app.wait(std::time::Duration::from_millis(600)).unwrap();
     drag_chip(&mut app, 150.0);
     see(&mut app, "abcd\u{fffc}");
+}
+
+/// The pan begins with the last move, the first one near the editor's lower
+/// edge: those before selected text from the node on.
+#[test]
+fn a_handle_that_pans_late_leaves_the_press() {
+    let mut app = start_with(Arc::new(Handle(375.0)), 60);
+    let top = |app: &mut Headless| {
+        let nodes = app.screen().layout_nodes();
+        let handle = nodes
+            .iter()
+            .find(|n| n.test_id.as_deref() == Some("handle"));
+        handle.expect("the handle shows").bounds.top()
+    };
+    let before = top(&mut app);
+    let by = Point::new(px(0.0), px(380.0));
+    app.drag_and_hold("id:handle", by, DragOptions::default())
+        .unwrap();
+    see(&mut app, "Sel node 3-4");
+    app.wait(std::time::Duration::from_millis(300)).unwrap();
+    assert_eq!(top(&mut app), before, "the editor scrolls");
+    app.drop_held().unwrap();
+    see(&mut app, "Sel node 3-4");
+}
+
+/// The system cancels the touches, also as a scroll view in a node view
+/// scrolls with the finger.
+#[test]
+fn a_cancelled_drag_moves_nothing() {
+    let mut app = start();
+    let at = on_chip(&mut app);
+    app.press_at("text:/^ab/", at).unwrap();
+    see(&mut app, "Sel node 3-4");
+    app.wait(std::time::Duration::from_millis(600)).unwrap();
+    let by = Point::new(px(150.0), px(0.0));
+    app.drag_and_hold("id:chip", by, DragOptions::default())
+        .unwrap();
+    let cancelled = TouchEvent {
+        phase: TouchPhase::Cancel,
+        timestamp: 1000.0,
+        points: vec![TouchPoint {
+            id: 1,
+            target: ROOT_ID,
+            path: Vec::new(),
+            page: by,
+            location: by,
+            changed: true,
+            pointer_type: PointerType::Mouse,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            coalesced: Vec::new(),
+            eraser: false,
+            barrel: false,
+        }],
+        modifiers: Default::default(),
+        activated: None,
+    };
+    let touch = EventPayload::Touch(Box::new(cancelled));
+    app.engine()
+        .control()
+        .dispatch_event(ROOT_ID, EventKind::Touch, touch);
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    see(&mut app, "ab\u{fffc}cd");
+    see(&mut app, "Sel node 3-4");
 }

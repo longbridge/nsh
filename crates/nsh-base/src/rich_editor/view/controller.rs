@@ -18,7 +18,7 @@ use std::{
 
 use nsh_core::{
     EventPayload, PayloadValue,
-    element::KeyBindingHandle,
+    element::{KeyBindingHandle, touches_taken_inside},
     keymap::{Modifiers, When},
     platform::Os,
     prelude::*,
@@ -222,6 +222,8 @@ struct Drag {
     /// The node the press selected, by its position: it stays selected
     /// until the pointer gets past it ([`at_pressed_node`]).
     node: Option<usize>,
+    /// The position the press was at.
+    pressed: usize,
     /// Pressed with Mod: a selection the drag makes across blocks covers
     /// them whole on release (Tiptap's NodeRange).
     blocks: bool,
@@ -4669,6 +4671,7 @@ impl Rv {
                     source: None,
                 }),
                 node: pressed_node,
+                pressed: pos,
                 blocks: false,
             });
             return;
@@ -4726,6 +4729,7 @@ impl Rv {
             scroll,
             moving: None,
             node: pressed_node,
+            pressed: pos,
             blocks: mod_key,
         });
     }
@@ -4990,6 +4994,7 @@ impl Rv {
                 source: Some((from, to)),
             }),
             node: None,
+            pressed: pos,
             blocks: false,
         });
         // The content may have moved on the page since its last layout.
@@ -5116,9 +5121,13 @@ impl Rv {
             }
             return;
         }
-        let Some(pos) = self.hit_clamped(at) else {
-            return;
-        };
+        if let Some(pos) = self.hit_clamped(at) {
+            self.select_to(&drag, pos);
+        }
+    }
+
+    /// Selects from where `drag` began to `pos`.
+    fn select_to(&self, drag: &Drag, pos: usize) {
         let state = self.session.state();
         let doc = state.doc();
         let (anchor, head) = match drag.origin {
@@ -5275,6 +5284,36 @@ impl Rv {
                 }
             }
         }
+    }
+
+    /// The press was taken away: the system cancels it, or a scroll view in an
+    /// app's node view scrolls with the finger. What it would move stays where
+    /// it is at the [`Self::release`] that follows.
+    pub(crate) fn cancel_move(&self) {
+        let own = |drag: &Drag| drag.moving.as_ref().is_some_and(|m| m.source.is_none());
+        if self.drag.borrow().as_ref().is_some_and(own) {
+            self.drag.borrow_mut().take();
+        }
+    }
+
+    /// Once a view in the content has the touches of the press (a handle in
+    /// an app's node view), the drag is that view's: the one the press began
+    /// here ends with nothing changed but what the press selected. A block
+    /// the app carries ([`Self::drag_block`]) is its view's drag, and goes on.
+    /// Asked by the responder's listeners.
+    pub(crate) fn leave_press(&self) {
+        let carried = |drag: &Drag| drag.moving.as_ref().is_some_and(|m| m.source.is_some());
+        if !touches_taken_inside() || self.drag.borrow().as_ref().is_some_and(carried) {
+            return;
+        }
+        let drag = self.drag.borrow_mut().take();
+        // The moves before the view took the touches may have selected more.
+        if let Some(drag) = drag.filter(|drag| drag.moving.is_none()) {
+            self.select_to(&drag, drag.pressed);
+        }
+        self.table_gesture.borrow_mut().take();
+        self.table_release();
+        self.release();
     }
 
     /// Widens a selection across sibling blocks to cover them whole.

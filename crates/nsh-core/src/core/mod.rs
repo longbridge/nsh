@@ -1498,6 +1498,16 @@ impl Node {
     /// on it goes on to the nearest enabled listener around it.
     fn mounted_events(&self) -> EventMask {
         let mut events = self.events;
+        // The core follows each pan from its start to its end, whatever the
+        // view listens to: the drag is this view's ([`Core::note_gesture`]).
+        let drives = |r: &Rare| r.gestures.pan_x.or(r.gestures.pan_y).is_some();
+        if events.contains(EventKind::PanStart)
+            || events.contains(EventKind::PanEnd)
+            || self.rare.as_deref().is_some_and(drives)
+        {
+            events.set(EventKind::PanStart, true);
+            events.set(EventKind::PanEnd, true);
+        }
         if self.prop_bits & prop_bit::PAN_DISABLED != 0 {
             events.set(EventKind::PanStart, false);
             events.set(EventKind::PanEnd, false);

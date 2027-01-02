@@ -19,7 +19,7 @@ use std::{
 
 use nsh_core::{
     AccessibilityValue, PropertyValue, StyleDecl, StyleKey, TextLineBreak,
-    element::{EventKind, EventPayload, Style},
+    element::{EventKind, EventPayload, Style, touches_taken_inside},
     keymap::Modifiers,
     platform::Idiom,
     prelude::*,
@@ -387,7 +387,9 @@ fn content(rv: Rv) -> impl IntoElement {
         }
     }))
     .claim_touches(TouchClaim::on_move().ask(move |request: &ClaimRequest| {
-        if desktop {
+        // Nor from a view in it that has them (a handle in an app's node
+        // view).
+        if desktop || touches_taken_inside() {
             return;
         }
         if armed.sweep_armed() {
@@ -431,7 +433,10 @@ fn content(rv: Rv) -> impl IntoElement {
     })
     .on_responder_move(
         move |e: &ResponderEvent| match desktop || move_mouse.get() {
-            true => mov.drag_to(e.page),
+            true => {
+                mov.leave_press();
+                mov.drag_to(e.page)
+            }
             false => mov.sweep_to(e.page),
         },
     )
@@ -446,6 +451,7 @@ fn content(rv: Rv) -> impl IntoElement {
             true => {
                 end.held_press.forget();
                 end.cancel_table_press();
+                end.cancel_move();
                 end.release()
             }
             false => end.end_sweep(),

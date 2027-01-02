@@ -662,6 +662,9 @@ pub(crate) struct Executor {
     rendered: RefCell<Vec<AfterAnswer>>,
     /// How many rounds rendered ([`super::render_round`]).
     pub(crate) rounds: std::cell::Cell<u64>,
+    /// While a touch listener runs, whether a view inside its element follows
+    /// the touches too ([`super::touches_taken_inside`]).
+    pub(crate) touches_inside: std::cell::Cell<bool>,
     /// The engine's sounds ([`super::audio`]).
     pub(crate) sounds: RefCell<super::audio::Sounds>,
 }

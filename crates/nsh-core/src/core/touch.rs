@@ -64,6 +64,8 @@ pub(crate) struct TouchState {
     pub(super) aux_sequence: Option<(u64, bool)>,
     /// Since the first finger went down, then since the grant.
     gesture: PanGesture,
+    /// The last move the responder heard ([`Core::touches_taken`]).
+    moved: Option<ResponderEvent>,
     /// The responders whose scroll views are blocked, by [`Side`].
     blocks: [Option<NodeId>; 3],
     /// The side that blocked last: it wins while both do.
@@ -124,8 +126,12 @@ impl<M: TextEngine> Core<M> {
             .count();
         let state = &mut self.components.touch;
         match phase {
-            // The gesture starts with the first finger.
-            TouchPhase::Start if down == 1 => state.gesture = PanGesture::begin(touch),
+            // The gesture starts with the first finger. (A pan whose view was
+            // disabled under it reported no end.)
+            TouchPhase::Start if down == 1 => {
+                state.gesture = PanGesture::begin(touch);
+                state.down.retain(|(_, of)| *of != EventKind::PanStart);
+            }
             TouchPhase::Start | TouchPhase::Move => state.gesture.update(touch),
             TouchPhase::End | TouchPhase::Cancel => {}
         }
@@ -181,6 +187,9 @@ impl<M: TextEngine> Core<M> {
             } else {
                 self.components.touch.gesture.update(touch);
                 let event = self.responder_event_now(about, touch);
+                if phase == TouchPhase::Move {
+                    self.components.touch.moved = Some(event);
+                }
                 let pick: Pick = match phase {
                     TouchPhase::Start => |el| el.start.as_ref(),
                     TouchPhase::Move => |el| el.moved.as_ref(),
@@ -353,8 +362,7 @@ impl<M: TextEngine> Core<M> {
                 None => return Some(claim.block_native),
                 Some(ask) => {
                     let request = ClaimRequest::new(event);
-                    let _window = self.event_window(id);
-                    self.run_listener(host, ask, &request);
+                    self.run_touch_listener((id, host), ask, &request);
                     if request.claimed() {
                         return Some(claim.block_native);
                     }
@@ -376,6 +384,7 @@ impl<M: TextEngine> Core<M> {
         let state = &mut self.components.touch;
         state.responder = Some(target);
         state.gesture = PanGesture::begin(touch);
+        state.moved = None;
         self.hold_pressed(Side::Rust, Some(id));
         let event = self.responder_event_now(about, touch);
         self.responder_event(target, |el| el.grant.as_ref(), event);
@@ -399,8 +408,50 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         if let Some(listener) = pick(&el) {
-            let _window = self.event_window(id);
-            self.run_listener(host, listener, &event);
+            self.run_touch_listener((id, host), listener, &event);
+        }
+    }
+
+    /// Runs a listener of node `id`'s responder part, which may ask whether a
+    /// view inside it has the touches too ([`crate::element::touches_taken_inside`]).
+    fn run_touch_listener<E: 'static>(
+        &mut self,
+        (id, host): (NodeId, NodeId),
+        listener: &Listener<E>,
+        event: &E,
+    ) {
+        let touch = &self.components.touch;
+        let pans = touch
+            .down
+            .iter()
+            .filter(|(_, of)| *of == EventKind::PanStart);
+        let js = touch.pressed[Side::Js as usize];
+        let mut taking = pans.map(|(view, _)| *view).chain(js);
+        let inside = taking.any(|view| self.is_inside(view, id));
+        let _window = self.event_window(id);
+        self.components.executor.touches_inside.set(inside);
+        self.run_listener(host, listener, event);
+        self.components.executor.touches_inside.set(false);
+    }
+
+    /// Whether view `id` is inside view `outer`.
+    fn is_inside(&self, id: NodeId, outer: NodeId) -> bool {
+        match (self.key(id), self.key(outer)) {
+            (Ok(id), Ok(outer)) => id != outer && self.is_ancestor(outer, id),
+            _ => false,
+        }
+    }
+
+    /// View `id` has the touches now: JS made it the responder, or its pan
+    /// began. A responder around it hears its last move again, so one that
+    /// leaves the drag to the views in it does so though the finger rests
+    /// ([`crate::element::touches_taken_inside`]).
+    pub(super) fn touches_taken(&mut self, id: NodeId) {
+        if let Some(moved) = self.components.touch.moved
+            && let Some(responder) = self.live_responder()
+            && self.is_inside(id, responder.0)
+        {
+            self.responder_event(responder, |el| el.moved.as_ref(), moved);
         }
     }
 
@@ -487,6 +538,9 @@ impl<T: TextEngine> Core<T> {
             down.push((id, start));
         }
         self.components.touch.down = down;
+        if kind == EventKind::PanStart {
+            self.touches_taken(id);
+        }
     }
 
     /// Whether what shows an item in view `outer` holds something of that

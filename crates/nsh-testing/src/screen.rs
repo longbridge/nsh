@@ -301,12 +301,12 @@ pub struct Screen {
     /// The window the app asked for a back in (`Command::Back`, what no
     /// listener took), by its root.
     back_asked: Option<NodeId>,
-    /// A JS responder holds the touches and keeps native drags from
-    /// starting (`SetJsResponder`'s `block`).
-    js_block: bool,
-    /// The JS responder's grants since a drag looked (`SetJsResponder`'s
-    /// `block`, in order).
-    js_grants: Vec<bool>,
+    /// The JS responder that holds the touches and keeps the native drags
+    /// around it from starting (`SetJsResponder`'s `block`).
+    js_block: Option<NodeId>,
+    /// The JS responder's grants since a drag looked: each time the one
+    /// that blocks, if it does.
+    js_grants: Vec<Option<NodeId>>,
     /// The app's keyboard shortcuts (`nsh/keymap`, the root's `Keymap`).
     keymap: Option<Arc<nsh_core::keymap::Keymap>>,
     /// The views under the mouse that care (`input::hoverable`), innermost
@@ -1388,10 +1388,10 @@ impl Screen {
                 self.edit_menu = None;
             }
             Command::SetJsResponder { block } => {
-                self.js_block = *block;
-                self.js_grants.push(*block);
+                self.js_block = block.then_some(id);
+                self.js_grants.push(self.js_block);
             }
-            Command::ClearJsResponder => self.js_block = false,
+            Command::ClearJsResponder => self.js_block = None,
             Command::Focus | Command::FocusInPlace
                 if self.input(id).is_some() && !self.in_disabled_view(id) =>
             {
@@ -4675,23 +4675,26 @@ impl Screen {
         self.keymap.as_deref()
     }
 
-    /// Whether a JS responder keeps native drags from starting.
+    /// Whether a native drag of view `id` may start: a JS responder that
+    /// blocks leaves only the views inside it, and itself, theirs.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn js_block(&self) -> bool {
+    pub(crate) fn drag_free(&self, id: NodeId) -> bool {
         self.js_block
+            .is_none_or(|responder| self.chain(id).contains(&responder))
     }
 
     /// A drag starts: the JS responder blocks nothing yet, as a platform's
     /// first finger down resets it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reset_js_block(&mut self) {
-        self.js_block = false;
+        self.js_block = None;
         self.js_grants.clear();
     }
 
-    /// The JS responder's grants since the last look (`block` each).
+    /// The JS responder's grants since the last look: the one that blocks,
+    /// if it does, each.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn take_js_grants(&mut self) -> Vec<bool> {
+    pub(crate) fn take_js_grants(&mut self) -> Vec<Option<NodeId>> {
         std::mem::take(&mut self.js_grants)
     }
 

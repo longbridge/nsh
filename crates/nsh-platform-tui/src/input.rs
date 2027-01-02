@@ -881,20 +881,23 @@ impl Pointer {
                     }
                 }
             }
-            if tree.responder.is_some()
-                && let Some((id, nsh_core::input::Candidate::Pan { .. })) = drag.active
+            // The JS responder leaves the views inside it their pans.
+            let free = |id: &NodeId| {
+                (tree.responder)
+                    .is_none_or(|responder| crate::keyboard::contains(tree, responder, *id))
+            };
+            if let Some((id, nsh_core::input::Candidate::Pan { .. })) = drag.active
+                && !free(&id)
             {
                 pan_event(tree, control, id, EventKind::PanEnd, &drag);
                 drag.active = None;
             }
             drag.activated =
                 nsh_core::input::Gate::step(&mut drag.gate, &mut drag.candidates, moved.x, moved.y);
-            if drag.active.is_none()
-                && tree.responder.is_none()
-                && moved.x.abs().max(moved.y.abs()) > nsh_core::input::PAN_SLOP
+            if drag.active.is_none() && moved.x.abs().max(moved.y.abs()) > nsh_core::input::PAN_SLOP
             {
                 drag.active = nsh_core::input::startable(
-                    &drag.candidates,
+                    nsh_core::input::in_responder(&drag.candidates, free),
                     drag.gate.as_ref(),
                     moved.x,
                     moved.y,

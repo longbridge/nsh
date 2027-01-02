@@ -196,8 +196,9 @@ pub(crate) struct Input {
     link_hovered: RefCell<Option<(NshView, nsh_core::TextLink)>>,
     /// Native gesture values by view.
     gestures: RefCell<FxHashMap<NodeId, (objc2::rc::Weak<ViewObj>, GestureValues)>>,
-    /// The JS responder blocks native scrolling and pans.
-    js_block: Cell<bool>,
+    /// The view of the JS responder that keeps the native pans around it
+    /// from starting.
+    js_block: RefCell<Option<NshView>>,
     /// Where the mouse last was, in the coordinates of its own window root.
     last: Cell<Option<PointerPosition>>,
     /// The cursor this surface last set (`None`: another may show, a
@@ -397,7 +398,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.last.set(None);
     input.cursor.set(None);
     input.gestures.borrow_mut().clear();
-    input.js_block.set(false);
+    input.js_block.take();
 }
 
 /// `TrackStates`.
@@ -689,7 +690,8 @@ pub(crate) fn cursor_changed(surface: &Surface) {
 pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, command: &Command) {
     match command {
         Command::SetJsResponder { block } => {
-            surface.input.js_block.set(*block);
+            let blocking = responder.filter(|_| *block);
+            surface.input.js_block.replace(blocking.cloned());
             let Some(mut p) = surface.input.pointer.borrow_mut().take() else {
                 return;
             };
@@ -711,14 +713,17 @@ pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, comman
                 cancel_press(surface, &mut p);
                 release_pressed(surface, &mut p);
             }
-            if *block && let Mode::Pan(view) = &p.mode {
+            if let Some(responder) = blocking
+                && let Mode::Pan(view) = &p.mode
+                && !view.is_within(responder.ns())
+            {
                 let view = view.clone();
                 pan_end(surface, &view, &p, false, false);
                 p.mode = Mode::Free;
             }
             put(surface, p);
         }
-        Command::ClearJsResponder => surface.input.js_block.set(false),
+        Command::ClearJsResponder => drop(surface.input.js_block.take()),
         _ => {}
     }
 }
@@ -897,7 +902,7 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
             matches!(&pointer.mode, Mode::Pan(view) if cursor_at(view) == Cursor::Grabbing);
         if pressed_hand
             || pan_hand
-            || (surface.input.js_block.get()
+            || (surface.input.js_block.borrow().is_some()
                 && pick(root, x, y).is_some_and(|hit| cursor_at(&hit.view) == Cursor::Grabbing))
         {
             ns_cursor(cursor).set();
@@ -2935,7 +2940,7 @@ fn down(
         }
     }
     let input = &surface.input;
-    input.js_block.set(false);
+    input.js_block.take();
     let native = hit.native.is_some();
     let views = chain(&hit.view);
     // Stop momentum snaps, smooth wheel glides, or remaining coasting in
@@ -3149,10 +3154,15 @@ fn motion(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
         if !input::waits(&p.candidates, p.gate.as_ref(), dx, dy) {
             p.mode = Mode::Free;
         }
-        let started = if surface.input.js_block.get() {
-            None
-        } else {
-            input::startable(&p.candidates, p.gate.as_ref(), dx, dy).cloned()
+        let started = {
+            let blocking = surface.input.js_block.borrow();
+            let free = match &*blocking {
+                Some(responder) => {
+                    input::in_responder(&p.candidates, |view| view.is_within(responder.ns()))
+                }
+                None => &p.candidates,
+            };
+            input::startable(free, p.gate.as_ref(), dx, dy).cloned()
         };
         if let Some((view, Candidate::Pan { .. })) = started {
             p.gate = None;

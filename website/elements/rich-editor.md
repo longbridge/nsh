@@ -611,7 +611,9 @@ where the node starts now (`null` once it is gone); `updateAttributes(attrs)` se
 
 A press on a view's own area selects its node and gives the editor the focus, inline views as block ones (ProseMirror
 selects a clicked atom too); with Shift held it extends the selection instead, and with Mod held it does what it does
-on text. A control inside the view (a `Button`, a `Link`) keeps its press, and the selection stays where it was.
+on text. A control inside the view (a `Button`, a `Link`) keeps its press, and the selection stays where it was. A
+handle inside it that follows a drag (`PanResponder`, `onPanStart`, `pan`) has the drag to itself: the press selects the
+node, which stays in its place. With an `onPress` the handle keeps the press too.
 
 An app's crate registers extensions written in Rust through its UI set, and JS takes them by name:
 

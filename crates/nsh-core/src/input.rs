@@ -637,6 +637,18 @@ pub fn activation_frees<V>(activated: Option<NodeId>, candidates: &[(V, Candidat
         })
 }
 
+/// The `candidates` a drag may start while a JS responder keeps the native
+/// drags around it from starting (`SetJsResponder`'s `block`): those of the
+/// views `inside` it, and its own. For the backends.
+#[doc(hidden)]
+pub fn in_responder<V>(
+    candidates: &[(V, Candidate)],
+    inside: impl Fn(&V) -> bool,
+) -> &[(V, Candidate)] {
+    let around = candidates.iter().position(|(view, _)| !inside(view));
+    &candidates[..around.unwrap_or(candidates.len())]
+}
+
 /// [`startable`], or `Err` while a pan's `panActivation` has not decided.
 fn pick<'a, V>(
     candidates: &'a [(V, Candidate)],
@@ -644,7 +656,8 @@ fn pick<'a, V>(
     dx: Points,
     dy: Points,
 ) -> Result<Option<&'a (V, Candidate)>, ()> {
-    let open = gate.map_or(candidates.len(), Gate::outer);
+    let all = candidates.len();
+    let open = gate.map_or(all, |gate| gate.outer().min(all));
     for candidate in &candidates[..open] {
         let decision = match candidate.1 {
             Candidate::Pan {
