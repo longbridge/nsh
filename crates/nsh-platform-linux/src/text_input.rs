@@ -2762,16 +2762,21 @@ pub(crate) fn blur_in(root: &gtk::Widget) {
 /// main loop reaches idle, so a shortcut, menu item or press that keeps the
 /// field focused sees the text already typed.
 pub(crate) fn flush_in(root: &gtk::Widget) {
-    if let Some(cx) = root
-        .root()
+    if let Some(cx) =
+        focused_in(root).and_then(|view| view.state().input.as_ref()?.cx.get().cloned())
+    {
+        cx.flush_change();
+    }
+}
+
+/// The input under `root` that has its window's focus, if any.
+pub(crate) fn focused_in(root: &gtk::Widget) -> Option<NshView> {
+    root.root()
         .and_then(|window| window.focus())
         .filter(|focus| focus.is_ancestor(root))
         .and_then(|focus| focus.ancestor(NshView::static_type()))
         .and_downcast::<NshView>()
-        .and_then(|view| view.state().input.as_ref()?.cx.get().cloned())
-    {
-        cx.flush_change();
-    }
+        .filter(|view| view.state().input.is_some())
 }
 
 /// `setSelection` (UTF-16 offsets).

@@ -1629,7 +1629,9 @@ impl Mounter {
                 _ => {}
             },
             Command::FocusInPlace => match view {
-                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if view.kind() == ViewKind::Input => {
+                    crate::input::in_place(|| crate::text_input::focus(view));
+                }
                 Some(view) if view.kind() == ViewKind::WebView => {
                     crate::native::command(surface, view, command);
                 }

@@ -1689,6 +1689,75 @@ fn multi_move_three_panel_drag_does_not_compound_and_reverses_to_origin() {
     assert!(app.shows("Reported none (0)"));
 }
 
+/// Three panels of 200 stretched over 1200 points, and a sidebar and an
+/// inspector of 300 squeezed into 500 with an editor between them.
+#[component]
+fn StretchedAndSqueezed() -> impl IntoElement {
+    let reported = signal(String::from("none"));
+    let group = move |name: &'static str, width: f32, sizes: [Option<Points>; 3]| {
+        let widths = [signal(0.0_f32), signal(0.0), signal(0.0)];
+        let panel = |ix: usize| {
+            resizable_panel()
+                .size(sizes[ix])
+                .child(content(widths[ix], Axis::Horizontal))
+        };
+        let [a, b, c] = widths;
+        view()
+            .child(
+                view().w(px(width)).h(px(100.0)).child(
+                    h_resizable()
+                        .on_resize(move |sizes: &Vec<Points>| reported.set(shown(sizes)))
+                        .child(panel(0))
+                        .child(panel(1))
+                        .child(panel(2)),
+                ),
+            )
+            .child(text(move || {
+                format!("{name} {} {} {}", a.get(), b.get(), c.get())
+            }))
+    };
+    view()
+        .child(group("Stretched", 1202.0, [Some(px(200.0)); 3]))
+        .child(group(
+            "Squeezed",
+            502.0,
+            [Some(px(300.0)), None, Some(px(300.0))],
+        ))
+        .child(text(move || format!("Reported {}", reported.get())))
+}
+
+#[test]
+fn a_drag_leaves_the_panels_it_does_not_reach_where_they_show() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(1300.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<StretchedAndSqueezed>())
+    })
+    .expect("the engine starts");
+    app.wait_for("Stretched 400 400 400").unwrap();
+    app.wait_for("Squeezed 200 100 200").unwrap();
+
+    let first = "role:splitter >> nth=0";
+    app.drag(first, point(px(50.0), px(0.0)), DragOptions::default())
+        .unwrap();
+    app.wait_for("Stretched 450 350 400").unwrap();
+    app.wait_for("Reported 450, 350, 400").unwrap();
+
+    app.drag(
+        "role:splitter >> nth=2",
+        point(px(-30.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Squeezed 170 130 200").unwrap();
+    app.wait_for("Reported 170, 130, 200").unwrap();
+
+    // A double-click shares the group between the declared sizes again.
+    app.press(first).unwrap();
+    app.press(first).unwrap();
+    app.wait_for("Stretched 400 400 400").unwrap();
+    app.wait_for("Reported 400, 400, 400").unwrap();
+}
+
 #[component]
 fn OrientationCases() -> impl IntoElement {
     view()

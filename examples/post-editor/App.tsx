@@ -189,7 +189,7 @@ function App() {
     const sel = editor.selection;
     if (sel.type === "node" && editor.isActive("securityTag")) {
       tagPos.set(sel.anchor ?? null);
-      trend.set(((editor.getAttributes("securityTag") as { trend?: string | null }).trend ?? null) as string | null);
+      trend.set(editor.getAttributes("securityTag").trend ?? null);
     } else {
       tagPos.set(null);
     }

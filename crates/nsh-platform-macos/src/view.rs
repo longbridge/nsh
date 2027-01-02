@@ -2235,8 +2235,9 @@ define_class!(
             })
         }
 
-        // AppKit offers `AXPress` and `AXShowMenu` on every view that
-        // implements them: only on the views they act on.
+        // AppKit offers `AXPress`, `AXShowMenu` and `AXExpanded` on every
+        // view that implements them: only on the views they act on, or that
+        // have the state (VoiceOver reads "collapsed" of one that says no).
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
         fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
             crate::access::on_main(|| {
@@ -2264,6 +2265,10 @@ define_class!(
                     crate::access::offers(&NshView(self.retain()), "increment")
                 } else if selector == sel!(accessibilityPerformDecrement) {
                     crate::access::offers(&NshView(self.retain()), "decrement")
+                } else if selector == sel!(isAccessibilityExpanded) {
+                    self.ivars().state.try_borrow().is_ok_and(|s| {
+                        s.props().accessibility.state.expanded.is_some()
+                    })
                 } else if let Some(allowed) = crate::access::table::allows(&NshView(self.retain()), selector) {
                     allowed
                 } else if let Some(allowed) = crate::access::text_spans::allows_selection(&NshView(self.retain()), selector) {
