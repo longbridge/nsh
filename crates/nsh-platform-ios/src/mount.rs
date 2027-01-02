@@ -4625,6 +4625,9 @@ impl Mounter {
         if bound.is_some() {
             apply_bound_decor(s, animator);
         }
+        if let Native::Text(text) = &s.native {
+            text.decorated();
+        }
         s.applied.background = None;
         s.applied.border_color = None;
     }
@@ -4877,6 +4880,9 @@ impl Mounter {
         );
         if bound.is_some() {
             apply_bound_decor(s, animator);
+        }
+        if let Native::Text(text) = &s.native {
+            text.decorated();
         }
         s.applied.background = None;
         s.applied.border_color = None;
