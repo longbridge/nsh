@@ -406,8 +406,8 @@
   must never count too little: anything that could be a reference is one. resvg's own recursion takes ten times as much
   for each group drawn in another (34 to 38 KiB with link-time optimization, which a test build does not show), so
   `svg/layers.rs` adds that up along every nesting path of the tree, and `svg/stack.rs` draws on a thread with as much
-  when the one that asks has less. Measure it again when resvg is upgraded. The system font database is scanned only
-  when a document actually lays out text; an icon without `<text>` parses without it. A raster is at most
+  when the one that asks has less, up to 160 MiB. Measure it again when resvg is upgraded.
+  The system font database is scanned only when a document actually lays out text; an icon without `<text>` parses without it. A raster is at most
   `svg::MAX_SIDE` (8192) pixels a side and `svg::MAX_PIXELS` (16 Mi, 64 MiB of RGBA: a full-screen image on a 5K
   display fits) in all; a larger one is drawn smaller. resvg draws each isolated group (opacity, a mask, a clip path,
   filters, a blend mode) into a layer of its own, up to the canvas (with filters, about 5 × the canvas each way), and

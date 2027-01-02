@@ -69,7 +69,7 @@ pub(super) fn peak(tree: &usvg::Tree, transform: Transform, size: (u32, u32)) ->
     };
     // resvg draws the root's children, not the root as a group.
     let mut walk = Walk {
-        visits: 0,
+        visits: MAX_VISITS as usize,
         stack: stack::LEAF,
         most: 0,
         moved: 0.0,
@@ -255,7 +255,8 @@ fn is_path_too_large(path: &usvg::Path, ts: Transform, clamp: Clamp, moved: f32)
 
 /// The walk over a tree, counting the nodes it visits.
 struct Walk {
-    visits: u32,
+    /// How many more it may visit.
+    visits: usize,
     /// The stack of the calls of resvg around what is visited.
     stack: usize,
     /// The most there was.
@@ -278,13 +279,12 @@ impl Walk {
 
     /// Counts work as slow as visiting `nodes` nodes.
     fn charge(&mut self, nodes: usize) -> Option<()> {
-        let nodes = u32::try_from(nodes).unwrap_or(u32::MAX);
-        self.visits = self.visits.saturating_add(nodes);
-        (self.visits <= MAX_VISITS).then_some(())
+        self.visits = self.visits.checked_sub(nodes)?;
+        Some(())
     }
 
-    /// The children of `parent`, drawn one after another.
-    /// The calls that draw them take `stack` bytes.
+    /// The children of `parent`, drawn one after another. The calls that draw
+    /// them take `stack` bytes.
     fn nodes(
         &mut self,
         parent: &usvg::Group,
