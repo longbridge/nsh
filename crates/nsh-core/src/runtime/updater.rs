@@ -7058,7 +7058,7 @@ mod native {
 /// without the `updater` feature, nor in a runner linked without it
 /// ([`gate`]). Nothing here waits, so all but [`off::download`] answer with
 /// [`Ready`](std::future::Ready): an `async fn` each would add its own state
-/// and boxed type to every runner that keeps the updater.
+/// and boxed type to every runner without the updater.
 #[cfg(any(
     target_arch = "wasm32",
     not(feature = "updater"),
