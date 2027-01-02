@@ -76,6 +76,8 @@ pub(crate) struct TableLayout {
     pub(crate) min_width: Points,
     /// Which cell is in each of its slots.
     map: Arc<TableMap>,
+    /// Whether its columns run from the right.
+    rtl: bool,
     /// Whether columns and rows resize (`resizable`).
     pub(crate) resizable: bool,
     /// Whether the last column resizes too (`lastColumnResizable`).
@@ -745,8 +747,10 @@ fn table_controls(
 /// Table `item`'s cells, and while the document can be edited one more row
 /// after them, the table's own item: its resize handles (desktops). In this
 /// list and not in a region of their own, they cost the tables of a document
-/// that is only shown one read of `editable`. `scroll` is the table's scroll
-/// view.
+/// that is only shown one read of `editable`. They are last to be over the
+/// cells: first, they would take a `zIndex`, and from the first of those on
+/// the web is sent the order of the whole tree whenever it changes. `scroll`
+/// is the table's scroll view.
 pub(crate) fn cells(rv: Rv, item: ReadSignal<BlockItem>, scroll: ElementRef) -> AnyElement {
     let first = item.get_untracked();
     let (id, resizes) = (first.id, resizes(&first.node));
@@ -771,7 +775,7 @@ pub(crate) fn cells(rv: Rv, item: ReadSignal<BlockItem>, scroll: ElementRef) -> 
         // once that came into view.
         is_table,
         move |item, _| {
-            if item.with_untracked(|b| b.id == id) {
+            if item.with_untracked(is_table) {
                 handles(rv.clone(), item, scroll)
             } else {
                 block(rv.clone(), item)
@@ -795,7 +799,7 @@ fn handles(rv: Rv, item: ReadSignal<BlockItem>, scroll: ElementRef) -> AnyElemen
     let data_rv = rv.clone();
     let bands = computed(move || {
         let node = item.get().node;
-        let (_, _, last_column) = options(&node);
+        let last_column = flag(&node, "lastColumnResizable");
         let data = data_rv.table_data(&data_rv.tree.borrow(), &data_rv.st.borrow(), id, &node);
         let rtl = rtl.get().unwrap_or_else(layout_rtl);
         data.map_or_else(Vec::new, |data| {
@@ -839,8 +843,7 @@ struct Band {
 
 impl TableLayout {
     fn bands(&self, dragged: Option<(Axis, usize)>) -> Vec<Band> {
-        let rtl = self.cols.first().map(|c| c.1) > self.cols.last().map(|c| c.1);
-        bands(&self.map, self.last_column_resizable, rtl, dragged)
+        bands(&self.map, self.last_column_resizable, self.rtl, dragged)
     }
 }
 
@@ -854,16 +857,18 @@ fn bands(
 ) -> Vec<Band> {
     let (width, height) = (map.width, map.height);
     let at = |row: usize, col: usize| map.map[row * width + col];
-    let right = if rtl { 0 } else { width.saturating_sub(1) };
+    // The column past a column's right border, if that is not the table's.
+    let next = |c: usize| {
+        if rtl {
+            c.checked_sub(1)
+        } else {
+            Some(c + 1).filter(|&c| c < width)
+        }
+    };
     let cols = (0..width)
-        .filter(|&c| {
-            if c + 1 == width {
-                last_column
-            } else {
-                (0..height).any(|r| at(r, c) != at(r, c + 1))
-            }
-        })
-        .map(|c| (Axis::Horizontal, c, c == right));
+        .filter(|&c| last_column || c + 1 < width)
+        .filter(|&c| next(c).is_none_or(|n| (0..height).any(|r| at(r, c) != at(r, n))))
+        .map(|c| (Axis::Horizontal, c, next(c).is_none()));
     let rows = (0..height)
         .filter(|&r| r + 1 == height || (0..width).any(|c| at(r, c) != at(r + 1, c)))
         .map(|r| (Axis::Vertical, r, r + 1 == height));
@@ -1734,24 +1739,38 @@ fn layout_of(
     let mut rights = vec![None; map.width];
     let mut tops = vec![None; map.height];
     let mut bottoms = vec![None; map.height];
-    for cell in tree.children.get(&table_id).into_iter().flatten() {
+    let cells = tree.children.get(&table_id).map_or(&[][..], Vec::as_slice);
+    let mut placed: Vec<(Rect, Bounds<Points>)> = Vec::with_capacity(cells.len());
+    placed.extend(cells.iter().filter_map(|cell| {
         let rect = match data {
             Some(d) => d.rects.get(&cell.id).copied(),
             None => tree
                 .pos(cell.id)
                 .and_then(|p| p.checked_sub(start))
                 .and_then(|p| map.try_find_cell(p)),
+        }?;
+        let (_, frame) = geo.frames.get(&cell.id)?;
+        Some((rect, Bounds::new(geo.origin(cell.id)?, frame.size)))
+    }));
+    // Of the cells, one that ends first and one that starts last tell it:
+    // only where no row has two cells are they not beside each other.
+    let first = placed.iter().min_by_key(|(rect, _)| rect.right);
+    let last = placed.iter().max_by_key(|(rect, _)| rect.left);
+    let rtl = first
+        .zip(last)
+        .is_some_and(|((_, first), (_, last))| last.left() < first.left());
+    for (rect, b) in &placed {
+        // Its columns counted from the left, where the last is the first
+        // right to left: a merged cell's left edge is its last column's.
+        let (left, right) = if rtl {
+            (map.width - rect.right, map.width - rect.left)
+        } else {
+            (rect.left, rect.right)
         };
-        let Some(rect) = rect else {
-            continue;
-        };
-        let (Some(o), Some((_, f))) = (geo.origin(cell.id), geo.frames.get(&cell.id)) else {
-            continue;
-        };
-        lefts[rect.left] = Some(o.x);
-        rights[rect.right - 1] = Some(o.x + f.size.width);
-        tops[rect.top] = Some(o.y);
-        bottoms[rect.bottom - 1] = Some(o.y + f.size.height);
+        lefts[left] = Some(b.left());
+        rights[right - 1] = Some(b.right());
+        tops[rect.top] = Some(b.top());
+        bottoms[rect.bottom - 1] = Some(b.bottom());
     }
     // Columns past a `fullWidth` grid's box (wider than the editor) are
     // still the table's: its bounds reach the last cell's right edge.
@@ -1763,12 +1782,15 @@ fn layout_of(
         bounds.origin,
         Size::new(right - bounds.origin.x, bounds.size.height),
     );
-    let cols = edges(
+    let mut cols = edges(
         &lefts,
         &rights,
         bounds.origin.x,
         bounds.origin.x + bounds.size.width,
     );
+    if rtl {
+        cols.reverse();
+    }
     let rows = edges(
         &tops,
         &bottoms,
@@ -1786,6 +1808,7 @@ fn layout_of(
         rows,
         min_width,
         map,
+        rtl,
         resizable,
         last_column_resizable,
     })

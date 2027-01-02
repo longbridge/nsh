@@ -524,8 +524,8 @@ one more row of the table's `each` of its cells, after them (`cells`): a region 
 cost 100 small tables of a document that is only shown 1% more instructions and 1.3% more memory to open. That row is
 made with the list, also where the cells past the first 32 wait as placeholders (`each_with_eager`): a placeholder is
 in the grid's flow, so theirs would add a row under the table, and a wide table scrolled sideways would have no handles
-as the editor becomes editable. A border
-inside merged cells, which no cell ends at, has none. A table that a node view draws has no grid of ours, and its bands
+as the editor becomes editable. A border inside merged cells, which no cell ends at, has none; right to left, the cell
+past a column's right border is the column before's. A table that a node view draws has no grid of ours, and its bands
 are over the content (`table_controls`). Also there, the current cell gets a column grip on the table's top border and
 a row grip on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`; the 24 × 12 point grip
 around a bar takes the pointer and is its group, so `group-hover:` styles the bar). The hovered cell takes precedence

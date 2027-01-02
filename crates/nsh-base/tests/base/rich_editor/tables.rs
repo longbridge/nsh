@@ -159,7 +159,7 @@ fn table_app(table: Value, full_width: bool, rtl: bool) -> (Headless, EditorSess
     config.environment.rtl = rtl;
     let mut app = Headless::start(config).unwrap();
     app.wait_until("the handles", Duration::from_secs(5), |s| {
-        column_bands(s).len() == last
+        column_bands(s).len() >= last
     })
     .unwrap();
     (app, held)
@@ -689,6 +689,58 @@ fn a_border_inside_merged_cells_has_no_handle() {
     // own border, the last one not.
     assert_eq!(borders, [204.0, 600.0]);
     assert_eq!(row_bands(app.screen()).len(), 2);
+}
+
+/// The same right to left, where a column's right border is the one before
+/// it: the merged cells' own is the table's, on the right.
+#[test]
+fn right_to_left_a_border_inside_merged_cells_has_no_handle() {
+    let (app, _) = table_app(merged_first_columns(&[true, true]), true, true);
+    let (bands, frame) = (column_bands(app.screen()), table_frame(app.screen()));
+    let borders: Vec<f32> = bands
+        .iter()
+        .map(|(_, b)| frame.right().0 - b.right().0)
+        .collect();
+    assert_eq!(borders, [197.0, 0.0]);
+}
+
+/// A border that only some rows' cells are merged over resizes from its
+/// handle right to left too, whichever row comes last.
+#[test]
+fn right_to_left_a_column_resizes_beside_merged_cells() {
+    for merged in [[true, false], [false, true]] {
+        let (mut app, held) = table_app(merged_first_columns(&merged), true, true);
+        app.wait(Duration::from_millis(100)).unwrap();
+        // From the left: the third column's, the second's, the first's.
+        drag_band(&mut app, 1, 20.0);
+        let second = |_: &Screen| {
+            let doc = held.state().doc().to_json();
+            let whole = merged.iter().position(|m| !m).unwrap();
+            doc["content"][0]["content"][whole]["content"][1]["attrs"]["colwidth"][0] == 120.0
+        };
+        app.wait_until("the second column widens", Duration::from_secs(5), second)
+            .unwrap_or_else(|e| panic!("merged: {merged:?}: {e:?}"));
+    }
+}
+
+/// Three columns, the first two 100 wide each: merged in the rows that are
+/// `merged`.
+fn merged_first_columns(merged: &[bool]) -> Value {
+    let sized = |text: &str, span: usize| {
+        let mut cell = cell(text);
+        cell["attrs"] = json!({"colspan": span, "colwidth": vec![100; span]});
+        cell
+    };
+    let rows = merged.iter().enumerate().map(|(r, &merged)| {
+        let (a, b, c) = (format!("a{r}"), format!("b{r}"), format!("c{r}"));
+        let cells = if merged {
+            vec![sized(&a, 2), cell(&c)]
+        } else {
+            vec![sized(&a, 1), sized(&b, 1), cell(&c)]
+        };
+        json!({"type": "tableRow", "content": cells})
+    });
+    json!({"type": "table", "content": rows.collect::<Vec<_>>()})
 }
 
 #[test]
