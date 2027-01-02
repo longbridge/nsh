@@ -123,10 +123,21 @@ fn new_inputs_of_one_style_share_their_width_sample() {
         ("text-lg", true),
         ("text-lg", true),
         ("text-lg text-red-500", true),
+        // In another language.
+        ("text-lg text-red-500", true),
     ];
     let samples: Vec<_> = (2..)
         .zip(inputs)
         .map(|(id, (class, multiline))| {
+            if id == 8 {
+                let locale = crate::platform::Locale::parse("ja-JP").unwrap();
+                let mut env = crate::element::Environment {
+                    locale,
+                    ..Default::default()
+                };
+                env.locale_settings.languages = crate::platform::Languages::one(locale);
+                c.set_environment(env);
+            }
             c.apply(Op::Create {
                 id,
                 tag: Tag::Input,
@@ -151,17 +162,18 @@ fn new_inputs_of_one_style_share_their_width_sample() {
         .windows(2)
         .map(|pair| Arc::ptr_eq(&pair[0], &pair[1]))
         .collect();
-    assert_eq!(shared, [true, false, false, true, false]);
+    assert_eq!(shared, [true, false, false, true, false, false]);
 
     // Another style of one leaves the sample of the other.
+    let (first, second) = (sample(&mut c, 2), sample(&mut c, 3));
     c.apply(Op::SetProp {
         id: 2,
         prop: Prop::Class("text-2xl".into()),
     })
     .unwrap();
     c.commit();
-    assert_ne!(sample(&mut c, 2).spans, samples[0].spans);
-    assert!(Arc::ptr_eq(&sample(&mut c, 3), &samples[1]));
+    assert_ne!(sample(&mut c, 2).spans, first.spans);
+    assert!(Arc::ptr_eq(&sample(&mut c, 3), &second));
 }
 
 /// The hash kept beside the shared empty text is the one it would be given.
