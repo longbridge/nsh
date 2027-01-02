@@ -8876,3 +8876,429 @@ fn virtual_list_item_type_can_appear_change_and_go_away_between_renders() {
         "disabling item_type must clear Slot::item_type"
     );
 }
+
+/// Where a view is in a list's cell, from the pixels of the two boxes alone,
+/// is what the rounded frames between them add up to, also with edges between
+/// pixels and boxes under a pixel thick.
+#[test]
+fn a_view_in_a_cell_is_where_the_frames_between_add_up_to() {
+    for ratio in [1.0, 1.1, 1.5, 2.625] {
+        let mut c = core();
+        views_in(
+            &mut c,
+            &[
+                (10, 1, "pt-[3.3px] border-t-[0.4px]"),
+                (11, 10, "h-[0.3px]"),
+                (12, 10, "pt-[7.45px]"),
+                (13, 12, "h-[5.5px]"),
+                (14, 12, "relative pt-[0.55px]"),
+                (15, 14, "absolute top-[2.7px] h-[9px]"),
+                (16, 14, "h-[0.45px] pt-[0.2px]"),
+                (17, 16, "h-[11.15px]"),
+            ],
+        );
+        c.pixel_ratio_changed(ratio);
+        c.commit();
+        let cell = c.key(10).unwrap();
+        let rounded = |key: u32| c.rounded_layout(c.nodes[key as usize].layout.unwrap());
+        for id in 11..=17 {
+            let key = c.key(id).unwrap();
+            let (mut sum, mut at) = (0.0, key);
+            while at != cell {
+                sum += rounded(at).location.y;
+                at = c.nodes[at as usize].parent;
+            }
+            let (y, height) = c.laid_out_y(cell, key).unwrap();
+            assert!((y - sum).abs() < 1e-3, "view {id} at {ratio}: {y} or {sum}");
+            assert_eq!(height, rounded(cell).size.height, "at {ratio}");
+        }
+        assert_eq!(c.laid_out_y(c.key(13).unwrap(), c.key(17).unwrap()), None);
+    }
+}
+
+/// A row taller than the viewport keeps the paragraph at the top of the
+/// viewport in place through a resize, as a scroll view does: while far
+/// paragraphs wait with their old height, when they catch up, and for one
+/// resize outside any burst (#9607).
+#[test]
+fn a_list_keeps_what_it_shows_inside_a_tall_row_through_a_resize() {
+    // Rows before and after the tall one change height with it.
+    for (rows, tall) in [(1, 0), (3, 0), (3, 1)] {
+        let mut c = Core::any(
+            WordsEngine {
+                greedy: true,
+                ..WordsEngine::default()
+            },
+            size_pt(200.0, 100.0),
+        );
+        c.set_content_culling(false);
+        list_of_labels(&mut c, rows, &|_| "aaaaaaaaaa bbbbbbbbbb".into());
+        // The cell of row `tall` gets 60 more paragraphs of one height.
+        let cell = |c: &Core<_>, row: u32| {
+            let list = &c.nodes[c.key(2).unwrap() as usize];
+            let slots = &list.list.as_ref().unwrap().slots;
+            let slot = slots.iter().find(|s| s.ready() == Some(row)).unwrap();
+            c.nodes[slot.cell as usize].id
+        };
+        let tall = cell(&c, tall);
+        for i in 0..60 {
+            let (text, leaf) = (1000 + i * 2, 1001 + i * 2);
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: text,
+                        tag: Tag::Text,
+                    },
+                    Op::CreateText {
+                        id: leaf,
+                        text: "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd".into(),
+                    },
+                    Op::Insert {
+                        parent: text,
+                        child: leaf,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: tall,
+                        child: text,
+                        before: None,
+                    },
+                ],
+            );
+        }
+        c.commit();
+        let read = 1000 + 40 * 2;
+        let mut at = c.measure(read).unwrap().page.y.0 + 5.0;
+        c.set_scroll_offset(2, point(px(0.0), px(at)), 0);
+        c.commit();
+        assert_eq!(c.measure(read).unwrap().page.y, px(-5.0));
+        let mut applied = 0;
+        for (width, live) in [
+            (190.0, false),
+            (150.0, true),
+            (90.0, true),
+            (60.0, true),
+            (60.0, false),
+            (200.0, false),
+            (90.0, false),
+        ] {
+            c.set_resizing(live);
+            c.set_viewport(size_pt(width, 100.0));
+            for item in c.commit().into_iter().flat_map(|batch| batch.items) {
+                if let MountItem::ScrollBy { id: 2, dy, .. } = item {
+                    at += dy.0;
+                    applied += 1;
+                }
+            }
+            c.set_scroll_offset(2, point(px(0.0), px(at)), applied);
+            let y = c.measure(read).unwrap().page.y;
+            assert_eq!(y, px(-5.0), "{rows} rows, {width} wide, live: {live}");
+            c.commit();
+        }
+        // A scroll of the app in the commit of a resize wins.
+        c.set_viewport(size_pt(150.0, 100.0));
+        let command = Command::ScrollTo {
+            x: px(0.0),
+            y: px(100.0),
+            animated: false,
+        };
+        c.apply(Op::Command { id: 2, command }).unwrap();
+        for item in c.commit().into_iter().flat_map(|batch| batch.items) {
+            match item {
+                MountItem::ScrollBy { id: 2, dy, .. } => at += dy.0,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { y, .. },
+                } => at = y.0,
+                _ => {}
+            }
+        }
+        assert_eq!(at, 100.0, "{rows} rows, scrolled by the app");
+    }
+}
+
+const PARAGRAPH: &str = "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd";
+
+/// The scroll view of `first`, and the text that starts with `start`.
+fn list_and_text(first: &MountBatch, start: &str) -> (NodeId, NodeId) {
+    let mut items = first.items.iter();
+    let list = items.find_map(|item| match item {
+        MountItem::Create {
+            id,
+            kind: ViewKind::Scroll,
+        } => Some(*id),
+        _ => None,
+    });
+    let text = first.items.iter().find_map(|item| match item {
+        MountItem::Text { id, text, .. } if text.text.starts_with(start) => Some(*id),
+        _ => None,
+    });
+    (list.expect("a list"), text.expect("the text"))
+}
+
+/// Commits what is pending, the platform reporting each scroll it applies.
+fn settle_scrolls<M: TextEngine>(
+    c: &mut Core<M>,
+    platform: &mut ScrollingPlatform,
+    list: NodeId,
+    viewport: f32,
+) {
+    for _ in 0..50 {
+        c.set_scroll_offset(list, point(px(0.0), px(platform.y)), platform.applied);
+        let Some(batch) = c.commit() else { return };
+        platform.apply(&batch, list, viewport);
+    }
+    panic!("the list never settled");
+}
+
+fn words_core() -> Core<AnyEngine> {
+    let engine = WordsEngine {
+        greedy: true,
+        ..WordsEngine::default()
+    };
+    let mut c = Core::any(engine, size_pt(200.0, 100.0));
+    c.set_content_culling(false);
+    c
+}
+
+/// So does a list in a modal that changes size on its own.
+#[test]
+fn a_list_keeps_what_it_shows_inside_a_tall_row_when_its_modal_resizes() {
+    use crate::prelude::*;
+
+    #[component]
+    fn Dialog() -> impl IntoElement {
+        view().child(
+            modal().child(
+                list(1, |_| {
+                    view().children(
+                        (0..60).map(|i| text(format!("{i:02} {PARAGRAPH}")).into_element()),
+                    )
+                })
+                .size_full(),
+            ),
+        )
+    }
+
+    let mut c = words_core();
+    c.mount_root(&crate::element::Root::of::<Dialog>());
+    let mut first = c.commit().unwrap();
+    let modal = first.items.iter().find_map(|item| match item {
+        MountItem::Create {
+            id,
+            kind: ViewKind::Modal,
+        } => Some(*id),
+        _ => None,
+    });
+    let modal = modal.unwrap();
+    c.set_root_size(modal, size_pt(200.0, 100.0), Default::default());
+    while let Some(batch) = c.commit() {
+        first.items.extend(batch.items);
+    }
+    let (list, read) = list_and_text(&first, "40");
+    let mut platform = ScrollingPlatform::default();
+    platform.apply(&first, list, 100.0);
+    platform.y = c.measure(read).unwrap().page.y.0 + 5.0;
+    settle_scrolls(&mut c, &mut platform, list, 100.0);
+    let at = c.measure(read).unwrap().page.y;
+    for width in [150.0, 90.0, 60.0, 200.0] {
+        c.set_root_size(modal, size_pt(width, 100.0), Default::default());
+        platform.apply(&c.commit().unwrap(), list, 100.0);
+        settle_scrolls(&mut c, &mut platform, list, 100.0);
+        assert_eq!(c.measure(read).unwrap().page.y, at, "{width} wide");
+    }
+}
+
+/// A list that follows its end stays there; scrolled up into its last row, it
+/// keeps what it shows.
+#[test]
+fn a_list_that_follows_its_end_keeps_its_place_in_a_tall_row() {
+    use crate::prelude::*;
+
+    #[component]
+    fn Chat() -> impl IntoElement {
+        list(3, |at| {
+            let paragraphs = if at.index() == 2 { 60 } else { 2 };
+            view().children(
+                (0..paragraphs).map(|i| text(format!("{i:02} {PARAGRAPH}")).into_element()),
+            )
+        })
+        .follow_end(px(40.0))
+        .size_full()
+    }
+
+    for at_end in [true, false] {
+        for live in [true, false] {
+            let mut c = words_core();
+            c.mount_root(&crate::element::Root::of::<Chat>());
+            let first = c.commit().unwrap();
+            let (list, read) = list_and_text(&first, "40");
+            let mut platform = ScrollingPlatform::default();
+            platform.apply(&first, list, 100.0);
+            settle_scrolls(&mut c, &mut platform, list, 100.0);
+            platform.y = 0.0;
+            settle_scrolls(&mut c, &mut platform, list, 100.0);
+            platform.y = if at_end {
+                platform.content - 100.0
+            } else {
+                c.measure(read).unwrap().page.y.0 + 5.0
+            };
+            settle_scrolls(&mut c, &mut platform, list, 100.0);
+            let at = c.measure(read).unwrap().page.y;
+            for width in [190.0, 150.0, 90.0, 60.0, 150.0, 200.0] {
+                c.set_resizing(live);
+                c.set_viewport(size_pt(width, 100.0));
+                platform.apply(&c.commit().unwrap(), list, 100.0);
+                settle_scrolls(&mut c, &mut platform, list, 100.0);
+                c.set_resizing(false);
+                settle_scrolls(&mut c, &mut platform, list, 100.0);
+                if at_end {
+                    assert_eq!(platform.y, platform.content - 100.0, "{width} wide");
+                } else {
+                    let now = c.measure(read).unwrap().page.y;
+                    assert_eq!(now, at, "{width} wide, live: {live}");
+                }
+            }
+        }
+    }
+}
+
+/// A list virtualized against the list around it scrolls that one by what its
+/// own rows changed: the outer one does not add the same move again.
+#[test]
+fn a_list_in_a_row_of_a_list_keeps_what_shows_through_a_resize_once() {
+    use crate::prelude::*;
+
+    #[component]
+    fn Nested() -> impl IntoElement {
+        list(3, |_| {
+            view().child(text(PARAGRAPH)).child(
+                list(60, |at| {
+                    text(move || format!("{:02} {PARAGRAPH}", at.index()))
+                })
+                .estimated_item_size(px(32.0))
+                .viewport(crate::ListViewport::Parent),
+            )
+        })
+        .estimated_item_size(px(1950.0))
+        .size_full()
+    }
+
+    let mut c = words_core();
+    c.mount_root(&crate::element::Root::of::<Nested>());
+    let first = c.commit().unwrap();
+    let (list, _) = list_and_text(&first, "00");
+    let mut platform = ScrollingPlatform::default();
+    platform.apply(&first, list, 100.0);
+    settle_scrolls(&mut c, &mut platform, list, 100.0);
+    // Down to row 20 of the first inner list, as a reader gets there.
+    let mut seen = first;
+    while platform.y < 32.0 + 20.0 * 32.0 + 5.0 {
+        platform.y += 45.0;
+        c.set_scroll_offset(list, point(px(0.0), px(platform.y)), platform.applied);
+        while let Some(batch) = c.commit() {
+            platform.apply(&batch, list, 100.0);
+            c.set_scroll_offset(list, point(px(0.0), px(platform.y)), platform.applied);
+            seen.items.extend(batch.items);
+        }
+    }
+    seen.items.reverse();
+    let (_, read) = list_and_text(&seen, "20");
+    let at = c.measure(read).unwrap().page.y.0;
+    for width in [190.0, 150.0, 90.0, 60.0, 150.0, 200.0] {
+        c.set_viewport(size_pt(width, 100.0));
+        settle_scrolls(&mut c, &mut platform, list, 100.0);
+        // The inner list keeps its place to a line of the text above it.
+        let moved = c.measure(read).unwrap().page.y.0 - at;
+        assert!(moved.abs() <= 16.0, "{width} wide: moved by {moved}");
+    }
+}
+
+/// The view a resize would keep in place can go as the window gets narrow
+/// (`hidden md:block`): the list stays where it is.
+#[test]
+fn a_list_stays_as_a_resize_hides_what_it_shows_inside_a_tall_row() {
+    use crate::prelude::*;
+
+    #[component]
+    fn Doc() -> impl IntoElement {
+        list(1, |_| {
+            view().children((0..60).map(|i| text(format!("{i:02} {PARAGRAPH}")).into_element()))
+        })
+        .size_full()
+    }
+
+    let mut c = words_core();
+    c.mount_root(&crate::element::Root::of::<Doc>());
+    let first = c.commit().unwrap();
+    let (list, read) = list_and_text(&first, "40");
+    let mut platform = ScrollingPlatform::default();
+    platform.apply(&first, list, 100.0);
+    platform.y = c.measure(read).unwrap().page.y.0 + 5.0;
+    settle_scrolls(&mut c, &mut platform, list, 100.0);
+    let at = platform.y;
+    c.set_viewport(size_pt(150.0, 100.0));
+    apply(
+        &mut c,
+        vec![style_op(read, &[("display", StyleValue::Str("none"))])],
+    );
+    settle_scrolls(&mut c, &mut platform, list, 100.0);
+    assert_eq!(platform.y, at);
+}
+
+/// In a burst of resizes the app can scroll to a row whose cell was another
+/// row's just before: where that one's views were says nothing of this row.
+#[test]
+fn a_scroll_to_another_tall_row_in_a_resize_lands_where_it_says() {
+    use crate::prelude::*;
+
+    #[component]
+    fn Doc() -> impl IntoElement {
+        list(12, |at| {
+            view()
+                .child(view().h(move || px(40.0 * (1 + at.index() % 4) as f32)))
+                .child(view().h(px(100.0)))
+                .child(view().h(px(100.0)))
+        })
+        .estimated_item_size(px(300.0))
+        .size_full()
+    }
+
+    for to in [1, 4, 7, 10] {
+        let mut c = words_core();
+        c.mount_root(&crate::element::Root::of::<Doc>());
+        let first = c.commit().unwrap();
+        let list = first.items.iter().find_map(|item| match item {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        });
+        let list = list.unwrap();
+        let mut platform = ScrollingPlatform::default();
+        platform.apply(&first, list, 100.0);
+        // Every row was shown, and measured, once.
+        for y in (0..3600).step_by(60) {
+            platform.y = y as f32;
+            settle_scrolls(&mut c, &mut platform, list, 100.0);
+        }
+        platform.y = 0.0;
+        settle_scrolls(&mut c, &mut platform, list, 100.0);
+        // In the last part of row `to`.
+        let start: u32 = (0..to).map(|i| 200 + 40 * (1 + i % 4)).sum();
+        let y = (start + 40 * (1 + to % 4) + 130) as f32;
+        c.set_resizing(true);
+        c.set_viewport(size_pt(200.0, 101.0));
+        let command = Command::ScrollTo {
+            x: px(0.0),
+            y: px(y),
+            animated: false,
+        };
+        c.apply(Op::Command { id: list, command }).unwrap();
+        platform.apply(&c.commit().unwrap(), list, 101.0);
+        settle_scrolls(&mut c, &mut platform, list, 101.0);
+        assert_eq!(platform.y, y, "row {to}");
+    }
+}

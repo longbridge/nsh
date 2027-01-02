@@ -39,6 +39,7 @@ impl<M: TextEngine> Core<M> {
             resize_settling: false,
             resized_roots: Vec::new(),
             resized_anchors: Vec::new(),
+            row_anchors: Vec::new(),
             work: WorkCounts::default(),
             phase_clock: PhaseClock::default(),
             pending_text: Vec::new(),

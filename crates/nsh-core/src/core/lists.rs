@@ -497,6 +497,9 @@ impl<M: TextEngine> Core<M> {
             }
         }
 
+        if !self.row_anchors.is_empty() {
+            anchor += self.keep_in_row(key);
+        }
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         for row in ready.iter().flatten() {
             // A cell waiting for JS keeps its estimate until the holder
@@ -630,6 +633,7 @@ impl<M: TextEngine> Core<M> {
             let end = list.target_offset(PinTarget::End);
             list.pin(Some(PinTarget::End), end, true);
             retarget = Some(end);
+            resize_anchor::forget_row_anchor(&mut self.row_anchors, key);
         }
 
         // The End key's commands, if any, are resolved below with the
@@ -685,6 +689,7 @@ impl<M: TextEngine> Core<M> {
             };
             // An offset of the app's own ends the pin.
             list.pin(pin, offset, animated);
+            resize_anchor::forget_row_anchor(&mut self.row_anchors, key);
             // A new command replaces the pin's retargeting.
             retarget = None;
             if !animated {

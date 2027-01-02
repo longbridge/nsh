@@ -8,7 +8,9 @@
 //! past its start notes the first view it shows; after the layout it scrolls
 //! by as much as that view moved, in the same batch. Lists anchor their own
 //! rows (`ListState::measured`), and so do the lists virtualized against a
-//! scroll view.
+//! scroll view. A row keeps its start there, so a vertical list also notes the
+//! first view it shows inside the row its viewport's start cuts
+//! ([`RowAnchor`]): in a row taller than the viewport, that is what is read.
 //!
 //! A separate window or a modal that changes size does so for its own scroll
 //! views only, each noted as the layout reaches it.
@@ -38,6 +40,18 @@ pub(super) struct ResizeAnchor {
     /// before the layout, and the offset at the new scale.
     ids: (NodeId, NodeId),
     pub(super) offset: (f32, f32),
+}
+
+/// The view a list keeps in place inside the row its viewport's start cuts.
+pub(super) struct RowAnchor {
+    list: Key,
+    /// `NO_KEY` once there is nothing to keep.
+    cell: Key,
+    anchor: Key,
+    /// The anchor's id: its key can go to another view before the layout.
+    id: NodeId,
+    /// Where it was in the cell.
+    at: f32,
 }
 
 impl ResizeAnchor {
@@ -71,6 +85,16 @@ impl ResizeAnchor {
 #[inline(never)]
 pub(super) fn free(_: Vec<ResizeAnchor>) {}
 
+/// A command scrolls list `key`: it no longer keeps what it showed. The note
+/// stays, without its cell, so that no later round makes another.
+#[cold]
+#[inline(never)]
+pub(super) fn forget_row_anchor(anchors: &mut [RowAnchor], key: Key) {
+    if let Some(a) = anchors.iter_mut().find(|a| a.list == key) {
+        a.cell = NO_KEY;
+    }
+}
+
 impl<M: TextEngine> Core<M> {
     /// What the scroll views show now, from where the last commit put it.
     pub(super) fn resize_anchors(&self) -> Vec<ResizeAnchor> {
@@ -94,6 +118,107 @@ impl<M: TextEngine> Core<M> {
         {
             self.resized_anchors.push(anchor);
         }
+        if self.nodes[key as usize].list.is_some()
+            && self.in_resized_root(key)
+            && self.row_anchors.iter().all(|a| a.list != key)
+            && let Some(anchor) = self.note_row_anchor(key)
+        {
+            self.row_anchors.push(anchor);
+        }
+    }
+
+    /// What the lists show inside their cut rows, before a resize's layout.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_row_anchors(&mut self) {
+        let mut anchors = std::mem::take(&mut self.row_anchors);
+        anchors.extend((self.lists.iter()).filter_map(|&key| self.note_row_anchor(key)));
+        self.row_anchors = anchors;
+    }
+
+    fn note_row_anchor(&self, key: Key) -> Option<RowAnchor> {
+        let node = &self.nodes[key as usize];
+        // The lists virtualized against it, in its rows, scroll it by what
+        // they measure.
+        if !node.scroll.as_ref()?.dependents.is_empty() {
+            return None;
+        }
+        let (cell, into) = node.list.as_ref()?.cut_cell()?;
+        let (anchor, y) = self.first_shown(cell, node, into)?;
+        // At the row's start, it stays where that does.
+        if y == 0.0 {
+            return None;
+        }
+        Some(RowAnchor {
+            list: key,
+            cell,
+            anchor,
+            id: self.nodes[anchor as usize].id,
+            at: self.laid_out_y(cell, anchor)?.0,
+        })
+    }
+
+    /// Measures the row list `key` keeps a view of in place, if it is to be:
+    /// returns how far to scroll, as `ListState::measured` does.
+    ///
+    /// It finds the row itself: handed those `Core::update_list` measures, that
+    /// loop is compiled to more instructions for each of them.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn keep_in_row(&mut self, key: Key) -> f32 {
+        let Some(i) = self.row_anchors.iter().position(|a| a.list == key) else {
+            return 0.0;
+        };
+        let RowAnchor {
+            cell,
+            anchor,
+            id,
+            at,
+            ..
+        } = self.row_anchors[i];
+        let node = &self.nodes[key as usize];
+        let list = node.list.as_ref().expect("list");
+        let slot = list.slots.iter().find(|slot| slot.cell == cell);
+        let Some(index) = slot.and_then(|slot| list.item_to_measure(slot)) else {
+            return 0.0;
+        };
+        // Waiting for its render, the cell is not measured in this round.
+        if self.awaiting_renders.binary_search(&cell).is_ok() {
+            return 0.0;
+        }
+        // Hidden at the new width, it is nowhere.
+        let y = (self.nodes.get(anchor as usize))
+            .filter(|node| node.id == id && !self.displays_none(anchor))
+            .and_then(|_| self.laid_out_y(cell, anchor));
+        let Some((y, height)) = y else {
+            self.row_anchors[i].cell = NO_KEY;
+            return 0.0;
+        };
+        // A later round of the commit goes on from here.
+        self.row_anchors[i].at = y;
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        list.measured_cut(index, height, y - at)
+    }
+
+    /// Where the last layout put view `key` in `cell`, if it is still inside,
+    /// and how high the cell is: a list measures its cells before their views
+    /// get their frames. From the pixels the two boxes' edges are on, which is
+    /// what the frames between them add up to, without rounding each of those.
+    pub(super) fn laid_out_y(&self, cell: Key, key: Key) -> Option<(f32, f32)> {
+        let mut at = key;
+        while at != cell {
+            at = self.nodes.get(at as usize)?.parent;
+        }
+        let ratio = self.frame_ratio().height;
+        let edges_of = |key: Key| {
+            let layout = self.nodes.get(key as usize)?.layout?;
+            let l = self.layout.unrounded_layout(layout);
+            let y = self.layout_origin(layout).y + l.location.y;
+            Some(edges(y, l.size.height, ratio))
+        };
+        let ((start, end), (y, _)) = (edges_of(cell)?, edges_of(key)?);
+        let points = |pixels: f64| (pixels / f64::from(ratio)) as f32;
+        Some((points(y - start), points(end - start)))
     }
 
     /// Whether an earlier round of this commit sent the view an app's scroll:
@@ -202,7 +327,7 @@ impl<M: TextEngine> Core<M> {
                         && !node.view_style.hidden
                         && !node.is_layout_root()
                         && !self.is_out_of_flow(node))
-                    .then_some((key, y, node.scroll.is_some() || node.children.is_empty()))
+                    .then(|| (key, y, node.scroll.is_some() || node.children.is_empty()))
                 });
             let Some((key, y, innermost)) = next else {
                 return found;

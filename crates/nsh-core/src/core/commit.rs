@@ -144,6 +144,7 @@ impl<M: TextEngine> Core<M> {
         if quit {
             self.commit_round(&mut Vec::new(), item_type);
         }
+        self.row_anchors.clear();
         // Commands too can make culled views after layout.
         self.flush_overflow();
         self.flush_list_content_sizes();
@@ -412,6 +413,9 @@ impl<M: TextEngine> Core<M> {
                 && commit_anchors.is_empty()
             {
                 *commit_anchors = self.resize_anchors();
+                if !self.lists.is_empty() && self.row_anchors.is_empty() {
+                    self.note_row_anchors();
+                }
             }
             // These are of every scroll view. Otherwise the walks below note
             // those of resized windows (`Core::anchor_before_frames`).

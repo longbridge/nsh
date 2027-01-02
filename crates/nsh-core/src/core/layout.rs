@@ -1215,6 +1215,10 @@ impl<M: TextEngine> Core<M> {
     /// Makes the final layout of every queued text block whose content or
     /// box changed, and emits it.
     pub(super) fn flush_text(&mut self) {
+        // As in most commits of a scroll.
+        if self.pending_text.is_empty() && self.measure_cache.prepared_layouts.is_empty() {
+            return;
+        }
         let mut pending = std::mem::take(&mut self.pending_text);
         if self.text_engine.prepares_in_batches() && pending.len() >= 2 {
             let ratio = self.frame_ratio().width;
@@ -1268,6 +1272,9 @@ impl<M: TextEngine> Core<M> {
         }
         // Attachment views to place: (block, its final layout, content box).
         let mut placements: Vec<(Key, TextLayout, Bounds<Points>)> = Vec::new();
+        // Whether the last text's parent is hidden: paragraphs beside each
+        // other, all queued by a resize, look up what is around them once.
+        let mut around = (NO_KEY, false);
         for &key in &pending {
             let Some(node) = self.nodes.get_mut(key as usize) else {
                 continue;
@@ -1278,6 +1285,7 @@ impl<M: TextEngine> Core<M> {
             // Shrinking stops at a tenth: smaller is unreadable anyway.
             let paragraph = node.rare().paragraph;
             let fit = paragraph.fit.then_some(paragraph.min_font_scale.max(0.1));
+            let parent = node.parent;
             let (id, created, Some(layout)) = (node.id, node.created, node.layout) else {
                 continue;
             };
@@ -1296,7 +1304,10 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             // Whatever Taffy keeps for it (`emit_frames_in`).
-            let hidden = self.displays_none(key);
+            if around.0 != parent {
+                around = (parent, self.displays_none(parent));
+            }
+            let hidden = around.1 || self.layout.displays_none(layout);
             let mut content = if hidden {
                 Bounds::default()
             } else {
