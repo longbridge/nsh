@@ -163,6 +163,8 @@ mod player {
     struct Shared {
         /// The latest frame not taken yet.
         frame: Mutex<Option<Frame>>,
+        /// The buffer of the last preroll, whose sample is still to come.
+        prerolled: Mutex<Option<gst::Buffer>>,
         /// A wake is queued on the main thread.
         woken: AtomicBool,
         /// The surface and node of the video, and the source's serial.
@@ -173,16 +175,34 @@ mod player {
 
     impl Shared {
         /// Keeps the picture of `sample` for the main thread to show.
-        fn show(
-            self: &Arc<Self>,
-            sample: Result<gst::Sample, gst::glib::BoolError>,
-        ) -> Result<gst::FlowSuccess, gst::FlowError> {
-            let sample = sample.map_err(|_| gst::FlowError::Eos)?;
-            if let Some(frame) = to_frame(&sample) {
+        fn show(self: &Arc<Self>, sample: &gst::Sample) {
+            if let Some(frame) = to_frame(sample) {
                 *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
                 self.wake();
             }
-            Ok(gst::FlowSuccess::Ok)
+        }
+
+        /// Shows the frame a pipeline stops at, paused or about to play.
+        fn preroll(self: &Arc<Self>, sample: &gst::Sample) {
+            *self.prerolled.lock().unwrap_or_else(|e| e.into_inner()) = sample.buffer_owned();
+            self.show(sample);
+        }
+
+        /// Shows the next frame of a playing pipeline. The first one after a
+        /// preroll is the preroll's own buffer, which shows already.
+        fn sample(self: &Arc<Self>, sample: &gst::Sample) {
+            let prerolled = self
+                .prerolled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let shown = prerolled
+                .as_deref()
+                .zip(sample.buffer())
+                .is_some_and(|(a, b)| std::ptr::eq(a, b));
+            if !shown {
+                self.show(sample);
+            }
         }
 
         /// Asks the main thread to take the frame and drain the bus (once
@@ -380,6 +400,7 @@ mod player {
             };
             let shared = Arc::new(Shared {
                 frame: Mutex::new(None),
+                prerolled: Mutex::default(),
                 woken: AtomicBool::new(false),
                 key: surface.key(),
                 id: self.id,
@@ -963,10 +984,16 @@ mod player {
         let (samples, prerolls) = (shared.clone(), shared.clone());
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
-                .new_sample(move |sink| samples.show(sink.pull_sample()))
+                .new_sample(move |sink| {
+                    samples.sample(&sink.pull_sample().map_err(|_| gst::FlowError::Eos)?);
+                    Ok(gst::FlowSuccess::Ok)
+                })
                 // While paused, the first frame and the one a seek lands on
                 // come only as prerolls.
-                .new_preroll(move |sink| prerolls.show(sink.pull_preroll()))
+                .new_preroll(move |sink| {
+                    prerolls.preroll(&sink.pull_preroll().map_err(|_| gst::FlowError::Eos)?);
+                    Ok(gst::FlowSuccess::Ok)
+                })
                 .build(),
         );
         sink
@@ -1019,6 +1046,7 @@ mod player {
             gst::init().unwrap();
             Arc::new(Shared {
                 frame: Mutex::new(None),
+                prerolled: Mutex::default(),
                 woken: AtomicBool::new(false),
                 key: 0,
                 id: 0,
@@ -1046,7 +1074,17 @@ mod player {
             source.push_buffer(gst::Buffer::from_slice([7; 8])).unwrap();
             let (result, state, _) = pipeline.state(gst::ClockTime::from_seconds(10));
             let frame = shared.frame.lock().unwrap().take();
+            // Playing sends the same buffer again.
+            source.end_of_stream().unwrap();
+            pipeline.set_state(gst::State::Playing).unwrap();
+            let end = pipeline.bus().unwrap().timed_pop_filtered(
+                gst::ClockTime::from_seconds(10),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            let again = shared.frame.lock().unwrap().take();
             pipeline.set_state(gst::State::Null).unwrap();
+            assert_eq!(end.map(|end| end.type_()), Some(gst::MessageType::Eos));
+            assert!(again.is_none(), "the first frame was converted twice");
             assert!(result.is_ok());
             assert_eq!(state, gst::State::Paused);
             assert_eq!(frame.map(|frame| frame.size), Some((2, 1)));
