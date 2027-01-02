@@ -6728,17 +6728,38 @@ fn relations_dirty_gate_skips_unrelated_commits_and_syncs_all_kinds() {
 
     // Tooltip and fallback image button kinds also settle cleanly.
     add(&mut c, 12, Tag::View, ROOT_ID, &[]);
-    add(&mut c, 14, Tag::Text, ROOT_ID, &[]);
     apply(
         &mut c,
         vec![
-            Op::CreateText {
+            Op::Create {
+                id: 14,
+                tag: Tag::View,
+            },
+            Op::Create {
                 id: 15,
-                text: "Tip".into(),
+                tag: Tag::Text,
             },
             Op::Insert {
                 parent: 14,
                 child: 15,
+                before: None,
+            },
+            Op::Create {
+                id: 16,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 14,
+                child: 16,
+                before: None,
+            },
+            Op::CreateText {
+                id: 17,
+                text: "Tip".into(),
+            },
+            Op::Insert {
+                parent: 15,
+                child: 17,
                 before: None,
             },
             Op::SetProp {
@@ -6755,6 +6776,20 @@ fn relations_dirty_gate_skips_unrelated_commits_and_syncs_all_kinds() {
             .as_ref()
             .and_then(|p| p.accessibility.label.as_deref()),
         Some("Tip")
+    );
+    assert!(!c.relations_dirty);
+
+    // Retagging an uncreated view inside tooltip content to an image
+    // invalidates `plain_text` and clears the owner's fallback tooltip label.
+    assert!(c.retag(16, Tag::Image));
+    assert!(c.relations_dirty);
+    c.commit().unwrap();
+    assert_eq!(
+        c.nodes[k12 as usize]
+            .props
+            .as_ref()
+            .and_then(|p| p.accessibility.label.as_deref()),
+        None
     );
 }
 

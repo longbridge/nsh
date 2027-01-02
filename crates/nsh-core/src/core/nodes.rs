@@ -553,6 +553,7 @@ impl<M: TextEngine> Core<M> {
             .set_node_context(layout, leaf_context(kind, self.merge_paint_spans()));
         self.take_shader_role(key, tag);
         self.became(key);
+        self.mark_relations_dirty();
         // A native component made in its place reads its style's accent.
         self.sync_accent(key);
         // What a terminal's layout takes from its kind (a scroll view's

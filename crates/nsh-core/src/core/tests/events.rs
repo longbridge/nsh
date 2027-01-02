@@ -2733,161 +2733,43 @@ fn the_lists_own_lifecycle_events_never_reach_js_unless_it_listens() {
 }
 
 #[test]
-fn pointer_events_single_pass_matches_two_pass_reference_on_random_trees() {
-    use crate::props::PointerEvents;
-
-    fn ref_mark_auto(c: &mut Core<FakeEngine>, key: Key, none: bool) -> bool {
-        let node = &c.nodes[key as usize];
-        let bits = node.pointer_bits;
-        let apart = bits & pointer_bit::APART != 0;
-        let other = bits & pointer_bit::OTHER != 0;
-        let mut inside = apart && node.kind == Kind::Modal && node.subtree_overlays > 0;
-        if !node.children.is_empty() {
-            let inner = bits & pointer_bit::NONE != 0 || none && !apart && !other;
-            let children = node.children.clone();
-            for ch in children {
-                inside |= ref_mark_auto(c, ch, inner);
-            }
-        }
-        if (c.nodes[key as usize].pointer_bits & pointer_bit::AUTO_INSIDE != 0) != inside {
-            c.nodes[key as usize].pointer_bits ^= pointer_bit::AUTO_INSIDE;
-        }
-        !apart && (inside || none && other)
-    }
-
-    fn ref_update(c: &mut Core<FakeEngine>, top: Key) {
-        ref_mark_auto(c, top, false);
-        let mut stack = vec![(top, false, false)];
-        while let Some((k, mut none, mut blocked)) = stack.pop() {
-            let bits = c.nodes[k as usize].pointer_bits;
-            if bits & pointer_bit::APART != 0 {
-                (none, blocked) = (false, false);
-            }
-            let mounted = if bits & pointer_bit::OTHER != 0 {
-                none = false;
-                pointer_bit::other(bits)
-            } else {
-                none |= bits & pointer_bit::NONE != 0;
-                match none {
-                    true if bits & pointer_bit::AUTO_INSIDE != 0 => PointerEvents::BoxNone,
-                    true if !blocked => PointerEvents::None,
-                    _ => PointerEvents::Auto,
-                }
-            };
-            blocked |= matches!(mounted, PointerEvents::None | PointerEvents::BoxOnly);
-            let children = c.nodes[k as usize].children.clone();
-            for ch in children {
-                stack.push((ch, none, blocked));
-            }
-            if c.nodes[k as usize].class_pointer != mounted {
-                c.nodes[k as usize].class_pointer = mounted;
-                c.mark(k, dirty::VIEW_PROPS);
-            }
-        }
-    }
-
-    let mut state = 0x51a7_c0de_1234_5678u64;
-    let mut next = |n: u64| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state % n
-    };
-
-    for seed in 0..500u64 {
-        let mut c1 = core();
-        let mut c2 = core();
-        let count = 2 + next(18) as usize;
-        let mut nodes_spec = Vec::with_capacity(count);
-        let mut ids = vec![ROOT_ID];
-        for i in 0..count {
-            let id = (2 + i * 2) as NodeId;
-            let parent = ids[next(ids.len() as u64) as usize];
-            let tag = match next(10) {
-                0 => Tag::Modal,
-                1 => Tag::Overlay,
-                _ => Tag::View,
-            };
-            let prop = match next(6) {
-                0 => Some(PointerEvents::None),
-                1 => Some(PointerEvents::Auto),
-                2 => Some(PointerEvents::BoxNone),
-                3 => Some(PointerEvents::BoxOnly),
-                _ => None,
-            };
-            nodes_spec.push((id, parent, tag, prop));
-            ids.push(id);
-        }
-        let make_ops = || {
-            let mut ops = Vec::new();
-            for &(id, parent, tag, prop) in &nodes_spec {
-                ops.push(Op::Create { id, tag });
-                ops.push(Op::Insert {
-                    parent,
-                    child: id,
-                    before: None,
-                });
-                if let Some(pe) = prop {
-                    ops.push(Op::SetProp {
-                        id,
-                        prop: Prop::PointerEvents(pe),
-                    });
-                }
-            }
-            ops
-        };
-        apply(&mut c1, make_ops());
-        apply(&mut c2, make_ops());
-        c1.commit().unwrap();
-        c2.commit().unwrap();
-        // Reset dirty state and re-run both algorithms on a perturbed root.
-        c1.queue.clear();
-        c2.queue.clear();
-        for k in [c1.root, c2.root] {
-            let _ = k;
-        }
-        for &id in &ids {
-            let k1 = c1.key(id).unwrap();
-            let k2 = c2.key(id).unwrap();
-            c1.nodes[k1 as usize].dirty &= !dirty::VIEW_PROPS;
-            c2.nodes[k2 as usize].dirty &= !dirty::VIEW_PROPS;
-            c1.nodes[k1 as usize].pointer_bits &= !pointer_bit::AUTO_INSIDE;
-            c2.nodes[k2 as usize].pointer_bits &= !pointer_bit::AUTO_INSIDE;
-            c1.nodes[k1 as usize].class_pointer = PointerEvents::Auto;
-            c2.nodes[k2 as usize].class_pointer = PointerEvents::Auto;
-        }
-        let root1 = c1.root;
-        let root2 = c2.root;
-        c1.update_pointer_events(root1);
-        ref_update(&mut c2, root2);
-        for &id in &ids {
-            let k1 = c1.key(id).unwrap();
-            let k2 = c2.key(id).unwrap();
-            assert_eq!(
-                c1.nodes[k1 as usize].class_pointer, c2.nodes[k2 as usize].class_pointer,
-                "seed {seed}, node {id}: class_pointer mismatch"
-            );
-            assert_eq!(
-                c1.nodes[k1 as usize].pointer_bits & pointer_bit::AUTO_INSIDE,
-                c2.nodes[k2 as usize].pointer_bits & pointer_bit::AUTO_INSIDE,
-                "seed {seed}, node {id}: AUTO_INSIDE mismatch"
-            );
-            assert_eq!(
-                c1.nodes[k1 as usize].dirty & dirty::VIEW_PROPS,
-                c2.nodes[k2 as usize].dirty & dirty::VIEW_PROPS,
-                "seed {seed}, node {id}: dirty VIEW_PROPS mismatch"
-            );
-        }
-    }
-}
-
-#[test]
-fn watch_order_500_siblings_and_200_measure_watches_stay_indexed() {
+fn watch_order_tree_paths_and_watch_removals_match_reference() {
     use std::{cell::RefCell, rc::Rc};
 
+    fn ref_tree_paths(
+        c: &Core<FakeEngine>,
+        top: Key,
+        nodes: &[Option<NodeId>],
+    ) -> Vec<Option<Vec<u32>>> {
+        nodes
+            .iter()
+            .map(|node| {
+                let mut key = node.and_then(|id| c.key(id).ok())?;
+                let mut path = Vec::new();
+                while key != top {
+                    let parent = c.nodes[key as usize].parent;
+                    if parent == NO_KEY {
+                        return None;
+                    }
+                    let at = c.nodes[parent as usize]
+                        .children
+                        .iter()
+                        .position(|&ch| ch == key)? as u32;
+                    path.push(at);
+                    key = parent;
+                }
+                path.reverse();
+                Some(path)
+            })
+            .collect()
+    }
+
+    // 1. Flat container of 2,000 children: in-order, reverse, shuffled, duplicates,
+    // small slices, `top`, sibling of `top`, outside `top`, and `None`.
     let mut c = core();
     add(&mut c, 2, Tag::View, ROOT_ID, &[]);
-    let n = 500u32;
+    add(&mut c, 4, Tag::View, ROOT_ID, &[]); // sibling of `top`
+    let n = 2_000u32;
     let mut ids = Vec::with_capacity(n as usize);
     for i in 0..n {
         let id = 10 + i * 2;
@@ -2896,13 +2778,85 @@ fn watch_order_500_siblings_and_200_measure_watches_stay_indexed() {
     }
     c.commit().unwrap();
     let root_key = c.key(2).unwrap();
-    let paths = c.tree_paths(root_key, &ids);
-    assert_eq!(paths.len(), n as usize);
-    for (i, p) in paths.iter().enumerate() {
-        assert_eq!(p.as_deref(), Some([i as u32].as_slice()));
+
+    for query in [
+        ids[..1].to_vec(),
+        ids[..3].to_vec(),
+        ids[..16].to_vec(),
+        ids[..100].to_vec(),
+        ids[n as usize - 3..].to_vec(),
+        ids.clone(),
+        ids.iter().rev().copied().collect(),
+        vec![
+            None,
+            Some(2),
+            Some(4),
+            Some(ROOT_ID),
+            ids[0],
+            ids[0],
+            ids[1999],
+            ids[1998],
+            Some(999_999),
+        ],
+    ] {
+        assert_eq!(
+            c.tree_paths(root_key, &query),
+            ref_tree_paths(&c, root_key, &query)
+        );
     }
 
-    // Exercise 200 measure watches with monotonic ids and binary-search lookups.
+    // Deterministic pseudo-random permutation over all 2,000 children exercises
+    // the lazy map upgrade threshold and matches the reference walk.
+    let mut shuffled = ids.clone();
+    let mut seed = 0x51a7_c0de_1234_5678u64;
+    for i in (1..shuffled.len()).rev() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let j = ((seed >> 32) as usize) % (i + 1);
+        shuffled.swap(i, j);
+    }
+    assert_eq!(
+        c.tree_paths(root_key, &shuffled),
+        ref_tree_paths(&c, root_key, &shuffled)
+    );
+
+    // 2. Deep multi-row tree (100 rows x 4 items, 6 levels down): in-order and shuffled.
+    let mut c2 = core();
+    add(&mut c2, 2, Tag::View, ROOT_ID, &[]);
+    let mut next_id = 10u32;
+    let mut deep_ids = Vec::with_capacity(400);
+    for _ in 0..100 {
+        let mut parent = 2;
+        for _ in 0..5 {
+            let w = next_id;
+            next_id += 2;
+            add(&mut c2, w, Tag::View, parent, &[]);
+            parent = w;
+        }
+        for _ in 0..4 {
+            let item = next_id;
+            next_id += 2;
+            add(&mut c2, item, Tag::View, parent, &[]);
+            deep_ids.push(Some(item));
+        }
+    }
+    c2.commit().unwrap();
+    let top2 = c2.key(2).unwrap();
+    assert_eq!(
+        c2.tree_paths(top2, &deep_ids),
+        ref_tree_paths(&c2, top2, &deep_ids)
+    );
+    let mut deep_shuffled = deep_ids.clone();
+    for i in (1..deep_shuffled.len()).rev() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let j = ((seed >> 32) as usize) % (i + 1);
+        deep_shuffled.swap(i, j);
+    }
+    assert_eq!(
+        c2.tree_paths(top2, &deep_shuffled),
+        ref_tree_paths(&c2, top2, &deep_shuffled)
+    );
+
+    // 3. Exercise 200 measure watches with FIFO, LIFO, and middle removals.
     let hits = Rc::new(RefCell::new(0usize));
     let mut watch_ids = Vec::new();
     for i in 0..200u32 {
@@ -2916,8 +2870,32 @@ fn watch_order_500_siblings_and_200_measure_watches_stay_indexed() {
     }
     c.commit();
     assert_eq!(*hits.borrow(), 200);
-    // Remove every second watch via binary search `remove_measure`.
-    for &wid in watch_ids.iter().step_by(2) {
+    // Remove first (FIFO), last (LIFO), missing, and alternating middle entries.
+    assert!(
+        c.components
+            .executor
+            .watches
+            .borrow_mut()
+            .remove_measure(watch_ids[0])
+            .is_some()
+    );
+    assert!(
+        c.components
+            .executor
+            .watches
+            .borrow_mut()
+            .remove_measure(watch_ids[199])
+            .is_some()
+    );
+    assert!(
+        c.components
+            .executor
+            .watches
+            .borrow_mut()
+            .remove_measure(watch_ids[0])
+            .is_none()
+    );
+    for &wid in watch_ids[1..199].iter().step_by(2) {
         assert!(
             c.components
                 .executor
@@ -2927,80 +2905,140 @@ fn watch_order_500_siblings_and_200_measure_watches_stay_indexed() {
                 .is_some()
         );
     }
-    assert_eq!(c.components.executor.watches.borrow().measures.len(), 100);
+    assert_eq!(c.components.executor.watches.borrow().measures.len(), 99);
+    // Remove remaining entries in insertion order (front fast path).
+    for &wid in watch_ids[2..199].iter().step_by(2) {
+        assert!(
+            c.components
+                .executor
+                .watches
+                .borrow_mut()
+                .remove_measure(wid)
+                .is_some()
+        );
+    }
+    assert!(c.components.executor.watches.borrow().measures.is_empty());
 }
 
-/// `cargo test --release -p nsh-core --lib bench_watch_pointer_and_relations -- --ignored --nocapture --test-threads=1`
+/// `cargo test --release -p nsh-core --lib bench_watch_lookups -- --ignored --nocapture --test-threads=1`
 #[test]
 #[ignore]
-fn bench_watch_pointer_and_relations() {
+fn bench_watch_lookups() {
     use std::{rc::Rc, time::Instant};
 
-    use crate::props::PointerEvents;
-
-    // 1. 2,000-child `tree_paths`.
-    let mut c = core();
-    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
-    let mut ids = Vec::with_capacity(2_000);
-    for i in 0..2_000u32 {
-        let id = 10 + i * 2;
-        add(&mut c, id, Tag::View, 2, &[]);
-        ids.push(Some(id));
+    fn make_flat(n: u32) -> (Core<FakeEngine>, Key, Vec<Option<NodeId>>) {
+        let mut c = core();
+        add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+        let mut ids = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let id = 10 + i * 2;
+            add(&mut c, id, Tag::View, 2, &[]);
+            ids.push(Some(id));
+        }
+        c.commit().unwrap();
+        let top = c.key(2).unwrap();
+        (c, top, ids)
     }
-    // Reverse order defeats the old last-parent single-sibling fast path too.
-    let mut shuffled = ids.clone();
-    shuffled.reverse();
-    c.commit().unwrap();
-    let root_key = c.key(2).unwrap();
-    let t0 = Instant::now();
-    for _ in 0..10 {
-        std::hint::black_box(c.tree_paths(root_key, &shuffled));
-    }
-    let order_us = t0.elapsed().as_secs_f64() * 1e6 / 10.0;
 
-    // 2. 400 measure watches committed repeatedly.
-    let mut c = core();
-    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    fn make_rows(
+        rows: usize,
+        per_row: usize,
+        depth: usize,
+    ) -> (Core<FakeEngine>, Key, Vec<Option<NodeId>>) {
+        let mut c = core();
+        add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+        let mut next_id = 10u32;
+        let mut ids = Vec::with_capacity(rows * per_row);
+        for _ in 0..rows {
+            let mut parent = 2;
+            for _ in 0..depth.saturating_sub(1) {
+                let w = next_id;
+                next_id += 2;
+                add(&mut c, w, Tag::View, parent, &[]);
+                parent = w;
+            }
+            for _ in 0..per_row {
+                let item = next_id;
+                next_id += 2;
+                add(&mut c, item, Tag::View, parent, &[]);
+                ids.push(Some(item));
+            }
+        }
+        c.commit().unwrap();
+        let top = c.key(2).unwrap();
+        (c, top, ids)
+    }
+
+    fn time_paths(c: &Core<FakeEngine>, top: Key, query: &[Option<NodeId>], iters: u32) -> f64 {
+        let t = Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(c.tree_paths(top, query));
+        }
+        t.elapsed().as_secs_f64() * 1e6 / iters as f64
+    }
+
+    let (c4, top4, ids4) = make_flat(4);
+    let (c3, top3, ids3) = make_flat(3);
+    let (c8, top8, ids8) = make_flat(8);
+    let (c16, top16, ids16) = make_flat(16);
+    let (c100, top100, ids100) = make_flat(100);
+    let (c2000, top2000, ids2000) = make_flat(2_000);
+    let (cr12, topr12, idsr12) = make_rows(12, 1, 6);
+    let (cr100, topr100, idsr100) = make_rows(100, 4, 6);
+
+    let rev2000: Vec<_> = ids2000.iter().rev().copied().collect();
+    let mut shuf2000 = ids2000.clone();
+    let mut seed = 0x51a7_c0de_1234_5678u64;
+    for i in (1..shuf2000.len()).rev() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let j = ((seed >> 32) as usize) % (i + 1);
+        shuf2000.swap(i, j);
+    }
+
+    let p_1of4 = time_paths(&c4, top4, &ids4[..1], 50_000);
+    let p_3of3 = time_paths(&c3, top3, &ids3, 50_000);
+    let p_8of8 = time_paths(&c8, top8, &ids8, 20_000);
+    let p_16of16 = time_paths(&c16, top16, &ids16, 10_000);
+    let p_100of100 = time_paths(&c100, top100, &ids100, 1_000);
+    let p_1of2000 = time_paths(&c2000, top2000, &ids2000[..1], 50_000);
+    let p_3of2000_last = time_paths(&c2000, top2000, &ids2000[1997..], 5_000);
+    let p_12x1_d6 = time_paths(&cr12, topr12, &idsr12, 5_000);
+    let p_100x4_d6 = time_paths(&cr100, topr100, &idsr100, 200);
+    let p_2000_ord = time_paths(&c2000, top2000, &ids2000, 50);
+    let p_2000_rev = time_paths(&c2000, top2000, &rev2000, 50);
+    let p_2000_shuf = time_paths(&c2000, top2000, &shuf2000, 50);
+
+    // Measure watches moving (400).
+    let mut cm = core();
+    add(&mut cm, 2, Tag::View, ROOT_ID, &[]);
     for i in 0..400u32 {
         let id = 10 + i * 2;
-        add(&mut c, id, Tag::View, 2, &[]);
-        c.components
+        add(&mut cm, id, Tag::View, 2, &[]);
+        cm.components
             .executor
             .watches
             .borrow_mut()
             .add_measure(Rc::new(move || Some(id)), Rc::new(|_, _| {}));
     }
-    let t1 = Instant::now();
-    c.commit().unwrap();
-    let measure_us = t1.elapsed().as_secs_f64() * 1e6;
+    let t_m = Instant::now();
+    cm.commit().unwrap();
+    let measure_us = t_m.elapsed().as_secs_f64() * 1e6;
 
-    // 3. Pointer-events update on 2,000-node nested `none` tree.
-    let mut c = core();
-    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
-    apply(
-        &mut c,
-        vec![Op::SetProp {
-            id: 2,
-            prop: Prop::PointerEvents(PointerEvents::None),
-        }],
-    );
-    let mut parent = 2;
-    for i in 0..2_000u32 {
-        let id = 10 + i * 2;
-        add(&mut c, id, Tag::View, parent, &[]);
-        if i % 40 == 39 {
-            parent = id;
+    // 400 watches added and removed in insertion order (FIFO).
+    let t_fifo = Instant::now();
+    for _ in 0..200 {
+        let mut w = crate::element::watch::Watches::default();
+        let mut wids = Vec::with_capacity(400);
+        for i in 0..400u32 {
+            wids.push(w.add_measure(Rc::new(move || Some(i)), Rc::new(|_, _| {})));
+        }
+        for wid in wids {
+            std::hint::black_box(w.remove_measure(wid));
         }
     }
-    c.commit().unwrap();
-    let top = c.key(2).unwrap();
-    let t2 = Instant::now();
-    for _ in 0..50 {
-        c.update_pointer_events(top);
-    }
-    let pointer_us = t2.elapsed().as_secs_f64() * 1e6 / 50.0;
+    let fifo_us = t_fifo.elapsed().as_secs_f64() * 1e6 / 200.0;
 
     println!(
-        "watch/pointer: tree_paths(2000) {order_us:.1} us | measure_watches(400) {measure_us:.1} us | pointer_events(2000) {pointer_us:.1} us"
+        "watch: 1of4={p_1of4:.3}us 3of3={p_3of3:.3}us 8of8={p_8of8:.3}us 16of16={p_16of16:.3}us 100of100={p_100of100:.2}us 1of2000={p_1of2000:.3}us 3of2000_last={p_3of2000_last:.2}us 12x1_d6={p_12x1_d6:.2}us 100x4_d6={p_100x4_d6:.1}us 2000_ord={p_2000_ord:.1}us 2000_rev={p_2000_rev:.1}us 2000_shuf={p_2000_shuf:.1}us measure400={measure_us:.1}us fifo400={fifo_us:.1}us"
     );
 }

@@ -211,12 +211,23 @@ impl Watches {
         Some(self.list.remove(i))
     }
 
+    #[inline]
     fn scroll_at(&self, id: u32) -> Option<usize> {
-        let last = self.list.len().checked_sub(1)?;
+        let first = self.list.first()?;
+        if first.id == id {
+            return Some(0);
+        }
+        let last = self.list.len() - 1;
+        if last == 0 {
+            return None;
+        }
         if self.list[last].id == id {
             return Some(last);
         }
-        self.list.binary_search_by_key(&id, |w| w.id).ok()
+        self.list[1..last]
+            .binary_search_by_key(&id, |w| w.id)
+            .ok()
+            .map(|i| i + 1)
     }
 
     /// Adds an order watch, to look at in this round; its id and what
@@ -358,12 +369,23 @@ impl Watches {
         Some(self.focus.remove(i))
     }
 
+    #[inline]
     pub(crate) fn focus_at(&self, id: u32) -> Option<usize> {
-        let last = self.focus.len().checked_sub(1)?;
+        let first = self.focus.first()?;
+        if first.id == id {
+            return Some(0);
+        }
+        let last = self.focus.len() - 1;
+        if last == 0 {
+            return None;
+        }
         if self.focus[last].id == id {
             return Some(last);
         }
-        self.focus.binary_search_by_key(&id, |w| w.id).ok()
+        self.focus[1..last]
+            .binary_search_by_key(&id, |w| w.id)
+            .ok()
+            .map(|i| i + 1)
     }
 
     /// Whether a focus watch has not found its element yet.
@@ -395,12 +417,23 @@ impl Watches {
         Some(self.measures.remove(i))
     }
 
+    #[inline]
     pub(crate) fn measure_at(&self, id: u32) -> Option<usize> {
-        let last = self.measures.len().checked_sub(1)?;
+        let first = self.measures.first()?;
+        if first.id == id {
+            return Some(0);
+        }
+        let last = self.measures.len() - 1;
+        if last == 0 {
+            return None;
+        }
         if self.measures[last].id == id {
             return Some(last);
         }
-        self.measures.binary_search_by_key(&id, |w| w.id).ok()
+        self.measures[1..last]
+            .binary_search_by_key(&id, |w| w.id)
+            .ok()
+            .map(|i| i + 1)
     }
 
     pub(crate) fn add_direction(&mut self, target: RefTarget, rtl: Signal<Option<bool>>) -> u32 {

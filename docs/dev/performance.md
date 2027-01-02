@@ -4,21 +4,32 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
-Watch lookup indexing, dirty-gated relation sync, and single-pass pointer events (`nsh-core` `element/watch.rs`,
-`element/element_ref.rs`, `core/watch.rs`, `core/relations.rs`, `core/classes.rs`, 2026-12-31, Linux x86-64,
-release without LTO, against `f01b33e8d`):
-`scroll_at`, `focus_at`, and `measure_at` binary-search sorted watch lists; `tree_paths` uses lazy per-parent
-child maps at 16+ children; `sync_measure_watches` indexes `measure_ran` and `measure_runs`; `sync_relations`
-is gated by `relations_dirty` with `ElementTarget::watch_relations()` and invalidation hooks across mutators;
-and `visit_pointer_events` computes `AUTO_INSIDE` and `class_pointer` in a single post-order pass. Medians of
-five alternating pairs:
+Watch lookup indexing and dirty-gated relation sync (`nsh-core` `element/watch.rs`, `element/element_ref.rs`,
+`core/watch.rs`, `core/relations.rs`, `core/nodes.rs`, 2027-01-02, Linux x86-64, release without LTO,
+`codegen-units = 16`, one pinned CPU, against `d8cae00ba`): `scroll_at`, `focus_at`, and `measure_at` check
+both ends before binary-searching sorted watch lists; `tree_paths` keeps the allocation-free last-parent
+shortcut with cursor continuation (`last_pos +/- 1`) and builds a per-parent child map only once linear scans
+in that parent exceed its build cost; `sync_measure_watches` indexes `measure_ran` and `measure_runs`; and
+`sync_relations` is gated by `relations_dirty` with `ElementTarget::watch_relations()` and invalidation hooks
+across mutators. Medians of five alternating pairs:
 
 | Case | Before | After | Speedup |
 |---|---:|---:|---:|
-| `tree_paths(2000)` | 432.8 µs | 68.4 µs | 6.33× |
-| `measure_watches(400)` | 462.2 µs | 403.9 µs | 1.14× |
-| `pointer_events(2000)` | 10.3 µs | 10.1 µs | 1.02× |
-| `relations: 500 unrelated commits w/ 400 relators` | 31716.2 µs | 522.1 µs | 60.7× |
+| `tree_paths` (1 of 4) | 0.022 µs | 0.017 µs | 1.29× |
+| `tree_paths` (3 of 3) | 0.038 µs | 0.037 µs | 1.03× |
+| `tree_paths` (8 of 8) | 0.093 µs | 0.091 µs | 1.02× |
+| `tree_paths` (16 of 16) | 0.194 µs | 0.169 µs | 1.15× |
+| `tree_paths` (100 of 100) | 3.320 µs | 1.780 µs | 1.87× |
+| `tree_paths` (1 of 2,000, first) | 0.021 µs | 0.017 µs | 1.24× |
+| `tree_paths` (3 of 2,000, last) | 1.200 µs | 0.430 µs | 2.79× |
+| `tree_paths` (12 rows × 1, depth 6) | 0.320 µs | 0.320 µs | 1.00× |
+| `tree_paths` (100 rows × 4, depth 6) | 10.600 µs | 10.000 µs | 1.06× |
+| `tree_paths` (2,000 in order) | 458.3 µs | 39.8 µs | 11.5× |
+| `tree_paths` (2,000 reverse) | 432.0 µs | 42.3 µs | 10.2× |
+| `tree_paths` (2,000 shuffled) | 427.9 µs | 58.2 µs | 7.35× |
+| `measure_watches(400)` | 471.6 µs | 405.2 µs | 1.16× |
+| `remove_measure(400, FIFO)` | 54.5 µs | 54.8 µs | 0.99× |
+| `relations: 500 unrelated commits w/ 400 relators` | 31623.7 µs | 401.7 µs | 78.7× |
 
 In-place `each` placeholder replacement (`nsh-core` `core/{classes,style,tree}.rs`, 2027-01-01, Linux x86-64,
 release without LTO, 16 codegen units, one pinned CPU). Medians of 12 runs per build, rotating the order
