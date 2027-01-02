@@ -235,6 +235,8 @@ struct Player {
     /// A seek waits for the load: GTK seeks only a prepared stream.
     seek_to: Cell<Option<Duration>>,
     playing: Cell<bool>,
+    /// A `Resume` arrived and has not been answered by a `Paused` yet.
+    unpaused: Cell<bool>,
 }
 
 impl Player {
@@ -263,6 +265,7 @@ impl Player {
             wants_play: Cell::new(false),
             seek_to: Cell::new(None),
             playing: Cell::new(false),
+            unpaused: Cell::new(false),
         });
         if player.file.is_none() {
             player.fail(
@@ -444,6 +447,7 @@ impl Player {
                 let _ = self.stream();
             }
             AudioCommand::Resume { .. } => {
+                self.unpaused.set(true);
                 if self.failed.get() && self.file.is_some() {
                     // Tried again from the start.
                     self.close();
@@ -462,13 +466,20 @@ impl Player {
                 }
             }
             AudioCommand::Pause { .. } => {
-                self.wants_play.set(false);
-                if let Some(stream) = self.current() {
-                    stream.set_playing(false);
-                }
-                if self.playing.replace(false) {
-                    self.report(AudioEvent::Paused);
-                }
+                apply_pause(
+                    &self.unpaused,
+                    &self.playing,
+                    &self.wants_play,
+                    &self.buffering,
+                    || {
+                        if let Some(stream) = self.current() {
+                            stream.set_playing(false);
+                        }
+                    },
+                    |event| {
+                        self.report(event);
+                    },
+                );
             }
             AudioCommand::Seek { position, .. } => {
                 let Some(stream) = self.stream() else { return };
@@ -544,6 +555,31 @@ fn media_error(message: &str) -> String {
     .to_owned()
 }
 
+/// Applies the state transition and event emission for `AudioCommand::Pause`:
+/// clears `unpaused`, `playing`, `wants_play`, and `buffering` before calling
+/// `pause_native` (so any synchronous GTK/GStreamer callback sees paused
+/// flags), then emits `Buffer { buffering: false }` (if buffering) followed by
+/// `Paused` whenever an unacknowledged play was active, waiting to load, ended,
+/// or failed.
+fn apply_pause(
+    unpaused: &Cell<bool>,
+    playing: &Cell<bool>,
+    wants_play: &Cell<bool>,
+    buffering: &Cell<bool>,
+    pause_native: impl FnOnce(),
+    mut emit: impl FnMut(AudioEvent),
+) {
+    let should_ack = unpaused.replace(false) | playing.replace(false) | wants_play.replace(false);
+    let was_buffering = buffering.replace(false);
+    pause_native();
+    if was_buffering {
+        emit(AudioEvent::Buffer { buffering: false });
+    }
+    if should_ack {
+        emit(AudioEvent::Paused);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,5 +598,65 @@ mod tests {
             "Could not open."
         );
         assert_eq!(media_error("plain"), "plain");
+    }
+
+    #[test]
+    fn apply_pause_transitions_state_emits_in_order_and_is_idempotent() {
+        let run = |u, p, w, b| {
+            let unpaused = Cell::new(u);
+            let playing = Cell::new(p);
+            let wants_play = Cell::new(w);
+            let buffering = Cell::new(b);
+            let events = std::cell::RefCell::new(Vec::new());
+            let native_called = Cell::new(false);
+            apply_pause(
+                &unpaused,
+                &playing,
+                &wants_play,
+                &buffering,
+                || {
+                    native_called.set(true);
+                    assert!(!unpaused.get());
+                    assert!(!playing.get());
+                    assert!(!wants_play.get());
+                    assert!(!buffering.get());
+                    assert!(events.borrow().is_empty());
+                },
+                |ev| {
+                    assert!(native_called.get());
+                    events.borrow_mut().push(ev);
+                },
+            );
+            assert!(native_called.get());
+            assert!(!unpaused.get());
+            assert!(!playing.get());
+            assert!(!wants_play.get());
+            assert!(!buffering.get());
+            let mut second = Vec::new();
+            apply_pause(
+                &unpaused,
+                &playing,
+                &wants_play,
+                &buffering,
+                || {},
+                |ev| {
+                    second.push(ev);
+                },
+            );
+            assert!(second.is_empty(), "repeated pause must be idempotent");
+            events.into_inner()
+        };
+        assert_eq!(
+            run(true, false, true, true),
+            vec![AudioEvent::Buffer { buffering: false }, AudioEvent::Paused,]
+        );
+        assert_eq!(run(true, false, true, false), vec![AudioEvent::Paused]);
+        assert_eq!(
+            run(true, true, false, true),
+            vec![AudioEvent::Buffer { buffering: false }, AudioEvent::Paused,]
+        );
+        assert_eq!(run(true, true, true, false), vec![AudioEvent::Paused]);
+        assert_eq!(run(true, false, false, false), vec![AudioEvent::Paused]);
+        assert_eq!(run(false, false, false, false), Vec::<AudioEvent>::new());
     }
 }

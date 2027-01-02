@@ -23,12 +23,34 @@ pub struct AudioCall {
     pub position: Option<Duration>,
 }
 
+#[derive(Clone)]
+enum Sink {
+    Channel(AudioSink),
+    #[cfg(test)]
+    Recorded(Arc<Mutex<Vec<AudioEvent>>>),
+}
+
+impl Sink {
+    fn send(&self, event: AudioEvent) {
+        match self {
+            Self::Channel(sink) => {
+                sink.send(event);
+            }
+            #[cfg(test)]
+            Self::Recorded(events) => {
+                events.lock().expect("recorded audio events").push(event);
+            }
+        }
+    }
+}
+
 /// A player of the fake speaker.
 struct Player {
     src: String,
-    sink: AudioSink,
+    sink: Sink,
     loaded: bool,
     playing: bool,
+    unpaused: bool,
     looped: bool,
 }
 
@@ -122,6 +144,12 @@ fn wav(bytes: &[u8]) -> Option<(Duration, u64)> {
 
 impl AudioBackend for FakeAudio {
     fn command(&self, command: AudioCommand, events: &AudioSink) {
+        self.dispatch(command, Sink::Channel(events.clone()));
+    }
+}
+
+impl FakeAudio {
+    fn dispatch(&self, command: AudioCommand, events: Sink) {
         self.with(|s| {
             let id = command.id();
             let src = s
@@ -186,6 +214,7 @@ impl AudioBackend for FakeAudio {
                             sink: events.clone(),
                             loaded: false,
                             playing: false,
+                            unpaused: false,
                             looped: settings.looped,
                         },
                     );
@@ -200,19 +229,24 @@ impl AudioBackend for FakeAudio {
                                 duration: Some(PLAYER_DURATION),
                             });
                         }
-                        if resume && !player.playing {
-                            player.playing = true;
-                            events.send(AudioEvent::Playing);
+                        if resume {
+                            player.unpaused = true;
+                            if !player.playing {
+                                player.playing = true;
+                                events.send(AudioEvent::Playing);
+                            }
                         }
                     }
                 }
                 AudioCommand::Pause { .. } => {
                     call.command = "pause";
-                    if let Some(player) = s.players.get_mut(&id)
-                        && player.playing
-                    {
+                    if let Some(player) = s.players.get_mut(&id) {
+                        let should_ack =
+                            std::mem::replace(&mut player.unpaused, false) || player.playing;
                         player.playing = false;
-                        events.send(AudioEvent::Paused);
+                        if should_ack {
+                            events.send(AudioEvent::Paused);
+                        }
                     }
                 }
                 AudioCommand::Seek { position, .. } => {
@@ -285,5 +319,63 @@ mod tests {
         assert_eq!(duration.as_millis(), 500);
         assert_eq!(bytes, 8000);
         assert_eq!(wav(b"ID3 not a wav"), None);
+    }
+
+    #[test]
+    fn pause_acks_active_and_ended_play_once() {
+        use std::sync::{Arc, Mutex};
+
+        use nsh_core::audio::{AudioCommand, AudioEvent, PlayerSettings};
+
+        use super::{FakeAudio, PLAYER_DURATION, Sink};
+
+        let fake = FakeAudio::default();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink::Recorded(events.clone());
+
+        // Open -> Pause emits nothing.
+        fake.dispatch(
+            AudioCommand::Open {
+                id: 1,
+                src: "https://example.com/a.m4a".into(),
+                settings: PlayerSettings::default(),
+            },
+            sink.clone(),
+        );
+        fake.dispatch(AudioCommand::Pause { id: 1 }, sink.clone());
+        assert!(events.lock().unwrap().is_empty());
+
+        // Resume -> Pause -> Pause emits Load, Playing, and exactly one Paused.
+        fake.dispatch(AudioCommand::Resume { id: 1 }, sink.clone());
+        fake.dispatch(AudioCommand::Pause { id: 1 }, sink.clone());
+        fake.dispatch(AudioCommand::Pause { id: 1 }, sink.clone());
+        assert_eq!(
+            std::mem::take(&mut *events.lock().unwrap()),
+            vec![
+                AudioEvent::Load {
+                    duration: Some(PLAYER_DURATION),
+                },
+                AudioEvent::Playing,
+                AudioEvent::Paused,
+            ]
+        );
+
+        // Resume -> end() -> Pause -> Pause emits Playing, Progress, Ended, and one Paused.
+        fake.dispatch(AudioCommand::Resume { id: 1 }, sink.clone());
+        fake.end().unwrap();
+        fake.dispatch(AudioCommand::Pause { id: 1 }, sink.clone());
+        fake.dispatch(AudioCommand::Pause { id: 1 }, sink);
+        assert_eq!(
+            std::mem::take(&mut *events.lock().unwrap()),
+            vec![
+                AudioEvent::Playing,
+                AudioEvent::Progress {
+                    position: PLAYER_DURATION,
+                    duration: Some(PLAYER_DURATION),
+                },
+                AudioEvent::Ended,
+                AudioEvent::Paused,
+            ]
+        );
     }
 }
