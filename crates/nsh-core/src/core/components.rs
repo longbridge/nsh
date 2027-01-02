@@ -698,7 +698,7 @@ pub(super) struct Instance {
     /// What the view this one is in fills its slots with ([`Fill`]).
     pub(super) fills: Vec<Fill>,
     /// Version of the latest slot-fill placement in this view.
-    fill_placements: u32,
+    pub(super) fill_placements: u32,
     /// Version of the latest placement of the JS children in this view.
     children_placement: u32,
     /// What the view this one is in gives its element besides styles (its
@@ -1073,8 +1073,13 @@ pub(super) struct Expanded {
     pub(super) children: Vec<Expanded>,
 }
 
+/// The id of a `Filled` part, which has no node, as the place of the children
+/// has 0: among nodes it stands for what fills the slot.
+pub(super) const FILLED: NodeId = NodeId::MAX;
+
 impl Expanded {
-    /// A node of JS's in the view (`id` 0: the place of the children).
+    /// A node of JS's in the view (`id` 0: the place of the children,
+    /// [`FILLED`]: of what fills a slot).
     pub(super) fn js(id: NodeId, part: Part) -> Self {
         Self {
             id,
@@ -1288,7 +1293,10 @@ fn is_plain(el: &ElNode) -> bool {
 /// The `tooltip` prop that shows a given tooltip's element
 /// ([`Part::Tooltip`]).
 fn given_tooltip_prop(tooltip: &Expanded) -> Option<Prop> {
-    let e = tooltip.children.first().filter(|e| e.id != 0)?;
+    let e = tooltip
+        .children
+        .first()
+        .filter(|e| e.id != 0 && e.id != FILLED)?;
     Some(Prop::Tooltip(crate::overlay::TooltipContent::Node(e.id)))
 }
 
@@ -6024,7 +6032,7 @@ impl<M: TextEngine> Core<M> {
                     .fill_of(inst, name)
                     .map(|f| self.fill_nodes_here(f, None))
                     .unwrap_or_default(),
-                Part::Region(region) => self.region_nodes(region),
+                Part::Region(region) => self.region_nodes_here(region, host, inst),
                 _ => vec![e.id],
             })
             .collect();
@@ -6033,7 +6041,7 @@ impl<M: TextEngine> Core<M> {
         // (and the cells it binds are not the view's), new ones join it.
         if self.is_list(parent) {
             // (A region's nodes join it as they come.)
-            for e in out.iter().filter(|e| e.id != 0) {
+            for e in out.iter().filter(|e| e.id != 0 && e.id != FILLED) {
                 let joined = self
                     .key(e.id)
                     .is_ok_and(|k| self.nodes[k as usize].parent != NO_KEY);
@@ -6098,7 +6106,7 @@ impl<M: TextEngine> Core<M> {
     /// The number of trailing detached rows of a long region that can be
     /// inserted directly as an append. More than that is a reorder update's
     /// work, not a small tail change.
-    const SMALL_TAIL_APPEND: usize = 2;
+    pub(super) const SMALL_TAIL_APPEND: usize = 2;
 
     /// Where `ids`' retained prefix ends when the update only appends up to
     /// two detached rows at the region's end. The retained rows must already
@@ -6174,6 +6182,7 @@ impl<M: TextEngine> Core<M> {
     /// the region past it when the anchor is the end. Ranked children and
     /// `space-*` parents also fall back: their native and style order depend
     /// on the individual moves.
+    #[inline(never)]
     pub(super) fn begin_reorder_batch(
         &mut self,
         parent: NodeId,
@@ -6533,7 +6542,7 @@ impl<M: TextEngine> Core<M> {
                 {
                     old[j] = None;
                 }
-                out.push(Expanded::js(0, Part::Filled(name)));
+                out.push(Expanded::js(FILLED, Part::Filled(name)));
                 // (A row that is the slot, as with `JsChild` below.)
                 if el.key.is_some() {
                     self.key_slot_row(&mut el, out);
@@ -7117,6 +7126,7 @@ impl<M: TextEngine> Core<M> {
                     .unwrap_or_default(),
                 // A slot's: placed by the nested view where it places it.
                 Part::Fill(_) | Part::Tooltip => Vec::new(),
+                Part::Region(region) => self.region_nodes_here(region, host, inst),
                 _ => self.placed(e),
             })
             .partition(|id| self.components.slot_names.contains_key(id));
@@ -7892,7 +7902,7 @@ impl<M: TextEngine> Core<M> {
                     _ => false,
                 };
             if left {
-                let mut row = Expanded::js(0, Part::Filled(""));
+                let mut row = Expanded::js(FILLED, Part::Filled(""));
                 row.key = out[i].key.take();
                 let e = std::mem::replace(&mut out[i], row);
                 // (Of a node placed elsewhere, only the tooltip it gave.)
