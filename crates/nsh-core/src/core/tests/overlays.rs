@@ -2453,6 +2453,34 @@ fn an_open_overlay_follows_a_translation_bound_to_a_signal() {
 }
 
 #[test]
+fn a_rotation_bound_to_a_signal_does_not_refresh_the_anchor_pins() {
+    use crate::{element::Root, overlay::OverlayAnchor, prelude::*};
+
+    #[component]
+    fn Trigger() -> impl IntoElement {
+        let angle = signal(deg(15.0));
+        view()
+            .w(px(40.0))
+            .h(px(20.0))
+            .rotate(angle)
+            .on_press(move || angle.set(deg(30.0)))
+    }
+
+    let mut c = core();
+    c.mount_root(&Root::of::<Trigger>());
+    let id = super::views::root_host(&c.commit().unwrap());
+    popup_below(&mut c, OverlayAnchor::Node(id));
+    let key = c.key(id).unwrap() as usize;
+    let before = c.nodes[key].view_style.transform;
+    let moves = c.anchor_moves;
+    assert!(c.component_event(id, EventKind::Press, &EventPayload::None));
+    c.commit();
+    assert_ne!(c.nodes[key].view_style.transform, before);
+    assert_eq!(c.anchor_moves, moves);
+    assert_eq!(shown_at(&c, 90).origin, point(px(0.0), px(20.0)));
+}
+
+#[test]
 fn a_beside_anchor_reuses_fixed_shifts_only_at_the_same_zoom_and_axis() {
     use crate::overlay::{OverlayAnchor, Placement};
     let anchor = OverlayAnchor::Beside { node: 4, edges: 6 };
@@ -2967,11 +2995,9 @@ fn a_hidden_overlay_keeps_its_anchor_path_and_refreshes_its_translations() {
     apply(&mut c, vec![Op::Remove { parent, child }]);
     c.commit();
     assert!(c.anchor_paths.borrow().contains(c.key(8).unwrap()));
-    // The last transformed view goes while the overlay is closed. It
-    // is outside the anchor's path.
-    assert_eq!(c.overlay_state.transformed, 1);
+    // Releasing a transformed view outside the path leaves it intact.
     apply(&mut c, vec![Op::Release { id: 12 }]);
-    assert_eq!(c.overlay_state.transformed, 0);
+    assert_eq!(c.anchor_paths_epoch, epoch);
     let insert = Op::Insert {
         parent,
         child,
@@ -3083,6 +3109,49 @@ fn an_overlay_beside_a_view_takes_the_sideways_shift_of_its_edges() {
     c.commit();
     assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 0.0), (80.0, 30.0));
     assert_eq!(popup_after_scroll(&mut c, 2, 60.0, 0.0), (80.0, 30.0));
+}
+
+#[test]
+fn switching_plain_anchors_skips_paths_when_only_a_sibling_moves() {
+    use crate::overlay::OverlayAnchor::{Beside, Content, Node};
+    for anchor in [Node(4), Content(4), Beside { node: 4, edges: 6 }] {
+        let mut c = core();
+        for id in [2, 4, 6, 8] {
+            add(&mut c, id, Tag::View, ROOT_ID, &at(0.0, 10.0, 40.0, 20.0));
+        }
+        apply(&mut c, vec![class_op(8, "translate-x-2")]);
+        popup_below(&mut c, Node(2));
+        apply(
+            &mut c,
+            vec![overlay_prop(90, crate::OverlayProp::Anchor(anchor))],
+        );
+        c.commit();
+        assert!(c.anchor_paths.borrow().is_empty(), "{anchor:?}");
+        assert_eq!(shown_at(&c, 90).origin, point(px(0.0), px(30.0)));
+
+        // A translation on the new anchor must still start tracking it.
+        apply(&mut c, vec![class_op(4, "translate-x-2")]);
+        c.commit();
+        assert_eq!(shown_at(&c, 90).origin, point(px(8.0), px(30.0)));
+    }
+}
+
+#[test]
+fn changing_a_rotation_leaves_the_anchor_pins_alone() {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(0.0, 10.0, 40.0, 20.0));
+    apply(&mut c, vec![class_op(2, "rotate-45")]);
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(2));
+    let moves = c.anchor_moves;
+    apply(&mut c, vec![class_op(2, "rotate-90")]);
+    c.commit();
+    assert_eq!(c.anchor_moves, moves);
+    assert_eq!(shown_at(&c, 90).origin, point(px(0.0), px(30.0)));
+
+    // A translation does need a refresh, even when the path is unchanged.
+    apply(&mut c, vec![class_op(2, "translate-x-2")]);
+    c.commit();
+    assert_eq!(shown_at(&c, 90).origin, point(px(8.0), px(30.0)));
 }
 
 #[test]

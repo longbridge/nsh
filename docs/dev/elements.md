@@ -996,8 +996,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   TSX or a Rust app passed it (`Core::content_anchor`: the slot's holder is that wrapper). The anchor's frame is
   where `Core::measure` places it, as large as the zoom of the scroll views around it shows it. `Core::anchor_shift`
   adds sticky shifts and static translations on the anchor and its ancestors, each at its own scroll zoom.
-  The path stays cached while the overlay is hidden. Adding or removing a transform on the path rebuilds it.
-  Changing a transform's value or animation binding refreshes the translations, as does resizing a view
+  The page position already tells whether the anchor or a view around it can move. A transform on an
+  unrelated view needs no walk up the anchor's path. The path stays cached while the overlay is hidden.
+  Adding or removing a transform on the path rebuilds it. Changing a rotation to another nonzero rotation
+  leaves the distances alone. Changing a translation or animation binding refreshes them, as does resizing a view
   whose translation uses a percentage. Fixed translations at the anchor's scale reuse their sum until a refresh,
   scale change or placement axis change. An unknown transform leaves only the sticky shifts on that path.
   `place_overlays` places anchored overlays again at the end of every commit (after the lists and the scroll offsets

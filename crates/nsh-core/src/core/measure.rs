@@ -1532,15 +1532,26 @@ impl<M: TextEngine> Core<M> {
     /// The box view `id` takes up in its root view: from where
     /// [`Self::measure`] places it, as large as the zoom of the scroll
     /// views around it shows it (`Measurement::frame` keeps the size it is
-    /// laid out at). Keep that zoom for the pins around the anchor.
+    /// laid out at). Keep that zoom for the pins around the anchor, and note
+    /// whether anything around the view may move it.
+    #[inline(always)]
     pub(super) fn shown_bounds(
         &self,
         id: NodeId,
         scale: &mut Option<f32>,
+        moves: &mut bool,
     ) -> Option<Bounds<Points>> {
-        let (bounds, zoom) = self.shown(self.key(id).ok()?)?;
+        let (bounds, zoom, moved) = self.shown_moved(self.key(id).ok()?)?;
         *scale = Some(zoom);
+        *moves |= moved;
         Some(bounds)
+    }
+
+    /// Whether view `id`, or a view around it, may be drawn away from where
+    /// it is laid out.
+    pub(super) fn may_be_moved(&self, id: NodeId) -> bool {
+        self.key(id)
+            .is_ok_and(|key| !self.page_origin(key).place.still())
     }
 
     pub(super) fn pins_resized(&self, pins: &[Pin]) -> bool {
@@ -1615,13 +1626,8 @@ impl<M: TextEngine> Core<M> {
     /// Only adding or removing a transform changes the path. Changing its
     /// value or animation binding keeps the same pins, even while hidden.
     #[inline]
-    pub(super) fn transform_changed(&mut self, key: Key, had: bool, has: bool) {
-        if had != has {
-            if has {
-                self.overlay_state.transformed += 1;
-            } else {
-                self.overlay_state.transformed -= 1;
-            }
+    pub(super) fn transform_changed(&mut self, key: Key, path_changed: bool) {
+        if path_changed {
             self.invalidate_parent_column(key);
             self.anchor_path_changed(key);
         } else if self.anchor_paths.get_mut().contains(key) {
@@ -1791,6 +1797,13 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn shown(&self, key: Key) -> Option<(Bounds<Points>, f32)> {
         let (bounds, scale, _) = self.shown_in(key, &self.nodes[key as usize])?;
         Some((bounds, scale))
+    }
+
+    /// [`Self::shown`], and whether anything around the node may move it.
+    #[inline(always)]
+    pub(super) fn shown_moved(&self, key: Key) -> Option<(Bounds<Points>, f32, bool)> {
+        let (bounds, scale, place) = self.shown_in(key, &self.nodes[key as usize])?;
+        Some((bounds, scale, !place.still()))
     }
 
     #[inline(always)]

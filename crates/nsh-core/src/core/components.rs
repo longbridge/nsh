@@ -5808,10 +5808,10 @@ impl<M: TextEngine> Core<M> {
         if let Some(transform) = patch.transform
             && node.view_style.transform != transform
         {
-            transform_change = Some((
-                !node.view_style.transform.ops().is_empty(),
-                !transform.ops().is_empty(),
-            ));
+            let old = &node.view_style.transform;
+            let path_changed = old.ops().is_empty() != transform.ops().is_empty();
+            transform_change = (path_changed || old.translates() || transform.translates())
+                .then_some(path_changed);
             node.view_style.make_mut().transform = transform;
             changed = true;
         }
@@ -5819,8 +5819,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.components.paint_patched.insert(id);
-        if let Some((had, has)) = transform_change {
-            self.transform_changed(key, had, has);
+        if let Some(path_changed) = transform_change {
+            self.transform_changed(key, path_changed);
         }
         self.sync_reclaim_self(key);
         let mut flags = super::dirty::VIEW;

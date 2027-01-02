@@ -186,6 +186,17 @@ impl Transform {
         })
     }
 
+    /// Whether it only moves the view by distances known from its style.
+    pub(crate) fn translates(&self) -> bool {
+        use TransformKind as T;
+        self.ops().iter().all(|op| {
+            matches!(
+                op.kind,
+                T::TranslateX | T::TranslateY | T::TranslateXFraction | T::TranslateYFraction
+            ) || op.value == op.kind.identity()
+        })
+    }
+
     /// Whether some entry is a fraction of the view's size.
     pub fn has_fractions(&self) -> bool {
         self.ops().iter().any(|op| {

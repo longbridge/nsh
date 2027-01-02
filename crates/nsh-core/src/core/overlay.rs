@@ -428,9 +428,6 @@ impl OverlayState {
 /// touches for `onPressOutside`, and whether Escape and back are taken.
 #[derive(Debug, Default)]
 pub(super) struct Overlays {
-    /// Views with transforms. With none and nothing sticky, an overlay
-    /// need not look up the views around its anchor.
-    pub(super) transformed: usize,
     /// The shown overlays and the other nodes listening to touches for
     /// them (their anchors and root views), checked by id (keys are
     /// reused).
@@ -3383,6 +3380,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Looks up the views and rows that may hold the views `around` an
     /// overlay, into the box of the last ones `held`.
+    #[inline(never)]
     fn look_up_held(&self, held: Option<Box<Held>>, around: [NodeId; 2]) -> Option<Box<Held>> {
         let mut may_stick: Option<Pins> = None;
         let mut edges = 0;
@@ -3451,12 +3449,6 @@ impl<M: TextEngine> Core<M> {
         };
         let count = self.nodes.iter().filter(|(_, node)| pins(node)).count();
         assert_eq!(self.pinning_scrolls, count);
-        let transformed = self
-            .nodes
-            .iter()
-            .filter(|(_, node)| !node.view_style.transform.ops().is_empty())
-            .count();
-        assert_eq!(self.overlay_state.transformed, transformed);
     }
 
     /// The rows before and after the content of overlay `key` beside a view:
@@ -3506,6 +3498,7 @@ impl<M: TextEngine> Core<M> {
         // The anchor and its pins share the scale we already need for
         // its bounds, up to the first scroll view around it.
         let mut scales = [None; 2];
+        let mut moves = false;
         let mut anchor = match resolved_anchor {
             OverlayAnchor::None => None,
             // In a terminal the pointer is on a Cell, not a point: the
@@ -3526,18 +3519,18 @@ impl<M: TextEngine> Core<M> {
             OverlayAnchor::Bounds(bounds) => Some(bounds),
             OverlayAnchor::Node(id) => {
                 around[0] = id;
-                self.shown_bounds(id, &mut scales[0])
+                self.shown_bounds(id, &mut scales[0], &mut moves)
             }
             OverlayAnchor::Content(id) => {
                 // The holder measures the slot, but the element taking
                 // the slot can itself be translated.
                 around[0] = id;
-                self.content_bounds(self.content_anchor(id))
+                self.content_bounds(self.content_anchor(id), id, &mut moves)
             }
             OverlayAnchor::Beside { node, edges } => {
                 around[0] = node;
-                let n = self.shown_bounds(node, &mut scales[0]);
-                let e = self.shown_bounds(edges, &mut scales[1]);
+                let n = self.shown_bounds(node, &mut scales[0], &mut moves);
+                let e = self.shown_bounds(edges, &mut scales[1], &mut moves);
                 match (n, e) {
                     (Some(n), Some(e)) => {
                         around[1] = edges;
@@ -3551,11 +3544,12 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         };
-        // A sticky view has no range before the end of its first layout.
-        let sticks = self.pinning_scrolls > 0 || !self.sticky_nodes.is_empty();
+        // `moves` does not know a sticky view before the end of its first
+        // layout, when it gets its range.
+        let moves = moves || self.pinning_scrolls == 0 && !self.sticky_nodes.is_empty();
         let room = self.overlay_room(host);
         let mut held = false;
-        if (sticks || self.overlay_state.transformed != 0)
+        if moves
             && around[0] != NO_ID
             && let Some(bounds) = &mut anchor
         {
@@ -4299,10 +4293,19 @@ impl<M: TextEngine> Core<M> {
     /// children's frames, or its own while it has none (laid out ones only).
     /// Only along an axis its style leaves the size `auto` (a wrapper its
     /// parent stretches): along one it sets (a trigger 28 points tall with
-    /// its label centered), its own box is what shows.
-    fn content_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+    /// its label centered), its own box is what shows. Notes whether
+    /// anything around view `anchor` may move it: `id`, or the element in
+    /// the slot `id` holds.
+    fn content_bounds(
+        &self,
+        id: NodeId,
+        anchor: NodeId,
+        moves: &mut bool,
+    ) -> Option<Bounds<Points>> {
         let key = self.key(id).ok()?;
-        let (own, zoom) = self.shown(key)?;
+        let (own, zoom, moved) = self.shown_moved(key)?;
+        // Mostly `id` itself or a child of it, which are measured here.
+        let mut anchor_moved = (id == anchor).then_some(moved);
         let mut out: Option<(f32, f32, f32, f32)> = None;
         let count = self.nodes[key as usize].children.len();
         for i in 0..count {
@@ -4314,9 +4317,12 @@ impl<M: TextEngine> Core<M> {
             if n.is_overlay() || n.layout.is_none() {
                 continue;
             }
-            let Some((shown, _)) = self.shown(c) else {
+            let Some((shown, _, moved)) = self.shown_moved(c) else {
                 continue;
             };
+            if n.id == anchor {
+                anchor_moved = Some(moved);
+            }
             let (x0, y0) = (shown.origin.x.0, shown.origin.y.0);
             let (x1, y1) = (shown.right().0, shown.bottom().0);
             out = Some(match out {
@@ -4324,6 +4330,7 @@ impl<M: TextEngine> Core<M> {
                 Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
             });
         }
+        *moves |= anchor_moved.unwrap_or_else(|| self.may_be_moved(anchor));
         Some(match out {
             // Around the children, and the view's own padding and border
             // around them (a trigger draws those too), within its frame.

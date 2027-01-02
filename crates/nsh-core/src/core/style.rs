@@ -410,9 +410,11 @@ impl<M: TextEngine> Core<M> {
         let transform_change = if !view_same || animation_changed {
             let old = &node.view_style.transform;
             let new = &new_view.transform;
-            let had = !old.ops().is_empty();
-            let has = !new.ops().is_empty();
-            (had != has || has && (animation_changed || old != new)).then_some((had, has))
+            let path_changed = old.ops().is_empty() != new.ops().is_empty();
+            (path_changed
+                || !new.ops().is_empty()
+                    && (animation_changed || old != new && (old.translates() || new.translates())))
+            .then_some(path_changed)
         } else {
             None
         };
@@ -436,8 +438,8 @@ impl<M: TextEngine> Core<M> {
             self.selected_texts_changed(key);
         }
         if !view_same || animation_changed {
-            if let Some((had, has)) = transform_change {
-                self.transform_changed(key, had, has);
+            if let Some(path_changed) = transform_change {
+                self.transform_changed(key, path_changed);
             }
             self.sync_reclaim_self(key);
         }

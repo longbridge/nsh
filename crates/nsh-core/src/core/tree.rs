@@ -345,8 +345,7 @@ impl<M: TextEngine> Core<M> {
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
         self.needs_layout = true;
 
-        let style = self.nodes.remove(old_key as usize).view_style;
-        self.release_view_style(style);
+        let _ = self.nodes.remove(old_key as usize);
         self.tab_beside.released(old_key, old_id);
         self.slots.remove(old_id as usize);
         self.layout.remove(old_layout);
@@ -1225,16 +1224,6 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Drop the view style here so a view with the shared default
-    /// needs no separate check for a transform on release.
-    fn release_view_style(&mut self, style: Sparse<ViewStyle>) {
-        if let Some(style) = style.0
-            && !style.transform.ops().is_empty()
-        {
-            self.overlay_state.transformed -= 1;
-        }
-    }
-
     fn release_overlay_listeners(&mut self, id: NodeId, watched_bits: u8) {
         if watched_bits & (overlay::watch::PRESS | overlay::watch::HOST | overlay::watch::BACK) != 0
         {
@@ -1433,7 +1422,6 @@ impl<M: TextEngine> Core<M> {
         if node.created {
             self.mount.push(MountItem::Delete { id });
         }
-        self.release_view_style(node.view_style);
         Ok(())
     }
 }
