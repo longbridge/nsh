@@ -41,6 +41,10 @@ impl Abi {
         };
         entries.into_iter().map(double).collect()
     }
+    /// The words, one after the other: more than cross with the call.
+    pub fn join(a: String, b: f64, c: bool, d: String, e: String, f: Option<f64>) -> String {
+        format!("{a} {b} {c} {d} {e} {f:?}")
+    }
     /// Each byte plus one.
     pub fn next(bytes: Vec<u8>) -> Vec<u8> {
         bytes.iter().map(|b| b.wrapping_add(1)).collect()

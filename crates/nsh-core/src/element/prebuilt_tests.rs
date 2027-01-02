@@ -756,8 +756,11 @@ fn a_function_reads_the_apps_clock() {
     let asked = |question| of_this_app(question).unwrap();
     loaded();
     clock.advance_to(clock.now() + Duration::from_millis(250));
-    assert_eq!(asked(Question::ClockElapsed).told.value.0[0], 250_000_000);
-    assert_eq!(asked(Question::ClockUnix).told.number, 5250.0);
+    assert_eq!(
+        asked(Question::ClockElapsed).told.known.value.0[0],
+        250_000_000
+    );
+    assert_eq!(asked(Question::ClockUnix).told.known.number, 5250.0);
     let now = {
         let _called = Called::enter();
         assert_eq!(super::unix_ms(), Some(5250.0));
@@ -1003,6 +1006,17 @@ fn libraries_of_earlier_releases_still_run() {
         assert_eq!(
             called("next", Node::Bytes(vec![1, 255])),
             Ok(Node::Bytes(vec![2, 0]))
+        );
+        let words = vec![
+            string("a"),
+            Node::Number(1.5),
+            Node::Bool(true),
+            string("d"),
+            string("e"),
+        ];
+        assert_eq!(
+            called_in(&set, "join", words),
+            Ok(string("a 1.5 true d e None"))
         );
         assert_eq!(called("day", Node::Date(1.0)), Ok(Node::Date(86_400_001.0)));
         let json = fields(vec![("a", list(Node::Bool(true))), ("b", Node::Null)]);

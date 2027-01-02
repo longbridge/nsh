@@ -312,6 +312,55 @@ const VIEW: u32 = u32::MAX;
 /// Where a question or an answer has no value.
 const NO_VALUE: JsRaw = JsRaw([0; 2]);
 
+/// A value with what the app says of it, which spares the questions about it.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Known {
+    value: JsRaw,
+    /// What a number is, and a boolean.
+    number: f64,
+    /// Its place in [`KINDS`].
+    what: u32,
+    /// 1 when there is nothing to free, so that letting it go takes no
+    /// question.
+    light: u32,
+}
+
+impl Known {
+    const NOTHING: Known = Known {
+        value: NO_VALUE,
+        number: 0.0,
+        what: 0,
+        light: 0,
+    };
+
+    /// Of the many values a large argument has most are numbers, which the
+    /// first question to the host tells.
+    #[inline]
+    fn of(host: &dyn JsHost, value: JsRaw) -> Known {
+        if let Some(number) = host.number(value) {
+            return Known {
+                value,
+                number,
+                what: NUMBER,
+                light: u32::from(!HOLDS_ALL),
+            };
+        }
+        let kind = host.kind(value);
+        let what = place_of(kind);
+        let number = match kind {
+            JsKind::Bool => f64::from(host.bool(value).unwrap_or_default()),
+            _ => 0.0,
+        };
+        Known {
+            value,
+            number,
+            what,
+            light: u32::from(what < STRING && !HOLDS_ALL),
+        }
+    }
+}
+
 /// What the app writes for a [`Question`] it answers with [`VALUE`]: what the
 /// question says (a boolean is a number, a text or a path the bytes), and the
 /// rest as it was. For [`ERROR`] the buffer is its text, for [`NOTHING`] there
@@ -319,15 +368,8 @@ const NO_VALUE: JsRaw = JsRaw([0; 2]);
 /// earlier release's size. What is new to tell comes with a new question.
 #[repr(C)]
 pub struct Told {
-    value: JsRaw,
-    /// What a number is, and a boolean.
-    number: f64,
-    /// Of a value that was read: its place in [`KINDS`]. `number` is set too
-    /// then, so that reading a number takes one question.
-    what: u32,
-    /// Of a value that was read: 1 when there is nothing to free, so that
-    /// letting it go takes no question.
-    light: u32,
+    /// All of it for a value that was read; else the part the question says.
+    known: Known,
     buffer: Buffer,
 }
 
@@ -336,30 +378,9 @@ const NOTHING: u32 = 4;
 
 impl Told {
     const EMPTY: Told = Told {
-        value: NO_VALUE,
-        number: 0.0,
-        what: 0,
-        light: 0,
+        known: Known::NOTHING,
         buffer: Buffer::EMPTY,
     };
-
-    /// A value that was read, with what it is. Of the many a large argument
-    /// has most are numbers, which the first question tells.
-    #[inline]
-    fn read(&mut self, host: &dyn JsHost, value: JsRaw) {
-        self.value = value;
-        if let Some(number) = host.number(value) {
-            (self.what, self.number) = (NUMBER, number);
-            self.light = u32::from(!HOLDS_ALL);
-            return;
-        }
-        let kind = host.kind(value);
-        self.what = place_of(kind);
-        self.light = u32::from(self.what < STRING && !HOLDS_ALL);
-        if kind == JsKind::Bool {
-            self.number = f64::from(host.bool(value).unwrap_or_default());
-        }
-    }
 }
 
 /// What the app gives the entry of a library, for as long as the process
@@ -410,9 +431,16 @@ pub struct Library {
     /// The nshm: its module's specifier, crate and functions, encoded.
     describe: extern "C" fn() -> Buffer,
     /// Calls function `function` (its place in the description), which asks
-    /// `host` for its arguments and its result until it returns. `log` is the
-    /// most detailed level the app logs (0: none).
-    call: extern "C" fn(function: u32, host: *const c_void, log: u32) -> Answer,
+    /// `host` for its arguments and its result until it returns. `args` are
+    /// the first `given` arguments, borrowed: it asks for the others. `log` is
+    /// the most detailed level the app logs (0: none).
+    call: extern "C" fn(
+        function: u32,
+        host: *const c_void,
+        args: *const Known,
+        given: usize,
+        log: u32,
+    ) -> Answer,
     /// Polls a task; one that answered is dropped all the same.
     poll: extern "C" fn(task: *mut c_void, waking: Waking, log: u32) -> Answer,
     /// Makes the value of a task whose poll answered with one, in `host`:
@@ -764,7 +792,7 @@ fn path_of_app(question: Question) -> Option<PathBuf> {
 pub(crate) fn clock_elapsed() -> Option<Duration> {
     let called = CALLED.with(Cell::get);
     let reply = called.then(|| of_this_app(Question::ClockElapsed))??;
-    Some(Duration::from_nanos(reply.told.value.0[0]))
+    Some(Duration::from_nanos(reply.told.known.value.0[0]))
 }
 
 /// [`crate::time::now`] without a clock of this thread's own. A manual one's
@@ -782,7 +810,7 @@ pub(crate) fn now() -> Instant {
 pub(crate) fn unix_ms() -> Option<f64> {
     let called = CALLED.with(Cell::get);
     let reply = called.then(|| of_this_app(Question::ClockUnix))??;
-    Some(reply.told.number)
+    Some(reply.told.known.number)
 }
 
 #[cfg(unix)]
@@ -1044,11 +1072,22 @@ enum Running {
     Done,
 }
 
-extern "C" fn call(function: u32, host: *const c_void, log: u32) -> Answer {
+extern "C" fn call(
+    function: u32,
+    host: *const c_void,
+    args: *const Known,
+    given: usize,
+    log: u32,
+) -> Answer {
     set_log_level(log);
     let _called = Called::enter();
     let called = catch_unwind(AssertUnwindSafe(|| {
-        let host = LibraryHost::of(host);
+        // SAFETY: the app's, which live until this returns.
+        let args = unsafe { std::slice::from_raw_parts(args, given) };
+        let host = LibraryHost {
+            args,
+            ..LibraryHost::of(host)
+        };
         let function = SERVED
             .get()
             .and_then(|s| s.functions.get(function as usize))
@@ -1155,21 +1194,13 @@ extern "C" fn drop_task(task: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| drop(task)));
 }
 
-/// What the app told of the value it gave last: its place in [`KINDS`], and
-/// what a boolean or a number is.
-#[derive(Clone, Copy)]
-struct Known {
-    value: JsRaw,
-    what: u32,
-    light: bool,
-    number: f64,
-}
-
 /// The JS host the library's functions convert with: the app's of the call,
 /// asked. Its values are the app's, and go to it as they are.
-struct LibraryHost {
+struct LibraryHost<'a> {
     app: &'static App,
     host: *const c_void,
+    /// The first arguments of the call.
+    args: &'a [Known],
     /// The value read last, which a conversion looks at next: it is asked
     /// for once.
     last: Cell<Option<Known>>,
@@ -1184,11 +1215,12 @@ fn pointer_to(values: &[JsRaw]) -> JsRaw {
     JsRaw([values.as_ptr() as u64, values.len() as u64])
 }
 
-impl LibraryHost {
-    fn of(host: *const c_void) -> LibraryHost {
+impl LibraryHost<'_> {
+    fn of(host: *const c_void) -> Self {
         LibraryHost {
             app: APP.get().expect("the app gives its table before it calls"),
             host,
+            args: &[],
             last: Cell::new(None),
         }
     }
@@ -1239,13 +1271,8 @@ impl LibraryHost {
     #[inline]
     fn read(&self, question: Question, v: JsRaw, key: &str, at: usize) -> Result<JsRaw, PropError> {
         let told = self.value(question, v, NO_VALUE, key.as_bytes(), at)?;
-        self.last.set(Some(Known {
-            value: told.value,
-            what: told.what,
-            light: told.light != 0,
-            number: told.number,
-        }));
-        Ok(told.value)
+        self.last.set(Some(told.known));
+        Ok(told.known.value)
     }
 
     /// The bytes of `v`, copied from the app's at once.
@@ -1275,7 +1302,7 @@ impl LibraryHost {
     ) -> Result<JsRaw, PropError> {
         // What is taken may go, and a new one be where it was.
         self.last.set(None);
-        Ok(self.value(question, v, with, text, len)?.value)
+        Ok(self.value(question, v, with, text, len)?.known.value)
     }
 
     /// [`LibraryHost::make`] of what cannot fail.
@@ -1285,12 +1312,12 @@ impl LibraryHost {
     }
 }
 
-impl JsHost for LibraryHost {
+impl JsHost for LibraryHost<'_> {
     fn kind(&self, v: JsRaw) -> JsKind {
         let what = match self.known(v) {
             Some(known) => known.what,
             None => match self.about(Question::Kind, v).some() {
-                Some(reply) => reply.told.number as u32,
+                Some(reply) => reply.told.known.number as u32,
                 None => return JsKind::Other,
             },
         };
@@ -1302,14 +1329,14 @@ impl JsHost for LibraryHost {
             return (known.what == BOOL).then_some(known.number != 0.0);
         }
         let reply = self.about(Question::Bool, v).some()?;
-        Some(reply.told.number != 0.0)
+        Some(reply.told.known.number != 0.0)
     }
 
     fn number(&self, v: JsRaw) -> Option<f64> {
         if let Some(known) = self.known(v) {
             return (known.what == NUMBER).then_some(known.number);
         }
-        Some(self.about(Question::Number, v).some()?.told.number)
+        Some(self.about(Question::Number, v).some()?.told.known.number)
     }
 
     fn string(&self, v: JsRaw) -> Option<String> {
@@ -1330,12 +1357,12 @@ impl JsHost for LibraryHost {
     }
 
     fn date(&self, v: JsRaw) -> Option<f64> {
-        Some(self.about(Question::Date, v).some()?.told.number)
+        Some(self.about(Question::Date, v).some()?.told.known.number)
     }
 
     fn class(&self, v: JsRaw) -> Option<JsClass> {
         let reply = self.about(Question::Class, v).some()?;
-        Some(match reply.told.number as u32 {
+        Some(match reply.told.known.number as u32 {
             VIEW => JsClass::View(name(&reply.text())),
             place => CLASSES
                 .get(place as usize)
@@ -1346,12 +1373,12 @@ impl JsHost for LibraryHost {
 
     fn same_value(&self, a: JsRaw, b: JsRaw) -> bool {
         let reply = self.ask(Question::Same, a, b, &[], 0).some();
-        reply.is_some_and(|reply| reply.told.number != 0.0)
+        reply.is_some_and(|reply| reply.told.known.number != 0.0)
     }
 
     fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError> {
         let reply = self.about(Question::Len, v).checked()?;
-        Ok(reply.some().map(|reply| reply.told.number as usize))
+        Ok(reply.some().map(|reply| reply.told.known.number as usize))
     }
 
     fn index(&self, v: JsRaw, i: usize) -> Result<JsRaw, PropError> {
@@ -1421,7 +1448,7 @@ impl JsHost for LibraryHost {
     fn free(&self, v: JsRaw) {
         if let Some(known) = self.known(v) {
             self.last.set(None);
-            if known.light {
+            if known.light != 0 {
                 return;
             }
         }
@@ -1500,6 +1527,10 @@ impl JsHost for LibraryHost {
     }
 
     fn arg(&self, i: usize) -> JsRaw {
+        if let Some(arg) = self.args.get(i) {
+            self.last.set(Some(*arg));
+            return arg.value;
+        }
         self.read(Question::Arg, NO_VALUE, "", i)
             .unwrap_or_else(|e| panic!("{}", e.0))
     }
@@ -1579,11 +1610,11 @@ extern "C" fn ask(
         // What each value of a large argument or result takes, apart from the
         // rest and its larger frame.
         match question {
-            Question::Index => told.read(host, host.index(value, len)?),
-            Question::Field => told.read(host, host.field(value, key()?)?),
+            Question::Index => told.known = Known::of(host, host.index(value, len)?),
+            Question::Field => told.known = Known::of(host, host.field(value, key()?)?),
             Question::Free => host.free(value),
-            Question::NewNumber => told.value = host.new_number(f64::from_bits(with.0[0])),
-            Question::NewObject => told.value = host.new_object()?,
+            Question::NewNumber => told.known.value = host.new_number(f64::from_bits(with.0[0])),
+            Question::NewObject => told.known.value = host.new_object()?,
             Question::SetField => host.set_field(value, key()?, with)?,
             _ => return about_value(host, question, value, with, text, len, told),
         }
@@ -1608,11 +1639,11 @@ fn about_app(question: Question, told: &mut Told) -> Option<()> {
         Question::CacheDir => dirs()?.cache_dir.clone()?,
         Question::LogFile => crate::log_file::path()?.into(),
         Question::ClockElapsed => {
-            told.value.0[0] = clock()?.0.as_nanos() as u64;
+            told.known.value.0[0] = clock()?.0.as_nanos() as u64;
             return Some(());
         }
         Question::ClockUnix => {
-            told.number = clock()?.1;
+            told.known.number = clock()?.1;
             return Some(());
         }
         _ => return None,
@@ -1647,14 +1678,14 @@ fn about_value<'a>(
     macro_rules! tell {
         ($part:ident: $what:expr) => {
             match $what {
-                Some(what) => told.$part = what,
+                Some(what) => told.known.$part = what,
                 None => return Ok(None),
             }
         };
     }
     match question {
-        Question::Arg => told.read(host, host.arg(len)),
-        Question::Kind => told.number = f64::from(place_of(host.kind(v))),
+        Question::Arg => told.known = Known::of(host, host.arg(len)),
+        Question::Kind => told.known.number = f64::from(place_of(host.kind(v))),
         Question::Bool => tell!(number: host.bool(v).map(f64::from)),
         Question::Number => tell!(number: host.number(v)),
         Question::String => return Ok(host.string(v).map(|s| give(s.as_bytes()))),
@@ -1677,7 +1708,7 @@ fn about_value<'a>(
             let Some(class) = host.class(v) else {
                 return Ok(None);
             };
-            told.number = f64::from(match class {
+            told.known.number = f64::from(match class {
                 JsClass::View(name) => {
                     told.buffer = Buffer::of(name.into());
                     VIEW
@@ -1687,7 +1718,7 @@ fn about_value<'a>(
                 _ => CLASSES.iter().position(|c| *c == class).unwrap_or(0) as u32,
             });
         }
-        Question::Same => told.number = f64::from(host.same_value(v, with)),
+        Question::Same => told.known.number = f64::from(host.same_value(v, with)),
         Question::Iterate => {
             let Some(values) = host.iterate(v)? else {
                 return Ok(None);
@@ -1695,14 +1726,14 @@ fn about_value<'a>(
             let words = values.iter().flat_map(|value| value.0);
             told.buffer = Buffer::of(words.flat_map(u64::to_ne_bytes).collect());
         }
-        Question::Invoke => told.value = host.invoke(v, str()?, values())?,
-        Question::Undefined => told.value = host.undefined(),
-        Question::Null => told.value = host.null(),
-        Question::NewBool => told.value = host.new_bool(len != 0),
-        Question::NewDate => told.value = host.new_date(f64::from_bits(with.0[0]))?,
-        Question::NewString => told.value = host.new_string(str()?)?,
-        Question::NewBytes => told.value = host.new_bytes(text())?,
-        Question::NewArray => told.value = host.new_array(values().to_vec())?,
+        Question::Invoke => told.known.value = host.invoke(v, str()?, values())?,
+        Question::Undefined => told.known.value = host.undefined(),
+        Question::Null => told.known.value = host.null(),
+        Question::NewBool => told.known.value = host.new_bool(len != 0),
+        Question::NewDate => told.known.value = host.new_date(f64::from_bits(with.0[0]))?,
+        Question::NewString => told.known.value = host.new_string(str()?)?,
+        Question::NewBytes => told.known.value = host.new_bytes(text())?,
+        Question::NewArray => told.known.value = host.new_array(values().to_vec())?,
         // `ask` and `about_app` answer the others.
         _ => return Ok(None),
     }
@@ -1743,6 +1774,8 @@ pub struct LibraryFunction {
     library: &'static Library,
     /// Its place in the description.
     index: u32,
+    /// How many parameters it has.
+    params: usize,
     /// It gives a promise.
     is_async: bool,
     /// [`call_library`], by a pointer: a runner linked without a library has
@@ -1778,7 +1811,14 @@ impl LibraryFunction {
 
 fn call_library(f: &LibraryFunction, host: &dyn JsHost) -> Result<LibraryAnswer, Thrown> {
     let host_of_call = std::ptr::from_ref(&host).cast();
-    let answer = (f.library.call)(f.index, host_of_call, log::max_level() as u32);
+    // Most functions have a few; the library asks for the rest.
+    let mut args = [Known::NOTHING; 4];
+    let given = f.params.min(args.len());
+    for (i, arg) in args[..given].iter_mut().enumerate() {
+        *arg = Known::of(host, host.arg(i));
+    }
+    let log = log::max_level() as u32;
+    let answer = (f.library.call)(f.index, host_of_call, args.as_ptr(), given, log);
     if answer.kind == TASK {
         let task = LibraryTask {
             library: f.library,
@@ -1954,6 +1994,7 @@ fn module_of(library: &'static Library, module: &JsonValue, index: &mut u32) -> 
             call: FunctionCall::Library(Box::leak(Box::new(LibraryFunction {
                 library,
                 index: *index,
+                params,
                 is_async,
                 call: call_library,
             }))),
