@@ -463,15 +463,28 @@ impl Source<'_> {
 /// whose top left is at `from`'s (the offset makes up for any other place).
 /// The one mask it keeps is at the density the blur is done at.
 ///
+/// The density halves from a pixel of `from` on, which is returned, if
+/// something casts: the first that is covered, or the one before it in step
+/// with `grid`, the pixel of another cast that this one continues.
+///
 /// # Safety
 ///
 /// All are memory of `h` rows of `row` bytes, the first `w * 4` of each this
 /// call's alone; `to` is writable.
-pub(super) unsafe fn cast(from: Source<'_>, to: Picture, shadow: Shadow) {
+pub(super) unsafe fn cast(
+    from: Source<'_>,
+    to: Picture,
+    shadow: Shadow,
+    grid: Option<(isize, isize)>,
+) -> Option<(isize, isize)> {
     // SAFETY: as the caller's.
-    let Some((left, top, ink_w, ink_h)) = (unsafe { from.ink() }) else {
-        return;
-    };
+    let (mut left, mut top, mut ink_w, mut ink_h) = unsafe { from.ink() }?;
+    if let Some((x, y)) = grid {
+        let step = 1 << Kernel::of(shadow.radius).0;
+        let back = |at: usize, grid: isize| (at as isize - grid).rem_euclid(step) as usize;
+        let (x, y) = (back(left, x).min(left), back(top, y).min(top));
+        (left, top, ink_w, ink_h) = (left - x, top - y, ink_w + x, ink_h + y);
+    }
     let row = |y: usize, to: &mut [u8]| {
         if y < ink_h {
             // SAFETY: as the caller's.
@@ -514,6 +527,17 @@ pub(super) unsafe fn cast(from: Source<'_>, to: Picture, shadow: Shadow) {
             });
         }
     }
+    Some((left as isize, top as isize))
+}
+
+/// How many pixels from what casts it a shadow of `radius` reaches, at most,
+/// and how many pixels each way one of the density it is blurred at is: past
+/// the kernel's taps, it reaches one of those that doubling spreads it to,
+/// and the one that what casts it is a part of.
+pub(super) fn reach(radius: usize) -> (usize, usize) {
+    let (levels, kernel) = Kernel::of(radius);
+    let past = 2 * usize::from(levels > 0);
+    ((kernel.taps + past) << levels, 1 << levels)
 }
 
 /// Puts `color` under `to` as strong as a mask of `w` × `h` with its top left
@@ -566,7 +590,7 @@ mod tests {
     unsafe fn cast_in(base: *mut u8, row: usize, size: (usize, usize), shadow: Shadow) {
         let picture = Picture { base, row, size };
         // SAFETY: as the caller's.
-        unsafe { cast(Source(&[(picture, 0, 0)]), picture, shadow) };
+        unsafe { cast(Source(&[(picture, 0, 0)]), picture, shadow, None) };
     }
 
     /// The alpha of a few shapes with a shadow, by Core Graphics and by

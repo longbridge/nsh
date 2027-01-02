@@ -2834,6 +2834,9 @@ pub(crate) struct DrawnText {
     /// Its picture painted off the main thread, until it is first drawn
     /// ([`show_raster`]).
     raster: std::cell::Cell<Option<raster::Raster>>,
+    /// The picture the main thread painted of it, or of the text before it in
+    /// the same layout ([`repaint`]).
+    painted: std::cell::Cell<Option<Box<raster::Painted>>>,
     /// Dedicated highlight layer for text selection, kept separate from the
     /// glyph backing store so dragging a selection never invalidates the
     /// off-thread IOSurface raster or forces main-thread CoreText redraws.
@@ -2870,6 +2873,7 @@ impl DrawnText {
             selection: None,
             area_range: std::cell::Cell::new(None),
             raster: std::cell::Cell::new(None),
+            painted: std::cell::Cell::new(None),
             selection_layer: RefCell::new(None),
             focused_link: std::cell::Cell::new(None),
             link_ring: RefCell::new(None),
@@ -2932,6 +2936,11 @@ pub(crate) fn set(
             // Fast path: updating an already-drawn non-selectable text in place
             // avoids freeing/reallocating `Box<DrawnText>` and running a no-op
             // `view.restyle()` / `decor::apply()` on every cell per frame.
+            if drawn.painted.get_mut().is_some()
+                && !(std::sync::Arc::ptr_eq(&drawn.layout.0, &layout.0) && drawn.content == content)
+            {
+                drawn.painted.set(None);
+            }
             drawn.text = text.clone();
             drawn.layout = layout.clone();
             drawn.content = content;
@@ -2973,6 +2982,10 @@ pub(crate) fn set(
     };
     let has_selection =
         selection.as_ref().and_then(|s| s.range.get()).is_some() || area_range.is_some();
+    let painted = old
+        .as_ref()
+        .filter(|o| std::sync::Arc::ptr_eq(&o.layout.0, &layout.0) && o.content == content)
+        .and_then(|o| o.painted.take());
     view.state_mut().text = Some(Box::new(DrawnText {
         text: text.clone(),
         layout: layout.clone(),
@@ -2981,6 +2994,7 @@ pub(crate) fn set(
         selection,
         area_range: std::cell::Cell::new(area_range),
         raster: std::cell::Cell::new(raster),
+        painted: std::cell::Cell::new(painted),
         selection_layer: RefCell::new(old_layer),
         focused_link: std::cell::Cell::new(focused_link),
         link_ring: RefCell::new(link_ring),
@@ -3226,6 +3240,7 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
         // Found as it was painted: this runs for each text that changes.
         raster.cuts()
     };
+    drawn.painted.set(None);
     drawn.cut.set(cut);
     true
 }
@@ -3263,6 +3278,43 @@ pub(crate) fn drop_raster(view: &crate::view::NshView) {
     }
 }
 
+/// What `state`'s view shows its text with.
+fn look(state: &crate::view::ViewState, drawn: &DrawnText) -> raster::Look {
+    raster::Look {
+        // An animated color, or a transition of the text's color.
+        color: state
+            .anim()
+            .color
+            .or_else(|| state.live.as_ref()?.text_color()),
+        selected: drawn
+            .paints_selection_inline()
+            .then(|| drawn.selected_range())
+            .flatten(),
+    }
+}
+
+/// Shows a text view's text in its content `layer` instead of having Core
+/// Animation draw it ([`draw`]), if its shadow is blurred: painted and shown
+/// at once as the engine thread paints one ([`raster::repaint`]); whether it
+/// did. `view` is the view's size.
+pub(crate) fn repaint(
+    layer: &objc2_quartz_core::CALayer,
+    state: &crate::view::ViewState,
+    drawn: &DrawnText,
+    view: CGSize,
+) -> bool {
+    if state.clips_background_to_text() {
+        return false;
+    }
+    let clips = state.clips();
+    let (size, look) = (plain_size(drawn, view, clips), look(state, drawn));
+    let Some(cut) = raster::repaint(layer, drawn, size, clips, look) else {
+        return false;
+    };
+    drawn.cut.set(cut);
+    true
+}
+
 #[cfg(test)]
 pub(crate) static DRAW_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -3287,15 +3339,7 @@ pub(crate) fn draw(
         return;
     };
     drawn.cut.set(cuts(drawn, layer, view, state.clips()));
-    // An animated color, or a transition of the text's color.
-    let color = state
-        .anim()
-        .color
-        .or_else(|| state.live.as_ref()?.text_color());
-    let selected = drawn
-        .paints_selection_inline()
-        .then(|| drawn.selected_range())
-        .flatten();
+    let raster::Look { color, selected } = look(state, drawn);
     if let Some((background, gradients)) = state.text_background() {
         let size = CGSize::new(
             state.frame.size.width.0 as CGFloat,
@@ -3711,13 +3755,7 @@ fn paint_in(
         draw_backgrounds(cx, attributed, text, content, false);
     }
     if let Some(range) = selected {
-        CGContext::set_fill_color_with_color(c, Some(&cg_color(selection_tint(attributed))));
-        // Hidden characters show no highlight, as nothing of them shows.
-        for shown in attributed.visible_ranges(range.0..range.1) {
-            for rect in selection_rects(text, content, (shown.start, shown.end)) {
-                CGContext::fill_rect(c, rect);
-            }
-        }
+        fill_selection(cx, attributed, text, content, range);
     }
     if clip.is_some() {
         CGContext::restore_g_state(c);
@@ -3789,6 +3827,24 @@ fn paint_in(
         CGContext::end_transparency_layer(c);
     }
     CGContext::restore_g_state(c);
+}
+
+/// Fills the highlight of the characters `range` of `text`, under its glyphs.
+fn fill_selection(
+    cx: &CGContext,
+    attributed: &AttributedText,
+    text: &CoreTextLayout,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    range: (u32, u32),
+) {
+    let c = Some(cx);
+    CGContext::set_fill_color_with_color(c, Some(&cg_color(selection_tint(attributed))));
+    // Hidden characters show no highlight, as nothing of them shows.
+    for shown in attributed.visible_ranges(range.0..range.1) {
+        for rect in selection_rects(text, content, (shown.start, shown.end)) {
+            CGContext::fill_rect(c, rect);
+        }
+    }
 }
 
 /// Where the glyphs of a text with a shadow may show in a layer that is
@@ -7872,6 +7928,7 @@ mod tests {
             selection: None,
             area_range: Cell::new(None),
             raster: Cell::new(None),
+            painted: std::cell::Cell::new(None),
             selection_layer: std::cell::RefCell::new(None),
             focused_link: std::cell::Cell::new(None),
             link_ring: std::cell::RefCell::new(None),
@@ -11808,7 +11865,10 @@ mod fit_content {
 
 #[cfg(test)]
 mod selection_layer_tests {
-    use std::{rc::Rc, sync::Arc};
+    use std::{
+        rc::Rc,
+        sync::{Arc, atomic::Ordering},
+    };
 
     use nsh_core::{
         AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,
@@ -11823,7 +11883,10 @@ mod selection_layer_tests {
     };
     use objc2_quartz_core::CALayer;
 
-    use super::{CoreTextEngine, UNIT_RECT, drawn_boxes, is_below_in_host, raster, set_area_range};
+    use super::{
+        CoreTextEngine, DRAW_COUNT, UNIT_RECT, drawn_boxes, is_below_in_host, raster,
+        set_area_range,
+    };
     use crate::test_appkit::lock as lock_detached;
 
     fn mounted_surface(width: f32, height: f32) -> Rc<crate::surface::Surface> {
@@ -12423,6 +12486,121 @@ mod selection_layer_tests {
             shown.view().redraw();
             let redrawn = lowest(&shown);
             assert_eq!(mounted, redrawn, "{line_height}, {y}, {radius}");
+        }
+    }
+
+    /// A long text whose few words change color keeps the rest of the picture
+    /// the main thread painted, over as many changes as come.
+    #[test]
+    fn a_long_text_with_a_blurred_shadow_keeps_its_picture() {
+        let _lock = lock_detached();
+        let mut text = AttributedText {
+            shadow: Some(nsh_core::TextShadow {
+                color: Color::rgba(0, 0, 255, 255),
+                offset_x: Points(0.0),
+                offset_y: Points(1.0),
+                radius: Points(2.0),
+            }),
+            ..AttributedText::default()
+        };
+        for i in 0..30 {
+            let style = ResolvedTextStyle {
+                font_size: Points(5.0),
+                line_height: Points(6.0),
+                color: Color::rgba(i, 0, 0, 255),
+                ..ResolvedTextStyle::default()
+            };
+            text.push(&format!("Line {i}\n"), style);
+        }
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&Arc::new(text.clone()));
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let item = |color: Option<Color>| {
+            let mut text = text.clone();
+            if let Some(color) = color {
+                text.spans[12].style.color = color;
+            }
+            MountItem::Text {
+                id: 10,
+                text: Arc::new(text),
+                layout: layout.clone(),
+                content: Bounds::new(Point::default(), size),
+            }
+        };
+        let frame = (10.0, 10.0, size.width.0, size.height.0);
+        let mut shown = Shown::new();
+        shown.mount(frame, true, item(None));
+        for (i, color) in [0xff00_00ff, 0x00ff_00ff, 0xff00_ffff]
+            .into_iter()
+            .enumerate()
+        {
+            let parts = raster::PARTS.with(std::cell::Cell::get);
+            shown.submit(vec![item(Some(Color(color)))]);
+            let pixels = shown.pixels();
+            // The first picture is the engine thread's.
+            let drawn = raster::PARTS.with(std::cell::Cell::get) - parts;
+            assert_eq!(drawn, usize::from(i > 0), "change {i}");
+            let mut other = Shown::new();
+            other.mount(frame, true, item(Some(Color(color))));
+            assert!(pixels == other.pixels(), "change {i}");
+        }
+    }
+
+    /// A text with a blurred shadow shows the same picture drawn again, in
+    /// its color, an animated one or after it changed, as mounted; Core
+    /// Animation draws none of them.
+    #[test]
+    fn a_blurred_shadow_is_the_same_when_the_text_draws_again() {
+        let _lock = lock_detached();
+        let green = Color::rgba(0, 160, 0, 255);
+        let recolored = |item: &MountItem| {
+            let MountItem::Text {
+                id,
+                text,
+                layout,
+                content,
+            } = item
+            else {
+                unreachable!()
+            };
+            let mut text = (**text).clone();
+            text.spans[0].style.color = green;
+            MountItem::Text {
+                id: *id,
+                text: Arc::new(text),
+                layout: layout.clone(),
+                content: *content,
+            }
+        };
+        for leaf in [true, false] {
+            for shadow in [(0.0, 4.0, 8.0), (-3.0, 2.0, 1.0), (0.0, 0.0, 24.0)] {
+                let (item, size) = shadowed("Shadow", Some(shadow), (0.0, 0.0));
+                let frame = (AT.0, AT.1, size.width.0, size.height.0);
+                let mount = |item: MountItem| {
+                    let mut shown = Shown::new();
+                    shown.mount(frame, leaf, item);
+                    shown
+                };
+                let other = mount(recolored(&item)).pixels();
+                let mut shown = mount(item.clone());
+                let first = shown.pixels();
+                let drawn = DRAW_COUNT.load(Ordering::Relaxed);
+                shown.view().redraw();
+                assert!(shown.pixels() == first, "{leaf} {shadow:?}: drawn again");
+
+                let mut animated = nsh_core::animation::AnimValues::default();
+                animated.color = Some(green);
+                shown.view().state_mut().set_anim(animated);
+                shown.view().redraw();
+                let off = difference(&shown.pixels(), &other);
+                assert_eq!(off, None, "{leaf} {shadow:?}: animated");
+                shown.view().state_mut().set_anim(Default::default());
+
+                shown.submit(vec![recolored(&item)]);
+                assert!(shown.pixels() == other, "{leaf} {shadow:?}: recolored");
+                assert_eq!(DRAW_COUNT.load(Ordering::Relaxed), drawn);
+            }
         }
     }
 

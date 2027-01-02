@@ -1296,6 +1296,62 @@ define_class!(
     }
 );
 
+define_class!(
+    // SAFETY: CALayer asks nothing of its subclasses here, and there is
+    // nothing to drop.
+    /// A text view's content layer: Core Animation's picture of what its
+    /// [`Drawer`] draws, or for a text with a blurred shadow one painted as
+    /// the engine thread does ([`crate::text::repaint`]).
+    #[unsafe(super(CALayer, NSObject))]
+    #[name = "NshTextLayer"]
+    struct TextLayer;
+
+    impl TextLayer {
+        #[unsafe(method(display))]
+        fn display(&self) {
+            if !self.repaint() {
+                // SAFETY: CALayer's own `display`.
+                let _: () = unsafe { msg_send![super(self), display] };
+            }
+        }
+    }
+);
+
+impl TextLayer {
+    fn create() -> Retained<CALayer> {
+        // SAFETY: CALayer's designated initializer.
+        let layer: Retained<Self> = unsafe { msg_send![Self::alloc(), init] };
+        Retained::into_super(layer)
+    }
+
+    /// Shows its text without Core Animation's drawing it; whether it did.
+    fn repaint(&self) -> bool {
+        // SAFETY: its delegate is the `Drawer` its view keeps beside it
+        // ([`NshView::new_content_layer`]), or none.
+        let drawer: Option<Retained<AnyObject>> = unsafe { msg_send![self, delegate] };
+        let Some(view) = drawer
+            .as_deref()
+            .and_then(|d| d.downcast_ref::<Drawer>())
+            .and_then(|d| d.ivars().load())
+        else {
+            return false;
+        };
+        // Borrowed: `drawLayer:inContext:` sees to it.
+        let Ok(state) = view.ivars().state.try_borrow() else {
+            return false;
+        };
+        let Some(drawn) = state.text.as_ref().filter(|t| t.text.shadow.is_some()) else {
+            return false;
+        };
+        let size = NshView(view.clone()).view_frame().size;
+        if !crate::text::repaint(self, &state, drawn, size) {
+            return false;
+        }
+        view.ivars().set_flag(Ivars::FLAG_RASTERED, true);
+        true
+    }
+}
+
 /// Draws `layer`, `view`'s content layer whose `drawLayer:inContext:` returned
 /// while `view`'s state was borrowed, again on the main queue, once the
 /// borrow is over: unless something drew the view since (a canvas's
@@ -4940,7 +4996,14 @@ impl NshView {
             .set_ivars(objc2::rc::Weak::from_retained(&self.0));
         // SAFETY: NSObject's initializer.
         let drawer: Retained<Drawer> = unsafe { msg_send![super(drawer), init] };
-        let layer = CALayer::new();
+        // Told by its kind: a leaf's layer is made when it is inserted, before
+        // its text comes.
+        let text = self.kind() == ViewKind::Text || self.state().text.is_some();
+        let layer = if text {
+            TextLayer::create()
+        } else {
+            CALayer::new()
+        };
         layer.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*drawer)));
         layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
         // Drawn at once: text is cheap to draw, which measured faster than
@@ -4953,9 +5016,8 @@ impl NshView {
         // it: never stretched, pinned to the visual top left (under the
         // flipped host layer Core Animation's vertical gravities are
         // inverted, so `kCAGravityBottomLeft` is the top left). The rest
-        // draw again at their new size. Told by its kind: a leaf's layer is
-        // made when it is inserted, before its text comes.
-        if self.kind() == ViewKind::Text || self.state().text.is_some() {
+        // draw again at their new size.
+        if text {
             layer.setContentsGravity(unsafe { kCAGravityBottomLeft });
         }
         // The same density a sharpening walk would give it, capped by its
