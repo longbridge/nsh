@@ -407,11 +407,12 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
             Nudge::Max => (s, 100.0),
         };
         let h = channel(ColorChannel::Hue);
-        picker.set(now.with_triple(
+        if picker.set(now.with_triple(
             ColorSpace::Hsb,
             [h, s.clamp(0.0, 100.0), b.clamp(0.0, 100.0)],
-        ));
-        picker.end();
+        )) {
+            picker.end();
+        }
     };
     let cancel_drag = move || {
         if let Some(active) = drag.replace(None)
@@ -439,7 +440,9 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
             cancel_drag();
             return;
         }
-        if drag.replace(None).is_some() {
+        if let Some(active) = drag.replace(None)
+            && active.changed
+        {
             picker.end();
         }
     };
@@ -781,7 +784,9 @@ impl SliderCtl {
             self.cancel_drag();
             return;
         }
-        if self.drag.replace(None).is_some() {
+        if let Some(drag) = self.drag.replace(None)
+            && drag.changed
+        {
             self.picker.end();
         }
     }
@@ -797,8 +802,9 @@ impl SliderCtl {
             Nudge::Min => spec.min,
             Nudge::Max => spec.max,
         };
-        self.set(to);
-        self.picker.end();
+        if self.set(to) {
+            self.picker.end();
+        }
     }
 }
 
@@ -1096,18 +1102,23 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         }
     };
     let commit = move || {
+        let published = live.get();
         let Some(text) = take() else {
             return;
         };
         if untracked(disabled) {
             return;
         }
-        if untracked(pair).is_none()
+        let changed = if untracked(pair).is_none()
             && let Some(color) = parse(&text)
         {
-            picker.set(color.apply(&picker.now()));
+            picker.set(color.apply(&picker.now()))
+        } else {
+            false
+        };
+        if published || changed {
+            picker.end();
         }
-        picker.end();
     };
     input()
         .element_ref(&field)
@@ -1241,8 +1252,9 @@ pub fn ColorSwatch(props: ColorSwatchProps, cx: Scope<ColorSwatchEvent>) -> impl
             let Some(color) = props.color.get_untracked() else {
                 return;
             };
-            if let Some(picker) = picker {
-                picker.set(picker.now().follow(color));
+            if let Some(picker) = picker
+                && picker.set(picker.now().follow(color))
+            {
                 picker.end();
             }
             cx.emit(ColorSwatchEvent::Press(color));
