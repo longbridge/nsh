@@ -4064,9 +4064,10 @@ impl Mounter {
             Some(Slot {
                 native: Native::Input(input),
                 ..
-            // Not while a finger scrolls it, which can move the keyboard
-            // along (`keyboardDismissMode="interactive"`).
-            }) if !scroll.isTracking() => {
+            // Not while a finger drags it and the keyboard along.
+            }) if !(scroll.isDragging()
+                && scroll.keyboardDismissMode() == UIScrollViewKeyboardDismissMode::Interactive) =>
+            {
                 let editor = input.editor_view();
                 let rect = editor.convertRect_toView(editor.bounds(), Some(&scroll));
                 let rect = with_keyboard_margin(rect);
