@@ -47,7 +47,7 @@ mod forward;
 
 pub use self::forward::{Outgoing, Send as SendOutgoing};
 pub use crate::screen::Pick;
-use crate::{DragOptions, MemoryStorage, screen::Screen, selector::Selector};
+use crate::{DragOptions, MemoryStorage, followed::Followed, screen::Screen, selector::Selector};
 
 /// How far a dragging finger moves in a display frame, as headless drags
 /// move it.
@@ -339,6 +339,8 @@ struct Setup {
 
 struct State {
     screen: Screen,
+    /// What the app's animations put on the views they are bound to.
+    animations: Followed,
     /// Batches applied so far.
     batches: u64,
     /// When the last one was.
@@ -358,6 +360,7 @@ impl Default for State {
         screen.set_os(OS);
         State {
             screen,
+            animations: Followed::default(),
             batches: 0,
             last: None,
             started_at: 0,
@@ -402,6 +405,7 @@ impl Model {
         }
         let mut state = self.lock();
         state.screen.apply(batch);
+        state.animations.apply(batch);
         state.batches += 1;
         state.last = Some(Instant::now());
         drop(state);
@@ -521,10 +525,18 @@ impl Model {
         // Before the engine starts, not once it has: a host whose engine
         // runs on the host's own thread (the web's) gets the app's first batch
         // while starting it.
+        let clock = {
+            let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
+            setup.as_ref().and_then(|s| s.clock.clone())
+        };
         {
             let mut state = self.lock();
             if state.batches > 0 {
                 state.screen = state.screen.restarted();
+                state.animations = Followed::default();
+            }
+            if let Some(clock) = clock {
+                state.animations.set_clock(clock);
             }
             state.started_at = state.batches;
         }
@@ -1265,10 +1277,10 @@ impl Scene for Model {
         Ok(span)
     }
     fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
-        Ok(self
-            .lock()
+        let state = self.lock();
+        Ok(state
             .screen
-            .view_style_with_shadows(selector)?
+            .view_style_with_shadows(selector, |views| state.animations.ends(views))?
             .map(crate::style_protocol::view_style))
     }
     fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {
