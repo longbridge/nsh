@@ -479,6 +479,11 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   window server holds them. Once no batch came for a second, the kept surfaces nothing shows are made volatile, so a
   closed window's texts stop counting as the app's memory and the system may take it back under pressure; a surface is
   made non-volatile again before it is painted into.
+- **A blurred text shadow is cast from the painted glyphs** (`text/blur.rs`): off the main thread the glyphs are drawn without
+  a shadow, what they cover is blurred once for the whole text, and it goes under them (span backgrounds go under it in
+  turn). Core Graphics would blur each run again, at twice the radius on a 2x display. The kernel is Core Graphics' own (a
+  Gaussian of half the radius, cut at the radius), so a text Core Animation draws again keeps its shadow; from 6 pixels on
+  it is blurred at a half, a quarter… of the density.
 - **Frames**: native animations, JS frame requests, scroll glides and transitions run on one display link per surface
   (`NSView::displayLinkWithTarget_selector`) while something animates, which drives every window of the surface, the
   app's own (`Window.open`) too. AppKit fires a view's link only while some of the view's window shows on a screen

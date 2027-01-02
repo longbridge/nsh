@@ -54,8 +54,8 @@ use objc2_core_foundation::{
     CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
-    kCGColorSpaceSRGB,
+    CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGContext, CGImageAlphaInfo,
+    CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_io_surface::{
     IOSurfaceLockOptions, IOSurfacePurgeabilityState, IOSurfaceRef, kIOSurfaceBytesPerElement,
@@ -65,7 +65,10 @@ use objc2_io_surface::{
 use objc2_quartz_core::CALayer;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::CoreTextLayout;
+use super::{
+    CoreTextLayout,
+    blur::{self, Picture},
+};
 
 /// `'BGRA'`: 8 bits a channel, premultiplied, blue first in memory.
 const BGRA: i32 = 0x4247_5241;
@@ -1316,7 +1319,19 @@ impl Target<'_> {
         // y down from the place's top, in points, as [`paint_at`]'s.
         CGContext::translate_ctm(c, x as CGFloat, top);
         CGContext::scale_ctm(c, scale, -scale);
-        self.job.draw(cx, laid, scale);
+        let row = surface.bytes_per_row();
+        // SAFETY: the atlas is locked for writing by `paint` until every
+        // thread is done, was cleared, and holds the place, which no other
+        // text has.
+        unsafe {
+            let first = surface.base_address().as_ptr().cast::<u8>();
+            let pixels = Picture {
+                base: first.add(y * row + x * 4),
+                row,
+                size: (w, h),
+            };
+            self.job.draw(cx, laid, scale, pixels);
+        }
         CGContext::restore_g_state(c);
         self.raster(scale)
     }
@@ -1400,14 +1415,142 @@ impl Job {
         Some((w as usize, h as usize))
     }
 
+    /// The blurred shadow to cast from its glyphs once they are drawn, if it
+    /// has one ([`super::blur`]). As Core Graphics takes it: the radius up
+    /// to whole pixels, the offset to the nearest.
+    fn blurred(&self, scale: CGFloat) -> Option<blur::Shadow> {
+        let shadow = self.text.shadow?;
+        let radius = shadow.radius.0 as CGFloat * scale;
+        if radius.is_nan() || radius < 0.5 || shadow.color.is_transparent() {
+            return None;
+        }
+        // No farther than past any picture.
+        let far = 2.0 * MAX_SIDE as CGFloat;
+        let pixels = |v: f32| (v as CGFloat * scale).round().clamp(-far, far) as isize;
+        let [r, g, b, a] = shadow.color.0.to_be_bytes();
+        let premultiplied = |c: u8| ((c as u16 * a as u16 + 127) / 255) as u8;
+        Some(blur::Shadow {
+            dx: pixels(shadow.offset_x.0),
+            dy: pixels(shadow.offset_y.0),
+            radius: radius.ceil().min(far) as usize,
+            color: [premultiplied(b), premultiplied(g), premultiplied(r), a],
+        })
+    }
+
+    /// How many pixels past each side of its picture (left, top, right,
+    /// bottom) ink may stand whose `shadow` falls into it: none past a side
+    /// nothing reaches (`inked`), nor farther than a glyph is large.
+    fn room_past(&self, inked: [bool; 4], shadow: blur::Shadow, scale: CGFloat) -> [usize; 4] {
+        if inked == [false; 4] {
+            return [0; 4];
+        }
+        let sizes = self.text.spans.iter().map(|s| s.style.font_size.0);
+        let glyph = (sizes.fold(0.0, f32::max) as CGFloat * scale).ceil();
+        let glyph = glyph.min(MAX_SIDE as CGFloat) as isize;
+        let (dx, dy, blur) = (shadow.dx, shadow.dy, shadow.radius as isize);
+        let reach = [blur + dx, blur + dy, blur - dx, blur - dy];
+        std::array::from_fn(|i| {
+            if inked[i] {
+                reach[i].clamp(0, glyph) as usize
+            } else {
+                0
+            }
+        })
+    }
+
+    /// Casts `shadow` into `pixels` from its glyphs drawn again in a picture
+    /// with room for what stands `past` them.
+    ///
+    /// # Safety
+    ///
+    /// As [`Job::draw`]'s.
+    unsafe fn cast_from_past(
+        &self,
+        laid: &CoreTextLayout,
+        scale: CGFloat,
+        pixels: Picture,
+        shadow: blur::Shadow,
+        [left, top, right, bottom]: [usize; 4],
+    ) -> Option<()> {
+        let (w, h) = (pixels.size.0 + left + right, pixels.size.1 + top + bottom);
+        let mut glyphs = vec![0u8; w * h * 4];
+        let base = glyphs.as_mut_ptr();
+        // SAFETY: `h` rows of `w` pixels of its own.
+        unsafe {
+            paint_at(base.cast(), w * 4, (w, h), scale, |cx| {
+                let c = Some(cx);
+                let origin = self.layer().origin;
+                CGContext::translate_ctm(
+                    c,
+                    left as CGFloat / scale - origin.x,
+                    top as CGFloat / scale - origin.y,
+                );
+                let (text, content) = (&self.text, self.content);
+                super::paint_in(cx, text, laid, content, None, None, None, self.size);
+            })?;
+        }
+        let from = Picture {
+            base,
+            row: w * 4,
+            size: (w, h),
+        };
+        let shadow = blur::Shadow {
+            dx: shadow.dx - left as isize,
+            dy: shadow.dy - top as isize,
+            ..shadow
+        };
+        // SAFETY: as the caller's, and the glyphs' own memory.
+        unsafe { blur::cast(from, pixels, shadow) };
+        Some(())
+    }
+
     /// Draws it in `cx`, in points from its picture's top left, y down.
-    fn draw(&self, cx: &CGContext, laid: &CoreTextLayout, scale: CGFloat) {
+    /// `pixels` are the picture's in the context's memory.
+    ///
+    /// # Safety
+    ///
+    /// `pixels` are empty, writable and this call's alone.
+    unsafe fn draw(&self, cx: &CGContext, laid: &CoreTextLayout, scale: CGFloat, pixels: Picture) {
+        let c = Some(cx);
         let origin = self.layer().origin;
         if origin != CGPoint::ZERO {
-            CGContext::translate_ctm(Some(cx), -origin.x, -origin.y);
+            CGContext::translate_ctm(c, -origin.x, -origin.y);
         }
-        let (text, base) = (&self.text, pixel_space(scale));
-        super::paint_in(cx, text, laid, self.content, None, None, base, self.size);
+        let (text, content, plain) = (&self.text, self.content, self.size);
+        let Some(shadow) = self.blurred(scale) else {
+            let base = Some(pixel_space(scale));
+            super::paint_in(cx, text, laid, content, None, None, base, plain);
+            return;
+        };
+        super::paint_in(cx, text, laid, content, None, None, None, plain);
+        CGContext::flush(c);
+        let clip = super::clip_of(content, laid, plain);
+        // SAFETY: as the caller's; the context has drawn what it was given.
+        unsafe {
+            // Ink may pass the picture (an accent above a short line, a
+            // leaning letter) and its shadow fall into it. Clipped glyphs
+            // cast nothing from there.
+            let past = match clip {
+                None => self.room_past(pixels.inked_sides(), shadow, scale),
+                Some(_) => [0; 4],
+            };
+            if past == [0; 4]
+                || self
+                    .cast_from_past(laid, scale, pixels, shadow, past)
+                    .is_none()
+            {
+                blur::cast(pixels, pixels, shadow);
+            }
+        }
+        if text.has_backgrounds() {
+            CGContext::save_g_state(c);
+            CGContext::set_blend_mode(c, CGBlendMode::DestinationOver);
+            if let Some(clip) = clip {
+                CGContext::clip_to_rect(c, clip);
+            }
+            super::draw_backgrounds(cx, text, laid, content, true);
+            CGContext::restore_g_state(c);
+        }
     }
 
     /// Its picture at `scale`, or `None` when the main thread is to draw
@@ -1433,6 +1576,11 @@ impl Job {
             if surface.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut()) != 0 {
                 return None;
             }
+            let pixels = Picture {
+                base: surface.base_address().as_ptr().cast::<u8>(),
+                row: surface.bytes_per_row(),
+                size: (w, h),
+            };
             let painted = if let Some(ascii) = laid.ascii_fast() {
                 let row = surface.bytes_per_row();
                 let origin = surface.base_address().as_ptr().cast::<u8>();
@@ -1450,7 +1598,7 @@ impl Job {
                     Some(())
                 } else {
                     paint_into(&surface, (w, h), scale, |cx| {
-                        self.draw(cx, laid, scale);
+                        self.draw(cx, laid, scale, pixels);
                     })
                 }
             } else {
@@ -1470,7 +1618,7 @@ impl Job {
                     }
                 }
                 paint_into(&surface, (w, h), scale, |cx| {
-                    self.draw(cx, laid, scale);
+                    self.draw(cx, laid, scale, pixels);
                 })
             };
             surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
@@ -2256,7 +2404,9 @@ mod tests {
     #[test]
     fn a_shadow_falls_as_core_animation_draws_it() {
         let engine = CoreTextEngine::default();
-        for (radius, scale) in [(0.0, 1.0), (0.0, 2.0), (3.0, 1.0), (3.0, 2.0)] {
+        let blurs = [0.0, 0.5, 1.0, 3.0, 8.0].into_iter();
+        let cases = blurs.flat_map(|r| [(r, 1.0, false), (r, 2.0, false), (r, 2.0, true)]);
+        for (radius, scale, boxed) in cases {
             let mut text = AttributedText {
                 shadow: Some(nsh_core::TextShadow {
                     color: Color(0xff00_00ff),
@@ -2271,6 +2421,14 @@ mod tests {
                 ResolvedTextStyle {
                     font_size: Points(15.0),
                     line_height: Points(20.0),
+                    // Under the glyphs and under their shadow.
+                    background: boxed.then_some(nsh_core::TextBackground {
+                        color: Color(0x00ff_0080),
+                        radius: Points(3.0),
+                        node: 9,
+                        top: Points(0.0),
+                        bottom: Points(0.0),
+                    }),
                     ..ResolvedTextStyle::default()
                 },
             );
@@ -2308,7 +2466,92 @@ mod tests {
                         super::super::paint(cx, &text, laid, content, None, None, base);
                     }),
                 );
-                assert_matches(&raster.surface, place, &expected);
+                // A blur of the glyphs' own pixels ([`super::super::blur`]).
+                let slack = if radius == 0.0 { 0 } else { 5 };
+                assert_near(&raster.surface, place, &expected, slack);
+            }
+        }
+    }
+
+    /// Accents above a line shorter than its font and a leaning letter pass
+    /// the view of a clipped text: their shadow falls into it as when Core
+    /// Animation draws it. Boxes of lines that overlap stack as it stacks
+    /// them.
+    #[test]
+    fn a_blurred_shadow_has_what_passes_the_picture() {
+        let engine = CoreTextEngine::default();
+        for (offset, radius) in [((0.0, 8.0), 4.0), ((6.0, 6.0), 1.0), ((-4.0, -5.0), 3.0)] {
+            let mut text = AttributedText {
+                shadow: Some(nsh_core::TextShadow {
+                    color: Color(0xff00_00ff),
+                    offset_x: Points(offset.0),
+                    offset_y: Points(offset.1),
+                    radius: Points(radius),
+                }),
+                ..AttributedText::default()
+            };
+            for (i, words) in ["\u{c9}\u{c2}gj\n", "\u{c5}\u{d1}qy"]
+                .into_iter()
+                .enumerate()
+            {
+                text.push(
+                    words,
+                    ResolvedTextStyle {
+                        font_size: Points(40.0),
+                        line_height: Points(22.0),
+                        italic: true,
+                        background: Some(nsh_core::TextBackground {
+                            color: [Color(0x00ff_00ff), Color(0x0000_ffff)][i],
+                            radius: Points(0.0),
+                            node: 9 + i as u32,
+                            top: Points(0.0),
+                            bottom: Points(0.0),
+                        }),
+                        ..ResolvedTextStyle::default()
+                    },
+                );
+            }
+            for boxed in [false, true] {
+                if !boxed {
+                    text.spans
+                        .iter_mut()
+                        .for_each(|s| s.style.background = None);
+                }
+                let text = Arc::new(text.clone());
+                let prepared = engine.prepare(&text);
+                let size = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, size);
+                let content = Bounds::new(Point::default(), size);
+                let laid = layout.downcast::<super::super::CoreTextLayout>().unwrap();
+                let plain = CGSize::new(size.width.0 as CGFloat, size.height.0 as CGFloat);
+                let job = super::Job {
+                    id: 2,
+                    created: true,
+                    text: text.clone(),
+                    layout: layout.clone(),
+                    content,
+                    size: plain,
+                    clips: true,
+                };
+                let raster = job.paint(2.0).expect("a raster");
+                let (_, _, w, h) =
+                    raster
+                        .place
+                        .unwrap_or((0, 0, raster.surface.width(), raster.surface.height()));
+                let (text, shown) = (text.clone(), layout.clone());
+                let expected = drawn_in_content_layer(
+                    plain,
+                    2.0,
+                    true,
+                    Box::new(move |cx, base| {
+                        let laid = shown.downcast::<super::super::CoreTextLayout>().unwrap();
+                        super::super::paint(cx, &text, laid, content, None, None, base);
+                    }),
+                );
+                // Core Graphics casts a shadow for each line, the second's on
+                // the first's glyphs.
+                assert_near(&raster.surface, (0, 0, w, h), &expected, 20);
+                assert!(!laid.lines.is_empty());
             }
         }
     }
@@ -2602,7 +2845,12 @@ mod tests {
     /// view frame): coverage matches pixel-for-pixel inside `(w, h)`, colors
     /// within a step of rounding, and every pixel outside `(w, h)` in
     /// `expected` is transparent (confirming tight bounds never clip ink).
-    fn assert_matches(surface: &IOSurfaceRef, (x0, y0, w, h): Place, expected: &Pixels) {
+    fn assert_matches(surface: &IOSurfaceRef, place: Place, expected: &Pixels) {
+        assert_near(surface, place, expected, 0);
+    }
+
+    /// [`assert_matches`], with an alpha off by up to `slack`.
+    fn assert_near(surface: &IOSurfaceRef, (x0, y0, w, h): Place, expected: &Pixels, slack: u8) {
         assert!(
             w <= expected.w && h <= expected.h,
             "tight raster ({w}x{h}) exceeds view backing store ({}x{})",
@@ -2625,7 +2873,8 @@ mod tests {
                     let at = (y * expected.w + x) * 4;
                     let theirs = &expected.rgba[at..at + 4];
                     inked |= ours[3] != 0;
-                    assert_eq!(ours[3], theirs[3], "alpha at ({x}, {y})");
+                    let (a, b) = (ours[3], theirs[3]);
+                    assert!(a.abs_diff(b) <= slack, "alpha at ({x}, {y}): {a}, not {b}");
                     let diff = (0..3)
                         .map(|i| ours[i].abs_diff(theirs[i]))
                         .max()
@@ -2646,7 +2895,7 @@ mod tests {
             }
         }
         assert!(inked, "the text is painted");
-        assert!(worst <= 2, "colors differ by up to {worst}");
+        assert!(worst <= slack.max(2), "colors differ by up to {worst}");
     }
 
     /// A batch whose first shelf is narrower than its second: at 1× the
