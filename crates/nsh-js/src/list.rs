@@ -825,6 +825,7 @@ unsafe extern "C" fn dispose(
     let Some(data) = lists(cx).map.borrow_mut().remove(&(id as NodeId)) else {
         return UNDEFINED;
     };
+    let interrupt = data.timer.and_then(|t| clear_viewable_timer(cx, t));
     for cell in data.cells.iter().flatten() {
         reactive::dispose_owner(cx, cell.owner);
     }
@@ -832,6 +833,10 @@ unsafe extern "C" fn dispose(
         reactive::dispose_owner(cx, owner);
     }
     free_data(cx, *data);
+    if let Some(exc) = interrupt {
+        // SAFETY: rethrows the owned VM interrupt after teardown completes.
+        return unsafe { qjs::JS_Throw(cx, exc) };
+    }
     UNDEFINED
 }
 
@@ -2010,6 +2015,37 @@ unsafe extern "C" fn separated_run(
 
 // --- Viewability ------------------------------------------------------------------
 
+fn call_timer(cx: *mut JsContext, name: &CStr, args: &mut [JsValue]) -> JsValue {
+    // SAFETY: calls a global timer function if callable; intermediate values are freed.
+    unsafe {
+        let global = qjs::JS_GetGlobalObject(cx);
+        let f = qjs::JS_GetPropertyStr(cx, global, name.as_ptr());
+        qjs::JS_FreeValue(cx, global);
+        let r = if qjs::JS_IsException(f) {
+            f
+        } else if qjs::JS_IsFunction(cx, f) {
+            qjs::JS_Call(cx, f, UNDEFINED, args.len() as c_int, args.as_mut_ptr())
+        } else {
+            UNDEFINED
+        };
+        qjs::JS_FreeValue(cx, f);
+        r
+    }
+}
+
+fn clear_viewable_timer(cx: *mut JsContext, timer: f64) -> Option<JsValue> {
+    let r = call_timer(cx, c"clearTimeout", &mut [qjs::JS_NewFloat64(timer)]);
+    // SAFETY: `r` is ours; preserve VM interrupts, drop normal teardown errors.
+    unsafe {
+        let exc = qjs::JS_IsException(r).then(|| qjs::JS_GetException(cx));
+        if let Some(e) = exc.filter(|&e| reactive::is_interrupt(e)) {
+            return Some(e);
+        }
+        qjs::JS_FreeValue(cx, exc.unwrap_or(r));
+    }
+    None
+}
+
 unsafe extern "C" fn on_viewable(
     cx: *mut JsContext,
     _this: JsValue,
@@ -2047,48 +2083,57 @@ unsafe extern "C" fn on_viewable(
     let config = get_atom(cx, props, atoms.viewability_config);
     let wait = get_atom(cx, config, atoms.minimum_view_time);
     let mut ms = 0f64;
-    // SAFETY: values got are freed.
-    unsafe {
-        qjs::JS_ToFloat64(cx, &mut ms, wait);
+    // SAFETY: values got are freed; `get_atom` skips non-objects (including `JS_EXCEPTION`).
+    let ok = unsafe {
+        let ok = !qjs::JS_IsException(config) && !qjs::JS_IsException(wait);
+        let ok = ok && qjs::JS_ToFloat64(cx, &mut ms, wait) == 0;
         qjs::JS_FreeValue(cx, wait);
         qjs::JS_FreeValue(cx, config);
         qjs::JS_FreeValue(cx, props);
+        ok
+    };
+    if !ok {
+        return qjs::JS_EXCEPTION;
     }
-    if ms.is_nan() || ms <= 0.0 {
-        return report(cx, id);
-    }
-    // Reported once the range stayed `minimumViewTime`.
     let previous = lists(cx)
         .map
         .borrow_mut()
         .get_mut(&id)
         .and_then(|d| d.timer.take());
-    let timers = |name: &CStr, args: &mut [JsValue]| -> JsValue {
-        // SAFETY: calls a global timer function; values are freed.
-        unsafe {
-            let global = qjs::JS_GetGlobalObject(cx);
-            let f = qjs::JS_GetPropertyStr(cx, global, name.as_ptr());
-            let r = qjs::JS_Call(cx, f, UNDEFINED, args.len() as c_int, args.as_mut_ptr());
-            qjs::JS_FreeValue(cx, f);
-            qjs::JS_FreeValue(cx, global);
-            r
-        }
-    };
-    if let Some(timer) = previous {
-        let r = timers(c"clearTimeout", &mut [qjs::JS_NewFloat64(timer)]);
-        unsafe { qjs::JS_FreeValue(cx, r) };
+    if let Some(exc) = previous.and_then(|t| clear_viewable_timer(cx, t)) {
+        // SAFETY: rethrows the owned VM interrupt.
+        return unsafe { qjs::JS_Throw(cx, exc) };
     }
+    if ms.is_nan() || ms <= 0.0 {
+        return report(cx, id);
+    }
+    if !lists(cx).map.borrow().contains_key(&id) {
+        return UNDEFINED;
+    }
+    // Reported once the range stayed `minimumViewTime`.
     let fire = native(cx, report_later, 0, &mut [qjs::JS_NewFloat64(id as f64)]);
-    let timer = timers(c"setTimeout", &mut [fire, qjs::JS_NewFloat64(ms)]);
+    let timer = call_timer(cx, c"setTimeout", &mut [fire, qjs::JS_NewFloat64(ms)]);
     let mut t = 0f64;
     // SAFETY: values made here are freed.
-    unsafe {
+    let ok = unsafe {
         qjs::JS_FreeValue(cx, fire);
-        qjs::JS_ToFloat64(cx, &mut t, timer);
+        let ok = !qjs::JS_IsException(timer) && qjs::JS_ToFloat64(cx, &mut t, timer) == 0;
         qjs::JS_FreeValue(cx, timer);
+        ok
+    };
+    if !ok {
+        return qjs::JS_EXCEPTION;
     }
-    if let Some(d) = lists(cx).map.borrow_mut().get_mut(&id) {
-        d.timer = Some(t);
+    if t.is_finite() {
+        let old = lists(cx)
+            .map
+            .borrow_mut()
+            .get_mut(&id)
+            .map_or(Some(t), |d| d.timer.replace(t));
+        if let Some(exc) = old.and_then(|s| clear_viewable_timer(cx, s)) {
+            // SAFETY: rethrows the owned VM interrupt.
+            return unsafe { qjs::JS_Throw(cx, exc) };
+        }
     }
     UNDEFINED
 }
@@ -5200,5 +5245,55 @@ mod tests {
             } if *id == typed_list
         )));
         assert_eq!(host.list_item_type(typed_list, 0), 0);
+    }
+
+    #[test]
+    fn viewability_timer_lifecycle_errors_and_interrupts() {
+        let mk = || {
+            let mut o = HostOptions::default();
+            o.limits.call_budget = std::time::Duration::from_millis(20);
+            let mut h = Host::with_options(o).unwrap();
+            let e = Arc::new(Mutex::new(String::new()));
+            let s = e.clone();
+            h.set_error_handler(Box::new(move |x| s.lock().unwrap().push_str(&x.message)));
+            h.eval_source(r#"import { List, mount, signal } from "nsh"; const r = setTimeout, show = signal(true), vt = (globalThis.vt = { wait: () => 500, out: [], dispose: () => show.set(false), s(k) { if (k===1) clearTimeout=undefined; else if (k===2) clearTimeout=()=>{throw Error("ct")}; else if (k===3) vt.wait=()=>(vt.dispose(),500); else if (k===4) { clearTimeout=()=>{for(;;){}}; vt.wait=()=>0; } else if (k===5) { clearTimeout=()=>{for(;;){}}; vt.wait=()=>(vt.dispose(),500); } else if (k===6) vt.wait=()=>500; else if (k===7) vt.wait=()=>{throw Error("cfg")}; else if (k===8) { vt.wait=()=>500; setTimeout=()=>{throw Error("st")}; } else if (k===9) setTimeout=undefined; else if (k===10) { setTimeout=(f,m)=>{const t=r(f,m);vt.dispose();return t;}; } else if (k>=11) vt.wait=()=>[0,undefined,NaN][k-11]; return k<=2 ? (!vt.out.length && (vt.dispose(), true)) : true; } }); mount(() => If({ get when() { return show(); }, children: () => List({ each: ["r0","r1","r2","r3","r4"].map(id => ({ id })), children: () => null, viewabilityConfig: { get minimumViewTime() { return vt.wait(); } }, onViewableItemsChange: ({ viewableItems }) => vt.out.push(viewableItems.map(t => t.key).join(",")) }) }));"#).unwrap();
+            let id = h.take_ops().ops.iter().rev().find_map(|o| match *o {
+                Op::Create { id, .. } => Some(id),
+                _ => None,
+            });
+            (h, id.unwrap(), e)
+        };
+        let ok = |h: &Host, js: &str| assert!(h.eval_script("vt", js).unwrap(), "{js}");
+        let later = nsh_core::time::now() + std::time::Duration::from_secs(10);
+        let send = |h: &Host, l, a, b| {
+            let n = PayloadValue::Number;
+            let p = EventPayload::Map(vec![("first", n(a)), ("last", n(b))]);
+            h.dispatch_event(l, EventKind::ViewableItemsChange, &p);
+        };
+        for k in 0..=5usize {
+            let (h, l, e) = mk();
+            let due = (k != 3).then(|| (send(&h, l, 0.0, 1.0), h.next_timer().unwrap()).1);
+            ok(&h, &format!("vt.s({k})"));
+            let _ = (k >= 3).then(|| send(&h, l, 0.0, 2.0));
+            assert!((k != 0 && k != 3) || h.next_timer().is_none(), "case {k}");
+            h.run_timers(due.unwrap_or(later));
+            let m = e.lock().unwrap();
+            let clean = k >= 4 || (m.is_empty() && h.eval_script("o", "!vt.out.length").unwrap());
+            assert!(clean && (k < 4 || m.contains("budget")), "{k}:{m}");
+        }
+        let (h, l, e) = mk();
+        for s in 0..11usize {
+            let (k, a, b, some) = match s {
+                0 | 2 | 4 => (6, (s / 2) as f64, (s / 2 + 1) as f64, true),
+                1 | 3 | 5 => (11 + s / 2, (s / 2) as f64, (s / 2 + 2) as f64, false),
+                _ => (s, 0.0, 1.0, s <= 7),
+            };
+            ok(&h, &format!("vt.s({k})"));
+            send(&h, l, a, b);
+            assert_eq!(h.next_timer().is_some(), some, "step {s}");
+            let _ = (!some).then(|| h.run_timers(later));
+        }
+        assert!(e.lock().unwrap().contains("cfg") && e.lock().unwrap().contains("st"));
+        ok(&h, "vt.out.join('|') === 'r0,r1,r2|r1,r2,r3|r2,r3,r4'");
     }
 }
