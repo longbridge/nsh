@@ -1866,36 +1866,47 @@ fn path(
     }
 }
 
+/// Builds a Direct2D path geometry for `clip` in a box of `size` points,
+/// scaled by `scale` (1.0 for DIPs, or window scale for physical pixels).
+pub(crate) fn clip_path_geometry(
+    factory: &ID2D1Factory,
+    clip: &ClipPath,
+    size: Size<Points>,
+    scale: f32,
+) -> windows::core::Result<ID2D1Geometry> {
+    let v = |p: Point<Points>| Vector2 {
+        X: p.x.0 * scale,
+        Y: p.y.0 * scale,
+    };
+    // SAFETY: COM calls on live objects; the sink is closed before use.
+    unsafe {
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        sink.SetFillMode(match clip.fill_rule() {
+            FillRule::NonZero => D2D1_FILL_MODE_WINDING,
+            FillRule::EvenOdd => D2D1_FILL_MODE_ALTERNATE,
+        });
+        clip.outline(size, &mut |s| match s {
+            Segment::Move(p) => sink.BeginFigure(v(p), D2D1_FIGURE_BEGIN_FILLED),
+            Segment::Line(p) => sink.AddLine(v(p)),
+            Segment::Cubic([a, b, p]) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: v(a),
+                point2: v(b),
+                point3: v(p),
+            }),
+            Segment::Close => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
+        });
+        sink.Close()?;
+        path.cast::<ID2D1Geometry>()
+    }
+}
+
 /// Clips what follows to `clip`'s outline in a box of `size`, until it is
 /// popped.
 pub(crate) fn push_clip_path(cx: &mut DrawCx, clip: &ClipPath, size: Size<Points>) {
     let b = clip.bounds(size);
     let bounds = rect_f(b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0);
-    let geometry = (|| {
-        let v = |p: Point<Points>| Vector2 { X: p.x.0, Y: p.y.0 };
-        // SAFETY: COM calls on live objects; the sink is closed before use.
-        unsafe {
-            let path = cx.gfx.factory.CreatePathGeometry()?;
-            let sink = path.Open()?;
-            sink.SetFillMode(match clip.fill_rule() {
-                FillRule::NonZero => D2D1_FILL_MODE_WINDING,
-                FillRule::EvenOdd => D2D1_FILL_MODE_ALTERNATE,
-            });
-            clip.outline(size, &mut |s| match s {
-                Segment::Move(p) => sink.BeginFigure(v(p), D2D1_FIGURE_BEGIN_FILLED),
-                Segment::Line(p) => sink.AddLine(v(p)),
-                Segment::Cubic([a, b, p]) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                    point1: v(a),
-                    point2: v(b),
-                    point3: v(p),
-                }),
-                Segment::Close => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
-            });
-            sink.Close()?;
-            path.cast::<ID2D1Geometry>()
-        }
-    })();
-    match geometry {
+    match clip_path_geometry(&cx.gfx.factory, clip, size, 1.0) {
         Ok(geometry) => cx.push_clip_geometry(&geometry, bounds),
         Err(e) => {
             log::error!("render: no clip path geometry: {e}");

@@ -111,8 +111,15 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   one. While a window shows backdrop views, the tree moves to the upper one (`Composition::backdrops_placed`) and a
   `DesktopWindowTarget` in the lower one holds a sprite of the brush per view, under everything NSH draws, clipped to the
   rectangle around its ancestors' clips (so, as with a web view, it can show past an ancestor's rounded corners), rounded
-  by its own corners and placed each frame from the view's `Placement`. Continuous or unequal corners use a
-  `CompositionPath` backed by the same Direct2D outline as the view. Moving the sprite reuses its path.
+  by its own corners, clipped to its `clipPath` when set, and placed each frame from the view's `Placement`. Continuous
+  or unequal corners, or a `clipPath` (intersected with the view's rounded box), use a `CompositionPath` backed by the
+  same Direct2D outline as the view. Moving the sprite reuses its path. Where the host backdrop is active (transparent
+  windows and popups on Windows 11+ whose composition can place host backdrops), it takes precedence over
+  `backdropFilter` so a view specifying both is not double-blurred; where it is unavailable (opaque windows, earlier
+  Windows, offscreen passes, nested or plain child views without a window composition of their own, or a window/popup
+  whose host backdrop was given up), `backdropFilter` remains the fallback. When a window or popup gives up its host
+  backdrop on a frame (`Composition::backdrops_placed`), it schedules an immediate redraw so any `backdropFilter`
+  fallback paints right away.
   An overlay shown in a popup window (`popup.rs`) gets the same blur in the popup's own composition (`draw_popup` collects
   the placements and `popup_frame` hands them to `backdrops_placed`); a `backdropFilter` there reads the popup's cleared
   transparent pixels, so it blurs nothing (#5557).
