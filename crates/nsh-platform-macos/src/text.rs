@@ -3205,13 +3205,21 @@ fn plain(state: &crate::view::ViewState, drawn: &DrawnText) -> bool {
         && state.live.as_ref().and_then(|l| l.text_color()).is_none()
 }
 
-/// Paints the texts of `views`, which come in sight together, into pictures
-/// they share ([`raster::paint_shown`]), for their next drawing to show. A
-/// scrolled table shows a row or two of texts a frame: Core Animation
-/// drawing each took most of what they cost, and a layer it draws a second
-/// time, as those of a row used again are, keeps a backing store that
-/// costs more to take out of the window.
-pub(crate) fn paint_shown(views: &[crate::view::NshView]) {
+/// Paints the texts of `views`, which come in sight together, in rows a table
+/// uses again (`used_again`) into pictures they share
+/// ([`raster::paint_shown`]), for their next drawing to show. A scrolled
+/// table shows a row or two of texts a frame: Core Animation drawing each
+/// took most of what they cost, and a layer it draws a second time keeps a
+/// backing store that costs more to take out of the window.
+///
+/// Not those of other rows. The surface of a row used again comes back to the
+/// pool as the next row takes its texts, but a list or a page scrolled for
+/// the first time keeps its pictures: each row would make a surface, which
+/// costs more than Core Animation drawing two or three texts.
+pub(crate) fn paint_shown(
+    views: &[crate::view::NshView],
+    used_again: impl Fn(&crate::view::NshView) -> bool,
+) {
     let [first, _, ..] = views else {
         return;
     };
@@ -3219,7 +3227,7 @@ pub(crate) fn paint_shown(views: &[crate::view::NshView]) {
     let scale = first.backing_scale();
     let mut texts = Vec::new();
     for view in views {
-        if view.kind() != nsh_core::ViewKind::Text || has_raster(view) {
+        if view.kind() != nsh_core::ViewKind::Text || !used_again(view) || has_raster(view) {
             continue;
         }
         let (text, layout, content) = {

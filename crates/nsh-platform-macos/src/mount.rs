@@ -562,12 +562,12 @@ impl Mounter {
         back.retain(|view| view.set_stale(false));
         stale.retain(NshView::is_stale);
         drop(stale);
-        Self::draw_back(&back);
+        self.draw_back(&back);
     }
 
     /// Draws `views`, no longer stale, now that they show.
-    fn draw_back(views: &[NshView]) {
-        crate::text::paint_shown(views);
+    fn draw_back(&self, views: &[NshView]) {
+        crate::text::paint_shown(views, |view| view.used_again(&self.views));
         for view in views {
             view.redraw();
             // A picture taken while drawing was deferred lacks this content.
@@ -622,7 +622,7 @@ impl Mounter {
         // One drawn since it was put off, or here twice (`adopt_stale`),
         // has nothing left to draw.
         shown.retain(|view| view.set_stale(false) && self.alive(view));
-        Self::draw_back(&shown);
+        self.draw_back(&shown);
         true
     }
 
@@ -740,6 +740,7 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        crate::view::next_batch();
         crate::view::begin_bare_leaves();
         self.selection_dirty.set(
             items
@@ -1216,6 +1217,9 @@ impl Mounter {
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
+                if old.origin != frame.origin {
+                    view.note_moved();
+                }
                 if view.scroll_count() > 0
                     && (carried.is_some() || view.state().moves_bars(target.unwrap_or(old), *frame))
                 {

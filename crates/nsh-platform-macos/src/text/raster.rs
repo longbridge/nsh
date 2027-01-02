@@ -4014,32 +4014,97 @@ mod tests {
         }
     }
 
-    /// Texts that come in sight together, changed by an earlier batch, are
-    /// painted into one atlas; one alone is left to Core Animation.
-    #[test]
-    fn texts_that_come_in_sight_together_share_an_atlas() {
-        let _guard = detached_views_lock();
+    /// The two texts `id + 3` and `id + 4` of row `id`, each in a view that is
+    /// a table's cell or not: drawn, changed out of sight by a batch that may
+    /// move the row, and back in sight after another. Their layers.
+    fn back_in_sight(
+        surface: &Rc<crate::surface::Surface>,
+        id: u32,
+        cells: bool,
+        moves: bool,
+    ) -> [Retained<CALayer>; 2] {
         let engine = CoreTextEngine::default();
-        let surface = mounted_surface();
         let mut state = State::default();
-        let ids = [731, 732];
-        let views = two_stale(&surface, &engine, ids, &mut state);
-        let items = ids.map(|id| hidden_item(id, false)).into();
-        submit(&surface, &MountBatch { items }, &mut state);
-        let layers = views.map(|view| view.shown_layer().expect("a text layer"));
+        let put = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let view = |id| MountItem::Create {
+            id,
+            kind: ViewKind::View,
+        };
+        let mut items = vec![view(id), frame_item(id, 0.0, 0.0, 300.0, 32.0)];
+        for i in 0..2 {
+            let (cell, text) = (id + 1 + i, id + 3 + i);
+            items.extend([
+                view(cell),
+                frame_item(cell, 150.0 * i as f32, 0.0, 150.0, 32.0),
+            ]);
+            if cells {
+                let mut props = Box::<nsh_core::ViewProps>::default();
+                props.accessibility.role = nsh_core::AccessibilityRole::Cell;
+                items.push(MountItem::ViewProps { id: cell, props });
+            }
+            let [create, frame, _] = create_and_insert(text, 0.0, 0.0, 140.0, 32.0);
+            items.extend([create, frame, put(cell, text), put(id, cell)]);
+            items.push(positioned_text_item(&engine, text, "old", 4.0));
+        }
+        items.push(put(ROOT_ID, id));
+        submit(surface, &MountBatch { items }, &mut state);
+        let items = vec![hidden_item(id, true)];
+        submit(surface, &MountBatch { items }, &mut state);
+
+        let texts = [id + 3, id + 4];
+        let mut items: Vec<MountItem> = texts
+            .map(|text| positioned_text_item(&engine, text, "changed", 70.0))
+            .into();
+        if moves {
+            items.push(frame_item(id, 0.0, 96.0, 300.0, 32.0));
+        }
+        submit(surface, &MountBatch { items }, &mut state);
+        let views = texts.map(|text| mounted_view(surface, text));
+        for view in &views {
+            assert!(view.is_stale() && !crate::text::has_raster(view));
+        }
+        let items = vec![hidden_item(id, false)];
+        submit(surface, &MountBatch { items }, &mut state);
+        views.map(|view| {
+            assert!(!view.is_stale());
+            view.shown_layer().expect("a text layer")
+        })
+    }
+
+    /// Texts that come in sight together in a row a table uses again, changed
+    /// by an earlier batch, are painted into one atlas.
+    #[test]
+    fn texts_of_a_row_used_again_share_an_atlas() {
+        let _guard = detached_views_lock();
+        let surface = mounted_surface();
+        let layers = back_in_sight(&surface, 731, true, true);
         let atlas = layer_contents(&layers[0]).expect("its picture");
         for layer in &layers {
             assert_eq!(layer_contents(layer), Some(atlas));
             let pixels = layer_pixels(layer);
-            assert!(!alpha_before(&pixels, 70) && alpha_from(&pixels, 90));
+            assert!(!alpha_before(&pixels, 50) && alpha_from(&pixels, 70));
         }
+    }
 
-        let views = two_stale(&surface, &engine, [733, 734], &mut state);
-        let items = vec![hidden_item(733, false)];
-        submit(&surface, &MountBatch { items }, &mut state);
-        let layer = views[0].shown_layer().expect("a text layer");
-        assert_eq!(layer_contents(&layer), None);
-        assert!(layer.needsDisplay() && views[1].is_stale());
+    /// Core Animation draws the texts of any other row as it did: a surface
+    /// for the few that come in sight in a frame would cost more, and the row
+    /// keeps it.
+    #[test]
+    fn texts_of_other_rows_are_left_to_core_animation() {
+        let _guard = detached_views_lock();
+        let surface = mounted_surface();
+        // A row of a page that moves as others grow, and a table's that only
+        // has new texts.
+        for (id, cells, moves) in [(741, false, true), (751, true, false)] {
+            for layer in back_in_sight(&surface, id, cells, moves) {
+                assert_eq!(layer_contents(&layer), None, "row {id}");
+                assert!(layer.needsDisplay());
+            }
+        }
     }
 
     /// A text can become stale after its item was applied in the same batch
