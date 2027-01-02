@@ -436,8 +436,9 @@ around the scroll view alone when the app's actions are above it), its rows have
 the header row and `cell` below. With a cell that spans columns in the table, those of the header row are `cell` too:
 backends find a cell's header by counting the cells before it, and would name the wrong one. The role `table` is not on
 the part `tableGrid`, in the scroll view: VoiceOver on macOS leaves a table that is the only thing in a scroll view after
-its first cell. A terminal's tables have no roles. The texts are real texts, so screen readers read the document in
-order.
+its first cell. A terminal's tables have no roles, and on iOS rows and cells have none: VoiceOver stops at the texts in
+a cell and reads no role of a view around them, and the roles would be a prop for each row and cell. The texts are real
+texts, so screen readers read the document in order.
 
 ## Formulas on the web
 

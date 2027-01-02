@@ -1098,7 +1098,8 @@ Screen readers read the document in order, text by text. `TextView` gives the st
 headers, links are links (their title is the hint), task markers are checkboxes with their checked state, a
 disclosure's summary is a button that says whether it is expanded, and images are read by their alt text. Tables are
 tables with rows, column headers and cells, except in a terminal: a screen reader reads a cell with its column's
-header. An HTML table with cells that span columns has rows and cells, without headers.
+header. An HTML table with cells that span columns has rows and cells, without headers. On iOS VoiceOver reads the
+texts of a table in order, without rows and headers.
 Search matches are drawn only: no platform's text exposes a span's background to assistive technologies, so a find
 bar should say the count and the current match itself (an announcement, its label).
 

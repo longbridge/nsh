@@ -22,12 +22,13 @@ instructions are callgrind's, for 300 rows (200 while written):
 | The same, the columns stay | 268.2 → 228.5 | 527 → 397 | 21.4 → 14.9 |
 | The same, with a caret | 282.3 → 235.1 | 562 → 416 | 21.6 → 15.0 |
 
-The roles are props, so a row sends one more mount item than before for itself and one for each cell (36,062 → 41,068
-for the first case). In a window on macOS (arm64, release, CPU time of the process, medians of nine runs by turns),
-opening 1,000 rows took 670 → 211 ms and 134.4 → 124.4 MB at its peak; 40 window widths with 300 rows 385 → 389 ms
-(HTML 481 → 481 ms); writing 400 rows 2,202 → 2,158 ms and 67.0 → 59.3 MB. Where the app styles `tableRow`, a row
-keeps a view behind its cells, one more than before: 674 → 234 ms to open 1,000 rows, 2,179 → 2,201 ms and 67.3 → 62.5
-MB to write 400.
+These are with the roles of rows and cells, run as Android. The roles are props, so a row sends one more mount item than
+before for itself and one for each cell (36,063 → 41,069 for the first case). iOS, which reads none of them, gets none:
+36,062 → 36,063 items, 63.5 → 45.1 MB and 252.1 → 221.0 million instructions there. In a window on macOS (arm64,
+release, CPU time of the process, medians of nine runs by turns), opening 1,000 rows took 670 → 211 ms and 134.4 →
+124.4 MB at its peak; 40 window widths with 300 rows 385 → 389 ms (HTML 481 → 481 ms); writing 400 rows 2,202 → 2,158
+ms and 67.0 → 59.3 MB. Where the app styles `tableRow`, a row keeps a view behind its cells, one more than before: 674
+→ 234 ms to open 1,000 rows, 2,179 → 2,201 ms and 67.3 → 62.5 MB to write 400.
 
 In-place `each` placeholder replacement (`nsh-core` `core/{classes,style,tree}.rs`, 2027-01-01, Linux x86-64,
 release without LTO, 16 codegen units, one pinned CPU). Medians of 12 runs per build, rotating the order

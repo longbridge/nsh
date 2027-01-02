@@ -2472,7 +2472,7 @@ impl Cx {
                 let end = tail && r == last_row && c + span == columns;
                 let content = self.grid_content(content, &format!("{key}.{r}.{c}"), end, align(c));
                 self.grid_cell(r, c, span)
-                    .when(spans, |v| v.role(AccessibilityRole::Cell))
+                    .when(spans, |v| self.table_role(v, AccessibilityRole::Cell))
                     .child(content)
             });
             grid.push(self.grid_row(r, tracks.clone()).children(cells));
@@ -2686,14 +2686,20 @@ impl Cx {
         }
     }
 
+    /// `el`, a row or a cell, with its `role`. None on iOS: VoiceOver stops
+    /// at the texts in it, and reads no role of a view around them.
+    fn table_role(&self, el: View, role: AccessibilityRole) -> View {
+        el.when(self.rows.os != Os::Ios, |el| el.role(role))
+    }
+
     /// Row `r` of a table, a grid of its own on the table's `tracks`, so
     /// that screen readers know it as a row. Every row is as wide as the
     /// table and the tracks' widths do not depend on the cells, so the
     /// columns line up across rows, also past a cell that spans some.
     fn grid_row(&self, r: usize, tracks: impl IntoReactive<SharedString>) -> View {
         let parts = Self::row_parts(r);
-        let row = view()
-            .role(AccessibilityRole::Row)
+        let row = self
+            .table_role(view(), AccessibilityRole::Row)
             .grid()
             .grid_template_columns(tracks)
             // As high as `auto`, which lays every cell out a second time
@@ -2750,8 +2756,8 @@ impl Cx {
         // On the cell, so its classes can set another weight. Each
         // cell draws its right and bottom lines, the grid the top
         // and left ones: no line is drawn twice.
-        let cell = view()
-            .role(role)
+        let cell = self
+            .table_role(view(), role)
             .when(placed, |v| {
                 // Start and end lines: a span would replace the start.
                 v.row_start(1)

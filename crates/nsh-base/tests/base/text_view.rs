@@ -382,13 +382,15 @@ const ROWS: [(&str, bool); 3] = [
     (HTML_ROWS, false),
 ];
 
-fn rows(source: &'static str, streaming: bool, row: Option<&'static str>) -> Headless {
+fn rows(os: Os, source: &'static str, streaming: bool, row: Option<&'static str>) -> Headless {
     let root = nsh_testing::windowed_root_with::<RowsTable>(move || RowsProps {
         source: source.into(),
         streaming,
         row: row.map(Into::into),
     });
-    let mut app = Headless::start(EngineConfig::new(root)).unwrap();
+    let mut config = EngineConfig::new(root);
+    config.environment.os = os;
+    let mut app = Headless::start(config).unwrap();
     app.wait_for("Bravo").unwrap();
     app
 }
@@ -404,7 +406,7 @@ fn a_tables_rows_hold_their_cells() {
             _ => ("columnheader", [2; 3]),
         };
         for row in [None, Some("border-b")] {
-            let app = rows(source, streaming, row);
+            let app = rows(Os::MacOs, source, streaming, row);
             let screen = app.screen();
             let count = |selector: &str| screen.count(selector).unwrap();
             assert_eq!(count("role:table"), 1);
@@ -417,6 +419,19 @@ fn a_tables_rows_hold_their_cells() {
             let all = count("role:cell") + count("role:columnheader");
             assert_eq!(all, cells.iter().sum::<usize>());
         }
+        // VoiceOver on iOS reads no role of a row or a cell: none is sent.
+        let app = rows(Os::Ios, source, streaming, None);
+        let screen = app.screen();
+        let count = |role: &str| screen.count(role).unwrap();
+        assert_eq!(count("role:table"), 1);
+        assert_eq!(
+            [
+                count("role:row"),
+                count("role:columnheader"),
+                count("role:cell")
+            ],
+            [0; 3]
+        );
     }
 }
 
@@ -431,8 +446,9 @@ fn TableWithActions() -> impl IntoElement {
 /// it are beside it.
 #[test]
 fn a_tables_actions_are_not_in_the_table() {
-    let root = nsh_testing::windowed_root::<TableWithActions>();
-    let mut app = Headless::start(EngineConfig::new(root)).unwrap();
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<TableWithActions>());
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
     app.wait_for("Bravo").unwrap();
     let screen = app.screen();
     assert_eq!(screen.count("text:Export").unwrap(), 1);
@@ -447,7 +463,7 @@ fn a_tables_actions_are_not_in_the_table() {
 fn a_tables_columns_line_up_across_rows() {
     for (source, streaming) in ROWS {
         let cells = |row: Option<&'static str>| {
-            let app = rows(source, streaming, row);
+            let app = rows(Os::MacOs, source, streaming, row);
             let screen = app.screen();
             let nodes = screen.layout_nodes();
             let mut bounds = Vec::new();
@@ -1975,7 +1991,7 @@ mod streaming {
         // the image count proves settled rows are not rendered again.
         let (short, _, short_images) = run_steps_measured_with_caret(snapshots(40), true);
         let (long, _, long_images) = run_steps_measured_with_caret(snapshots(200), true);
-        assert_eq!(short, vec![2, 2, 2, 37, 13, 24]);
+        assert_eq!(short, vec![2, 2, 2, 34, 13, 24]);
         assert_eq!(short, long);
         assert_eq!(short_images, 0);
         assert_eq!(short_images, long_images);
