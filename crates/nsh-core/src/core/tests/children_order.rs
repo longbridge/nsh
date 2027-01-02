@@ -2304,6 +2304,61 @@ fn a_slot_in_a_region_in_a_row_stays_in_its_place() {
     );
 }
 
+/// JS takes what fills a slot out of a [`SlotInRows`] and changes what is
+/// around it in the same commit: a child it appends shows, and the slot's
+/// content goes as the rows move.
+#[test]
+fn a_slot_taken_out_as_what_is_around_it_changes_goes_alone() {
+    let mut wrong = Vec::new();
+    for shape in 0..4 {
+        SLOT_ROW.with(|s| s.set((shape, false)));
+        let mut check = |c: &Core<FakeEngine>, step: &str, rows: &[u32], pages, kids: &[NodeId]| {
+            let expected = slot_in_rows_shown(shape, rows, pages, kids);
+            let got = within(c, 2);
+            if got != expected {
+                wrong.push(format!(
+                    "shape {shape}: {step}\n  got      {}\n  expected {}",
+                    got.join(" "),
+                    expected.join(" ")
+                ));
+            }
+        };
+        // The children were put before the slot by a change of the rows.
+        let mount = || {
+            let mut c = create_js::<SlotInRows>(&[]);
+            js_fills_slot(&mut c);
+            write(&mut c, || set_kids(&[100, 3, 0]));
+            write(&mut c, || set_kids(&[3, 100, 0]));
+            c
+        };
+
+        let mut c = mount();
+        check(&c, "filled", &[3, 100, 0], 1, &[]);
+        let mut ops = vec![js_removes(4)];
+        ops.extend(js_child(8, None));
+        apply(&mut c, ops);
+        let _ = c.commit();
+        check(&c, "out, and a child", &[3, 100, 0], 0, &[8]);
+        apply(&mut c, js_child(10, None));
+        let _ = c.commit();
+        check(&c, "and another child", &[3, 100, 0], 0, &[8, 10]);
+
+        let mut c = mount();
+        apply(&mut c, vec![js_removes(4)]);
+        write(&mut c, || set_kids(&[0, 100, 6]));
+        check(&c, "out, and other rows", &[0, 100, 6], 0, &[]);
+        apply(&mut c, js_child(8, None));
+        let _ = c.commit();
+        check(&c, "then a child", &[0, 100, 6], 0, &[8]);
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong steps\n\n{}",
+        wrong.len(),
+        wrong.join("\n\n")
+    );
+}
+
 /// A view made again by a region, as [`KIDS`] says: more views, then the slot
 /// and the children, each in a region, in a view or a component.
 #[component]
@@ -2827,6 +2882,121 @@ fn a_region_keeps_its_place_as_the_slot_after_it_goes() {
         "{} wrong\n{}",
         wrong.len(),
         wrong.join("\n")
+    );
+}
+
+/// Rows by [`KIDS`], the first with lines ([`LINES`]) last in it: after rows by
+/// [`INNER`], with the slot the row after it, or else before the slot.
+#[component]
+fn LinesLastInRow(props: LabeledProps) -> impl IntoElement {
+    let slot_is_row = LINES_AT.with(Cell::get) == LinesAt::Rows;
+    let rows = signal(if slot_is_row {
+        vec![0, 1, 2]
+    } else {
+        vec![0, 2]
+    });
+    KIDS.with(|s| s.set(Some(rows)));
+    let inner = signal(vec![0u32]);
+    INNER.with(|s| s.set(Some(inner)));
+    let count = signal(1);
+    LINES.with(|s| s.set(Some(count)));
+    let lines = move || {
+        dynamic(move || {
+            (0..count.get())
+                .map(|i| view().test_id(&format!("line-{i}")).into_element())
+                .collect::<Vec<_>>()
+        })
+        .into_element()
+    };
+    let label = props.label;
+    let slot = move || {
+        label
+            .get_untracked()
+            .expect("a slot")
+            .element()
+            .into_element()
+    };
+    let rows = each(
+        rows,
+        |&i| i,
+        move |i, _| match i.get_untracked() {
+            0 if slot_is_row => each(
+                inner,
+                |&i| i,
+                move |i, _| match i.get_untracked() {
+                    0 => lines(),
+                    i => view().test_id(&format!("in-{i}")).into_element(),
+                },
+            )
+            .into_element(),
+            0 => when(|| true, move || vec![lines(), slot()]).into_element(),
+            1 => slot(),
+            i => view().test_id(&format!("row-{i}")).into_element(),
+        },
+    );
+    view().child(rows).child(view().test_id("tail"))
+}
+
+/// The lines stay in their row once the slot after them is gone, as rows come
+/// after it.
+#[test]
+fn lines_last_in_a_row_stay_in_it_as_the_slot_after_them_goes() {
+    let set_lines = |n| LINES.with(Cell::get).unwrap().set(n);
+    let mut wrong = Vec::new();
+    let mut check = |c: &Core<FakeEngine>, step: &str, expected: &str| {
+        let got = around_slot(c).0;
+        if got != expected {
+            wrong.push(format!("{step}\n  got      {got}\n  expected {expected}"));
+        }
+    };
+    let mount = |at| {
+        LINES_AT.with(|s| s.set(at));
+        let mut c = create_js::<LinesLastInRow>(&[]);
+        js_fills_slot(&mut c);
+        c
+    };
+    let take_out = |c: &mut Core<FakeEngine>| {
+        apply(c, vec![js_removes(4)]);
+        let _ = c.commit();
+    };
+
+    let mut c = mount(LinesAt::Rows);
+    check(&c, "the slot a row", "line-0 page-0 row-2 tail");
+    take_out(&mut c);
+    write(&mut c, || INNER.with(Cell::get).unwrap().set(vec![5, 0]));
+    check(&c, "a row before the lines", "in-5 line-0 row-2 tail");
+    write(&mut c, || set_kids(&[0, 1, 2, 3]));
+    write(&mut c, || set_lines(2));
+    check(
+        &c,
+        "a row more, a line",
+        "in-5 line-0 line-1 row-2 row-3 tail",
+    );
+    write(&mut c, || set_kids(&[0, 1, 4, 2, 3]));
+    write(&mut c, || set_lines(3));
+    check(
+        &c,
+        "a row after, a line",
+        "in-5 line-0 line-1 line-2 row-4 row-2 row-3 tail",
+    );
+
+    let mut c = mount(LinesAt::RegionsInRows);
+    check(&c, "the slot in the row", "line-0 page-0 row-2 tail");
+    take_out(&mut c);
+    write(&mut c, || set_lines(2));
+    check(&c, "a line", "line-0 line-1 row-2 tail");
+    write(&mut c, || set_kids(&[0, 3, 2]));
+    write(&mut c, || set_lines(3));
+    check(
+        &c,
+        "a row after, a line",
+        "line-0 line-1 line-2 row-3 row-2 tail",
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} wrong steps\n\n{}",
+        wrong.len(),
+        wrong.join("\n\n")
     );
 }
 

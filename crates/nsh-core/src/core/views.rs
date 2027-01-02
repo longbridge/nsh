@@ -579,6 +579,12 @@ impl<M: TextEngine> Core<M> {
                     return None;
                 }
                 Part::Filled(_) | Part::Fill(_) | Part::Tooltip => return Some(region),
+                // (Once it left, something else is last.)
+                Part::Slot => {
+                    let (slot, version) = (last.id, last.filled_placement);
+                    let now = self.components.slot_placements.get(&slot);
+                    return (now != Some(&version)).then_some(region);
+                }
                 // (A node is what goes before it.)
                 _ => return None,
             };
@@ -620,6 +626,7 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 Part::Fill(_) | Part::Tooltip => {}
+                Part::Slot if self.slot_left(e) => {}
                 _ => break,
             }
         }
@@ -1256,10 +1263,16 @@ impl<M: TextEngine> Core<M> {
     fn keep_region_anchor(&mut self, region: u32) {
         self.components.slot_left_anchor.set(false);
         if let Some(state) = self.components.regions.get(&region)
-            && let Some(after) = self.after_left(state.anchor, state.host)
-            && let Some(state) = self.components.regions.get_mut(&region)
+            && let host = state.host
+            && let Some(after) = self.after_left(state.anchor, host)
+            && let Some(mut inst) = self.components.instances.remove(&host)
         {
-            state.anchor = after;
+            // (What is last in it as well: once the region has it, a later
+            // change of what follows both is no change for the region.)
+            if let Some(region) = self.set_region_anchor(region, after, &mut inst) {
+                self.follow_anchor(region, host, &mut inst);
+            }
+            self.components.instances.insert(host, inst);
         }
     }
 
