@@ -12,7 +12,7 @@ import {
   templateElement,
   templateText,
 } from "native:nsh";
-import { Cell, Failure, Owner, batch, boundaryKey, currentOwner, dispose, give, guarded, memo, onCleanup, provide, recover, root, runWithOwner, sharesReads, track, untracked, write } from "nsh-reactive";
+import { Cell, Failure, Owner, batch, boundaryKey, currentOwner, dispose, give, given, guarded, memo, onCleanup, provide, recover, root, runWithOwner, sharesReads, track, untracked, write } from "nsh-reactive";
 import { ViewNode, dropPlaceholder, growing, hold, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
 import type { JSX } from "nsh:types";
 
@@ -468,16 +468,23 @@ export function merge<P extends object, R>(c: (props: P) => R, ...parts: (Partia
  * it cannot be assigned. */
 // (Generic: a component's ref gives what the component does, a `ListRef`.)
 export function ref<T>(target: any, node: T, name?: string): boolean {
-  const given = typeof target === "function";
-  if (given) give(target, node);
-  else if (name !== undefined) {
+  if (typeof target === "function") {
+    give(target, node);
+    if (node instanceof ViewNode) hold(node);
+    return true;
+  }
+  if (name !== undefined) {
     throw new TypeError(
       `ref={${name}}: \`${name}\` cannot be assigned (a const or an import) and is neither ` +
         "a signal nor a function: declare it with `let`, or give a signal or a function",
     );
   }
-  if (node instanceof ViewNode) hold(node);
-  return given;
+  if (node instanceof ViewNode) {
+    // (As [`hold`] does, in place: most have no handlers yet.)
+    if (node.owner === null) node.owner = given;
+    else hold(node);
+  }
+  return false;
 }
 
 /** What JSX has of static parts: an element with its constant props, and the
