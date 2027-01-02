@@ -260,7 +260,8 @@ fn arrow_down(state: &EditorState, dispatch: Dispatch<'_>, ty: &NodeType) -> boo
 
 fn indent(state: &EditorState, dispatch: Dispatch<'_>, ty: &NodeType, size: usize) -> bool {
     let selection = state.selection();
-    if selection.resolved_from().parent().ty() != ty {
+    let from = selection.resolved_from();
+    if from.parent().ty() != ty || !from.same_parent(selection.resolved_to()) {
         return false;
     }
     let indent = " ".repeat(size);
@@ -285,7 +286,7 @@ fn indent(state: &EditorState, dispatch: Dispatch<'_>, ty: &NodeType, size: usiz
 fn outdent(state: &EditorState, dispatch: Dispatch<'_>, ty: &NodeType, size: usize) -> bool {
     let selection = state.selection();
     let from = selection.resolved_from();
-    if from.parent().ty() != ty {
+    if from.parent().ty() != ty || !from.same_parent(selection.resolved_to()) {
         return false;
     }
     let leading = |line: &str| line.len() - line.trim_start_matches(' ').len();
@@ -349,4 +350,119 @@ fn outdent(state: &EditorState, dispatch: Dispatch<'_>, ty: &NodeType, size: usi
 /// (``` ```rust ``` gives `rust`).
 pub(crate) fn fence_language(language: Option<&str>) -> Value {
     language.map_or(Value::Null, Value::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rich_editor::{
+        extensions::starter,
+        formats::{DomParser, ParseOptions, doc_to_html},
+        state::EditorStateConfig,
+    };
+
+    fn state_with(html: &str, from: usize, to: Option<usize>) -> EditorState {
+        let schema = starter::schema();
+        let doc = DomParser::from_schema(&schema).parse(html, &ParseOptions::default());
+        let selection = TextSelection::create(&doc, from, to);
+        EditorState::create(EditorStateConfig::new(schema).doc(doc).selection(selection)).unwrap()
+    }
+
+    fn tab_command(state: &EditorState, key: &str) -> BoxCommand {
+        let schema = state.schema();
+        let ty = schema.node_type("codeBlock").unwrap();
+        let options = CodeBlockOptions {
+            enable_tab_indentation: true,
+            ..CodeBlockOptions::default()
+        };
+        code_block_keymap(&ty, schema.node_type("paragraph"), &options)
+            .into_iter()
+            .find_map(|(k, cmd)| (k == key).then_some(cmd))
+            .unwrap()
+    }
+
+    fn run_key(state: &EditorState, key: &str) -> (bool, Option<EditorState>) {
+        let cmd = tab_command(state, key);
+        let mut out = None;
+        let handled = cmd(state, Some(&mut |tr| out = Some(tr)));
+        (handled, out.map(|tr| state.apply(tr).unwrap()))
+    }
+
+    #[test]
+    fn cross_block_selection_rejects_tab_and_shift_tab() {
+        let cases = [
+            (
+                "<pre><code>    let x = 1;</code></pre><p><strong>keep</strong> me</p>",
+                5,
+                21,
+                "paragraph",
+            ),
+            (
+                "<pre><code>    first</code></pre><pre><code>    second</code></pre>",
+                5,
+                18,
+                "codeBlock",
+            ),
+        ];
+        for (html, from, to, end_block) in cases {
+            let state = state_with(html, from, Some(to));
+            let sel = state.selection();
+            assert_eq!(sel.resolved_from().parent().ty().name(), "codeBlock");
+            assert_eq!(sel.resolved_to().parent().ty().name(), end_block);
+            assert!(!sel.resolved_from().same_parent(sel.resolved_to()));
+
+            let expected_blocks = state.doc().child_count();
+            let expected_text = state.doc().text_content();
+            for key in ["Tab", "Shift-Tab"] {
+                let cmd = tab_command(&state, key);
+                assert!(!cmd(&state, None), "{key} dry-run should return false");
+                let (handled, next) = run_key(&state, key);
+                assert!(!handled, "{key} dispatch should return false");
+                assert!(next.is_none(), "{key} should not dispatch a transaction");
+                assert_eq!(state.doc().child_count(), expected_blocks);
+                assert_eq!(state.doc().text_content(), expected_text);
+                assert_eq!(doc_to_html(state.doc()), html);
+            }
+        }
+    }
+
+    #[test]
+    fn same_block_caret_and_multiline_selection_indent_and_outdent() {
+        let state = state_with("<pre><code>alpha</code></pre>", 1, None);
+        assert!(tab_command(&state, "Tab")(&state, None));
+        let (handled, indented) = run_key(&state, "Tab");
+        assert!(handled);
+        let indented = indented.unwrap();
+        assert_eq!(
+            doc_to_html(indented.doc()),
+            "<pre><code>    alpha</code></pre>"
+        );
+
+        assert!(tab_command(&indented, "Shift-Tab")(&indented, None));
+        let (handled, outdented) = run_key(&indented, "Shift-Tab");
+        assert!(handled);
+        assert_eq!(
+            doc_to_html(outdented.unwrap().doc()),
+            "<pre><code>alpha</code></pre>"
+        );
+
+        let state = state_with("<pre><code>a\nb</code></pre>", 1, Some(4));
+        assert!(tab_command(&state, "Tab")(&state, None));
+        let (handled, indented) = run_key(&state, "Tab");
+        assert!(handled);
+        let indented = indented.unwrap();
+        assert_eq!(
+            doc_to_html(indented.doc()),
+            "<pre><code>    a\n    b</code></pre>"
+        );
+
+        let indented = state_with("<pre><code>    a\n    b</code></pre>", 1, Some(12));
+        assert!(tab_command(&indented, "Shift-Tab")(&indented, None));
+        let (handled, outdented) = run_key(&indented, "Shift-Tab");
+        assert!(handled);
+        assert_eq!(
+            doc_to_html(outdented.unwrap().doc()),
+            "<pre><code>a\nb</code></pre>"
+        );
+    }
 }
