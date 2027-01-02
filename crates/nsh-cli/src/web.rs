@@ -296,6 +296,12 @@ pub(crate) fn package(
     for (path, bytes) in extensions.assets {
         publish_asset(path, &bytes)?;
     }
+    // A Rust app's translations are in its runtime (`Root::translations_json`).
+    let locales = if built.rust_root || !translations_apart(options.entry)? {
+        serde_json::Map::new()
+    } else {
+        publish_locales(&site, options.entry)?
+    };
     // The page imports it as it is: one module, its imports absolute URLs.
     let host = match &config.web.host {
         Some(path) => {
@@ -336,6 +342,9 @@ pub(crate) fn package(
     if !linked && let Some(path) = extension_module {
         app["imports"] = serde_json::json!({(EXTENSIONS): site.url(&path)});
     }
+    if !locales.is_empty() {
+        app["locales"] = locales.into();
+    }
     if let Some(glue) = &glue {
         app["glue"] = glue.as_str().into();
     }
@@ -351,7 +360,7 @@ pub(crate) fn package(
     }
     let style = site.add("nsh-page.css", page_style(appearance).as_bytes())?;
     let prefetch = site.add("nsh-prefetch.js", PAGE_PREFETCH.as_bytes())?;
-    let start = site.add("nsh-start.js", PAGE_START.as_bytes())?;
+    let start = site.add("nsh-start.js", page_start()?.as_bytes())?;
     if let Some(history) = config.web.history {
         app["history"] = history.into();
     }
@@ -485,8 +494,10 @@ fn app_split<'a>(
         .filter_map(|gate| exports.iter().find(|e| *e == gate).map(String::as_str))
         .collect();
     lazy.extend(exports.iter().map(String::as_str).filter(|n| rust_part(n)));
-    if exports.iter().any(|e| e == GPU_GATE) {
-        lazy.push(GPU_GATE);
+    for gate in [GPU_GATE, GPU_WEBGL_GATE] {
+        if exports.iter().any(|e| e == gate) {
+            lazy.push(gate);
+        }
     }
     if built.rust_root {
         let app_parts: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
@@ -769,6 +780,8 @@ const SHADER_GATE: &str = "nsh_feature_shader";
 const SHADER_CALLBACKS: [&str; 2] = ["nsh_shader_pipeline_refused", "nsh_shader_first_frame"];
 /// The WebGPU device, requested by the page for its first GPU view.
 const GPU_GATE: &str = "nsh_feature_gpu";
+/// wgpu's WebGL 2 side, which the page loads when WebGPU gives no adapter.
+const GPU_WEBGL_GATE: &str = "nsh_feature_gpu_webgl";
 /// The decoder of WOFF and WOFF2 fonts (`nsh_core::woff`), which a font
 /// the app ships or registers needs ([`GatePlan::place_woff`]).
 const WOFF_GATE: &str = "nsh_feature_woff";
@@ -2739,6 +2752,66 @@ fn font_loads(
     (eager, by_chunk)
 }
 
+/// The least text, in bytes, that a page must be spared for a file per
+/// language to be worth it: about 160 KB compressed. An app that chooses its
+/// language as it starts waits for one more request on the first visit, which
+/// takes as long as downloading that much at 10 Mbit/s.
+const APART_FROM: usize = 512 * 1024;
+
+/// Whether the translations of `entry`'s app are files of their own on the
+/// page ([`publish_locales`]): those of all languages but the largest one, which
+/// a visit may need, are at least [`APART_FROM`]. Fewer stay in the bundle.
+pub(crate) fn translations_apart(entry: &Path) -> anyhow::Result<bool> {
+    let dir = nsh_bundler::app_dir::app_dir_of(entry);
+    let translations = nsh_i18n::read_translations(&dir).map_err(anyhow::Error::msg)?;
+    Ok(spared(&translations) >= APART_FROM)
+}
+
+/// The bytes of all `translations` but the largest language's.
+fn spared(translations: &nsh_i18n::Translations) -> usize {
+    let sizes = translations.values().map(|table| {
+        let texts = table.iter().map(|(key, text)| key.len() + text.len());
+        texts.sum::<usize>()
+    });
+    let (all, largest) = sizes.fold((0, 0), |(all, largest), size| {
+        (all + size, size.max(largest))
+    });
+    all - largest
+}
+
+/// Writes the translations of `entry`'s app, a file per language, and gives
+/// their URLs by language. A file has every text its language shows: its own,
+/// and of the languages it falls back to (a shorter tag, then English) those
+/// it lacks, each under its language. Showing the app in a language takes one
+/// file, and what the app adds to a language (`addTranslations`) still counts
+/// where it would with all of them there.
+fn publish_locales(
+    site: &Site,
+    entry: &Path,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let dir = nsh_bundler::app_dir::app_dir_of(entry);
+    let translations = nsh_i18n::read_translations(&dir).map_err(anyhow::Error::msg)?;
+    let mut urls = serde_json::Map::new();
+    for locale in translations.keys() {
+        let shorter = locale.rmatch_indices('-').map(|(end, _)| &locale[..end]);
+        let mut tables = BTreeMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for tag in [locale.as_str()].into_iter().chain(shorter).chain(["en"]) {
+            let Some(table) = translations.get(tag) else {
+                continue;
+            };
+            let texts: BTreeMap<_, _> = table.iter().filter(|(key, _)| seen.insert(*key)).collect();
+            if tag == locale || !texts.is_empty() {
+                tables.entry(tag).or_insert(texts);
+            }
+        }
+        let json = serde_json::to_vec(&tables)?;
+        let url = site.add(&format!("locales/{locale}.json"), &json)?;
+        urls.insert(locale.clone(), url.into());
+    }
+    Ok(urls)
+}
+
 /// Fonts are read synchronously when the app starts or imports them: the
 /// page fetches them first.
 fn is_font(path: &str) -> bool {
@@ -3101,6 +3174,12 @@ fn page_title<'a>(config: &'a AppConfig, name: &'a str) -> &'a str {
         .unwrap_or(name)
 }
 
+/// The page's script that starts the app ([`PAGE_START`]), without its
+/// comments and as short as it gets: every page downloads it.
+fn page_start() -> anyhow::Result<String> {
+    nsh_bundler::minify_module("nsh-start.js", PAGE_START).map_err(anyhow::Error::msg)
+}
+
 /// The page's styles ([`PAGE_STYLE`]) with its colors until the app draws
 /// (and on its error screen).
 fn page_style(appearance: Appearance) -> String {
@@ -3172,6 +3251,65 @@ mod tests {
     use nsh_core::element::Registry;
 
     use super::*;
+
+    #[test]
+    fn few_translations_stay_in_the_bundle() {
+        let dir = std::env::temp_dir().join(format!("nsh-web-apart-{}", std::process::id()));
+        fs::create_dir_all(dir.join("locales")).unwrap();
+        fs::write(dir.join("nsh.json"), "{}").unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        let write = |tag: &str, bytes: usize| {
+            let json = serde_json::json!({ "k": "x".repeat(bytes - 1) });
+            fs::write(dir.join(format!("locales/{tag}.json")), json.to_string()).unwrap();
+        };
+        assert!(!translations_apart(&entry).unwrap());
+        // One language is all a visit needs, whatever its size.
+        write("en", 2 * APART_FROM);
+        assert!(!translations_apart(&entry).unwrap());
+        write("de", APART_FROM - 1);
+        assert!(!translations_apart(&entry).unwrap());
+        write("fr", 1);
+        assert!(translations_apart(&entry).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_language_is_published_with_the_texts_it_falls_back_to() {
+        let dir = std::env::temp_dir().join(format!("nsh-web-locales-{}", std::process::id()));
+        fs::create_dir_all(dir.join("locales")).unwrap();
+        fs::write(dir.join("nsh.json"), "{}").unwrap();
+        let entry = dir.join("App.tsx");
+        fs::write(&entry, "").unwrap();
+        for (name, json) in [
+            ("en", r#"{ "hello": "Hello", "only": "English" }"#),
+            ("zh", r#"{ "hello": "你好", "bye": "再见" }"#),
+            ("zh-Hant", r#"{ "hello": "妳好" }"#),
+        ] {
+            fs::write(dir.join(format!("locales/{name}.json")), json).unwrap();
+        }
+        let out = dir.join("site");
+        let site = Site::new(&out, None).unwrap();
+        let urls = publish_locales(&site, &entry).unwrap();
+        assert_eq!(urls.keys().collect::<Vec<_>>(), ["en", "zh", "zh-Hant"]);
+        let path = out.join(urls["zh-Hant"].as_str().unwrap());
+        let texts: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            texts,
+            serde_json::json!({
+                "zh-Hant": { "hello": "妳好" },
+                "zh": { "bye": "再见" },
+                "en": { "only": "English" },
+            })
+        );
+        let path = out.join(urls["en"].as_str().unwrap());
+        let texts: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            texts,
+            serde_json::json!({ "en": { "hello": "Hello", "only": "English" } })
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_rust_app_loads_its_parts_and_shaders_on_demand() {

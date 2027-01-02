@@ -2398,8 +2398,11 @@ frame parent:parent:text:Up 0 0 30 15
 frame parent:parent:text:Down 0 15 30 15
 style parent:parent:parent:text:Up backgroundColor #0000ffff
 event label:Amount onFocus
+# Typed past `max`: `onChange` reports the value held to it, the text stays
+# as typed until the field is left.
 type label:Amount 0
-expect Amount 40
+expect Amount 10
+prop label:Amount accessibilityValue max=10 now=40 text=40
 event label:Amount onBlur
 expect Amount 10
 prop label:Amount value 10
@@ -5749,6 +5752,7 @@ expect Nested emphasis: Note[bold,italic]: save[bold]
 expect Beside CJK text: 注意：[bold]1~3天或5~7天[]
 expect Unicode spaces: true Plan bold
 expect Soft break: true bold true
+expect Trailing soft break: 1 true
 expect Blank line in a paragraph: 1 true bold
 expect Marked punctuation: 点击[]“保存”[bold]继续[]
 expect Link label: https://example.org /guide Guide

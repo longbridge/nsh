@@ -131,7 +131,8 @@ const RESIZE_WAIT: std::time::Duration = std::time::Duration::from_millis(16);
 const LATE: f64 = 0.05;
 
 /// How long a test's app waits for the link's frame before one runs
-/// without it ([`Surface::keep_deadline`]): a frame at 60 Hz.
+/// without it ([`Surface::keep_deadline`]): a frame at 60 Hz, longer where
+/// all that runs asked for a lower rate ([`test_wait`]).
 const TEST_FRAME: f64 = 1.0 / 60.0;
 
 /// The main-thread time one frame spends applying queued batches
@@ -522,8 +523,7 @@ pub(crate) struct Surface {
     /// The engine's wake-up came while a batch was being applied: its
     /// messages are drained once the batch is done ([`Surface::drain`]).
     drain_after_apply: Cell<bool>,
-    /// The deadline the timer scheduled waits for
-    /// ([`Surface::keep_deadline`]).
+    /// When the timer scheduled fires ([`Surface::keep_deadline`]).
     keeper: Cell<Option<f64>>,
     /// The engine missed the deadline of a resize or of
     /// [`Surface::catch_up`] ([`RESIZE_WAIT`]): later ones do not wait until
@@ -906,6 +906,7 @@ impl Surface {
                     engine.control().set_perf_monitor(Some(monitor.clone()));
                 }
                 *self.control.borrow_mut() = Some(engine.control());
+                self.keymap.told.set(false);
                 *self.engine.borrow_mut() = Some(engine);
             }
             Err(err) => log::error!("cannot start the engine: {err}"),
@@ -2015,20 +2016,25 @@ impl Surface {
         let Some(at) = deadline else {
             return;
         };
-        // One timer at a time: the one waiting for an earlier deadline
-        // schedules the next when it fires.
-        if self.keeper.get().is_some_and(|pending| pending <= at) {
+        let late = if testing {
+            test_wait(self.frame_rate(), self.display_frame())
+        } else {
+            LATE
+        };
+        // One timer at a time: the one that fires earlier schedules the
+        // next when it does.
+        let fires = at + late;
+        if self.keeper.get().is_some_and(|pending| pending <= fires) {
             return;
         }
-        self.keeper.set(Some(at));
+        self.keeper.set(Some(fires));
         let key = self.key;
-        let late = if testing { TEST_FRAME } else { LATE };
         let scheduled = self.last_tick.get();
         let ms = keeper_wait(at, scheduled, now, late);
         after(ms, move || {
             let Some(surface) = find(key) else { return };
-            // An earlier deadline took its place and schedules on.
-            if surface.keeper.get() != Some(at) {
+            // An earlier one took its place and schedules on.
+            if surface.keeper.get() != Some(fires) {
                 return;
             }
             surface.keeper.set(None);
@@ -2436,6 +2442,19 @@ pub(crate) fn after_batch(f: impl Fn() + 'static) {
     unsafe { NSRunLoop::mainRunLoop().performInModes_block(&modes, &RcBlock::new(f)) };
 }
 
+/// How long a test's app waits for a frame of the display link where all
+/// that runs asked for at most `rate` frames per second (`None`: for no
+/// rate). The link's own frames come `1 / rate` apart: while it gives them
+/// (`linked`), the wait is half a frame longer, or the timer would add
+/// frames between them.
+fn test_wait(rate: Option<f32>, linked: bool) -> f64 {
+    let Some(rate) = rate.filter(|&rate| rate < 60.0) else {
+        return TEST_FRAME;
+    };
+    let frame = 1.0 / f64::from(rate.max(1.0));
+    if linked { frame * 1.5 } else { frame }
+}
+
 /// How many milliseconds the timer that keeps deadline `at` waits
 /// ([`Surface::keep_deadline`]): until `late` after it. A deadline the last
 /// frame (at `last_tick`) did not move past is due already, and the frame
@@ -2495,7 +2514,8 @@ mod tests {
     use nsh_engine::{Environment, perf::PerfMonitor};
 
     use super::{
-        NodeId, NshView, Surface, frame_rate_range, keeper_runs_frame, keeper_wait, vsync_at,
+        NodeId, NshView, Surface, TEST_FRAME, frame_rate_range, keeper_runs_frame, keeper_wait,
+        test_wait, vsync_at,
     };
     use crate::test_appkit::lock as detached_views_lock;
 
@@ -4640,6 +4660,19 @@ mod tests {
         assert!(keeper_runs_frame(5.0, 10.0, 10.0));
         // Each round then waits again: never a 0 ms loop.
         assert!(keeper_wait(5.0, 10.05, 10.051, 0.05) > 0);
+    }
+
+    #[test]
+    fn a_tests_timer_keeps_to_the_rate_asked_for() {
+        // No rate, or one a screen at 60 Hz reaches: a frame at 60 Hz.
+        for rate in [None, Some(60.0), Some(120.0)] {
+            assert_eq!(test_wait(rate, true), TEST_FRAME);
+            assert_eq!(test_wait(rate, false), TEST_FRAME);
+        }
+        // Alone it gives the frames at that rate; the link's come first.
+        assert!((test_wait(Some(30.0), false) - 1.0 / 30.0).abs() < 1e-9);
+        assert!((test_wait(Some(30.0), true) - 0.05).abs() < 1e-9);
+        assert!(test_wait(Some(0.0), false).is_finite());
     }
 
     fn range(rate: Option<f32>, max: f32) -> [f32; 3] {

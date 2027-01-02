@@ -455,7 +455,9 @@ draws, in order:
    filled box has no border Cells, at every color depth (the layout never depends on it: at 16 colors the box is
    laid out as with surfaces, a small one's fill in the standard colors), nor on the user's hand: a box is laid out
    by the fill it rests with (`Node::resting_fill`), so a row's hover or press band keeps its line and moves nothing,
-   and a fill inside a frame (an
+   and is laid out again for a new color only where the layout tells it from the old one (`terminal_layout::Look`; an
+   opaque fill counts for the boxes over it too: `LayoutTree::backdrop_changed`), as is a box in it only where it
+   read what is around it that changed (each layout is cached by the part it read: `terminal_layout::Around`); a fill inside a frame (an
    inset palette in a padded card) is laid out against the frame's line, across its padding (`band_reach`), its
    rows' text in the column where the frame's other content (a caption under it) starts. A popup's panel (the
    first face in an anchored overlay: a popover, a hover card, a menu, a tooltip; the overlay itself when the app
@@ -1189,7 +1191,7 @@ least the local count; an equal value preserves the selection and undo history. 
 positions; Cell columns and model byte offsets are never used as event offsets. Typed insertions and Backspace
 report `KeyPress`; Enter reports it before `SubmitEditing`, and Esc / C-g report `Escape` before the field loses
 the focus, as on the desktops. Focus changes use the shared keyboard Focus/Blur and
-tracked-state path. `autoFocus`, `focus()`, `blur()` and `setSelection` use the same field state.
+tracked-state path. `autoFocus`, `focus()`, `blur()`, `setSelection` and `insertText` use the same field state.
 
 Tab / Shift+Tab enter and leave fields. C-n/C-p and Up/Down traverse controls in single-line fields; in multiline
 fields they move between visual lines, retaining the desired Cell column across short lines. A mouse press in a

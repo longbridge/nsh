@@ -125,6 +125,11 @@ held pointer's moves and release do nothing. With no drag the binding is gone an
 An open overlay's plain Escape comes before every binding, so the compact drawer's `onCancel` cancels a running drag itself
 and stays open; with no drag it dismisses the drawer.
 
+In an area that lays out right to left (`AreaCx::is_rtl`, its own view's direction) the layout's order runs from the
+right, while touches, measured bounds and a resizable group's sizes stay left to right: a bar's slots count from its
+right end, a drop on a group's left half comes after it in the split, and a resized row's sizes go to its children from
+the last. `DockDropIndicator::side` is the side that shows.
+
 The drag watches each strip's scroll offset for its lifetime. Near an edge, the strip under the pointer
 scrolls at a quarter of the editors' edge speed. Each reported offset shifts the measured tabs in page
 coordinates and updates the insertion slot even when the pointer stays still. The clock stops outside
@@ -162,7 +167,11 @@ dock keeps its tree and its size, and reopening restores both.
 The area never exceeds its bounds: its root clips and takes no minimum size from its content, a dock shows at its
 `size` clamped to what the area leaves it (at most the area minus the center's 100 points, as `gpui-base` clamps),
 the docks shrink with the rest when even that does not fit, and the splits' minimum sizes yield when the area is
-smaller than their sum. Every handle (split and dock edge) is `splitter`, labeled by `handleAccessibilityLabel`. By default the bottom
+smaller than their sum. Every handle (split and dock edge) is `splitter`, labeled by `handleAccessibilityLabel`.
+A dock edge reports its committed size and configured bounds, with no maximum by default. Resizing the window
+alone sends no new range. `step_dock` clamps each 10-point step to the space available without triggering
+drag-to-close. The edge shares the panel divider's desktop Tab and arrow bindings. Arrows move the edge in
+screen coordinates, so the trailing and bottom docks grow on a move towards the start. By default the bottom
 dock sits beneath the center's column, between the left and right docks, as in `gpui-base`; `bottomDockSpan`
 (`BottomDockSpan`, `gpui-base`'s `DockArea::set_bottom_dock_span`) puts it beneath one side dock as well, or both
 (`dock_area.rs` `regions`: a row of the regions above it in its column). It is a prop, not part of the layout or the

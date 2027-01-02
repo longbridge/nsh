@@ -20,7 +20,7 @@ use std::{
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use nsh_base::{SelectEvent, SelectItem, select};
+use nsh_base::{SelectEvent, SelectItem, input, select};
 use nsh_core::{
     element::desktop::{current_window, window},
     prelude::*,
@@ -30,7 +30,7 @@ use nsh_platform_macos::{
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-        NSEventMask, NSView, NSWindow, NSWindowDidBecomeKeyNotification,
+        NSEventMask, NSTextField, NSTextView, NSView, NSWindow, NSWindowDidBecomeKeyNotification,
         NSWindowDidChangeOcclusionStateNotification, NSWindowDidResignKeyNotification,
         NSWindowStyleMask,
     },
@@ -59,12 +59,18 @@ fn take_events() -> Vec<(&'static str, bool)> {
 
 fn searchable(event: &'static str) -> impl IntoElement {
     let open = signal(false);
+    let pinned = signal(false);
     on_host_event(event, move |data| open.set(data.as_bool().unwrap()));
+    on_host_event("pin-select", move |data| {
+        pinned.set(data.as_bool().unwrap())
+    });
     select()
         .searchable(true)
         .open(move || Some(open.get()))
         .on_open_change(move |e: &SelectEvent| {
-            if let SelectEvent::OpenChange(value, _) = *e {
+            if let SelectEvent::OpenChange(value, _) = *e
+                && !pinned.get_untracked()
+            {
                 open.set(value);
             }
         })
@@ -107,6 +113,7 @@ fn PopupFocusWindows() -> impl IntoElement {
                         .test_id("owner-content")
                         .size_full()
                         .p(px(20.0))
+                        .child(input().test_id("owner-field").w(px(160.0)).h(px(32.0)))
                         .child(searchable("select"))
                 }),
         )
@@ -369,6 +376,53 @@ pub(super) fn run() {
     win_owner.makeKeyWindow();
     sync(&app, &surface);
     assert_eq!(take_events(), [("other", false), ("owner", true)]);
+
+    // The search field gets focus while another window has the keyboard.
+    for press in [false, true] {
+        win_other.makeKeyAndOrderFront(None);
+        sync(&app, &surface);
+        assert_eq!(take_events(), [("owner", false), ("other", true)]);
+        host.send("pin-select", press.into()).unwrap();
+        host.send("select", true.into()).unwrap();
+        until(&app, "search input focused in the background", || {
+            panel_of(mtm, &win_owner)
+                .and_then(|panel| panel.firstResponder())
+                .is_some_and(|r| {
+                    r.downcast_ref::<NSTextField>().is_some()
+                        || r.downcast_ref::<NSTextView>().is_some()
+                })
+        });
+        let panel = panel_of(mtm, &win_owner).unwrap();
+        assert!(win_other.isKeyWindow());
+        assert_eq!(take_events(), []);
+        if press {
+            // The press itself brings the owner forward. Closing the panel
+            // would return the keyboard too, so keep it open.
+            let field = find(mtm, "owner-field").unwrap();
+            assert!(app.isActive() && win_other.isKeyWindow());
+            assert_eq!(field.window().as_deref(), Some(&*win_owner));
+            super::blur_focus::click(&app, &win_owner, &field, 20.0, 16.0);
+            sync(&app, &surface);
+            assert!(super::blur_focus::focused_in(&win_owner, &field));
+            assert!(panel.isVisible());
+            assert!(
+                win_owner.isKeyWindow(),
+                "the pressed input lost the keyboard"
+            );
+            assert_eq!(take_events(), [("other", false), ("owner", true)]);
+        } else {
+            win_owner.makeKeyAndOrderFront(None);
+            sync(&app, &surface);
+            assert!(panel.isKeyWindow(), "the search field can't receive typing");
+            assert_eq!(take_events(), [("other", false), ("owner", true)]);
+            win_owner.makeKeyWindow();
+            sync(&app, &surface);
+            assert!(win_owner.isKeyWindow(), "the panel took the keyboard twice");
+        }
+        close(&win_owner, "select");
+        assert_eq!(take_events(), []);
+    }
+    host.send("pin-select", false.into()).unwrap();
 
     // The host's observer may cause a report before NSH gets DidBecomeKey.
     open(&win_owner, "select");

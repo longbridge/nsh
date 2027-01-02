@@ -25,8 +25,8 @@
 //!   after a step or AM / PM, when it is left (or disabled) after typing.
 //! - **`min` and `max`** bound the time (both optional). A step that would
 //!   go past a bound lands on it, and a typed time is held to the range
-//!   when its segment completes (or the field is left). A `min` after
-//!   `max` leaves both out.
+//!   when its segment completes (or the field is left); `onChange` reports
+//!   it held from the first digit. A `min` after `max` leaves both out.
 
 use std::rc::Rc;
 
@@ -599,6 +599,9 @@ pub(crate) fn field(
     // text is the correction's to set.
     let typing = stored(false);
     let echoes = stored(Vec::<String>::new());
+    // The time the app last set or was told: a half-typed time out of range
+    // is reported as the bound it will be held to, which may be it already.
+    let told = stored(untracked(&time));
     // The edits so far, for `settle` to tell a later one.
     let edits = stored(0_u32);
     let focused = signal(false);
@@ -621,6 +624,7 @@ pub(crate) fn field(
                 // The app may still set a refused time: no echo then.
                 echoes.with(Vec::clear);
                 let mut e = editor.get_untracked();
+                told.replace(time.get_untracked());
                 if e.set_time(time.get_untracked()) {
                     editor.set(e);
                 }
@@ -641,6 +645,7 @@ pub(crate) fn field(
                 return;
             }
             echoes.with(Vec::clear);
+            told.replace(t);
             editor.update(|e| {
                 e.set_time(t);
             });
@@ -697,15 +702,20 @@ pub(crate) fn field(
         if did || e.pending_digit.is_some() {
             edits.replace(edits.get().wrapping_add(1));
         }
-        if did {
-            let key = e.time.to_string();
+        // In range also while a segment is half typed: a press on the app's
+        // own Save button need not take the focus from the field, so the app
+        // may read the value before the field is left.
+        let time = e.held(e.time);
+        if did && told.get() != time {
+            told.replace(time);
+            let key = time.to_string();
             echoes.with(|echoes| {
                 if echoes.len() == ECHOES {
                     echoes.remove(0);
                 }
                 echoes.push(key);
             });
-            changed(e.time);
+            changed(time);
         }
     });
     // For what is no typing (a step, AM / PM pressed): what the app refuses

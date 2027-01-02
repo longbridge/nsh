@@ -328,6 +328,24 @@ impl Multipart {
 
     /// Adds a file of type `mime` (may be empty).
     pub fn file(&mut self, name: &str, filename: &str, mime: &str, bytes: &[u8]) {
+        self.file_head(name, filename, mime);
+        self.out.extend_from_slice(bytes);
+        self.file_end();
+    }
+
+    /// Adds a file whose bytes are not in memory: the body up to them, which
+    /// is taken out. [`Self::file_end`] goes after them.
+    pub fn file_start(&mut self, name: &str, filename: &str, mime: &str) -> Vec<u8> {
+        self.file_head(name, filename, mime);
+        std::mem::take(&mut self.out)
+    }
+
+    /// Ends a file.
+    pub fn file_end(&mut self) {
+        self.out.extend_from_slice(b"\r\n");
+    }
+
+    fn file_head(&mut self, name: &str, filename: &str, mime: &str) {
         let mime = if mime.is_empty() {
             "application/octet-stream"
         } else {
@@ -338,8 +356,6 @@ impl Multipart {
             name,
             &format!("; filename=\"{filename}\"\r\nContent-Type: {mime}"),
         );
-        self.out.extend_from_slice(bytes);
-        self.out.extend_from_slice(b"\r\n");
     }
 
     /// The body and its content type.

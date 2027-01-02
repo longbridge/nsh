@@ -1371,6 +1371,12 @@ impl Headless {
         &self.screen
     }
 
+    /// The values the app's animations leave on `views`.
+    #[cfg(feature = "js")]
+    pub(crate) fn animated_ends(&self, views: &[NodeId]) -> crate::bound::Ends {
+        self.animator.ends(views)
+    }
+
     /// Forgets the commands the app sent so far ([`Screen::clear_commands`]),
     /// for a long test that checks only the commands of its later steps.
     pub fn clear_commands(&mut self) {
@@ -1946,7 +1952,7 @@ impl Headless {
             .ok_or_else(|| format!("no window {id:?} is open"))?;
         let windows = self.windows.as_mut().ok_or_else(no_windows)?;
         windows
-            .press_close(root)
+            .press_close(root, nsh_core::desktop::CloseReason::CloseButton)
             .map_err(|e| format!("cannot press the close button of window {id:?}: {e}"))?;
         self.report_windows();
         self.done()
@@ -3155,7 +3161,11 @@ impl Headless {
         // listen to touches (an overlay's `onPressOutside` among them).
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // A desktop moves the focus first: an overlay the press closes takes
+        // the field in it along.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
         }
         // A text field that listens to presses (a combobox's) takes the
@@ -3170,6 +3180,9 @@ impl Headless {
             None => self.screen.press_point(&parsed, id),
         });
         let payload = self.press_payload(id, inside);
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         // The finger lifts before the press ends, as platforms report it:
         // `onResponderRelease` and `onTouchEnd` come before `onPressUp`
@@ -3210,10 +3223,16 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
@@ -3248,8 +3267,12 @@ impl Headless {
         let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
         let window = self.screen.focus_window(view);
         let focus = self.screen.focus_in(window);
-        if desktop && self.environment.os == Os::Windows {
-            self.move_focus_in(window, self.screen.windows_press_focus(view, page_position));
+        if desktop && matches!(self.environment.os, Os::MacOs | Os::Windows | Os::Linux) {
+            let controls = self.environment.os != Os::MacOs;
+            let next = self
+                .screen
+                .desktop_press_focus(view, page_position, controls);
+            self.move_focus_in(window, next);
         } else if self.environment.idiom == nsh_core::platform::Idiom::Terminal
             && let Some(stop) = self.screen.stop_around(view)
         {
@@ -3260,8 +3283,8 @@ impl Headless {
                 && !self.screen.keeps_focus(view))
         {
             // A pointer's press takes the keyboard focus off the view Tab
-            // gave it to, and on the desktops off a field it is outside of
-            // (unless pressed in a `focusable={false}` view).
+            // gave it to, and in a desktop's browser off a field it is
+            // outside of (unless pressed in a `focusable={false}` view).
             self.move_focus_in(window, None);
         }
         let now = self.clock.now();
@@ -3312,10 +3335,16 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
@@ -3342,11 +3371,17 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
         }
         let inside = self.screen.press_point(&parsed, id);
         let payload = self.press_payload(id, inside);
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
@@ -7910,9 +7945,9 @@ mod tests {
         assert_eq!(app.screen().key_focus(), Some(chart));
         app.wait_for("Opens 0 presses 1 steps 1 focused true")
             .unwrap();
-        // A press on the chart is the card's: being focusable takes none.
+        // A press on the chart is the card's, and leaves the chart the focus.
         app.press("id:chart").unwrap();
-        app.wait_for("Opens 1 presses 1 steps 1 focused false")
+        app.wait_for("Opens 1 presses 1 steps 1 focused true")
             .unwrap();
     }
 
@@ -7931,6 +7966,29 @@ mod tests {
         app.press_key("right").unwrap();
         app.wait_for("Opens 1 presses 0 steps 1 focused true")
             .unwrap();
+    }
+
+    /// A field editing keeps the keys after a press on a control where
+    /// controls take no focus from the pointer.
+    #[test]
+    fn a_press_leaves_a_field_editing_as_each_desktop_does() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+            let mut config = EngineConfig::new(crate::windowed_root::<ReturnAllows>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app.type_text("id:note", "a").unwrap();
+            assert!(app.screen().focused().is_some());
+            app.press("id:deny").unwrap();
+            app.wait_for("Allows 0 denies 1 cancels 0 sends 0").unwrap();
+            assert_eq!(app.screen().focused().is_some(), os == Os::MacOs, "{os:?}");
+            assert_eq!(
+                app.screen().key_focus().is_some(),
+                matches!(os, Os::Windows | Os::Linux),
+                "{os:?}"
+            );
+        }
     }
 
     /// A dialog whose Return allows (a global binding, outside text
@@ -9582,6 +9640,17 @@ mod tests {
         pad_capturing_all(false)
     }
 
+    /// The same in a window that stays open when the user asks to close it.
+    #[component]
+    fn CapturesAllAndStays() -> impl IntoElement {
+        let mut stays = nsh_core::desktop::WindowAttributes::default();
+        stays.close_on_press = Some(false);
+        nsh_core::element::desktop::window()
+            .id("main")
+            .attributes(stays)
+            .content(|| pad_capturing_all(false))
+    }
+
     #[component]
     fn TypesAndCaptures() -> impl IntoElement {
         pad_capturing_all(true)
@@ -9631,8 +9700,99 @@ mod tests {
         let hears = |os, key| pad_hears(crate::windowed_root::<CapturesAll>(), os, &[key], 0);
         assert_eq!(hears(Os::MacOs, "cmd+j"), "+j! -j!");
         assert_eq!(hears(Os::MacOs, "cmd+h"), "+h -h");
-        assert_eq!(hears(Os::Windows, "alt+f4"), "+F4 -F4");
         assert_eq!(hears(Os::Windows, "ctrl+q"), "+q! -q!");
+        let stays = Root::of::<CapturesAllAndStays>();
+        assert_eq!(
+            pad_hears(stays, Os::Windows, &["alt+f4"], 0),
+            "+F4 -F4",
+            "the key that closes the window"
+        );
+    }
+
+    #[component]
+    fn AsksToQuit() -> impl IntoElement {
+        use nsh_core::{desktop::MenuRole, element::desktop::*};
+        let said = signal(String::from("none"));
+        on_quit_request(move || said.set("quit".into()));
+        set_application_menu(vec![MenuItem::submenu(
+            "File",
+            [
+                MenuItem::role(MenuRole::Quit),
+                MenuItem::new("Mine")
+                    .shortcut("alt+f4")
+                    .on_select(move || said.set("mine".into())),
+            ],
+        )]);
+        text(move || said.get())
+    }
+
+    #[component]
+    fn OwnCtrlQ() -> impl IntoElement {
+        use nsh_core::{desktop::MenuRole, element::desktop::*};
+        let said = signal(String::from("none"));
+        on_quit_request(move || said.set("quit".into()));
+        set_application_menu(vec![MenuItem::submenu(
+            "File",
+            [
+                MenuItem::role(MenuRole::Quit),
+                MenuItem::new("Mine")
+                    .shortcut("ctrl+q")
+                    .on_select(move || said.set("mine".into())),
+            ],
+        )]);
+        text(move || said.get())
+    }
+
+    /// Quit, first in the menu, does not take Ctrl+Q from the app's item.
+    #[test]
+    fn an_items_own_ctrl_q_is_not_quits() {
+        for os in [Os::Linux, Os::Windows] {
+            let root = crate::windowed_root::<OwnCtrlQ>();
+            let mut app = start_as(root, os, nsh_core::platform::Idiom::Desktop);
+            app.first_render().unwrap();
+            app.press_key("ctrl+q").unwrap();
+            assert_eq!(app.screen().texts().join("|"), "mine", "{os:?}");
+        }
+    }
+
+    #[component]
+    fn OnlyQuit() -> impl IntoElement {
+        use nsh_core::{desktop::MenuRole, element::desktop::*};
+        let said = signal(String::from("none"));
+        on_quit_request(move || said.set("quit".into()));
+        set_application_menu(vec![MenuItem::submenu(
+            "File",
+            [MenuItem::role(MenuRole::Quit)],
+        )]);
+        text(move || said.get())
+    }
+
+    /// Alt+F4 quits a terminal app, which has no window to close. An item
+    /// of the app's that asks for the key gets it, there and on a desktop.
+    #[test]
+    fn quit_answers_its_own_key() {
+        use nsh_core::platform::Idiom;
+        let says = |os, idiom, key| {
+            let root = match idiom {
+                Idiom::Terminal => Root::of::<AsksToQuit>(),
+                _ => crate::windowed_root::<AsksToQuit>(),
+            };
+            let mut app = start_as(root, os, idiom);
+            app.first_render().unwrap();
+            app.press_key(key).unwrap();
+            app.screen().texts().join("|")
+        };
+        for os in [Os::Linux, Os::Windows] {
+            let mut app = start_as(Root::of::<OnlyQuit>(), os, Idiom::Terminal);
+            app.first_render().unwrap();
+            app.press_key("alt+f4").unwrap();
+            assert_eq!(app.screen().texts().join("|"), "quit", "{os:?}");
+            assert_eq!(says(os, Idiom::Terminal, "alt+f4"), "mine", "{os:?}");
+        }
+        assert_eq!(says(Os::Linux, Idiom::Desktop, "ctrl+q"), "quit");
+        assert_eq!(says(Os::Windows, Idiom::Desktop, "ctrl+q"), "none");
+        assert_eq!(says(Os::Linux, Idiom::Desktop, "alt+f4"), "mine");
+        assert_eq!(says(Os::Windows, Idiom::Desktop, "alt+f4"), "mine");
     }
 
     /// UIKit gives a held key once, no release of a key the keymap took and
