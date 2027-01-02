@@ -297,9 +297,12 @@ pub(crate) fn activate_for_press(surface: &Rc<Surface>, id: NodeId) {
 /// and the one that was report the change after this turn, as GTK's
 /// `is-active` notifies after the window manager's answer.
 fn became_key(surface: &Rc<Surface>, window: &gtk::Window) {
-    let old = BACKGROUND_KEY
-        .replace(Some(window.downgrade()))
-        .and_then(|w| w.upgrade());
+    let Ok(old) = BACKGROUND_KEY.try_with(|k| {
+        k.replace(Some(window.downgrade()))
+            .and_then(|w| w.upgrade())
+    }) else {
+        return;
+    };
     if old.as_ref() == Some(window) {
         return;
     }
@@ -319,13 +322,17 @@ fn became_key(surface: &Rc<Surface>, window: &gtk::Window) {
 /// In the background, `window` hid or goes: the main window becomes the
 /// one that would be active, if it shows.
 fn lost_key(surface: &Rc<Surface>, window: &gtk::Window) {
-    let key = BACKGROUND_KEY.with_borrow(|k| k.as_ref().and_then(|w| w.upgrade()));
+    let Ok(key) = BACKGROUND_KEY.try_with(|k| k.borrow().as_ref().and_then(|w| w.upgrade())) else {
+        return;
+    };
     if !in_background() || key.as_ref() != Some(window) {
         return;
     }
     match main_window(surface).filter(|main| main != window && main.is_visible()) {
         Some(main) => became_key(surface, &main),
-        None => BACKGROUND_KEY.set(None),
+        None => {
+            let _ = BACKGROUND_KEY.try_with(|k| *k.borrow_mut() = None);
+        }
     }
 }
 

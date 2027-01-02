@@ -1,11 +1,12 @@
 use std::{
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+use crate::test_program;
 
 struct AppDirectory(PathBuf);
 impl Drop for AppDirectory {
@@ -29,8 +30,10 @@ fn app(config: &str) -> AppDirectory {
     .unwrap();
     fs::write(dir.0.join("nsh.json"), config).unwrap();
     let host = dir.0.join("runtime/tui/nsh-tui-host");
-    fs::write(&host, "#!/bin/sh\nprintf 'host arguments: %s\\n' \"$*\"\nread answer\nprintf 'host input: %s\\n' \"$answer\"\necho host-diagnostic >&2\n").unwrap();
-    fs::set_permissions(host, fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::write(
+        &host,
+        "#!/bin/sh\nprintf 'host arguments: %s\\n' \"$*\"\nread answer\nprintf 'host input: %s\\n' \"$answer\"\necho host-diagnostic >&2\n",
+    );
     dir
 }
 

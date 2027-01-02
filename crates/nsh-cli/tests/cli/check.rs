@@ -1,7 +1,9 @@
 //! `nsh check` says what an app's `nsh.json` is ignored or refused, as the
 //! commands that build or run the app do reading it.
 
-use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use std::{fs, process::Command};
+
+use crate::test_program;
 
 #[test]
 fn check_warns_of_nsh_json_it_ignores() {
@@ -34,8 +36,7 @@ fn check_warns_of_nsh_json_it_ignores() {
     fs::write(root.join("tsconfig.json"), "{}").unwrap();
     // The type check itself is not this test's subject: a `tsc` that passes.
     let tsc = root.join("tsc");
-    fs::write(&tsc, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::write(&tsc, "#!/bin/sh\nexit 0\n");
     let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
         .args(["check", "--tsc"])
         .arg(&tsc)
@@ -387,8 +388,7 @@ fn check_warns_of_inconsistent_locales() {
     .unwrap();
 
     let tsc = root.join("tsc");
-    fs::write(&tsc, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::write(&tsc, "#!/bin/sh\nexit 0\n");
     let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
         .args(["check", "--tsc"])
         .arg(&tsc)

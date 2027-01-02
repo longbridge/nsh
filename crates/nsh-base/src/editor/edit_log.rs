@@ -142,7 +142,7 @@ struct Hunk {
 /// match of a replacement forwards, its undo backwards, every caret's
 /// keystroke in turn), so each moves it by a hunk or so and the whole list
 /// takes linear time.
-fn merge(changes: &[Change]) -> Vec<(Range<usize>, Range<usize>)> {
+pub(super) fn merge(changes: &[Change]) -> Vec<(Range<usize>, Range<usize>)> {
     // The hunks before the split, in order, and after it, the nearest last.
     let mut before: Vec<Hunk> = Vec::new();
     let mut after: Vec<Hunk> = Vec::new();

@@ -1026,7 +1026,7 @@ fn handle_xevent(ev: &XEvent) {
     else {
         return;
     };
-    XEVENT_STATE.with(|cell| {
+    let _ = XEVENT_STATE.try_with(|cell| {
         let Ok(mut state) = cell.try_borrow_mut() else {
             return;
         };

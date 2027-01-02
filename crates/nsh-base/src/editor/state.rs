@@ -27,7 +27,7 @@ use super::{
     display::{DisplayMap, FontRun, Label},
     edit_log::EditLog,
     fold::{self, FoldRange},
-    fold_set,
+    fold_set::{self, EditedLines},
     highlight::{Highlighter, LineEdit, Syntax},
     language::LanguageConfig,
     movement, search,
@@ -216,8 +216,6 @@ pub(crate) struct RowContent {
 pub(crate) struct GutterRow {
     /// The line number to show (from 1), on a row that starts its line.
     pub(crate) number: Option<usize>,
-    /// The line has a caret.
-    pub(crate) active: bool,
     /// A fold can start on the line: `Some(folded)`.
     pub(crate) fold: Option<bool>,
     /// The most serious diagnostic on the line.
@@ -637,7 +635,16 @@ impl State {
         }
         match self.buffer.last_line_span() {
             Some(span) => {
-                self.display.edited(&self.buffer, span, changes);
+                // The folds follow each change, not the one span around
+                // them all.
+                let has_folds = !self.folded.is_empty()
+                    || self.app_folds.as_ref().is_some_and(|r| !r.is_empty());
+                let lines = has_folds.then(|| {
+                    let old = self.display.rope().clone();
+                    EditedLines::new(old, &self.buffer, span, changes)
+                });
+                self.display
+                    .edited(&self.buffer, span, changes, lines.as_ref());
                 if let Some(h) = &mut self.highlighter {
                     let edit = match changes {
                         [change] => {
@@ -659,7 +666,17 @@ impl State {
                     };
                     h.edited(&self.buffer, span, changes, edit);
                 }
-                self.folds_edited(span.first, span.old_count, span.new_count);
+                if let Some(lines) = lines {
+                    self.folded.retain_mut(|f| lines.keep(f));
+                    if let Some(ranges) = &mut self.app_folds
+                        && !lines.stay()
+                    {
+                        ranges.retain_mut(|r| lines.carry(r));
+                        let count = self.buffer.line_count();
+                        *ranges = fold_set::normalize(std::mem::take(ranges), count);
+                    }
+                    self.folds_edited();
+                }
             }
             None => {
                 self.relayout();
@@ -1087,22 +1104,12 @@ impl State {
             });
     }
 
-    /// The folds and the app's ranges after an edit of lines `first..first
-    /// + old_count` (now `first..first + new_count`), the display map's
-    /// folds already carried ([`DisplayMap::edited`]).
-    fn folds_edited(&mut self, first: usize, old_count: usize, new_count: usize) {
-        if let Some(ranges) = &mut self.app_folds {
-            *ranges = ranges
-                .iter()
-                .filter_map(|r| fold_set::carry(*r, first, old_count, new_count))
-                .collect();
-            let lines = self.buffer.line_count();
-            *ranges = fold_set::normalize(std::mem::take(ranges), lines);
-        }
+    /// After an edit moved the folds, the display map's own too
+    /// ([`DisplayMap::edited`]).
+    fn folds_edited(&mut self) {
         if self.folded.is_empty() {
             return;
         }
-        self.folded = fold_set::edited(&self.folded, first, old_count, new_count);
         // A fold the edit unfolded may have held folds the edit kept: they
         // hide now.
         if fold_set::outermost(&self.folded) != self.display.folds() {
@@ -1163,13 +1170,46 @@ impl State {
     /// Where `offset` is drawn ([`Self::caret_point`]) and its row's
     /// height: the caret's box.
     pub(crate) fn caret_box(&self, offset: usize) -> (Pt<Points>, Points) {
+        let (point, height, _) = self.caret_place(offset);
+        (point, height)
+    }
+
+    /// [`Self::caret_box`], and its display row.
+    pub(crate) fn caret_place(&self, offset: usize) -> (Pt<Points>, Points, usize) {
         let before = self.buffer.snapshot();
         let layout = self.display.layout(&before);
         let (row, x) = layout.locate(offset);
         (
             Pt::new(x, self.display.row_top(row)),
             self.display.row_height(row),
+            row,
         )
+    }
+
+    /// The width of the rows' box for the primary caret's row as the platform
+    /// draws it, where that is not within `room`: its text can end past its
+    /// measured width.
+    pub(crate) fn drawn_width(&self, room: Points) -> Option<Points> {
+        let row = self.display.row_of(&self.buffer, self.primary_head());
+        if self.is_short(row, room) {
+            return None;
+        }
+        let end = self.display.drawn_end(&self.buffer, row)?;
+        Some(end + self.display.space_width() * 2.0)
+    }
+
+    /// Whether display row `row` is within `room` however the platform draws
+    /// it, which is at most a quarter wider than measured; also when it is not
+    /// measured.
+    pub(crate) fn is_short(&self, row: usize, room: Points) -> bool {
+        let width = self.display.measured_width(row);
+        width.is_none_or(|width| width * 1.25 < room.0)
+    }
+
+    /// Whether carets on display row `row` are where the platform draws its
+    /// text.
+    pub(crate) fn is_placed(&self, row: usize) -> bool {
+        self.display.is_placed(&self.buffer, row)
     }
 
     /// Where `line` is at the top of the viewport: the top of its first
@@ -1868,13 +1908,6 @@ impl State {
             return GutterRow::default();
         }
         let line = info.line;
-        let start = self.buffer.line_start(line);
-        let end = self.buffer.line_end(line);
-        let active = self
-            .selections
-            .all()
-            .iter()
-            .any(|s| s.head >= start && s.head <= end);
         let folded = self
             .display
             .folds()
@@ -1897,10 +1930,37 @@ impl State {
         };
         GutterRow {
             number: Some(line + 1),
-            active,
             fold,
             severity,
         }
+    }
+
+    /// Whether display row `row` starts a line that has a caret. Apart from
+    /// [`Self::gutter_row`]: every row in view asks this with every move of a
+    /// caret, and no such move changes where a fold can start, which takes
+    /// reading the line and the next.
+    pub(crate) fn row_is_active(&self, row: usize) -> bool {
+        if row >= self.display.row_count() {
+            return false;
+        }
+        let info = self.display.row(row);
+        if !info.first {
+            return false;
+        }
+        let line = info.line;
+        // The rows know where the lines start: the text would look each up.
+        let start = info.range.start;
+        let next = self.display.line_row(line + 1);
+        let end = match next < self.display.row_count() {
+            true if self.display.row(next).line == line + 1 => {
+                self.display.row(next).range.start - 1
+            }
+            _ => self.buffer.line_end(line),
+        };
+        self.selections
+            .all()
+            .iter()
+            .any(|s| s.head >= start && s.head <= end)
     }
 
     /// Whether a decoration has a gutter mark: the strip of marks is
@@ -2225,7 +2285,7 @@ impl State {
                 columns.push(None);
                 continue;
             }
-            columns.push(Some(self.indent_columns(info.line)));
+            columns.push(Some(self.indent_columns(info.range.start)));
         }
         // Blank lines take the indentation around them.
         for i in 0..columns.len() {
@@ -2290,11 +2350,12 @@ impl State {
         out
     }
 
-    /// The columns of `line`'s indentation, `usize::MAX` for a blank line.
-    fn indent_columns(&self, line: usize) -> usize {
+    /// The columns of the indentation of the line that starts at `start`,
+    /// `usize::MAX` for a blank line.
+    fn indent_columns(&self, start: usize) -> usize {
         let tab = self.options.tab_size.max(1) as usize;
         let mut columns = 0;
-        for ch in self.buffer.chars_at(self.buffer.line_start(line)) {
+        for ch in self.buffer.chars_at(start) {
             match ch {
                 ' ' => columns += 1,
                 '\t' => columns = (columns / tab + 1) * tab,
@@ -2806,6 +2867,60 @@ mod tests {
         assert_eq!(pairs(st.folded()), vec![(2, 3)]);
         assert_eq!(pairs(st.display.folds()), vec![(2, 3)]);
         assert!(st.display.is_hidden(3) && !st.display.is_hidden(2));
+    }
+
+    #[test]
+    fn folds_stay_folded_through_edits_around_them() {
+        use crate::editor::commands::Command;
+        type Edit<'a> = &'a dyn Fn(&mut Editing<'_>) -> Outcome;
+        // `b` and what it holds are lines 1..=2.
+        let start = || {
+            let mut st = state("use a;\nfn b() {\n    c();\n}\nuse d;");
+            st.set_app_folds(Some(vec![FoldRange { start: 1, end: 2 }]));
+            assert!(st.set_fold(1, Some(true)));
+            st
+        };
+        let apply = |st: &mut State, f: Edit<'_>| {
+            let Outcome::Edited(changes) = st.editing(10, f) else {
+                panic!("no edit");
+            };
+            st.changed(&changes);
+        };
+        let folds = |st: &mut State| {
+            let folded = pairs(st.folded());
+            assert_eq!(pairs(st.display.folds()), folded);
+            (folded, pairs(st.fold_candidates()))
+        };
+        let on = |start, end| (vec![(start, end)], vec![(start, end)]);
+        // The carets' lines, what is done there, and the fold's lines then.
+        let edits: [(&[usize], Edit<'_>, _); 6] = [
+            (&[0, 4], &|e| e.insert("x"), on(1, 2)),
+            (&[0, 4], &|e| e.run(Command::Newline), on(2, 3)),
+            (&[0], &|e| e.run(Command::DeleteLine), on(0, 1)),
+            (&[4], &|e| e.run(Command::DeleteLine), on(1, 2)),
+            (&[0], &|e| e.run(Command::DuplicateLinesDown), on(2, 3)),
+            // Whole lines paste above the caret's: the fold's first.
+            (&[1], &|e| e.paste("new\n", true), on(2, 3)),
+        ];
+        for (k, (lines, edit, after)) in edits.into_iter().enumerate() {
+            let mut st = start();
+            let carets: Vec<Selection> = lines
+                .iter()
+                .map(|&line| Selection::caret(st.buffer.line_end(line)))
+                .collect();
+            st.selections = Selections::new(carets, 0);
+            apply(&mut st, edit);
+            assert_eq!(folds(&mut st), after, "edit {k}");
+            apply(&mut st, &|e| e.run(Command::Undo));
+            assert_eq!(folds(&mut st), on(1, 2), "edit {k} undone");
+        }
+
+        // A caret on the fold's first line too: its text changed.
+        let mut st = start();
+        let carets = [0, 1].map(|line| Selection::caret(st.buffer.line_end(line)));
+        st.selections = Selections::new(carets.to_vec(), 0);
+        apply(&mut st, &|e| e.insert("x"));
+        assert_eq!(folds(&mut st), (vec![], vec![(1, 2)]));
     }
 
     #[test]
@@ -4474,6 +4589,27 @@ mod tests {
             let _ = st.gutter_row(row);
         }
         assert!(st.fold_candidates.is_none());
+    }
+
+    #[test]
+    fn the_active_line_is_the_one_the_caret_is_on() {
+        for folded in [false, true] {
+            let mut st = state(TEXT);
+            if folded {
+                assert!(st.set_fold(1, Some(true)));
+            }
+            for at in 0..=TEXT.len() {
+                st.selections = Selections::single(Selection::caret(at));
+                let line = st.buffer.line_of(st.primary_head());
+                let active: Vec<usize> = (0..st.display.row_count())
+                    .filter(|&row| st.row_is_active(row))
+                    .filter_map(|row| st.gutter_row(row).number)
+                    .collect();
+                // A hidden line has no row.
+                let shown = (!st.display.is_hidden(line)).then_some(line + 1);
+                assert_eq!(active, Vec::from_iter(shown), "at {at}, folded {folded}");
+            }
+        }
     }
 
     type LineTokens = (usize, Vec<(Range<usize>, crate::editor::EditorToken)>);
