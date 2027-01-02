@@ -21,11 +21,14 @@ Not delivered in this version (recorded, not hidden):
 `WindowRef.setMenuBar(items)`) are not implemented. On Windows,
 `Menu.setApplicationMenu` is the menu bar of every normal app window, and its
 window roles (Close, Minimize, Zoom) act on the window whose bar, context menu
-or shortcut chose them (#3613). On Linux it belongs to the hidden app host and
-is not shown, so an app that needs a visible menu bar there uses its own
-controls and shortcuts. Menu roles act on the key window there, as macOS's
-responder chain does. **GPUI** is not migrated: its host and Linux window behavior
-follow the old model. **`windowSize()`/`pixelRatio()`** report the host
+or shortcut chose them (#3613). In the tray's menu, and with `Menu.perform`
+while no window of the app is active, they act on the one that had the focus
+last (`presenting::window_for`), as on Linux, never on the hidden host. On Linux
+it belongs to the hidden app host and is not shown, so an app that needs a
+visible menu bar there uses its own controls and shortcuts. Menu roles act on
+the key window there, as macOS's responder chain does. **GPUI** is not migrated:
+its host and Linux window behavior follow the old model.
+**`windowSize()`/`pixelRatio()`** report the host
 surface and the host display, not the calling window's, except on Windows,
 Linux and macOS, where they follow the app's primary window (the first of
 its own windows still open) as the user resizes or moves it, and the host's
