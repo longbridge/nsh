@@ -1408,8 +1408,8 @@ fn linked_snippet_choices_replace_and_undo_in_one_step() {
     });
     typed_at_end(&mut app, ".");
     app.press_key("enter").unwrap();
-    see(&mut app, &value("x .let a = 1;  b = 2; ok"));
-    see(&mut app, "Selected 0:14 0:3-0:6");
+    see(&mut app, &value("x .let a = 1; let b = 2; ok"));
+    see(&mut app, "Selected 0:14-0:17 0:3-0:6");
     see(&mut app, "const");
     app.press_key("down").unwrap();
     app.press_key("enter").unwrap();
@@ -1417,10 +1417,10 @@ fn linked_snippet_choices_replace_and_undo_in_one_step() {
     see(&mut app, "Selected 0:29-0:31");
     gone(&mut app, "const");
     app.press_key("ctrl+z").unwrap();
-    see(&mut app, &value("x .let a = 1;  b = 2; ok"));
-    see(&mut app, "Selected 0:14 0:3-0:6");
+    see(&mut app, &value("x .let a = 1; let b = 2; ok"));
+    see(&mut app, "Selected 0:14-0:17 0:3-0:6");
     app.press_key("tab").unwrap();
-    see(&mut app, "Selected 0:22-0:24");
+    see(&mut app, "Selected 0:25-0:27");
 }
 
 #[test]

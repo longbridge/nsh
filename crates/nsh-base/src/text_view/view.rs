@@ -23,15 +23,84 @@ use super::{
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
-    search::{MARKED_CODE, TextViewRange},
+    search::{MARKED_CODE, MARKED_KEYBOARD, TextViewRange},
     selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
 };
 use crate::{
     link_hint::{HintAt, link_hint},
     menu_button::{MenuButtonItem, desktop_items},
     terminal::is_terminal,
-    theme::theme,
+    theme::{Theme, theme},
 };
+
+nsh_core::pooled_thread_local! {
+    /// The style of a code block's action, and the theme it was made with.
+    /// One for all the text views: a chat has one for each message.
+    static ACTION: std::cell::RefCell<Option<(std::sync::Arc<Theme>, StyleRefinement)>> =
+        const { std::cell::RefCell::new(None) };
+    /// The style of the row the actions are in, and whether it is one that
+    /// waits for a pointer.
+    static ACTIONS: std::cell::RefCell<Option<(bool, StyleRefinement)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The style of the button around a code block's action.
+fn code_action_style() -> StyleRefinement {
+    let theme = theme();
+    ACTION.with_borrow_mut(|made| {
+        if let Some((of, style)) = made
+            && std::sync::Arc::ptr_eq(of, &theme)
+        {
+            return style.clone();
+        }
+        let hovered = theme.foreground.opacity(0.08);
+        let pressed = theme.foreground.opacity(0.14);
+        let ring = theme.ring;
+        let style = view()
+            .min_w(px(24.0))
+            .h(px(24.0))
+            .px(px(5.0))
+            .rounded(px(6.0))
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(hovered))
+            .active(|s| s.bg(pressed))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(ring))
+            .style()
+            .clone();
+        made.insert((theme, style)).1.clone()
+    })
+}
+
+/// The style of the row of a code block's actions, hidden where a pointer
+/// hovers (`hover`) until one does.
+fn code_actions_style(hover: bool) -> StyleRefinement {
+    ACTIONS.with_borrow_mut(|made| {
+        if let Some((of, style)) = made
+            && *of == hover
+        {
+            return style.clone();
+        }
+        let style = view()
+            .select_none()
+            .absolute()
+            .top(px(6.0))
+            .right(px(6.0))
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .when(hover, |h| {
+                h.opacity(0.0)
+                    .group_hover(|s| s.opacity(1.0))
+                    .focus_within(|s| s.opacity(1.0))
+                    .transition_opacity()
+                    .duration(150.0)
+            })
+            .style()
+            .clone();
+        made.insert((hover, style)).1.clone()
+    })
+}
 
 /// The props of [`TextView`].
 #[derive(Debug, Clone, Copy, PartialEq, Props)]
@@ -2222,24 +2291,13 @@ impl Cx {
         // The app's actions float over the top right corner, so the code
         // keeps its first line (no row is kept for them). Where a pointer
         // hovers (desktops, desktop browsers) they show while it is over the
-        // block; touch screens have no hover, so there they always show.
+        // block, or the keyboard is on one of them (Tab stops at them all
+        // the same); touch screens have no hover, so there they always show.
         let hover = is_desktop();
         let actions = self.code_block_actions.get();
         let header = (!actions.is_empty()).then(|| {
-            let header = self
-                .chrome(view())
-                .absolute()
-                .top(px(6.0))
-                .right(px(6.0))
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .when(hover, |h| {
-                    h.opacity(0.0)
-                        .group_hover(|s| s.opacity(1.0))
-                        .transition_opacity()
-                        .duration(150.0)
-                });
+            let mut header = view();
+            *header.style() = code_actions_style(hover);
             self.part(header, Part::CodeBlockHeader).children(
                 actions.iter().enumerate().map(|(i, action)| {
                     self.code_action(action, code.clone(), &format!("{key}.{i}"))
@@ -2489,22 +2547,14 @@ impl Cx {
                 .into_element()
         };
         let id = action.id.clone();
-        let hovered = theme().foreground.opacity(0.08);
-        let pressed = theme().foreground.opacity(0.14);
         // The button looks 24 x 24; its press area reaches the
         // accessibility floor around it: 44 points on touch, 28 for a
         // pointer. Slop never takes a press from a neighbor's frame.
         let slop = px(if is_desktop() { 2.0 } else { 10.0 });
-        view()
-            .min_w(px(24.0))
-            .h(px(24.0))
-            .px(px(5.0))
-            .rounded(px(6.0))
+        let mut button = view();
+        *button.style() = code_action_style();
+        button
             .hit_slop(Edges::all(slop))
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(hovered))
-            .active(|s| s.bg(pressed))
             .role(AccessibilityRole::Button)
             .label(label)
             .on_press(move || {
@@ -3119,9 +3169,6 @@ impl Cx {
             Inline::Code { code } => self
                 .part(code_span(text(code.clone())), Part::Code)
                 .into_element(),
-            Inline::Custom(node) if is_marked_code(node) => self
-                .part(code_span(self.span(&node.content, key)), Part::Code)
-                .into_element(),
             Inline::Keyboard { text: keys } => self
                 .part(code_span(text(keys.clone())), Part::Keyboard)
                 .into_element(),
@@ -3234,6 +3281,11 @@ impl Cx {
                 .into_element()
             }
             Inline::Custom(node) => {
+                if let Some(part) = marked_span_part(node) {
+                    return self
+                        .part(code_span(self.span(&node.content, key)), part)
+                        .into_element();
+                }
                 if let Some(el) = self.plugins.render(node) {
                     return el;
                 }
@@ -4171,12 +4223,16 @@ impl BlockKey {
 }
 
 /// A name alone could intercept an app's own node before its renderer.
-fn is_marked_code(node: &CustomNode) -> bool {
-    node.name == MARKED_CODE
-        && node
-            .content
-            .iter()
-            .any(|part| matches!(part, Inline::SearchMatch { .. }))
+fn marked_span_part(node: &CustomNode) -> Option<Part> {
+    let part = match node.name.as_str() {
+        MARKED_CODE => Part::Code,
+        MARKED_KEYBOARD => Part::Keyboard,
+        _ => return None,
+    };
+    node.content
+        .iter()
+        .any(|part| matches!(part, Inline::SearchMatch { .. }))
+        .then_some(part)
 }
 
 /// Inlines whose rendered copy is exactly their document text.
@@ -4193,7 +4249,7 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         | Inline::Superscript { content }
         | Inline::Subscript { content }
         | Inline::Small { content } => copyable_inlines(content),
-        Inline::Custom(node) if is_marked_code(node) => copyable_inlines(&node.content),
+        Inline::Custom(node) if marked_span_part(node).is_some() => copyable_inlines(&node.content),
         _ => false,
     })
 }
@@ -4548,21 +4604,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marked_code_stays_copyable_but_a_custom_node_of_the_same_name_does_not() {
+    fn marked_spans_stay_copyable_but_custom_nodes_of_the_same_names_do_not() {
         use crate::text_view::search::mark;
 
         let doc = Document::new(vec![Block::paragraph(vec![
             Inline::Code { code: "abc".into() },
+            Inline::Keyboard { text: "def".into() },
             Inline::Custom(CustomNode::new(MARKED_CODE).with_text("abc")),
+            Inline::Custom(CustomNode::new(MARKED_KEYBOARD).with_text("def")),
         ])])
         .into();
         for custom in [false, true] {
-            let shown = mark(&doc, &[TextViewRange::new(1, 5)], None, custom);
+            let shown = mark(&doc, &[TextViewRange::new(1, 11)], None, custom);
             let Block::Paragraph { content, .. } = &*shown.blocks[0] else {
                 panic!()
             };
-            assert!(copyable_inlines(&content[..1]));
-            assert!(!copyable_inlines(&content[1..]));
+            assert!(copyable_inlines(&content[..2]));
+            assert!(!copyable_inlines(&content[2..3]));
+            assert!(!copyable_inlines(&content[3..]));
         }
     }
 

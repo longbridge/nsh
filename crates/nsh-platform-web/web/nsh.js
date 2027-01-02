@@ -13482,6 +13482,8 @@ class Player {
     this.endNavShader(this.root);
     const motion = this.modalMotion(el);
     el._leaving = false;
+    clearTimeout(el._dismissTimer);
+    el._dismissTimer = 0;
     el.style.pointerEvents = "";
     this.dropLeftWith(el);
     el._closed = false;
@@ -13563,12 +13565,11 @@ class Player {
     const motion = this.modalMotion(el);
     // Through its `transitionShader`: pictured as it shows, then gone under it at once.
     const shader = el._navShader && !this.viewportDialogs && this.shaderNav(this.root, el, el._navShader, true, () => {
-      if (el._leaving) {
-        el.remove();
-        this.viewportObserver?.unobserve(el);
-        this.releaseFrame(el);
-        this.dropLeftWith(el);
-      }
+      if (!el._leaving) return;
+      el.remove();
+      this.viewportObserver?.unobserve(el);
+      this.releaseFrame(el);
+      this.dropLeftWith(el);
       if (!reported) this.event(el._id, "onDismiss");
     });
     if (shader) {
@@ -13587,13 +13588,13 @@ class Player {
     const top = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
     if (restore?.isConnected && (!top || top.contains(restore))) restore.focus({ preventScroll: true });
     if (shader) return;
-    setTimeout(() => {
-      if (el._leaving) {
-        el.remove();
-        this.viewportObserver?.unobserve(el);
-        this.releaseFrame(el);
-        this.dropLeftWith(el);
-      }
+    el._dismissTimer = setTimeout(() => {
+      el._dismissTimer = 0;
+      if (!el._leaving) return;
+      el.remove();
+      this.viewportObserver?.unobserve(el);
+      this.releaseFrame(el);
+      this.dropLeftWith(el);
       if (!reported) this.event(el._id, "onDismiss");
     }, motion === "none" ? 0 : 350);
   }
@@ -18541,7 +18542,7 @@ class Player {
   }
 
   /** A click moves no keyboard focus to what it presses and selects
-   * nothing, as in native apps, but ends a field's editing; fields, selectable text and hosted
+   * nothing, as in native apps, but ends a field's editing, as on a page; fields, selectable text and hosted
    * pages and videos take it as usual. A touch moves the focus as the
    * browser does (a tap outside a field leaves it, and the keyboard
    * closes), unless its own press put the focus in a field (an editor's
@@ -18587,9 +18588,8 @@ class Player {
     }
     if (this.lastPointer === "touch" && !(this.pressFocus && this.pressFocus === document.activeElement)) return;
     e.preventDefault();
-    // A click anywhere else ends a field's editing, as on the desktops and
-    // on a web page: a list's keys then reach the list, not the field. A
-    // click in a `focusable={false}` view (a completion list, a format
+    // A click anywhere else ends a field's editing, as on a web page (the
+    // desktops leave it editing, as their own windows do). A click in a `focusable={false}` view (a completion list, a format
     // toolbar) keeps it.
     const focus = document.activeElement;
     const view = this.viewOf(e.target);
