@@ -2606,6 +2606,47 @@ fn a_disclosure_stays_as_the_reader_left_it_when_its_block_is_made_again() {
     app.wait_for("hidden").unwrap();
 }
 
+/// A reply streamed into a disclosure inside one with the same summary.
+#[component]
+fn StreamedDisclosures() -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    let words = signal(1usize);
+    view()
+        .flex_col()
+        .child(text("Token").on_press(move || words.set(words.get_untracked() + 1)))
+        .child(text(move || format!("{} words", words.get())))
+        .child(
+            text_view()
+                .options(|| MarkdownOptions {
+                    streaming: true,
+                    ..Default::default()
+                })
+                .markdown(move || {
+                    Some(SharedString::from(format!(
+                        "<details>\n<summary>Step</summary>\n\nouter\n\n<details>\n\
+                         <summary>Step</summary>\n\ninner{}\n\n</details>\n\n</details>",
+                        " word".repeat(words.get())
+                    )))
+                }),
+        )
+}
+
+#[test]
+fn a_disclosure_stays_open_as_a_reply_streams_into_it() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        StreamedDisclosures,
+    >()))
+    .unwrap();
+    app.wait_for("1 words").unwrap();
+    app.press("Step").unwrap();
+    app.wait_for("outer").unwrap();
+    assert!(!app.shows("inner word"), "opened with the one it is in");
+    app.press("Token").unwrap();
+    app.wait_for("2 words").unwrap();
+    assert!(app.shows("outer"), "closed by a token");
+    assert!(!app.shows("inner word word"));
+}
+
 /// One document, then another with a disclosure in the same place.
 #[component]
 fn DisclosureOfAnotherDocument() -> impl IntoElement {

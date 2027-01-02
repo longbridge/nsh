@@ -512,6 +512,41 @@ fn changing_matches_keeps_a_disclosure_in_another_footnote_open() {
     }
 }
 
+#[component]
+fn DisclosureFound() -> impl IntoElement {
+    let doc = nsh_base::text_view::Parser::new()
+        .html("<details><summary>More</summary><p>inside</p></details>");
+    let at = doc.plain_text().find("More").unwrap() as u32;
+    let ranges = signal(Vec::new());
+    view()
+        .child(
+            text_view()
+                .test_id("view")
+                .document(doc)
+                .search_matches(move || ranges.get()),
+        )
+        .child(button("Find", move || {
+            ranges.set(vec![TextViewRange::new(at, at + 4)])
+        }))
+        .child(button("Clear", move || ranges.set(Vec::new())))
+}
+
+#[test]
+fn a_match_in_its_summary_keeps_a_disclosure_open() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DisclosureFound,
+    >()))
+    .unwrap();
+    app.wait_for("More").unwrap();
+    app.press("text:More").unwrap();
+    app.wait_for("inside").unwrap();
+    for (button, background) in [("text:Find", Some(0.25)), ("text:Clear", None)] {
+        app.press(button).unwrap();
+        wait(&mut app, "More", &[background]);
+        assert!(app.shows("inside"), "{button}");
+    }
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct AsideProps {
     /// Whether the app shows the `<aside>` itself.

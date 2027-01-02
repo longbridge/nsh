@@ -72,7 +72,7 @@ colored with the theme's tokens; the app restyles each part over it.
   viewport's overscan asks for the original rows at the next frame (not in the render). Each deferred list
   registers once. For a match without a text target, `revealRange` finds its run on demand, shows it and reveals the text
   in the same commit, so wrapped items need no height estimate. Which runs a row has shown
-  is kept by the row (`ShownRuns`, made in the row's scope), so a render of it again (a prop, a theme) keeps them.
+  is kept by the row (`RowShown`, made in the row's scope), so a render of it again (a prop, a theme) keeps them.
   First and last items are always present as selection endpoints. Links, controls, attachments and nested blocks are
   made eagerly in their runs; a streaming caret, classes or part styles that can change what a selection copies use
   the ordinary list. Terminal and streaming views use the ordinary list too.
@@ -468,7 +468,7 @@ module, which has everything.
   sections in about 0.3 s instead of 2.1 s. Baselines: `performance.md` "`TextView` long text".
 - Rows are made again only when their value changes (`Each` with the position and kind as the key, the row's item as
   the value), and render functions only when their value changes.
-- A disclosure makes its content only while open. Whether it is open is kept by the row (`Disclosures`, as `ShownRuns`),
+- A disclosure makes its content only while open. Whether it is open is kept by the row (`RowShown`),
   so a render of it again (a task ticked in it, the reply's end, a search match) leaves it as the reader left it; the
   document's `open` counts at first and when it or the summary changes.
 - Complete non-streaming Markdown documents without Rust plugins (`cache.rs`) share a bounded thread-local LRU parse cache (`nsh_core::pooled_thread_local!`, 256 entries / 8 MiB estimated retained-memory cap, 2 MiB per-entry cap, `Rc<Block>`-backed) keyed by `(source, options, extensions)`. Entries are stored when a `TextView` unmounts so live-editing a non-streaming document does not flush cached documents, growing non-streaming updates skip the lookup while appending, and `TextView.parse` reads from the cache on hits. Documents whose parsed AST exceeds the 2 MiB per-entry limit (for example ~20 KB of dense tables, very short paragraphs/list items, or heavy inline markup) bypass the cache rather than evicting other entries—trading reuse on those worst-case documents for bounded memory.

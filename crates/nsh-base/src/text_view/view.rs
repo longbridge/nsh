@@ -513,7 +513,7 @@ pub(super) struct RowsShown {
     found: std::cell::RefCell<Vec<Option<ElementRef>>>,
     /// The long lists that wait in runs, by their block's place: looked
     /// through only when a match has no text yet.
-    lists: std::cell::RefCell<std::collections::HashMap<usize, (SharedBlock, ShownRuns)>>,
+    lists: std::cell::RefCell<std::collections::HashMap<usize, (SharedBlock, RowShown)>>,
     roots: std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>,
     /// iOS and Android: a block shown so far has a link (only blocks that
     /// changed are looked into).
@@ -552,7 +552,8 @@ impl RowsShown {
                 Cx::match_indices(content, &mut held);
                 for i in &held {
                     if let Ok(n) = met[..first].binary_search(i)
-                        && let Some(show) = shown.runs.borrow().get(&((at - 1) / RUN * RUN + 1))
+                        && let Some(show) =
+                            shown.made.runs.borrow().get(&((at - 1) / RUN * RUN + 1))
                     {
                         (first, run) = (n, Some(*show));
                     }
@@ -876,7 +877,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let plugins = Rc::new(plugins);
     let row_plugins = plugins.clone();
     // The footnotes' disclosures, kept as a row keeps its own.
-    let disclosures = Disclosures::default();
+    let notes_shown = RowShown::default();
     let math_loaded = super::formula::loaded();
     let reported = Rc::new(std::cell::RefCell::new(Reported::default()));
     cx.methods(TextViewApi {
@@ -964,11 +965,10 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         blocks.remove(&index);
                     }
                 });
-                // The runs of a long list this row has shown (`deferred_list`):
-                // kept by the row, so a render of it again keeps them shown.
-                let shown = ShownRuns::default();
-                // Its disclosures the reader opened or closed, likewise.
-                let disclosures = Disclosures::default();
+                // The runs of a long list this row has shown (`deferred_list`)
+                // and the disclosures the reader opened or closed: kept by the
+                // row, so a render of it again keeps them.
+                let shown = RowShown::default();
                 // A node as the row's root: an `Each` keeps rows by their
                 // root's key, which a region has none of. The block takes
                 // the row's place among the blocks (`first:`, `last:`).
@@ -1035,7 +1035,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                             plugins.clone(),
                             math_loaded,
                             blocks.clone(),
-                            disclosures.clone(),
+                            shown.clone(),
                         );
                         if !is_terminal()
                             && props.options.get().streaming
@@ -1055,7 +1055,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         let row = row.get();
                         cx.task.set(row.tasks_before);
                         if !props.options.get().streaming
-                            && let Some(list) = cx.deferred_list(&row, &shown)
+                            && let Some(list) = cx.deferred_list(&row)
                         {
                             return list;
                         }
@@ -1079,7 +1079,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 plugins.clone(),
                 math_loaded,
                 blocks.clone(),
-                disclosures.clone(),
+                notes_shown.clone(),
             );
             cx.matches = cx.footnote_matches();
             let cx = Rc::new(cx);
@@ -1309,7 +1309,8 @@ struct Cx {
     context_menu: Prop<Vec<TextViewMenuItem>>,
     link_menus: Prop<Option<Vec<MenuButtonItem>>>,
     rows: Rows,
-    disclosures: Disclosures,
+    /// What the row being rendered keeps.
+    shown: RowShown,
     scope: Scope<TextViewEvent>,
 }
 
@@ -1320,7 +1321,7 @@ impl Cx {
         plugins: Rc<MarkdownPlugins>,
         math_loaded: Option<Signal<bool>>,
         rows: Rows,
-        disclosures: Disclosures,
+        shown: RowShown,
     ) -> Self {
         Self {
             classes: props.classes.get(),
@@ -1352,7 +1353,7 @@ impl Cx {
             context_menu: props.context_menu,
             link_menus: props.link_menus,
             rows,
-            disclosures,
+            shown,
             scope,
         }
     }
@@ -2117,7 +2118,7 @@ impl Cx {
             .child(self.part(content, Part::ListItemContent))
     }
 
-    fn deferred_list(&self, row: &Row, shown: &ShownRuns) -> Option<AnyElement> {
+    fn deferred_list(&self, row: &Row) -> Option<AnyElement> {
         let Block::List {
             ordered,
             start,
@@ -2144,7 +2145,8 @@ impl Cx {
         let count = items.len();
         let key = Rc::<str>::from(row.index.to_string());
         let context = Rc::new(self.clone());
-        let (rows, index, runs) = (self.rows.clone(), row.index, shown.runs.clone());
+        let (rows, index, shown) = (self.rows.clone(), row.index, &self.shown);
+        let made = shown.made.clone();
         rows.lists
             .borrow_mut()
             .insert(index, (row.block.clone(), shown.clone()));
@@ -2152,7 +2154,7 @@ impl Cx {
             let mut lists = rows.lists.borrow_mut();
             if lists
                 .get(&index)
-                .is_some_and(|(_, s)| Rc::ptr_eq(&s.runs, &runs))
+                .is_some_and(|(_, s)| Rc::ptr_eq(&s.made, &made))
             {
                 lists.remove(&index);
             }
@@ -2200,7 +2202,7 @@ impl Cx {
                 let height = px(lines as f32 * (BODY_SIZE * BODY_LINE + ITEM_GAP) - ITEM_GAP);
                 let probe = list(1, move |_| {
                     if !asked.replace(true) {
-                        shown.show(from);
+                        shown.show_run(from);
                     }
                     view().h(height)
                 })
@@ -3088,7 +3090,22 @@ impl Cx {
         key: &str,
         tail: bool,
     ) -> AnyElement {
-        let shown = self.disclosures.shown(key, open, summary);
+        let key = Rc::<str>::from(key);
+        let mut name = [&*key, ".s"].concat();
+        let said = self.paragraph(summary, &name, false);
+        // What it is, in the same buffer.
+        name.clear();
+        super::document::inline_text(summary, &mut name);
+        let of = DisclosureOf {
+            summary: {
+                let mut hasher = rustc_hash::FxHasher::default();
+                std::hash::Hasher::write(&mut hasher, name.as_bytes());
+                std::hash::Hasher::finish(&hasher)
+            },
+            open,
+        };
+        let shown = signal(self.shown.is_open(&key, of));
+        let (row, pressed) = (self.shown.clone(), key.clone());
         let marker = self
             .chrome(text(move || {
                 SharedString::from(if shown.get() { "▾ " } else { "▸ " })
@@ -3102,9 +3119,13 @@ impl Cx {
                     expanded: Some(shown.get()),
                     ..AccessibilityState::default()
                 })
-                .on_press(move || shown.set(!shown.get()))
+                .on_press(move || {
+                    let open = !shown.get();
+                    row.leave(&pressed, of, open);
+                    shown.set(open);
+                })
                 .child(self.part(marker, Part::SummaryMarker))
-                .child(self.paragraph(summary, &format!("{key}.s"), false).flex_1()),
+                .child(said.flex_1()),
             Part::Summary,
         );
         // The content is made each time it opens, its tasks counted from
@@ -3114,7 +3135,6 @@ impl Cx {
         self.task
             .set(first_task + children.iter().map(Block::tasks).sum::<u32>());
         let children = children.to_vec();
-        let key = key.to_owned();
         let body = move || {
             cx.task.set(first_task);
             cx.blocks(view().flex_col().gap(px(BLOCK_GAP)), &children, &key, tail)
@@ -4381,64 +4401,43 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
 /// How many items of a long list wait in one run.
 const RUN: usize = 16;
 
-/// The runs of a long list (`Cx::deferred_list`) a row has shown, by their
-/// first item: made with the row, outside its renders, so a render again
-/// (a theme, a prop) keeps the rows a scroll brought in.
+/// What a row (or the footnotes) has shown or the reader opened: made with the
+/// row, outside its renders, so a render again (a theme, a prop, a task ticked,
+/// the reply's end, a search match) keeps it. Most rows have neither, so both
+/// are in the one allocation, and empty maps make none.
 #[derive(Clone)]
-struct ShownRuns {
+struct RowShown {
     owner: Owner,
-    runs: Rc<std::cell::RefCell<std::collections::HashMap<usize, Signal<bool>>>>,
+    made: Rc<RowShownMade>,
 }
 
-impl Default for ShownRuns {
-    fn default() -> Self {
-        Self {
-            owner: Owner::current(),
-            runs: Rc::default(),
-        }
-    }
+#[derive(Default)]
+struct RowShownMade {
+    /// The runs of a long list (`Cx::deferred_list`) a scroll brought in, by
+    /// their first item.
+    runs: std::cell::RefCell<std::collections::BTreeMap<usize, Signal<bool>>>,
+    /// The disclosures the reader opened or closed.
+    disclosures: std::cell::RefCell<Vec<Disclosure>>,
 }
 
-impl ShownRuns {
-    /// Whether the run from item `from` is shown, made in the row's scope.
-    fn run(&self, from: usize) -> Signal<bool> {
-        *self
-            .runs
-            .borrow_mut()
-            .entry(from)
-            .or_insert_with(|| self.owner.run(|| signal(false)))
-    }
-
-    /// Shows the run from item `from` at the next frame, not in the render
-    /// that asks: a task of the row's, so it outlives the probe that asked.
-    fn show(&self, from: usize) {
-        let run = self.run(from);
-        self.owner.run(|| {
-            request_animation_frame(move |_| run.set(true));
-        });
-    }
-}
-
-/// The disclosures of a row (or of the footnotes), by their key: made with
-/// it, outside its renders, as [`ShownRuns`], so a render again (a task ticked
-/// in one, the reply's end, a search match) leaves them as they are.
-#[derive(Clone)]
-struct Disclosures {
-    owner: Owner,
-    made: Rc<std::cell::RefCell<std::collections::HashMap<String, Disclosure>>>,
-}
-
-/// A disclosure of [`Disclosures`].
+/// A disclosure the reader opened or closed.
 struct Disclosure {
-    /// Its summary: another one is another disclosure in its place.
-    summary: Vec<Inline>,
-    /// Whether the document has it open.
-    open: bool,
-    /// Whether it is open.
-    shown: Signal<bool>,
+    key: Rc<str>,
+    of: DisclosureOf,
+    /// Whether the reader left it open.
+    shown: bool,
 }
 
-impl Default for Disclosures {
+/// What a disclosure is in the document: another one is another disclosure in
+/// its place.
+#[derive(Clone, Copy, PartialEq)]
+struct DisclosureOf {
+    /// The text of its summary, hashed: so without the marks of a search.
+    summary: u64,
+    open: bool,
+}
+
+impl Default for RowShown {
     fn default() -> Self {
         Self {
             owner: Owner::current(),
@@ -4447,29 +4446,49 @@ impl Default for Disclosures {
     }
 }
 
-impl Disclosures {
-    /// Whether the disclosure `key` is open: as the document has it (`open`)
-    /// at first and when that or its `summary` changes, else as the reader
-    /// left it.
-    fn shown(&self, key: &str, open: bool, summary: &[Inline]) -> Signal<bool> {
-        let mut made = self.made.borrow_mut();
-        if let Some(disclosure) = made.get(key)
-            && disclosure.open == open
-            && disclosure.summary == summary
-        {
-            return disclosure.shown;
+impl RowShown {
+    /// Whether the run from item `from` is shown, made in the row's scope.
+    fn run(&self, from: usize) -> Signal<bool> {
+        *self
+            .made
+            .runs
+            .borrow_mut()
+            .entry(from)
+            .or_insert_with(|| self.owner.run(|| signal(false)))
+    }
+
+    /// Shows the run from item `from` at the next frame, not in the render
+    /// that asks: a task of the row's, so it outlives the probe that asked.
+    fn show_run(&self, from: usize) {
+        let run = self.run(from);
+        self.owner.run(|| {
+            request_animation_frame(move |_| run.set(true));
+        });
+    }
+
+    /// Whether the disclosure `key` is open when it is made: as the reader
+    /// left it, or else as the document has it.
+    fn is_open(&self, key: &str, of: DisclosureOf) -> bool {
+        let mut left = self.made.disclosures.borrow_mut();
+        let Some(at) = left.iter().position(|left| *left.key == *key) else {
+            return of.open;
+        };
+        if left[at].of == of {
+            return left[at].shown;
         }
-        let shown = self.owner.run(|| signal(open));
-        let summary = summary.to_vec();
-        made.insert(
-            key.to_owned(),
-            Disclosure {
-                summary,
-                open,
-                shown,
-            },
-        );
-        shown
+        left.swap_remove(at);
+        of.open
+    }
+
+    /// The reader opened or closed the disclosure `key`.
+    fn leave(&self, key: &Rc<str>, of: DisclosureOf, shown: bool) {
+        let mut left = self.made.disclosures.borrow_mut();
+        left.retain(|left| left.key != *key);
+        left.push(Disclosure {
+            key: key.clone(),
+            of,
+            shown,
+        });
     }
 }
 
