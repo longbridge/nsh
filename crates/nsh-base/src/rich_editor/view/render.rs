@@ -28,7 +28,9 @@ use serde_json::Value;
 
 use super::{
     controller::{BlockItem, Rv},
-    geometry::{BlockRoom, ComposedOver, DOC, Geometry, InlineMap, Run, UpperSpacer, slot_id},
+    geometry::{
+        BlockRoom, ComposedOver, DOC, Geometry, InlineMap, Run, TableScroll, UpperSpacer, slot_id,
+    },
     node_view::{DecorationViewCx, MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorStyles},
     table,
@@ -1025,7 +1027,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         _ => None,
     };
     let scroll_table =
-        table_role(first.node.ty()) == Some(TableRole::Table) && !matches!(kind, Kind::View(_));
+        table_role(first.node.ty()) == Some(TableRole::Table) && rv.scrolls_table(&first.node);
     let scroll_frame = scroll_table.then(|| {
         signal((
             Bounds::<Points>::default(),
@@ -1157,9 +1159,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         let layout_rv = rv.clone();
         let geo = rv.geo.clone();
         let handle = element_ref();
-        let handles = table::handles(rv.clone(), id, item, move || {
-            frame.with_untracked(|parts| parts.1)
-        });
+        let block = block.children(table::handles(rv.clone(), id, item, handle));
         geo.borrow_mut().table_scroll_handles.insert(id, handle);
         cleanup(move || {
             let mut geo = geo.borrow_mut();
@@ -1186,7 +1186,6 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
                 rv.cx.emit(super::RichEditorEvent::TableScroll);
             })
             .child(block)
-            .child(handles)
             .into_element();
     }
     block.into_element()
@@ -1199,7 +1198,11 @@ fn update_scrolled_table(
     frame: Signal<(Bounds<Points>, Bounds<Points>, Points)>,
 ) {
     let (viewport, grid, offset) = frame.get_untracked();
-    let visible = (offset, viewport.size.width);
+    let visible = TableScroll {
+        offset,
+        width: viewport.size.width,
+        grid: grid.origin.x,
+    };
     if rv.geo.borrow_mut().table_scroll.insert(id, visible) != Some(visible) {
         rv.table_moved(id, Some(parent));
     }

@@ -5,9 +5,9 @@
 //! the table is at least as wide as the editor's text and those columns share
 //! what the sized ones leave, or the last column takes it when every column
 //! has a width), the rows at least
-//! their `height`. In the table's scroll view, beside the grid: the handles
-//! resizing columns and rows on their right and bottom borders. Over the
-//! content box: the current cell's column and row grips (on the table's top
+//! their `height`. In the grid, over its cells: the handles resizing
+//! columns and rows on their right and bottom borders. Over the content
+//! box: the current cell's column and row grips (on the table's top
 //! and left borders), which select and drag a column or row (a press let go
 //! before it drags is reported to the app), and the line showing where it
 //! drops. The gestures are the content box's own presses and drags, so they take
@@ -15,7 +15,7 @@
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use nsh_core::prelude::*;
+use nsh_core::{element::layout_rtl, prelude::*};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 
@@ -71,6 +71,8 @@ pub(crate) struct TableLayout {
     pub(crate) rows: Vec<(Points, Points)>,
     /// The least width of a column (`cellMinWidth`).
     pub(crate) min_width: Points,
+    /// Which cell is in each of its slots.
+    map: Arc<TableMap>,
     /// Whether columns and rows resize (`resizable`).
     pub(crate) resizable: bool,
     /// Whether the last column resizes too (`lastColumnResizable`).
@@ -263,6 +265,11 @@ pub(crate) fn row_tracks(table: &Node, preview: Option<(usize, Points)>) -> Stri
 /// and the lines it ends at (1-based, as CSS counts them).
 pub(crate) type GridLines = (i16, i16, i16, i16);
 
+/// The grid line track `n` (from 0) starts at.
+fn grid_line(n: usize) -> i16 {
+    i16::try_from(n + 1).unwrap_or(i16::MAX)
+}
+
 /// The placement of a cell the map does not place.
 const UNPLACED: GridLines = (1, 2, 1, 2);
 
@@ -288,7 +295,6 @@ fn place_cells(
     PLACED.with(|n| n.set(n.get() + 1));
     let map_cells = map.cells_slice();
     let mut rect_idx = 0usize;
-    let line = |n: usize| i16::try_from(n + 1).unwrap_or(i16::MAX);
     let mut placed = FxHashMap::with_capacity_and_hasher(cells.len(), Default::default());
     let mut rects = FxHashMap::with_capacity_and_hasher(cells.len(), Default::default());
     let mut blocks = cells.iter();
@@ -314,10 +320,10 @@ fn place_cells(
                 placed.insert(
                     block.id,
                     (
-                        line(rect.left),
-                        line(rect.right),
-                        line(rect.top),
-                        line(rect.bottom),
+                        grid_line(rect.left),
+                        grid_line(rect.right),
+                        grid_line(rect.top),
+                        grid_line(rect.bottom),
                     ),
                 );
             }
@@ -682,8 +688,8 @@ pub(crate) fn drop_line(rv: Rv) -> impl IntoElement {
 
 /// A table's current cell's grips, placed from its layout: they follow its
 /// frame, its cells' and the boxes around it ([`Rv::watch_table`]), not
-/// every block's. Also the resize handles of a table without a horizontal
-/// scroll view (a node view's); the others' are in theirs ([`handles`]).
+/// every block's. Also the resize handles of a table a node view draws,
+/// which has no grid of ours; the others' are in theirs ([`handles`]).
 fn table_controls(
     rv: Rv,
     item: ReadSignal<TableItem>,
@@ -692,7 +698,7 @@ fn table_controls(
     let id = item.get_untracked().id;
     let moved = rv.watch_table(id);
     let grips = computed(move || active.get().filter(|g| g.table == id));
-    let preview = own_preview(&rv, id);
+    let dragged = dragged(&rv, id);
     dynamic(move || {
         let it = item.get();
         let grips = grips.get();
@@ -702,14 +708,13 @@ fn table_controls(
             return Vec::new();
         }
         moved.get();
-        let preview = preview.get();
         let Some(layout) = rv.table_layout(id, &it.node) else {
             return Vec::new();
         };
         let mut out = Vec::new();
         if handles {
-            let bands = bands(&layout, Point::default(), preview);
-            out.extend(bands.iter().map(|b| band(&rv, b)));
+            let bands = layout.bands(dragged.get());
+            out.extend(bands.iter().map(|b| b.over(&layout, &rv)));
         }
         if let Some(grips) = grips {
             out.extend(grip_bars(&rv, &layout, grips.col, grips.row));
@@ -718,37 +723,42 @@ fn table_controls(
     })
 }
 
-/// Table `id`'s resize handles (desktops), in its horizontal scroll view
-/// beside its grid (`grid`: its box there): a wheel or a touchpad over one
-/// scrolls the table, as over a cell. There they stay where they are while
-/// the table scrolls or moves, and are not made again.
+/// Table `id`'s resize handles (desktops), in its grid: a wheel or a
+/// touchpad over one scrolls the table, as over a cell. The grid places
+/// them, so they are made again only when its columns and rows change, and
+/// none is made while there are none to show. `scroll` is its scroll view.
 pub(crate) fn handles(
     rv: Rv,
     id: u64,
     item: ReadSignal<BlockItem>,
-    grid: impl Fn() -> Bounds<Points> + 'static,
+    scroll: ElementRef,
 ) -> Option<impl IntoElement> {
-    if !is_desktop() {
+    if !resizes(&item.get_untracked().node) {
         return None;
     }
-    let moved = rv.watch_table(id);
-    let preview = own_preview(&rv, id);
-    let layout_rv = rv.clone();
-    let bands = computed(move || {
-        let node = item.get().node;
-        if !layout_rv.props.editable.get() || !resizes(&node) {
-            return Vec::new();
-        }
-        moved.get();
-        let preview = preview.get();
-        let Some(layout) = layout_rv.table_layout(id, &node) else {
-            return Vec::new();
-        };
-        bands(&layout, layout.bounds.origin - grid().origin, preview)
-    });
-    Some(dynamic(move || {
-        bands.with(|bands| bands.iter().map(|b| band(&rv, b)).collect::<Vec<_>>())
-    }))
+    let editable = rv.props.editable;
+    Some(when(
+        move || editable.get(),
+        move || {
+            let dragged = dragged(&rv, id);
+            let rtl = scroll.layout_rtl();
+            let data_rv = rv.clone();
+            let bands = computed(move || {
+                let node = item.get().node;
+                let (_, _, last_column) = options(&node);
+                let data =
+                    data_rv.table_data(&data_rv.tree.borrow(), &data_rv.st.borrow(), id, &node);
+                let rtl = rtl.get().unwrap_or_else(layout_rtl);
+                data.map_or_else(Vec::new, |data| {
+                    bands(&data.map, last_column, rtl, dragged.get())
+                })
+            });
+            let rv = rv.clone();
+            dynamic(move || {
+                bands.with(|bands| bands.iter().map(|b| b.in_grid(&rv)).collect::<Vec<_>>())
+            })
+        },
+    ))
 }
 
 /// Whether `table`'s columns and rows resize here.
@@ -756,120 +766,162 @@ fn resizes(table: &Node) -> bool {
     options(table).1 && is_desktop()
 }
 
-/// The preview of table `id`'s own resize: another table's does not wake
-/// what shows it.
-fn own_preview(rv: &Rv, id: u64) -> Memo<Option<TablePreview>> {
+/// The column (`Horizontal`) or row of table `id` being resized.
+fn dragged(rv: &Rv, id: u64) -> Memo<Option<(Axis, usize)>> {
     let rv = rv.clone();
     computed(move || {
-        let preview = rv.table_preview.get()?;
-        let table = match preview {
-            TablePreview::ColWidth { table, .. } | TablePreview::RowHeight { table, .. } => table,
+        let (table, line) = match rv.table_preview.get()? {
+            TablePreview::ColWidth { table, col, .. } => (table, (Axis::Horizontal, col)),
+            TablePreview::RowHeight { table, row, .. } => (table, (Axis::Vertical, row)),
             TablePreview::Drop(_) => return None,
         };
         rv.doc_rev.get();
-        (rv.block_pos(id) == Some(table)).then_some(preview)
+        (rv.block_pos(id) == Some(table)).then_some(line)
     })
 }
 
-/// Where the band of the border at `edge` begins: half of it on each side,
-/// the `last` one's all inside the table, whose scroll view clips.
-fn band_start(edge: Points, last: bool) -> Points {
-    edge - px(if last { HANDLE * 2.0 } else { HANDLE })
-}
-
-/// Where in its band the line on that border begins.
-fn line_start(last: bool) -> Points {
-    px(if last {
-        HANDLE * 2.0 - LINE
-    } else {
-        HANDLE - LINE / 2.0
-    })
-}
-
-/// A border's resize handle: its box, its line (in the box) and its cursor.
+/// A resize handle: the band along the right border of a column
+/// (`Horizontal`) or the bottom border of a row.
 #[derive(Clone, Copy, PartialEq)]
 struct Band {
-    bounds: Bounds<Points>,
-    line: Bounds<Points>,
-    cursor: Cursor,
+    axis: Axis,
+    line: usize,
+    /// Its border is the table's own: the band is inside the table, whose
+    /// scroll view clips.
+    outer: bool,
     /// Its border is being dragged.
     active: bool,
 }
 
-/// `b`, its line showing on hover and while active.
-fn band(rv: &Rv, b: &Band) -> AnyElement {
-    let Band {
-        bounds,
-        line,
-        cursor,
-        active,
-    } = *b;
-    view()
-        .absolute()
-        .left(Length::from(bounds.origin.x))
-        .top(Length::from(bounds.origin.y))
-        .w(Length::from(bounds.size.width))
-        .h(Length::from(bounds.size.height))
-        .cursor(cursor)
-        .group()
-        .child(part(
-            view()
-                .absolute()
-                .left(Length::from(line.origin.x))
-                .top(Length::from(line.origin.y))
-                .w(Length::from(line.size.width))
-                .h(Length::from(line.size.height))
-                .pointer_events(PointerEvents::None)
-                .bg(move || theme().primary)
-                .opacity(if active { 1.0 } else { 0.0 })
-                .group_hover(|s| s.opacity(1.0)),
-            rv,
-            Part::TableResizeHandle,
-        ))
-        .into_element()
+impl TableLayout {
+    fn bands(&self, dragged: Option<(Axis, usize)>) -> Vec<Band> {
+        let rtl = self.cols.first().map(|c| c.1) > self.cols.last().map(|c| c.1);
+        bands(&self.map, self.last_column_resizable, rtl, dragged)
+    }
 }
 
-/// The bands on the table's borders, in the box whose top left is at
-/// `origin` in the content box.
-fn bands(t: &TableLayout, origin: Point<Points>, preview: Option<TablePreview>) -> Vec<Band> {
-    let mut out = Vec::new();
-    let b = Bounds::new(t.bounds.origin - origin, t.bounds.size);
-    for (c, (_, right)) in t.cols.iter().enumerate() {
-        let last = c + 1 == t.cols.len();
-        if last && !t.last_column_resizable {
-            continue;
+/// The bands of a table: on each border that some cell ends at. Inside
+/// merged cells there is no border to show or to drag.
+fn bands(
+    map: &TableMap,
+    last_column: bool,
+    rtl: bool,
+    dragged: Option<(Axis, usize)>,
+) -> Vec<Band> {
+    let (width, height) = (map.width, map.height);
+    let at = |row: usize, col: usize| map.map[row * width + col];
+    let right = if rtl { 0 } else { width.saturating_sub(1) };
+    let cols = (0..width)
+        .filter(|&c| {
+            if c + 1 == width {
+                last_column
+            } else {
+                (0..height).any(|r| at(r, c) != at(r, c + 1))
+            }
+        })
+        .map(|c| (Axis::Horizontal, c, c == right));
+    let rows = (0..height)
+        .filter(|&r| r + 1 == height || (0..width).any(|c| at(r, c) != at(r + 1, c)))
+        .map(|r| (Axis::Vertical, r, r + 1 == height));
+    cols.chain(rows)
+        .map(|(axis, line, outer)| Band {
+            axis,
+            line,
+            outer,
+            active: dragged == Some((axis, line)),
+        })
+        .collect()
+}
+
+impl Band {
+    /// How far it reaches past its border.
+    fn past(&self) -> Points {
+        px(if self.outer { 0.0 } else { HANDLE })
+    }
+
+    /// Its view, for its place: 6 points across its border, the line on
+    /// that border showing on hover and while active.
+    fn view(&self, rv: &Rv) -> View {
+        let across = px(HANDLE * 2.0);
+        // The line is over its border, half on each side, or all inside.
+        let start = px(if self.outer {
+            HANDLE * 2.0 - LINE
+        } else {
+            HANDLE - LINE / 2.0
+        });
+        let line = view()
+            .absolute()
+            .pointer_events(PointerEvents::None)
+            .bg(move || theme().primary)
+            .opacity(if self.active { 1.0 } else { 0.0 })
+            .group_hover(|s| s.opacity(1.0));
+        let (band, line) = match self.axis {
+            Axis::Horizontal => (
+                view().w(across).cursor(Cursor::ColResize),
+                line.top(px(0.0)).bottom(px(0.0)).left(start).w(px(LINE)),
+            ),
+            Axis::Vertical => (
+                view().h(across).cursor(Cursor::RowResize),
+                line.left(px(0.0)).right(px(0.0)).top(start).h(px(LINE)),
+            ),
+        };
+        band.absolute()
+            .group()
+            .child(part(line, rv, Part::TableResizeHandle))
+    }
+
+    /// In the table's grid, along its column or row: the grid's layout
+    /// places it, and nothing is measured. (A band placed from where the
+    /// grid is in the scroll view would be part of what that place follows
+    /// from, and right to left each would move the other.)
+    fn in_grid(&self, rv: &Rv) -> AnyElement {
+        let (start, end) = (grid_line(self.line), grid_line(self.line + 1));
+        let band = self.view(rv);
+        match self.axis {
+            Axis::Horizontal => band
+                .col_start(start)
+                .col_end(end)
+                .row_span_full()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .right(-self.past()),
+            Axis::Vertical => band
+                .row_start(start)
+                .row_end(end)
+                .col_span_full()
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(-self.past()),
         }
-        out.push(Band {
-            bounds: Bounds::new(
-                Point::new(band_start(*right, last) - origin.x, b.origin.y),
-                Size::new(px(HANDLE * 2.0), b.size.height),
-            ),
-            line: Bounds::new(
-                Point::new(line_start(last), px(0.0)),
-                Size::new(px(LINE), b.size.height),
-            ),
-            cursor: Cursor::ColResize,
-            active: matches!(preview, Some(TablePreview::ColWidth { table, col, .. })
-                if table == t.pos && col == c),
-        });
+        .into_element()
     }
-    for (r, (_, bottom)) in t.rows.iter().enumerate() {
-        let last = r + 1 == t.rows.len();
-        out.push(Band {
-            bounds: Bounds::new(
-                Point::new(b.origin.x, band_start(*bottom, last) - origin.y),
-                Size::new(b.size.width, px(HANDLE * 2.0)),
-            ),
-            line: Bounds::new(
-                Point::new(px(0.0), line_start(last)),
-                Size::new(b.size.width, px(LINE)),
-            ),
-            cursor: Cursor::RowResize,
-            active: matches!(preview, Some(TablePreview::RowHeight { table, row, .. })
-                if table == t.pos && row == r),
-        });
+
+    /// Over the content, where table `t` is laid out.
+    fn over(&self, t: &TableLayout, rv: &Rv) -> AnyElement {
+        let b = self.bounds(t);
+        self.view(rv)
+            .left(Length::from(b.origin.x))
+            .top(Length::from(b.origin.y))
+            .w(Length::from(b.size.width))
+            .h(Length::from(b.size.height))
+            .into_element()
     }
-    out
+
+    /// Its box in the content box.
+    fn bounds(&self, t: &TableLayout) -> Bounds<Points> {
+        let across = px(HANDLE * 2.0);
+        let b = t.bounds;
+        match self.axis {
+            Axis::Horizontal => Bounds::new(
+                Point::new(t.cols[self.line].1 + self.past() - across, b.origin.y),
+                Size::new(across, b.size.height),
+            ),
+            Axis::Vertical => Bounds::new(
+                Point::new(b.origin.x, t.rows[self.line].1 + self.past() - across),
+                Size::new(b.size.width, across),
+            ),
+        }
+    }
 }
 
 /// The grip bands of a column (on the table's top border, centered over
@@ -896,7 +948,10 @@ fn row_grip(t: &TableLayout, row: usize) -> Bounds<Points> {
     let center = (top + bottom) * 0.5;
     Bounds::new(
         Point::new(
-            t.viewport_x.map_or(t.bounds.origin.x, |(left, _)| left) - px(GRIP.1 / 2.0),
+            // On the table's left edge, or on its view's when that is scrolled out.
+            t.viewport_x
+                .map_or(t.bounds.left(), |(left, _)| left.max(t.bounds.left()))
+                - px(GRIP.1 / 2.0),
             center - px(GRIP.0 / 2.0),
         ),
         Size::new(px(GRIP.1), px(GRIP.0)),
@@ -1129,20 +1184,13 @@ impl Rv {
     /// moves, for as long as the scope it is watched in lasts.
     pub(crate) fn watch_table(&self, id: u64) -> ReadSignal<u64> {
         let rev = signal(0_u64);
-        self.table_revs
-            .borrow_mut()
-            .entry(id)
-            .or_default()
-            .push(rev);
+        self.table_revs.borrow_mut().insert(id, rev);
         let revs = self.table_revs.clone();
         cleanup(move || {
             let mut revs = revs.borrow_mut();
-            // The other scopes watching it keep theirs.
-            if let Some(watched) = revs.get_mut(&id) {
-                watched.retain(|r| *r != rev);
-                if watched.is_empty() {
-                    revs.remove(&id);
-                }
+            // A scope watching it again since keeps its own.
+            if revs.get(&id) == Some(&rev) {
+                revs.remove(&id);
             }
         });
         rev.read_only()
@@ -1174,9 +1222,7 @@ impl Rv {
                 .chain(parent)
                 .chain(inner)
                 .chain(document)
-                .filter_map(|table| revs.get(&table))
-                .flatten()
-                .copied()
+                .filter_map(|table| revs.get(&table).copied())
                 .collect()
         };
         for rev in moved {
@@ -1212,39 +1258,40 @@ impl Rv {
             if !t.resizable || !is_desktop() {
                 continue;
             }
-            // The bands `resize_handles` draws, across the table.
-            let b = t.bounds;
-            let on_band = |edge: Points, last: bool, v: Points| {
-                let start = band_start(edge, last);
-                v >= start && v <= start + px(HANDLE * 2.0)
+            // One scrolled out of the table's view is not there to press.
+            if t.viewport_x
+                .is_some_and(|(left, right)| at.x < left || at.x >= right)
+            {
+                continue;
+            }
+            let Some(band) = t
+                .bands(None)
+                .into_iter()
+                .find(|b| contains(&b.bounds(t), at))
+            else {
+                continue;
             };
-            let in_height = at.y >= b.top() && at.y < b.bottom();
-            let in_width = at.x >= b.left() && at.x < b.right();
-            for (c, (left, right)) in t.cols.iter().enumerate() {
-                let last = c + 1 == t.cols.len();
-                if last && !t.last_column_resizable {
-                    continue;
-                }
-                if in_height && on_band(*right, last, at.x) {
-                    return Some(TableDrag::ColWidth {
+            return Some(match band.axis {
+                Axis::Horizontal => {
+                    let (left, right) = t.cols[band.line];
+                    TableDrag::ColWidth {
                         table: t.pos,
-                        col: c,
-                        start: *right - *left,
+                        col: band.line,
+                        start: right - left,
                         from: at.x,
                         min: t.min_width,
-                    });
+                    }
                 }
-            }
-            for (r, (top, bottom)) in t.rows.iter().enumerate() {
-                if in_width && on_band(*bottom, r + 1 == t.rows.len(), at.y) {
-                    return Some(TableDrag::RowHeight {
+                Axis::Vertical => {
+                    let (top, bottom) = t.rows[band.line];
+                    TableDrag::RowHeight {
                         table: t.pos,
-                        row: r,
-                        start: *bottom - *top,
+                        row: band.line,
+                        start: bottom - top,
                         from: at.y,
-                    });
+                    }
                 }
-            }
+            });
         }
         None
     }
@@ -1635,14 +1682,7 @@ fn layout_of(
         return None;
     };
     let bounds = Bounds::new(origin, frame.size);
-    let fallback_map;
-    let map = match data {
-        Some(d) => &*d.map,
-        None => {
-            fallback_map = st.table_map(table_node);
-            &*fallback_map
-        }
-    };
+    let map = data.map_or_else(|| st.table_map(table_node), |d| d.map.clone());
     let start = table_pos + 1;
     let mut lefts = vec![None; map.width];
     let mut rights = vec![None; map.width];
@@ -1672,7 +1712,7 @@ fn layout_of(
     let right = rights
         .iter()
         .flatten()
-        .fold(bounds.origin.x + bounds.size.width, |a, &r| a.max(r));
+        .fold(bounds.right(), |a, &r| a.max(r));
     let bounds = Bounds::new(
         bounds.origin,
         Size::new(right - bounds.origin.x, bounds.size.height),
@@ -1693,13 +1733,13 @@ fn layout_of(
     Some(TableLayout {
         pos: table_pos,
         bounds,
-        viewport_x: geo.table_scroll.get(&table_id).map(|(offset, width)| {
-            let left = origin.x + *offset;
-            (left, left + *width)
-        }),
+        viewport_x: geo
+            .table_viewport(table_id)
+            .map(|view| (view.left(), view.right())),
         cols,
         rows,
         min_width,
+        map,
         resizable,
         last_column_resizable,
     })

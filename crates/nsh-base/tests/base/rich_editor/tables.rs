@@ -131,12 +131,18 @@ fn sized_row(widths: &[Option<u32>]) -> Value {
 }
 
 /// The harness showing `table` in an editor whose tables are `fullWidth`,
-/// once its last cell is laid out, and its session.
+/// once its columns have their handles, and its session.
 fn full_width_app(table: Value) -> (Headless, EditorSession) {
+    table_app(table, true, false)
+}
+
+/// The same, its tables `full_width` or not, in an app read from the right
+/// when `rtl`.
+fn table_app(table: Value, full_width: bool, rtl: bool) -> (Headless, EditorSession) {
     let last = table["content"][0]["content"].as_array().unwrap().len();
     let session = session_with_kit(
         json!([table]),
-        kit::table_kit().configure(json!({"table": {"fullWidth": true}})),
+        kit::table_kit().configure(json!({"table": {"fullWidth": full_width}})),
     );
     let held = session.clone();
     let mut config = EngineConfig {
@@ -150,8 +156,8 @@ fn full_width_app(table: Value) -> (Headless, EditorSession) {
     // A desktop, where columns have resize handles.
     config.environment.os = Os::Linux;
     config.environment.idiom = Idiom::Desktop;
+    config.environment.rtl = rtl;
     let mut app = Headless::start(config).unwrap();
-    app.wait_for(&format!("text:s{last}")).unwrap();
     app.wait_until("the handles", Duration::from_secs(5), |s| {
         column_bands(s).len() == last
     })
@@ -490,6 +496,199 @@ fn the_last_columns_and_rows_handles_are_inside_the_table() {
         held.state().doc().to_json()["content"][0]["content"][0]["attrs"]["height"].is_number()
     })
     .unwrap();
+}
+
+/// Where the columns' handles are, left to right, and how wide what the
+/// table scrolls is.
+fn bands_and_content(screen: &Screen) -> (Vec<f32>, f32) {
+    let bands = column_bands(screen);
+    let nodes = screen.layout_nodes();
+    let mut scrolls = nodes.iter().filter_map(|n| n.scroll.as_ref());
+    let table = scrolls.find(|s| s.horizontal).expect("the table scrolls");
+    (
+        bands.iter().map(|(_, b)| b.origin.x.0).collect(),
+        table.content_size.expect("laid out").width.0,
+    )
+}
+
+/// Right to left the columns run from the right, and the first one's
+/// border is the table's own. The handles are on the borders (at 800, the
+/// editor's edge, and 720), stay there, and add nothing to what the table
+/// scrolls.
+#[test]
+fn right_to_left_a_tables_handles_are_on_its_borders_and_stay_there() {
+    for (full_width, content) in [(false, 171.0), (true, 600.0)] {
+        let row = sized_row(&[Some(80), Some(90)]);
+        let (mut app, _) = table_app(row, full_width, true);
+        for _ in 0..3 {
+            app.wait(Duration::from_millis(100)).unwrap();
+            let at = bands_and_content(app.screen());
+            assert_eq!(
+                at,
+                (vec![717.0, 794.0], content),
+                "full width: {full_width}"
+            );
+        }
+        // The row's grip is on the table's left border, not the editor's.
+        app.hover("text:s1").unwrap();
+        app.wait_until("the row's grip", Duration::from_secs(5), |s| {
+            grip(s, false).is_some()
+        })
+        .unwrap();
+        let (_, at) = grip(app.screen(), false).unwrap();
+        assert_eq!(at.center().x.0, 800.0 - content, "full width: {full_width}");
+    }
+}
+
+/// A table wider than the editor resizes from its handles at its start, on
+/// the right, and scrolled to its other end.
+#[test]
+fn right_to_left_a_scrolled_table_resizes_from_its_handles() {
+    let row = sized_row(&[Some(300), Some(310), Some(320)]);
+    let (mut app, held) = table_app(row, false, true);
+    app.wait(Duration::from_millis(100)).unwrap();
+    let at = bands_and_content(app.screen());
+    assert_eq!(at, (vec![187.0, 497.0, 794.0], 931.0));
+    let width = |col: usize| {
+        held.state().doc().to_json()["content"][0]["content"][0]["content"][col]["attrs"]
+            ["colwidth"][0]
+            .as_f64()
+    };
+    drag_band(&mut app, 1, 20.0);
+    app.wait_until("the second column widens", Duration::from_secs(5), |_| {
+        width(1) == Some(330.0)
+    })
+    .unwrap();
+    app.scroll("id:rich-editor-table-scroll", px(-10_000.0))
+        .unwrap();
+    // Past the double-click window, so the press is a single one.
+    app.wait(Duration::from_millis(600)).unwrap();
+    drag_band(&mut app, 0, 20.0);
+    app.wait_until("the third column widens", Duration::from_secs(5), |_| {
+        width(2) == Some(340.0)
+    })
+    .unwrap();
+}
+
+/// An editor right to left in an app that isn't.
+#[component]
+fn RightToLeftBox(props: HarnessProps) -> impl IntoElement {
+    view()
+        .direction(LayoutDirection::Rtl)
+        .w(px(600.0))
+        .h(px(600.0))
+        .child(
+            rich_editor()
+                .editor(props.session.clone().expect("a session"))
+                .size_full(),
+        )
+}
+
+/// The direction is that of the table, not of the app.
+#[test]
+fn a_right_to_left_editors_handles_are_on_its_tables_borders() {
+    let session = session_with_content(json!([sized_row(&[Some(80), Some(90)])]));
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<RightToLeftBox>(
+            move || HarnessProps {
+                session: Some(session.clone()),
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_until("the handles", Duration::from_secs(5), |s| {
+        column_bands(s).len() == 2
+    })
+    .unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    let at = bands_and_content(app.screen());
+    assert_eq!(at, (vec![517.0, 594.0], 171.0));
+}
+
+/// An editor with room beside its text, which a table's view leaves blank.
+#[component]
+fn PaddedTable(props: HarnessProps) -> impl IntoElement {
+    let mut classes = nsh_base::rich_editor::view::RichEditorClasses::default();
+    classes.content = Some("px-10".into());
+    view().test_id("editor").w(px(600.0)).h(px(600.0)).child(
+        rich_editor()
+            .editor(props.session.clone().expect("a session"))
+            .classes(classes)
+            .size_full(),
+    )
+}
+
+/// A press beside a table, where a border scrolled out of its view would
+/// be, is a press on the text there: it starts no resize.
+#[test]
+fn a_border_scrolled_out_of_the_tables_view_takes_no_press() {
+    let session = session_with_content(json!([sized_row(&[Some(300), Some(300), Some(300)])]));
+    let held = session.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<PaddedTable>(move || {
+            HarnessProps {
+                session: Some(session.clone()),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_until("the handles", Duration::from_secs(5), |s| {
+        column_bands(s).len() == 3
+    })
+    .unwrap();
+    app.scroll("id:rich-editor-table-scroll", px(320.0))
+        .unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    let (_, border) = column_bands(app.screen()).swap_remove(0);
+    let at = border.center();
+    assert!(
+        at.x < table_frame(app.screen()).left(),
+        "the first border is in the padding: {at:?}"
+    );
+
+    let before = held.state().selection().head();
+    let text = app.screen().layout("text:s2").unwrap().unwrap().bounds;
+    app.press_at("text:s2", at - text.origin).unwrap();
+    app.wait_until(
+        "the caret goes to the text there",
+        Duration::from_secs(5),
+        |_| held.state().selection().head() != before,
+    )
+    .unwrap();
+}
+
+/// No cell ends at a border inside merged cells: there is none to show.
+#[test]
+fn a_border_inside_merged_cells_has_no_handle() {
+    let wide = |text: &str| {
+        let mut cell = cell(text);
+        cell["attrs"] = json!({"colspan": 2, "colwidth": [100, 100]});
+        cell
+    };
+    let row = |cells: Vec<Value>| json!({"type": "tableRow", "content": cells});
+    let (app, _) = table_app(
+        json!({"type": "table", "content": [
+            row(vec![wide("s1"), cell("s2")]),
+            row(vec![wide("t1"), cell("t2")]),
+        ]}),
+        true,
+        false,
+    );
+    let (bands, frame) = (column_bands(app.screen()), table_frame(app.screen()));
+    let borders: Vec<f32> = bands
+        .iter()
+        .map(|(_, b)| b.right().0 - frame.left().0)
+        .collect();
+    // The table's left border is a point wide; a band reaches 3 past its
+    // own border, the last one not.
+    assert_eq!(borders, [204.0, 600.0]);
+    assert_eq!(row_bands(app.screen()).len(), 2);
 }
 
 #[test]

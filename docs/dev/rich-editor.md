@@ -514,12 +514,15 @@ can be edited, a table has resize handles on desktops (`handles`): a 6-point ban
 each row's bottom border (`resizable`; the last column's when `lastColumnResizable`), the column- or row-resize
 cursor, its line (`tableResizeHandle`, the theme's `primary`) on hover and while dragged; a drag previews the new size
 in the grid's tracks and commits `setColumnWidth` / `setRowHeight` once on release (at least `cellMinWidth`, rows 16
-points). The bands are in the table's horizontal scroll view, beside its grid: a wheel goes to the scroll views around
-the view under the pointer, so over the content, outside that one, a band would keep a swipe from the table. The scroll
-view clips, so the last column's and row's bands are inside the table rather than half past its edge. In it they stay
-at their place while the table scrolls or moves, and are made again only when one of them changes. A table that a
-node view draws has no such scroll view, and its bands are over the content (`controls`). Also there, the current cell
-gets a column grip on the table's top border and a row grip on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`). The hovered cell takes precedence
+points). The bands are in the table's grid: a wheel goes to the scroll views around the view under the pointer, so
+outside the table's own one a band would keep a swipe from it. That scroll view clips, so the bands on the table's
+right and bottom borders are inside the table rather than half past its edge. Each is placed by its column's or row's
+grid lines, so nothing is measured: a band placed from where the grid is in the scroll view would be part of what that
+place follows from, and right to left each would move the other without end. They are made again only when the table's
+columns or rows change, and none is made while there are none to show (read only, not `resizable`, a phone). A border
+inside merged cells, which no cell ends at, has none. A table that a node view draws has no grid of ours, and its bands
+are over the content (`table_controls`). Also there, the current cell gets a column grip on the table's top border and
+a row grip on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`). The hovered cell takes precedence
 over the selection. In a scrolling table the viewport clips the column grip and its left edge anchors the row grip. A press selects the column or row (a cell selection). A drag on desktops shows the drop line
 (`tableDropIndicator`, `primary`) and moves the column or row with `moveTableColumn` / `moveTableRow` on release.
 A grip let go before the pointer moved `DRAG_SLOP` (4 points, in any direction) is a press, reported after its
@@ -531,10 +534,10 @@ On touch screens a tap on a grip reports at once (a finger never drags a grip). 
 row or column ends up selected either way: NSH selects it at the press, so a drag shows what it carries.
 Table gestures come before the content box's selecting (`Rv::table_target` at the press).
 
-Each table's handles and its grips are regions of their own (`handles`, `table_controls`), placed from that table's layout alone
+Each table's grips are a region of their own (`table_controls`), placed from that table's layout alone
 (`Rv::table_layout`). Every block reports its frame in an event of its own, so a region over all the tables, run again
 on `layout_rev`, laid every table out again for each block: the first commit of a long document with tables grew with
-its square. A table's regions follow its own revision (`Rv::watch_table`), which `Rv::table_moved` moves when the
+its square. A table's region follows its own revision (`Rv::watch_table`), which `Rv::table_moved` moves when the
 table's frame, a cell's frame, or the frame or inset of a box around it changes (`Tree::tables` lists the
 document's tables in order, and `Tree::table_holders` those in each other box), and the selection's table
 (a memo of its block) wakes only the two tables a change of it concerns. The drop line is a region of its own too
