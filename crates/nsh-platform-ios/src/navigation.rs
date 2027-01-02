@@ -23,7 +23,7 @@ use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 use nsh_core::{
     Color, EdgeInsets, EventKind, EventPayload, HeaderItem, HeaderItemContent, HeaderSystemItem,
     ModalAnimation, ModalConfig, ModalPresentation, NavShader, NodeId, PayloadValue, Points,
-    ScreenAnimation, ScreenConfig, SheetBackground, SheetDetent, Size,
+    ScreenAnimation, ScreenConfig, SheetDetent, Size,
     desktop::{MenuAction, MenuItem},
     element::header::{KeptContent, MenuLifetime, same_buttons},
 };
@@ -1089,14 +1089,13 @@ struct MadeDetent {
     resolved: SheetDetent,
 }
 
-/// The color of a sheet's own view: nothing where the app leaves the
-/// background to a system that draws glass there. Elsewhere UIKit draws
-/// nothing behind that view and what is behind the sheet would show, so it
-/// keeps the system's background (before iOS 26, and the sheets of the Mac
-/// idiom).
-fn sheet_color(background: SheetBackground, mtm: MainThreadMarker) -> Retained<UIColor> {
-    let glass = background == SheetBackground::Glass
-        && crate::visual::has_glass_design()
+/// The color of a sheet's own view: nothing where UIKit draws the sheet in
+/// glass, which a color would cover at half height (at full height UIKit
+/// makes it opaque itself). Elsewhere UIKit draws nothing behind that view
+/// and what is behind the sheet would show, so it has the system's
+/// background (before iOS 26, and the sheets of the Mac idiom).
+fn sheet_color(mtm: MainThreadMarker) -> Retained<UIColor> {
+    let glass = crate::visual::has_glass_design()
         && objc2_ui_kit::UIDevice::currentDevice(mtm).userInterfaceIdiom()
             != objc2_ui_kit::UIUserInterfaceIdiom::Mac;
     match glass {
@@ -4174,7 +4173,7 @@ impl ModalHost {
         controller.ivars().return_focus.set(voice_over_focus());
         if let Some(view) = controller.view() {
             let color = match sheet {
-                true => sheet_color(c.sheet_background, from.mtm()),
+                true => sheet_color(from.mtm()),
                 false => UIColor::clearColor(),
             };
             view.setBackgroundColor(Some(&color));
@@ -4221,12 +4220,6 @@ impl ModalHost {
         self.controller.set_flags(&config);
         if self.presented && !self.controller.ivars().closed.get() {
             self.controller.apply_sheet(&config, Some(&self.config));
-            if config.sheet_background != self.config.sheet_background
-                && self.controller.ivars().is_sheet.get()
-                && let Some(view) = self.controller.view()
-            {
-                view.setBackgroundColor(Some(&sheet_color(config.sheet_background, view.mtm())));
-            }
         }
         // UIKit reads it again as the modal goes.
         if config.animation != self.config.animation {

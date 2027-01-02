@@ -121,7 +121,6 @@ and the explicit import takes its place. For the system's alert or action sheet,
 | `defaultDetent` | `.default_detent(..)` | `SheetDetent` | the smallest | The detent it opens at without `detent`. |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | The system's grabber at the top of the sheet. |
 | `largestUndimmedDetent` | `.largest_undimmed_detent(..)` | `SheetDetent` | none | Up to this detent, what is behind the sheet stays undimmed and takes touches. |
-| `sheetBackground` | `.sheet_background(SheetBackground::Glass)` | `"default" \| "glass"` | `"default"` | iOS sheets: what is behind the content, the system's background color or its Liquid Glass alone (iOS 26 and later). See [A glass sheet](#a-glass-sheet). |
 | `statusBar` | `.status_bar(..)` | `{ foreground?, hidden?, animated? }` | none | iOS and Android: the status bar while the dialog is open, over the pages' ([Status bar](../modules/nsh-base.md#status-bar)). |
 | `accessibilityLabel` | `.label(..)` | `string` | none | What screen readers call the dialog as the focus enters it: its title. |
 | `accessibilityDescription` | `.accessibility_description(..)` | `string` | none | What screen readers read after its name: its message. |
@@ -286,38 +285,9 @@ does not follow stays where the user left it.
 The content is laid out at the height the sheet rests at. Elsewhere the detents are ignored and the dialog keeps its
 form there; for a bottom sheet that rests at detents on every platform, use [`Sheet`](./sheet.md).
 
-## A glass sheet
-
-`sheetBackground="glass"` leaves what is behind the content of an iOS sheet to the system, which draws Liquid Glass
-there on iOS 26 and later. At half height the sheet floats over the page with the page showing through; pulled up to
-its full height it turns opaque. Leave the dialog and the views filling it without a background, so that the glass shows:
-
-```tsx tabs
-<Dialog
-  open={open()}
-  presentation="pageSheet"
-  detents={["medium", "large"]}
-  grabber
-  sheetBackground="glass"
-  onOpenChange={(e) => open.set(e.open)}
->
-  <Text class="p-8 text-black dark:text-white">Now playing</Text>
-</Dialog>
-```
-
-```rust tabs
-dialog()
-    .presentation(ModalPresentation::PageSheet)
-    .detents(vec![SheetDetent::Medium, SheetDetent::Large])
-    .grabber(true)
-    .sheet_background(SheetBackground::Glass)
-    .on_cancel(move || open.set(false))
-    .child(text("Now playing").p_8().text_color(move || if dark() { white() } else { black() }))
-```
-
-Before iOS 26, and in an app that keeps the earlier design with `UIDesignRequiresCompatibility`, the sheet has the
-system's background color, as with `"default"`. The pages of a [`NavStack`](./nav-stack.md) draw a background of their
-own, which covers the glass.
+On iOS 26 and later the system draws the sheet in Liquid Glass: at half height the page shows through it, and at full
+height it is opaque. For a solid sheet, give the dialog or a view that fills it a background (`class="flex-1 bg-white"`).
+The pages of a `NavStack` have a background of their own, which covers the glass.
 
 ## A dialog with a backdrop
 
@@ -449,14 +419,15 @@ None.
 ## Platform notes
 
 - iOS and Mac Catalyst: `presentation` picks the form. `fullScreen` presents over the full screen with a clear
-  background; `pageSheet` and `formSheet` are system sheets with the system background, which follow the finger when
-  swiped down (`closeOnSwipe`). A sheet rests at its `detents`, with the system's grabber when `grabber` is set;
-  custom heights need iOS 16, and iOS 15 takes the nearer of medium and large.
+  background; `pageSheet` and `formSheet` are system sheets with the system background (Liquid Glass on iOS 26 and
+  later, unless the app's `Info.plist` sets `UIDesignRequiresCompatibility`; a solid color before, and in Catalyst's Mac
+  idiom), which follow the finger when swiped down (`closeOnSwipe`). A sheet rests at its `detents`, with the system's
+  grabber when `grabber` is set; custom heights need iOS 16, and iOS 15 takes the nearer of medium and large.
 - Android: the dialog fills the window and shows the app's popup and backdrop. The back button goes to the topmost
   dialog first, before stacks and `BackHandler` listeners. A menu or popover open in the dialog closes before it.
 - Desktops (macOS, Windows, Linux, GPUI) and the web: the dialog is a transparent layer over the whole window that
   shows the app's popup and backdrop. Escape is a close attempt.
-- `detents`, `detent`, `defaultDetent`, `grabber`, `largestUndimmedDetent`, `sheetBackground` and `onDetentChange` are iOS's: Android,
+- `detents`, `detent`, `defaultDetent`, `grabber`, `largestUndimmedDetent` and `onDetentChange` are iOS's: Android,
   the desktops and the web have no system sheet, so they are ignored there (use [`Sheet`](./sheet.md)).
 - `supportedOrientations` is iOS's; `statusBarTranslucent` is Android's. An Android dialog's content starts below the
   status bar unless `statusBarTranslucent` is set.

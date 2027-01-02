@@ -19,8 +19,8 @@ use crate::{
     AudioSession, AutoCapitalize, AutoFill, Color, EventKind, HeaderSlot, HeaderTitleAlign, Hsla,
     JsonValue, KeyboardAppearance, KeyboardType, ModalAnimation, ModalPresentation, ModalProp,
     NativeProp, OverlayProp, PasteBehavior, PasteEvent, Points, Prop, ResizeMode, ReturnKeyType,
-    Rgba, ScreenAnimation, ScreenProp, ScrollProp, SheetBackground, SheetDetent, Size,
-    StatusBarSetting, SubmitBehavior, Tag, WebSource,
+    Rgba, ScreenAnimation, ScreenProp, ScrollProp, SheetDetent, Size, StatusBarSetting,
+    SubmitBehavior, Tag, WebSource,
     canvas::{
         CanvasFont, CanvasGradient, CanvasImage, CanvasOp, CanvasTextAlign, CanvasTextBaseline,
         Composite, Drawing, FillRule, LineCap, LineJoin, Num, Paint, Path, PathOp, ViewPaint,
@@ -76,7 +76,6 @@ crate::static_reactive!(KeyboardAppearance: KeyboardAppearance);
 crate::static_reactive!(KeyboardType: KeyboardType);
 crate::static_reactive!(ModalAnimation: ModalAnimation);
 crate::static_reactive!(ModalPresentation: ModalPresentation);
-crate::static_reactive!(SheetBackground: SheetBackground);
 crate::static_reactive!(ResizeMode: ResizeMode);
 crate::static_reactive!(ReturnKeyType: ReturnKeyType);
 crate::static_reactive!(SubmitBehavior: SubmitBehavior);
@@ -1801,17 +1800,6 @@ impl Dialog {
     pub fn largest_undimmed_detent(self, detent: impl IntoReactive<Option<SheetDetent>>) -> Self {
         self.bind_prop(detent, |v: Option<SheetDetent>| {
             Prop::Modal(ModalProp::LargestUndimmedDetent(v))
-        })
-    }
-
-    /// What an iOS sheet draws behind its content (default
-    /// [`SheetBackground::Default`]): with [`SheetBackground::Glass`] the
-    /// system's Liquid Glass, on iOS 26 and later, where the dialog and its
-    /// content have no background of their own. Ignored on other platforms
-    /// and presentations.
-    pub fn sheet_background(self, background: impl IntoReactive<SheetBackground>) -> Self {
-        self.bind_prop(background, |v: SheetBackground| {
-            Prop::Modal(ModalProp::SheetBackground(v))
         })
     }
 

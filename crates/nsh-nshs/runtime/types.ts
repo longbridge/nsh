@@ -977,9 +977,6 @@ export type ShaderUniform = number | ColorValue | AnimatedNode | readonly Shader
 /** How a shared element's content follows its bounds while they move (`sharedResize`, `View::shared_resize`). */
 export type SharedResize = "layout" | "clip" | "scale";
 
-/** What an iOS sheet draws behind its content: `"default"` (the system's background color) or `"glass"` (the system's own material alone: Liquid Glass on iOS 26 and later). */
-export type SheetBackground = "default" | "glass";
-
 /** A height a bottom sheet rests at: `"medium"` (about half the screen), `"large"` (the screen below the status bar), `{ height }` in points or `{ fraction }` (0 to 1) of the large one. */
 export type SheetDetent = "medium" | "large" | { height: number } | { fraction: number };
 
@@ -1544,8 +1541,6 @@ export interface DialogHostProps {
   grabber?: boolean;
   /** Up to this detent of `detents`, what is behind the sheet is not dimmed and takes touches (default: dimmed at every detent). */
   largestUndimmedDetent?: SheetDetent;
-  /** What an iOS sheet draws behind the content (default `"default"`, the system's background color). `"glass"` leaves it to the system: Liquid Glass on iOS 26 and later, opaque at full height; the background color before. It shows where the dialog and its content have no background of their own. Ignored on other platforms and presentations. */
-  sheetBackground?: SheetBackground;
   /** The user moved an iOS sheet to another of its `detents` (dragging it, its grabber, a scroll at its edge, a screen reader): set `detent` to it to keep the app's value in step. */
   onDetentChange?: (e: { detent: SheetDetent }) => void;
 }
