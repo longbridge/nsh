@@ -359,22 +359,15 @@
   DirectWrite, the web's `wrap::glue`). After `collect_text`, `AttributedText::join_padding` checks each outer
   edge separately. It skips spaces, nonwrapping text and edges held by a neighboring spacer's inner joiner.
   Two padded spans right beside each other (tags, keys) stay apart: a line may break between them, as they are boxes of
-  their own. For nested or empty spans, find each group of consecutive spacers once and look at the characters
-  on either side. At the start or end of the paragraph there is no word to split. Punctuation on the outside
-  can already hold the attachment, including quotation marks on either side. `HOLDS`, a table by UAX #14 class,
-  answers whether the two characters stay together without the padding; a test derives it from `unicode_linebreak`.
-  Where the characters before them count as well (combining marks, spaces, regional indicators, a hyphen after a
-  Hebrew letter), compare breaks with and without the padding from that edge's safe split through the next character.
-  Leave two characters of line break class SA to the platform's dictionary (Thai, Lao, Khmer, Burmese).
-  Where padding adds a break (between a padded `Vec` and the `s` after it), the attachment itself stands on U+2060
-  in place of U+FFFC: `n[U+2060][U+2060]Vec[U+2060][U+2060]s`. Both take one UTF-16 unit and three bytes, so no
-  offset moves and the engine shapes no more characters than without it. Find an attachment by its offset
-  (`AttributedText::attachments`), not only by U+FFFC. U+2060 is transparent to cursive joining, so letters would
-  join across the padding, and takes the bidi level of what precedes it, so the padding could stand on the wrong side
-  of a number or a word. `joiner_hides` therefore keeps U+FFFC between cursive letters, and where the
-  nearest letter on either side may run right to left (or is over 32 characters away). `runs_one_way` settles this
-  once for most paragraphs: it scans the UTF-8 bytes for anything that could run right to left, unless the text is
-  long for the few spans it pads.
+  their own. An edge is inside a word (`inside_word`) where a Latin, Greek or Cyrillic letter stands before it and such
+  a letter, a digit, or a hyphen and a letter after it. There the attachment itself stands on U+2060 in place of
+  U+FFFC: `n[U+2060][U+2060]Vec[U+2060][U+2060]s`. Both take one UTF-16 unit and three bytes, so no offset moves and
+  the engine shapes no more characters than without it. Find an attachment by its offset
+  (`AttributedText::attachments`), not only by U+FFFC. Every other edge keeps U+FFFC, and a line breaks there as
+  UAX #14 breaks beside an object: not next to a bracket, comma or quotation mark, but otherwise it may, also in `1990`
+  padded before `s`. Between ideographs that is right. Cursive letters would join across a U+2060, and it takes the bidi level of
+  what precedes it, so in right-to-left text the padding could stand on the wrong side of a number or a word; after one
+  of the letters above it runs left to right in any paragraph. Thai and its like need the platform's dictionary.
   CoreText deletes the glyph of a U+2060 even under a run delegate, so the letters would not move over for the padding:
   the Apple engines lay out U+00A0 in its place (`core_text::laid_out_characters`), one unit as well and just as glued.
   Android writes U+FFFC over every `ReplacementSpan` before it looks for breaks (`MeasuredParagraph`), so the text is

@@ -753,9 +753,9 @@ pub const ATTACHMENT_CHAR: char = '\u{FFFC}';
 /// The character the core glues a span's horizontal padding to its text
 /// with (UAX #14 WJ, U+2060 WORD JOINER): after the empty attachment
 /// ([`TextAttachment::height`] 0) that pads its start, before the one
-/// that pads its end. An attachment whose outer edge would split a word
-/// stands on it too, in place of [`ATTACHMENT_CHAR`]
-/// (`AttributedText::join_padding`). Every engine's line breaker keeps the
+/// that pads its end. An attachment whose outer edge is inside a word
+/// of Latin, Greek or Cyrillic letters stands on it too, in place of
+/// [`ATTACHMENT_CHAR`] (`AttributedText::join_padding`). Every engine's line breaker keeps the
 /// characters on both sides of it together, so a line never breaks between
 /// a padded span's text and its padding, and breaks before the padding at
 /// its start and after the padding at its end as it would around the span's
@@ -848,382 +848,41 @@ impl AttachmentCopyText {
 
 const PADDING_PAIR: usize = ATTACHMENT_CHAR.len_utf8() + PADDING_GLUE.len_utf8();
 
-/// For each UAX #14 class, the classes that never start a line right after it
-/// (a bit each, both by `BreakClass as u8`), so padding between the two adds a
-/// break. A few classes need the characters before them too, see
-/// [`padding_break`]. `padding_break_tables_match_the_algorithm` prints it anew.
-#[rustfmt::skip]
-const HOLDS: [u64; 43] = [
-    0x000_0000_0000, 0x000_0000_0004, 0x000_0000_0000, 0x608_7fff_57df, 0x000_0000_0000,
-    0x000_0000_0000, 0x7ff_ffff_ffdf, 0x000_0000_0297, 0x7ff_ffff_ffdf, 0x000_0887_02d7,
-    0x7ff_ffff_ffdf, 0x000_48df_5fdf, 0x000_48df_56df, 0x7ff_ffff_7fdf, 0x000_49df_56df,
-    0x000_08c7_07df, 0x000_4edf_57df, 0x608_7fdf_57df, 0x000_48df_57df, 0x000_48df_57df,
-    0x000_48df_57df, 0x7ff_ffff_ffdf, 0x7ff_ffff_ffdf, 0x608_79df_57df, 0x608_7fff_57df,
-    0x608_79ff_57df, 0x6ff_f9ff_57df, 0x008_49df_57df, 0x608_7fff_57df, 0x608_7fff_57df,
-    0x000_48df_57df, 0x001_4adf_57df, 0x000_4adf_57df, 0x0c0_4adf_57df, 0x080_4adf_57df,
-    0x608_7fff_57df, 0x000_4adf_57df, 0x066_4adf_57df, 0x0c0_4adf_57df, 0x080_4adf_57df,
-    0x100_48df_57df, 0x608_7fff_57df, 0x608_7fff_57df,
-];
-
-/// The classes that hold an attachment right after them (LB11 to LB19).
-const HOLDS_PADDING_AFTER: u64 = 0x000_0060_0540;
-
-/// The classes an attachment right before them holds.
-const HOLDS_PADDING_BEFORE: u64 = 0x000_08c7_07df;
-
-/// What [`padding_break`] keeps from one edge of a paragraph to the next.
-#[derive(Default)]
-struct PaddingEdges {
-    /// The spacers right beside each other around the last one.
-    run: std::ops::Range<usize>,
-    /// Room for the text without them.
-    plain: String,
-    /// The paragraph's direction, `None` from each line's content.
-    right_to_left: Option<bool>,
-    /// Whether the whole paragraph runs left to right, once looked up.
-    one_way: Option<bool>,
-    /// Nothing but plain neutrals up to here since the last letter.
-    left_to: usize,
-    /// Where the line starts that holds byte `seen`.
-    line: usize,
-    seen: usize,
-}
-
-/// Whether padding from `start` to `end` looks the same on U+2060 as on
-/// U+FFFC. U+2060 is transparent to cursive joining, so letters would join
-/// across the padding. It also takes the bidi level of what precedes it, where
-/// U+FFFC takes that of the letters around it: beside a digit or punctuation
-/// the padding could stand on the wrong side of a word. The levels are the same
-/// between two letters that run left to right, whatever stands between those
-/// and the padding.
-fn joiner_hides(
-    s: &str,
-    pads: &[(usize, u32)],
-    (start, a): (usize, char),
-    (end, b): (usize, char),
-    edges: &mut PaddingEdges,
-) -> bool {
-    let cursive = |c| matches!(c, '\u{1800}'..='\u{18AF}' | '\u{A840}'..='\u{A877}');
-    if cursive(a) && cursive(b) {
+/// Whether the outer edge at `edge` of padding `i` is inside a word of letters
+/// that run left to right, whatever the paragraph's direction.
+fn inside_word(s: &str, pads: &[(usize, u32)], i: usize, edge: usize) -> bool {
+    let letter = |c: char| {
+        c.is_ascii_alphabetic()
+            || matches!(c, '\u{C0}'..='\u{24F}' | '\u{370}'..='\u{3FF}' | '\u{400}'..='\u{481}' | '\u{48A}'..='\u{52F}' | '\u{1E00}'..='\u{1FFF}')
+                && !matches!(c, '\u{D7}' | '\u{F7}')
+    };
+    let (mut start, mut end) = (pads[i].0, pads[i].0 + PADDING_PAIR);
+    let mut before = pads[..i]
+        .iter()
+        .rev()
+        .map(|p| p.0 + PADDING_PAIR)
+        .peekable();
+    let mut after = pads[i + 1..].iter().map(|p| p.0).peekable();
+    // Held by another span's joiner, or between two padded spans.
+    if edge == start && before.peek() == Some(&start) || edge == end && after.peek() == Some(&end) {
         return false;
     }
-    let one_way = || edges.right_to_left != Some(true) && runs_one_way(s, pads.len());
-    *edges.one_way.get_or_insert_with(one_way) || stays_level(s, (start, a), (end, b), edges)
-}
-
-/// [`joiner_hides`] for a text that may run both ways, by the letters nearest
-/// to the padding.
-#[inline(never)]
-fn stays_level(
-    s: &str,
-    (start, a): (usize, char),
-    (end, b): (usize, char),
-    edges: &mut PaddingEdges,
-) -> bool {
-    let hebrew =
-        |c| matches!(c, '\u{5D0}'..='\u{5F2}' | '\u{FB1F}'..='\u{FB28}' | '\u{FB2A}'..='\u{FB4F}');
-    // Or still between the two letters of the edge before this one.
-    if end < edges.left_to || hebrew(a) && hebrew(b) {
-        return true;
+    // Past the padding of nested and empty spans, not past a view, which
+    // stands on U+FFFC as well.
+    while before.next_if_eq(&start).is_some() {
+        start -= PADDING_PAIR;
     }
-    let (before, after) = (&s[..start], &s[end..]);
-    // A row of digits, spaces and marks as long as `first_strong` looks.
-    if let Some(row) = before.as_bytes().last_chunk::<REACH>()
-        && row.iter().fold(true, |all, c| all & (c & 0xE0 == 0x20))
-    {
-        return false;
+    while after.next_if_eq(&end).is_some() {
+        end += PADDING_PAIR;
     }
-    let before = if a.is_ascii_alphabetic() {
-        Strong::Left
-    } else {
-        first_strong(&mut before.chars().rev())
-    };
-    if before == Strong::Other {
-        return false;
-    }
-    let mut rest = after.chars();
-    match first_strong(&mut rest) {
-        Strong::Other => false,
-        Strong::Left if before == Strong::Left => {
-            edges.left_to = s.len() - rest.as_str().len();
-            true
-        }
-        _ => edges.right_to_left.map_or_else(
-            || {
-                if let Some(at) = s[edges.seen..start].rfind('\n') {
-                    edges.line = edges.seen + at + 1;
-                }
-                edges.seen = start;
-                first_strong(&mut s[edges.line..].chars()) != Strong::Other
-            },
-            |right| !right,
-        ),
-    }
-}
-
-/// Whether nothing in `s` runs right to left or changes the direction, so
-/// every character of a left-to-right paragraph has the same level. Goes by
-/// the UTF-8 bytes, 16 at a time on most processors: some characters that do
-/// neither count too, and [`first_strong`] looks at those. So it does at a
-/// text that is long for its `pads`, where that reads less.
-fn runs_one_way(s: &str, pads: usize) -> bool {
-    // Sixteen characters' first bytes, each with the two bytes after it.
-    let turns = |w: &[u8; 18]| {
-        let mut found = false;
-        for i in 0..16 {
-            let (a, b, c) = (w[i], w[i + 1], w[i + 2]);
-            // U+0580 to U+07FF, and U+0800 to U+08FF.
-            found |= (a.wrapping_sub(0xD6) < 10)
-                | ((a == 0xE0) & (b < 0xA4))
-                // U+2000 to U+200F, U+2028 to U+203F and U+2061 to U+207F.
-                | ((a == 0xE2) & (b == 0x80) & (c.wrapping_sub(0x90) >= 0x18))
-                | ((a == 0xE2) & (b == 0x81) & (c > 0xA0))
-                // U+FB00 to U+FEFF, and past U+FFFF all but U+1F000 to U+1FFFF.
-                | ((a == 0xEF) & (b.wrapping_sub(0xAC) < 0x10))
-                | ((a >= 0xF0) & (b != 0x9F));
-        }
-        found
-    };
-    if s.len() > pads * 64 {
-        return false;
-    }
-    let mut rest = s.as_bytes();
-    while let Some(w) = rest.first_chunk() {
-        if turns(w) {
-            return false;
-        }
-        rest = &rest[16..];
-    }
-    let mut end = [0; 18];
-    end[..rest.len()].copy_from_slice(rest);
-    !turns(&end)
-}
-
-/// How many characters [`first_strong`] looks at.
-const REACH: usize = 32;
-
-/// The first character that gives its neighbors a direction.
-#[derive(Clone, Copy, PartialEq)]
-enum Strong {
-    /// It runs left to right, with nothing but plain neutrals before it.
-    Left,
-    /// It may run right to left, or is a bidi control, or is too far away.
-    Other,
-    /// The paragraph's direction decides: it has no such character there, or
-    /// one that runs left to right past what may be a bracket, which takes
-    /// the paragraph's direction (UAX #9 N0).
-    Paragraph,
-}
-
-/// Padding characters in between count for nothing.
-fn first_strong(chars: &mut impl Iterator<Item = char>) -> Strong {
-    const NEUTRAL: u8 = 0;
-    const LETTER: u8 = 1;
-    const BRACKET: u8 = 2;
-    const LINE: u8 = 3;
-    const OTHER: u8 = 4;
-    const ASCII: [u8; 128] = {
-        let mut kinds = [NEUTRAL; 128];
-        let mut c = 0;
-        while c < 128 {
-            kinds[c] = match c as u8 {
-                b'a'..=b'z' | b'A'..=b'Z' => LETTER,
-                b'(' | b')' | b'[' | b']' | b'{' | b'}' => BRACKET,
-                b'\n' => LINE,
-                b'\r' | 0x1C..=0x1F => OTHER,
-                _ => NEUTRAL,
-            };
-            c += 1;
-        }
-        kinds
-    };
-    let mut left = Strong::Left;
-    let mut room = REACH;
-    for c in chars {
-        let kind = if c.is_ascii() {
-            ASCII[c as usize]
-        } else if matches!(c, PADDING_GLUE | ATTACHMENT_CHAR) {
-            continue;
-        } else if matches!(c, '\u{2190}'..='\u{2307}') {
-            NEUTRAL
-        } else if matches!(c, '\u{30A1}'..='\u{30FA}' | '\u{30FC}'..='\u{30FF}' | '\u{4E00}'..='\u{9FFF}')
-        {
-            LETTER
-        } else {
-            match c {
-                '\u{85}' => OTHER,
-                '\u{80}'..='\u{BF}' | '\u{D7}' | '\u{F7}' => NEUTRAL,
-                // Latin, Greek, Cyrillic, Thai, hiragana, rarer Han and Hangul.
-                // Others that run left to right count as neutral: that only
-                // looks further.
-                '\u{C0}'..='\u{2B8}'
-                | '\u{388}'..='\u{3F5}'
-                | '\u{400}'..='\u{481}'
-                | '\u{48A}'..='\u{52F}'
-                | '\u{E01}'..='\u{E30}'
-                | '\u{3041}'..='\u{3096}'
-                | '\u{3400}'..='\u{4DBF}'
-                | '\u{AC00}'..='\u{D7A3}' => LETTER,
-                '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
-                    OTHER
-                }
-                c if crate::core::is_right_to_left(c) => OTHER,
-                // Blocks with brackets: Tibetan, Ogham, punctuation,
-                // mathematics, CJK and full-width forms.
-                '\u{F3A}'..='\u{F3D}'
-                | '\u{169B}'..='\u{169C}'
-                | '\u{2045}'..='\u{2046}'
-                | '\u{207D}'..='\u{208E}'
-                | '\u{2308}'..='\u{232A}'
-                | '\u{2768}'..='\u{2775}'
-                | '\u{27C5}'..='\u{27EF}'
-                | '\u{2983}'..='\u{29FD}'
-                | '\u{2E22}'..='\u{2E5C}'
-                | '\u{3008}'..='\u{301B}'
-                | '\u{FE59}'..='\u{FE5E}'
-                | '\u{FF08}'..='\u{FF63}' => BRACKET,
-                _ => NEUTRAL,
-            }
-        };
-        match kind {
-            NEUTRAL => {}
-            LETTER => return left,
-            BRACKET => left = Strong::Paragraph,
-            LINE => return Strong::Paragraph,
-            _ => return Strong::Other,
-        }
-        room -= 1;
-        if room == 0 {
-            return Strong::Other;
-        }
-    }
-    Strong::Paragraph
-}
-
-/// Whether the outer edge of this padding adds a break. Look back only
-/// to a safe split, skipping the other spacers of nested or adjacent spans.
-fn padding_break(
-    s: &str,
-    pads: &[(usize, u32)],
-    i: usize,
-    edge: usize,
-    edges: &mut PaddingEdges,
-) -> bool {
-    use unicode_linebreak::{
-        BreakClass::{
-            After, CombiningMark, ComplexContext, Contingent, HebrewLetter, Hyphen,
-            RegionalIndicator, Space, WordJoiner, ZeroWidthJoiner,
-        },
-        break_property,
-    };
-    let byte = pads[i].0;
-    let right = byte + PADDING_PAIR;
-    // ASCII letters on both sides, as in most text: no other padding stands
-    // between them, and nothing breaks them apart.
-    let ascii = |at: usize| s.as_bytes().get(at).is_some_and(u8::is_ascii_alphabetic);
-    if ascii(byte.wrapping_sub(1)) && ascii(right) {
-        return true;
-    }
-    let class = |c: char| break_property(c as u32);
-    let last = i > 0 && pads[i - 1].0 + PADDING_PAIR == byte;
-    let next = pads.get(i + 1).is_some_and(|p| p.0 == right);
-    let (mut start, mut end) = (byte, right);
-    if !last && !next {
-        edges.run = i..i + 1;
-    } else {
-        // The inner joiner of a span around or in this one holds the edge, or
-        // it is between two padded spans, where a line may break.
-        if last && edge == byte || next && edge == right {
-            return false;
-        }
-        // The spacers right beside each other around this one.
-        let run = &mut edges.run;
-        if !run.contains(&i) {
-            *run = i..i + 1;
-            while run.start > 0 && pads[run.start - 1].0 + PADDING_PAIR == pads[run.start].0 {
-                run.start -= 1;
-            }
-            while pads
-                .get(run.end)
-                .is_some_and(|p| p.0 == pads[run.end - 1].0 + PADDING_PAIR)
-            {
-                run.end += 1;
-            }
-        }
-        start = pads[run.start].0;
-        end = pads[run.end - 1].0 + PADDING_PAIR;
-    }
-    let before = &s[..start];
-    let (Some(a), Some(b)) = (before.chars().next_back(), s[end..].chars().next()) else {
+    let Some(a) = s[..start].chars().next_back() else {
         return false;
     };
-    let (sides, a, b) = ((a, b), class(a), class(b));
-    // No dictionary here: the platform knows whether a word goes on.
-    if a == ComplexContext && b == ComplexContext {
-        return false;
-    }
-    let has = |classes: u64, class| classes >> class as u8 & 1 != 0;
-    // The character outside the padding already holds the attachment.
-    if (edge == start && has(HOLDS_PADDING_AFTER, a))
-        || (edge == end && has(HOLDS_PADDING_BEFORE, b))
-    {
-        return false;
-    }
-    let by_class = match a {
-        CombiningMark | Space => false,
-        RegionalIndicator => b != RegionalIndicator,
-        // A Hebrew letter before it counts (LB21a), also behind marks.
-        Hyphen | After => before.chars().rev().nth(1).is_none_or(|c| {
-            !matches!(
-                class(c),
-                HebrewLetter | CombiningMark | ZeroWidthJoiner | WordJoiner | Contingent
-            )
-        }),
-        _ => true,
-    };
-    if by_class {
-        return has(HOLDS[a as usize], b)
-            && joiner_hides(s, pads, (start, sides.0), (end, sides.1), edges);
-    }
-    breaks_differ(s, pads, edge, sides.1, edges)
-        && joiner_hides(s, pads, (start, sides.0), (end, sides.1), edges)
-}
-
-/// Whether the text breaks at `edge` with the padding of `edges.run`, and not
-/// before `after`, the character behind it, without any padding. Apart from
-/// [`padding_break`], which few texts leave for this.
-#[inline(never)]
-fn breaks_differ(
-    s: &str,
-    pads: &[(usize, u32)],
-    edge: usize,
-    after: char,
-    edges: &mut PaddingEdges,
-) -> bool {
-    use unicode_linebreak::{linebreaks, split_at_safe};
-    let (_, left) = split_at_safe(&s[..edge]);
-    let next = s[edge..].chars().next().expect("inside the paragraph");
-    let padded = &s[edge - left.len()..edge + next.len_utf8()];
-    if !linebreaks(padded).any(|(at, _)| at == left.len()) {
-        return false;
-    }
-    let plain = &mut edges.plain;
-    plain.clear();
-    for j in (0..=edges.run.start).rev() {
-        let start = if j == 0 {
-            0
-        } else {
-            pads[j - 1].0 + PADDING_PAIR
-        };
-        let (rest, tail) = split_at_safe(&s[start..pads[j].0]);
-        plain.insert_str(0, tail);
-        if j == 0 || !rest.is_empty() || !split_at_safe(plain).0.is_empty() {
-            break;
-        }
-    }
-    let at = plain.len();
-    plain.push(after);
-    !linebreaks(plain).any(|(i, _)| i == at)
+    let mut after = s[end..].chars();
+    letter(a)
+        && after.next().is_some_and(|b| {
+            letter(b) || b.is_ascii_digit() || b == '-' && after.next().is_some_and(letter)
+        })
 }
 
 impl AttributedText {
@@ -1234,14 +893,6 @@ impl AttributedText {
     pub(crate) fn join_padding(&mut self, pads: &[(usize, u32)], spacers: &mut Vec<u32>) {
         spacers.clear();
         spacers.reserve(pads.len() * 2);
-        let mut edges = PaddingEdges {
-            right_to_left: if self.rtl {
-                Some(true)
-            } else {
-                self.writing_direction
-            },
-            ..PaddingEdges::default()
-        };
         for (i, &(byte, unit)) in pads.iter().enumerate() {
             spacers.push(unit);
             spacers.push(unit + 1);
@@ -1252,7 +903,7 @@ impl AttributedText {
                 && self.text.as_bytes()[edge - 1] != b' '
                 && self.text.as_bytes()[edge] != b' '
                 && !self.no_wrap
-                && padding_break(&self.text, pads, i, edge, &mut edges)
+                && inside_word(&self.text, pads, i, edge)
             {
                 let at = if opens {
                     byte
@@ -3918,90 +3569,6 @@ fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// No character that turns the text slips past the scan, wherever it
-    /// stands among the 16 bytes, and ordinary text stays on the fast path.
-    #[test]
-    fn the_one_way_scan_finds_every_character_that_turns_the_text() {
-        for c in (1..=u32::from(char::MAX)).filter_map(char::from_u32) {
-            let turns = crate::core::is_right_to_left(c)
-                || matches!(c, '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-            if turns {
-                for at in [0, 1, 13, 14, 15, 16, 17, 18] {
-                    let text = format!("{}{c}{}", "a".repeat(at), "b".repeat(at % 3));
-                    assert!(!runs_one_way(&text, 2), "{text:?}");
-                }
-            }
-        }
-        for text in [
-            "",
-            "a\u{fffc}\u{2060}→\u{2060}\u{fffc}b “c” — d… ≤ 1,234\n",
-            "слово 類型 カー 한글 ไทย हिन्दी 😀",
-        ] {
-            assert!(runs_one_way(text, 2), "{text:?}");
-        }
-        assert!(!runs_one_way(&"a".repeat(129), 2));
-    }
-
-    /// The tables against `unicode_linebreak` itself, with every two classes
-    /// before the pair.
-    #[test]
-    fn padding_break_tables_match_the_algorithm() {
-        use unicode_linebreak::{BreakClass::*, break_property, linebreaks};
-        let breaks = |s: &str, at: usize| linebreaks(s).any(|(i, _)| i == at);
-        let has = |classes: u64, class: usize| classes >> class & 1 != 0;
-        let mut of = [None; HOLDS.len()];
-        for c in (1..0x1_ffff).filter_map(char::from_u32) {
-            of[break_property(c as u32) as usize].get_or_insert(c);
-        }
-        let all: Vec<char> = of.into_iter().flatten().collect();
-        let mut rows = [0; HOLDS.len()];
-        for &a in &all {
-            for &b in &all {
-                let holds = !breaks(&format!("x{a}{b}"), 1 + a.len_utf8());
-                rows[break_property(a as u32) as usize] |=
-                    u64::from(holds) << break_property(b as u32) as u8;
-            }
-            let class = break_property(a as u32) as usize;
-            let after = format!("x\u{2060}\u{fffc}{a}");
-            assert_eq!(has(HOLDS_PADDING_BEFORE, class), !breaks(&after, 7));
-        }
-        assert!(rows == HOLDS, "{rows:#013x?}");
-        let mut before = vec![String::new()];
-        for &p in &all {
-            before.push(p.to_string());
-            before.extend(all.iter().map(|q| format!("{q}{p}")));
-        }
-        for before in &before {
-            let last = before.chars().next_back().map(|c| break_property(c as u32));
-            for &a in &all {
-                let class = break_property(a as u32);
-                let hebrew = matches!(last, Some(HebrewLetter | CombiningMark | ZeroWidthJoiner));
-                if matches!(class, CombiningMark | Space)
-                    || (matches!(class, Hyphen | After) && hebrew)
-                {
-                    continue;
-                }
-                let mut text = format!("{before}{a}");
-                let at = text.len();
-                text.push(ATTACHMENT_CHAR);
-                assert_eq!(
-                    has(HOLDS_PADDING_AFTER, class as usize),
-                    !breaks(&text, at),
-                    "{text:?}"
-                );
-                for &b in &all {
-                    if class == RegionalIndicator && break_property(b as u32) == class {
-                        continue;
-                    }
-                    text.truncate(at);
-                    text.push(b);
-                    let holds = has(HOLDS[class as usize], break_property(b as u32) as usize);
-                    assert_eq!(holds, !breaks(&text, at), "{text:?}");
-                }
-            }
-        }
-    }
 
     #[test]
     fn a_kept_layout_overwritten_in_a_full_generation_keeps_the_older_ones() {

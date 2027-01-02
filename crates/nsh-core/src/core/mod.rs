@@ -70,7 +70,6 @@ pub(crate) use audio_source::AudioWritten;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use video_source::VideoWritten;
 
-pub(crate) use self::text_measure::is_right_to_left;
 use self::{helpers::*, text_measure::*};
 
 /// The most network image checks [`Core`] remembers for its canvases; past

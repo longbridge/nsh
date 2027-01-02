@@ -2096,7 +2096,6 @@ fn span_padding_does_not_split_the_word_around_it() {
         ("see (", "), please", false),
         ("请使用", "类型来", false),
         ("я", "2", false),
-        ("한", "ゃ", false),
         ("😀 left ", "右", true),
         ("one ", " two", false),
         ("", "s first", false),
@@ -2146,19 +2145,23 @@ fn padding_inside_a_word_stands_on_a_joiner_where_letters_do_not_change() {
         ("a non", "bc", "-like", [true, true]),
         ("see ", "bc", ", and", [false, false]),
         ("请使用", "bc", "类型", [false, false]),
-        ("של", "ום", "ים", [true, true]),
-        // U+2060 would join these letters across the padding, or move it to
-        // the other side of the number or word.
+        ("сло", "во", "м", [true, true]),
+        ("café", "λόγος", "2", [true, true]),
+        ("a", "b", "- c", [true, false]),
+        ("ng", "ườ", "ệt", [true, true]),
+        // A word joiner would join these letters across the padding, or move
+        // it to the other side of the number or word: as without one.
+        ("של", "ום", "ים", [false, false]),
         ("ال", "قطار", "ات", [false, false]),
         ("של", "bc", "ים", [false, false]),
         ("של", "12", "ים", [false, false]),
         ("בשנים ", "1990", "–1995", [false, false]),
         ("קובץ ", "abc", "-ים", [false, false]),
         ("קובץ a", "bc", "d", [true, true]),
-        ("in ", "1990", "-1995", [false, true]),
-        // No letter near, and none that runs right to left anywhere.
-        ("→", "→", "→", [true, true]),
-        ("קובץ →", "→", "→", [false, false]),
+        ("in ", "1990", "-1995", [false, false]),
+        // Only a letter before the padding holds it.
+        ("→", "→", "→", [false, false]),
+        ("한", "bc", "ゃ", [false, false]),
     ] {
         let mut c = core();
         apply(&mut c, hidden_span_ops(false));
@@ -2203,6 +2206,24 @@ fn padding_inside_a_word_stands_on_a_joiner_where_letters_do_not_change() {
             "{plain}: {width}"
         );
     }
+}
+
+/// A view stands on U+FFFC as well, and is no part of the word beside it.
+#[test]
+fn padding_beside_a_view_is_not_inside_a_word() {
+    let mut text = crate::AttributedText::default();
+    let style = ResolvedTextStyle::default();
+    let (mut pads, mut spacers) = (Vec::new(), Vec::new());
+    text.push("ab", style);
+    text.push_attachment(crate::geometry::size_pt(9.0, 9.0), style);
+    for (start, inner) in [(true, "cd"), (false, "ef")] {
+        pads.push((text.text.len(), text.len_utf16()));
+        text.push_padding(4.0, start, style);
+        text.push(inner, style);
+    }
+    text.join_padding(&pads, &mut spacers);
+    assert_eq!(text.text, "ab\u{fffc}\u{fffc}\u{2060}cd\u{2060}\u{2060}ef");
+    assert_eq!(spacers, [3, 4, 7, 8]);
 }
 
 /// Padded spans right beside each other (tags, keys) are boxes of their own:
