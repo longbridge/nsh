@@ -11,7 +11,9 @@ use super::{Error, MAX_DEPTH, nesting::Copies};
 
 mod lots;
 
-use lots::{Powers, has_brief_arcs, has_few_curves, has_middle_numbers, has_small_numbers};
+use lots::{
+    Powers, has_brief_arcs, has_few_curves, has_middle_numbers, has_middle_radii, has_small_numbers,
+};
 
 /// The largest radius of an arc, in points: an ellipse of it takes 300 curves,
 /// one of a common size four. In 28 000 SVGs of icons, flags, logos and diagrams
@@ -819,6 +821,7 @@ fn has_arc_far(data: &[u8]) -> bool {
 with_avx2!(has_arc_most, has_arc_far(data: &[u8]) -> bool);
 with_avx2!(has_small_numbers_most, has_small_numbers::<WIDE>(data: Data<'_>) -> bool);
 with_avx2!(has_middle_numbers_most, has_middle_numbers::<WIDE>(data: Data<'_>) -> bool);
+with_avx2!(has_middle_radii_most, has_middle_radii::<WIDE>(data: Data<'_>) -> bool);
 with_avx2!(has_brief_arcs_most, has_brief_arcs::<WIDE>(data: Data<'_>) -> bool);
 with_avx2!(has_few_curves_most, has_few_curves::<WIDE>(data: Data<'_>) -> bool);
 
@@ -839,7 +842,11 @@ pub(super) fn more_vertices_or(data: &str, may_be_few: bool) -> Option<u32> {
     if !has_arc(bytes) {
         return Some(0);
     }
-    if has_small_numbers_most(bytes) || has_middle_numbers_most(bytes) {
+    // Each stops at the first number that is not for it.
+    if has_small_numbers_most(bytes)
+        || has_middle_numbers_most(bytes)
+        || has_middle_radii_most(bytes)
+    {
         return Some(0);
     }
     // One radius is less than 10,000 times the other, and the ends of an arc are less than
@@ -2274,7 +2281,8 @@ mod tests {
             state ^= state << 17;
             (state >> 20) as usize % count
         };
-        let (mut few, mut many, mut brief, mut small, mut middle) = (0, 0, 0, 0, 0);
+        let (mut few, mut many, mut brief) = (0, 0, 0);
+        let (mut small, mut middle, mut radii) = (0, 0, 0);
         for _ in 0..60_000 {
             // Most have short numbers only, and a few of all kinds.
             let kinds = [14, 17, NUMBERS.len()][any(3)];
@@ -2314,10 +2322,12 @@ mod tests {
             assert!(!(is_small && is_large), "{data}");
             small += usize::from(is_small);
             let is_middle = look_padded!(data, has_middle_numbers);
+            let has_radii = look_padded!(data, has_middle_radii);
             // `any_arc` takes the ends to be up to two times as far apart as half of that is.
-            let is_far = is_middle && any_arc(&data, |radius| radius > 4.0 * 708_000.0);
+            let is_far = (is_middle || has_radii) && any_arc(&data, |radius| radius > 4.0 * 7.1e7);
             assert!(!is_far, "{data}");
             middle += usize::from(is_middle && !is_small);
+            radii += usize::from(has_radii && !is_middle && !is_small);
             assert!(is_large || more_vertices(&data) == 0, "{data}");
             few += usize::from(told);
             many += usize::from(is_large);
@@ -2331,8 +2341,12 @@ mod tests {
             }
         }
         assert!(
-            few > 20_000 && many > 5_000 && brief > 1_000 && small > 5_000 && middle > 1_000,
-            "{few} {many} {brief} {small} {middle}"
+            few > 20_000 && many > 5_000 && brief > 100,
+            "{few} {many} {brief}"
+        );
+        assert!(
+            small > 1_000 && middle > 1_000 && radii > 1_000,
+            "{small} {middle} {radii}"
         );
         for (data, is_brief) in [
             ("M10 10a25.5 20 0 0 1 12.5 7.25v9A4,4 0 1 1 9 9", false),
@@ -2349,58 +2363,102 @@ mod tests {
                 assert_eq!(look_padded!(data, has_brief_arcs), is_brief, "{data}");
             }
         }
-        for (data, is_middle) in [
-            ("M110 110a125.5 125.05 0 0 1 112.5 107.25", true),
-            ("M110 110a125.5-125.05 30 01-112.5-107.25h100v0", true),
+        // The first is told by `has_middle_numbers`, the second by `has_middle_radii`.
+        for (data, is_middle, has_radii) in [
+            ("M110 110a125.5 125.05 0 0 1 112.5 107.25", true, true),
+            ("M1100 1100a1255.5 1255 0 0 1 9999.5 9999", true, true),
+            ("M110 110a125.5-125.05 30 01-112.5-107.25h100v0", true, true),
+            ("M1100 1100a1255 1255 0 01125 9999", true, true),
             (
-                "M110 110A125.5 125 0 0 1 112.5 107.25V999A4,4 0 1 1 9 9z",
+                "M9 9A125 125 0 0 1 112.5 107.25V999A4,4 0 1 1 9 9z",
+                true,
                 true,
             ),
             (
+                "M9 9A1255 1 0 0 1 112.5 107V9999A4,4 0 1 1 9 9z",
+                true,
+                true,
+            ),
+            // Ends, and radii where all is less than 1,000.
+            ("M110 .5a125.5 125 0 0 1 .05 107.25.5 1", false, true),
+            ("M1100 1a1255 125 0 0 1 0.05 0.5", false, true),
+            ("M1100 1a1255 125 0 01.05.5", false, true),
+            ("M110 1a125 .5 0 0 1 5 5", false, true),
+            ("M110 1a125.5.5 0 0 1 5 5", false, true),
+            ("M110 1a125.5-.5 0 0 1 5-5", false, true),
+            ("M110 1a125 00.5 0 0 1 5-5a0 0 0 0 1 9 9", false, true),
+            (
                 "M110 110A125.5 125 0 0 1 112.5 107.25V-9A4,4 0 1 1 9 9z",
+                false,
+                true,
+            ),
+            ("M1100 1a125 .5 0 0 1 5 5", false, false),
+            ("M110 1a125 .05 0 0 1 5 5", false, false),
+            ("M110 1a125 0.05 0 0 1 5 5", false, false),
+            ("M110 1a0.05 1 0 0 1 5 5", false, false),
+            ("M110 1a125.5.05 0 0 1 5 5", false, false),
+            ("M110 1a125 1..5 0 0 1 5 5", false, false),
+            ("M110 1a125 1 0 0 1 5 5 125 .05 0 0 1 5 5", false, false),
+            ("M1100 1a12555 125 0 0 1 112.5 107.25", false, false),
+            ("M1100 1a125 125 0 0 1 11255.5 107.25", false, false),
+            (
+                "M1100 1A125 125 0 0 1 112.5 107.25V-9A4,4 0 1 1 9 9z",
+                false,
+                false,
+            ),
+            (
+                "M1100 1A125 125 0 0 1 112.5 107.25zA4,4 0 1 1 9 9z",
+                false,
                 false,
             ),
             (
                 "M110 110a125.5 125 0 0 1 112.5 107.25V9A4,4 0 1 1 9 9z",
                 false,
+                false,
             ),
-            ("M110 110a1255 125 0 0 1 112.5 107.25", false),
-            ("M110 110a125.5 0.5 0 0 1 112.5 107.25", false),
-            ("M110 110a125.5 00.5 0 0 1 112.5 107.25", false),
-            ("M110 110a125.5.5 0 0 1 112.5 107.25", false),
-            ("M110 110a125 .5 0 0 1 112.5 107.25", false),
-            ("M110 110a125.5-.5 0 0 1 112.5 107.25", false),
-            ("M110 110a125 1e2 0 0 1 112.5 107.25", false),
-            ("M110 110a125 1E2 0 0 1 112.5 107.25", false),
+            ("M110 110a125 1e2 0 0 1 112.5 107.25", false, false),
+            ("M110 110a125 1E2 0 0 1 112.5 107.25", false, false),
         ] {
             for before in 0..70 {
                 let data = format!("{}{data}", " ".repeat(before));
                 assert_eq!(look_padded!(data, has_middle_numbers), is_middle, "{data}");
+                assert_eq!(look_padded!(data, has_middle_radii), has_radii, "{data}");
             }
         }
-        // Half an ellipse of the largest radius that it is true for, and one for what is rounded.
-        assert!(arc_vertices(708_000.0).div_ceil(2) + 1 < ARC);
-        // This one grows to 499,000, and has 14 bytes.
-        let data = format!("M999 999{}", "A999 1 1 000 0zM999 999".repeat(50));
-        assert!(any_arc(&data, |radius| arc_vertices(radius) > 14));
-        assert_eq!(more_vertices(&data), 0);
+        // These have the most vertices for their bytes. The arcs of the last go back to a
+        // place that is far away, at no cost.
+        for (arcs, is_told) in [
+            ("A9999 1 1 000 0A9999 1 1 009999 9999", true),
+            ("A9999 1 1 000 9999A9999 1 1 009999 0", true),
+            ("a9999 1 1 009999 9999", true),
+            ("a9999 1 1 000 9999", true),
+            ("A999 .1 1 00-999-999A999 .1 1 00999 999", true),
+            ("A999 .1 1 000 0zM999 999", true),
+            ("A9999 1 1 000 0zM9999 9999", true),
+            ("A9999 1 1 000 0z", false),
+        ] {
+            let far = if arcs.contains("999 .1") {
+                "999 999"
+            } else {
+                "9999 9999"
+            };
+            let data = format!("M{far}{}", arcs.repeat(50));
+            let told =
+                look_padded!(data, has_middle_numbers) || look_padded!(data, has_middle_radii);
+            assert_eq!(told, is_told, "{arcs}");
+            assert!(any_arc(&data, |radius| radius > FEW_CURVES), "{arcs}");
+            let counted = data.len() + more_vertices(&data) as usize;
+            assert!(drawn(&data) <= counted, "{arcs}");
+            assert!(!is_told || counted == data.len(), "{arcs}");
+        }
         for (data, is_small) in [
             ("M10 10a25.5 20 0 0 1 12.5 7.25", true),
             ("M10 10A25.5 20 0 0 1 12.5 7.25V9A4,4 0 1 1 9 9z", true),
             ("M10 10l5 5v9h9a99.12345 0.1 0 0 1 12.5-99.99z", true),
             ("M10 10a25.5 20 0 0 1 12.5 7.25v9A4,4 0 1 1 9 9", false),
             ("M10 10a25.5 .05 0 0 1 12.5 7.25", false),
-            ("M10 10a25.5 0.05 0 0 1 12.5 7.25", false),
+            ("M10 10a25.5 20 0 0 1 12.05 7.25", false),
             ("M10 10a100 20 0 0 1 12.5 7.25", false),
-            ("M10 10.05a25.5 20 0 0 1 12.05 7.0625", true),
-            (
-                "M10 10.05a25.5-20 0.05 01 12.05 7.0625a9.5 9 0 0 1 .05 1",
-                true,
-            ),
-            ("M10 10.05a25.5 20.05 0 0 1 12 7", false),
-            ("M10 10a25.5.05 0 0 1 12 7", false),
-            ("M10 10a5 5 0 0 1 9 9.05 5 5 0 0 1 9 9", false),
-            ("M10 10.05l9 9A25.5 20 0 0 1 12.05 7.0625", false),
             ("M10 10a25.5 20 0 0 1 12.5-100.25", false),
             ("M10 10a25.5 1e2 0 0 1 12.5 7.25", false),
             ("M10 10a25.5 1E2 0 0 1 12.5 7.25", false),

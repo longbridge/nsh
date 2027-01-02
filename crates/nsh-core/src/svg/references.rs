@@ -4938,7 +4938,7 @@ mod tests {
         // Without a large one, a look at each tells, and without any one at all.
         for (shape, has_arcs) in [
             (r#"<path d="M0 0h100v100h100v100"/>"#, false),
-            (r#"<path d="M0 0a100 0.5 0 119 9"/>"#, true),
+            (r#"<path d="M0 0a100 .5 0 119 9 100 .5 0 119 9"/>"#, true),
         ] {
             read(
                 &format!(r#"<marker id="a"/><g marker-mid="url(#a)">{shape}</g>"#),

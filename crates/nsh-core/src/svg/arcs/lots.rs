@@ -897,26 +897,64 @@ pub(super) fn has_brief_arcs<const WIDE: bool>(data: Data<'_>) -> bool {
     !any_lot::<WIDE>(data, &mut brief) && (brief.places == 0 || brief.distances == 0)
 }
 
-/// Whether each number of `data` is less than 1,000, and zero or 1 and more, so that no arc has
+/// Whether each number of `data` is less than 10,000, and zero or 1 and more, so that no arc has
 /// more vertices than bytes. It is false for some where that is so too, as
 /// [`has_small_numbers`] is.
 ///
-/// Half of how far the ends of an arc are apart is less than 708 then, and so is a radius less
-/// than 708,000, of which an ellipse has 16 vertices. One over [`FEW_CURVES`] is not written so:
-/// it grew until it reached the end. Such an arc is half an ellipse, which has fewer vertices
-/// than the shortest arc has bytes.
+/// None is written with a radius over [`FEW_CURVES`] then, so an arc with a larger one grew
+/// until it reached its end, and is half an ellipse. For that one radius has to be many times
+/// the other, and the ends far apart, which takes digits: with ten times the radius there is a
+/// byte more, and up to half more vertices of 1 to 16. The most are 16, for a radius of 7.1e7
+/// from `9999 1` and ends that are 9,999 apart both ways. Such an arc has 21 bytes, or 15 and
+/// shares the 21 of the one before, but for what [`is_reached`] tells.
 #[inline(always)]
 pub(super) fn has_middle_numbers<const WIDE: bool>(data: Data<'_>) -> bool {
     let mut middle = Middle::default();
-    // Places are less than 1,000 apart too if none is negative.
-    !any_lot::<WIDE>(data, &mut middle)
-        && (middle.places == 0 || !has_distance(data) && !data.bytes.contains(&b'-'))
+    !any_lot::<WIDE>(data, &mut middle) && is_reached::<WIDE>(data, middle.places, true)
+}
+
+/// Whether the arcs of `data` start no farther from where they end than its numbers tell, and
+/// have the bytes for that. `places` are the arcs that end at a place, and `is_long` tells
+/// whether there may be numbers of 1,000 and more. There is no exponent.
+#[inline(always)]
+fn is_reached<const WIDE: bool>(data: Data<'_>, places: u64, is_long: bool) -> bool {
+    /// Looks for what is not in path data that is long.
+    #[derive(Default)]
+    struct Returns {
+        closes: u32,
+        moves: u32,
+    }
+
+    impl<const WIDE: bool> Look<WIDE> for &mut Returns {
+        #[inline(always)]
+        fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
+            let distances = lot.below(b'a', b'z' - b'a');
+            self.closes += lot.equal_but(0x20, b'Z').count_ones();
+            self.moves += lot.equal(b'M').count_ones();
+            // Places are less than 10,000 apart too if none is negative.
+            distances | lot.equal(b'-') != 0
+        }
+    }
+
+    // The bytes of a distance are in the arc.
+    if places == 0 {
+        return true;
+    }
+    if !is_long {
+        return !has_distance(data);
+    }
+    // To go back to the start takes one byte, however far that is. To move has more bytes
+    // than vertices.
+    let mut returns = Returns::default();
+    !any_lot::<WIDE>(data, &mut returns) && returns.closes <= returns.moves
 }
 
 /// What the lot before has, for [`has_middle_numbers`].
 #[derive(Default)]
 struct Middle {
     digits: u64,
+    pairs: u64,
+    /// The first digits of numbers that are no zeros.
     starts: u64,
     points: u64,
     /// The arcs that end at a place.
@@ -931,124 +969,165 @@ impl<const WIDE: bool> Look<WIDE> for &mut Middle {
         let (digits, points) = (lot.digits(), lot.equal(b'.'));
         let parts = digits & after(points, self.points, 1);
         let starts = digits & !after(digits | points, self.digits | self.points, 1);
-        // The fourth digit before a point. Flags that are written together count as some.
-        let fourth = digits
-            & after(digits, self.digits, 1)
-            & after(digits, self.digits, 2)
-            & after(starts, self.starts, 3);
         // A point after no digit, after zeros only, or after another point and its digits.
         let bare = points & !after(digits, self.digits, 1);
         let zeros = lot.equal(b'0');
         let less = self.zeros.after(zeros, starts & zeros) & !zeros;
+        // The fifth digit before a point, not counting zeros before others. Flags are often
+        // written together with what follows them: `01125`.
+        let starts = starts & !zeros | less & digits;
+        let pairs = digits & after(digits, self.digits, 1);
+        let fifth = pairs & after(pairs, self.pairs, 2) & after(starts, self.starts, 4);
         let second = self.parts.after(digits, parts) & !digits;
         let powers = lot.equal_but(0x20, b'E');
         self.places |= lot.equal(b'A');
-        (self.digits, self.starts, self.points) = (digits, starts, points);
-        fourth | bare | (less | second) & points | powers != 0
+        (self.digits, self.pairs) = (digits, pairs);
+        (self.starts, self.points) = (starts, points);
+        fifth | bare | (less | second) & points | powers != 0
     }
 }
 
-/// Whether each number of `data` is less than 100, and each radius zero or 0.1 and more, so that
-/// no arc has a radius over [`FEW_CURVES`]. It is false for some where that is so too, as for
-/// all with an exponent. It stops at the first number that is larger.
+/// Whether each number of `data` is less than 100, and zero or 0.1 and more, so that no arc has
+/// a radius over [`FEW_CURVES`]. It is false for some where that is so too, as for all with an
+/// exponent. It stops at the first number that is larger.
 #[inline(always)]
 pub(super) fn has_small_numbers<const WIDE: bool>(data: Data<'_>) -> bool {
+    /// What the lot before has.
+    #[derive(Default)]
+    struct Small {
+        digits: u64,
+        starts: u64,
+        points: u64,
+        /// The arcs that end at a place.
+        places: u64,
+    }
+
+    impl<const WIDE: bool> Look<WIDE> for &mut Small {
+        #[inline(always)]
+        fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
+            let (digits, points) = (lot.digits(), lot.equal(b'.'));
+            let starts = digits & !after(digits | points, self.digits | self.points, 1);
+            // The third digit before a point. Flags that are written together count as some.
+            let third = digits & after(digits, self.digits, 1) & after(starts, self.starts, 2);
+            let zeros = after(points, self.points, 1) & lot.equal(b'0');
+            let powers = lot.equal_but(0x20, b'E');
+            self.places |= lot.equal(b'A');
+            (self.digits, self.starts, self.points) = (digits, starts, points);
+            zeros | third | powers != 0
+        }
+    }
+
     // One radius is less than 1,000 times the other, and an arc grows by that to half of how
     // far its ends are apart. That is less than 71 if it ends at a distance, and less than 142
     // if all of the path ends at places.
-    let is_near = |places: u64| places == 0 || !has_distance(data);
     let mut small = Small::default();
-    if !any_lot::<WIDE>(data, &mut small) {
-        return is_near(small.places);
-    }
-    if !small.has_zero {
-        return false;
-    }
-    // Most of these zeros are in where an arc ends. To tell takes a look at each arc.
-    let mut radii = SmallRadii::default();
-    !any_lot::<WIDE>(data, &mut radii) && is_near(radii.small.places)
+    !any_lot::<WIDE>(data, &mut small) && is_reached::<WIDE>(data, small.places, false)
 }
 
-/// What the lot before has, for [`has_small_numbers`].
+/// The same as [`has_middle_numbers`], but other numbers than radii may be less than 1, and
+/// radii too, from 0.1 on, if all numbers are less than 1,000. This takes a look at each arc.
+///
+/// An arc of `999 .1` grows to 1.5e7 where its ends are 999 and -999 both ways. It has 13
+/// vertices at most and no fewer than 15 bytes.
+#[inline(always)]
+pub(super) fn has_middle_radii<const WIDE: bool>(data: Data<'_>) -> bool {
+    let mut radii = MiddleRadii::default();
+    !any_lot::<WIDE>(data, &mut radii)
+        && !(radii.is_long && radii.is_less)
+        && is_reached::<WIDE>(data, radii.places, radii.is_long)
+}
+
+/// What the lot before has, for [`has_middle_radii`].
 #[derive(Default)]
-struct Small {
+struct MiddleRadii {
     digits: u64,
+    pairs: u64,
     starts: u64,
     points: u64,
+    /// The points of numbers that are less than 1.
+    parts: u64,
     /// The arcs that end at a place.
     places: u64,
-    /// Whether the look ended at a zero after a point, and at nothing else.
-    has_zero: bool,
-}
-
-impl Small {
-    /// The zeros after a point, and what is in no small number.
-    #[inline(always)]
-    fn look_at<const WIDE: bool>(&mut self, lot: Lot<WIDE>) -> (u64, u64) {
-        let (digits, points) = (lot.digits(), lot.equal(b'.'));
-        let starts = digits & !after(digits | points, self.digits | self.points, 1);
-        // The third digit before a point. Flags that are written together count as some.
-        let third = digits & after(digits, self.digits, 1) & after(starts, self.starts, 2);
-        let zeros = after(points, self.points, 1) & lot.equal(b'0');
-        let powers = lot.equal_but(0x20, b'E');
-        self.places |= lot.equal(b'A');
-        (self.digits, self.starts, self.points) = (digits, starts, points);
-        (zeros, third | powers)
-    }
-}
-
-impl<const WIDE: bool> Look<WIDE> for &mut Small {
-    #[inline(always)]
-    fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
-        let (zeros, others) = self.look_at(lot);
-        self.has_zero = others == 0;
-        zeros | others != 0
-    }
-}
-
-/// The same with the zeros that are not in a radius.
-#[derive(Default)]
-struct SmallRadii {
-    small: Small,
-    parts: Ends,
+    zeros: Ends,
+    fractions: Ends,
     /// How many numbers of an arc the lot before ends in, with one that may go on.
     open: Option<u32>,
+    /// Whether a number has four digits before the point, and whether a radius is less than 1.
+    is_long: bool,
+    is_less: bool,
 }
 
-impl<const WIDE: bool> Look<WIDE> for &mut SmallRadii {
+/// The numbers of a lot.
+#[derive(Clone, Copy)]
+struct Numbers {
+    /// Where each starts.
+    firsts: u64,
+    /// The points of those that are less than 1, and the zeros after these.
+    parts: u64,
+    tiny: u64,
+}
+
+impl MiddleRadii {
+    /// The numbers of an arc after `count` of them, in `from` and before the next of the
+    /// `letters`. None if one of its radii is less than 0.1, or if it may be two arcs. No
+    /// closure, as for [`Look`].
     #[inline(always)]
-    fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
-        let before = self.small.digits | self.small.points;
-        let points_before = self.small.points;
-        let (zeros, mut found) = self.small.look_at(lot);
-        let Small { digits, points, .. } = self.small;
-        // A point after another one starts a number that is not counted below.
-        found |= points & after(points, points_before, 1);
-        let parts = digits & after(points, points_before, 1);
-        found |= self.parts.after(digits, parts) & points;
-        if found != 0 {
-            return true;
-        }
-        let number = digits | points;
-        let firsts = number & !after(number, before, 1);
-        let letters = lot.letters();
-        // The numbers of an arc after `count` of them, in `from` and before the next of the
-        // `letters`. None if a zero is in one of its first two, or if it may be two arcs.
-        let numbers = |count: u32, from: u64, letters: u64| {
-            let within = from & letters.isolate_lowest_one().wrapping_sub(1);
-            let firsts = firsts & within;
+    fn count(&mut self, numbers: Numbers, count: u32, from: u64, letters: u64) -> Option<u32> {
+        let within = from & letters.isolate_lowest_one().wrapping_sub(1);
+        let firsts = numbers.firsts & within;
+        let all = count + firsts.count_ones();
+        if count <= 2 {
             // Up to where the third one starts. The second may have begun in the lot before.
             let mut others = firsts;
             for _ in count..2 {
                 others &= others.wrapping_sub(1);
             }
             let radii = within & others.isolate_lowest_one().wrapping_sub(1);
-            let all = count + firsts.count_ones();
-            let is_told = (count > 2 || zeros & radii == 0) && all < Uneven::<false, false>::TWO;
-            is_told.then_some(all)
+            if numbers.tiny & radii != 0 {
+                return None;
+            }
+            self.is_less |= numbers.parts & radii != 0;
+        }
+        (all < Uneven::<false, false>::TWO).then_some(all)
+    }
+}
+
+impl<const WIDE: bool> Look<WIDE> for &mut MiddleRadii {
+    #[inline(always)]
+    fn look(&mut self, lot: Lot<WIDE>, _: usize) -> bool {
+        let (digits, points) = (lot.digits(), lot.equal(b'.'));
+        let number = digits | points;
+        let others = !after(number, self.digits | self.points, 1);
+        let zeros = lot.equal(b'0');
+        let less = self.zeros.after(zeros, digits & others & zeros) & !zeros;
+        // As in `Middle`.
+        let starts = digits & others & !zeros | less & digits;
+        let pairs = digits & after(digits, self.digits, 1);
+        let fours = pairs & after(pairs, self.pairs, 2);
+        let fifth = fours & after(starts, self.starts, 4);
+        self.is_long |= fours & after(starts, self.starts, 3) != 0;
+        // A point after another one and its digits starts a number.
+        let after_points = after(points, self.points, 1);
+        let second = self.fractions.after(digits, digits & after_points) & points;
+        let firsts = number & others | second;
+        let parts = points & (others | less | second);
+        let tiny = after(parts, self.parts, 1) & zeros;
+        let powers = lot.equal_but(0x20, b'E');
+        self.places |= lot.equal(b'A');
+        (self.digits, self.pairs, self.starts) = (digits, pairs, starts);
+        (self.points, self.parts) = (points, parts);
+        // Two points are in no number.
+        if fifth | powers | points & after_points != 0 {
+            return true;
+        }
+        let letters = lot.letters();
+        let numbers = Numbers {
+            firsts,
+            parts,
+            tiny,
         };
         if let Some(open) = self.open {
-            let Some(all) = numbers(open, !0, letters) else {
+            let Some(all) = self.count(numbers, open, !0, letters) else {
                 return true;
             };
             self.open = (letters == 0).then_some(all);
@@ -1057,7 +1136,7 @@ impl<const WIDE: bool> Look<WIDE> for &mut SmallRadii {
         while arcs != 0 {
             let from = !1 << arcs.trailing_zeros();
             arcs &= from;
-            let Some(all) = numbers(0, from, letters & from) else {
+            let Some(all) = self.count(numbers, 0, from, letters & from) else {
                 return true;
             };
             self.open = (letters & from == 0).then_some(all);
