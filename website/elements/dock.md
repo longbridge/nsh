@@ -477,8 +477,10 @@ rest of the area.
 - Each group's content is a tab panel, which its tabs name as what they control: screen readers say they enter the
   panel of the selected tab.
 - Every handle, between a split's groups and at each dock's edge, is a `"splitter"` labeled
-  `handleAccessibilityLabel`. The handles between a split's groups are [Resizable](./resizable.md)'s: a screen reader
-  moves them 10 points at a time, reported with `onLayoutChange`.
+  `handleAccessibilityLabel`. A screen reader adjusts each in 10-point steps, reported with `onLayoutChange`.
+  At a dock's edge, increment grows the dock and decrement shrinks it down to its minimum without closing it.
+- On Windows, Linux and desktop browsers, Tab reaches each dock edge. Left and Right move a vertical edge,
+  Up and Down a horizontal one, 10 points at a time. Native macOS skips dividers in its Tab order.
 - In the compact presentation, Escape and back dismiss the drawer or sheet shown.
 
 See [Accessibility](../docs/accessibility.md) for labels, roles and announcements in general.
