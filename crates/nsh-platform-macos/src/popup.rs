@@ -465,19 +465,28 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     crate::sight::moved();
 }
 
-/// Notes that the user acts on `view`, in a window or in an overlay: a press,
-/// or an action of an assistive technology.
+/// Notes that the user acts on `view`, in a window or in an overlay of it: a
+/// press, or an action of an assistive technology.
 pub(crate) fn note_press(view: &NSView) {
-    if let Some(window) = view.window() {
+    if let Some(window) = view.window().map(key_window) {
         PRESSED.set((window.windowNumber(), key_number(&window)));
     }
 }
 
-/// Whether the user works in `window`: it has the keyboard, or was pressed
-/// last and the keyboard has stayed where it was. A right press and one with
-/// Command neither give a window the keyboard nor order it front.
+/// Whether the user works in `window`, which an overlay opens in: it has the
+/// keyboard, or was pressed last and the keyboard has stayed where it was. A
+/// right press and one with Command neither give a window the keyboard nor
+/// order it front. A press counts for one overlay: the next may be a hover
+/// card, in a window that is behind again.
 fn in_use(window: &NSWindow) -> bool {
-    crate::window::is_key(window) || PRESSED.get() == (window.windowNumber(), key_number(window))
+    if crate::window::is_key(window) {
+        return true;
+    }
+    let pressed = PRESSED.get() == (window.windowNumber(), key_number(window));
+    if pressed {
+        PRESSED.take();
+    }
+    pressed
 }
 
 /// The number of the app's window that has the keyboard, 0 for none.

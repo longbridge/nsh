@@ -29,11 +29,12 @@ use nsh_platform_macos::{
 };
 
 /// What the page shows: nothing, [`TOOLTIP`] or an overlay that takes the
-/// pointer.
+/// pointer, with [`CARD_MENU`] another one beside it.
 static SHOWN: AtomicU8 = AtomicU8::new(0);
 const TOOLTIP: u8 = 1;
 const CARD: u8 = 2;
 const MENU: u8 = 3;
+const CARD_MENU: u8 = 4;
 
 #[component]
 fn Page() -> impl IntoElement {
@@ -45,9 +46,10 @@ fn Page() -> impl IntoElement {
         }
     });
     let part = || {
+        let opens = view().on_press(|| SHOWN.store(CARD_MENU, Ordering::SeqCst));
         overlay()
             .anchor_point(|| point(px(40.0), px(40.0)))
-            .child(view().w(px(80.0)).h(px(20.0)))
+            .child(opens.w(px(80.0)).h(px(20.0)))
     };
     view()
         .size_full()
@@ -57,6 +59,7 @@ fn Page() -> impl IntoElement {
             move || part().pointer_events(PointerEvents::None),
         ))
         .child(when(move || shown.get() > TOOLTIP, part))
+        .child(when(move || shown.get() == CARD_MENU, part))
 }
 
 /// Runs the app until `done`, for at most five seconds.
@@ -119,11 +122,10 @@ fn press(app: &NSApplication, window: &NSWindow, kinds: [NSEventType; 2]) {
     }
 }
 
-/// Opens the menu in `view` as an assistive technology does (`AXShowMenu`).
-fn show_menu(view: &NSView) -> bool {
-    // SAFETY: it takes nothing and returns a BOOL.
-    let opened: bool = unsafe { msg_send![view, accessibilityPerformShowMenu] };
-    opened || view.subviews().iter().any(|view| show_menu(&view))
+/// Acts on the first view in `view` that takes it, as an assistive technology
+/// does.
+fn act(view: &NSView, action: fn(&NSView) -> bool) -> bool {
+    action(view) || view.subviews().iter().any(|view| act(&view, action))
 }
 
 pub(super) fn run() {
@@ -164,11 +166,14 @@ pub(super) fn run() {
         let windows: Retained<NSArray<NSWindow>> = unsafe { msg_send![&*app, orderedWindows] };
         windows.iter().find(|w| *w == behind || *w == front)
     };
-    let has_panel = || {
-        behind
+    let panels = || {
+        let mut all = behind
             .childWindows()
-            .is_some_and(|panels| panels.iter().any(|panel| panel.isVisible()))
+            .map_or_else(Vec::new, |all| all.to_vec());
+        all.retain(|panel| panel.isVisible());
+        all
     };
+    let has_panel = || !panels().is_empty();
     let show = |what| {
         SHOWN.store(what, Ordering::SeqCst);
         assert!(until(&app, has_panel), "overlay {what} got no panel");
@@ -216,12 +221,41 @@ pub(super) fn run() {
     );
     hide();
 
-    assert!(show_menu(&surface.view()), "no view opens a menu");
+    // SAFETY: it takes nothing and returns a BOOL, as the one below.
+    let shows_menu = |view: &NSView| unsafe { msg_send![view, accessibilityPerformShowMenu] };
+    assert!(act(&surface.view(), shows_menu), "no view opens a menu");
     assert!(until(&app, has_panel), "`AXShowMenu` opened no menu");
     assert_eq!(
         first(),
         Some(behind.clone()),
         "the menu an assistive technology opened is behind a window"
+    );
+    hide();
+
+    // `front` has had the keyboard all along.
+    front.orderFront(None);
+    show(CARD);
+    assert_eq!(
+        first(),
+        Some(front.clone()),
+        "a hover card brought its window forward for the press before"
+    );
+    // What is in an overlay is in a panel, which belongs to the window.
+    // SAFETY: as above.
+    let presses = |view: &NSView| unsafe { msg_send![view, accessibilityPerformPress] };
+    let card = panels().first().and_then(|panel| panel.contentView());
+    assert!(
+        card.is_some_and(|card| act(&card, presses)),
+        "nothing in the card takes a press"
+    );
+    assert!(
+        until(&app, || panels().len() == 2),
+        "the press in the card opened nothing"
+    );
+    assert_eq!(
+        first(),
+        Some(behind.clone()),
+        "the menu opened from a hover card is behind a window"
     );
     close();
     println!("overlay_window_order: only a menu the user opens brings its window forward");
