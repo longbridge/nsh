@@ -2602,6 +2602,102 @@ fn follow_end_keeps_its_place_for_main_axis_reveals_in_rows_and_footer() {
     }
 }
 
+/// The keyboard opens under a list at its end: the rows are led by the whole
+/// scroll before it, then slide back to their places. Android takes back from
+/// the rows what the list, at its old height until the animation shrinks it,
+/// cannot scroll yet (#9772, `Mounter.startShort`), so it counts on that order.
+#[test]
+fn a_list_that_shrinks_with_the_keyboard_leads_its_rows_by_the_scroll() {
+    // Rows that just fit, and more than a screen of them.
+    for count in [9, 14] {
+        let mut c = core();
+        c.set_environment(env_with_keyboard(0.0, 250.0));
+        let mut ops = tagged(
+            5,
+            ROOT_ID,
+            Tag::View,
+            &[
+                ("flexGrow", StyleValue::Number(1.0)),
+                (
+                    "paddingBottom",
+                    StyleValue::Str("env(keyboard-inset-height)"),
+                ),
+            ],
+        );
+        ops.extend(tagged(
+            2,
+            5,
+            Tag::List,
+            &[
+                ("flexGrow", StyleValue::Number(1.0)),
+                ("flexBasis", StyleValue::Number(0.0)),
+            ],
+        ));
+        for prop in [
+            Prop::EstimatedItemSize(px(50.0)),
+            Prop::FollowEnd(Some(px(80.0)), false),
+            Prop::Count(count),
+        ] {
+            ops.push(Op::SetProp { id: 2, prop });
+        }
+        apply(&mut c, ops);
+        c.commit();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        c.commit();
+        apply(
+            &mut c,
+            vec![Op::Command {
+                id: 2,
+                command: Command::ScrollToEnd { animated: false },
+            }],
+        );
+        c.commit();
+        for _ in 0..4 {
+            render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+            c.commit();
+        }
+        let end = (count as f32 * 50.0 - 480.0).max(0.0);
+        c.set_scroll_offset(2, point(px(0.0), px(end)), u32::MAX);
+        c.commit();
+
+        c.begin_mount_turn();
+        c.set_environment(env_with_keyboard(200.0, 250.0));
+        let batch = c.commit().unwrap();
+        let scrolled = count as f32 * 50.0 - 280.0 - end;
+        let (mut animated, mut by) = (false, None);
+        let (mut led, mut slid) = (Vec::new(), Vec::new());
+        for item in &batch.items {
+            match item {
+                MountItem::LayoutAnimation(a) => animated = a.update.is_some(),
+                MountItem::ScrollBy { id: 2, dy, .. } => by = Some(dy.0),
+                MountItem::Frame { id, frame } if cells.contains(id) => {
+                    assert_eq!(animated, by.is_some(), "row {id}: {:?}", batch.items);
+                    let rows = if animated { &mut slid } else { &mut led };
+                    rows.push((*id, frame.origin.y.0));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(by, Some(scrolled));
+        assert_eq!(slid.len(), count as usize);
+        let back: Vec<_> = led.iter().map(|&(id, y)| (id, y - scrolled)).collect();
+        assert_eq!(back, slid);
+
+        // It closes: the list grows over its rows, which stay as they are.
+        c.set_scroll_offset(2, point(px(0.0), px(end + scrolled)), u32::MAX);
+        c.commit();
+        c.begin_mount_turn();
+        c.set_environment(env_with_keyboard(0.0, 250.0));
+        let batch = c.commit().unwrap();
+        assert!(!(batch.items.iter()).any(|item| match item {
+            MountItem::ScrollBy { .. } => true,
+            MountItem::Frame { id, .. } => cells.contains(id),
+            _ => false,
+        }));
+    }
+}
+
 #[test]
 fn follow_end_keeps_its_place_while_the_last_row_reveals() {
     // #2218: a scroll to the new end lands at once while the row slides

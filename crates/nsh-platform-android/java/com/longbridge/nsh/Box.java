@@ -612,6 +612,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         /** The layout animation moving the view, if any, and where it ends: the frame the layout gave it. */
         android.animation.Animator mover;
         int toTop, toBottom;
+        /** The batch that last placed the view at once within a layout animation ({@link Mounter#batch}). */
+        int led;
 
         Frame() {
             super(0, 0);

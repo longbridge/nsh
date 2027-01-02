@@ -734,7 +734,32 @@ final class Mounter {
         }
     }
 
+    /** Counts the batches ({@link Box.Frame#led}). */
+    private int batch;
+    /** The scroll views that could not go as far as this batch asked ({@link ScrollBox#missedY}). */
+    private final java.util.ArrayList<ScrollBox> missed = new java.util.ArrayList<>();
+
+    /**
+     * A list's row about to slide to its place, which the core put where it showed, moved by what it scrolled the
+     * list ({@code list_motion.rs}): where the list, still at its old height, could not scroll that far yet, the row
+     * starts short by as much. The list pays the rest as it shrinks ({@code payOwed}), and the row goes with it.
+     */
+    private void startShort(View v, Box.Frame f, boolean waits) {
+        if (f.led != batch || !(v.getParent() instanceof ScrollBox.Content)) return;
+        f.led = 0;
+        View list = views.get(((ScrollBox.Content) v.getParent()).nodeId());
+        if (!(list instanceof ScrollBox)) return;
+        int dx = ((ScrollBox) list).missedX, dy = ((ScrollBox) list).missedY;
+        f.left -= dx;
+        f.right -= dx;
+        f.top -= dy;
+        f.bottom -= dy;
+        // The animation places it as it starts, unless that waits for a delay.
+        if (waits) Box.place(v);
+    }
+
     void apply(byte[] bytes, Object[] objects, long seq) {
+        batch++;
         ByteBuffer b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         while (b.hasRemaining()) {
             int op = b.getInt();
@@ -954,7 +979,11 @@ final class Mounter {
                 case SCROLL_BY: {
                     View v = views.get(b.getInt());
                     float dx = b.getFloat(), dy = b.getFloat();
-                    if (v instanceof ScrollBox) ((ScrollBox) v).scrollByPx(px(dx), px(dy));
+                    if (v instanceof ScrollBox) {
+                        ScrollBox box = (ScrollBox) v;
+                        box.scrollByPx(px(dx), px(dy));
+                        if ((box.missedX | box.missedY) != 0 && !missed.contains(box)) missed.add(box);
+                    }
                     break;
                 }
                 case REFRESHING: {
@@ -1176,6 +1205,10 @@ final class Mounter {
             appear(layoutAnimation[0]);
             layoutAnimation = null;
             frameContentId = -1;
+        }
+        if (!missed.isEmpty()) {
+            for (int i = 0; i < missed.size(); i++) missed.get(i).missedX = missed.get(i).missedY = 0;
+            missed.clear();
         }
         created.clear();
         placed.clear();
@@ -2073,6 +2106,7 @@ final class Mounter {
         Animator running = layoutAnimators.get(id);
         if (running != null && !moves) running.cancel();
         if (moves) {
+            if (!missed.isEmpty()) startShort(v, f, t.delay > 0);
             ValueAnimator a = ValueAnimator.ofFloat(0, 1);
             a.setDuration(t.duration);
             a.setStartDelay(t.delay);
@@ -2115,6 +2149,7 @@ final class Mounter {
             f.top = to[1];
             f.right = to[2];
             f.bottom = to[3];
+            if (layoutAnimation != null) f.led = batch;
             Box.place(v);
         }
         if (!stacks.isEmpty() && wasEmpty != (to[2] <= to[0] || to[3] <= to[1])) bottomBarDirty = true;
