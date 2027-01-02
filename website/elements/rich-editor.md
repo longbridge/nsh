@@ -907,9 +907,12 @@ editor.run(replaceAll()); // every match, one undo step
 
 - `setSearchState(query, range?)` sets the query: `search` (text, or a regular expression with `regexp: true`),
   `caseSensitive`, `wholeWord`, `replace`, and `literal`, without which `\n`, `\t` and `\\` in `search` and
-  `replace` are a line break, a tab and a backslash. In `replace`, `$&` is the whole match and `$1`..`$9` a regular
-  expression's groups. `range` (`{ from, to }`) searches only that part of the document. An empty query, or
+  `replace` are a line break, a tab and a backslash.
+  `range` (`{ from, to }`) searches only that part of the document. An empty query, or
   a regular expression that is not valid, finds nothing.
+- In `replace`, `$&` copies the whole match and `$1`..`$9` copy a regular expression's groups.
+  Both keep the original formatting. For example, replacing Read **more** with `[$&]` keeps **more** bold.
+  Use `$$` for a dollar sign.
 - A match stays in one paragraph (or other block) and goes across bold, links and other marks, but not across an
   image or a mention.
 - `findNext()` / `findPrev()` select the next / previous match, wrapping around; `findNextNoWrap()` /
@@ -1046,7 +1049,8 @@ While the document can be edited:
   turns this off, `lastColumnResizable: false` keeps the last column's width.
 - The table the selection is in shows grips (`tableGrip`) on its top border over each column and on its left border
   beside each row. Pressing one selects that column or row; dragging it on desktops shows where it drops
-  (`tableDropIndicator`) and moves it there on release.
+  (`tableDropIndicator`) and moves it there on release. The part is the bar in the grip; `group-hover:` styles it while
+  the pointer is anywhere on the grip.
 - A grip pressed and let go without dragging (a tap on touch screens) calls `onTableMenu` after it selected its
   column or row, with `{ table, row, column, bounds }`: `table` is the position before the table, `row` is set for a
   row's grip and `column` for a column's, and `bounds` is the grip's box in the root view, where the app opens its own
@@ -1068,7 +1072,7 @@ While the document can be edited:
   classes={{
     nodes: { tableHeader: "font-semibold", tableCell: "px-3 py-2" },
     selectedCell: "bg-primary/10",
-    tableGrip: "bg-muted-foreground/60 rounded-full",
+    tableGrip: "bg-muted-foreground/60 group-hover:bg-primary rounded-full",
   }}
 />
 ```

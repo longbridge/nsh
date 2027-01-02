@@ -617,6 +617,77 @@ fn table_grips_follow_the_hovered_or_pressed_cell_by_default() {
     }
 }
 
+/// The editor, its grips' bars red while the pointer is on their grip.
+#[component]
+fn HoverStyledGrips(props: HarnessProps) -> impl IntoElement {
+    use nsh_base::rich_editor::view::RichEditorStyles;
+    use nsh_core::element::{Style, StyleRefinement};
+
+    let lit = StyleRefinement::default().group_hover(|s| s.bg(rgb(0xff0000)));
+    let mut styles = RichEditorStyles::default();
+    styles.table_grip = Some(Style::from(lit).into());
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(600.0)).child(
+                rich_editor()
+                    .editor(props.session.clone().expect("a session"))
+                    .styles(styles)
+                    .size_full(),
+            ),
+        )
+        .child(text("Ready"))
+}
+
+/// The bar takes no pointer, so its grip is what its hover styles follow.
+#[test]
+fn a_table_grips_bar_follows_the_hover_of_its_grip() {
+    // A column's grip and its bar, then a row's.
+    for (grip, bar) in [((24.0, 12.0), (16.0, 4.0)), ((12.0, 24.0), (4.0, 16.0))] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<HoverStyledGrips>(|| {
+                HarnessProps {
+                    session: Some(table_session()),
+                }
+            }))
+        };
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        see(&mut app, "Ready");
+        let sized = |s: &Screen, (w, h): (f32, f32)| {
+            s.layout_nodes()
+                .iter()
+                .find(|n| n.bounds.size.width.0 == w && n.bounds.size.height.0 == h)
+                .map(|n| format!("view:{}", n.id))
+        };
+        let lit = |s: &Screen| {
+            sized(s, bar)
+                .and_then(|id| s.view_style(&id).ok().flatten())
+                .and_then(|style| style.background_color)
+                == Some(0xff00_00ff)
+        };
+
+        app.hover("text:a1").unwrap();
+        app.wait_until("the grip", Duration::from_secs(5), |s| {
+            sized(s, grip).is_some()
+        })
+        .unwrap();
+        assert!(!lit(app.screen()), "{bar:?} is lit from the cell");
+
+        let on = sized(app.screen(), grip).unwrap();
+        app.hover(&on).unwrap();
+        app.wait_until("the bar in its hover style", Duration::from_secs(5), lit)
+            .unwrap();
+
+        app.hover("text:a1").unwrap();
+        app.wait_until("the bar without it", Duration::from_secs(5), |s| {
+            sized(s, bar).is_some() && !lit(s)
+        })
+        .unwrap();
+    }
+}
+
 /// A field that says whether it has the focus, over the editor.
 #[component]
 fn FieldOverTable(props: HarnessProps) -> impl IntoElement {

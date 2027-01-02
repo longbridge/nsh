@@ -206,7 +206,6 @@ const slash = defineExtension({
 
 // --- Positions ---------------------------------------------------------------
 
-type Resolved = { depth: number; start: number; end: number; parent: string };
 type Rect = { x: number; y: number; width: number; height: number };
 
 /** Blocks that are items of a list: each has a handle of its own, as in Notion. */
@@ -216,7 +215,7 @@ const LEAVES = new Set(["horizontalRule", "image"]);
 
 /** The blocks around `pos`, the innermost first: their type and where each starts. */
 function blocksAround(editor: RichEditorSession, pos: number): { type: string; start: number }[] {
-  let at = editor.resolve(pos) as Resolved;
+  let at = editor.resolve(pos);
   // Between blocks (a divider has no inside): the block after it.
   if (at.depth === 0) {
     const node = editor.nodeAt(pos);
@@ -225,7 +224,7 @@ function blocksAround(editor: RichEditorSession, pos: number): { type: string; s
   const around: { type: string; start: number }[] = [];
   while (at.depth > 0) {
     around.push({ type: at.parent, start: at.start - 1 });
-    at = editor.resolve(at.start - 1) as Resolved;
+    at = editor.resolve(at.start - 1);
   }
   return around;
 }
@@ -242,7 +241,7 @@ function handleTarget(editor: RichEditorSession, pos: number): { start: number; 
 function blockEnd(editor: RichEditorSession, start: number): number {
   const node = editor.nodeAt(start);
   if (!node || LEAVES.has(node.type ?? "")) return start + 1;
-  return (editor.resolve(start + 1) as Resolved).end + 1;
+  return editor.resolve(start + 1).end + 1;
 }
 
 type DocNode = { type?: string; text?: string | null; content?: DocNode[] | null };
@@ -251,7 +250,7 @@ type DocNode = { type?: string; text?: string | null; content?: DocNode[] | null
 function neighbors(editor: RichEditorSession, start: number): { before: number | null; after: number | null; size: number } | null {
   const node = editor.nodeAt(start) as DocNode | null;
   if (!node) return null;
-  const at = editor.resolve(start) as Resolved & { index: number };
+  const at = editor.resolve(start);
   // The siblings before it, from the parent's start.
   let pos = at.start;
   let before: number | null = null;
@@ -640,7 +639,7 @@ export function BlockEditorDemo() {
   // How far right the menu goes from the caret's middle, so that it starts at the `/` (see `SlashMenu`).
   const shift = signal(0);
   const align = (from: number) => {
-    const caret = editor.pageCoordsAtPos(from) as Rect | null;
+    const caret = editor.pageCoordsAtPos(from);
     const width = MENU_WIDTH + 8 + PREVIEW_WIDTH;
     // Half its width, less where that would pass the window's right edge.
     shift.set(pointer && caret ? Math.max(0, Math.min(width / 2, windowSize().width - 12 - caret.x - width / 2)) : 0);
@@ -784,8 +783,8 @@ export function BlockEditorDemo() {
     if (pos === null) return;
     const target = handleTarget(editor, pos);
     if (!target) return;
-    const rect = editor.nodeRect(target.start) as Rect | null;
-    const top = (target.top === target.start ? rect : (editor.nodeRect(target.top) as Rect | null)) ?? rect;
+    const rect = editor.nodeRect(target.start);
+    const top = (target.top === target.start ? rect : editor.nodeRect(target.top)) ?? rect;
     if (!rect || !top) return;
     const now = handle();
     if (!now || now.start !== target.start || now.y !== rect.y || now.x !== top.x) handle.set({ start: target.start, x: top.x, y: rect.y, left: rect.x, width: rect.width });
@@ -1025,7 +1024,7 @@ export function BlockEditorDemo() {
     // Every toggle, wherever it is nested (in a callout, a column, another toggle's body).
     const walk = (node: DocNode & { attrs?: { open?: boolean } }, pos: number) => {
       if (node.type === "toggle" && node.content?.[1]) {
-        const rect = editor.nodeRect(pos) as Rect | null;
+        const rect = editor.nodeRect(pos);
         const body = node.content[1] as DocNode & { attrs?: { open?: boolean } };
         if (rect) found.push({ pos, body: pos + 1 + nodeSize(node.content[0]), open: body.attrs?.open !== false, x: rect.x, y: rect.y });
       }
@@ -1095,7 +1094,7 @@ export function BlockEditorDemo() {
   };
   /** Opens the block's menu under its handle: where the block is on the page now. */
   const openMenu = (h: Handle) => {
-    const page = editor.pageNodeRect(h.start) as Rect | null;
+    const page = editor.pageNodeRect(h.start);
     if (page) menu.set({ ...h, x: page.x - (h.left - h.x), y: page.y });
   };
 

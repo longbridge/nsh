@@ -455,7 +455,7 @@ text after its text). Nothing is trimmed and no label read; an input's text is `
 `text:<text>` where the text reads it), the first character's, including a nested text's background, its resolved line height and letter spacing (points) and the `fontFamily` it was given. `app.spanStyle`
 returns that style; on a real host the agent's model answers it (`TestStep::SpanStyle`, a `protocol::SpanStyle`). `Screen::view_style` reads a view's last `ViewStyle` mount item: `backgroundColor` (absent when transparent), its own `opacity`, `effectiveOpacity` (multiplied through its ancestors), `cornerRadii`, and `borderWidths` with `borderColors` (each absent when the view has none). The protocol response to `app.viewStyle` also reads the resolved `boxShadow` layers from the same mount item, or returns null when nothing matches (`TestStep::ViewStyle`).
 `app.layoutTree()` builds a tree from `Screen::layout_nodes` (which lists each view after its parent) in `module.rs`: type, testID, frame, `hidden`, and `clipped` against the running intersection of ancestors that clip or scroll; headless and on real hosts (`TestStep::LayoutTree`, with views inside scroll views adjusted by `Native::layout_bounds` as `Agent::layout` does).
-`Screen::native_component` reads the name (`MountItem::Component`) and last props (`MountItem::ComponentProps`) of the registered native component a view hosts, which `app.nativeProps` returns; `app.nativeEvent` sends it an `EventKind::NativeEvent` (headless only, `Driver::native_event`). Each native view also records `Command::Native` calls (`MountItem::Command`) while attached to a window, cleared when the view or an ancestor leaves the tree (`MountItem::Remove`, `MountItem::Delete`) or is recreated (`MountItem::Create`), which `app.nativeCommands` reads without clearing (headless only, `Driver::native_commands`). `Screen::layout` and `Screen::accessibility` read `layout_nodes()` (bounds, hidden, clipped by an ancestor that clips) and the role, label and state the screen keeps for each view; `app.layout` and `app.accessibility` return them (`TestStep::Layout`, `TestStep::Accessibility`). It is the value the app set, so an animation reads as its end value, and backgrounds a platform paints itself are not in it. A span's test id is listed on its block's text (`AttributedText::test_ids`). Setting the id
+`Screen::native_component` reads the name (`MountItem::Component`) and last props (`MountItem::ComponentProps`) of the registered native component a view hosts, which `app.nativeProps` returns; `app.nativeEvent` sends it an `EventKind::NativeEvent` (headless only, `Driver::native_event`). Each native view also records `Command::Native` calls (`MountItem::Command`) while attached to a window, cleared when the view or an ancestor leaves the tree (`MountItem::Remove`, `MountItem::Delete`) or is recreated (`MountItem::Create`), which `app.nativeCommands` reads without clearing (headless only, `Driver::native_commands`). `Screen::layout` and `Screen::accessibility` read `layout_nodes()` (bounds, hidden, clipped by an ancestor that clips) and the role, label and state the screen keeps for each view; `app.layout` and `app.accessibility` return them (`TestStep::Layout`, `TestStep::Accessibility`). It is the value the app set, so an animation reads as its end value (one of an animated value too: `bound.rs` runs a copy of the part of the animation graph that moves the view and those around it (`Animator::part`) to its end, headless the one the app runs on, on a real host the one `followed.rs` keeps from the batches, which do not say what a drag or a scroll view sets natively), and backgrounds a platform paints itself are not in it. A span's test id is listed on its block's text (`AttributedText::test_ids`). Setting the id
 later updates the block's metadata and remounts its existing final layout, including fitted font sizes, without
 preparing or laying out the text again or reporting `onTextLayout`. Empty spans have no first character:
 queries report an error, including bare selectors whose test id matches an empty span. Steps acting on a view are strict, as Playwright's: the matches
@@ -947,8 +947,10 @@ end of the command (`stop_all`), whatever a timed-out test still holds. A test's
 over by the next one. `--headless` implies `--background`, and does not
 go with `--foreground` or `--attach`.
 
-**Time limits.** A test's 30 s do not count the time `StartHost` takes (`run.rs` `Starts`): launching an app in a
-simulator that just booted can take longer, and a start has limits of its own (`LAUNCH`, `CONNECT`).
+**Time limits.** A test's 30 s do not count the time its apps take to build and `StartHost` takes (`run.rs` `Starts`).
+On nshs the first `open` of an entry compiles the whole app, after the test files that compile theirs (`nshs.rs` `once`),
+which alone can take longer on a small machine. So can launching an app in a simulator that just booted, and a start has
+limits of its own (`LAUNCH`, `CONNECT`); a build has none.
 
 **Attached sessions (`nsh test --attach`).** A developer's `nsh run` window can get into a state a fresh test run
 never reaches (a long session, many hot updates), and an agent cannot see that window. `--attach` takes the same steps
@@ -1354,7 +1356,11 @@ program that describes them, builds the hosts and runners with them, and does ev
   never give theirs. Cargo can reuse compatible versions and resolve additional host dependencies. Later changes to
   the source lock do not replace the generated one. Reading an nshm's lock for this never writes one beside it.
   When nsh's crates come from Git (a nightly) and Cargo cannot resolve the workspace with the copy, it is resolved
-  without it and the command warns (`settle_lock`).
+  without it and the command warns (`lock_conflict`). A lock that another `nsh` left, as the nightly before
+  `nsh upgrade`, stays, and with it the versions it pins, unless Cargo cannot resolve the workspace with it: the
+  workspace then starts over as a new one, from the app's lock, and the command warns too. nsh's own crates move to
+  this `nsh` before that is asked, and Cargo is asked again once it has resolved the workspace without the lock, as
+  its first failure may have been the network's.
   An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
   running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on

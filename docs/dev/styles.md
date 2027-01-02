@@ -433,10 +433,11 @@
   Android sets the pivot), `backfaceVisibility` (iOS `doubleSided`; Android hides the view while its rotations turn it away). `style` may be an array of styles merged left to right
   (falsy entries skipped), decoded in Rust. In one style object (an array is flattened into one, as React Native does) a
   longhand wins over its shorthand whatever the key order (`StylePatch::set`, `StyleKey::longhands`: border widths and
-  colors per side, margin / padding sides and axes, `rowGap` / `columnGap`, `flexGrow` / `flexShrink` / `flexBasis`,
-  grid start / end): a shorthand set after its longhands is recorded before them and they apply again, and a `null`
-  longhand of a shorthand in the same object is dropped (unset, as in Yoga). Corner radii keep their own fields
-  (`corner_radius` over `border_radius`); within one style object, logical `start` / `end` properties win over
+  colors per side, corner radii, margin / padding sides and axes, `rowGap` / `columnGap`, `flexGrow` / `flexShrink` /
+  `flexBasis`, grid start / end): a shorthand set after its longhands is recorded before them and they apply again, and
+  a `null` longhand of a shorthand in the same object is dropped (unset, as in Yoga). Corner radii keep their own fields
+  (`corner_radius` over `border_radius`), which a later layer's or class's radius clears; within one style object,
+  logical `start` / `end` properties win over
   shorthands (`StyleKey::longhands`) and physical horizontal sides (`StylePatch::set`). Between layers (classes,
   then the inline style; a Rust component's own style, then the app's) and within classes, declaration order
   decides on colliding physical sides (`Pending::logical_overrides`, consumed by `apply_direction`), and classes keep

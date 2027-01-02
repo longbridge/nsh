@@ -684,8 +684,11 @@ fn StripContent() -> impl IntoElement {
             modal_open.set(want_modal);
         }
     });
+    // Focusable: a press that `down()` handles takes the focus from the field,
+    // which tells it from one `window_press` holds.
     view()
         .flex_1()
+        .focusable(true)
         .bg(rgb(0xf5f5f7))
         .child(
             view()
