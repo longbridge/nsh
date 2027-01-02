@@ -332,11 +332,14 @@ define_class!(
 
         #[unsafe(method_id(accessibilityLabel))]
         fn accessibility_label(&self) -> Option<Retained<NSString>> {
-            // SAFETY: calling the superclass implementation (the explicit label).
-            let explicit: Option<Retained<NSString>> = unsafe { msg_send![super(self), accessibilityLabel] };
-            explicit.or_else(|| {
+            self.own_label().or_else(|| {
                 // Hidden runs are not read.
-                self.ivars().text.borrow().as_ref().map(|t| NSString::from_str(&t.visible_text()))
+                let text = self.ivars().text.borrow().as_ref().map(|t| t.visible_text().into_owned());
+                let blank = |c: char| c == nsh_core::ATTACHMENT_CHAR || c.is_whitespace();
+                // Nothing but the views in it: their texts and labels.
+                let views = text.as_ref().is_none_or(|t| t.chars().all(blank));
+                let inside = if views { self.a11y_content() } else { None };
+                inside.or_else(|| text.map(|t| NSString::from_str(&t)))
             })
         }
 

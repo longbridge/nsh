@@ -1190,9 +1190,20 @@ impl NshView {
         drop(props);
         // Like React Native: an element without a label reads the text
         // inside it.
-        let mut text = String::new();
+        self.a11y_content()
+    }
+
+    /// `accessibilityLabel`, as the app gave it.
+    pub(crate) fn own_label(&self) -> Option<Retained<NSString>> {
+        let props = self.ivars().props.borrow();
+        props.accessibility.label.as_deref().map(NSString::from_str)
+    }
+
+    /// The texts and labels inside the view.
+    pub(crate) fn a11y_content(&self) -> Option<Retained<NSString>> {
+        let mut text = Gathered::default();
         collect_text(self, &mut text);
-        (!text.is_empty()).then(|| NSString::from_str(&text))
+        (!text.name.is_empty()).then(|| NSString::from_str(&text.name))
     }
 
     fn a11y_traits(&self) -> UIAccessibilityTraits {
@@ -2146,23 +2157,64 @@ fn state_value(props: &ViewProps, words: &crate::state_words::StateWords) -> Opt
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-/// Appends the accessibility labels of the text inside `view`.
-fn collect_text(view: &UIView, out: &mut String) {
+/// The name gathered from what a view holds.
+#[derive(Default)]
+struct Gathered {
+    name: String,
+    /// Where the last part starts, and whether it is a label.
+    last: (usize, bool),
+}
+
+impl Gathered {
+    fn push(&mut self, part: &str, label: bool) {
+        // A control labelled like the text beside it is one name.
+        let (at, was_label) = self.last;
+        if part.is_empty() || ((label || was_label) && self.name[at..] == *part) {
+            return;
+        }
+        if !self.name.is_empty() {
+            self.name.push(' ');
+        }
+        self.last = (self.name.len(), label);
+        self.name.push_str(part);
+    }
+}
+
+/// Gathers the texts and labels of what `view` holds, for a view without a
+/// label of its own. A view in it that has one is read by it, a control
+/// too: the element around it hides it from VoiceOver, so its name is heard
+/// here or nowhere (a menu's trigger that holds the app's button). The
+/// label of a group comes before what is in the group.
+fn collect_text(view: &UIView, out: &mut Gathered) {
     for child in view.subviews().iter() {
         if child.isHidden() {
             continue;
         }
-        // SAFETY: an NSObject; asking whether it is a text view.
-        let is_text: bool =
-            unsafe { msg_send![&*child, isKindOfClass: crate::text_view::TextView::class()] };
-        if is_text {
-            let label: Option<Retained<NSString>> =
-                unsafe { msg_send![&*child, accessibilityLabel] };
-            if let Some(label) = label {
-                if !out.is_empty() {
-                    out.push(' ');
+        // Most are plain views: the class tells them without a walk up it.
+        let text = if child.class() == NshView::class() {
+            None
+        } else {
+            child.downcast_ref::<crate::text_view::TextView>()
+        };
+        let nsh = text.map(|t| &**t).or_else(|| child.downcast_ref());
+        if let Some(nsh) = nsh {
+            let props = nsh.ivars().props.borrow();
+            let a = &props.accessibility;
+            if a.hidden {
+                continue;
+            }
+            if let Some(label) = &a.label {
+                out.push(label, true);
+                if !is_container(a) || a.accessible == Some(true) {
+                    continue;
                 }
-                out.push_str(&label.to_string());
+            }
+        }
+        if let Some(text) = text {
+            // SAFETY: a text view answers its text, a string or nil.
+            let text: Option<Retained<NSString>> = unsafe { msg_send![text, accessibilityLabel] };
+            if let Some(text) = text {
+                out.push(&text.to_string(), false);
             }
         } else {
             collect_text(&child, out);
@@ -2189,6 +2241,105 @@ mod tests {
             })
             .collect();
         props
+    }
+
+    /// A view without a label is named by what it holds: the texts, and the
+    /// labels of the views in it, which VoiceOver does not reach inside it.
+    #[test]
+    fn a_view_is_named_by_the_labels_in_it() {
+        // SAFETY: the views live and go on this test's thread, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = |label: Option<&str>| {
+            // SAFETY: UIView's `init`.
+            let view: Retained<NshView> = unsafe { msg_send![NshView::alloc(mtm), init] };
+            view.set_accessibility_label(label.map(Arc::from));
+            view
+        };
+        let name = |view: &NshView| view.a11y_label().map(|l| l.to_string());
+
+        // A menu's trigger around the app's button, an icon without text:
+        // directly, and through one and two more views.
+        for between in 0..3 {
+            let trigger = view(None);
+            let mut at = trigger.clone();
+            for _ in 0..between {
+                let inner = view(None);
+                at.addSubview(&inner);
+                at = inner;
+            }
+            assert_eq!(name(&trigger), None);
+            let button = view(Some("Menu"));
+            button.addSubview(&view(None));
+            at.addSubview(&button);
+            assert_eq!(name(&trigger).as_deref(), Some("Menu"), "{between} between");
+            // Its label is read again each time, and its content is not read
+            // beside it.
+            button.addSubview(&view(Some("icon")));
+            button.set_accessibility_label(Some("More".into()));
+            assert_eq!(name(&trigger).as_deref(), Some("More"));
+            // The view's own label comes first.
+            trigger.set_accessibility_label(Some("Actions".into()));
+            assert_eq!(name(&trigger).as_deref(), Some("Actions"));
+        }
+
+        // Several are read in order; one hidden from VoiceOver or from
+        // sight, or with an empty label, is not.
+        let row = view(None);
+        let hidden = view(Some("decoration"));
+        hidden.ivars().props.borrow_mut().accessibility.hidden = true;
+        let unseen = view(Some("gone"));
+        unseen.setHidden(true);
+        for part in [
+            view(Some("Inbox")),
+            hidden,
+            unseen,
+            view(Some("")),
+            view(Some("3 unread")),
+        ] {
+            row.addSubview(&part);
+        }
+        assert_eq!(name(&row).as_deref(), Some("Inbox 3 unread"));
+
+        // A text keeps its words around a labelled view in it, and one that
+        // holds only such a view is named by it.
+        let text = |words: &str| {
+            let text = crate::text_view::TextView::new(mtm);
+            let content = nsh_core::AttributedText {
+                text: words.into(),
+                ..Default::default()
+            };
+            text.ivars().text.replace(Some(Arc::new(content)));
+            text
+        };
+        let paid = text("Paid with \u{fffc} today");
+        paid.addSubview(&view(Some("Visa")));
+        let row = view(None);
+        row.addSubview(&paid);
+        assert_eq!(name(&row).as_deref(), Some("Paid with \u{fffc} today"));
+        let icon = text("\u{fffc}");
+        icon.addSubview(&view(Some("Visa")));
+        let row = view(None);
+        row.addSubview(&icon);
+        assert_eq!(name(&row).as_deref(), Some("Visa"));
+
+        // A switch labelled like the text beside it is not read twice; two
+        // texts alike are.
+        let row = view(None);
+        row.addSubview(&text("Wi-Fi"));
+        row.addSubview(&view(Some("Wi-Fi")));
+        assert_eq!(name(&row).as_deref(), Some("Wi-Fi"));
+        let row = view(None);
+        row.addSubview(&text("1"));
+        row.addSubview(&text("1"));
+        assert_eq!(name(&row).as_deref(), Some("1 1"));
+
+        // A labelled group is read with what is in it.
+        let group = view(Some("Stats"));
+        group.ivars().props.borrow_mut().accessibility.role = AccessibilityRole::Group;
+        group.addSubview(&text("12 likes"));
+        let card = view(None);
+        card.addSubview(&group);
+        assert_eq!(name(&card).as_deref(), Some("Stats 12 likes"));
     }
 
     /// `increment` / `decrement` add the adjustable trait to the role's.
