@@ -802,8 +802,8 @@ fn front_next(lifetime: Duration) {
 }
 
 /// The user called the app while another one, or the taskbar, had the
-/// keyboard (a global shortcut, a press on its tray icon): the window it opens
-/// for that comes to the front.
+/// keyboard (a global shortcut, a press on its tray icon, or a link or second
+/// launch handed to it): the window it opens for that comes to the front.
 pub(crate) fn user_called() {
     front_next(CALLED_LIFETIME);
 }

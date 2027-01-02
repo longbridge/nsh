@@ -249,9 +249,11 @@ pub struct AppOptions {
     pub schemes: Vec<String>,
     /// The app runs once (nsh.json `singleInstance`, from the package's
     /// `nsh\app.json`): [`run_app`] hands a later launch's arguments and
-    /// working directory to the running instance, which brings its window
-    /// forward and tells the app (`Application.on("secondInstance", ...)`),
-    /// and exits before it opens a window.
+    /// working directory to the running instance and exits before it opens a
+    /// window; the running instance reports `reopen` and hands the launch to
+    /// the app (`Application.on("secondInstance", ...)`), keeping the host
+    /// hidden while any window the app opens or focuses for it comes to the
+    /// front.
     pub single_instance: bool,
     /// The file types the app opens (nsh.json `fileTypes`, from the
     /// package's `nsh\app.json`): [`run_app`] registers them for the
