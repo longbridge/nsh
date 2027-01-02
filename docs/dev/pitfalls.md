@@ -1336,7 +1336,8 @@ Things that were found the hard way. Read the section of the area you change bef
   height for the app's layout until the release sends the keyboard away.
 - **iOS, `keyboardDismissMode="interactive"`** (`RootView::follow_keyboard`, iOS 26+): UIKit moves the keyboard layout
   guide with the finger, without a notification and without laying out the view that owns the guide. A hidden view pinned
-  to the guide has it laid out, and the layout publishes the new inset. A keyboard let go to come back up moves for about
+  to the guide has it laid out, and the layout publishes the new inset; it is there only while such a scroll view is dragged
+  (`RootView::scroll_drag`), as it makes each layout of the root cost more. A keyboard let go to come back up moves for about
   60 ms, while the notification that follows says 383: its motion is taken from the layout, inside UIKit's animation.
   Before iOS 26 what makes room for the keyboard moves once the finger lifts.
 - **Android, passive press feedback**: `activeStyle` / `active:` and `android.ripple` observe a touch without

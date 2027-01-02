@@ -230,8 +230,8 @@ pub(crate) struct RootViewIvars {
     /// Where [`RootView::keyboard_guide`] reads the docked keyboard from
     /// ([`RootView::track_keyboard_guide`]).
     keyboard_guide: Cell<GuideSource>,
-    /// A hidden view on the keyboard layout guide
-    /// ([`RootView::track_keyboard_guide`]).
+    /// A hidden view on the keyboard layout guide, there while a finger can
+    /// move the keyboard ([`RootView::scroll_drag`]).
     keyboard_edge: OnceCell<Retained<UIView>>,
     /// Who moved the keyboard last ([`RootView::follow_keyboard`]).
     keyboard_drag: Cell<KeyboardDrag>,
@@ -1285,11 +1285,7 @@ impl RootView {
 
         // UIKit announces a keyboard that was let go once it is on its way
         // back, with the duration of one that opens: it is followed already.
-        if returned_already(
-            self.ivars().keyboard_drag.replace(KeyboardDrag::None),
-            current,
-            target,
-        ) {
+        if returned_already(self.release_keyboard(), current, target) {
             return;
         }
 
@@ -1333,32 +1329,62 @@ impl RootView {
             source.set(GuideSource::Made);
             let _ = self.keyboardLayoutGuide();
         }
-        if source.get() == GuideSource::Notified {
+    }
+
+    /// A finger starts (`true`) or stops dragging a scroll view that moves
+    /// the keyboard along ([`KeyboardDismissMode::Interactive`]).
+    ///
+    /// The guide alone moves without a layout of this view: meanwhile a view
+    /// on it has UIKit lay this one out each time. Not for longer, as it makes
+    /// every layout cost more.
+    ///
+    /// [`KeyboardDismissMode::Interactive`]: nsh_core::KeyboardDismissMode::Interactive
+    pub(crate) fn scroll_drag(&self, starts: bool) {
+        let ivars = self.ivars();
+        if !starts {
+            // One that was moved is followed until UIKit says where it goes.
+            if ivars.keyboard_drag.get() == KeyboardDrag::Held {
+                self.release_keyboard();
+            }
             return;
         }
-        // The guide alone moves without a layout of this view: a view on it
-        // has UIKit lay this one out each time.
-        let edge = self.ivars().keyboard_edge.get_or_init(|| {
+        if ivars.keyboard_drag.get() != KeyboardDrag::None
+            || ivars.keyboard_guide.get() != GuideSource::Followed
+            || ivars.keyboard.get().0 == Keyboard::Hidden
+        {
+            return;
+        }
+        ivars.keyboard_drag.set(KeyboardDrag::Held);
+        let edge = ivars.keyboard_edge.get_or_init(|| {
             let edge = UIView::new(self.mtm());
             edge.setHidden(true);
             edge.setTranslatesAutoresizingMaskIntoConstraints(false);
             edge
         });
-        // Not there yet, or removed with the views of the app before.
-        if edge.superview().is_none() {
-            self.addSubview(edge);
-            let guide = self.keyboardLayoutGuide();
-            NSLayoutConstraint::activateConstraints(
-                &NSArray::from_retained_slice(&[
-                    edge.topAnchor().constraintEqualToAnchor(&guide.topAnchor()),
-                    edge.leadingAnchor()
-                        .constraintEqualToAnchor(&self.leadingAnchor()),
-                    edge.widthAnchor().constraintEqualToConstant(0.0),
-                    edge.heightAnchor().constraintEqualToConstant(0.0),
-                ]),
-                self.mtm(),
-            );
+        self.addSubview(edge);
+        let guide = self.keyboardLayoutGuide();
+        NSLayoutConstraint::activateConstraints(
+            &NSArray::from_retained_slice(&[
+                edge.topAnchor().constraintEqualToAnchor(&guide.topAnchor()),
+                edge.leadingAnchor()
+                    .constraintEqualToAnchor(&self.leadingAnchor()),
+                edge.widthAnchor().constraintEqualToConstant(0.0),
+                edge.heightAnchor().constraintEqualToConstant(0.0),
+            ]),
+            self.mtm(),
+        );
+    }
+
+    /// Ends [`Self::scroll_drag`]; how far it had come.
+    fn release_keyboard(&self) -> KeyboardDrag {
+        let drag = self.ivars().keyboard_drag.replace(KeyboardDrag::None);
+        if drag != KeyboardDrag::None
+            && let Some(edge) = self.ivars().keyboard_edge.get()
+        {
+            // Its constraints go with it.
+            edge.removeFromSuperview();
         }
+        drag
     }
 
     /// The view is laid out at the size it had, as it is for each step of a
@@ -1369,9 +1395,7 @@ impl RootView {
     /// [`KeyboardDismissMode::Interactive`]: nsh_core::KeyboardDismissMode::Interactive
     fn follow_keyboard(&self) -> bool {
         let ivars = self.ivars();
-        if ivars.keyboard_guide.get() != GuideSource::Followed
-            || ivars.keyboard.get().0 == Keyboard::Hidden
-        {
+        if ivars.keyboard_drag.get() == KeyboardDrag::None {
             return false;
         }
         let duration = UIView::inheritedAnimationDuration(self.mtm());
@@ -2337,11 +2361,13 @@ fn uses_keyboard_layout_guide(mtm: MainThreadMarker) -> bool {
     os_version(mtm).0 >= 26
 }
 
-/// A finger that moves the keyboard ([`RootView::follow_keyboard`]).
+/// A finger that moves the keyboard ([`RootView::scroll_drag`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum KeyboardDrag {
-    /// A notification said last where the keyboard goes.
+    /// No finger is on it.
     None,
+    /// One drags a scroll view that can move it, and has not yet.
+    Held,
     /// The guide moved without one.
     Dragged,
     /// Let go, it is on its way back up.
