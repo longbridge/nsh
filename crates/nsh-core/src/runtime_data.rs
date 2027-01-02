@@ -1,7 +1,7 @@
 //! Data a runtime keeps out of its binary and loads when something first
 //! needs it. The web runtime leaves out the syntaxes that the highlighting
 //! of `TextView`, the `Editor` and `DiffView` parses code with
-//! (`nsh-syntaxes.bin`, 0.9 MB every page would download with `nsh.wasm`
+//! (`nsh-syntaxes.bin`, 1 MB every page would download with `nsh.wasm`
 //! otherwise): the page fetches the file on the first [`load`]. The native
 //! runtimes keep such data in their binaries and set no loader, so a
 //! [`load`] there answers `None` at once.

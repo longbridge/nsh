@@ -115,6 +115,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let accept_count = signal(0u32);
     let inline = signal(String::from("-"));
     let inline_delay = signal(props.inline_delay);
+    let enabled = signal(true);
     let read_only = signal(false);
     let selected = signal(String::from("0:0"));
     let suggested = props.items.clone();
@@ -139,6 +140,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         when: When::Always,
         ..Default::default()
     };
+    on_key_with("f5", always(), move |_| enabled.update(|v| *v = !*v));
     on_key_with("f6", always(), move |_| api(&|a| a.set_value("x".into())));
     on_key_with("f7", always(), move |_| {
         api(&|a| a.set_value("other".into()))
@@ -182,7 +184,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 })
                 .collect::<Vec<_>>(),
         )
-        .completion(true)
+        .completion(move || enabled.get())
         .completion_trigger_characters(vec![SharedString::from(".")])
         .inline_completion_delay(move || inline_delay.get())
         .read_only(move || read_only.get())
@@ -238,6 +240,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Selected {}", selected.get())))
         .child(text(move || format!("Inline {}", inline.get())))
         .child(text(move || format!("ReadOnly {}", read_only.get())))
+        .child(text(move || format!("Enabled {}", enabled.get())))
         .child(
             view()
                 .flex_row()
@@ -264,6 +267,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                     "show",
                     Box::new(|a| a.run(EditorCommand::ShowCompletions)),
                 ))
+                .child(button("show-direct", Box::new(|a| a.show_completions())))
                 .child(button("blur", Box::new(|a| a.blur())))
                 .child(button(
                     "edit",
@@ -310,6 +314,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                         .h(px(20.0))
                         .focusable(false)
                         .on_press(move || read_only.set(false)),
+                )
+                .child(
+                    view()
+                        .test_id("prepend-line")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .focusable(false)
+                        .on_press(move || value.set("TOP\nmid\nab cd".into())),
                 )
                 .child(button(
                     "answer-inline",
@@ -630,17 +642,31 @@ fn a_composition_keeps_the_decorations_of_its_row() {
 
 #[test]
 fn a_composition_follows_the_caret_to_another_line() {
-    let mut app = start(props("ab cd\nef"));
+    let mut app = start(HarnessProps {
+        controlled: true,
+        ..props("top\nab cd")
+    });
     typed(&mut app, "");
+    app.press_key("down").unwrap();
+    see(&mut app, "Selected 1:0");
     compose(&mut app, true, "da");
     see(&mut app, "daab cd");
-    // The caret moves down while composing: the composition goes along,
-    // the line it left shows its own text again.
-    app.press_key("down").unwrap();
-    see(&mut app, "daef");
-    assert_eq!(rows(&app, "ab cd"), 1);
-    assert_eq!(rows(&app, "daab cd"), 0);
-    see(&mut app, &value("ab cd\nef"));
+    // Arrow keys are suspended while composing so the IME keeps them.
+    app.press_key("up").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Selected 1:0"));
+    assert_eq!(rows(&app, "daab cd"), 1);
+    assert_eq!(rows(&app, "top"), 1);
+    // An external edit on an earlier line keeps the composition and shifts its
+    // row: the row it left shows its own text again.
+    app.press("id:prepend-line").unwrap();
+    see(&mut app, "Selected 2:0");
+    see(&mut app, "mid");
+    assert_eq!(rows(&app, "TOP"), 1);
+    assert_eq!(rows(&app, "mid"), 1);
+    assert_eq!(rows(&app, "daab cd"), 1);
+    assert_eq!(rows(&app, "damid"), 0);
+    see(&mut app, &value("TOP\nmid\nab cd"));
 }
 
 #[test]
@@ -1012,6 +1038,36 @@ fn escape_closes_the_list_and_a_non_word_character_ends_the_session() {
     typed(&mut app, " ");
     gone(&mut app, "process");
     see(&mut app, &value("pro "));
+}
+
+#[test]
+fn stepping_over_a_closing_bracket_closes_the_list() {
+    let mut app = start(props(""));
+    typed(&mut app, "(");
+    typed(&mut app, "pr");
+    see(&mut app, "process");
+    // The bracket is there already: the caret moves past it, no edit.
+    typed(&mut app, ")");
+    gone(&mut app, "process");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("(pr)\n"));
+    see(&mut app, "Accepted -");
+}
+
+#[test]
+fn stepping_over_a_closing_bracket_clears_the_inline_completion() {
+    let mut app = start(HarnessProps {
+        answer: false,
+        inline: Some("ln!".into()),
+        ..props("")
+    });
+    typed(&mut app, "(");
+    typed(&mut app, "print");
+    app.wait_for(r"text:/^Inline \d+ at 6$/").unwrap();
+    see(&mut app, "ln!");
+    typed(&mut app, ")");
+    gone(&mut app, "ln!");
+    see(&mut app, &value("(print)"));
 }
 
 #[test]
@@ -1408,8 +1464,8 @@ fn linked_snippet_choices_replace_and_undo_in_one_step() {
     });
     typed_at_end(&mut app, ".");
     app.press_key("enter").unwrap();
-    see(&mut app, &value("x .let a = 1;  b = 2; ok"));
-    see(&mut app, "Selected 0:14 0:3-0:6");
+    see(&mut app, &value("x .let a = 1; let b = 2; ok"));
+    see(&mut app, "Selected 0:14-0:17 0:3-0:6");
     see(&mut app, "const");
     app.press_key("down").unwrap();
     app.press_key("enter").unwrap();
@@ -1417,10 +1473,10 @@ fn linked_snippet_choices_replace_and_undo_in_one_step() {
     see(&mut app, "Selected 0:29-0:31");
     gone(&mut app, "const");
     app.press_key("ctrl+z").unwrap();
-    see(&mut app, &value("x .let a = 1;  b = 2; ok"));
-    see(&mut app, "Selected 0:14 0:3-0:6");
+    see(&mut app, &value("x .let a = 1; let b = 2; ok"));
+    see(&mut app, "Selected 0:14-0:17 0:3-0:6");
     app.press_key("tab").unwrap();
-    see(&mut app, "Selected 0:22-0:24");
+    see(&mut app, "Selected 0:25-0:27");
 }
 
 #[test]
@@ -2260,4 +2316,166 @@ fn typing_before_empty_stops_keeps_the_active_stop() {
     see(&mut app, "Selected 0:3-0:6");
     app.press_key("tab").unwrap();
     see(&mut app, "Selected 0:6");
+}
+
+#[test]
+fn ime_composition_suspends_snippet_and_editor_keys_until_commit() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    let keymap_updates = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = keymap_updates.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if matches!(item, nsh_core::MountItem::Keymap(_)) {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    typed_at_end(&mut app, ".");
+    see(&mut app, "fn");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .fn name(arg) {}"));
+    see(&mut app, "Selected 0:6-0:10");
+
+    // Starting a composition must not rebuild the mounted key table.
+    let before_start = keymap_updates.load(Ordering::SeqCst);
+    compose(&mut app, true, "ni");
+    see(&mut app, "x .fn nameni(arg) {}");
+    assert_eq!(
+        keymap_updates.load(Ordering::SeqCst),
+        before_start,
+        "composition start must not rebuild the keymap"
+    );
+
+    // Snippet, editor, clipboard, and direct completion commands no-op while
+    // composing so the OS input method owns Tab, Escape, arrows, and Backspace.
+    for key in [
+        "tab",
+        "shift+tab",
+        "escape",
+        "down",
+        "left",
+        "right",
+        "backspace",
+        "mod+x",
+    ] {
+        app.press_key(key).unwrap();
+    }
+    app.press("id:show-direct").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows(&value("x .fn name(arg) {}")));
+    assert!(app.shows("Selected 0:6-0:10"));
+    assert!(app.shows("x .fn nameni(arg) {}"));
+    assert!(app.shows("Requests 1"));
+
+    // Committing multi-byte CJK text updates snippet stop bounds and resumes
+    // snippet Tab / Shift+Tab cleanly.
+    sink_text(&mut app, "你好");
+    compose(&mut app, false, "");
+    see(&mut app, &value("x .fn 你好(arg) {}"));
+    gone(&mut app, "x .fn nameni(arg) {}");
+
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:9-0:12");
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "Selected 0:6-0:8");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:9-0:12");
+    typed(&mut app, "v");
+    see(&mut app, &value("x .fn 你好(v) {}"));
+
+    // A full composition start + commit at a caret emits zero keymap rebuilds.
+    let before_cycle = keymap_updates.load(Ordering::SeqCst);
+    compose(&mut app, true, "de");
+    see(&mut app, "x .fn 你好(vde) {}");
+    sink_text(&mut app, "v的");
+    compose(&mut app, false, "");
+    see(&mut app, &value("x .fn 你好(v的) {}"));
+    assert_eq!(
+        keymap_updates.load(Ordering::SeqCst),
+        before_cycle,
+        "composition start and end must not rebuild the keymap"
+    );
+}
+
+#[test]
+fn turning_completion_off_releases_enter() {
+    let mut app = start(props(""));
+    typed(&mut app, "pr");
+    see(&mut app, "print");
+    app.press_key("f5").unwrap();
+    see(&mut app, "Enabled false");
+    gone(&mut app, "print");
+    typed(&mut app, " ");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("pr \n"));
+    see(&mut app, "AcceptedCount 0");
+}
+
+#[test]
+fn turning_completion_back_on_drops_old_answers_and_accepts_new_ones() {
+    let mut app = start_paused(HarnessProps {
+        answer: false,
+        ..props("")
+    });
+    typed(&mut app, "pr");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Requests 1"));
+    assert!(app.shows("Inline 1 at 2"));
+    app.press_key("f5").unwrap();
+    see(&mut app, "Enabled false");
+    app.press_key("f5").unwrap();
+    see(&mut app, "Enabled true");
+    app.press("id:answer-inline").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(!app.shows("ln!()"));
+    app.press_key("f10").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(!app.shows("print"));
+    typed(&mut app, "i");
+    see(&mut app, "Requests 2");
+    app.press("id:answer").unwrap();
+    see(&mut app, "print");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("print"));
+    see(&mut app, "AcceptedCount 1");
+}
+
+#[test]
+fn turning_completion_off_cancels_the_typing_pause_and_clears_ghost_text() {
+    let mut app = start_paused(HarnessProps {
+        answer: false,
+        inline: Some("ln!()".into()),
+        ..props("")
+    });
+    typed(&mut app, "p");
+    app.press_key("f5").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Inline -"));
+    app.press_key("f5").unwrap();
+    typed(&mut app, "r");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("ln!()"));
+    app.press_key("f5").unwrap();
+    gone(&mut app, "ln!()");
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("pr  "));
+}
+
+#[test]
+fn turning_completion_off_keeps_the_accepted_snippets_stops() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg})")]),
+        ..props("")
+    });
+    typed(&mut app, "fn");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:3-0:7");
+    app.press_key("f5").unwrap();
+    see(&mut app, "Enabled false");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:8-0:11");
 }

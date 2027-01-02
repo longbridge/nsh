@@ -19,6 +19,8 @@ pub(crate) mod blob;
 mod encoding;
 mod event;
 mod fetch;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod file_bytes;
 mod format;
 mod iterator;
 mod streams;
@@ -34,6 +36,7 @@ use std::{
 
 use js::{Args, Closure, Ctx, Native, R, Raw, Throw, Trace, UNDEFINED, V};
 use rquickjs::qjs;
+pub(crate) use streams::readable::chunk_puller;
 
 /// The Rust data of an object of a web class.
 pub(crate) trait Object: Trace + Any {
@@ -267,6 +270,12 @@ pub(crate) struct Web {
     /// The requests in flight.
     pub(crate) fetches: rustc_hash::FxHashMap<crate::net::RequestId, fetch::Inflight>,
     pub(crate) next_fetch: crate::net::RequestId,
+    /// The class of large files' bytes ([`file_bytes`]) and its prototype,
+    /// once there was one.
+    #[cfg(not(target_arch = "wasm32"))]
+    file_class: qjs::JSClassID,
+    #[cfg(not(target_arch = "wasm32"))]
+    file_proto: V,
     /// What relative request URLs resolve against ([`crate::HostOptions`]
     /// `base_url`).
     pub(crate) base_url: Option<::url::Url>,
@@ -295,6 +304,10 @@ impl Web {
         self.blob_urls = Default::default();
         self.cached.clear();
         self.fetches.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.file_proto = V::undefined();
+        }
         self.date = V::undefined();
     }
 }

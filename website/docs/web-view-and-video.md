@@ -109,7 +109,7 @@ Events:
 |---|---|---|
 | `onLoadStart` | `WebViewNavigation` | A page started loading. |
 | `onLoad` | `WebViewNavigation` | A page finished loading. |
-| `onError` | `{ message, code? }` | Loading failed, the platform shows no web view (`code` `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`), or the page's process ended (`code` `"ERR_NSH_WEBVIEW_TERMINATED"`); both below. |
+| `onError` | `{ message, code?, url? }` | Loading failed, a navigation was refused (`code` `"ERR_ACCESS_DENIED"`, its address in `url`), the platform shows no web view (`code` `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`), or the page's process ended (`code` `"ERR_NSH_WEBVIEW_TERMINATED"`); the last two are below. |
 | `onNavigationStateChange` | `WebViewNavigation` | The URL, title, loading state or history changed. |
 | `onMessage` | `{ data: string }` | The page posted a message (below). |
 

@@ -42,6 +42,7 @@ pub mod i18n;
 pub mod id_table;
 pub mod image;
 pub mod input;
+mod input_count;
 pub mod js;
 pub mod keyboard;
 pub mod keymap;
@@ -58,6 +59,8 @@ pub mod open_url;
 mod ops;
 pub mod overlay;
 pub mod picker;
+#[doc(hidden)]
+pub mod pieces;
 pub mod platform;
 #[doc(hidden)]
 #[cfg(any(target_os = "android", all(test, unix)))]
@@ -131,8 +134,8 @@ macro_rules! __if_websocket {
     ({ $($yes:tt)* } else { $($no:tt)* }) => { $($no)* };
 }
 
-/// The native WebSocket client's crates, for `nsh-js`'s global `WebSocket`
-/// ([`__if_websocket!`]).
+/// The native WebSocket client's crates and how it connects, for `nsh-js`'s
+/// global `WebSocket` ([`__if_websocket!`]).
 #[doc(hidden)]
 #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
 pub mod __websocket {
@@ -140,6 +143,14 @@ pub mod __websocket {
     pub use rustls;
     pub use rustls_platform_verifier;
     pub use tokio_tungstenite;
+
+    /// A connection to the first of a host's `addresses` that answers, or the
+    /// last error (`None` without an address).
+    pub async fn connect(
+        addresses: impl Iterator<Item = std::net::SocketAddr>,
+    ) -> Result<tokio::net::TcpStream, Option<std::io::Error>> {
+        crate::runtime::tcp::connect(addresses).await
+    }
 }
 
 /// Declares thread-local statics as std's `thread_local!` does; on Android

@@ -17,7 +17,7 @@ use nsh_core::{
     SharedResize, ViewStyle,
     geometry::{Point, Size, px, size},
 };
-pub(crate) use nsh_platform_apple::outline::{add_rounded, inset, rounded};
+pub(crate) use nsh_platform_apple::outline::{add_rounded, add_rounded_to, inset, rounded};
 use nsh_platform_apple::{
     border_parts::{self, parts_path},
     gradient_layer, outline,
@@ -275,6 +275,12 @@ impl Decor {
                     .map(|(c, _)| &*(&**c as *const CGImage as *const AnyObject)),
             )
         };
+    }
+
+    /// The layer of the image itself, for tests.
+    #[cfg(test)]
+    pub(crate) fn picture_layer(&self) -> &CALayer {
+        self.picture.as_deref().unwrap()
     }
 
     /// How the image fits the view.

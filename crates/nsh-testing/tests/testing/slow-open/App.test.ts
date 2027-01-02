@@ -1,8 +1,8 @@
-// Run on a platform host that takes 400 ms to start and then fails: the start
-// is no part of the 200 ms a test has.
+// Run where an app takes 400 ms to open and then fails, in its build or in
+// its platform host's start: that is no part of the 200 ms a test has.
 import { expect, open, test } from "nsh/test";
 
-test("a host's start does not count", async () => {
+test("opening an app does not count", async () => {
   await expect(open("./App.tsx")).rejects.toThrow("no such device");
 }, 200);
 

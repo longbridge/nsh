@@ -250,7 +250,8 @@ desktop browsers, with an iPad's pointer or a Mac's mouse on iOS, and with a mou
 | `onMouseEnter` | `.on_mouse_enter(..)` | `(e: MouseEvent) => void` | The mouse came over the view or a view inside it (the DOM's `mouseenter`). |
 | `onMouseMove` | `.on_mouse_move(..)` | `(e: MouseEvent) => void` | The mouse moved over the view (or a view inside it), with or without a button down, or a modifier key was pressed or released while it rests there with none down (the DOM's `mousemove`). |
 | `onMouseLeave` | `.on_mouse_leave(..)` | `(e: MouseEvent) => void` | The mouse left the view and the views inside it, or the window; `e` is where it was last (the DOM's `mouseleave`). |
-| `onMouseUp` | `.on_mouse_up(..)` | `(e: MouseEvent) => void` | A mouse button was released over the view or a view inside it (the DOM's `mouseup`): `button` names it (`"left"`, `"right"`, `"middle"`, `"back"`, `"forward"`), with `position`, `pagePosition` and `modifiers`. Every listener around the view under the pointer hears it, inside out. The primary button's release also reports `onPressUp`. A release outside the view is not reported: the event has no pointer capture. Desktops (Windows, macOS, Linux, GPUI), the terminal and the web; iOS and Android never report it. |
+| `onMouseDown` | `.on_mouse_down(..)` | `(e: MouseEvent) => void` | A mouse button went down over the view or a view inside it (the DOM's `mousedown`), with the same fields as `onMouseUp`. It comes before the `onPressDown` or `onContextMenu` of the same press. The view then hears that button's `onMouseUp` wherever it is released, outside the view and the window too, so a press forwarded to a remote desktop or a game always ends. On the same platforms as `onMouseUp`. |
+| `onMouseUp` | `.on_mouse_up(..)` | `(e: MouseEvent) => void` | A mouse button was released over the view or a view inside it (the DOM's `mouseup`): `button` names it (`"left"`, `"right"`, `"middle"`, `"back"`, `"forward"`), with `position`, `pagePosition` and `modifiers`. Every listener around the view under the pointer hears it, inside out. The primary button's release also reports `onPressUp`. A release outside the view is reported only when the view's `onMouseDown` heard the press. Desktops (Windows, macOS, Linux, GPUI), the terminal and the web; iOS and Android never report it. |
 
 Like CSS `:hover` and the DOM's `mouseenter`, a view counts as hovered while the mouse is over it or over anything
 inside it, so the views around the one under the mouse hear `onMouseEnter` too (from the outside in; `onMouseLeave`
@@ -266,7 +267,7 @@ the app does.
 transforms undone), `pagePosition` in the root view it is in, as touches give it, the `modifiers` held (`control`,
 `alt`, `shift`, `platform`: Command on Apple platforms, the Windows key elsewhere), `pressedButton`, the button held
 down (`"left"`, `"right"`, `"middle"`, `"back"` or `"forward"`, GPUI's `MouseButton`) or `null` (`null` at a release),
-and `button`, the button that changed at this event: the released one on `onMouseUp`, `null` on a move; in Rust
+and `button`, the button that changed at this event: the pressed one on `onMouseDown`, the released one on `onMouseUp`, `null` on a move; in Rust
 `position`, `page_position`, `modifiers`, `pressed_button` and `button`. On the desktops and the web a drag is also a
 touch (`onTouchMove`,
 the responder), and its moves reach `onMouseMove` with `pressedButton` set: feedback that only follows the hover skips
@@ -726,6 +727,7 @@ activates its pan, so drags inside scroll views leave the other axis to them
 | `accessibilityControls` | `.accessibility_controls(..)` | `ViewRef \| readonly ViewRef[] \| null` | The elements this control operates, such as the direct rows a disclosure expands. |
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | The element whose text describes this one: a field's error line ([Accessibility](../docs/accessibility.md#an-element-that-describes-another)). |
 | `accessibilityValue` | `.accessibility_value(..)` | `{ min?, max?, now?, text? }` | The value of a range or textual element. |
+| `accessibilityOrientation` | `.accessibility_orientation(..)` | `"horizontal" \| "vertical"` | The axis a slider, a splitter, a tab list or a toolbar runs along. |
 | `accessibilityElementsHidden` | | `boolean` | Hides the view and its subtree from assistive technologies. |
 | `accessibilityLiveRegion` | `.accessibility_live_region(..)` | `"none" \| "polite" \| "assertive"` | How changes of the view are announced by themselves: TalkBack on Android, VoiceOver on macOS, the web's `aria-live`, a live region on Windows. |
 | `importantForAccessibility` | | `"auto" \| "yes" \| "no" \| "no-hide-descendants"` | Whether the view is exposed. |

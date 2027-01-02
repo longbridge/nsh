@@ -290,11 +290,12 @@ pub(super) fn area(
             Nudge::Min => (s, 0.0),
             Nudge::Max => (s, 100.0),
         };
-        picker.set(now.with_triple(
+        if picker.set(now.with_triple(
             ColorSpace::Hsb,
             [h, s.clamp(0.0, 100.0), b.clamp(0.0, 100.0)],
-        ));
-        picker.end();
+        )) {
+            picker.end();
+        }
     };
     let cancel_drag = move || {
         if let Some(active) = drag.replace(None)
@@ -322,7 +323,9 @@ pub(super) fn area(
             cancel_drag();
             return;
         }
-        if drag.replace(None).is_some() {
+        if let Some(active) = drag.replace(None)
+            && active.changed
+        {
             picker.end();
         }
     };

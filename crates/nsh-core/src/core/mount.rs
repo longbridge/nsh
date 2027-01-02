@@ -55,6 +55,9 @@ impl<M: TextEngine> Core<M> {
             }
             self.invalidate_parent_column(key);
             self.font_sized_changed(key);
+        } else if inline && let Some(layout) = node.layout {
+            // Laid out by what it was in, if at all.
+            self.layout.set_fitted(layout, Fitted::NEVER);
         }
         self.sync_reclaim_self(key);
         // Other elements inside text are not supported; they are ignored. A
@@ -76,12 +79,30 @@ impl<M: TextEngine> Core<M> {
             // Put back, or moved: maybe to another window.
             self.smooth_stale |= self.smooth_windows;
             let created = node.created;
-            if node.prop_bits & prop_bit::WAITS_APART != 0 {
-                self.rejoin_paced(key);
+            let bits = node.prop_bits;
+            if bits & (prop_bit::WAITS_APART | prop_bit::HOLDS_CULLED) != 0 {
+                if bits & prop_bit::WAITS_APART != 0 {
+                    self.rejoin_paced(key);
+                }
+                if bits & prop_bit::HOLDS_CULLED != 0 {
+                    self.culled_moved(key);
+                }
             }
             return created;
         }
-        let has_attachments = self.attachment_blocks.contains(&key);
+        // Only a text built with views in it can be among them.
+        let has_attachments = node.kind == Kind::Text
+            && !self.attachment_blocks.is_empty()
+            && (!node.rare().attached.is_empty()
+                || matches!(
+                    node.layout.and_then(|l| self.layout.get_node_context(l)),
+                    Some(LeafContext::Text(cx)) if !cx.text.attachments.is_empty()
+                ))
+            && self.attachment_blocks.contains(&key);
+        debug_assert!(
+            has_attachments || node.kind != Kind::Text || !self.attachment_blocks.contains(&key),
+            "listed, but built without a view"
+        );
         let was_opaque_overlay = node.is_overlay();
         let (parent, u, n) = (
             node.parent,
@@ -89,6 +110,8 @@ impl<M: TextEngine> Core<M> {
             node.reclaim_nodes as i32,
         );
         node.created = true;
+        // What it holds is held back again below.
+        node.prop_bits &= !prop_bit::HOLDS_CULLED;
         self.pace.made += 1;
         if !self.cull_walking {
             self.cull_epoch += 1;
@@ -110,6 +133,7 @@ impl<M: TextEngine> Core<M> {
         let culled_frame = std::mem::take(&mut node.culled)
             .then_some(node.frame)
             .filter(|f| !f.origin.x.0.is_nan());
+        let follows = node.rare().follow.is_some();
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
         if node.kind == Kind::Modal {
@@ -123,7 +147,7 @@ impl<M: TextEngine> Core<M> {
         // `laid_follower` of it, so `place_follower` has nothing to place:
         // lay it out again, which does.
         if culled_frame.is_some()
-            && self.nodes[key as usize].rare().follow.is_some()
+            && follows
             && let Some(layout) = self.nodes[key as usize].layout
         {
             self.layout.mark_dirty(layout);
@@ -152,7 +176,7 @@ impl<M: TextEngine> Core<M> {
         let keep_emitted = culled_frame.is_some()
             && node.emitted.is_some()
             && !matches!(kind, Kind::Input | Kind::Scroll)
-            && node.rare().follow.is_none()
+            && !follows
             && self.layout.grid().is_none();
         let mut flags = self.mount_state_inner(key, keep_emitted);
         let node = &mut self.nodes[key as usize];
@@ -162,6 +186,12 @@ impl<M: TextEngine> Core<M> {
                 rare.attached.clear();
             }
             flags |= dirty::TEXT_BUILD;
+            // What is around it may have got wider while it was culled.
+            if let Some(layout) = node.layout
+                && self.text_cx(layout).cut != Cut::Around
+            {
+                self.queue_widened(key, layout);
+            }
         }
         self.mount.push(MountItem::Create {
             id,
@@ -428,6 +458,10 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(input) = node.input.as_mut() {
             input.content = None;
+            // The new view was sent no value yet.
+            input.serial = 0;
+            input.count &= crate::input_count::EDITS;
+            input.typed = None;
             flags |= dirty::INPUT;
             if !input.value.is_empty() {
                 flags |= dirty::INPUT_VALUE;
@@ -927,11 +961,16 @@ impl<M: TextEngine> Core<M> {
                     });
                 }
                 if flags & dirty::INPUT_VALUE != 0 {
-                    self.mount.push(MountItem::InputValue {
-                        id,
-                        text: input.value.clone(),
-                        count: input.count,
-                    });
+                    let (text, count) = (input.value.clone(), input.count);
+                    let serial = crate::input_count::next_serial(input.serial);
+                    let count = crate::input_count::with_serial(count, serial);
+                    self.mount.push(MountItem::InputValue { id, text, count });
+                    if let Some(input) = self.nodes[key as usize].input.as_mut() {
+                        if input.typed.is_some() {
+                            input.value_sent();
+                        }
+                        input.serial = serial;
+                    }
                 }
             }
             if flags & dirty::TEXT_MOUNT != 0 {

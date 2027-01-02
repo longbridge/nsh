@@ -407,8 +407,11 @@ impl Code {
 pub(super) fn spans(text: &str, tex: bool) -> (Vec<Span>, Option<Span>) {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
+    // Most text has neither, and every step of the repair asks for its code.
+    let Some(mut i) = bytes.iter().position(|b| matches!(b, b'`' | b'\\')) else {
+        return (spans, None);
+    };
     let mut ends = TexEnd::default();
-    let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
             if tex && let Some(end) = ends.end(text, i) {
@@ -623,21 +626,101 @@ fn destination_end(bytes: &[u8], from: usize) -> Option<usize> {
 }
 
 /// An HTML tag (or autolink) being typed at the end, removed: `<`, `<di`,
-/// `<a href="x`, `</`.
+/// `<a href="x`, `</`. A less-than sign (`a<b, else`) and its text stay.
 fn tag(text: &str) -> Option<String> {
     let lt = text.rfind('<')?;
     if text[lt..].contains('>') || (lt > 0 && text.as_bytes()[lt - 1] == b'\\') {
         return None;
     }
     let after = &text[lt + 1..];
-    let tagged = after
-        .chars()
-        .next()
-        .is_none_or(|c| c.is_ascii_alphabetic() || c == '/' || c == '!');
-    if !tagged || after.contains('\n') || !Code::of(text, true).outside(lt) {
+    if !tag_typed(after) || after.contains('\n') || !Code::of(text, true).outside(lt) {
         return None;
     }
     Some(text[..lt].trim_end_matches([' ', '\t']).to_owned())
+}
+
+/// Whether `after`, what follows the last `<`, may be a tag or an autolink
+/// whose `>` has not arrived.
+fn tag_typed(after: &str) -> bool {
+    match after.chars().next() {
+        None | Some('!') => return true,
+        Some('/') => {
+            return after[1..]
+                .trim_end_matches([' ', '\t'])
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        }
+        Some(c) if c.is_ascii_alphabetic() => {}
+        Some(_) => return false,
+    }
+    // A tag's name, a URL's scheme or the start of a mail address.
+    let name = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+');
+    let (name, rest) = after.split_at(after.bytes().take_while(name).count());
+    match rest.chars().next() {
+        None => true,
+        Some(' ' | '\t') => {
+            name.ends_with(|c: char| c.is_ascii_alphanumeric()) && attributes_typed(rest)
+        }
+        Some('/') => rest.len() == 1,
+        Some('@') => rest[1..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')),
+        Some(':') => {
+            !rest.contains(char::is_whitespace) && (rest.is_ascii() || rest.starts_with("://"))
+        }
+        Some(_) => false,
+    }
+}
+
+/// Whether `rest`, what follows a tag's name, may be its attributes, the
+/// last one being typed. A word that ended with no `=` after it is prose
+/// (`a<b then `), but for the attributes written without a value.
+fn attributes_typed(mut rest: &str) -> bool {
+    // A section's first: what streamed Markdown writes.
+    const BOOLEAN: &[&str] = &[
+        "open",
+        "allowfullscreen",
+        "async",
+        "autofocus",
+        "autoplay",
+        "checked",
+        "controls",
+        "default",
+        "defer",
+        "disabled",
+        "download",
+        "formnovalidate",
+        "hidden",
+        "inert",
+        "ismap",
+        "itemscope",
+        "loop",
+        "multiple",
+        "muted",
+        "nomodule",
+        "novalidate",
+        "playsinline",
+        "readonly",
+        "required",
+        "reversed",
+        "selected",
+    ];
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        let name = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':');
+        let (name, after) = rest.split_at(rest.bytes().take_while(name).count());
+        if after.is_empty() {
+            return true;
+        }
+        if after.trim_start_matches([' ', '\t']).starts_with('=') {
+            return !name.is_empty();
+        }
+        if !BOOLEAN.iter().any(|b| b.eq_ignore_ascii_case(name)) {
+            // The end of a tag closed in itself (`<br /`).
+            return after == "/";
+        }
+        rest = after;
+    }
 }
 
 /// Inline code and emphasis (`**`, `*`, `__`, `_`, `~~`) and formulas
@@ -921,6 +1004,49 @@ mod tests {
         check("Visit <https://exa", "Visit");
         check("<b>x</b>", "<b>x</b>");
         check("`[x`", "`[x`");
+    }
+
+    /// A less-than sign before a word is no tag being typed once what
+    /// follows it cannot be one: only the last word or two wait for that.
+    #[test]
+    fn less_than_signs() {
+        for text in [
+            "当 i<n 时循环继续执行，直到结束。然后",
+            "若 a<b，则",
+            "If a<b then the loop goes on",
+            "Use `x` if a<b, else `y`. Then go on.",
+            "while (i<n && !done",
+            "a<b/c and",
+            "Keep a<b. Then",
+            "Visit <https://a.dev now",
+            "Ends </here or",
+        ] {
+            check(text, text);
+        }
+        check("If a<b", "If a");
+        check("If a<b then", "If a");
+        check("若 a<b，**则", "若 a<b，**则**");
+        // Tags and autolinks, as far as they have arrived.
+        for tag in [
+            "<br/",
+            "<br /",
+            "</details",
+            "</div ",
+            "<!-- a note, not",
+            "<a href",
+            "<a href=\"x\" title=\"y z",
+            "<a href = ",
+            "<img alt=\"a, b\" width=2",
+            "<details open ",
+            "<details open class=\"x",
+            "<input disabled type",
+            "<video playsinline controls src",
+            "<https://例え.jp/あ",
+            "<mailto:a@b.c",
+            "<jo.doe+a@b-c.d",
+        ] {
+            check(&format!("Some {tag}"), "Some");
+        }
     }
 
     #[test]

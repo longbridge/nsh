@@ -440,7 +440,7 @@ const EXTENSIONS: &[Extension] = &[Extension {
 /// re-export, the declarations' type re-export.
 const HAND_WRITTEN: &[(&str, &str, &str)] = &[(
     "nsh/mobile",
-    "export { Icon, InputAccessoryView, isAvailable } from \"nsh:mobile\";",
+    "export { Icon, InputAccessoryView, isAvailable, setSupportedOrientations } from \"nsh:mobile\";",
     "export type { InputAccessoryViewProps } from \"nsh:mobile\";",
 )];
 
@@ -864,7 +864,10 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
             "const defaultExport: {ty} = {{\n{default_members}}};\nexport default defaultExport;"
         );
     }
-    let core_types: Vec<_> = core_types.into_iter().collect();
+    // (A set's own type of such a name is the one its components mean.)
+    let core_types: Vec<_> = (core_types.into_iter())
+        .filter(|t| !types.contains(t))
+        .collect();
     let _ = writeln!(
         out,
         "import type {{ {} }} from \"nsh:types\";",

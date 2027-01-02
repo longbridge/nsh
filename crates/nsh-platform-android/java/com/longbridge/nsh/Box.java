@@ -481,6 +481,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * outer box's to take.
      */
     boolean contentWrapper;
+
+    /** Whether it may take a touch itself: not a wrapper ({@link #contentWrapper}), nor a box-none box. */
+    private boolean takesTouches() {
+        return !contentWrapper && pointerEvents != 2;
+    }
+
     private Path clipPath;
 
     private Path clipPath() {
@@ -612,6 +618,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         /** The layout animation moving the view, if any, and where it ends: the frame the layout gave it. */
         android.animation.Animator mover;
         int toTop, toBottom;
+        /** The batch that led the view, a list's row, which has not started to slide ({@link Mounter#startShort}). */
+        int led;
 
         Frame() {
             super(0, 0);
@@ -890,8 +898,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             }
         }
         if (child != shaderTexture && child != gpuTexture && child != content) {
-            Box owner = scaling();
-            if (owner == null) {
+            if (scaling() == null) {
                 if (BACKDROPS && Backdrop.recording
                         && (Backdrop.flattening && Backdrop.drawWithoutNode(canvas, this, child)
                                 || Backdrop.drawKept(canvas, this, child))) {
@@ -899,12 +906,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 }
                 return super.drawChild(canvas, child, drawingTime);
             }
-            // A shared element's move scales the children it laid out at their size to its current one,
-            // inside the clip, computed per frame as the frame moves.
-            float k = owner.getWidth() / owner.followWidth;
+            // Inside the clip, computed per frame as the frame moves.
+            SCALED.reset();
+            scaleChild(child, SCALED);
             canvas.save();
-            canvas.translate(0, (owner.getHeight() - owner.followHeight * k) / 2);
-            canvas.scale(k, k);
+            canvas.concat(SCALED);
             boolean more = super.drawChild(canvas, child, drawingTime);
             canvas.restore();
             return more;
@@ -922,6 +928,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         canvas.restore();
         return more;
     }
+
+    /** How {@link #drawChild} draws the child it is at, where a shared element's move scales it; reused. */
+    private static final android.graphics.Matrix SCALED = new android.graphics.Matrix();
 
     /** {@code child} drawn as it is, for the picture {@link Backdrop#drawKept} keeps of it. */
     void drawChildAnew(Canvas canvas, View child) {
@@ -1406,9 +1415,18 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         int m = screen() ? 0 : shaderOverflow;
         int w = v.getWidth() + 2 * m, h = v.getHeight() + 2 * m;
         boolean backdrop = input == BACKDROP;
+        long handle = mounter.handle();
+        // Out of a window no WebView draws, and there may be no limit to ask for yet.
+        if (isAttachedToWindow() && Pictures.tooLarge(w, h)) {
+            Pictures old = backdrop ? backdropPictures : pictures;
+            if (old != null) old.release();
+            // libnsh lets the last one go and says why: the children show as they are.
+            boolean wantsFrame = Native.shaderInput(handle, id, input, null, w, h, w * 4);
+            if (wants != null) wants[0] |= wantsFrame;
+            return false;
+        }
         if (backdrop && backdropPictures == null) backdropPictures = new Pictures();
         if (!backdrop && pictures == null) pictures = new Pictures();
-        long handle = mounter.handle();
         return (backdrop ? backdropPictures : pictures).take(w, h, canvas -> {
             canvas.translate(m, m);
             if (backdrop) Pictures.drawBehind(canvas, v);
@@ -1565,6 +1583,19 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private Box scaling() {
         Box owner = contentWrapper && getParent() instanceof Box ? (Box) getParent() : this;
         return owner.followScale ? owner : null;
+    }
+
+    /**
+     * Adds to {@code to}, which takes what is in this box somewhere, how {@code child} is drawn in it: a shared
+     * element's move scales the children it laid out at their size to its current one.
+     */
+    void scaleChild(View child, android.graphics.Matrix to) {
+        // The wrapper is drawn as it is, and scales what it wraps.
+        Box owner = child == content ? null : scaling();
+        if (owner == null) return;
+        float k = owner.getWidth() / owner.followWidth;
+        to.preTranslate(0, (owner.getHeight() - owner.followHeight * k) / 2);
+        to.preScale(k, k);
     }
 
     /** Whether a shared element's move scales its children. */
@@ -2791,8 +2822,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-        if (contentWrapper) return false;
-        if (pointerEvents == 2) return false;
+        if (!takesTouches()) return false;
         boolean pressable = pressable(), pannable = pannable(), twoFinger = twoFinger();
         if (!pressable && !pannable && !twoFinger) {
             // A pan gate keeps the touches that go down on it, as UIKit's hit test gives them to it: left untaken, the
@@ -2809,7 +2839,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         }
         float density = mounter.density;
         if (pressable) at.track(e);
-        if (pressable) longOnly.forward(e, mounter.handlesTap(id), mounter);
+        if (pressable) longOnly.forward(e, mounter.handlesTap(id), wants(Native.LONG_PRESS), false, mounter);
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 panDown(e.getRawX(), e.getRawY());
@@ -2955,17 +2985,19 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             this.view = view;
         }
 
-        Box target() {
-            return target;
-        }
-
-        void forward(MotionEvent e, boolean taps, Mounter mounter) {
+        /**
+         * Hands the touch on, unless what it is on listens to {@code taps} itself. Where that has a long press of its
+         * own ({@code held}), the box gets none. {@code holds}: to a box that only listens to long presses too.
+         */
+        void forward(MotionEvent e, boolean taps, boolean held, boolean holds, Mounter mounter) {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
                 target = null;
                 if (taps) return;
                 for (ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
-                    if (p instanceof Box && mounter.handlesTap(((Box) p).id)) {
+                    if (!(p instanceof Box) || !((Box) p).takesTouches()) continue;
+                    int id = ((Box) p).id;
+                    if (holds ? mounter.handlesPress(id) : mounter.handlesTap(id)) {
                         target = (Box) p;
                         break;
                     }
@@ -2979,6 +3011,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_MOVE
                     && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) return;
             send(to, e, action);
+            if (held && action == MotionEvent.ACTION_DOWN) to.removeCallbacks(to.longPress);
         }
 
         /** The view's long press fired: the taps' box gets no press. */

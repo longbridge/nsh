@@ -208,6 +208,11 @@ mod tests {
             let value: serde_json::Value = serde_json::from_str(data).expect(language);
             assert!(value.get("numbers").is_some(), "{language}");
             assert!(value.get("dates").is_some(), "{language}");
+            // Runtimes up to 0.12 leave out a language without all of these.
+            for style in ["long", "short", "narrow"] {
+                let units = value["relative"][style].as_object().expect(language);
+                assert_eq!(units.len(), 8, "{language} {style}");
+            }
         }
         assert!(language_data("en").is_none());
         let english: serde_json::Value = serde_json::from_str(ENGLISH).unwrap();

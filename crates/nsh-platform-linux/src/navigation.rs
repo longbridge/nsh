@@ -2581,6 +2581,116 @@ mod tests {
         });
     }
 
+    /// A page `id` in `parent`, on a background that is white in a light
+    /// window and black in a dark one.
+    fn mount_page(surface: &Rc<Surface>, parent: NodeId, id: NodeId) {
+        apply(
+            surface,
+            &[
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Screen,
+                },
+                MountItem::ScreenConfig {
+                    id,
+                    config: Box::default(),
+                },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+        surface
+            .nav
+            .borrow_mut()
+            .set_background(surface, AdaptiveColor::rgb(0xffffff, 0x000000));
+        end_batch(surface);
+    }
+
+    /// Whether page `id` shows the background of a dark window.
+    fn page_is_dark(surface: &Surface, id: NodeId) -> bool {
+        let fill = surface.nav.borrow().screens[&id].backdrop.imp().fill.get();
+        fill == Some(crate::decor::rgba(rgb(0x000000).into()))
+    }
+
+    /// The main window's `colorScheme`, as the app sets it.
+    fn set_main_scheme(surface: &Rc<Surface>, scheme: Option<nsh_core::platform::ColorScheme>) {
+        use nsh_core::desktop::{DesktopCommand, WindowAttributes};
+
+        let mut attributes = WindowAttributes::default();
+        attributes.color_scheme = Some(scheme);
+        apply(
+            surface,
+            &[MountItem::Command {
+                id: ROOT_ID,
+                command: nsh_core::Command::Desktop(Box::new(DesktopCommand::SetAttributes(
+                    Box::new(attributes),
+                ))),
+            }],
+        );
+        end_batch(surface);
+    }
+
+    #[test]
+    fn a_page_follows_the_main_windows_color_scheme() {
+        use nsh_core::platform::ColorScheme;
+
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let window = show(&surface);
+            mount_page(&surface, ROOT_ID, 6);
+            assert!(!page_is_dark(&surface, 6));
+            set_main_scheme(&surface, Some(ColorScheme::Dark));
+            assert!(page_is_dark(&surface, 6), "the window's own scheme");
+            set_main_scheme(&surface, None);
+            assert!(!page_is_dark(&surface, 6), "the app's again");
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_page_in_another_window_does_not_follow_the_main_windows_color_scheme() {
+        use nsh_core::{desktop::DesktopCommand, platform::ColorScheme};
+
+        gtk_test::run(|| {
+            const OTHER: NodeId = 20;
+
+            let surface = gtk_test::surface();
+            let window = show(&surface);
+            mount_page(&surface, ROOT_ID, 6);
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: OTHER,
+                        kind: ViewKind::Modal,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: OTHER,
+                        before: None,
+                    },
+                    MountItem::Command {
+                        id: OTHER,
+                        command: nsh_core::Command::Desktop(Box::new(DesktopCommand::OpenWindow(
+                            Box::default(),
+                        ))),
+                    },
+                ],
+            );
+            mount_page(&surface, OTHER, 7);
+            set_main_scheme(&surface, Some(ColorScheme::Dark));
+            assert!(page_is_dark(&surface, 6));
+            assert!(!page_is_dark(&surface, 7), "a page there before");
+            mount_page(&surface, OTHER, 8);
+            assert!(!page_is_dark(&surface, 8), "a page made later");
+            crate::window::clear(&surface);
+            window.destroy();
+        });
+    }
+
     /// A page comes in and goes at once by default; one with
     /// `animation="slide"` moves.
     #[test]

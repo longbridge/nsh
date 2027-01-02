@@ -20,6 +20,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{geometry::CellBounds, key_scheme::EditAction};
 
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
+
 pub(crate) struct EditContext<'a> {
     pub(crate) config: &'a InputConfig,
     pub(crate) kill: &'a mut String,
@@ -82,9 +86,10 @@ impl Field {
     /// JS's text, unless the user typed since JS saw `count`. True when it
     /// is dropped as stale: a selection JS set with it is stale too.
     pub(crate) fn set_value(&mut self, text: &str, count: u32) -> bool {
-        if count < self.count {
+        if count & EDITS < self.count & EDITS {
             return true;
         }
+        self.count = count;
         if text != self.model.text() {
             self.model.set_text(text);
             self.layout_key = None;
@@ -158,6 +163,16 @@ impl Field {
         }
         self.goal_column = None;
         self.report(id, control, inserted.is_some());
+    }
+
+    /// `insertText`: `text` in place of the selection, as the user's edit.
+    /// Whether anything changed, for the app to be told.
+    pub(crate) fn replace(&mut self, config: &InputConfig, text: &str) -> bool {
+        if !config.editable {
+            return false;
+        }
+        self.goal_column = None;
+        self.model.insert(text, config.max_length).is_some()
     }
 
     pub(crate) fn paste(

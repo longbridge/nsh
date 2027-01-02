@@ -239,7 +239,8 @@
 - **`cursor`** keeps every CSS keyword in the core. The web and GTK use `Cursor::name` directly, except that
   `auto` inherits. Android uses its pointer icons for `context-menu`, `alias`, `copy` and `cell`. AppKit and GPUI
   have the first three and show the arrow for `cell`. Windows adds a menu, shortcut or plus badge to the user's
-  arrow (`cursor.rs`), keeping its hot spot, and shows the plain arrow for `cell`. UIKit keeps the system pointer.
+  arrow (`cursor.rs`), keeping its hot spot, and draws a thick plus for `cell`, with its hot spot in the center.
+  UIKit keeps the system pointer.
   Where the platform shares a shape, `all-scroll` uses `move`'s and `no-drop` uses `not-allowed`'s.
   For resizing, `col-resize` / `row-resize` are a divider's (arrows on both sides of a bar),
   `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` an edge's or corner's both ways (no bar),
@@ -401,8 +402,12 @@
   window, first the app and the dialogs under it, drawn into a picture; at the size where the
   blur's deviation is 4 px, nothing off screen), blurred and its colors filtered by a `RenderEffect`, drawn stretched and clipped under the
   view's background; box shadows are drawn once into small bitmaps and stretched in slices (`Decor.drawCachedShadow`).
-  WebViews sampled by a backdrop share a hardware layer so their functor renders at the page's size, not the smaller
-  filter layer's viewport. The layer is released when no backdrop samples the page; ordinary WebViews keep no extra layer.
+  A WebView that a backdrop samples is drawn once, into a layer the window and the backdrops show (`WebLayer.java`): its
+  functor paints for the place and size it is drawn at, so a page drawn into both would paint for one, then for the other,
+  and never come to rest. The layer holds the whole page, so a scroll view moves the page without drawing it again. Of a
+  page longer than the GPU's largest texture it holds what the window shows and a quarter window more on every side. It
+  follows that page in the pre-draw, and again after each step of a scroll view, which comes later in the frame
+  (`Backdrop.moved`). It goes when no backdrop samples the page; ordinary WebViews keep no extra layer.
   Known limits: iOS has no CSS filters on views (only `opacity`, `brightness` ≤ 1 and `drop-shadow`; images take every color filter
   and `blur`, applied while decoding); iOS texts draw no gradients or inset shadows; Android has no backdrop blur, `blur` or
   `drop-shadow` before API 31; iOS and macOS take only the blur of a `backdropFilter`, Linux and GPUI draw no backdrop filter, GPUI no `blur()` or `mixBlendMode`; iOS, macOS and Android draw one `drop-shadow()`,
@@ -428,10 +433,11 @@
   Android sets the pivot), `backfaceVisibility` (iOS `doubleSided`; Android hides the view while its rotations turn it away). `style` may be an array of styles merged left to right
   (falsy entries skipped), decoded in Rust. In one style object (an array is flattened into one, as React Native does) a
   longhand wins over its shorthand whatever the key order (`StylePatch::set`, `StyleKey::longhands`: border widths and
-  colors per side, margin / padding sides and axes, `rowGap` / `columnGap`, `flexGrow` / `flexShrink` / `flexBasis`,
-  grid start / end): a shorthand set after its longhands is recorded before them and they apply again, and a `null`
-  longhand of a shorthand in the same object is dropped (unset, as in Yoga). Corner radii keep their own fields
-  (`corner_radius` over `border_radius`); within one style object, logical `start` / `end` properties win over
+  colors per side, corner radii, margin / padding sides and axes, `rowGap` / `columnGap`, `flexGrow` / `flexShrink` /
+  `flexBasis`, grid start / end): a shorthand set after its longhands is recorded before them and they apply again, and
+  a `null` longhand of a shorthand in the same object is dropped (unset, as in Yoga). Corner radii keep their own fields
+  (`corner_radius` over `border_radius`), which a later layer's or class's radius clears; within one style object,
+  logical `start` / `end` properties win over
   shorthands (`StyleKey::longhands`) and physical horizontal sides (`StylePatch::set`). Between layers (classes,
   then the inline style; a Rust component's own style, then the app's) and within classes, declaration order
   decides on colliding physical sides (`Pending::logical_overrides`, consumed by `apply_direction`), and classes keep

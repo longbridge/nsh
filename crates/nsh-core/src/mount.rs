@@ -780,6 +780,10 @@ pub struct InputConfig {
     /// suggestions: `None` when the app left `spellCheck` unset
     /// ([`InputConfig::checks_spelling`]).
     pub spell_check: Option<bool>,
+    /// Whether a touch elsewhere has the keyboard make the correction it
+    /// has pending in an editor's sink, before a press acts (iOS).
+    #[doc(hidden)]
+    pub correct_on_press: bool,
     /// Several lines (return inserts a line break).
     pub multiline: bool,
     /// The most characters the user's edits leave (`maxLength`), counted
@@ -892,6 +896,7 @@ impl Default for InputConfig {
             auto_capitalize: AutoCapitalize::Sentences,
             auto_correct: true,
             spell_check: None,
+            correct_on_press: true,
             multiline: false,
             max_length: None,
             editable: true,
@@ -1348,7 +1353,9 @@ pub enum MountItem {
         /// The text.
         text: String,
         /// The input's edit count this value is based on: the platform drops
-        /// it if the user typed since (see [`crate::EventPayload::Text`]).
+        /// it if the user typed since (the low 24 bits of its own count are
+        /// higher), and takes it as its own count otherwise, also when it
+        /// shows `text` already.
         count: u32,
     },
     /// Where the text of an input goes (inside padding and border).

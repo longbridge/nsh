@@ -14,14 +14,33 @@ use crate::{
 /// as JSON)`.
 pub(crate) type Dispatcher = TsFunc<(f64, String, String), ()>;
 
+/// What decoding the props of an element takes. (Aligned to be read and
+/// written at once: there is one for each element made.)
+#[derive(Clone, Copy)]
+#[repr(align(2))]
+pub(crate) struct Element {
+    pub(crate) tag: Tag,
+    /// Whether the core has keys its `captureKeys` named.
+    pub(crate) captures: bool,
+}
+
+impl From<Tag> for Element {
+    fn from(tag: Tag) -> Self {
+        Self {
+            tag,
+            captures: false,
+        }
+    }
+}
+
 /// What the host functions share with the [`App`](crate::App).
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) ops: Vec<Op>,
     /// Where in `ops` each update of a component's props begins and ends.
     pub(crate) runs: nsh_core::PropRuns,
-    /// The tags of the elements made, for decoding their props.
-    pub(crate) tags: rustc_hash::FxHashMap<NodeId, Tag>,
+    /// The elements made, for decoding their props.
+    pub(crate) tags: rustc_hash::FxHashMap<NodeId, Element>,
     /// The static parts of the app's JSX that were made more than once
     /// (`keepTemplate`), and the one described last.
     pub(crate) templates: Vec<Rc<nsh_core::Template>>,
@@ -94,7 +113,7 @@ pub(crate) struct Shared {
     pub(crate) functions: HashMap<String, HashMap<(String, bool), nsh_core::element::FunctionCall>>,
     /// The stand-ins `nsh test` gives module functions and static members of
     /// classes, by module (or class: [`ui_sets::class_key`]) and name.
-    pub(crate) fakes: HashMap<(String, String), nsh_core::host_channel::ModuleFake>,
+    pub(crate) fakes: HashMap<(String, String), calls::StandIn>,
     /// The calls between Rust and TypeScript.
     pub(crate) calls: calls::Calls,
     /// What outlives such a call.

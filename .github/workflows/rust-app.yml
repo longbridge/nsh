@@ -294,7 +294,8 @@ jobs:
           # (the hack), which adds QuickJS to `describe` on purpose, and runs
           # the TypeScript tests (`examples/gallery-rs/*.test.tsx`) in the
           # test runner (QuickJS, source maps) on entries `nsh` builds: no
-          # bundler or parser. Neither builds what only the hosts need: the
+          # bundler. Its parser, Oxc, is there for nshs alone (`nsh test
+          # --nshs`). Neither builds what only the hosts need: the
           # app's crate uses `nsh-platform-linux`, whose web views (WebKitGTK,
           # not installed here) the Linux host turns on.
           # `nsh check` writes its workspace to `.nsh/rust-describe`, `nsh
@@ -323,7 +324,7 @@ jobs:
             exit 1
           fi
           ./target/debug/nsh test examples/gallery-rs
-          check test '(nsh-bundler|rolldown|oxc_parser)([ _-]|$)' "the bundler"
+          check test '(nsh-bundler|rolldown)([ _-]|$)' "the bundler"
           for program in describe test; do
             check "$program" '(webkit6|soup3|javascriptcore6)([ _-]|$)' "WebKitGTK"
           done
@@ -346,8 +347,9 @@ jobs:
       # focus a press gives, the keymap's shortcuts; and
       # `crates/nsh-testing/tests/testing/clock-navigation`: a wait's clock
       # step runs the engine on the page; and `hover-at-end` beside it: a
-      # press keeps the mouse on a row at a list's end) in Chrome on pull
-      # requests that touch the web backend, the components or the test
+      # press keeps the mouse on a row at a list's end; and `scroll-content`:
+      # an undefined `contentClass` makes no content container) in Chrome on
+      # pull requests that touch the web backend, the components or the test
       # runner; the full set below runs on main.
       - name: Check whether the web smoke set applies
         if: github.event_name == 'pull_request'
@@ -365,6 +367,7 @@ jobs:
           ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target web
           ./target/debug/nsh test crates/nsh-testing/tests/testing/clock-navigation --target web
           ./target/debug/nsh test crates/nsh-testing/tests/testing/hover-at-end --target web
+          ./target/debug/nsh test crates/nsh-testing/tests/testing/scroll-content --target web
       - name: Install the wasm-bindgen CLI
         run: |
           # rust-exports registers a GPU view renderer, so its web runtime

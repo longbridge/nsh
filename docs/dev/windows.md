@@ -230,7 +230,21 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   thread-locals are released at a plain thread exit. Released by the main thread's thread-local destructors instead,
   they would run inside `ExitProcess`, after the graphics DLLs are gone, and the process would end with a stray exit
   code. A cache that keeps a COM object on the UI thread is emptied in `gfx::release_thread_resources`, which the
-  last surface runs before `OleUninitialize`. The UI thread sets per-monitor DPI awareness and `OleInitialize`s (clipboard, drag and drop, WIC). The executables carry a manifest (`windows.manifest`) with the same awareness and the Common-Controls 6.0 dependency, so system dialogs are themed and the awareness holds before any code runs: the development host links it as a `.res` (`build.rs`, MSVC; `/MANIFESTINPUT` would make a libxml2-less `lld-link`, the one `cargo xwin` uses, run `mt.exe`), `nsh package` embeds it in the runner with the resource update API unless the executable has a manifest of its own.
+  last surface runs before `OleUninitialize`. The UI thread sets per-monitor DPI awareness and calls
+  `OleInitialize` (clipboard, drag and drop, WIC). The executables carry a manifest (`windows.manifest`) with
+  that awareness and a Common-Controls 6.0 dependency, so system dialogs are themed and Windows can resolve
+  imports such as `GetWindowSubclass` by name before any code runs.
+  The standalone development host links the manifest as a `.res` (`build.rs`, MSVC).
+  Cargo limits `rustc-link-arg-bins` to that package's binaries, so the generated `windows-host`
+  and the debug build of `rust-windows`, the program `nsh run` starts for a Rust app, each
+  link a fallback as `RT_MANIFEST` named `NSH_WINDOWS_DEVELOPMENT_HOST_DEFAULT` on MSVC.
+  This leaves numeric IDs free for the app. If the app supplies ID 1 in any language, the CLI
+  leaves the file untouched. Otherwise it checks the name, neutral language and exact manifest
+  bytes before promoting the fallback to ID 1 in the PE resource directory. The usual edit
+  updates the entry counts and name in eight bytes, keeping the table sorted and Cargo's
+  hard link intact. The CLI uses file I/O for this step, so cross-builds targeting Windows MSVC
+  need no `mt.exe`. When packaging on Windows, `nsh package` uses the resource update API on a separate
+  copy of the runner and preserves an existing manifest.
   The app host is made and never shown: the windows the app declares with `<Window>` are what shows, and a launch
   shows no window until the app opens one. nsh.json `window.defaultVisible` is ignored with a build warning. A
   development host opens the app root as the runner does; an error still reports through the app, and a reload
@@ -295,7 +309,8 @@ when the pixel scale changes.
   everything after this. A consumed key was taken out of `TranslateMessage` before the loop translated it, so it
   made no characters.
 - **The application menu's** shortcuts (`chrome::shortcut`, the editing roles excepted; the full screen item's, F11 by
-  default, only in a window that can go full screen, as above).
+  default, only in a window that can go full screen, as above). Quit has none
+  (`MenuRole::quit_shortcut`): Alt+F4 goes on to `DefWindowProc`, which closes the window it is pressed in, a dialog too.
 - **The focused field** (`text_input.rs`): arrows (Ctrl: by word; Alt+Left / Right are left for navigation), Home /
   End (Ctrl: the text's edges), Up / Down and Page Up / Down in a multiline field, Backspace / Delete (Ctrl: a word),
   Ctrl+A / C / X / V / Z / Y, Ctrl+Shift+Z, Ctrl+Insert / Shift+Insert / Shift+Delete. Return does what
@@ -367,9 +382,10 @@ type nothing (Return, Escape, Tab, arrows, function keys) keep their bindings.
 **Hardware keys on custom views** (`keyboard.rs`): a view that is a focus stop (`focusable`, or one that takes
 presses, `ViewProps::focus_stop`) takes the keyboard focus with Tab / Shift+Tab — the same traversal as fields, in
 the newest dialog of the window the input is in — a click (the view or its nearest focusable ancestor), `ref.focus()`
-/ `blur()`, or UI Automation's `SetFocus`. A click on no stop (blank space) blurs the field of its window: a
-field is drawn here, not a system control that loses the focus to the click by itself. While it has it, every
-`WM_KEYDOWN` / `WM_KEYUP` becomes a
+/ `blur()`, or UI Automation's `SetFocus`. A click on no stop (blank space, a plain text, a disabled control)
+leaves the focus on the view, link or field that has it, as a dialog's background and a static text do, unless the field is in a popup and the click beside it (`beside_popup_of`); one on a text to select takes it from a view, as a read-only edit control does, but not from a field.
+In a window that is not `focusable` (an overlay, a submenu) all of these only set the focus of that window: the
+keyboard stays in the window that has it. While a view has it, every `WM_KEYDOWN` / `WM_KEYUP` becomes a
 `nsh_core::KeyEvent` (`KeyDown` / `KeyUp`) dispatched at that view, which the engine bubbles to enabled listening
 ancestors within the same window:
 
@@ -795,9 +811,9 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
 - **Text**: head and middle ellipses apply to a single line only (more lines fall back to a tail ellipsis); color emoji come from COLR fonts only (Segoe UI Emoji is
   one); small caps are not synthesized (only fonts with the `smcp` feature have them).
 - **Text inputs**: Tab moves between the focus stops of the window (text fields and focusable custom views);
-  keyboard types and autofill do not apply; the IME's composition is drawn inline at the caret. Clicking outside a
-  field ends its editing (as on macOS and Linux; a click on another field or on a focusable view moves the focus
-  there).
+  keyboard types and autofill do not apply; the IME's composition is drawn inline at the caret. A click on
+  another field, a control or a focusable view moves the focus there; one on blank space leaves the field editing (as
+  on macOS and Linux).
 - **Hardware keys on custom views**: a focused custom view hears key downs, repeats and ups with the layout's
   logical key and the scan code's DOM `code`; a dead key's composition is not in the event (the
   committed text goes to the field/IME), and a key the system sends to a hosted web view or a native component's

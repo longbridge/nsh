@@ -23,7 +23,7 @@ mod vt;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     rc::Rc,
     time::Duration,
 };
@@ -242,47 +242,162 @@ struct SinkText {
     /// was sent before it is never erased (an input method rewriting more
     /// than its composition, a suggestion for the whole input).
     composed_from: usize,
-    /// The input is being emptied after a line was sent
-    /// ([`Term::clear_input`]): its next change is that reset, not an
-    /// edit for the program.
-    clearing: bool,
+    /// The emptyings of the input under way ([`Term::clear_input`]): the
+    /// change that drops what they take is that reset, not an edit for the
+    /// program. Several when lines are typed faster than the platform
+    /// empties the input.
+    clearing: VecDeque<Emptying>,
+}
+
+/// An emptying of the hidden input the platform was told of.
+#[derive(Clone, Copy, Debug)]
+struct Emptying {
+    /// How much it takes off the start of the text, in UTF-16 units.
+    units: usize,
+    /// It may never land: a field leaves its text as it is while an input
+    /// method composes, and an iOS one while it has no focus.
+    in_doubt: bool,
+}
+
+/// `text` without its first `units` UTF-16 units.
+fn after_units(text: &str, units: usize) -> &str {
+    if text.is_ascii() {
+        return text.get(units..).unwrap_or_default();
+    }
+    let mut left = units;
+    for (at, c) in text.char_indices() {
+        if left == 0 {
+            return &text[at..];
+        }
+        left = left.saturating_sub(c.len_utf16());
+    }
+    ""
 }
 
 /// What erases a character before the cursor (the Backspace key's byte).
 const BACKSPACE: char = '\u{7f}';
 
 impl SinkText {
+    /// Empties the input of the text so far: how much to delete from its
+    /// start, in UTF-16 units. `None` when the emptyings under way take all
+    /// of it already (Return pressed twice): one more would change nothing,
+    /// and its change never come.
+    fn clear(&mut self) -> Option<u32> {
+        let units = self.sent.encode_utf16().count();
+        if units <= self.clearing.iter().map(|e| e.units).sum::<usize>() {
+            return None;
+        }
+        self.clearing.push_back(Emptying {
+            units,
+            in_doubt: self.composing,
+        });
+        Some(units as u32)
+    }
+
+    /// The field may refuse the emptyings under way.
+    fn doubt(&mut self) {
+        for emptying in &mut self.clearing {
+            emptying.in_doubt = true;
+        }
+    }
+
+    /// Takes off `sent` what the emptyings that landed with the change to
+    /// `text` dropped. The program has it all: the line, and what was typed
+    /// after it when the input was emptied once more.
+    #[cold]
+    fn land(&mut self, text: &str) {
+        // Typing before it lands goes on as usual.
+        if text.starts_with(self.sent.as_str()) {
+            return;
+        }
+        let (landed, kept) = match self.landed(|kept| kept == text) {
+            Some(landed) => landed,
+            // A software keyboard's Delete, before any landed.
+            None if self.sent.starts_with(text) => return,
+            // Typed on since, in the same change (what a composition
+            // committed after the line was dropped).
+            None => match self.landed(|kept| text.starts_with(kept)) {
+                Some(landed) => landed,
+                None => return,
+            },
+        };
+        self.clearing.drain(..landed);
+        let dropped = self.sent.len() - kept;
+        if self.composed_from > 0 {
+            let characters = self.sent[..dropped].chars().count();
+            self.composed_from = self.composed_from.saturating_sub(characters);
+        }
+        self.sent.drain(..dropped);
+        // The others find nothing to delete: no change comes of them.
+        if text.is_empty() {
+            self.clearing.clear();
+        }
+    }
+
+    /// The first emptyings that leave of `sent` what `fits`: how many are
+    /// done with, and how many bytes they leave. Those in doubt before the
+    /// last of them landed as well or were refused, the first ones first.
+    fn landed(&self, fits: impl Fn(&str) -> bool) -> Option<(usize, usize)> {
+        let mut taken = 0;
+        for (i, emptying) in self.clearing.iter().enumerate() {
+            taken += emptying.units;
+            let mut units = taken;
+            let refused = self.clearing.iter().take(i).filter(|e| e.in_doubt);
+            for refused in std::iter::once(0).chain(refused.map(|e| e.units)) {
+                units -= refused;
+                let kept = after_units(&self.sent, units);
+                if fits(kept) {
+                    return Some((i + 1, kept.len()));
+                }
+            }
+        }
+        None
+    }
+
     /// The input reported its text `text`: what to send of it.
     fn changed(&mut self, text: &str) -> String {
-        if self.composing && self.live {
-            return self.rewrite(text);
-        }
-        if self.composing {
+        if self.composing && !self.live {
             self.pending = Some(text.to_owned());
             return String::new();
         }
-        self.commit(text)
+        self.rewrite(text)
     }
 
-    /// The input's text is `text` while composing, live: the program gets
-    /// it exactly, a backspace for each character sent that it no longer
-    /// has, then what it adds.
+    /// The input's text is `text`: what makes the program's the same, a
+    /// backspace for each character it no longer has, then what it adds. A
+    /// hardware key that deletes is bound and sends its bytes; a software
+    /// keyboard edits the text, for its Delete and for a letter it changes
+    /// (iOS types 한 as ㅎ, 하, 한, without a composition).
     fn rewrite(&mut self, text: &str) -> String {
-        let shared = self
-            .sent
-            .chars()
-            .zip(text.chars())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let sent = self.sent.chars().count();
-        let keep = shared.max(self.composed_from.min(sent));
-        let mut out: String = std::iter::repeat_n(BACKSPACE, sent - keep).collect();
-        let from = text
-            .char_indices()
-            .nth(keep)
-            .map_or(text.len(), |(at, _)| at);
-        out.push_str(&text[from..]);
-        text.clone_into(&mut self.sent);
+        if !self.clearing.is_empty() {
+            self.land(text);
+        }
+        // Mostly one of them starts with the other.
+        let (sent, now) = (self.sent.as_bytes(), text.as_bytes());
+        let shorter = sent.len().min(now.len());
+        let same = if sent[..shorter] == now[..shorter] {
+            shorter
+        } else {
+            sent.iter().zip(now).take_while(|(a, b)| a == b).count()
+        };
+        let shared = text.floor_char_boundary(same);
+        let mut gone = self.sent[shared..].chars();
+        let mut new = text[shared..].chars();
+        if self.composed_from > 0 {
+            for _ in self.sent[..shared].chars().count()..self.composed_from {
+                if gone.next().is_some() {
+                    new.next();
+                }
+            }
+        }
+        let gone = gone.count();
+        let mut out = String::with_capacity(gone + new.as_str().len());
+        for _ in 0..gone {
+            out.push(BACKSPACE);
+        }
+        out.push_str(new.as_str());
+        self.sent.truncate(shared);
+        self.sent.push_str(&text[shared..]);
         out
     }
 
@@ -291,49 +406,24 @@ impl SinkText {
     fn composed(&mut self, composing: bool) -> String {
         if composing && !self.composing {
             self.composed_from = self.sent.chars().count();
+            self.doubt();
         }
         self.composing = composing;
         if composing {
             return String::new();
         }
+        self.composed_from = 0;
         match self.pending.take() {
-            Some(text) => self.commit(&text),
+            Some(text) => self.rewrite(&text),
             None => String::new(),
         }
     }
 
-    /// The input's committed text is `text`: what the program does not
-    /// have yet. A hardware key that deletes is bound and sends its bytes;
-    /// a software keyboard's Delete edits the text, a backspace for each
-    /// character taken off its end. Any other text that does not start
-    /// with what was sent (the platform's own reset) sends what follows
-    /// the part they share.
-    fn commit(&mut self, text: &str) -> String {
-        // The emptying lands as a change that drops the line (what was
-        // typed after it was sent already); typing before it lands goes on
-        // as usual.
-        if self.clearing && !text.starts_with(self.sent.as_str()) {
-            self.clearing = false;
-            text.clone_into(&mut self.sent);
-            return String::new();
-        }
-        // A software keyboard's Delete edits the text natively: one
-        // backspace for each character it took off the end.
-        if text.len() < self.sent.len() && self.sent.starts_with(text) {
-            let removed = self.sent[text.len()..].chars().count();
-            text.clone_into(&mut self.sent);
-            return std::iter::repeat_n(BACKSPACE, removed).collect();
-        }
-        let shared: usize = self
-            .sent
-            .chars()
-            .zip(text.chars())
-            .take_while(|(a, b)| a == b)
-            .map(|(a, _)| a.len_utf8())
-            .sum();
-        let typed = text[shared..].to_owned();
-        text.clone_into(&mut self.sent);
-        typed
+    /// Whether an input method composes what the program has not got: a key
+    /// then is the input method's. Live, the program has each letter already,
+    /// and a key goes after them.
+    fn withholds(&self) -> bool {
+        self.composing && !self.live
     }
 }
 
@@ -488,10 +578,11 @@ impl Term {
     /// or ended: drawn at the cursor, hidden while it lasts; its end sends
     /// what it committed.
     fn sink_composed(&self, c: &Composition, live: bool) {
+        let active = c.composing && !self.read_only.get_untracked();
         // Sent as it changes, the program echoes it: not drawn as well.
         self.composition
-            .set((c.composing && !live).then(|| c.text.clone()));
-        if !self.read_only.get_untracked() && c.composing && !c.text.is_empty() {
+            .set((active && !live).then(|| c.text.clone()));
+        if active {
             self.scroll_to_end();
         }
         let typed = {
@@ -508,9 +599,8 @@ impl Term {
     /// correct). An edit like the user's, reported as a change that only
     /// deletes, so nothing goes to the program.
     fn clear_input(&self) {
-        let typed = self.sink_text.borrow().sent.encode_utf16().count() as u32;
-        if typed > 0 {
-            self.sink_text.borrow_mut().clearing = true;
+        let typed = self.sink_text.borrow_mut().clear();
+        if let Some(typed) = typed {
             self.sink.set_selection(0, typed);
             self.sink.insert_text("");
         }
@@ -553,6 +643,9 @@ impl Term {
                     ..Default::default()
                 },
                 move |pressed| {
+                    if term.sink_text.borrow().withholds() {
+                        return;
+                    }
                     let Some(&(_, bytes)) = table.iter().find(|(keys, _)| keys == pressed) else {
                         return;
                     };
@@ -585,10 +678,10 @@ fn font_css(family: &str, size: Points) -> String {
     )
 }
 
-fn foreground(props: TerminalProps) -> AdaptiveColor {
-    props
-        .palette
-        .with(|palette| palette.as_ref().and_then(|p| p.foreground))
+/// The color of text that names none.
+fn foreground(palette: Option<&TerminalPalette>) -> AdaptiveColor {
+    palette
+        .and_then(|p| p.foreground)
         .map_or_else(|| theme().foreground, AdaptiveColor::from)
 }
 
@@ -759,7 +852,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         .overflow_hidden()
         .font_family(family)
         .text_size(move || Length::from(props.font_size.get()))
-        .text_color(move || foreground(props))
+        .text_color(move || props.palette.with(|p| foreground(p.as_ref())))
         .on_press(move |_: &PressEvent| press_term.focus())
         // A press focuses the sink: Tab goes to the sink, not to the box.
         .focusable(false)
@@ -952,7 +1045,7 @@ fn cursor_view(
             });
         }
     });
-    let color = move || foreground(props).opacity(0.6);
+    let color = move || props.palette.with(|p| foreground(p.as_ref())).opacity(0.6);
     view()
         .test_id("terminal-cursor")
         .absolute()
@@ -1148,12 +1241,10 @@ fn backgrounds(line: &TerminalLine, cell: f32, palette: &TerminalPalette) -> Vec
 }
 
 /// A segment's text: its runs as spans, or a lone run's text and style on
-/// the text itself (a node fewer). A dim or hidden lone run stays a span,
-/// so its opacity is its glyphs' and not a selection's over them.
+/// the text itself (a node fewer).
 fn segment_view(mut runs: Vec<TerminalRun>, palette: &TerminalPalette) -> Text {
-    if runs.len() == 1 && !runs[0].style.dim && !runs[0].style.hidden {
-        let run = runs.pop().expect("one run");
-        return styled(text(run.text), run.style, palette);
+    if runs.len() == 1 {
+        return run_view(runs.pop().expect("one run"), palette);
     }
     text("").children(
         runs.into_iter()
@@ -1162,9 +1253,20 @@ fn segment_view(mut runs: Vec<TerminalRun>, palette: &TerminalPalette) -> Text {
     )
 }
 
-/// `el` in a run's style: its colors, weight, slant and lines.
-fn styled(mut el: Text, s: TerminalStyle, palette: &TerminalPalette) -> Text {
-    if let (Some(fg), _) = colors(s, palette) {
+/// A run's text in its style: its colors, weight, slant and lines.
+fn run_view(run: TerminalRun, palette: &TerminalPalette) -> Text {
+    let s = run.style;
+    let mut el = text(run.text);
+    let (mut fg, _) = colors(s, palette);
+    // In the color: a span has no opacity of its own.
+    if s.dim || s.hidden {
+        let opacity = if s.hidden { 0.0 } else { 0.6 };
+        fg = Some(
+            fg.unwrap_or_else(|| foreground(Some(palette)))
+                .opacity(opacity),
+        );
+    }
+    if let Some(fg) = fg {
         el = el.text_color(fg);
     }
     if s.bold {
@@ -1180,15 +1282,6 @@ fn styled(mut el: Text, s: TerminalStyle, palette: &TerminalPalette) -> Text {
         el = el.line_through();
     }
     el
-}
-
-fn run_view(run: TerminalRun, palette: &TerminalPalette) -> AnyElement {
-    let s = run.style;
-    let mut el = styled(text(run.text), s, palette);
-    if s.dim || s.hidden {
-        el = el.opacity(if s.hidden { 0.0 } else { 0.6 });
-    }
-    el.into_element()
 }
 
 /// The 16 ANSI colors: VS Code's terminal palette, readable on light and
@@ -1250,7 +1343,8 @@ fn sink(
     );
     // The cursor's cell in the terminal's points: the rows end at the
     // bottom of their frame (the list follows the end), what is left of a
-    // row's height above them.
+    // row's height above them. Clamped to the frame so a pending-wrap cursor
+    // (`col == cols`) keeps the 1pt sink inside `rows_frame`.
     let place = {
         let term = term.clone();
         computed(move || {
@@ -1261,9 +1355,11 @@ fn sink(
             let lh = lh.get();
             let rows = term.screen_size(emu.as_ref()).rows as f32;
             let above = (frame.size.height - lh * rows).max(Points(0.0));
+            let max_x = (frame.origin.x + frame.size.width - px(1.0)).max(frame.origin.x);
+            let max_y = (frame.origin.y + frame.size.height - lh).max(frame.origin.y);
             point(
-                frame.origin.x + cell_width.get() * at.col as f32,
-                frame.origin.y + above + lh * at.row as f32,
+                (frame.origin.x + cell_width.get() * at.col as f32).clamp(frame.origin.x, max_x),
+                (frame.origin.y + above + lh * at.row as f32).clamp(frame.origin.y, max_y),
             )
         })
     };
@@ -1320,11 +1416,30 @@ fn sink(
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
         .on_key_press(move |k: &str| key.sink_key(k))
         .on_submit(move |_: &str| {
+            if submit.sink_text.borrow().withholds() {
+                return;
+            }
             submit.typed("\r");
             submit.clear_input();
         })
-        .on_focus(move || focus.focused.set(true))
-        .on_blur(move || blur.focused.set(false))
+        .on_focus(move || {
+            // An iOS field empties nothing while it has no focus.
+            focus.sink_text.borrow_mut().doubt();
+            focus.focused.set(true);
+        })
+        .on_blur(move || {
+            blur.focused.set(false);
+            if untracked(|| blur.composition.with(Option::is_some)) {
+                blur.composition.set(None);
+            }
+            // The composition ends here if its end was not reported. A browser
+            // whose tab goes to the back reports that end after the blur, and
+            // no change with it: what was composed is sent now.
+            let typed = blur.sink_text.borrow_mut().composed(false);
+            if !typed.is_empty() {
+                blur.typed(&typed);
+            }
+        })
 }
 
 #[cfg(test)]
@@ -1463,8 +1578,6 @@ mod tests {
             sent(&[Change("l"), Change("ls"), Change("ls ")]),
             ["l", "s", " "]
         );
-        // The input emptied, then typed into again.
-        assert_eq!(sent(&[Change("ab"), Change("c")]), ["ab", "c"]);
         // A software keyboard's Delete edits the text natively: a
         // backspace for each character it took off.
         assert_eq!(
@@ -1474,18 +1587,225 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_the_keyboard_changes_is_erased_first() {
+        // iOS composes 하나 in place, and 한 loses its ㄴ to the next syllable.
+        let keys = ["l", "lㅎ", "l하", "l한", "l하나"].map(Change);
+        let changes = ["l", "ㅎ", "\u{7f}하", "\u{7f}한", "\u{7f}하나"];
+        assert_eq!(sent(&keys), changes);
+        // The first letter of a line, before the last one is gone.
+        let mut field = Field::default();
+        field.type_in("ls\nㅎ");
+        field.change_last("하");
+        field.land();
+        field.change_last("한");
+        assert_eq!(field.got, "ls\nㅎ\u{7f}하\u{7f}한");
+    }
+
+    #[test]
     fn the_inputs_emptying_after_a_line_sends_nothing() {
         let mut sink = SinkText::default();
         assert_eq!(sink.changed("ls"), "ls");
-        sink.clearing = true;
+        assert_eq!(sink.clear(), Some(2));
         // Typed before the emptying landed.
         assert_eq!(sink.changed("lsa"), "a");
         // The emptying: the line dropped, what follows was sent.
         assert_eq!(sink.changed("a"), "");
         // Deleting afterwards reaches the program again.
         assert_eq!(sink.changed(""), "\u{7f}");
-        sink.clearing = true;
+        assert_eq!(sink.clear(), None);
         assert_eq!(sink.changed(""), "");
+    }
+
+    /// A field as the platforms keep it: what it holds, and the emptyings
+    /// it was told of and has not done.
+    #[derive(Default)]
+    struct Field {
+        sink: SinkText,
+        text: String,
+        told: VecDeque<u32>,
+        got: String,
+        /// The text before the composition that lasts.
+        composing: Option<String>,
+        /// The composed text is in the field's text, as on iOS.
+        marked: bool,
+    }
+
+    impl Field {
+        fn report(&mut self) {
+            let sent = self.sink.changed(&self.text);
+            self.got.push_str(&sent);
+        }
+        /// Characters typed, `\n` Return, `<` a software Delete, and a
+        /// composition: `[` starts one, `]` commits 你, `}` cancels it.
+        fn type_in(&mut self, keys: &str) {
+            for key in keys.chars() {
+                match key {
+                    '\n' => {
+                        self.got.push('\n');
+                        self.told.extend(self.sink.clear());
+                    }
+                    '[' => {
+                        self.composing = Some(self.text.clone());
+                        assert_eq!(self.sink.composed(true), "");
+                        if self.marked {
+                            self.text.push('n');
+                            self.report();
+                        }
+                    }
+                    ']' | '}' => {
+                        self.text = self.composing.take().expect("a composition");
+                        if key == ']' {
+                            self.text.push('你');
+                        }
+                        if key == ']' || self.marked {
+                            self.report();
+                        }
+                        let sent = self.sink.composed(false);
+                        self.got.push_str(&sent);
+                    }
+                    '<' => {
+                        self.text.pop();
+                        self.report();
+                    }
+                    key => {
+                        self.text.push(key);
+                        self.report();
+                    }
+                }
+            }
+        }
+        /// The keyboard puts `to` in place of the last character.
+        fn change_last(&mut self, to: &str) {
+            self.text.pop();
+            self.text.push_str(to);
+            self.report();
+        }
+        /// The next emptying lands: a change, if there is any text. A field
+        /// that composes refuses it.
+        fn land(&mut self) {
+            let units = self.told.pop_front().expect("an emptying") as usize;
+            let text: Vec<u16> = self.text.encode_utf16().skip(units).collect();
+            let text = String::from_utf16(&text).unwrap();
+            if self.composing.is_none() && text != self.text {
+                self.text = text;
+                self.report();
+            }
+        }
+    }
+
+    #[test]
+    fn emptyings_a_composing_field_refuses_repeat_and_erase_nothing() {
+        for keys in [
+            "ls\n[]\nx",
+            "x\n[]\nx",
+            "x\nx\n[]",
+            "x\n[}\nx",
+            "[]\nx\nxx",
+            "x\n[]\n[]\nx",
+        ] {
+            let mut expected: String = keys.replace(']', "你");
+            expected.retain(|c| !matches!(c, '[' | '}'));
+            expected.push_str("yz");
+            // An emptying lands, or not, after each of the keys.
+            for (lands, marked) in
+                (0..1_u32 << keys.len()).flat_map(|lands| [(lands, false), (lands, true)])
+            {
+                let mut field = Field {
+                    marked,
+                    ..Field::default()
+                };
+                for (i, key) in keys.chars().enumerate() {
+                    field.type_in(key.encode_utf8(&mut [0; 4]));
+                    if lands >> i & 1 == 1 && !field.told.is_empty() {
+                        field.land();
+                    }
+                }
+                while !field.told.is_empty() {
+                    field.land();
+                }
+                field.type_in("yz");
+                assert_eq!(field.got, expected, "{keys:?}, {lands:b}, {marked}");
+            }
+        }
+    }
+
+    #[test]
+    fn emptyings_that_land_late_send_nothing_whatever_was_typed_since() {
+        // The keys, how many emptyings the field is told of, and what the
+        // program gets.
+        for (keys, told, got) in [
+            ("a\nb\nc", 2, "a\nb\nc"),
+            ("a\na\na", 2, "a\na\na"),
+            ("ls\ncd 目录\npwd\nx", 3, "ls\ncd 目录\npwd\nx"),
+            // Return again with nothing new typed.
+            ("ls\n\n\n", 1, "ls\n\n\n"),
+            // The second line deleted again before the first is gone.
+            ("ls\nab<", 1, "ls\nab\u{7f}"),
+        ] {
+            // Each emptying after any number of the keys that follow it.
+            for after in 0..=keys.chars().count() {
+                let mut field = Field::default();
+                for key in keys.chars() {
+                    field.type_in(key.encode_utf8(&mut [0; 4]));
+                    while field.told.len() > after {
+                        field.land();
+                    }
+                }
+                assert!(field.told.len() <= told, "{keys:?}");
+                while !field.told.is_empty() {
+                    field.land();
+                }
+                assert_eq!(field.got, got, "{keys:?}, {after} late");
+                assert!(field.sink.clearing.is_empty(), "{keys:?}");
+                // What is deleted now is the program's again.
+                field.got.clear();
+                field.type_in("xx<");
+                assert_eq!(field.got, "xx\u{7f}", "{keys:?}, {after} late");
+            }
+        }
+    }
+
+    #[test]
+    fn deletes_before_an_emptying_lands_are_the_programs() {
+        // Not taken for the emptying of the line, of the same characters.
+        let mut field = Field::default();
+        field.type_in("aa\na<");
+        assert_eq!(field.got, "aa\na\u{7f}");
+        field.land();
+        assert_eq!(field.got, "aa\na\u{7f}");
+        assert!(field.sink.clearing.is_empty());
+        // The second emptying has nothing left to delete.
+        let mut field = Field::default();
+        field.type_in("ls\na\n<");
+        field.land();
+        field.land();
+        field.type_in("x<");
+        assert_eq!(field.got, "ls\na\n\u{7f}x\u{7f}");
+        assert!(field.sink.clearing.is_empty());
+    }
+
+    #[test]
+    fn an_emptying_that_lands_while_composing_keeps_what_is_composed() {
+        // Held back until its end: the line is gone from the text by then.
+        let mut sink = SinkText::default();
+        assert_eq!(sink.changed("ls"), "ls");
+        sink.clear();
+        assert_eq!(sink.composed(true), "");
+        assert_eq!(sink.changed("lsni"), "");
+        assert_eq!(sink.changed("ni"), "");
+        assert_eq!(sink.changed("你"), "");
+        assert_eq!(sink.composed(false), "你");
+        // Sent as it changes: only the composition's own changes are.
+        let mut sink = SinkText {
+            live: true,
+            ..SinkText::default()
+        };
+        assert_eq!(sink.changed("ls"), "ls");
+        sink.clear();
+        assert_eq!(sink.composed(true), "");
+        assert_eq!(sink.changed("lsteh"), "teh");
+        assert_eq!(sink.changed("teh"), "");
+        assert_eq!(sink.changed("the"), "\u{7f}\u{7f}he");
     }
 
     #[test]
@@ -1680,6 +2000,19 @@ mod tests {
             Compose(false),
         ];
         assert_eq!(sent_live(&events), ["a", "你"]);
+    }
+
+    #[test]
+    fn an_end_the_platform_reports_twice_sends_what_was_composed_once() {
+        let mut sink = SinkText::default();
+        assert_eq!(sink.changed("ab"), "ab");
+        assert_eq!(sink.composed(true), "");
+        assert_eq!(sink.changed("abni"), "");
+        // The blur ends it, then the platform's own end comes.
+        assert_eq!(sink.composed(false), "ni");
+        assert!(!sink.composing);
+        assert_eq!(sink.composed(false), "");
+        assert_eq!(sink.changed("a"), "\u{7f}\u{7f}\u{7f}");
     }
 
     #[test]

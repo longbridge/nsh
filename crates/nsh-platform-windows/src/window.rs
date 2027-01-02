@@ -660,6 +660,12 @@ pub(crate) fn shell(hwnd: HWND) -> Option<ShellRef> {
     data(hwnd).map(ShellRef)
 }
 
+/// Whether window `hwnd` may have the keyboard: not one that is not
+/// `focusable`. `SetFocus` would activate that one all the same.
+pub(crate) fn takes_keyboard(hwnd: HWND) -> bool {
+    shell(hwnd).is_none_or(|s| s.attrs().focusable)
+}
+
 /// The mode hidden window `hwnd` takes when it shows, if another than the
 /// one it is in.
 pub(crate) fn held_mode(hwnd: HWND) -> Option<nsh_core::desktop::WindowMode> {
@@ -2217,9 +2223,7 @@ fn handle(
             // `WM_MOUSEACTIVATE` answer refused, and take the keyboard
             // from the window that has it, as a submenu would from its
             // menu.
-            if !crate::input::raw_at(surface, x, y)
-                && shell(hwnd).is_none_or(|s| s.attrs().focusable)
-            {
+            if !crate::input::raw_at(surface, x, y) && takes_keyboard(hwnd) {
                 // SAFETY: plain call.
                 let _ = unsafe { SetFocus(Some(hwnd)) };
             }
@@ -3029,7 +3033,7 @@ fn touch_or_pen(
         && step.pen
         && popup.is_none()
         && !crate::input::raw_at(surface, x, y)
-        && shell(hwnd).is_none_or(|s| s.attrs().focusable)
+        && takes_keyboard(hwnd)
     {
         // SAFETY: plain call on this window.
         let _ = unsafe { SetFocus(Some(hwnd)) };
@@ -3905,12 +3909,14 @@ pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
         Cursor::Copy if crate::cursor::set(Made::Copy, dpi(hwnd)) => return,
         Cursor::Alias if crate::cursor::set(Made::Alias, dpi(hwnd)) => return,
         Cursor::ContextMenu if crate::cursor::set(Made::ContextMenu, dpi(hwnd)) => return,
+        Cursor::Cell if crate::cursor::set(Made::Cell, dpi(hwnd)) => return,
         Cursor::Arrow
         | Cursor::ZoomIn
         | Cursor::ZoomOut
         | Cursor::Copy
         | Cursor::Alias
-        | Cursor::ContextMenu => IDC_ARROW,
+        | Cursor::ContextMenu
+        | Cursor::Cell => IDC_ARROW,
         Cursor::Grab if crate::cursor::set(Made::Grab, dpi(hwnd)) => return,
         Cursor::Grabbing if crate::cursor::set(Made::Grabbing, dpi(hwnd)) => return,
         Cursor::Hand | Cursor::Grab => IDC_HAND,

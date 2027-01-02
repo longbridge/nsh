@@ -8,7 +8,11 @@ use super::*;
 /// another `nsh` building the same app, or the Cargo it runs, reads the
 /// former file or the new one, never one cut short.
 pub(crate) fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
-    if fs::read_to_string(path).is_ok_and(|old| old == contents) {
+    write_bytes(path, contents.as_bytes())
+}
+
+fn write_bytes(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    if fs::read(path).is_ok_and(|old| old == contents) {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
@@ -20,6 +24,15 @@ pub(crate) fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
         .with_context(|| format!("write {}", path.display()))
 }
 
+/// Writes `dir/build.rs` and the fallback manifest it links.
+fn write_windows_manifest(dir: &Path, script: &str) -> anyhow::Result<()> {
+    write_bytes(
+        &dir.join("fallback.res"),
+        &crate::windows::host_manifest_res(),
+    )?;
+    write(&dir.join("build.rs"), script)
+}
+
 /// Settles [`write`]'s `partial` once written and renamed over `path`:
 /// when that failed, `partial` is removed, and a refusal for permission
 /// (on Windows, a rename onto `path` held open without delete sharing,
@@ -29,7 +42,7 @@ pub(super) fn put_in_place(
     renamed: std::io::Result<()>,
     partial: &Path,
     path: &Path,
-    contents: &str,
+    contents: impl AsRef<[u8]>,
 ) -> std::io::Result<()> {
     let Err(err) = renamed else {
         return Ok(());
@@ -247,6 +260,8 @@ incremental = false
             // fat-LTO runner each time (#5362).
             self.write_host(ws, dir, lib, what, !dir.ends_with("-app"))?;
         }
+        // Cargo only passes a package's rustc-link-arg-bins to its own binaries.
+        write_windows_manifest(&ws.join("windows-host"), WINDOWS_HOST_BUILD_RS)?;
         self.write_web(ws)?;
         // Its features forward to the platform crate's, with no crate's
         // defaults, so `nsh package` can build the release library with
@@ -311,22 +326,70 @@ incremental = false
     /// has any (built against a checkout, or a nightly with nshm), or at the
     /// release its generated crates ask crates.io for.
     pub(super) fn share_nsh(&self, ws: &Path) -> anyhow::Result<()> {
-        let names = || -> Vec<&str> { NSH_CRATES.iter().chain(OWN_NSHM).copied().collect() };
-        if self.nsh.source().is_some() || self.nightly_patched() {
-            let mut left = crate::nsh_lock::follow_patches(ws, &names());
-            // Cargo moves what the app pins to what nsh's crates ask for
-            // when they are new to the lock, from crates.io or a checkout.
-            // From Git it does not, and every later build would fail with
-            // such a lock.
-            if matches!(self.nsh, Nsh::Nightly(_) | Nsh::Git { .. })
-                && self.lock_is_the_apps(ws)
-                && settle_lock(ws)?
-            {
-                left = crate::nsh_lock::follow_patches(ws, &names());
+        self.share_nsh_with(ws, cargo_command)
+    }
+
+    /// [`Self::share_nsh`] with the `cargo` that `cargo` makes.
+    pub(super) fn share_nsh_with(
+        &self,
+        ws: &Path,
+        cargo: impl Fn() -> Command,
+    ) -> anyhow::Result<()> {
+        let names: Vec<&str> = NSH_CRATES.iter().chain(OWN_NSHM).copied().collect();
+        let patched = self.nsh.source().is_some() || self.nightly_patched();
+        let follow_patches = || match patched {
+            true => crate::nsh_lock::follow_patches(ws, &names, &cargo),
+            false => Vec::new(),
+        };
+        let lock = ws.join("Cargo.lock");
+        // First, as naming nsh's crates of a release lets Cargo move what is
+        // locked for them too. Judged before, a good lock would be refused.
+        let mut left = follow_patches();
+        // Cargo moves the versions a lock pins to what nsh's crates ask for
+        // when these are new to the lock, from crates.io or a checkout. From
+        // Git, or from crates.io at the version a nightly had, it does not,
+        // and every later build would fail with such a lock. The workspace
+        // starts over as a new one then.
+        let mut conflict = None;
+        if self.lock_is_another_nshs(ws) {
+            conflict = lock_conflict(ws, &cargo)?;
+            // The network may have failed that first step, which leaves nsh's
+            // crates of a release in the lock: once more, now it is there.
+            if conflict.is_some() && !left.is_empty() {
+                left = follow_patches();
+                if !self.lock_is_another_nshs(ws) {
+                    conflict = None;
+                }
             }
+        }
+        if let Some(reason) = conflict {
+            ui::warn(format_args!(
+                "the versions in {} do not go with this nsh's crates, so they are resolved anew: {reason}",
+                ui::path(&lock),
+            ));
+            let root = self.lock_root.as_ref().filter(|_| ws == self.workspace);
+            let apps = root.and_then(|root| fs::read_to_string(root.join("Cargo.lock")).ok());
+            if let Some(apps) = apps {
+                write(&lock, &apps)?;
+            } else {
+                resolve_anew(ws)?;
+            }
+            left = follow_patches();
+        }
+        if matches!(self.nsh, Nsh::Nightly(_) | Nsh::Git { .. })
+            && self.lock_is_the_apps(ws)
+            && let Some(reason) = lock_conflict(ws, &cargo)?
+        {
+            ui::warn(format_args!(
+                "the versions in the Cargo.lock of the app's crates do not go with nsh's crates, so this build does not start from them: {reason} Run `cargo update` for those crates to move them.",
+            ));
+            resolve_anew(ws)?;
+            left = follow_patches();
+        }
+        if patched {
             crate::nsh_lock::warn_unpatched(&left, VERSION);
         } else if self.nsh == Nsh::Registry && self.links_others() {
-            crate::nsh_lock::share_release(ws, &names(), VERSION);
+            crate::nsh_lock::share_release(ws, &names, VERSION);
         }
         Ok(())
     }
@@ -347,6 +410,22 @@ incremental = false
         ws == self.workspace
             && fs::read_to_string(ws.join("Cargo.lock"))
                 .is_ok_and(|lock| !lock.lines().any(|line| line == own))
+    }
+
+    /// Whether another nsh resolved the lock of the generated workspace
+    /// `ws`: it has no `nsh-core` of this nightly's commit, or of this
+    /// release. What a checkout asks for Cargo follows by itself.
+    pub(super) fn lock_is_another_nshs(&self, ws: &Path) -> bool {
+        let Ok(lock) = fs::read_to_string(ws.join("Cargo.lock")) else {
+            return false;
+        };
+        let own = match &self.nsh {
+            Nsh::Nightly(rev) => lock.contains(&format!("#{rev}\"")),
+            Nsh::Registry => crate::nsh_lock::registry_packages(&lock, &["nsh-core"])
+                .contains(&format!("nsh-core@{VERSION}")),
+            Nsh::Source(_) | Nsh::Git { .. } => true,
+        };
+        !own && !self.lock_is_the_apps(ws)
     }
 
     /// Whether the workspace sends crates.io's nsh to a nightly's commit:
@@ -467,10 +546,7 @@ incremental = false
                 self.nsh.dep("nsh-core", ""),
                 self.nsh.dep("nsh-nshs", ""),
                 // Every part, as a runner on nshs has.
-                self.nsh.dep(
-                    "nsh-base",
-                    ", features = [\"editor\", \"emoji-picker\", \"highlight\", \"math\", \"plot\", \"rich-editor\", \"term\"]"
-                ),
+                self.nsh.dep("nsh-base", ALL_BASE_FEATURES),
                 self.dependencies(),
             ),
         )?;
@@ -486,9 +562,10 @@ incremental = false
     }
 
     /// Writes the crate `<ws>/test`: the app's headless runner (`nsh test`,
-    /// `nsh_testing::runner`) with `nsh/base` and the app's sets, and a
-    /// Rust app's root. It bundles nothing (`nsh-testing` with `js`, without
-    /// `bundle`): `nsh` builds the entries it asks for.
+    /// `nsh_testing::runner`) with every part of `nsh/base`
+    /// ([`ALL_BASE_FEATURES`]), the app's sets and a Rust app's root. It
+    /// bundles nothing (`nsh-testing` with `js`, without `bundle`): `nsh`
+    /// builds the entries it asks for.
     pub(super) fn write_test(&self, ws: &Path) -> anyhow::Result<()> {
         let vms = match self.nsh.has_nshs() {
             true => ", features = [\"js\", \"nshs\"]",
@@ -504,7 +581,7 @@ incremental = false
                 self.bin("test"),
                 self.nsh.dep("nsh-core", ""),
                 self.nsh.dep("nsh-testing", vms),
-                self.nsh.dep("nsh-base", ", features = [\"emoji-picker\"]"),
+                self.nsh.dep("nsh-base", ALL_BASE_FEATURES),
                 self.dependencies(),
                 self.hack_dependency(),
             ),
@@ -893,6 +970,9 @@ incremental = false
         if supports_dylib {
             write(&ws.join(dir).join("build.rs"), RUST_DEV_DYLIB_BUILD_RS)?;
         }
+        if dir == "rust-windows" {
+            write_windows_manifest(&ws.join(dir), &rust_windows_build_rs())?;
+        }
         // The app's crates' linker arguments and simulator entitlements are
         // written before each build ([`RustApp::build_with`]); leave an
         // existing script in place so repeated builds keep its mtime.
@@ -916,24 +996,24 @@ incremental = false
     /// defaults, or `default-features = false` and a few) are the
     /// runner's; Cargo adds features, so naming any here would keep them
     /// in every package. An app whose crates do not name it gets all but
-    /// `js` ([`rust_app_platform`]).
+    /// `js` ([`rust_app_platform`]) and what `nsh.json` leaves out.
     pub(super) fn rust_platform_keys(&self, platform: &str) -> String {
         if self.declares(platform) {
             ", default-features = false".to_owned()
         } else {
-            rust_app_platform(platform)
+            rust_app_platform(platform, &rust_app_features())
         }
     }
 
     /// The keys of a Rust app's runner's dependency on `nsh-base`: none of
     /// its features when the app's crates depend on it (theirs are the
-    /// runner's, as [`Self::rust_platform_keys`]), else its defaults and
-    /// highlighting.
+    /// runner's, as [`Self::rust_platform_keys`]), else
+    /// [`rust_base_defaults`].
     pub(super) fn rust_base_keys(&self) -> String {
         if self.declares("nsh-base") {
             ", default-features = false".to_owned()
         } else {
-            HIGHLIGHT.to_owned()
+            rust_base_defaults(&rust_app_features()).to_owned()
         }
     }
 
@@ -1254,6 +1334,7 @@ opt-level = \"s\"
             &self.workspace.join("Cargo.toml"),
             name,
             Some(VERSION),
+            None,
             Some(triple),
         )
     }

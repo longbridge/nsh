@@ -1010,6 +1010,24 @@ pub fn parse_url(url: &str) -> Option<UrlParts<'_>> {
     read_url(url).ok()
 }
 
+/// `url` as a log line names it: its scheme, host and port, or only its
+/// scheme where it has no host (`mailto:`). The rest may be private, as a
+/// sign-in link's one-time token is, and a log ends up in a file that is
+/// sent with a report. What does not parse, as without its scheme, stays as
+/// it is up to a query.
+#[doc(hidden)]
+pub fn shown_url(url: &str) -> String {
+    let Ok(url) = crate::url_host::ParsedUrl::parse(url) else {
+        let before = url.split_once(['?', '#']).map_or(url, |(before, _)| before);
+        return before.to_owned();
+    };
+    if !url.has_host() {
+        return format!("{}:", url.scheme());
+    }
+    let host = &url.as_str()[url.before_host()..url.after_port()];
+    format!("{}://{host}", url.scheme())
+}
+
 /// What a refusal of `url` advises: the host to add to
 /// `capabilities.{capability}`, or, for a URL without parts, how to write
 /// it, since adding the URL itself would never grant it. A host of another
@@ -1494,12 +1512,23 @@ impl WebHosts {
     /// Whether `url` stays within these hosts: true for a URL that is not
     /// `http` or `https`.
     pub fn allows(&self, url: &str) -> bool {
-        let url = blob_origin(url).unwrap_or(url);
-        let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
-        if !matches!(scheme.as_deref(), Some("http" | "https")) {
-            return true;
+        let raw = blob_origin(url).unwrap_or(url);
+        let plain =
+            starts_with_ignoring_case(raw, "http:") || starts_with_ignoring_case(raw, "https:");
+        if !plain {
+            // Nothing else can turn out to be `http:`, `https:` or `blob:`.
+            if !matches!(
+                raw.as_bytes().first(),
+                Some(0..=b' ' | b'h' | b'H' | b'b' | b'B')
+            ) {
+                return true;
+            }
+            let page = after_scheme(url, "blob").unwrap_or(url);
+            if after_scheme(page, "http").is_none() && after_scheme(page, "https").is_none() {
+                return true;
+            }
         }
-        match read_url(url) {
+        match read_url(raw) {
             Ok(parts) => self.0.iter().any(|h| h.matches(&parts.host)),
             Err(Unread::Ambiguous(_)) => self.0.iter().any(HostPattern::is_any),
             Err(Unread::NotUrl) => false,
@@ -1533,6 +1562,25 @@ fn default_port(scheme: &str) -> u16 {
         "https" => 443,
         _ => 0,
     }
+}
+
+/// What follows `scheme:` in `url`, as WHATWG's parser reads it (see
+/// [`whatwg_stripped`]). It looks no further than the scheme.
+fn after_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let url = url.trim_start_matches(|c: char| c <= ' ');
+    let mut want = scheme.bytes().chain(std::iter::once(b':')).peekable();
+    for (i, b) in url.bytes().enumerate() {
+        if matches!(b, b'\t' | b'\n' | b'\r') {
+            continue;
+        }
+        if want.next()? != b.to_ascii_lowercase() {
+            return None;
+        }
+        if want.peek().is_none() {
+            return Some(&url[i + 1..]);
+        }
+    }
+    None
 }
 
 /// The origin a `blob:` URL embeds (`blob:<origin>/<id>`, as
@@ -4206,6 +4254,24 @@ mod tests {
         // An empty list refuses every web page.
         let none = WebHosts::default();
         assert!(!access.allows_webview_in("https://example.com/", None, Some(&none)));
+        // WHATWG whitespace and control characters around or inside the scheme
+        // cannot bypass `WebHosts::allows` as a non-HTTP scheme.
+        for bypass in [
+            " https://example.com/",
+            "\x01https://example.com/",
+            "ht\ttps://example.com/",
+            "https\n://example.com/",
+            "blob: https://example.com/1234",
+            " blob:https://example.com/1234",
+            "bl\tob:https://example.com/1234",
+            "http://127.0.0.1\t.evil.test/",
+        ] {
+            assert!(!hosts.allows(bypass), "{bypass:?} must be refused");
+            assert!(!none.allows(bypass), "{bypass:?} must be refused");
+        }
+        assert!(hosts.allows("about:blank"));
+        assert!(hosts.allows("mailto:test@example.com"));
+        assert!(hosts.allows("data:text/html,\n<p>hello</p>"));
         // Bad patterns do not read; the written form reads back.
         assert!(WebHosts::parse(&["http://127.0.0.1"]).is_err());
         let text = hosts.to_string();
@@ -4457,6 +4523,24 @@ mod tests {
             assert_eq!(parts.host, host);
             assert_eq!(parts.path, path);
             assert_eq!(parts.port, port);
+        }
+    }
+
+    #[test]
+    fn a_log_line_names_only_where_a_url_leads() {
+        for (url, shown) in [
+            ("https://a.com/sign-in?token=1#b", "https://a.com"),
+            ("https://ann:pass@a.com:8443/", "https://a.com:8443"),
+            ("HTTP://[::1]:3000?token=1", "http://[::1]:3000"),
+            ("my-app://sign-in/1", "my-app://sign-in"),
+            ("mailto:ann@a.com", "mailto:"),
+            ("file:///Users/ann/a.html", "file:"),
+            ("data:text/html,<p>1", "data:"),
+            ("docs/page.html", "docs/page.html"),
+            ("a.com/sign-in?token=1", "a.com/sign-in"),
+            ("https://a.com:99999/s#token=1", "https://a.com:99999/s"),
+        ] {
+            assert_eq!(shown_url(url), shown, "{url}");
         }
     }
 

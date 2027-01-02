@@ -36,7 +36,7 @@ nsh run --nshs
 |---|---|
 | `nsh run`、`nsh dev` | 在 nshs 上运行应用。 |
 | `nsh test` | 在 nshs 上运行测试文件和它们打开的应用。 |
-| `nsh package` | 打包时使用以 nshs 代替 QuickJS 的 runner。需要 NSH 源码目录来构建这个 runner。 |
+| `nsh package` | 打包时使用以 nshs 代替 QuickJS 的 runner。自带 Rust crate 的应用要用 nightly（`nsh upgrade nightly`），其他应用需要 NSH 源码目录来构建这个 runner。 |
 | `nsh publish` | 为用 `--nshs` 打包的应用发布更新或扩展。 |
 | `nsh build` | 先用 nshs 检查应用的类型，产物仍是 JavaScript bundle。 |
 
@@ -55,5 +55,6 @@ nsh run --nshs
 - `eval`、`new Function`、`Proxy`、`Reflect` 和装饰器。
 - 在运行时修改原型，例如 `Array.prototype.last = …`。
 - 没有写类型的参数和属性（隐式 `any`）。
+- 读取超过 64 MiB 的文件：应用运行时 `fs.readFile` 会拒绝，错误码是 `ERR_FS_FILE_TOO_LARGE`。
 
-nshs 编译应用时会报告这些问题，并指出源码位置。如果应用在 QuickJS 上正常，在 nshs 上却因为其他原因失败，欢迎[提交 issue](https://github.com/longbridge/nsh/issues)。
+除最后一项外，nshs 编译应用时会报告这些问题，并指出源码位置。如果应用在 QuickJS 上正常，在 nshs 上却因为其他原因失败，欢迎[提交 issue](https://github.com/longbridge/nsh/issues)。

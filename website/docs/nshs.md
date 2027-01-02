@@ -36,7 +36,7 @@ Hot reload works as it does on QuickJS. To go back to QuickJS, run the command w
 |---|---|
 | `nsh run`, `nsh dev` | Runs the app on nshs. |
 | `nsh test` | Runs the test files and the apps they open on nshs. |
-| `nsh package` | Packages the app with a runner that has nshs in place of QuickJS. Needs an NSH checkout, which builds the runner. |
+| `nsh package` | Packages the app with a runner that has nshs in place of QuickJS. An app with Rust crates of its own needs the nightly (`nsh upgrade nightly`), any other an NSH checkout, which builds the runner. |
 | `nsh publish` | Publishes an update or an extension for an app packaged with `--nshs`. |
 | `nsh build` | Checks the app's types with nshs first. The output is still a JavaScript bundle. |
 
@@ -55,5 +55,6 @@ Hot reload works as it does on QuickJS. To go back to QuickJS, run the command w
 - `eval`, `new Function`, `Proxy`, `Reflect` and decorators.
 - Changing a prototype while the app runs, such as `Array.prototype.last = …`.
 - Parameters and properties with no type (implicit `any`).
+- Reading files over 64 MiB: `fs.readFile` rejects with the code `ERR_FS_FILE_TOO_LARGE` while the app runs.
 
-nshs reports these when it compiles the app, with the place in your source. If an app runs on QuickJS and fails on nshs for another reason, please [open an issue](https://github.com/longbridge/nsh/issues).
+nshs reports the others when it compiles the app, with the place in your source. If an app runs on QuickJS and fails on nshs for another reason, please [open an issue](https://github.com/longbridge/nsh/issues).

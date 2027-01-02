@@ -150,7 +150,7 @@ pub const COMPILED_VERSIONS: &[&str] = &[
 /// Signed packages, release-key certificates, revocations and trust stores.
 #[cfg(feature = "packages")]
 pub use nsh_package as package;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::{FileStorage, resolve_data_dir, support_dir};
 
@@ -2883,11 +2883,266 @@ const MAX_LIST_ROUNDS: usize = 8;
 
 /// Turns in a row that may go on at once after a commit ran out of
 /// [`MAX_LIST_ROUNDS`] with work left ([`State::leftover_turns`]). A chain of
-/// answers that asks again settles within them; work that never settles (a
-/// layout listener whose change moves its own view back and forth) goes on
-/// once a display frame after that, instead of turn after turn at the same
-/// time.
+/// answers that asks again settles within them; work that goes on after that
+/// (a layout listener that grows its view a step a report) does so once a
+/// display frame, instead of turn after turn at the same time. A listener
+/// whose change moves its own view back and forth is stopped
+/// ([`CirclingLayouts`]).
 const MAX_LEFTOVER_TURNS: u32 = 16;
+
+/// Turns in a row with work left over after which [`CirclingLayouts`] looks
+/// for a layout that goes round in circles: about 4,000 rounds, some 8 seconds
+/// at 60 Hz. A chain that comes back to the same frames but does end (a hidden
+/// view that measures one label after another) looks the same until then.
+const CIRCLING_TURNS: u32 = 512;
+
+/// How often a view reports the same frame, once [`CirclingLayouts`] counts,
+/// before its reports of it are held.
+const MAX_SAME_LAYOUTS: u32 = 3;
+
+/// How often letting a view's report go may bring other views back, before
+/// its listener counts as part of the circle (one view moves another, which
+/// moves it).
+const MAX_RELEASES: u32 = 8;
+
+/// What a view that comes back itself counts of [`MAX_RELEASES`]: a listener
+/// that gets where it is going in another report or two is not at fault.
+const OWN_RETURN: u32 = 3;
+
+/// The frames [`CirclingLayouts`] counts before it starts over.
+const MAX_LAYOUTS_HEARD: usize = 16 * 1024;
+
+/// Ends layouts that go round in circles: a layout listener whose change
+/// brings its view back to a frame it reported (#9513: an edge that snaps to
+/// the other device pixel), for good. It exists for a few commits at a time
+/// ([`CirclingLayouts::due`]): a long chain that does end pays next to nothing.
+///
+/// Views that only move along report the same frames over and over as well,
+/// and their listeners are to hear the last one. So every report that comes
+/// back is held, and once the layout settled without them they are let go:
+/// all at once, and when that brings views back, half as many. A view that
+/// comes back itself when only its report went, three times, is moved by its
+/// own listener: its next report is not let go, with a warning. Frames that do not come back
+/// (a size fitted a step a report) are never held: they may settle.
+struct CirclingLayouts {
+    /// The turn it gives up at, unless the layout settled by then.
+    until: u32,
+    /// Only the views stopped before count ([`State::stopped_layouts`]).
+    stopped_only: bool,
+    /// How often each view reported a frame (the bits of its numbers).
+    heard: FxHashMap<(NodeId, [u32; 4]), u32>,
+    /// The views held so far in the order they first were, with the report
+    /// held now.
+    held: Vec<(NodeId, Option<Bounds<Points>>)>,
+    /// Where a view is in `held`.
+    places: FxHashMap<NodeId, usize>,
+    /// How many of `held` have a report.
+    holding: usize,
+    /// How many reports the next release lets go at most.
+    batch: usize,
+    /// How many the last one let go, and the view if it was one; 0 before the
+    /// first and once it brought a view back.
+    released: (usize, Option<NodeId>),
+    /// How often a release of several brought views back.
+    splits: usize,
+    /// How often letting a view's report go alone brought others back, or
+    /// itself ([`OWN_RETURN`]).
+    brought_back: FxHashMap<NodeId, u32>,
+    /// The layout settled in this commit, and reports are let go.
+    settled: bool,
+}
+
+// `commit` calls the cold ones. Out of line, they leave its code as it is
+// without them.
+impl CirclingLayouts {
+    /// Whether to look for circles from the commit after `turns` turns with
+    /// work left on: at 512, 1024, 2048 ..., for a 32nd as many commits, so
+    /// that a longer circle is found later. A view that was stopped before
+    /// is looked for earlier.
+    #[cold]
+    #[inline(never)]
+    fn due(turns: u32, stopped_before: bool) -> Option<Box<Self>> {
+        let stopped_only = turns < CIRCLING_TURNS;
+        if !turns.is_power_of_two() || (stopped_only && !stopped_before) {
+            return None;
+        }
+        Some(Box::new(Self {
+            until: turns.saturating_add((turns / 32).max(16)),
+            stopped_only,
+            heard: FxHashMap::default(),
+            held: Vec::new(),
+            places: FxHashMap::default(),
+            holding: 0,
+            batch: usize::MAX,
+            released: (0, None),
+            splits: 0,
+            brought_back: FxHashMap::default(),
+            settled: false,
+        }))
+    }
+
+    /// Another commit follows. If the last one never settled, something else
+    /// goes on: the reports it held go out, once a commit. False when it is
+    /// time to give up.
+    #[cold]
+    #[inline(never)]
+    fn begin_commit(&mut self, turns: u32, events: &mut Vec<JsEvent>) -> bool {
+        if std::mem::take(&mut self.settled) {
+            return true;
+        }
+        self.released = (0, None);
+        self.let_go(usize::MAX, |_| true, events);
+        turns < self.until
+    }
+
+    /// Takes the reports that come back out of those a round made.
+    #[cold]
+    #[inline(never)]
+    fn sift(&mut self, stopped: &FxHashSet<NodeId>, events: &mut Vec<JsEvent>) {
+        let (mut any, mut own) = (false, false);
+        events.retain(|event| {
+            let JsEvent::Event(id, EventKind::Layout, EventPayload::Layout(frame)) = event else {
+                return true;
+            };
+            let (id, frame) = (*id, *frame);
+            if self.stopped_only && !stopped.contains(&id) {
+                return true;
+            }
+            let back = self.comes_back(id, frame);
+            any |= back;
+            own |= back && self.released.1 == Some(id);
+            self.hold(id, back.then_some(frame));
+            !back
+        });
+        if !any {
+            return;
+        }
+        match std::mem::take(&mut self.released) {
+            (0, _) => {}
+            (_, Some(id)) => {
+                let times = self.brought_back.entry(id).or_default();
+                *times += if own { OWN_RETURN } else { 1 };
+                // What it moved is still now: the others start over.
+                if *times >= MAX_RELEASES {
+                    self.brought_back.retain(|_, n| *n >= MAX_RELEASES);
+                }
+                self.batch = 1;
+            }
+            (several, None) => {
+                self.splits += 1;
+                self.batch = several / 2;
+            }
+        }
+    }
+
+    /// Holds a view's report in place of the one held, or none.
+    fn hold(&mut self, id: NodeId, report: Option<Bounds<Points>>) {
+        let place = match self.places.get(&id) {
+            Some(place) => *place,
+            None if report.is_none() => return,
+            None => {
+                self.places.insert(id, self.held.len());
+                self.held.push((id, None));
+                self.held.len() - 1
+            }
+        };
+        let held = &mut self.held[place].1;
+        self.holding -= usize::from(held.is_some());
+        self.holding += usize::from(report.is_some());
+        *held = report;
+    }
+
+    /// Lets the first `most` reports of the views that `may_go` go; how many
+    /// did, and the last view of them.
+    fn let_go(
+        &mut self,
+        most: usize,
+        may_go: impl Fn(&NodeId) -> bool,
+        events: &mut Vec<JsEvent>,
+    ) -> (usize, Option<NodeId>) {
+        let (mut count, mut last) = (0, None);
+        if self.holding == 0 {
+            return (count, last);
+        }
+        for (id, held) in &mut self.held {
+            if count == most {
+                break;
+            }
+            if held.is_some() && may_go(id) {
+                events.extend(held.take().map(|frame| {
+                    JsEvent::Event(*id, EventKind::Layout, EventPayload::Layout(frame))
+                }));
+                (count, last) = (count + 1, Some(*id));
+            }
+        }
+        self.holding -= count;
+        (count, last)
+    }
+
+    /// The layout settled: lets the next reports go, if any are left that may
+    /// be.
+    #[cold]
+    #[inline(never)]
+    fn release(&mut self, events: &mut Vec<JsEvent>) -> bool {
+        self.settled = true;
+        // The last release brought nothing back: twice as many go.
+        if self.released.0 > 0 {
+            self.batch = self.batch.saturating_mul(2);
+        }
+        // Views that bring each other back only when let go together would
+        // go on for good: after as many splits as views, one at a time.
+        if self.splits > self.held.len() {
+            self.batch = 1;
+        }
+        let brought_back = std::mem::take(&mut self.brought_back);
+        let may_go = |id: &NodeId| brought_back.get(id).is_none_or(|n| *n < MAX_RELEASES);
+        let (count, last) = self.let_go(self.batch, may_go, events);
+        self.brought_back = brought_back;
+        self.released = (count, last.filter(|_| count == 1));
+        count > 0
+    }
+
+    /// Counts a report; whether the view made it more than
+    /// [`MAX_SAME_LAYOUTS`] times.
+    fn comes_back(&mut self, id: NodeId, frame: Bounds<Points>) -> bool {
+        if self.heard.len() == MAX_LAYOUTS_HEARD {
+            self.heard.clear();
+        }
+        let Bounds { origin, size } = frame;
+        let bits = [origin.x, origin.y, size.width, size.height].map(|n| n.0.to_bits());
+        let times = self.heard.entry((id, bits)).or_default();
+        *times += 1;
+        *times > MAX_SAME_LAYOUTS
+    }
+
+    /// The layout settled for good: warns of the views whose reports it took
+    /// to hold, and notes them.
+    #[cold]
+    #[inline(never)]
+    fn finish<M: TextEngine>(&self, core: &Core<M>, stopped: &mut FxHashSet<NodeId>) {
+        if self.holding == 0 {
+            return;
+        }
+        stopped.retain(|id| core.measure(*id).is_some());
+        for (id, frame) in &self.held {
+            // Removed meanwhile.
+            let Some(frame) = frame.filter(|_| core.measure(*id).is_some()) else {
+                continue;
+            };
+            stopped.insert(*id);
+            log::warn!(
+                target: "js",
+                "onLayout of a view kept changing the layout it reports, and is not called for \
+                 the last change: the view stays at {} x {}, at ({}, {}) in its parent. Its size \
+                 or position should not depend on what its own onLayout reports",
+                frame.size.width.0,
+                frame.size.height.0,
+                frame.origin.x.0,
+                frame.origin.y.0,
+            );
+        }
+    }
+}
 
 /// The overscan a turn binds: cells until their ops reach this many (about
 /// as many mount items, which the main thread applies in one go) or their
@@ -4524,6 +4779,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             frame_requested: false,
             area_waits: AreaWaits::default(),
             leftover_turns: 0,
+            circling: None,
+            stopped_layouts: FxHashSet::default(),
             frame_turn: false,
             frames_seen: false,
             ops: Vec::new(),
@@ -4540,6 +4797,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             scroll_events: FxHashMap::default(),
             touch_move: None,
             mouse_moves: Vec::new(),
+            may_send: false,
             mouse_moved: None,
             key_path: Vec::new(),
             sets_seen: SetsSeen::default(),
@@ -5115,6 +5373,26 @@ impl<M: TextEngine + 'static> Driver<M> {
                     self.state.deliver_events(script);
                 }
                 true
+            }
+            message @ (Message::Event(
+                _,
+                EventKind::ChangeText | EventKind::SubmitEditing | EventKind::CompositionChange,
+                ..,
+            )
+            | Message::InputComposing(_, Some(_)))
+                if self.state.may_send && !ends_composition(&message) =>
+            {
+                // A Return, a shortcut or a press in the same turn may have
+                // sent a draft and emptied its input: the core has to know the
+                // app's text before it hears of an edit of the old one.
+                let script = self.script.as_ref();
+                self.state.deliver_queued_events(script);
+                self.state.dispatch_mouse_moves(script);
+                let batch = self.state.commit(script);
+                if !self.quitting {
+                    self.state.submit_mount(&*self.sink, batch);
+                }
+                handle(self.script.as_ref(), &mut self.state, message)
             }
             Message::Event(id, EventKind::AuxClick, payload, lifetime) => {
                 // Preceding `onMouseUp` (or inner `onAuxClick`) handlers in the
@@ -5992,6 +6270,12 @@ struct State<M: TextEngine> {
     /// Commits in a row that ended with work left over
     /// ([`State::work_left_over`]); 0 once one ends with none.
     leftover_turns: u32,
+    /// Ends layouts that go round in circles, long past
+    /// [`MAX_LEFTOVER_TURNS`].
+    circling: Option<Box<CirclingLayouts>>,
+    /// The views it stopped, which soon go round again once something else
+    /// changes their layout.
+    stopped_layouts: FxHashSet<NodeId>,
     /// This turn handled a display frame: it makes a slice of the paced
     /// remainder (views and overscan binds waiting), other turns leave it.
     frame_turn: bool,
@@ -6042,6 +6326,9 @@ struct State<M: TextEngine> {
     /// latest per view, in the order they came; sent once per [`MOUSE_MOVE_INTERVAL`] at most, and before
     /// any other event.
     mouse_moves: Vec<(NodeId, EventKind, EventPayload)>,
+    /// A Return, a shortcut, a menu item or a press was handled since the last
+    /// commit: what apps send a draft on.
+    may_send: bool,
     /// When `mouse_moves` were last delivered.
     mouse_moved: Option<Instant>,
     /// The views a key transition reaches: the core fills it, and the
@@ -6250,6 +6537,7 @@ impl Net {
                         script.fetch_refused(id, &refused.message, &refused.url);
                     }
                 }
+                FetchOp::Read(pieces) => self.read(who, pieces),
                 FetchOp::Send(chunk) => {
                     if let Some(i) = self.inflight.get_mut(&who) {
                         i.task.send(chunk);
@@ -6358,6 +6646,49 @@ impl Net {
                 reading: false,
             },
         );
+    }
+
+    /// Reads `pieces` for `who`, reported as a response's body, on the
+    /// runtime's blocking pool (in WebAssembly, which has no threads, here).
+    fn read(&mut self, who: Requester, pieces: nsh_core::pieces::Pieces) {
+        self.hops += 1;
+        let hop = self.hops;
+        let tx = self.tx.clone();
+        let notify = self.notify.clone();
+        let read = move || {
+            let mut bytes = Vec::new();
+            let read = std::io::Read::read_to_end(&mut pieces.reader(), &mut bytes);
+            let events = match read {
+                Ok(_) => vec![FetchEvent::Data(bytes), FetchEvent::End],
+                Err(e) => {
+                    let code = nsh_core::pieces::error_code(&e);
+                    vec![FetchEvent::Failed(format!("{code} {e}"))]
+                }
+            };
+            for event in events {
+                let _ = tx.send(Message::Fetch(who, hop, Box::new(event)));
+            }
+            notify.wake();
+        };
+        self.track(
+            who,
+            Inflight {
+                task: Box::new(AssetTask),
+                hop,
+                followed: None,
+                cookies: true,
+                asset: None,
+                reading: true,
+            },
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(
+            self.runtime
+                .get_or_insert_with(shared_runtime)
+                .spawn_blocking(read),
+        );
+        #[cfg(target_arch = "wasm32")]
+        read();
     }
 
     /// Answers `who`'s request of a bundled file (an `asset:/` URL) from
@@ -6766,6 +7097,9 @@ impl<M: TextEngine> State<M> {
         !self.events.is_empty()
             || self.core.has_due_answers()
             || script.is_some_and(Script::has_posted)
+            // Reports held in a commit that ran out of rounds for something
+            // else (a list's rows).
+            || self.circling.as_ref().is_some_and(|c| c.holding > 0)
     }
 
     /// Asks the platform for a frame when JS or a component's task waits
@@ -6888,6 +7222,7 @@ impl<M: TextEngine> State<M> {
     }
 
     fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
+        self.may_send = false;
         // Timed for the performance monitor and the trace only. The paced
         // binds below keep their own clock: it bounds them.
         let start = (self.perf.is_some() || self.trace).then(Instant::now);
@@ -6916,6 +7251,19 @@ impl<M: TextEngine> State<M> {
         }
         if !frame {
             self.core.hold_paced_mounts();
+        }
+        // Past the turns that may go on at once, whatever still changes the
+        // layout may be going round in circles.
+        if self.leftover_turns >= MAX_LEFTOVER_TURNS {
+            let turns = self.leftover_turns;
+            if let Some(circling) = &mut self.circling
+                && !circling.begin_commit(turns, &mut self.events)
+            {
+                self.circling = None;
+            }
+            if self.circling.is_none() {
+                self.circling = CirclingLayouts::due(turns, !self.stopped_layouts.is_empty());
+            }
         }
         for _ in 0..MAX_LIST_ROUNDS {
             // Requests from the previous round (or frame) first.
@@ -7027,6 +7375,12 @@ impl<M: TextEngine> State<M> {
             }
             self.core.take_list_binds(&mut self.binds);
             self.core.take_events(&mut self.events);
+            if self.circling.is_some() && self.stopping() {
+                self.circling = None;
+            }
+            if let Some(circling) = &mut self.circling {
+                circling.sift(&self.stopped_layouts, &mut self.events);
+            }
             // URLs the platform opens go out in another round.
             let urls = self.open_urls();
             // Host calls the platform answers go out, and what the kept
@@ -7108,13 +7462,23 @@ impl<M: TextEngine> State<M> {
                 && !host
                 && !answers
             {
-                break;
+                let released = match &mut self.circling {
+                    Some(circling) => circling.release(&mut self.events),
+                    None => false,
+                };
+                if !released {
+                    if let Some(circling) = self.circling.take() {
+                        circling.finish(&self.core, &mut self.stopped_layouts);
+                    }
+                    break;
+                }
             }
         }
         self.core.end_hot_update();
         self.leftover_turns = if self.work_left_over(script) {
             self.leftover_turns.saturating_add(1)
         } else {
+            self.circling = None;
             0
         };
         if commits > 1
@@ -7722,6 +8086,21 @@ fn handle<M: TextEngine>(
     handle_in_app_points(script, state, message, false)
 }
 
+/// Whether an `onCompositionChange` says that an input method composes, not
+/// that it stopped.
+fn composes(payload: &EventPayload) -> bool {
+    let EventPayload::Map(map) = payload else {
+        return false;
+    };
+    (map.iter()).any(|(name, value)| *name == "composing" && *value == PayloadValue::Bool(true))
+}
+
+/// A composition's end has nothing to commit before it: what the app set
+/// meanwhile is judged once it ended.
+fn ends_composition(message: &Message) -> bool {
+    matches!(message, Message::Event(_, EventKind::CompositionChange, payload, ..) if !composes(payload))
+}
+
 /// [`handle`] for a message in the app's points; `replayed`: an event that
 /// waited in [`AreaWaits`].
 fn handle_in_app_points<M: TextEngine>(
@@ -7739,7 +8118,7 @@ fn handle_in_app_points<M: TextEngine>(
             state.core.queue_main_thread_task(ready);
             return running;
         }
-        Message::Event(id, event, mut payload, _lifetime) => {
+        Message::Event(mut id, event, mut payload, _lifetime) => {
             state.events_handled += 1;
             // The OS asked the app to show itself: the app root's listeners
             // hear it (the app decides which window to open or focus).
@@ -7796,15 +8175,46 @@ fn handle_in_app_points<M: TextEngine>(
             {
                 scroll.dispatch(script, &mut state.core, id, nsh_core::time::now());
             }
-            // The core tracks input text for layout and to recognize stale
-            // values (from JS and from Rust components alike).
-            if let (EventKind::ChangeText, EventPayload::Text { text, count }) = (event, &payload) {
-                state.core.input_changed(id, text, *count);
-            }
-            // The platform knows the caret in the input, the core where
-            // the input is.
-            if event == EventKind::CaretMove {
-                state.core.locate_caret(id, &mut payload);
+            match event {
+                EventKind::Press | EventKind::KeyCommand | EventKind::Menu => {
+                    state.may_send = true;
+                }
+                EventKind::SubmitEditing => {
+                    state.may_send = true;
+                    id = state.core.event_target(id, event, &mut payload);
+                }
+                EventKind::CompositionChange => {
+                    id = state.core.event_target(id, event, &mut payload);
+                }
+                EventKind::KeyDown => {
+                    if let EventPayload::Key(key) = &payload {
+                        state.may_send |= key.key == "Enter";
+                    }
+                }
+                EventKind::KeyPress => {
+                    if let EventPayload::Map(map) = &payload {
+                        state.may_send |= map.iter().any(|(name, value)| {
+                            *name == "key"
+                                && matches!(value, PayloadValue::Str(key) if key == "Enter")
+                        });
+                    }
+                }
+                // The core tracks input text for layout and to recognize stale
+                // values (from JS and from Rust components alike).
+                EventKind::ChangeText => {
+                    if let EventPayload::Text { text, count } = &payload {
+                        state.core.input_changed(id, text, *count);
+                    }
+                    id = state.core.event_target(id, event, &mut payload);
+                }
+                // The platform knows the caret in the input, the core where
+                // the input is.
+                EventKind::CaretMove => state.core.locate_caret(id, &mut payload),
+                EventKind::Paste => {
+                    payload = payload.into_paste();
+                    state.core.limit_paste(id, &mut payload);
+                }
+                _ => {}
             }
             // The core knows the list rows the selection's ends are in,
             // the runtime the keys of its lists' items; rows of other
@@ -7833,10 +8243,6 @@ fn handle_in_app_points<M: TextEngine>(
                     return true;
                 }
             }
-            if event == EventKind::Paste {
-                payload = payload.into_paste();
-                state.core.limit_paste(id, &mut payload);
-            }
             // A secondary click goes down as a press does: the overlays it
             // is outside of hear `onPressOutside`. When one of them closes
             // on it, it is done: a click that closes an open menu opens no
@@ -7850,13 +8256,13 @@ fn handle_in_app_points<M: TextEngine>(
                 if dismiss {
                     return true;
                 }
+                // A built-in menu yields to the app's around it, to a JS
+                // listener as to a Rust one.
+                id = state.core.event_target(id, event, &mut payload);
             }
             if state.core.blur_told(id, event) {
                 return true;
             }
-            // A built-in menu yields to the app's around it, to a JS
-            // listener as to a Rust one.
-            let (id, payload) = state.core.event_target(id, event, payload);
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
             // alike, from this one platform event.
@@ -8245,8 +8651,11 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// after something was applied at once is still the one before. A view
 /// focused in between keeps what was last set before its focus too: a
 /// platform may refuse a focus to a view without an area, or one that takes
-/// no focus yet, and nothing asks again once the later item places it. Once
-/// per turn, with `seen` the reused buffers.
+/// no focus yet, and nothing asks again once the later item places it. A
+/// scroll view scrolled in between keeps the frame it had by then: every
+/// platform ends a `ScrollTo` where the content ends in that frame, the web
+/// a `ScrollBy` too, and in an older, larger one that is too early. Once per
+/// turn, with `seen` the reused buffers.
 fn keep_last_sets(frame: &mut Vec<nsh_core::MountItem>, seen: &mut SetsSeen) {
     use nsh_core::{Command, LayoutAnimation, MountItem};
     let SetsSeen { last, replaced } = seen;
@@ -8281,6 +8690,16 @@ fn keep_last_sets(frame: &mut Vec<nsh_core::MountItem>, seen: &mut SetsSeen) {
             for key in [(0, id, run.0), (0, id, around.0), (2, id, 0), (4, id, 0)] {
                 last.remove(&key);
             }
+        } else if let MountItem::ScrollBy { id, .. }
+        | MountItem::Command {
+            id,
+            command: Command::ScrollTo { .. },
+        } = *item
+        {
+            // The frame it scrolls in: what its end depends on.
+            let around = interrupted.unwrap_or(run);
+            last.remove(&(0, id, run.0));
+            last.remove(&(0, id, around.0));
         }
     }
     if replaced.is_empty() {
@@ -8988,6 +9407,79 @@ mod tests {
         frame.extend(set(4, 2.0));
         let frames: Vec<_> = kept(frame).into_iter().filter(|m| m.0 == 'f').collect();
         assert_eq!(frames, [('f', 4, 1.0), ('f', 4, 2.0)]);
+    }
+
+    #[test]
+    fn a_scrolled_view_keeps_the_frame_it_scrolls_in() {
+        use nsh_core::{Bounds, Command, Point};
+        let tall = |id, height: f32| MountItem::Frame {
+            id,
+            frame: Bounds::new(Point::default(), Size::new(Points(10.0), Points(height))),
+        };
+        let to = |id| MountItem::Command {
+            id,
+            command: Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(90.0),
+                animated: false,
+            },
+        };
+        let by = |id| MountItem::ScrollBy {
+            id,
+            dx: Points(0.0),
+            dy: Points(20.0),
+        };
+        // Each item as its view and, of a frame, its height.
+        let kept = |mut frame: Vec<MountItem>| -> Vec<(char, u32, f32)> {
+            super::keep_last_sets(&mut frame, &mut Default::default());
+            frame
+                .iter()
+                .map(|m| match m {
+                    MountItem::Frame { id, frame } => ('f', *id, frame.size.height.0),
+                    MountItem::Command { id, .. } | MountItem::ScrollBy { id, .. } => {
+                        ('s', *id, 0.0)
+                    }
+                    MountItem::LayoutAnimation(_) => ('a', 0, 0.0),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        // A list shrinks twice, and each scroll to its end is against the
+        // height it has by then. View 6 does not scroll.
+        for scroll in [to, by] {
+            let frame = vec![
+                tall(4, 90.0),
+                tall(4, 80.0),
+                tall(6, 80.0),
+                scroll(4),
+                tall(4, 70.0),
+                tall(4, 60.0),
+                tall(6, 60.0),
+            ];
+            assert_eq!(
+                kept(frame),
+                [
+                    ('f', 4, 80.0),
+                    ('s', 4, 0.0),
+                    ('f', 4, 60.0),
+                    ('f', 6, 60.0),
+                ]
+            );
+        }
+        // Also what an animation set that goes on after the scroll.
+        let [at_once, eased] = [Default::default(), nsh_core::LayoutAnimation::LINEAR];
+        let frames: Vec<_> = kept(vec![
+            MountItem::LayoutAnimation(eased),
+            tall(4, 80.0),
+            MountItem::LayoutAnimation(at_once),
+            to(4),
+            MountItem::LayoutAnimation(eased),
+            tall(4, 60.0),
+        ])
+        .into_iter()
+        .filter(|m| m.0 == 'f')
+        .collect();
+        assert_eq!(frames, [('f', 4, 80.0), ('f', 4, 60.0)]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

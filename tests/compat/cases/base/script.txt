@@ -1504,6 +1504,17 @@ frame below:id:overview 0 26 3 16
 tap id:activity
 expect Presses: 2
 expect Showing: activity
+# A press going down and ending, as the platform reports them: the app's
+# own press feedback, which selects nothing.
+listens id:overview onPressDown
+listens id:overview onPressUp
+expect Downs: 0, ups: 0
+event id:overview onPressDown
+expect Downs: 1, ups: 0
+event id:overview onPressUp
+expect Downs: 1, ups: 1
+expect Presses: 2
+expect Showing: activity
 # `disabled`: dimmed for screen readers, `group-disabled:` on the marker
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:billing accessibilityLabel Billing section
@@ -1526,6 +1537,8 @@ covers [props] disabled
 covers [props] accessibilityLabel
 covers [props] accessibilityDescription
 covers [events] onPress
+covers [events] onPressDown
+covers [events] onPressUp
 
 # base-tabs-orientation
 tap id:case-base-tabs-orientation
@@ -2385,8 +2398,11 @@ frame parent:parent:text:Up 0 0 30 15
 frame parent:parent:text:Down 0 15 30 15
 style parent:parent:parent:text:Up backgroundColor #0000ffff
 event label:Amount onFocus
+# Typed past `max`: `onChange` reports the value held to it, the text stays
+# as typed until the field is left.
 type label:Amount 0
-expect Amount 40
+expect Amount 10
+prop label:Amount accessibilityValue max=10 now=40 text=40
 event label:Amount onBlur
 expect Amount 10
 prop label:Amount value 10
@@ -5736,6 +5752,7 @@ expect Nested emphasis: Note[bold,italic]: save[bold]
 expect Beside CJK text: 注意：[bold]1~3天或5~7天[]
 expect Unicode spaces: true Plan bold
 expect Soft break: true bold true
+expect Trailing soft break: 1 true
 expect Blank line in a paragraph: 1 true bold
 expect Marked punctuation: 点击[]“保存”[bold]继续[]
 expect Link label: https://example.org /guide Guide
@@ -5942,6 +5959,7 @@ expect ReplaceCurrent: true false one 2 one|2 []
 expect ReplaceNoWrap: true 0ne 2 one|2 7-8
 expect ReplaceAll: true 1 two 1|1 0 one two one|one
 expect Regexp: 1-3,4-6 ba dc efg
+expect Marks: <p>[Read <strong>more</strong>] <strong>more</strong></p>
 expect LineEnds: 5 2 a!|b 6
 expect Invalid: true 0 false false
 expect Literal: 1 true

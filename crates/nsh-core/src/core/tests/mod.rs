@@ -4107,6 +4107,7 @@ mod layout_kept_by_restyle;
 mod download_decisions;
 
 mod reconciliation_cleanup;
+mod replaced_inputs;
 
 mod ref_listeners;
 
@@ -4119,6 +4120,8 @@ mod host_children;
 mod children_order;
 
 mod each_placeholder;
+
+mod culled_moves;
 
 mod canvas_draw;
 
@@ -5629,6 +5632,7 @@ mod focus;
 mod hero_links;
 mod images;
 mod inline_margins;
+mod inline_widths;
 mod inputs;
 mod layout;
 mod layout_flex_fraction;
@@ -5641,6 +5645,7 @@ mod shared_layout;
 mod shared_motion;
 mod shared_scope;
 mod styles;
+mod tab_beside;
 mod text_1;
 mod text_2;
 mod tree_1;

@@ -56,7 +56,7 @@
 //! for: something shared by several renderers is used only with the device that
 //! made it.
 
-use std::{sync::Arc, time::Duration};
+use std::{any::Any, sync::Arc, time::Duration};
 
 use nsh_core::{
     JsonValue, Rgba,
@@ -420,23 +420,43 @@ impl<'a> GpuFrame<'a> {
     }
 }
 
-/// A renderer's factory, as [`GpuSource`]s carry it.
-type Make = Arc<dyn Fn() -> Box<dyn GpuRenderer> + Send + Sync>;
+/// A renderer's factory, as [`GpuSource`]s carry it: the app's closure, and
+/// what calls it. On the web only the GPU gate's module has the latter
+/// (`nsh package` splits it off by its name), with the renderer's code and
+/// wgpu, so registering a renderer links none of it into the main module.
+struct Make {
+    with: Box<dyn Any + Send + Sync>,
+    make: fn(&(dyn Any + Send + Sync)) -> Option<Box<dyn GpuRenderer>>,
+}
+
+#[inline(never)]
+fn nsh_gpu_make_renderer<R: GpuRenderer, F: Fn() -> R + 'static>(
+    with: &(dyn Any + Send + Sync),
+) -> Option<Box<dyn GpuRenderer>> {
+    with.downcast_ref::<F>()
+        .map(|make| Box::new(make()) as Box<dyn GpuRenderer>)
+}
 
 /// The source of renderers `make` makes: a view mounted with it makes one.
 pub fn renderer_source<R: GpuRenderer>(make: impl Fn() -> R + Send + Sync + 'static) -> GpuSource {
+    fn source<R: GpuRenderer, F: Fn() -> R + Send + Sync + 'static>(make: F) -> GpuSource {
+        GpuSource::new(Make {
+            with: Box::new(make),
+            make: nsh_gpu_make_renderer::<R, F>,
+        })
+    }
     // The web runs renderers on the page's main thread, through a runtime
     // only apps that make renderers link.
     #[cfg(target_arch = "wasm32")]
     web::install();
-    let make: Make = Arc::new(move || Box::new(make()));
-    GpuSource::new(make)
+    source(make)
 }
 
 /// A renderer of `source` ([`renderer_source`]); `None` for a source of
 /// something else.
 pub fn make_renderer(source: &GpuSource) -> Option<Box<dyn GpuRenderer>> {
-    source.downcast_ref::<Make>().map(|make| make())
+    let source = source.downcast_ref::<Make>()?;
+    (source.make)(&*source.with)
 }
 
 /// GPU renderers on a UI set's registry: what an app's crate calls from

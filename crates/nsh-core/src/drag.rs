@@ -158,8 +158,8 @@ impl fmt::Debug for CanDrop {
 /// `onDragOver` and `onDrop`, where the pointer is in it.
 ///
 /// `position` is the pointer in the destination, in logical points from
-/// the top left corner of its border box as laid out (scrolling counted,
-/// its transforms not), and `size` that box's size: what an insertion line
+/// the top left corner of its hit box, with scroll zoom, translations and
+/// sticky pinning undone. `size` is the laid out size: what an insertion line
 /// before or after it compares (`position.y < size.height / 2`). Both are
 /// zero for the other events.
 #[derive(Debug, Clone, PartialEq, Default)]

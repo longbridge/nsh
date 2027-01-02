@@ -14,10 +14,12 @@
 //! image's alt text counts but is not drawn, and so is one inside a custom
 //! node when the app's render function or plugins may show it: they get
 //! the document's own nodes. Without them a custom node shows as its
-//! content, and is marked as other content is. Blocks no range touches
-//! keep their allocation, so their rows are not made again, and moving the
-//! current match only remakes the two blocks it leaves and enters: their
-//! spans keep their ends, and only a color changes.
+//! content, and is marked as other content is. Body blocks no range touches
+//! keep their allocation. Moving the current match remakes only the body
+//! blocks it leaves and enters. In footnotes the spans themselves follow
+//! the current index, so the notes stay in place.
+
+use std::rc::Rc;
 
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
@@ -25,6 +27,11 @@ use super::{
     document::{Block, CustomNode, Inline},
     markdown::{Parsed, SharedBlock},
 };
+
+// Code spans and keycaps split for display. An app can give a node any
+// name, but only the view puts search matches in it.
+pub(super) const MARKED_CODE: &str = "\0nsh:marked-code";
+pub(super) const MARKED_KEYBOARD: &str = "\0nsh:marked-keyboard";
 
 /// A range of a `TextView`'s plain text (`TextView.plainText`), in UTF-16
 /// code units, as JS strings index: `start` included, `end` not.
@@ -74,44 +81,24 @@ impl JsValue for TextViewRange {
     }
 }
 
-/// `parsed` with the matches `ranges` marked, the one at `current` as the
-/// current one; those in custom nodes too with `custom`, when the view
-/// shows them as their content.
+/// The marked document, as a whole for the search tests.
+#[cfg(test)]
 pub(crate) fn mark(
     parsed: &Parsed,
     ranges: &[TextViewRange],
     current: Option<u32>,
     custom: bool,
 ) -> Parsed {
-    let mut marker = Marker::new(ranges, current, custom);
-    if marker.ranges.is_empty() {
-        return parsed.clone();
-    }
-    let mut blocks = Vec::with_capacity(parsed.blocks.len());
-    for (i, block) in parsed.blocks.iter().enumerate() {
-        // As `Document::plain_text`: a blank line after any text.
-        if marker.cursor > 0 {
-            marker.cursor += 2;
-        }
-        marker.advance_to(marker.cursor);
-        if marker.next >= marker.ranges.len() {
-            blocks.extend(parsed.blocks[i..].iter().cloned());
-            break;
-        }
-        let len = block_units(block);
-        if marker.touches(len) {
-            let mut block = Block::clone(block);
-            marker.block(&mut block);
-            blocks.push(SharedBlock::new(block));
-        } else {
-            marker.cursor += len;
-            blocks.push(block.clone());
+    let (blocks, tail) = Marker::new(ranges, custom).body(parsed, || current);
+    let mut footnotes = parsed.footnotes.clone();
+    if let Some(tail) = tail {
+        for (note, marked) in footnotes.iter_mut().zip(tail.notes(parsed)) {
+            if let Some(children) = marked {
+                note.children = children.to_vec();
+            }
         }
     }
-    Parsed {
-        blocks,
-        footnotes: parsed.footnotes.clone(),
-    }
+    Parsed { blocks, footnotes }
 }
 
 /// The place of the block of `parsed` that UTF-16 offset `at` of its plain
@@ -262,9 +249,10 @@ impl ByteCursor {
 }
 
 /// The walk over a document's plain text, marking the matches.
-struct Marker {
+#[derive(Clone, PartialEq)]
+pub(super) struct Marker {
     /// The ranges, by start, apart, each with its place among the app's.
-    ranges: Vec<(u32, u32, u32)>,
+    ranges: Rc<[(u32, u32, u32)]>,
     current: Option<u32>,
     /// Whether custom nodes are marked.
     custom: bool,
@@ -275,7 +263,7 @@ struct Marker {
 }
 
 impl Marker {
-    fn new(ranges: &[TextViewRange], current: Option<u32>, custom: bool) -> Self {
+    pub(super) fn new(ranges: &[TextViewRange], custom: bool) -> Self {
         let mut apart = Vec::with_capacity(ranges.len());
         let mut sorted = true;
         for (i, r) in ranges.iter().enumerate() {
@@ -304,19 +292,24 @@ impl Marker {
         }
         apart.truncate(write);
         Self {
-            ranges: apart,
-            current,
+            ranges: apart.into(),
+            current: None,
             custom,
             cursor: 0,
             next: 0,
         }
     }
 
-    /// Skips ranges ending at or before `pos`.
-    fn advance_to(&mut self, pos: u32) {
-        while self.next < self.ranges.len() && self.ranges[self.next].1 <= pos {
+    /// Skips ranges ending at or before `pos` and returns the next start.
+    /// No nonempty range can start at `u32::MAX`.
+    fn advance_to(&mut self, pos: u32) -> u32 {
+        while let Some(&(start, end, _)) = self.ranges.get(self.next) {
+            if end > pos {
+                return start;
+            }
             self.next += 1;
         }
+        u32::MAX
     }
 
     /// Whether a range meets the `len` units at the cursor (after `advance_to`).
@@ -324,6 +317,73 @@ impl Marker {
         self.ranges
             .get(self.next)
             .is_some_and(|&(start, _, _)| start < self.cursor + len)
+    }
+
+    /// As `Document::plain_text`, the footnotes' blocks follow the body's,
+    /// with a blank line after any text. Skip blocks outside the matches.
+    fn touches_block(&mut self, block: &Block) -> bool {
+        if self.cursor > 0 {
+            self.cursor += 2;
+        }
+        self.advance_to(self.cursor);
+        if self.next >= self.ranges.len() {
+            return false;
+        }
+        let len = block_units(block);
+        if self.touches(len) {
+            return true;
+        }
+        self.cursor += len;
+        false
+    }
+
+    /// Only body matches need the current index. Keep the walk's place
+    /// for the notes, including a range that crosses into the first one.
+    pub(super) fn body(
+        mut self,
+        parsed: &Parsed,
+        current: impl FnOnce() -> Option<u32>,
+    ) -> (Vec<SharedBlock>, Option<Self>) {
+        let mut current = Some(current);
+        let mut blocks = Vec::with_capacity(parsed.blocks.len());
+        for (i, block) in parsed.blocks.iter().enumerate() {
+            if self.touches_block(block) {
+                if let Some(read) = current.take() {
+                    self.current = read();
+                }
+                let mut block = Block::clone(block);
+                self.block(&mut block);
+                blocks.push(SharedBlock::new(block));
+            } else if self.next >= self.ranges.len() {
+                blocks.extend(parsed.blocks[i..].iter().cloned());
+                break;
+            } else {
+                blocks.push(block.clone());
+            }
+        }
+        self.current = None;
+        let more = self.next < self.ranges.len() && !parsed.footnotes.is_empty();
+        (blocks, more.then_some(self))
+    }
+
+    /// Only copy notes that a range reaches. Their spans follow the
+    /// current index directly, so this walk depends on the ranges alone.
+    pub(super) fn notes(mut self, parsed: &Parsed) -> Vec<Option<Rc<[Block]>>> {
+        let mut notes = Vec::new();
+        for note in &parsed.footnotes {
+            if self.next >= self.ranges.len() {
+                break;
+            }
+            let mut marked = None;
+            for (i, block) in note.children.iter().enumerate() {
+                if self.touches_block(block) {
+                    let children = marked.get_or_insert_with(|| note.children.clone());
+                    self.block(&mut children[i]);
+                }
+            }
+            notes.push(marked.map(Rc::from));
+        }
+        notes
     }
 
     fn blocks(&mut self, blocks: &mut [Block], sep: u32) {
@@ -393,59 +453,121 @@ impl Marker {
             self.blocks(&mut node.children, 2);
         } else {
             // A node of text alone shows as content of that text.
-            self.text(node.text.clone(), &mut node.content);
+            node.content.push(Inline::text(node.text.clone()));
+            self.inlines(&mut node.content);
         }
     }
 
-    /// Marks `inlines`, as `inline_text` counts them.
+    /// Marks `inlines`, as `inline_text` counts them. They are rebuilt
+    /// only when a range meets text, code or a keycap right in them, or to
+    /// leave out an empty text; those before it are only counted.
     fn inlines(&mut self, inlines: &mut Vec<Inline>) {
-        let mut out = Vec::with_capacity(inlines.len());
-        for mut inline in inlines.drain(..) {
-            if let Inline::Text { text } = inline {
-                self.text(text, &mut out);
-                continue;
+        let mut len = 0;
+        let first = inlines.iter_mut().position(|inline| {
+            match inline {
+                // Left out below.
+                Inline::Text { text } if text.is_empty() => return true,
+                Inline::Text { text } | Inline::Code { code: text } | Inline::Keyboard { text } => {
+                    len = self.count(text)
+                }
+                other => self.inside(other),
             }
-            match &mut inline {
-                Inline::Strong { content }
-                | Inline::Emphasis { content }
-                | Inline::Strikethrough { content }
-                | Inline::Underline { content }
-                | Inline::Highlight { content, .. }
-                | Inline::TextStyle { content, .. }
-                | Inline::Superscript { content }
-                | Inline::Subscript { content }
-                | Inline::Small { content }
-                | Inline::Link { content, .. } => self.inlines(content),
-                Inline::Custom(node) => self.custom(node),
-                // Code spans, formulas, images, breaks and footnote numbers
-                // count, unmarked.
-                other => self.cursor += inline_units(other),
+            len > 0
+        });
+        let Some(first) = first else { return };
+        // A text in parts needs more room: what growing would end at.
+        let to = self.cursor + len;
+        let room = match (&inlines[first], self.ranges.get(self.next)) {
+            (Inline::Text { .. }, Some(&(start, end, _))) if start > self.cursor || end < to => {
+                (2 * inlines.len()).max(4)
             }
-            out.push(inline);
+            _ => inlines.len(),
+        };
+        let mut out = Vec::with_capacity(room);
+        let mut rest = std::mem::take(inlines).into_iter();
+        out.extend(rest.by_ref().take(first));
+        match rest.next() {
+            Some(Inline::Text { text }) if len > 0 => self.text(text, len, &mut out),
+            Some(Inline::Code { code }) => self.span(MARKED_CODE, code, len, &mut out),
+            Some(Inline::Keyboard { text }) => self.span(MARKED_KEYBOARD, text, len, &mut out),
+            _ => {}
+        }
+        for mut inline in rest {
+            match inline {
+                Inline::Text { text } => match self.count(&text) {
+                    0 if text.is_empty() => {}
+                    0 => out.push(Inline::Text { text }),
+                    len => self.text(text, len, &mut out),
+                },
+                Inline::Code { code } => match self.count(&code) {
+                    0 => out.push(Inline::Code { code }),
+                    len => self.span(MARKED_CODE, code, len, &mut out),
+                },
+                Inline::Keyboard { text } => match self.count(&text) {
+                    0 => out.push(Inline::Keyboard { text }),
+                    len => self.span(MARKED_KEYBOARD, text, len, &mut out),
+                },
+                _ => {
+                    self.inside(&mut inline);
+                    out.push(inline);
+                }
+            }
         }
         *inlines = out;
     }
 
-    /// `text` into `out`, the parts the ranges cover as matches.
-    fn text(&mut self, text: String, out: &mut Vec<Inline>) {
-        if text.is_empty() {
-            return;
+    /// Marks what the other kinds of inline hold.
+    fn inside(&mut self, inline: &mut Inline) {
+        match inline {
+            Inline::Strong { content }
+            | Inline::Emphasis { content }
+            | Inline::Strikethrough { content }
+            | Inline::Underline { content }
+            | Inline::Highlight { content, .. }
+            | Inline::TextStyle { content, .. }
+            | Inline::Superscript { content }
+            | Inline::Subscript { content }
+            | Inline::Small { content }
+            | Inline::Link { content, .. } => self.inlines(content),
+            Inline::Custom(node) => {
+                // A node shown as its content can gain matches too.
+                // Keep it distinct without changing what renderers get.
+                if self.custom && matches!(node.name.as_str(), MARKED_CODE | MARKED_KEYBOARD) {
+                    node.name.clear();
+                }
+                self.custom(node);
+            }
+            // Formulas, images, breaks and footnote numbers count, unmarked.
+            other => self.cursor += inline_units(other),
         }
-        let ascii = text.is_ascii();
-        let len = if ascii {
-            text.len()
-        } else {
-            text.encode_utf16().count()
-        } as u32;
+    }
+
+    /// The length of `text` if a range meets it at the cursor; 0 if none
+    /// does, with the cursor moved past it.
+    fn count(&mut self, text: &str) -> u32 {
+        let len = units(text);
+        if len > 0 && self.advance_to(self.cursor) < self.cursor + len {
+            return len;
+        }
+        self.cursor += len;
+        0
+    }
+
+    /// Keep one code span or keycap around the parts of its text.
+    fn span(&mut self, name: &str, text: String, len: u32, out: &mut Vec<Inline>) {
+        let mut node = CustomNode::new(name);
+        self.text(text, len, &mut node.content);
+        out.push(Inline::Custom(node));
+    }
+
+    /// `text` of `len` units, which a range meets, into `out`, the parts
+    /// the ranges cover as matches.
+    fn text(&mut self, mut text: String, len: u32, out: &mut Vec<Inline>) {
+        // Any character but an ASCII one has fewer units than bytes.
+        let ascii = len as usize == text.len();
         let from = self.cursor;
-        self.advance_to(from);
-        let touched = self.touches(len);
         let to = from + len;
         self.cursor = to;
-        if !touched {
-            out.push(Inline::Text { text });
-            return;
-        }
         let (mut done, mut bytes) = (0, ByteCursor::default());
         while let Some(&(start, end, index)) = self.ranges.get(self.next) {
             if start >= to {
@@ -467,12 +589,15 @@ impl Marker {
                         text: text[done..a].to_owned(),
                     });
                 }
+                let part = if b - a == text.len() {
+                    std::mem::take(&mut text)
+                } else {
+                    text[a..b].to_owned()
+                };
                 out.push(Inline::SearchMatch {
                     index,
                     current: self.current == Some(index),
-                    content: vec![Inline::Text {
-                        text: text[a..b].to_owned(),
-                    }],
+                    content: vec![Inline::Text { text: part }],
                 });
                 done = b;
             }
@@ -549,7 +674,30 @@ mod tests {
         for b in &marked.blocks {
             block(b, &mut out);
         }
+        for b in marked.footnotes.iter().flat_map(|note| &note.children) {
+            block(b, &mut out);
+        }
         out
+    }
+
+    #[test]
+    fn the_notes_resume_a_match_across_the_body_boundary() {
+        let mut doc = parsed("🦀A");
+        doc.footnotes = parsed("a[^a] b[^b]\n\n[^a]: B🚀\n\n[^b]: C").footnotes;
+        assert_eq!(doc.document().plain_text(), "🦀A\n\nB🚀\n\nC");
+        let ranges = [TextViewRange::new(10, 11), TextViewRange::new(2, 8)];
+        let marked = mark(&doc, &ranges, Some(1));
+        assert_eq!(
+            matches(&marked),
+            [
+                (1, true, "A".into()),
+                (1, false, "B🚀".into()),
+                (0, false, "C".into()),
+            ]
+        );
+        let (_, tail) = Marker::new(&ranges[..1], true)
+            .body(&doc, || panic!("a note-only search read the current index"));
+        assert!(tail.is_some());
     }
 
     /// The ranges of `needle` in `parsed`'s plain text, in UTF-16.
@@ -579,6 +727,31 @@ mod tests {
             assert_eq!(text, "café");
         }
         // The text the view shows and copies is the same.
+        assert_eq!(marked.document().plain_text(), doc.document().plain_text());
+    }
+
+    #[test]
+    fn halves_of_one_emoji_mark_it_once() {
+        for doc in [parsed("🦀"), parsed("`🦀`"), parsed("<kbd>🦀</kbd>")] {
+            let halves = [TextViewRange::new(0, 1), TextViewRange::new(1, 2)];
+            let marked = mark(&doc, &halves, Some(1));
+            assert_eq!(matches(&marked), [(0, false, "🦀".into())]);
+            assert_eq!(marked.document().plain_text(), doc.document().plain_text());
+        }
+    }
+
+    #[test]
+    fn a_match_can_cross_into_and_out_of_inline_code() {
+        let doc = parsed("See the `🦀.rs` file.");
+        let marked = mark(&doc, &find(&doc, "the 🦀.rs file"), Some(0));
+        assert_eq!(
+            matches(&marked),
+            [
+                (0, true, "the ".into()),
+                (0, true, "🦀.rs".into()),
+                (0, true, " file".into()),
+            ]
+        );
         assert_eq!(marked.document().plain_text(), doc.document().plain_text());
     }
 

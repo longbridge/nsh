@@ -53,6 +53,7 @@ view()
 | `.accessibility_state(..)` | `accessibilityState` | `AccessibilityState` | Its state: disabled, selected, checked, busy, expanded, pressed, current, has popup. `selected` also applies the selected style, `checked` the checked style when true and the indeterminate style when `"mixed"`, `pressed` the pressed style when true. |
 | `.accessibility_level(..)` | `accessibilityLevel` | `number` | The level of a heading (1 the top), the depth of a tree item (1 at the top). |
 | `.accessibility_value(..)` | `accessibilityValue` | `{ min?, max?, now?, text? }` | The value of a range or textual element. |
+| `.accessibility_orientation(..)` | `accessibilityOrientation` | `"horizontal" \| "vertical"` | The axis a slider, a splitter, a tab list or a toolbar runs along. |
 | `.accessibility_active_descendant(..)` | `accessibilityActiveDescendant` | `ViewRef \| null` | The item that is active inside the focused element: a combo box's highlighted option, a list's cursor row. |
 | `.accessibility_controls(..)` | `accessibilityControls` | `ViewRef \| readonly ViewRef[] \| null` | The elements this control operates, such as the direct rows a disclosure expands. |
 | `.accessibility_described_by(..)` | `accessibilityDescribedBy` | `ViewRef \| null` | The element whose text describes this one: a field's error line. |
@@ -81,7 +82,8 @@ The most useful ones:
   [`Input`](../elements/input.md) (whose native field already has the role).
 - `"switch"`, `"checkbox"`, `"radio"` with `accessibilityState.checked`.
 - `"adjustable"` for sliders and steppers, with `accessibilityValue` and the `increment` / `decrement` actions
-  (each thumb of a [`Slider`](../elements/slider.md) is one).
+  (each thumb of a [`Slider`](../elements/slider.md) is one). `accessibilityOrientation` says which way a slider runs,
+  and [keeps Android's back gesture off it](./touch-and-gestures.md#one-way-or-from-a-screen-edge) when it runs sideways.
 - `"splitter"` for movable dividers between resizable panes, with `accessibilityValue` and the `increment` / `decrement` actions (each handle of a [`ResizablePanelGroup`](../elements/resizable.md), [`SplitView`](../elements/split-view.md) or [`DockArea`](../elements/dock.md) is one; iOS and Android report it as an adjustable control).
 - `"spinbutton"` for a field that holds a number the user can also step, with the same value and actions (the
   field of a [`NumberInput`](../elements/number-input.md)).
@@ -289,6 +291,8 @@ On iOS and Android, an element with `increment` or `decrement` is adjustable wha
 On macOS, `activate` is the element's press and `increment` / `decrement` are its standard adjustable actions.
 
 On Windows, screen readers use UI Automation's `RangeValue.SetValue` to request an `increment` or `decrement`. A change of up to `SmallChange` (one twentieth of the range) requests one step in that direction. Your handler decides how far to step. NSH rejects larger jumps.
+
+When a splitter has no `max`, Windows reports a range with room for another step above the current size. The splitter still stops at the space available to the panel.
 
 Any other name becomes a custom action, listed in VoiceOver's actions rotor and TalkBack's actions menu with its `label` (or its name). Custom actions are the accessible form of swipe-to-delete and similar gestures:
 

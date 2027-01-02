@@ -230,7 +230,9 @@ pub(crate) fn is_focused(window: &gtk::Window) -> bool {
         || (in_background()
             && window.is_visible()
             && BACKGROUND_KEY
-                .with_borrow(|k| k.as_ref().and_then(|w| w.upgrade()))
+                .try_with(|k| k.borrow().as_ref().and_then(|w| w.upgrade()))
+                .ok()
+                .flatten()
                 .as_ref()
                 == Some(window))
 }
@@ -295,9 +297,12 @@ pub(crate) fn activate_for_press(surface: &Rc<Surface>, id: NodeId) {
 /// and the one that was report the change after this turn, as GTK's
 /// `is-active` notifies after the window manager's answer.
 fn became_key(surface: &Rc<Surface>, window: &gtk::Window) {
-    let old = BACKGROUND_KEY
-        .replace(Some(window.downgrade()))
-        .and_then(|w| w.upgrade());
+    let Ok(old) = BACKGROUND_KEY.try_with(|k| {
+        k.replace(Some(window.downgrade()))
+            .and_then(|w| w.upgrade())
+    }) else {
+        return;
+    };
     if old.as_ref() == Some(window) {
         return;
     }
@@ -317,13 +322,17 @@ fn became_key(surface: &Rc<Surface>, window: &gtk::Window) {
 /// In the background, `window` hid or goes: the main window becomes the
 /// one that would be active, if it shows.
 fn lost_key(surface: &Rc<Surface>, window: &gtk::Window) {
-    let key = BACKGROUND_KEY.with_borrow(|k| k.as_ref().and_then(|w| w.upgrade()));
+    let Ok(key) = BACKGROUND_KEY.try_with(|k| k.borrow().as_ref().and_then(|w| w.upgrade())) else {
+        return;
+    };
     if !in_background() || key.as_ref() != Some(window) {
         return;
     }
     match main_window(surface).filter(|main| main != window && main.is_visible()) {
         Some(main) => became_key(surface, &main),
-        None => BACKGROUND_KEY.set(None),
+        None => {
+            let _ = BACKGROUND_KEY.try_with(|k| *k.borrow_mut() = None);
+        }
     }
 }
 
@@ -1398,12 +1407,13 @@ pub(crate) fn fullscreen_action(window: &gtk::Window) {
 }
 
 /// Ctrl+W closes `window` as a press of the close key (a bubble-phase
-/// shortcut: the app's own Ctrl+W comes first).
+/// shortcut: the app's own Ctrl+W comes first), and Alt+F4 under a window
+/// manager that leaves it to the app.
 pub(crate) fn close_shortcut(window: &gtk::Window) {
     let close = gtk::ShortcutController::new();
     close.set_propagation_phase(gtk::PropagationPhase::Bubble);
     close.add_shortcut(gtk::Shortcut::new(
-        gtk::ShortcutTrigger::parse_string("<Control>w"),
+        gtk::ShortcutTrigger::parse_string("<Control>w|<Alt>F4"),
         Some(gtk::CallbackAction::new(|widget, _| {
             if let Some(window) = widget.downcast_ref::<gtk::Window>() {
                 press_close(window, CloseReason::Shortcut);
@@ -1708,8 +1718,7 @@ pub(crate) fn main_dark(surface: &Surface) -> bool {
 }
 
 /// Whether the content of the window `view` is in is dark: the main
-/// window's ([`main_dark`]) while no window of the app's own has a color
-/// scheme of its own, else its window's.
+/// window's ([`main_dark`]) while all windows show alike, else its window's.
 pub(crate) fn view_dark(surface: &Surface, view: &NshView) -> bool {
     match try_root_id(surface, view).filter(|_| own_schemes(surface)) {
         Some(id) if id != ROOT_ID => window_dark(surface, id),
@@ -1717,12 +1726,14 @@ pub(crate) fn view_dark(surface: &Surface, view: &NshView) -> bool {
     }
 }
 
-/// Whether a window of the app's own has a color scheme of its own.
+/// Whether the app's windows can differ in color scheme: it has others than
+/// the main one, and one of them or the main one has a scheme of its own.
 pub(crate) fn own_schemes(surface: &Surface) -> bool {
+    let own = |attributes: &WindowAttributes| attributes.color_scheme.flatten().is_some();
     surface.windows.try_borrow().is_ok_and(|windows| {
-        windows
-            .values()
-            .any(|w| w.attributes.color_scheme.flatten().is_some())
+        !windows.is_empty()
+            && (own(&surface.main_window.borrow().attributes)
+                || windows.values().any(|w| own(&w.attributes)))
     })
 }
 
@@ -3452,6 +3463,11 @@ pub(crate) fn main_attributes(surface: &Rc<Surface>, diff: &WindowAttributes) {
     if diff.color_scheme.is_some() {
         // The main window's content, its controls and its menu bar.
         crate::system::environment_applied(surface);
+        // Its pages' backgrounds and the indicators shown in it.
+        if let Ok(nav) = surface.nav.try_borrow() {
+            nav.refresh_background(surface);
+        }
+        crate::scroll::scheme_changed(surface, &surface.root);
     }
     if diff.pointer_events.is_some() {
         pass_pointer(surface, ROOT_ID);
@@ -3970,7 +3986,8 @@ pub(crate) fn clear(surface: &Surface) {
     // In the background the main window is the one that would be active
     // for the next app (a development host's reload).
     if in_background() {
-        BACKGROUND_KEY.set(main_window(surface).map(|w| w.downgrade()));
+        let next = main_window(surface).map(|w| w.downgrade());
+        let _ = BACKGROUND_KEY.try_with(|k| *k.borrow_mut() = next);
     }
     let mut main = surface.main_window.borrow_mut();
     // The main window stays for the next app (a development host's
