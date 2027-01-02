@@ -133,6 +133,8 @@ mod menu_labels;
 #[cfg(target_os = "macos")]
 mod menu_lifetime;
 #[cfg(target_os = "macos")]
+mod menu_update;
+#[cfg(target_os = "macos")]
 mod modal_fade;
 #[cfg(target_os = "macos")]
 mod modal_focus;
@@ -445,6 +447,9 @@ fn main() {
             } else if std::env::var_os("NSH_MENU_LIFETIME_CHECK_ONLY").is_some() {
                 window_press::run();
                 menu_lifetime::run();
+            } else if std::env::var_os("NSH_MENU_UPDATE_CHECK_ONLY").is_some() {
+                window_press::run();
+                menu_update::run();
             } else if std::env::var_os("NSH_POPUP_MENU_DISPATCH_CHECK_ONLY").is_some() {
                 window_press::run();
                 popup_menu_dispatch::run();
@@ -763,6 +768,7 @@ fn main() {
                 menu_labels::run();
                 menu_backspace::run();
                 menu_lifetime::run();
+                menu_update::run();
                 popup_menu_dispatch::run();
                 menu_copy::run();
                 editor_selection_copy::run();

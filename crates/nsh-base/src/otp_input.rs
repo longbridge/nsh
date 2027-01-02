@@ -296,7 +296,9 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     let typed = stored(code.get_untracked().to_string());
     // The codes reported and not yet seen come back as `value`.
     let echoes = stored(Vec::<String>::new());
+    let edits = stored(0u64);
     let correction = stored(None::<Spawned<()>>);
+    let owner = Owner::current();
     let focused = signal(false);
     let blink = Blink::new();
     let field_ref = element_ref();
@@ -383,7 +385,10 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
             props.length.get_untracked() as usize,
             props.validation_type.get_untracked(),
         );
+        let controlled = code.controlled.get_untracked().is_some();
+        let mut emitted = false;
         if next != shown {
+            emitted = true;
             typed.replace(next.clone());
             echoes.with(|echoes| {
                 if echoes.len() == ECHOES {
@@ -391,7 +396,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                 }
                 echoes.push(next.clone());
             });
-            if code.controlled.get_untracked().is_none() {
+            if !controlled {
                 code.own.set(next.clone().into());
             }
             if focused.get_untracked() {
@@ -422,6 +427,34 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                 }
             });
             correction.replace(Some(task));
+        }
+        // In controlled mode, if the app refused the edit (`props.value` did
+        // not move), restore `typed` and the native field once the app has
+        // answered so subsequent keys build on the displayed code.
+        if emitted && controlled {
+            let last = edits.with(|n| {
+                *n += 1;
+                *n
+            });
+            owner.run(|| {
+                after_answer(move || {
+                    if edits.get() != last || code.controlled.get_untracked().is_none() {
+                        return;
+                    }
+                    echoes.with(Vec::clear);
+                    let current = code.get_untracked().to_string();
+                    if typed.get() != current || field.get_untracked() != current {
+                        if let Some(task) = correction.replace(None) {
+                            task.cancel();
+                        }
+                        typed.replace(current.clone());
+                        field.set(current.clone());
+                        if !disabled.get_untracked() {
+                            field_ref.set_selection(utf16_len(&current), utf16_len(&current));
+                        }
+                    }
+                });
+            });
         }
     };
 

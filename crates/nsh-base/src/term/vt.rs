@@ -247,6 +247,8 @@ impl Charsets {
 struct Saved {
     x: usize,
     y: usize,
+    /// [`State::wrap_pending`], as DECSC saves it.
+    wrap_pending: bool,
     style: TerminalStyle,
     charsets: Charsets,
 }
@@ -692,6 +694,8 @@ impl State {
         let cursor = Saved {
             x: self.x,
             y: self.y,
+            // Cleared below, on either screen.
+            wrap_pending: false,
             style: self.style,
             charsets: self.charsets,
         };
@@ -1088,6 +1092,7 @@ impl State {
         self.saved = Saved {
             x: self.x,
             y: self.y,
+            wrap_pending: self.wrap_pending,
             style: self.style,
             charsets: self.charsets,
         };
@@ -1096,6 +1101,8 @@ impl State {
     fn restore(&mut self) {
         let saved = self.saved;
         self.goto(saved.x, saved.y);
+        // In the last column only: a resize may have moved that.
+        self.wrap_pending = saved.wrap_pending && saved.x + 1 == self.cols;
         self.style = saved.style;
         self.charsets = saved.charsets;
     }
@@ -1270,6 +1277,30 @@ mod tests {
         // the alternate screen.
         t.feed(b"\x1b[2;4r\x1b[S\x1b[r\x1b[H\x1b[2M\x1b[?1049hx\x1b[S\x1b[?1049l");
         assert_eq!(t.line_count(), 8);
+    }
+
+    #[test]
+    fn a_saved_cursor_keeps_its_pending_wrap() {
+        // A status line redrawn on the last row, as `apt` does, while a line
+        // of output has just filled its row.
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b7\x1b[3;1Hbar\x1b8ef");
+        assert_eq!(screen(&t), ["abcd", "ef", "bar"]);
+        let mut t = term(4, 3);
+        t.feed(b"abcd\x1b[s\x1b[3;1Hbar\x1b[uef");
+        assert_eq!(screen(&t), ["abcd", "ef", "bar"]);
+        // Saved without one, it drops the one of now.
+        let mut t = term(4, 2);
+        t.feed(b"abc\x1b7d\x1b8ef");
+        assert_eq!(screen(&t), ["abce", "f"]);
+        // In another width the cell it waited after is not the last.
+        for cols in [3, 6] {
+            let mut t = term(4, 2);
+            t.feed(b"abcd\x1b7");
+            t.resize(TerminalSize::new(cols, 2));
+            t.feed(b"\x1b8X");
+            assert_eq!(screen(&t)[1], "", "{cols} columns");
+        }
     }
 
     #[test]
