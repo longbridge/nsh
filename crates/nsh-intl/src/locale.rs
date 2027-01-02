@@ -11,8 +11,10 @@
 //! `regions`: by region (`"CH"`; `""` for a tag without one) the fields
 //! of `numbers` and `dates` that differ there, each replacing the
 //! language's, and its `relative`, which replaces the language's whole. In
-//! `relative`, `short` leaves out the units it writes as `long`, and
-//! `narrow` those it writes as `short` ([`Relative`]).
+//! a region's `relative`, `short` leaves out the units it writes as `long`,
+//! and `narrow` those it writes as `short` ([`Relative`]). The language's own
+//! has them all: runtimes up to 0.12 read no data without them, and a newer
+//! `nsh` may package for them (`--min-runtime`).
 //! Every field is present but `plus`, `nan`, `exponential`,
 //! `percentBefore`, `currencyGroup`, `currencyDecimal`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
