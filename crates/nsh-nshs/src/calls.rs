@@ -14,7 +14,7 @@ use nsh_core::{
     NodeId, Op,
     element::{
         ClassDef, FunctionCall, FunctionKind, JsEvent, JsHost as _, JsRaw, MemberCall, MemberKind,
-        Registry, RustCall, RustOp, Thrown, prebuilt::LibraryAnswer,
+        Registry, RustCall, RustOp, Thrown,
     },
     host_channel::{HostBridge, ModuleFake},
 };
@@ -362,10 +362,10 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
                     FunctionCall::Async(start) | FunctionCall::Start(start) => {
                         Called::Run(RustCall::Task(start(host)?))
                     }
-                    FunctionCall::Library(f) => match f.call(host)? {
-                        LibraryAnswer::Value(value) => Called::Value(value),
-                        LibraryAnswer::Task(task) => Called::Run(RustCall::Task(task)),
-                    },
+                    FunctionCall::Library(f) if f.is_async() => {
+                        Called::Run(RustCall::Task(f.task(host)?))
+                    }
+                    FunctionCall::Library(f) => Called::Value(f.value(host)?),
                 })
             })
         },

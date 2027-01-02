@@ -988,7 +988,7 @@ fn settle(cx: *mut JsContext, call: u32, result: JsResult) -> Result<(), JsValue
     let converted = catch_unwind(AssertUnwindSafe(|| {
         result.and_then(|value| {
             value
-                .to_js_value(&host)
+                .to_js_value(crate::classes::any_engine(&host))
                 .map(|v| V::own(cx, crate::classes::from_raw(v.into_raw())))
                 .map_err(|e| nsh_core::element::Thrown::Error(e.0))
         })

@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 
+use nsh_core::element::prebuilt::JsonOut;
 use nsh_core::{
     Color, Command, EventKind, LayoutAnimation, NodeId, Op, Prop, Style, StyleDecl, StyleError,
     StylePatch, StyleValue, TransformKind, TransformProperty,
@@ -15,7 +16,7 @@ use nsh_core::{
         protocol::*,
     },
 };
-use rquickjs::{Array, Atom, Ctx, Exception, Object, Type, Value};
+use rquickjs::{Array, Atom, Ctx, Exception, Object, Type, Value, qjs};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::dom::{MAX_ARRAY_ITEMS, MAX_DEPTH};
@@ -1490,20 +1491,123 @@ pub(crate) fn to_json<'js>(value: &Value<'js>) -> rquickjs::Result<nsh_core::Jso
     json(value, 0, &mut entries)
 }
 
+#[cold]
+fn too_big(cx: &Ctx<'_>) -> rquickjs::Error {
+    Exception::throw_range(
+        cx,
+        &format!(
+            "a native component value is nested deeper than {JSON_DEPTH} or has more than {JSON_ENTRIES} entries"
+        ),
+    )
+}
+
+/// What [`to_json`] gives, put in `out` for a prebuilt library instead, which
+/// makes the tree of it: with one here too, each value would be made twice.
+pub(crate) fn put_json(value: &Value<'_>, out: &mut JsonOut) -> rquickjs::Result<()> {
+    put(value.ctx(), value.as_raw(), 0, &mut 0, out)
+}
+
+/// As [`json`], step by step.
+fn put(
+    ctx: &Ctx<'_>,
+    value: qjs::JSValue,
+    depth: usize,
+    entries: &mut usize,
+    out: &mut JsonOut,
+) -> rquickjs::Result<()> {
+    use crate::web::js::{self, StringText, V};
+    fn thrown<T>(result: js::R<T>) -> rquickjs::Result<T> {
+        result.map_err(|js::Throw| rquickjs::Error::Exception)
+    }
+    fn text(cx: js::Ctx, value: qjs::JSValue) -> rquickjs::Result<StringText> {
+        StringText::of(cx, value).ok_or(rquickjs::Error::Exception)
+    }
+    if depth > JSON_DEPTH {
+        return Err(too_big(ctx));
+    }
+    let cx = ctx.as_raw().as_ptr();
+    // SAFETY: an inline read of a live value's tag.
+    match unsafe { qjs::JS_VALUE_GET_NORM_TAG(value) } {
+        qjs::JS_TAG_BOOL => out.bool(js::to_bool(cx, value)),
+        qjs::JS_TAG_INT | qjs::JS_TAG_FLOAT64 => out.number(thrown(js::to_number(cx, value))?),
+        qjs::JS_TAG_STRING | qjs::JS_TAG_STRING_ROPE => out.string(text(cx, value)?.utf8()?),
+        // SAFETY: a class check of a live object.
+        qjs::JS_TAG_OBJECT if unsafe { qjs::JS_IsArray(value) } => {
+            let len = crate::dom::take_len(cx, value, &mut { u32::MAX });
+            let len = len.ok_or(rquickjs::Error::Exception)?;
+            if len as usize > JSON_ENTRIES - *entries {
+                return Err(too_big(ctx));
+            }
+            *entries += len as usize;
+            out.array(len as usize);
+            for i in 0..len {
+                // SAFETY: a property read of a live value (getters may run
+                // JS), which gives an owned one.
+                let item = V::checked(cx, unsafe { qjs::JS_GetPropertyUint32(cx, value, i) });
+                put(ctx, thrown(item)?.raw(), depth + 1, entries, out)?;
+            }
+            out.end();
+        }
+        qjs::JS_TAG_OBJECT if is_plain(cx, value) => {
+            out.object();
+            let keys = crate::dom::OwnKeys::of(cx, value);
+            let keys = keys.map_err(|_| rquickjs::Error::Exception)?;
+            for key in keys.atoms() {
+                let item = thrown(js::get_atom(cx, value, key))?;
+                *entries += 1;
+                if *entries > JSON_ENTRIES {
+                    return Err(too_big(ctx));
+                }
+                let item = item.raw();
+                // SAFETY: checks of a live value.
+                let skipped = unsafe {
+                    match qjs::JS_VALUE_GET_NORM_TAG(item) {
+                        qjs::JS_TAG_UNDEFINED | qjs::JS_TAG_SYMBOL => true,
+                        qjs::JS_TAG_OBJECT => {
+                            qjs::JS_IsFunction(cx, item) && !qjs::JS_IsConstructor(cx, item)
+                        }
+                        _ => false,
+                    }
+                };
+                if skipped {
+                    continue;
+                }
+                // SAFETY: a live atom; its string is owned.
+                let key = V::checked(cx, unsafe { qjs::JS_AtomToString(cx, key) });
+                let key = thrown(key)?;
+                let key = text(cx, key.raw())?;
+                match key.utf8() {
+                    Ok(key) => out.key(key),
+                    // ([`json`] has such a key as it is, which is no UTF-8.)
+                    Err(_) => out.key(&js::from_wtf8(key.bytes())),
+                }
+                put(ctx, item, depth + 1, entries, out)?;
+            }
+            out.end();
+        }
+        _ => out.null(),
+    }
+    Ok(())
+}
+
+/// Whether the object `value` is [`Type::Object`], no array.
+fn is_plain(cx: *mut qjs::JSContext, value: qjs::JSValue) -> bool {
+    // SAFETY: class checks of a live object.
+    unsafe {
+        !(qjs::JS_IsConstructor(cx, value)
+            || qjs::JS_IsFunction(cx, value)
+            || qjs::JS_PromiseState(cx, value) >= 0
+            || qjs::JS_IsError(value)
+            || qjs::JS_IsProxy(value))
+    }
+}
+
 fn json<'js>(
     value: &Value<'js>,
     depth: usize,
     entries: &mut usize,
 ) -> rquickjs::Result<nsh_core::JsonValue> {
     use nsh_core::JsonValue as J;
-    let too_big = |cx: &Ctx<'js>| {
-        Exception::throw_range(
-            cx,
-            &format!(
-                "a native component value is nested deeper than {JSON_DEPTH} or has more than {JSON_ENTRIES} entries"
-            ),
-        )
-    };
     if depth > JSON_DEPTH {
         return Err(too_big(value.ctx()));
     }

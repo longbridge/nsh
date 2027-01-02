@@ -8,9 +8,10 @@
 
 use std::{
     borrow::Cow,
-    ffi::{CStr, CString, c_int, c_void},
+    ffi::{CStr, CString, c_char, c_int, c_void},
     mem::MaybeUninit,
     ptr::{self, NonNull},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use rquickjs::qjs;
@@ -301,6 +302,103 @@ pub(crate) fn with_usv_str<T>(cx: Ctx, v: Raw, f: impl FnOnce(&str) -> T) -> Opt
         };
         qjs::JS_FreeCString(cx, p);
         Some(r)
+    }
+}
+
+/// The UTF-8 QuickJS gives of a string, until this drops.
+pub(crate) struct StringText {
+    cx: Ctx,
+    text: *const c_char,
+    len: usize,
+    /// The string's own bytes, which QuickJS gives of ASCII only.
+    own: bool,
+}
+
+impl StringText {
+    /// Of the live string `v`; `None` when QuickJS has no memory for it.
+    #[inline(always)]
+    pub(crate) fn of(cx: Ctx, v: Raw) -> Option<StringText> {
+        /// How far after the address of a string its own text starts, the
+        /// same for each. 0: not known yet.
+        static TEXT_AT: AtomicUsize = AtomicUsize::new(0);
+
+        #[cold]
+        #[inline(never)]
+        fn text_at(cx: Ctx) -> usize {
+            let Ok(ascii) = string(cx, "text") else {
+                let _ = take_exception(cx);
+                return usize::MAX;
+            };
+            let Some(text) = text_of(cx, ascii.raw()) else {
+                return usize::MAX;
+            };
+            let at = text.offset(ascii.raw());
+            TEXT_AT.store(at, Ordering::Relaxed);
+            at
+        }
+
+        #[inline(always)]
+        fn text_of(cx: Ctx, v: Raw) -> Option<StringText> {
+            let mut len = 0;
+            // SAFETY: a live string, whose text is freed on drop.
+            let text = unsafe { qjs::JS_ToCStringLen(cx, &mut len, v) };
+            (!text.is_null()).then_some(StringText {
+                cx,
+                text,
+                len,
+                own: false,
+            })
+        }
+
+        let mut text = text_of(cx, v)?;
+        let at = match TEXT_AT.load(Ordering::Relaxed) {
+            0 => text_at(cx),
+            at => at,
+        };
+        // SAFETY: an inline tag check. (A rope's text is another string's.)
+        let plain = unsafe { qjs::JS_VALUE_GET_TAG(v) } == qjs::JS_TAG_STRING;
+        // No other string's text fits that close after this one's start.
+        text.own = plain && text.offset(v) == at;
+        Some(text)
+    }
+
+    #[inline(always)]
+    fn offset(&self, v: Raw) -> usize {
+        // SAFETY: an address of a live string, not read.
+        let start = unsafe { qjs::JS_VALUE_GET_PTR(v) } as usize;
+        (self.text as usize).wrapping_sub(start)
+    }
+
+    /// UTF-8, but for lone surrogates as 3-byte sequences.
+    #[inline(always)]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: what QuickJS gave, until it is freed.
+        unsafe { std::slice::from_raw_parts(self.text.cast(), self.len) }
+    }
+
+    /// The text, if it has no lone surrogates.
+    #[inline(always)]
+    pub(crate) fn utf8(&self) -> Result<&str, std::str::Utf8Error> {
+        if self.own {
+            // SAFETY: ASCII.
+            return Ok(unsafe { std::str::from_utf8_unchecked(self.bytes()) });
+        }
+        std::str::from_utf8(self.bytes())
+    }
+
+    /// Where the string itself has the text, which stays there as long as the
+    /// string: of ASCII only.
+    #[inline(always)]
+    pub(crate) fn own(&self) -> Option<*const [u8]> {
+        self.own.then(|| std::ptr::from_ref(self.bytes()))
+    }
+}
+
+impl Drop for StringText {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: QuickJS's, freed once.
+        unsafe { qjs::JS_FreeCString(self.cx, self.text) };
     }
 }
 
@@ -784,6 +882,11 @@ impl<'a> Args<'a> {
 
     pub(crate) fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// All that were given.
+    pub(crate) fn all(&self) -> &'a [Raw] {
+        self.0
     }
 }
 

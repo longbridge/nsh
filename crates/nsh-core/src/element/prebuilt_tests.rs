@@ -51,7 +51,7 @@ impl NodeHost {
         self.count(&node, 1);
         let mut values = self.values.borrow_mut();
         values.push(node);
-        JsRaw([values.len() as u64 - 1, 7])
+        JsRaw([values.len() as u64 - 1, 0])
     }
 
     fn count(&self, node: &Node, by: isize) {
@@ -64,7 +64,7 @@ impl NodeHost {
     }
 
     fn at(&self, v: JsRaw) -> Rc<Node> {
-        assert_eq!(v.0[1], 7, "a value of this host");
+        assert_eq!(v.0[1], 0, "a value of this host");
         self.values.borrow()[v.0[0] as usize].clone()
     }
 
@@ -74,6 +74,8 @@ impl NodeHost {
         node
     }
 }
+
+impl Lend for NodeHost {}
 
 impl JsHost for NodeHost {
     fn kind(&self, v: JsRaw) -> JsKind {
@@ -141,7 +143,10 @@ impl JsHost for NodeHost {
     }
 
     fn same_value(&self, a: JsRaw, b: JsRaw) -> bool {
-        Rc::ptr_eq(&self.at(a), &self.at(b))
+        let (a, b) = (self.at(a), self.at(b));
+        // Values that refer to nothing are the same by what they are.
+        let plain = !matches!(*a, Node::Array(_) | Node::Object(_));
+        Rc::ptr_eq(&a, &b) || plain && a == b
     }
 
     fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError> {
@@ -287,7 +292,7 @@ impl JsHost for NodeHost {
 
     fn arg(&self, i: usize) -> JsRaw {
         if i < self.args {
-            return JsRaw([i as u64, 7]);
+            return JsRaw([i as u64, 0]);
         }
         self.undefined()
     }
@@ -575,13 +580,14 @@ fn called(name: &str, args: Vec<Node>) -> Result<Node, Thrown> {
 fn called_in(set: &Registry, name: &str, args: Vec<Node>) -> Result<Node, Thrown> {
     let host = NodeHost::with_args(args);
     let called = (|| {
-        let raw = match function(set, name).call(&host)? {
-            LibraryAnswer::Value(raw) => raw,
-            LibraryAnswer::Task(start) => {
-                let runtime = tokio::runtime::Builder::new_current_thread().build();
-                let value = runtime.unwrap().block_on(start())?;
-                value.to_js_value(&host)?.into_raw()
-            }
+        let f = function(set, name);
+        let raw = if f.is_async() {
+            let start = f.task(&host)?;
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            let value = runtime.unwrap().block_on(start())?;
+            value.to_js_value(&host)?.into_raw()
+        } else {
+            f.value(&host)?
         };
         Ok(Node::clone(&host.taken(raw)))
     })();
@@ -756,11 +762,8 @@ fn a_function_reads_the_apps_clock() {
     let asked = |question| of_this_app(question).unwrap();
     loaded();
     clock.advance_to(clock.now() + Duration::from_millis(250));
-    assert_eq!(
-        asked(Question::ClockElapsed).told.known.value.0[0],
-        250_000_000
-    );
-    assert_eq!(asked(Question::ClockUnix).told.known.number, 5250.0);
+    assert_eq!(asked(Question::ClockElapsed).told.value.0[0], 250_000_000);
+    assert_eq!(asked(Question::ClockUnix).told.number, 5250.0);
     let now = {
         let _called = Called::enter();
         assert_eq!(super::unix_ms(), Some(5250.0));
@@ -777,8 +780,8 @@ fn a_function_reads_the_apps_clock() {
 /// What this nsh does not know is no "nothing".
 #[test]
 fn an_unknown_question_is_an_error() {
-    let (host, none, mut told) = (std::ptr::null(), std::ptr::null(), Told::EMPTY);
-    let how = ask(host, 1000, NO_VALUE, NO_VALUE, none, 0, &raw mut told);
+    let mut told = Told::EMPTY;
+    let how = ask(1000, &raw mut told);
     let app = &THIS_APP;
     let reply = Reply { app, how, told };
     assert!(
@@ -857,7 +860,7 @@ fn a_result_is_the_apps_value() {
     assert_eq!(called("givenLater", vec![value.clone()]), Ok(value));
     // One nobody takes goes with its task.
     let host = NodeHost::with_args(vec![string("a")]);
-    let Ok(LibraryAnswer::Task(start)) = function(&loaded(), "givenLater").call(&host) else {
+    let Ok(start) = function(&loaded(), "givenLater").task(&host) else {
         panic!("no task")
     };
     let mut cx = Context::from_waker(Waker::noop());
@@ -891,7 +894,7 @@ fn a_task_waits_and_wakes_the_app() {
 #[test]
 fn a_task_the_app_ends_drops_what_it_holds() {
     let host = NodeHost::default();
-    let Ok(LibraryAnswer::Task(start)) = function(&loaded(), "never").call(&host) else {
+    let Ok(start) = function(&loaded(), "never").task(&host) else {
         panic!("no task")
     };
     let mut future = start();
