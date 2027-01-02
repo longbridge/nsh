@@ -1337,6 +1337,10 @@ impl Mounter {
                     if damage != Damage::None {
                         self.draw_when_shown(view, damage);
                     }
+                    // Put off, its new shadow may reach into sight.
+                    if text.shadow.is_some() && view.is_stale() && view.shown() {
+                        crate::sight::moved();
+                    }
                     crate::access::text_changed(view);
                 }
             }

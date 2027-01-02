@@ -2,7 +2,7 @@
 //! backends: the layer a text draws in is that much larger than its view,
 //! as a shadow paints past its box unless the view clips.
 
-use nsh_core::{AttributedText, Bounds, Points};
+use nsh_core::{AttributedText, Bounds, Points, ResolvedTextStyle};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_text::CTLine;
 
@@ -31,11 +31,8 @@ pub fn shadowed_box(
     // lines shorter than the font.
     let (mut lean, mut rise) = (1.0f32, 1.0f32);
     for span in &text.spans {
-        let (font, line) = (span.style.font_size.0, span.style.line_height.0);
-        lean = lean.max(font * 0.2);
-        if line > 0.0 {
-            rise = rise.max((font * 1.4 - line) / 2.0);
-        }
+        lean = lean.max(span.style.font_size.0 * 0.2);
+        rise = rise.max(glyph_rise(&span.style));
     }
     // Core Graphics' blur ends at its radius, in whole pixels.
     let blur = shadow.radius.0.max(0.0) + 1.0;
@@ -55,6 +52,17 @@ pub fn shadowed_box(
         CGPoint::new(left, top),
         CGSize::new(right - left, bottom - top),
     )
+}
+
+/// How far the glyphs of `style` may stand past the top and bottom of a line
+/// that is shorter than their font, zero or less when it is not.
+pub fn glyph_rise(style: &ResolvedTextStyle) -> f32 {
+    let (font, line) = (style.font_size.0, style.line_height.0);
+    if line > 0.0 {
+        (font * 1.4 - line) / 2.0
+    } else {
+        0.0
+    }
 }
 
 /// `0..size` grown to take in `from..to`, by whole points.
@@ -137,7 +145,7 @@ pub fn origin_anchor(bounds: CGRect) -> CGPoint {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::{Color, Point, ResolvedTextStyle, Size, TextShadow};
+    use nsh_core::{Color, Point, Size, TextShadow};
 
     use super::*;
 

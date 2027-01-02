@@ -29,7 +29,7 @@ use nsh_platform_apple::{
         trimmed_line_width, truncated_line_growth, truncated_rest, underline_key,
     },
     generations::Generations,
-    text_shadow::{glyph_clip, in_text_space, shadowed_box},
+    text_shadow::{glyph_clip, glyph_rise, in_text_space, shadowed_box},
 };
 use objc2::{ClassType, msg_send, rc::Retained};
 use objc2_app_kit::{
@@ -3163,9 +3163,12 @@ pub(super) fn paint_margins(text: &AttributedText) -> (CGFloat, CGFloat) {
     const AA: f32 = 2.0;
     let mut max_font = 0.0_f32;
     let mut below = AA;
+    // How far glyphs stand past a line shorter than their font.
+    let mut rise = 0.0_f32;
     for span in &text.spans {
         let style = &span.style;
         max_font = max_font.max(style.font_size.0);
+        rise = rise.max(glyph_rise(style));
         if style.decoration.underline || style.decoration.line_through {
             let thickness = style
                 .decoration_thickness
@@ -3180,6 +3183,9 @@ pub(super) fn paint_margins(text: &AttributedText) -> (CGFloat, CGFloat) {
         let blur = shadow.radius.0.max(0.0) * 3.0;
         right += blur + shadow.offset_x.0.max(0.0);
         below += blur + shadow.offset_y.0.max(0.0);
+        // No less than its layer has room for (`shadowed_box`).
+        let radius = shadow.radius.0.max(0.0) + 1.0;
+        below = below.max(rise + radius + shadow.offset_y.0.max(0.0));
     }
     (right as CGFloat, below as CGFloat)
 }
@@ -11883,6 +11889,59 @@ mod selection_layer_tests {
     /// Where a text's box is on the surface, and the view around it that has
     /// room for all of its shadow.
     const AT: (f32, f32) = (70.0, 80.0);
+
+    /// The picture painted off the main thread has all of the shadow of lines
+    /// shorter than their font, as the one Core Animation draws.
+    #[test]
+    fn a_shadow_of_tight_lines_is_whole_when_mounted() {
+        let _lock = lock_detached();
+        for (line_height, y, radius) in [(32.0, 30.0, 0.0), (32.0, 2.0, 1.0), (40.0, 4.0, 0.0)] {
+            let mut text = AttributedText {
+                shadow: Some(nsh_core::TextShadow {
+                    color: Color::rgba(0, 0, 255, 255),
+                    offset_x: Points(0.0),
+                    offset_y: Points(y),
+                    radius: Points(radius),
+                }),
+                ..AttributedText::default()
+            };
+            text.push(
+                "Mg\nMg",
+                ResolvedTextStyle {
+                    font_size: Points(40.0),
+                    line_height: Points(line_height),
+                    color: Color::rgba(255, 0, 0, 255),
+                    ..ResolvedTextStyle::default()
+                },
+            );
+            let engine = CoreTextEngine::default();
+            let text = Arc::new(text);
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, None);
+            let size = Size::new(Points(size.width.0.ceil()), Points(size.height.0.ceil()));
+            let layout = engine.layout(&prepared, size);
+            let mut shown = Shown::new();
+            let item = MountItem::Text {
+                id: 10,
+                text,
+                layout,
+                content: Bounds::new(Point::default(), size),
+            };
+            shown.mount((AT.0, AT.1, size.width.0, size.height.0), true, item);
+            // The last row with blue in it.
+            let lowest = |shown: &Shown| {
+                let pixels = shown.pixels();
+                let blue = pixels
+                    .iter()
+                    .rposition(|px| px[0] > px[1].saturating_add(24));
+                blue.expect("a shadow") / (Shown::SIDE * Shown::SCALE) as usize
+            };
+            let mounted = lowest(&shown);
+            shown.view().redraw();
+            let redrawn = lowest(&shown);
+            assert_eq!(mounted, redrawn, "{line_height}, {y}, {radius}");
+        }
+    }
 
     /// A text's shadow fades out past every side of a view as large as the
     /// text, as in a larger one, whoever draws it, unless the view clips.
