@@ -9,6 +9,8 @@ test("a moved view covers a button only where it shows", async () => {
   await app.drag("id:over", { x: 0, y: 0 });
   await app.wait(300);
   expect(app.shows("Pressed: none")).toBe(true);
-  await app.drag("id:past-button", { x: 0, y: 0 });
-  await app.waitFor("Pressed: past");
+  for (const row of ["past", "clipped"]) {
+    await app.drag(`id:${row}-button`, { x: 0, y: 0 });
+    await app.waitFor(`Pressed: ${row}`);
+  }
 });

@@ -2404,8 +2404,6 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 if (m.invert(inverse)) inverse.mapPoints(pt);
             }
             if (pt[0] < 0 || pt[1] < 0 || pt[0] >= c.getWidth() || pt[1] >= c.getHeight()) continue;
-            Decor clipped = Decor.of(c);
-            if (clipped != null && clipped.clipsOut(c, pt[0], pt[1])) continue;
             if (!(c instanceof Node) || (c instanceof Box && ((Box) c).contentWrapper)) return null;
             if (c.getAlpha() <= 0.01f || TouchTracker.deepest(c, pt[0], pt[1]) == null) continue;
             return c;

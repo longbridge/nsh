@@ -749,6 +749,9 @@ final class TouchTracker {
     static View deepest(View v, float x, float y) {
         int pointerEvents = pointerEvents(v);
         if (pointerEvents == 1 || v.getVisibility() != View.VISIBLE) return null;
+        // Outside its clip path, neither the view nor what is in it.
+        Decor decor = Decor.of(v);
+        if (decor != null && decor.clipsOut(v, x, y)) return null;
         if (v instanceof ViewGroup && pointerEvents != 3) {
             ViewGroup g = (ViewGroup) v;
             float[] pt = new float[2];
