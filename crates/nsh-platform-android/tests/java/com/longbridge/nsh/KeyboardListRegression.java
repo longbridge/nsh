@@ -50,6 +50,7 @@ public final class KeyboardListRegression extends Instrumentation {
             opensAndCloses(10);
             opensAndCloses(15);
             heldWhileItOpens();
+            appendsWhileItOpens();
             result.putString("stream", report + "KeyboardListRegression: PASS\n");
         } catch (Throwable error) {
             result.putString("stream", report + "KeyboardListRegression: FAIL " + android.util.Log.getStackTraceString(error));
@@ -97,6 +98,61 @@ public final class KeyboardListRegression extends Instrumentation {
         report("held while opening", frames);
         for (int[] f : frames) require(Math.abs(f[1] - frames.get(0)[1]) <= 1, "the rows stay under the finger: " + f[1]);
         onMain(() -> host.owner.mounter().root.removeView(list));
+    }
+
+    /**
+     * A row arrives at the end while the keyboard is on its way. The longer content lets the list pay some of what it
+     * owes in that batch, which the rows were not led by: they stay where they show as they start to slide.
+     */
+    private void appendsWhileItOpens() throws Exception {
+        int count = 15;
+        float up = KEYBOARD;
+        ScrollBox list = list(count);
+        int[] owes = new int[1];
+        onMain(() -> open(count, up));
+        for (int i = 0; i < 100 && owes[0] < px(KEYBOARD) / 4; i++) {
+            Thread.sleep(10);
+            onMain(() -> owes[0] = px(HEIGHT) - list.getHeight());
+        }
+        List<int[]> at = new ArrayList<>();
+        onMain(() -> {
+            Mounter m = host.owner.mounter();
+            require(Box.frame(list).mover != null, "the keyboard is on its way");
+            m.views.put(ROW + count, new Box(host, m, ROW + count));
+            at.add(ends(list, count));
+            append(count);
+            at.add(ends(list, count));
+        });
+        report("a row appended while opening", at);
+        require(Math.abs(at.get(1)[1] - at.get(0)[1]) <= 2, "the rows start where they show: " + at.get(0)[1] + " to " + at.get(1)[1]);
+        AtomicReference<Boolean> moving = new AtomicReference<>(true);
+        for (int i = 0; i < 500 && moving.get(); i++) {
+            Thread.sleep(20);
+            onMain(() -> moving.set(Box.frame(list).mover != null || Box.frame(m(ROW)).mover != null));
+        }
+        onMain(() -> at.add(ends(list, count + 1)));
+        int[] last = at.get(2);
+        require(Math.abs(last[1] - last[0]) <= 2, "the new row ends where the list does: " + last[1] + ", " + last[0]);
+        onMain(() -> host.owner.mounter().root.removeView(list));
+    }
+
+    private android.view.View m(int id) {
+        return host.owner.mounter().view(id);
+    }
+
+    /** The core's batch as a row comes in after {@code count}: the list scrolls by its height to keep to its end. */
+    private void append(int count) {
+        List<int[]> items = new ArrayList<>();
+        items.add(SLIDE);
+        items.add(new int[] {INSERT, LIST, ROW + count, -1});
+        items.add(new int[] {SCROLL_CONTENT, LIST, f(300), f((count + 1) * ROW_HEIGHT)});
+        items.add(new int[] {LAYOUT_ANIMATION, 0, 0, 0});
+        items.add(new int[] {FRAME, ROW + count, 0, f(count * ROW_HEIGHT), f(300), f(ROW_HEIGHT)});
+        for (int i = 0; i < count; i++) items.add(new int[] {FRAME, ROW + i, 0, f((i + 1) * ROW_HEIGHT), f(300), f(ROW_HEIGHT)});
+        items.add(new int[] {SCROLL_BY, LIST, 0, f(ROW_HEIGHT)});
+        items.add(SLIDE);
+        for (int i = 0; i < count; i++) items.add(new int[] {FRAME, ROW + i, 0, f(i * ROW_HEIGHT), f(300), f(ROW_HEIGHT)});
+        send(items);
     }
 
     /** A list at its end, {@code HEIGHT} high, with {@code count} rows. */

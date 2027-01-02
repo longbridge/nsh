@@ -1619,11 +1619,29 @@ final class ScrollBox extends FrameLayout implements Node {
     private int owedX, owedY;
     /** Some of it is a {@code scrollToPx}'s, which may wait for content to come. */
     private boolean owedToCommand;
+    /** The batch these are of ({@link Mounter#batch}), where the view was as it began, and what it asked to scroll (px). */
+    private int sinceBatch, sinceX, sinceY, askedX, askedY;
+
+    /** Before the view scrolls: notes where it was as the batch began. */
+    private void noteSince() {
+        if (sinceBatch == mounter.batch) return;
+        sinceBatch = mounter.batch;
+        sinceX = scroller.getScrollX();
+        sinceY = scroller.getScrollY();
+        askedX = askedY = 0;
+    }
+
     /**
-     * How far short of what this batch's {@code scrollByPx} asked the view stayed (px). A list's rows are led by what
-     * it asked, to stay where they show: {@link Mounter} takes this back from where they start to slide.
+     * How far short of what this batch's {@code scrollByPx} asked the view is. A list's rows are led by what it asked,
+     * to stay where they show: {@link Mounter} takes this back from where they start to slide.
      */
-    int missedX, missedY;
+    int shortX() {
+        return askedX - (scroller.getScrollX() - sinceX);
+    }
+
+    int shortY() {
+        return askedY - (scroller.getScrollY() - sinceY);
+    }
 
     void scrollByPx(int dx, int dy) {
         applied++;
@@ -1634,13 +1652,14 @@ final class ScrollBox extends FrameLayout implements Node {
         }
         if (owedX == 0 && owedY == 0) owedToCommand = false;
         int fromX = scroller.getScrollX(), fromY = scroller.getScrollY();
+        noteSince();
+        askedX += dx;
+        askedY += dy;
         int x = fromX + dx + owedX, y = fromY + dy + owedY;
         scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
         capOwed();
-        missedX += fromX + dx - scroller.getScrollX();
-        missedY += fromY + dy - scroller.getScrollY();
         // A fling in flight moves with the view: its next frame continues from here
         if (scroller instanceof VScroll) ((VScroll) scroller).glide.shift(scroller.getScrollY() - fromY);
         else if (scroller instanceof HScroll) ((HScroll) scroller).glide.shift(scroller.getScrollX() - fromX);
@@ -1797,6 +1816,7 @@ final class ScrollBox extends FrameLayout implements Node {
         int end = Math.max(0, content.contentHeight - view);
         int past = scroller.getScrollY() + owedY - end;
         if (past <= 0) return;
+        noteSince();
         scroller.scrollTo(scroller.getScrollX(), end);
         owedY = past;
         capOwed();
@@ -1805,6 +1825,7 @@ final class ScrollBox extends FrameLayout implements Node {
     /** Pays what clamping kept back, as far as the current size allows. */
     private void payOwed() {
         if (rescaling || (owedX == 0 && owedY == 0)) return;
+        noteSince();
         int x = scroller.getScrollX() + owedX, y = scroller.getScrollY() + owedY;
         scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();

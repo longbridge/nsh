@@ -735,8 +735,8 @@ final class Mounter {
     }
 
     /** Counts the batches ({@link Box.Frame#led}). */
-    private int batch;
-    /** The scroll views that could not go as far as this batch asked ({@link ScrollBox#missedY}). */
+    int batch;
+    /** The scroll views that could not go as far as this batch asked ({@link ScrollBox#shortY}). */
     private final java.util.ArrayList<ScrollBox> missed = new java.util.ArrayList<>();
 
     /**
@@ -744,18 +744,20 @@ final class Mounter {
      * list ({@code list_motion.rs}): where the list, still at its old height, could not scroll that far yet, the row
      * starts short by as much. The list pays the rest as it shrinks ({@code payOwed}), and the row goes with it.
      */
-    private void startShort(View v, Box.Frame f) {
-        if (f.led != batch) return;
+    private boolean startShort(View v, Box.Frame f) {
+        if (f.led != batch) return false;
         f.led = 0;
         for (int i = 0; i < missed.size(); i++) {
             ScrollBox list = missed.get(i);
             if (list.content != v.getParent()) continue;
-            f.left -= list.missedX;
-            f.right -= list.missedX;
-            f.top -= list.missedY;
-            f.bottom -= list.missedY;
-            return;
+            int dx = list.shortX(), dy = list.shortY();
+            f.left -= dx;
+            f.right -= dx;
+            f.top -= dy;
+            f.bottom -= dy;
+            return true;
         }
+        return false;
     }
 
     void apply(byte[] bytes, Object[] objects, long seq) {
@@ -982,7 +984,7 @@ final class Mounter {
                     if (v instanceof ScrollBox) {
                         ScrollBox box = (ScrollBox) v;
                         box.scrollByPx(px(dx), px(dy));
-                        if ((box.missedX | box.missedY) != 0 && !missed.contains(box)) missed.add(box);
+                        if ((box.shortX() | box.shortY()) != 0 && !missed.contains(box)) missed.add(box);
                     }
                     break;
                 }
@@ -1206,10 +1208,7 @@ final class Mounter {
             layoutAnimation = null;
             frameContentId = -1;
         }
-        if (!missed.isEmpty()) {
-            for (int i = 0; i < missed.size(); i++) missed.get(i).missedX = missed.get(i).missedY = 0;
-            missed.clear();
-        }
+        missed.clear();
         created.clear();
         placed.clear();
         carried.clear();
@@ -2104,8 +2103,7 @@ final class Mounter {
             }
         }
         Animator running = layoutAnimators.get(id);
-        if (moves && !missed.isEmpty()) {
-            startShort(v, f);
+        if (moves && !missed.isEmpty() && startShort(v, f)) {
             // All of its way is the list's to scroll: it stands in its place already, but for a pixel of rounding.
             if (running == null && taken == null && Math.abs(f.left - to[0]) <= 1 && Math.abs(f.top - to[1]) <= 1
                     && Math.abs(f.right - to[2]) <= 1 && Math.abs(f.bottom - to[3]) <= 1) {
