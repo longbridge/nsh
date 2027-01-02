@@ -47,6 +47,10 @@ export class Source {
   lastObserver: Link | null = null;
   /** The computation that sets it (a memo's). */
   from: Computation | null = null;
+  /** Whether it has no value yet. */
+  empty(): boolean {
+    return false;
+  }
 }
 
 /** That `target` read `source` when it last ran. */
@@ -105,6 +109,9 @@ export class Cell<T> extends Source {
     this.value = value;
     this.equals = equals;
     this.always = always;
+  }
+  empty(): boolean {
+    return this.value === undefined;
   }
   changes(next: T): boolean {
     if (this.always) return true;
@@ -363,6 +370,15 @@ export function caughtFor(from: Owner | null, error: Error): boolean {
   return true;
 }
 
+/** What the current owner ran threw `error`, and it goes on without: what
+ * that made goes, and `error` where a computation's own would. */
+export function failed(error: Error): void {
+  const c = owner;
+  // (Before what its cleanups throw.)
+  if (!caughtFor(c, error) && uncaught === null) uncaught = error;
+  if (c !== null) clean(c);
+}
+
 /** Runs `fn` in a batch, for a listener made under `from`: what it (or an
  * effect of it) throws goes to the error boundary there, if any. */
 export function guarded(from: Owner | null, fn: () => void): void {
@@ -518,6 +534,17 @@ export function dispose(o: Owner): void {
   o.disposed = true;
 }
 
+/** `c` threw before it had a value: what read `out` meanwhile is told of the
+ * first one, which a first run does not do. */
+function tellsNext(c: Computation, out: Source): void {
+  const fn = c.fn;
+  c.fn = (): void => {
+    c.fn = fn;
+    fn();
+    notify(out);
+  };
+}
+
 export function run(c: Computation): void {
   // (It may run inside its own run: a memo that reads itself.)
   const nested = c.reads !== ALL;
@@ -534,6 +561,8 @@ export function run(c: Computation): void {
     c.fn();
   } catch (e) {
     if (!caughtFor(c, e) && uncaught === null) uncaught = e;
+    const out = c.output;
+    if (out !== null && out.empty()) tellsNext(c, out);
   } finally {
     const last = c.lastRead;
     if ((last === null ? c.sources : last.nextSource) !== null) unlink(c, last);

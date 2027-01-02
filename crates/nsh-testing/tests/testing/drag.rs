@@ -120,3 +120,18 @@ fn drops_reach_clipped_destinations_only_where_they_show() {
         }
     }
 }
+
+#[test]
+fn a_drag_goes_on_when_its_source_leaves_the_tree() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/testing/drag-and-drop/Unmounted.test.tsx");
+    let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 5);
+    for result in results {
+        assert_eq!(
+            result.failure, None,
+            "{}: {:?}",
+            result.name, result.failure
+        );
+    }
+}

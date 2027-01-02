@@ -35,6 +35,7 @@ import {
   batch,
   currentOwner,
   dispose,
+  failed,
   flushWrites,
   guarded,
   memo,
@@ -106,9 +107,9 @@ class Rendered {
   holder: ViewNode;
   dispose: () => void;
   inline: boolean;
-  /** Shows another value. */
-  update: (f: any, value: any, spread: boolean) => void;
-  constructor(holder: ViewNode, dispose: () => void, inline: boolean, update: (f: any, value: any, spread: boolean) => void) {
+  /** Shows another value (`null`: the function threw and is called anew). */
+  update: ((f: any, value: any, spread: boolean) => void) | null;
+  constructor(holder: ViewNode, dispose: () => void, inline: boolean, update: ((f: any, value: any, spread: boolean) => void) | null) {
     this.holder = holder;
     this.dispose = dispose;
     this.inline = inline;
@@ -294,8 +295,9 @@ class ComponentHost {
     const f: any = given === undefined ? this.props[name] : given;
     if (typeof f !== "function") return;
     const old = this.renders.get(slot);
-    if (old !== undefined && old.inline === inline) {
-      old.update(f, value, spread);
+    const again = old !== undefined && old.inline === inline ? old.update : null;
+    if (again !== null) {
+      again(f, value, spread);
       return;
     }
     if (old !== undefined) this.unrender(slot);
@@ -303,7 +305,14 @@ class ComponentHost {
       root<void>((dispose: () => void): void => {
         const holder = element(inline ? "text" : "view");
         prop(holder, "componentRender", slot);
-        const update = once ? renderedOnce(holder, f, value) : renderedEach(holder, f, value, spread);
+        let update: ((f: any, value: any, spread: boolean) => void) | null = null;
+        try {
+          update = once ? renderedOnce(holder, f, value) : renderedEach(holder, f, value, spread);
+        } catch (e) {
+          failed(e);
+        }
+        // (Empty when `f` threw: the core does not measure the row the
+        // holder is for before it is there.)
         insertBefore(this.node, holder, null);
         this.renders.set(slot, new Rendered(holder, dispose, inline, update));
       });
@@ -344,7 +353,12 @@ function renderedEach(holder: ViewNode, f: any, value: any, spread: boolean): (f
     memo<any>(
       (): any => {
         track(shown);
-        return untracked<any>(draw);
+        try {
+          return untracked<any>(draw);
+        } catch (e) {
+          failed(e);
+          return undefined;
+        }
       },
       null,
       true,
@@ -450,6 +464,7 @@ const ITEMS_PROPS: string[] = [
   "each",
   "children",
   "keyExtractor",
+  "itemType",
   "estimatedItemSize",
   "stickyHeaderIndices",
   "initialScrollIndex",

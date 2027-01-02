@@ -85,6 +85,11 @@ away from all scroll edges needs no new scan while the pointer and views stay pu
 and `onDrop` measure from the hit box's top left corner in the destination's unzoomed points. When the core cannot
 tell the displacement (a scale, a rotation, an animated value, a mirrored list's rows), the clip cuts nothing off
 and both hits and positions use the layout box.
+The source may leave the tree and be released meanwhile: the drag keeps the value and goes on. When a JS element is
+released is up to its engine's collector, so nothing an app sees may follow from it: what ends a drag, and who hears a
+leave, goes by what is in the tree (`Core::in_tree`). So a backend whose pressed view is removed ends what the press
+does to the views that go (the press itself, a pan, a scroll, a pinch), but goes on reporting its touches until the
+release; only when the window or dialog they began in goes does it cancel them.
 While a drag goes on, the core binds Escape in its window with every combination of modifiers, over the app's,
 the views' and the overlays' bindings.
 
@@ -401,9 +406,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (macOS `scroll::reveal` unless a click focused it, Linux on any focus widget, the browser's own `focus()`, the
   headless driver's Tab at once); a list keeps the rows beside the focused one rendered, so Tab walks all its rows
   ("Kept rows" in `scrolling-and-lists.md`). A focus the pointer gives (`ElementRef::focus_in_place`,
-  `Command::FocusInPlace`: a menu item the pointer moves onto, a field a component passes a press on to) leaves the
-  scroll views where they are, as a click's does: the view is where the pointer is, and scrolling it would put another
-  one under a still pointer.
+  `Command::FocusInPlace`: a menu item the pointer moves onto, a slider's thumb a press on its track moves, a field a
+  component passes a press on to) leaves the scroll views where they are, as a click's does: the view is where the pointer
+  is, and scrolling it would put another one under a still pointer. `focus_in_place` goes nowhere from inside a
+  `focusable={false}` or disabled view, as a click does (`Core::refuses_pointer_focus`).
   (`focusable={true}` on a view that takes no presses made nothing focusable before 2026-10-26; with no release
   recorded, it now means what React Native's `focusable` and the web's `tabIndex={0}` mean.) Windows and GPUI
   move the focus between fields and native components only so far; iOS moves it between inputs; Android moves it
@@ -843,6 +849,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   Tab of its own.
 - **Controlled inputs**: each native edit carries an edit count; a `value` from JS is applied only if it is based on the latest
   edit, so a slow JS round trip can never overwrite newer typing (React Native's eventCount).
+  A dropped value is not lost: the count also names the last value the platform took (`nsh-core/src/input_count.rs`), so
+  `Core::input_changed` knows when an edit was made on a text the app had replaced. It makes the edit on the app's text,
+  sends that, and `Core::event_target` gives it to `onChange`: a box emptied as it sends keeps only what was typed since. A platform must take
+  the `count` of a value it applies, also of one it shows already. A value that repeats a text typed a moment ago is an
+  echo, and one set while an input method composes is an answer to it (not an empty one: that clears the input); both are
+  dropped as before.
   While an input method composes, a `value` is held natively and applied when the composition ends, if no edit came
   after it: setting a field's text ends its composition on every platform, so an app that uppercases or filters its
   value would otherwise commit the pinyin as typed (#170).

@@ -55,6 +55,10 @@ use nsh_core::{
 
 use crate::{surface::Surface, view::NshView};
 
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
+
 /// The widget that edits.
 #[derive(Clone)]
 enum Editor {
@@ -2440,16 +2444,18 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = view.state().input.clone() else {
         return false;
     };
-    if count < input.count.get() {
+    if count & EDITS < input.count.get() & EDITS {
         return true;
     }
     if input.app_text() == text {
+        input.count.set(count);
         return false;
     }
     if input.composition.borrow().is_some() {
         *input.held.borrow_mut() = Some((text.to_owned(), count));
         return false;
     }
+    input.count.set(count);
     input.replace_text(text);
     false
 }
@@ -2857,15 +2863,16 @@ pub(crate) fn commit_composition(view: &NshView) {
             }
             let replaced = held
                 .as_ref()
-                .is_some_and(|(_, count)| *count >= input.count.get());
+                .is_some_and(|(_, count)| *count & EDITS >= input.count.get() & EDITS);
             if let Some(composed) = composed.filter(|_| !replaced && editor.text() == text) {
                 insert_text(view, &composed);
             }
         }
     }
     if let Some((text, count)) = held
-        && count >= input.count.get()
+        && count & EDITS >= input.count.get() & EDITS
     {
+        input.count.set(count);
         input.replace_text(&text);
     }
 }
@@ -5192,7 +5199,7 @@ mod tests {
                     MountItem::InputValue {
                         id: 2,
                         text: "one\0two".into(),
-                        count: 1,
+                        count: 0,
                     },
                 ],
             );

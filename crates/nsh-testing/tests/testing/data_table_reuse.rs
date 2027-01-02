@@ -822,6 +822,52 @@ mount(() => (
         .unwrap();
 }
 
+/// A cell whose function throws is empty until its next value, which shows
+/// whatever the cell drew before the throw.
+#[test]
+fn tsx_data_table_a_cell_that_throws_shows_its_next_value() {
+    let source = r##"
+import { mount, signal, Text, View } from "nsh";
+import { DataTable } from "nsh/base";
+
+const turn = signal(0);
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View testID="next" onPress={() => turn.update((n) => n + 1)}><Text>Next</Text></View>
+    <DataTable
+      style={{ width: 320, height: 200 }}
+      rowHeight={40}
+      rowHeader={false}
+      columns={[{ key: "name", title: "Name", width: 300 }]}
+      data={[0, 1, 2].map((r) => ({ name: `row-${r}-${turn()}` }))}
+      renderCell={(c) => {
+        if (c.row === 1 && c.text === "row-1-3") throw new Error("boom");
+        return <View><Text>{c.text}</Text></View>;
+      }}
+    />
+  </View>
+));
+"##;
+    let mut app = start_tsx(source, Size::new(px(400.0), px(400.0)));
+    for turn in 0..7 {
+        let screen = app.screen();
+        let rows: Vec<_> = screen
+            .texts()
+            .into_iter()
+            .filter(|t| t.starts_with("row-"))
+            .collect();
+        let expected: Vec<_> = (0..3)
+            .filter(|&row| (row, turn) != (1, 3))
+            .map(|row| format!("row-{row}-{turn}"))
+            .collect();
+        assert_eq!(rows, expected, "in turn {turn}");
+        // (The press reports what the app threw.)
+        assert_eq!(app.press("id:next").is_err(), turn == 2);
+        app.settle();
+    }
+}
+
 #[test]
 fn tsx_data_table_shrink_height_renderer_switch_and_accessibility() {
     let source = r##"

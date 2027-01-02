@@ -5,6 +5,7 @@
 import { uncaught } from "native:nsh";
 import { liveMenus, setMenuListener, setMenuReleaseListener, setNodeMenu } from "native:nsh-desktop";
 import { batch, untracked } from "nsh-reactive";
+import { inEventOf } from "nsh:dom";
 
 /** The functions of one menu (or header button) of an element, by id. */
 export class MenuFunctions {
@@ -70,9 +71,9 @@ export function forgetMenus(id: number): void {
   owners.delete(id);
 }
 
-/** The function of the element's menu item `id`. */
-export function menuFunction(id: number): any {
-  for (const ref of owners.values()) {
+/** The function of the element's menu item `id`, and the element. */
+export function menuFunction(id: number): { f: any; view: number } | null {
+  for (const [view, ref] of owners) {
     const node = ref.deref();
     if (node === undefined) continue;
     const menus = node.menus;
@@ -80,22 +81,24 @@ export function menuFunction(id: number): any {
     for (const list of menus.values()) {
       for (const m of list) {
         const f: any = m.functions.get(id);
-        if (f !== undefined) return f;
+        if (f !== undefined) return { f, view };
       }
     }
   }
-  return undefined;
+  return null;
 }
 
 /** Calls the function of a menu item, with the tray's click where it is
- * one. */
-export function callItem(f: any, click?: any): void {
+ * one. It is of the window `view` is in, as a handler of the view's is. */
+export function callItem(f: any, view: number, click?: any): void {
   if (typeof f !== "function") return;
   try {
     batch((): void => {
       untracked((): void => {
-        if (click === undefined) f();
-        else f(click);
+        inEventOf(view, (): void => {
+          if (click === undefined) f();
+          else f(click);
+        });
       });
     });
   } catch (e) {
@@ -115,5 +118,8 @@ export function setDesktopMenus(handler: (event: any) => void): void {
  * menus and shortcuts report. */
 setMenuListener((event: any): void => {
   if (desktop !== null) desktop(event);
-  else if (typeof event.id === "number" && event.id !== 0 && event.closed !== true) callItem(menuFunction(event.id));
+  else if (typeof event.id === "number" && event.id !== 0 && event.closed !== true) {
+    const item = menuFunction(event.id);
+    if (item !== null) callItem(item.f, item.view);
+  }
 });

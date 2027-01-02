@@ -341,6 +341,8 @@ export interface ShowNotificationOptions {
   id: string;
   /** Its title. */
   title: string;
+  /** The line between its title and its text, such as a message's subject. macOS and iOS have a place for it, and on Windows it is a line of its own; elsewhere it is the first line of the text, in bold up to Android 14 and on a Linux desktop that reads markup. */
+  subtitle?: string | null;
   /** Its text. */
   body?: string | null;
   /** Shows it without a sound or vibration (false: with the system's). */
@@ -890,6 +892,10 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
    * identity), and `onViewableItemsChange` tokens and the `anchor` and `focus` of a selectable view's
    * `onSelectionChange` name the item by it (default: `item.key`, `item.id`, or the index). */
   keyExtractor?: (item: T, index: number) => string;
+  /** Classifies each item into a recycling pool so heterogeneous lists reuse same-type cells instead
+   * of tearing down and rebuilding different row subtrees on scroll. Called lazily for items entering
+   * the render window. */
+  itemType?: (item: T, index: number) => string | number | undefined;
   onViewableItemsChange?: (info: { viewableItems: ViewToken<T>[]; changed: ViewToken<T>[] }) => void;
   style?: StyleProp<ViewStyle>;
   /** Padding and gaps of the content as classes (`p-*`, `gap-*`);
@@ -920,7 +926,7 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
 /** What an app passes to a Rust component that lays out a list of rows
  * (an `Items` prop): the data and the rows; the component decides the
  * layout. */
-export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "estimatedItemSize" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "onLoadMoreAtStart" | "loadMoreAtStartThreshold" | "header" | "footer" | "empty">;
+export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "itemType" | "estimatedItemSize" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "onLoadMoreAtStart" | "loadMoreAtStartThreshold" | "header" | "footer" | "empty">;
 
 /**
  * A virtualized, recycling list on a native scroll view (or, with
@@ -1070,7 +1076,7 @@ export declare function Canvas(props: CanvasProps): JSX.Element;
 export declare class Path2D {
   #private;
   constructor(path?: Path2D | string);
-  /** Appends `path`'s subpaths. */
+  /** Appends `path`'s subpaths. Throws a `RangeError` when the two are too long together. */
   addPath(path: Path2D): void;
 }
 export interface Path2D extends CanvasPath {}
@@ -1222,8 +1228,10 @@ export interface ReservedRegion {
    * (a camera); `"division"`, the display divides there (a fold), so keep
    * content on either side of it. */
   readonly kind: "occlusion" | "division";
-  /** Where it is, in the surface's points (as layout places views), with
-   * the margin interactive content keeps from it. */
+  /** Where it is, in the surface's points (as layout places views). On iOS
+   * it takes in the margin interactive content keeps from it; on Android it
+   * is the fold as the host gives it, without a margin: a line, one pixel
+   * wide, on a display that folds without a gap. */
   readonly bounds: Bounds;
 }
 
@@ -1393,7 +1401,8 @@ export declare const windowSize: Accessor<Size>;
 
 /**
  * The appearance shown (reactive): the system's, unless the app set its
- * own (`nsh.json` `"appearance"`, `setColorScheme`).
+ * own (`nsh.json` `"appearance"`, `setColorScheme`); in a desktop window
+ * with a color scheme of its own (`<Window colorScheme>`), that one.
  */
 export declare const colorScheme: Accessor<"light" | "dark">;
 
