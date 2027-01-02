@@ -6271,12 +6271,19 @@ final class Mounter {
         return (events & (1L << Native.PRESS | 1L << Native.PRESS_IN | 1L << Native.PRESS_OUT)) != 0;
     }
 
-    /** Whether {@code id} is a link view carrying a touch link context menu ({@code TextView} linked image). */
-    boolean isLinkMenuBox(int id) {
-        A11y a = a11y.get(id);
-        return a != null && a.role == A11y.ROLE_LINK
-                && wants(id, Native.LONG_PRESS)
-                && wants(id, Native.CONTEXT_MENU);
+    /**
+     * Whether {@code view} is in a link view carrying a touch link context menu ({@code TextView} linked image). A
+     * finger held there opens that menu, or is the long press of a view closer to it: it selects no text.
+     */
+    boolean inLinkMenu(View view) {
+        for (ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
+            if (!(p instanceof Box)) continue;
+            int id = ((Box) p).nodeId();
+            A11y a = a11y.get(id);
+            boolean link = a != null && a.role == A11y.ROLE_LINK;
+            if (link && wants(id, Native.LONG_PRESS) && wants(id, Native.CONTEXT_MENU)) return true;
+        }
+        return false;
     }
 
     boolean hasPan(int id) {

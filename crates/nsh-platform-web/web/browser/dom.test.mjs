@@ -206,6 +206,38 @@ test("an attribute written after a spread wins over it whenever the spread runs"
   assert.equal(reads, 0);
 });
 
+test("a content prop that is undefined from the start is not set, and is cleared once it had a value", () => {
+  const sets = [];
+  const { rt, node, runs } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+  let given;
+  rt.bindProp(node, "contentClass", () => given);
+  rt.spread(node, { get contentStyle() { return given; } });
+  const run = () => { for (const run of runs) run(); return sets.splice(0); };
+  assert.deepEqual(run(), []);
+  given = "p-1";
+  assert.deepEqual(run(), [["contentClass", "p-1"], ["contentStyle", "p-1"]]);
+  given = undefined;
+  assert.deepEqual(run(), [["contentClass", undefined], ["contentStyle", undefined]]);
+  // Other props are sent as they are.
+  rt.bindProp(node, "class", () => undefined);
+  assert.deepEqual(sets, [["class", undefined]]);
+});
+
+test("a content prop a spread no longer gives is cleared only if it had a value", () => {
+  const sets = [];
+  const { rt, node, runs } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+  let props = { contentClass: undefined };
+  rt.spread(node, () => props);
+  props = {};
+  runs[0]();
+  assert.deepEqual(sets, []);
+  props = { contentClass: "p-1" };
+  runs[0]();
+  props = {};
+  runs[0]();
+  assert.deepEqual(sets, [["contentClass", "p-1"], ["contentClass", undefined]]);
+});
+
 test("an element among spread props is built once however often the others are set", () => {
   const sets = [];
   const { rt, node, runs } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });

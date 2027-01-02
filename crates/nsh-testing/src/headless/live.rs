@@ -383,6 +383,10 @@ fn run(
             };
             agent.run(builder.body(SendBody::from_owned_reader(reader))?)?
         }
+        // As the engine's: with a length of 0, where ureq would send it chunked.
+        (HttpBody::Empty, _) if matches!(request.method.as_str(), "POST" | "PUT" | "PATCH") => {
+            agent.run(builder.body("")?)?
+        }
         _ => agent.run(builder.body(())?)?,
     };
     let url = response.get_uri().to_string();

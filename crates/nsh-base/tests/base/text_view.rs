@@ -5565,6 +5565,8 @@ struct LinkMenuSeen {
     props: std::collections::HashMap<(nsh_core::NodeId, String), Option<nsh_core::JsonValue>>,
     hrefs: std::collections::HashMap<nsh_core::NodeId, std::sync::Arc<str>>,
     texts: std::collections::HashMap<nsh_core::NodeId, std::sync::Arc<nsh_core::AttributedText>>,
+    /// The views marked as the trigger of a context menu.
+    triggers: std::collections::HashSet<nsh_core::NodeId>,
 }
 
 struct PhoneApp {
@@ -5599,14 +5601,16 @@ where
                         seen.props.insert((*id, name.to_string()), value.clone());
                     }
                 }
-                MountItem::ViewProps { id, props } => match &props.href {
-                    Some(href) => {
-                        seen.hrefs.insert(*id, href.clone());
-                    }
-                    None => {
-                        seen.hrefs.remove(id);
-                    }
-                },
+                MountItem::ViewProps { id, props } => {
+                    match &props.href {
+                        Some(href) => seen.hrefs.insert(*id, href.clone()),
+                        None => seen.hrefs.remove(id),
+                    };
+                    match props.context_menu_trigger {
+                        true => seen.triggers.insert(*id),
+                        false => seen.triggers.remove(id),
+                    };
+                }
                 MountItem::Text { id, text, .. } => {
                     seen.texts.insert(*id, text.clone());
                 }
@@ -6030,6 +6034,44 @@ fn link_menus_open_on_linked_images() {
         app.tell(menu, "select", serde_json::json!("copyLink"));
         app.tell(menu, "close", nsh_core::JsonValue::Null);
         assert_eq!(app.app.screen().clipboard(), Some(&*url));
+    }
+}
+
+/// A context menu in a linked image that the app draws, and one beside the
+/// text.
+#[component]
+fn MenuInImage() -> impl IntoElement {
+    use nsh_base::{context_menu, menu_item};
+    let disabled = signal(false);
+    let menu = move || {
+        context_menu()
+            .disabled(disabled)
+            .trigger(view().size(px(64.0)))
+            .child(menu_item().child(text("Save image")))
+    };
+    let image = "[![linked](https://example.com/a.png)](https://example.com/a)";
+    view()
+        .child(text_view().markdown(image).render_image(move |_| menu()))
+        .child(menu())
+        .child(
+            view()
+                .test_id("disable")
+                .on_press(move || disabled.set(true))
+                .child(text("Disable")),
+        )
+}
+
+#[test]
+fn ios_hears_beforehand_of_a_context_menu_in_a_text_view() {
+    // UIKit asks for a link's menu at once, so the view that has the hold
+    // instead is marked. On Android the press tells.
+    for (os, marked) in [(Os::Ios, 1), (Os::Android, 0)] {
+        let mut app = phone::<MenuInImage>(os);
+        app.app.wait_for("Disable").unwrap();
+        assert_eq!(app.seen.lock().unwrap().triggers.len(), marked, "{os:?}");
+        app.app.press("id:disable").unwrap();
+        app.app.settle();
+        assert!(app.seen.lock().unwrap().triggers.is_empty(), "{os:?}");
     }
 }
 

@@ -516,7 +516,9 @@ a link to a page is an `<a href>` and the browser shows its own menu for links.
 
 On iOS and Android a long press on a link, or on a linked image, opens the system's context menu with **Open Link** and
 **Copy Link**, instead of selecting the link's text. On iOS the link itself lifts, and the page is not loaded; the menu's
-title is the link's scheme, host and port. A long press anywhere else selects text as always.
+title is the link's scheme, host and port. A long press anywhere else selects text as always. A view in the link that
+listens to `onLongPress` itself or has a [`ContextMenu`](./menu.md), such as an image that `renderImage` draws, gets the
+long press instead.
 
 `linkMenus` gives links a menu of the app's, on these and on the desktops (a right click). It takes the same items as
 [`ContextMenu`'s `items`](./menu.md): ids, labels, icons, submenus and sections. The ids `openLink` and `copyLink` do
