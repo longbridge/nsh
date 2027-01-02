@@ -700,6 +700,11 @@ impl<M: TextEngine> Core<M> {
                 self.uncull_for(commands.as_slice());
                 self.flush_dirty();
             }
+            if let Command::SetSelection { start, end } = command
+                && let Some(input) = &mut self.nodes[key as usize].input
+            {
+                input.value_selected(start, end);
+            }
             let node = &self.nodes[key as usize];
             if id != crate::ROOT_ID
                 && let Some(backend) = &self.window_backend
