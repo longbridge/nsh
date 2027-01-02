@@ -722,6 +722,34 @@ fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height
     term.resize(TerminalSize::new(cols, rows));
 }
 
+/// Where a terminal's view is in its lines.
+#[derive(Clone, Copy)]
+enum ViewAt {
+    /// The list did not tell yet.
+    Unknown,
+    End,
+    /// So many lines are above it.
+    Below(usize),
+}
+
+/// Where the view of `list` is, for as long as the current owner lives.
+fn watch_view(list: ElementRef, lh: Memo<Points>) -> Rc<Cell<ViewAt>> {
+    let at = Rc::new(Cell::new(ViewAt::Unknown));
+    let view = at.clone();
+    watch_scroll(
+        move || list.node(),
+        move |e| {
+            let (lh, above) = (lh.get_untracked().0, e.offset.y.0);
+            let left = e.content_size.height.0 - e.size.height.0 - above;
+            view.set(match left < lh / 2.0 {
+                true => ViewAt::End,
+                false => ViewAt::Below((above / lh) as usize),
+            });
+        },
+    );
+    at
+}
+
 /// A terminal: a program's output drawn with the platform's text engine,
 /// the user's keys sent back to it. It owns the emulation, the scrollback
 /// (scrolled like a list, following the end while the user is there), the
@@ -806,25 +834,17 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         });
     }
 
-    let at_end = Rc::new(Cell::new(true));
-    {
-        let (list, at_end) = (term.list, at_end.clone());
-        watch_scroll(
-            move || list.node(),
-            move |e| {
-                let left = e.content_size.height.0 - e.size.height.0 - e.offset.y.0;
-                at_end.set(left < lh.get_untracked().0 / 2.0);
-            },
-        );
-    }
     // The number of the top line, which grows by one for each line dropped
-    // but for those the rows stayed in place for, and how many lines there
-    // are: output that changes neither leaves the list as it is.
-    let lines = {
-        let (term, top) = (term.clone(), Cell::new(0));
+    // but for those the rows stayed in place for.
+    let top = Rc::new(Cell::new(0));
+    let count = {
+        let (term, top) = (term.clone(), top.clone());
         // As of the last output: the lines dropped, and how many there were.
         let last = Cell::new((0, 0));
-        computed(move || {
+        // Where the view is, watched from the first line dropped: until then
+        // no output asks.
+        let view: Cell<Option<Rc<Cell<ViewAt>>>> = Cell::new(None);
+        move || {
             term.rev.get();
             let emu = term.emu.borrow();
             // Once for all the output of a turn, where it is read anyway: a
@@ -836,15 +856,25 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
             }
             let (gone, count) = (dropped.get(), emu.line_count());
             let (last_gone, last_count) = last.replace((gone, count));
-            // Output that replaces most of a screen at the end: to change
-            // the rows' text in place takes less than to make new rows.
-            let written = (gone + count).saturating_sub(last_gone + last_count);
-            let rows = term.screen_size(emu.as_ref()).rows as usize;
-            if gone == last_gone || !at_end.get() || written * 2 <= rows {
-                top.set(top.get() + gone - last_gone);
+            if gone != last_gone {
+                let at = view
+                    .take()
+                    .unwrap_or_else(|| term.owner.run(|| watch_view(term.list, lh)));
+                // Output that replaces most of what the view shows: to change
+                // the rows' text in place takes less than to make new rows.
+                let replaced = match at.get() {
+                    ViewAt::Unknown => 0,
+                    ViewAt::End => (gone + count).saturating_sub(last_gone + last_count),
+                    ViewAt::Below(above) => (gone - last_gone).saturating_sub(above),
+                };
+                let rows = term.screen_size(emu.as_ref()).rows as usize;
+                if replaced * 2 <= rows {
+                    top.set(top.get() + gone - last_gone);
+                }
+                view.set(Some(at));
             }
-            (top.get(), count)
-        })
+            count
+        }
     };
     let (focused, program_blink) = (term.focused, term.program_blink);
     // The program's word goes before the app's default, not before the
@@ -858,23 +888,20 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
             && !reduce_motion()
     });
     let row_term = term.clone();
-    let rows = list(
-        move || lines.get().1,
-        move |at| {
-            row(
-                row_term.clone(),
-                props,
-                font,
-                cell_width,
-                lh,
-                wants_blink,
-                at,
-            )
-        },
-    )
+    let rows = list(count, move |at| {
+        row(
+            row_term.clone(),
+            props,
+            font,
+            cell_width,
+            lh,
+            wants_blink,
+            at,
+        )
+    })
     // A line stays the same row when a full scrollback drops the oldest:
     // the view keeps the lines it shows, and those selected.
-    .first_number(move || lines.get().0)
+    .first_number(move || top.get())
     .element_ref(&term.list)
     .alignment(ListAlignment::Bottom)
     .estimated_item_size(lh.get_untracked());

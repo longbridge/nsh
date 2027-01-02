@@ -417,103 +417,11 @@ fn find_in_uniform_span(y: f64, lower: u32, upper: u32, pd: f64, base: f64) -> u
     r
 }
 
-/// Measured main-axis sizes of items; unmeasured items are absent.
-///
-/// The items are kept `base` past their indices, so the first ones go
-/// without a move of the others: a log that drops its oldest line for each
-/// new one has measured thousands.
-#[derive(Debug, Default, Clone)]
-struct MeasuredItems {
-    base: u32,
-    sizes: BTreeMap<u32, f32>,
-}
-
-impl MeasuredItems {
-    fn clear(&mut self) {
-        self.base = 0;
-        self.sizes.clear();
-    }
-
-    fn is_empty(&self) -> bool {
-        self.sizes.is_empty()
-    }
-
-    fn len(&self) -> usize {
-        self.sizes.len()
-    }
-
-    fn get(&self, i: u32) -> Option<f32> {
-        self.sizes.get(&self.base.checked_add(i)?).copied()
-    }
-
-    fn contains(&self, i: u32) -> bool {
-        self.get(i).is_some()
-    }
-
-    fn insert(&mut self, i: u32, size: f32) {
-        if self.base.checked_add(i).is_none() {
-            *self = self.iter().collect();
-        }
-        self.sizes.insert(self.base + i, size);
-    }
-
-    fn remove(&mut self, i: u32) {
-        if let Some(at) = self.base.checked_add(i) {
-            self.sizes.remove(&at);
-        }
-    }
-
-    /// Takes the items from `at` on.
-    fn split_off(&mut self, at: u32) -> Self {
-        let sizes = match self.base.checked_add(at) {
-            Some(at) => self.sizes.split_off(&at),
-            None => BTreeMap::new(),
-        };
-        Self {
-            base: self.base,
-            sizes,
-        }
-    }
-
-    /// Drops the first `n` items: the others move up by as many.
-    fn drop_front(&mut self, n: u32) {
-        let Some(base) = self.base.checked_add(n) else {
-            return self.clear();
-        };
-        while let Some(first) = self.sizes.first_entry()
-            && *first.key() < base
-        {
-            first.remove();
-        }
-        self.base = base;
-    }
-
-    /// The items in order, by index.
-    fn iter(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
-        self.sizes.iter().map(|(&at, &s)| (at - self.base, s))
-    }
-
-    fn range(&self, items: RangeInclusive<u32>) -> impl Iterator<Item = f32> + '_ {
-        let at = |i: u32| self.base.saturating_add(i);
-        self.sizes
-            .range(at(*items.start())..=at(*items.end()))
-            .map(|(_, &s)| s)
-    }
-}
-
-impl FromIterator<(u32, f32)> for MeasuredItems {
-    fn from_iter<I: IntoIterator<Item = (u32, f32)>>(items: I) -> Self {
-        Self {
-            base: 0,
-            sizes: items.into_iter().collect(),
-        }
-    }
-}
-
 /// Sparse measured item sizes and per-row prefix-delta index.
 #[derive(Debug, Default, Clone)]
 struct SparseSizes {
-    items: MeasuredItems,
+    /// Measured main-axis sizes of items; unmeasured items are absent.
+    items: BTreeMap<u32, f32>,
     /// Row deltas (`row_size(r) - estimated`) for rows differing from `estimated`.
     row_deltas: SparseRowDeltas,
 }
@@ -1400,16 +1308,16 @@ impl ListState {
                 }
             } else if inserted == 0 && at + removed == old_count {
                 // Pure truncate at end: drop only trailing measured entries.
-                self.sizes.items.split_off(at);
+                self.sizes.items.split_off(&at);
                 self.sizes.row_deltas.truncate(self.row_count());
                 if self.columns > 1 && self.count > 0 {
                     self.update_row_delta(self.row_count() - 1);
                 }
             } else {
                 // General splice: keep `< at`, drop `[at, at + removed)`, shift `>= at + removed`.
-                let tail = self.sizes.items.split_off(at);
+                let tail = self.sizes.items.split_off(&at);
                 let removed_end = at + removed;
-                for (i, s) in tail.iter() {
+                for (i, s) in tail {
                     if i >= removed_end {
                         self.sizes.items.insert(i - removed + inserted, s);
                     }
@@ -1499,7 +1407,8 @@ impl ListState {
         let at = |i: u32| i.checked_sub(dropped);
         let anchor = self.reorder_anchor(diff, at);
         let natural_before = self.natural_offset();
-        self.sizes.items.drop_front(dropped);
+        let items = std::mem::take(&mut self.sizes.items).into_iter();
+        self.sizes.items = items.filter_map(|(i, s)| Some((at(i)?, s))).collect();
         self.count = diff.new_len;
         self.follow_items(at);
         if self.columns == 1 {
@@ -1516,7 +1425,7 @@ impl ListState {
     /// about) need to know where they went; every other row is unmeasured and
     /// has no cell, as a new row is, so it starts as one wherever it went.
     fn reorder_sparse(&mut self, diff: &ListDiff) {
-        let mut olds: Vec<u32> = self.sizes.items.iter().map(|(i, _)| i).collect();
+        let mut olds: Vec<u32> = self.sizes.items.keys().copied().collect();
         olds.extend_from_slice(&self.kept);
         for s in &self.slots {
             olds.extend(
@@ -1548,8 +1457,13 @@ impl ListState {
         let at = |i: u32| olds.binary_search(&i).ok().and_then(|n| news[n]);
         let anchor = self.reorder_anchor(diff, at);
         let natural_before = self.natural_offset();
-        let moved = self.sizes.items.iter();
-        self.sizes.items = moved.filter_map(|(i, size)| Some((at(i)?, size))).collect();
+        let mut next_items = BTreeMap::new();
+        for (&i, &size) in &self.sizes.items {
+            if let Some(to) = at(i) {
+                next_items.insert(to, size);
+            }
+        }
+        self.sizes.items = next_items;
         self.count = diff.new_len;
         self.follow_items(at);
         self.kept.sort_unstable();
@@ -2369,7 +2283,7 @@ impl ListState {
     /// wherever it is, or its size would never be known.
     fn unmeasured_target(&self) -> Option<RangeInclusive<u32>> {
         self.target_row()
-            .filter(|row| row.clone().any(|i| !self.sizes.items.contains(i)))
+            .filter(|row| row.clone().any(|i| !self.sizes.items.contains_key(&i)))
     }
 
     /// Whether every item overlapping the viewport has its measured size.
@@ -2384,7 +2298,7 @@ impl ListState {
     // --- Geometry ----------------------------------------------------------
 
     fn effective(&self, i: u32) -> f32 {
-        self.sizes.items.get(i).unwrap_or(self.estimated)
+        self.sizes.items.get(&i).copied().unwrap_or(self.estimated)
     }
 
     fn row_count(&self) -> u32 {
@@ -2410,7 +2324,7 @@ impl ListState {
         let end = start.saturating_add(self.columns).min(self.count);
         let mut max = 0.0f32;
         let mut measured = 0u32;
-        for s in self.sizes.items.range(start..=end - 1) {
+        for (_, &s) in self.sizes.items.range(start..end) {
             max = max.max(s);
             measured += 1;
         }
@@ -2526,8 +2440,8 @@ impl ListState {
                 self.sizes
                     .items
                     .iter()
-                    .take_while(|&(i, _)| i < count)
-                    .map(|(i, s)| (i, s.max(0.0) as f64 - est)),
+                    .take_while(|&(&i, _)| i < count)
+                    .map(|(&i, &s)| (i, s.max(0.0) as f64 - est)),
             );
         } else {
             let est_f32 = self.estimated;
@@ -2544,7 +2458,7 @@ impl ListState {
                     out.push((r, delta));
                 }
             };
-            for (i, s) in self.sizes.items.iter().take_while(|&(i, _)| i < count) {
+            for (&i, &s) in self.sizes.items.iter().take_while(|&(&i, _)| i < count) {
                 let r = i / cols;
                 match cur_row {
                     Some((cr, max, cnt)) if cr == r => {
@@ -2748,7 +2662,7 @@ impl ListState {
             self.prefetched = None;
         }
         if count < old && !self.sizes.items.is_empty() {
-            self.sizes.items.split_off(count);
+            self.sizes.items.split_off(&count);
             self.sizes.row_deltas.truncate(self.row_count());
         }
         let kept_rows = old.div_ceil(self.columns).min(self.row_count());
@@ -2981,14 +2895,14 @@ impl ListState {
     pub(super) fn item_to_measure(&self, slot: &Slot) -> Option<u32> {
         slot.ready().or_else(|| {
             let i = slot.rendered?;
-            (slot.requested == Some(i) && self.sizes.items.contains(i)).then_some(i)
+            (slot.requested == Some(i) && self.sizes.items.contains_key(&i)).then_some(i)
         })
     }
 
     /// [`Self::measured`] would change nothing: item `i` has this size, and
     /// no other cell to give it another.
     pub(super) fn is_measured_at(&self, i: u32, size: f32) -> bool {
-        self.sizes.items.get(i) == Some(size) && !self.by_index.contains_key(&i)
+        self.sizes.items.get(&i) == Some(&size) && !self.by_index.contains_key(&i)
     }
 
     /// Records a measured size. Returns the change if the item's row lies
@@ -3007,7 +2921,7 @@ impl ListState {
         if i >= self.count {
             return 0.0;
         }
-        let prev = self.sizes.items.get(i);
+        let prev = self.sizes.items.get(&i).copied();
         if size.is_nan() {
             if prev.is_none() {
                 return 0.0;
@@ -3032,7 +2946,7 @@ impl ListState {
             self.inverted && !unseen && row_start + before <= natural + self.viewport;
         let keep = (above_viewport || read_from_its_top) && self.keeps_visible_rows_at(natural);
         if size.is_nan() {
-            self.sizes.items.remove(i);
+            self.sizes.items.remove(&i);
         } else {
             self.sizes.items.insert(i, size);
         }
@@ -3075,7 +2989,7 @@ impl ListState {
     /// place ([`Self::kept_item`]). The offset, and the end the list last
     /// anchored to, moved by it already.
     pub(super) fn measured_unknown(&mut self, i: u32, size: f32) -> f32 {
-        if i >= self.count || size.is_nan() || self.sizes.items.contains(i) {
+        if i >= self.count || size.is_nan() || self.sizes.items.contains_key(&i) {
             return 0.0;
         }
         let row = self.row_of(i);
@@ -3281,7 +3195,7 @@ impl ListState {
         let Some(last) = self.count.checked_sub(1) else {
             return false;
         };
-        !self.sizes.items.contains(last)
+        !self.sizes.items.contains_key(&last)
             && self.item_at(last) < self.natural_offset() + self.viewport + self.overscan()
     }
 
@@ -3492,7 +3406,7 @@ impl ListState {
                 }
                 let start = row * cols;
                 let mut of_row = start..start.saturating_add(cols);
-                let measured = of_row.any(|i| items.contains(i));
+                let measured = of_row.any(|i| items.contains_key(&i));
                 filled += gap
                     + if measured {
                         self.row_size(row)
@@ -3545,11 +3459,11 @@ impl ListState {
         for s in &self.slots {
             if let Some(i) = s.ready()
                 && s.views > 0
-                && let Some(size) = sizes
+                && let Some(&size) = sizes
                     .next()
-                    .filter(|&(index, _)| index == i)
+                    .filter(|&(&index, _)| index == i)
                     .map(|(_, size)| size)
-                    .or_else(|| self.sizes.items.get(i))
+                    .or_else(|| self.sizes.items.get(&i))
             {
                 views += u64::from(s.views);
                 length += f64::from(size);
@@ -3816,7 +3730,7 @@ impl ListState {
             // Cells of the round before still to be measured: what they
             // leave to fill is not known yet.
             let waits = (first..=last)
-                .any(|i| self.by_index.contains_key(&i) && !self.sizes.items.contains(i));
+                .any(|i| self.by_index.contains_key(&i) && !self.sizes.items.contains_key(&i));
             if !waits {
                 self.burst_rounds = self.burst_rounds.saturating_add(1);
             }
@@ -5588,7 +5502,7 @@ mod tests {
 
     /// The last row grows by `by`: `end` moves away by that much.
     fn last_row_grows(l: &mut ListState, by: f32) {
-        let size = l.sizes.items.get(99).unwrap_or(50.0) + by;
+        let size = l.sizes.items.get(&99).copied().unwrap_or(50.0) + by;
         l.measured(99, size);
     }
 
@@ -6070,7 +5984,7 @@ mod tests {
                     ListDiff::new(&old.collect::<Vec<_>>(), &new.collect::<Vec<_>>())
                 };
                 l.reorder(&diff.unwrap());
-                let sizes: Vec<_> = l.sizes.items.iter().collect();
+                let sizes: Vec<_> = l.sizes.items.iter().map(|(&i, &s)| (i, s)).collect();
                 let rows: Vec<_> = (0..=l.row_count()).map(|r| l.row_prefix(r)).collect();
                 let cells: Vec<_> = l.slots.iter().map(|s| (s.index, s.requested)).collect();
                 states.push((l.offset, sizes, rows, cells));
@@ -6085,22 +5999,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn measured_items_keep_their_indices_past_the_last_base() {
-        let base = u32::MAX - 4;
-        let mut m = MeasuredItems {
-            base,
-            sizes: (0..5).map(|i| (base + i, (i + 3) as f32)).collect(),
-        };
-        assert_eq!(m.get(4), Some(7.0));
-        assert_eq!(m.get(5), None);
-        m.insert(5, 8.0);
-        assert_eq!(m.base, 0);
-        assert_eq!((m.get(0), m.get(5)), (Some(3.0), Some(8.0)));
-        m.drop_front(2);
-        assert_eq!(m.iter().next(), Some((0, 5.0)));
     }
 
     #[test]

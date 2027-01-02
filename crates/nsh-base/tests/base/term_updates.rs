@@ -131,7 +131,7 @@ fn Log() -> impl IntoElement {
     };
     view()
         .child(
-            view().w(px(640.0)).h(px(18.0 * 16.5)).child(
+            view().test_id("box").w(px(640.0)).h(px(18.0 * 16.5)).child(
                 terminal()
                     .font_family("monospace")
                     .component_ref(&term_ref)
@@ -199,5 +199,15 @@ fn a_screen_past_a_full_scrollback_makes_no_row_again() {
         app.press("id:burst").unwrap();
         app.wait_for(&format!("text:line {}", n * 20)).unwrap();
     }
+    assert_eq!(*made.lock().unwrap(), 0);
+    // So it does with the view scrolled back, once the lines in it are gone.
+    app.wheel("id:box", point(px(0.0), px(-600.0))).unwrap();
+    app.settle();
+    *made.lock().unwrap() = 0;
+    for n in 6..=8 {
+        app.press("id:burst").unwrap();
+        app.wait_for(&format!("text:Written {}", n * 20)).unwrap();
+    }
+    assert!(!app.shows("line 160"), "no longer scrolled back");
     assert_eq!(*made.lock().unwrap(), 0);
 }
