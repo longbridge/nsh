@@ -1377,7 +1377,9 @@ Things that were found the hard way. Read the section of the area you change bef
   (`scrollToIndex`, `scrollToEnd`, `scrollTo` with `animated`) are the same: `smoothScrollTo` keeps its animation in
   that private scroller, so a list scrolled to a new row at its end went back by the row's growth past its estimate
   once the animation ran on to the target it started with. They run in the glide too (`Glide.scrollTo`: the platform's
-  `startScroll` and duration), and any command stops the glide in flight.
+  `startScroll` and duration), and any command stops the glide in flight. The glide gives its scroller the axis the view
+  scrolls along, as some phones have another curve on each: an unbounded fling at 2000 px/s goes 388 px on X and 906 px
+  on Y on a Redmi 26020RN1AC (HyperOS 3.0.15), one at 3500 px/s 1165 px and 1760 px on an Honor BKQ-AN00 (Android 17).
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
   A parent can move the view without laying it out again (a pager), which reports nothing: a view out of its window is
