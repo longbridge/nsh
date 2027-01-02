@@ -1770,11 +1770,13 @@ fn deep_nesting_past_the_bound_is_read_as_text() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            // 5000 levels, a list in a quote in each: gathered recursively,
-            // their text ran the stack out (lists alone do too, but
-            // `markdown-rs` takes seconds to parse them this deep).
-            let doc = md(&format!("{}deep", "> - ".repeat(2_500)));
-            assert!(format!("{doc:?}").contains("deep"));
+            // All on one line: read level by level, the lists took
+            // `markdown-rs` minutes.
+            for marker in ["> ", "> - ", "- ", "1. "] {
+                let doc = md(&format!("{}deep\n\nafter", marker.repeat(20_000)));
+                assert_eq!(doc.blocks.len(), 2, "{marker}");
+                assert!(format!("{doc:?}").contains("deep"), "{marker}");
+            }
         })
         .unwrap()
         .join()

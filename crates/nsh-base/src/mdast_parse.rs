@@ -1,12 +1,12 @@
 //! Markdown text read into a tree by `markdown-rs`, around its faults.
 
-use std::sync::OnceLock;
+use std::{ops::Range, sync::OnceLock};
 
 use markdown::{ParseOptions, mdast::Node};
 use regex::Regex;
 
 use crate::{
-    mdast_tree::shift,
+    mdast_tree::{Mdast, shift},
     text_view::markdown::container::{fence_closes, fence_opens, strip_containers},
 };
 
@@ -59,7 +59,7 @@ pub(crate) fn starts_character_reference(rest: &str) -> bool {
     }
 }
 
-/// `text` parsed by `markdown-rs`, without three of its faults:
+/// `text` parsed by `markdown-rs`, without four of its faults:
 ///
 /// - A list item ends the fenced code, the math or the HTML left open in it.
 ///   `markdown-rs` 1.0.0 ends them one line late, and panics when that line
@@ -72,13 +72,250 @@ pub(crate) fn starts_character_reference(rest: &str) -> bool {
 /// - It panics on a few more inputs. They are an `Err`, as is MDX that cannot
 ///   be read, where panics unwind; on the web, where they do not, they still
 ///   end the app.
+/// - For each thing it reads it walks down from the root, so a line of many
+///   markers takes time by the square of their number. Those past the
+///   [`MAX_LINE_CONTAINERS`]th of a line are not read ([`deep_markers`]).
 pub(crate) fn to_mdast(text: &str, mut options: ParseOptions) -> Result<Node, String> {
     if options.constructs.frontmatter {
         let start = text.strip_prefix('\u{feff}').unwrap_or(text);
         options.constructs.frontmatter = frontmatter(start) > 0;
     }
-    let options = &options;
-    let breaks = list_breaks(text, options);
+    let returns = has_lone_return(text);
+    let mut left_out = deep_markers(text, returns);
+    if left_out.is_empty() {
+        return read_whole(text, &options, returns);
+    }
+    let mut root = read_whole(&without(text, &left_out), &options, returns)?;
+    // In code, or in a paragraph that they cannot end, they are text. The
+    // lines before are read the same, so these are no containers now either.
+    let found = left_out.len();
+    let mut before = 0;
+    left_out.retain(|range| {
+        let at = range.start - before;
+        before += range.len();
+        is_deep(&root, at)
+    });
+    if left_out.len() < found {
+        drop(Mdast(root));
+        root = read_whole(&without(text, &left_out), &options, returns)?;
+    }
+    restore_positions(&mut root, text, &left_out);
+    Ok(root)
+}
+
+/// How many quotes, list items and footnotes one line may start or go on with:
+/// as deep as `RichEditor` reads, and deeper than `TextView` does. Both take
+/// what is below for its text.
+const MAX_LINE_CONTAINERS: usize = 64;
+
+/// The ranges of the markers after the first [`MAX_LINE_CONTAINERS`] of each
+/// line of `text`, which [`has_lone_return`] if `returns`.
+fn deep_markers(text: &str, returns: bool) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut at = text.len() - text.strip_prefix('\u{feff}').unwrap_or(text).len();
+    // A line of more markers is longer than their number. So where a line ends
+    // in the next that many bytes, so does all that starts before.
+    while let Some(next) = bytes[at..].first_chunk::<MAX_LINE_CONTAINERS>() {
+        let chunks = next.as_chunks::<16>().0;
+        let last = (0..chunks.len()).rev().find(|&i| {
+            chunks[i]
+                .iter()
+                .fold(false, |found, &b| found | (b == b'\n'))
+        });
+        if let Some(i) = last
+            && let Some(end) = find_in_chunk(&chunks[i], b'\n')
+        {
+            at += i * 16 + end + 1;
+            continue;
+        }
+        let mut end = line_end(text, at + MAX_LINE_CONTAINERS);
+        // A return alone ends a line too.
+        if returns && let Some(len) = find_byte(&bytes[at..end], b'\r') {
+            end = at + len + 1;
+        }
+        line_markers(&bytes[at..end], |range| {
+            found.push(at + range.start..at + range.end);
+        });
+        at = end;
+    }
+    found
+}
+
+/// Gives `add` the ranges of [`deep_markers`] in `line`, with the spaces after
+/// them.
+fn line_markers(line: &[u8], mut add: impl FnMut(Range<usize>)) {
+    let spaces = |at: usize| {
+        let blank = |b: &&u8| matches!(b, b' ' | b'\t');
+        at + line[at..].iter().take_while(blank).count()
+    };
+    let mut at = spaces(0);
+    let mut count = 0;
+    let mut outer = 0;
+    // Where those to leave out start, and the first of them unlike `first`.
+    let first = line.get(at).copied();
+    let mut start = None;
+    let mut other = None;
+    while let Some(&marker) = line.get(at) {
+        let end = match marker {
+            b'>' => at + 1,
+            b'-' | b'*' | b'+' | b'0'..=b'9' => {
+                let digits = line[at..].iter().take(10);
+                let digits = digits.take_while(|b| b.is_ascii_digit()).count();
+                let is_marker = match line.get(at + digits) {
+                    Some(b'-' | b'*' | b'+') => digits == 0,
+                    Some(b'.' | b')') => (1..=9).contains(&digits),
+                    _ => false,
+                };
+                let end = at + digits + 1;
+                let after = line.get(end);
+                if !is_marker || !matches!(after, None | Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                    break;
+                }
+                end
+            }
+            b'[' if line.get(at + 1) == Some(&b'^') => {
+                match line[at..].windows(2).position(|pair| pair == b"]:") {
+                    Some(label) => at + label + 2,
+                    None => break,
+                }
+            }
+            _ => break,
+        };
+        // `* * *` is a rule, however long. As in [`Line::item`], one is not
+        // looked for again at each marker.
+        if marker != outer && is_rule(&line[at..]) {
+            break;
+        }
+        let next = spaces(end);
+        // Five columns on is indented code, in which there are none.
+        let tabs = line[end..next].iter().filter(|&&b| b == b'\t').count();
+        if marker != b'[' && next - end + 3 * tabs.saturating_sub(1) >= 5 {
+            break;
+        }
+        if count >= MAX_LINE_CONTAINERS {
+            start = start.or(Some(at));
+            if other.is_none() && Some(marker) != first {
+                other = Some(at..next);
+            }
+        }
+        count += 1;
+        outer = marker;
+        at = next;
+    }
+    let Some(start) = start else {
+        return;
+    };
+    match other {
+        // Without them all, the line would be a rule.
+        Some(other) if is_rule(&[&line[..start], &line[at..]].concat()) => {
+            add(start..other.start);
+            add(other.end..at);
+        }
+        _ => add(start..at),
+    }
+}
+
+/// Whether `rest` of a line is a rule of `-` or `*`, as no other marker is one.
+fn is_rule(rest: &[u8]) -> bool {
+    let rest = rest.trim_ascii();
+    let Some(&first @ (b'-' | b'*')) = rest.first() else {
+        return false;
+    };
+    rest.iter()
+        .all(|&b| b == first || matches!(b, b' ' | b'\t'))
+        && rest.iter().filter(|&&b| b == first).count() >= 3
+}
+
+/// `text` without `ranges` of it.
+fn without(text: &str, ranges: &[Range<usize>]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for range in ranges {
+        out.push_str(&text[at..range.start]);
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// Whether the text at `offset` is in [`MAX_LINE_CONTAINERS`] containers.
+fn is_deep(root: &Node, offset: usize) -> bool {
+    let mut node = root;
+    let mut depth = 0;
+    while depth < MAX_LINE_CONTAINERS {
+        let Some(children) = node.children() else {
+            return false;
+        };
+        let starts = |n: &Node| n.position().is_some_and(|p| p.start.offset <= offset);
+        let Some(i) = children.partition_point(starts).checked_sub(1) else {
+            return false;
+        };
+        node = &children[i];
+        if node.position().is_none_or(|p| p.end.offset < offset) {
+            return false;
+        }
+        depth += usize::from(matches!(
+            node,
+            Node::Blockquote(_) | Node::ListItem(_) | Node::FootnoteDefinition(_)
+        ));
+    }
+    true
+}
+
+/// Where [`without`] left something out.
+struct Gap {
+    /// The offset there in what is left.
+    at: usize,
+    line: usize,
+    /// How much was left out until there, in all and of the line.
+    bytes: usize,
+    columns: usize,
+}
+
+/// Takes the positions in the tree of `text` without `ranges` to those in it.
+fn restore_positions(root: &mut Node, text: &str, ranges: &[Range<usize>]) {
+    let mut gaps: Vec<Gap> = Vec::with_capacity(ranges.len());
+    let (mut counted, mut line, mut bytes) = (0, 1, 0);
+    for range in ranges {
+        let before = &text.as_bytes()[counted..range.start];
+        let next = before.iter().skip(1).chain([&b' ']);
+        line += before
+            .iter()
+            .zip(next)
+            .filter(|&(&b, &next)| b == b'\n' || (b == b'\r' && next != b'\n'))
+            .count();
+        counted = range.start;
+        let of_line = gaps.last().filter(|gap| gap.line == line);
+        let columns = of_line.map_or(0, |gap| gap.columns) + range.len();
+        let at = range.start - bytes;
+        bytes += range.len();
+        gaps.push(Gap {
+            at,
+            line,
+            bytes,
+            columns,
+        });
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some(position) = node.position_mut() {
+            for point in [&mut position.start, &mut position.end] {
+                let passed = gaps.partition_point(|gap| gap.at <= point.offset);
+                if let Some(gap) = passed.checked_sub(1).map(|i| &gaps[i]) {
+                    point.offset += gap.bytes;
+                    if point.line == gap.line {
+                        point.column += gap.columns;
+                    }
+                }
+            }
+        }
+        stack.extend(node.children_mut().into_iter().flatten());
+    }
+}
+
+fn read_whole(text: &str, options: &ParseOptions, returns: bool) -> Result<Node, String> {
+    let breaks = list_breaks(text, options, returns);
     if breaks.is_empty() {
         return read(text, options);
     }
@@ -398,15 +635,11 @@ impl Open {
 /// lines are passed over to the next that starts a block whatever came before.
 /// A block that may be open there ends the search, as what follows may be its
 /// text.
-fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
+fn list_breaks(text: &str, options: &ParseOptions, returns: bool) -> Vec<usize> {
     let mut breaks = Vec::new();
     let constructs = &options.constructs;
     // A return alone ends a line too, in text no one writes.
-    if !constructs.list_item
-        || constructs.mdx_jsx_flow
-        || (text.contains('\r')
-            && text.bytes().filter(|&b| b == b'\r').count() != text.matches("\r\n").count())
-    {
+    if !constructs.list_item || constructs.mdx_jsx_flow || returns {
         return breaks;
     }
     // The items the line before is in, outermost first.
@@ -638,16 +871,47 @@ fn line_end(text: &str, at: usize) -> usize {
         return at + 1;
     }
     // Most lines that are read are short: looked at at once, in no call.
-    const ONES: u128 = u128::MAX / 255;
-    if let Some(chunk) = bytes.first_chunk() {
-        let rest = u128::from_le_bytes(*chunk) ^ (ONES * b'\n' as u128);
-        // The first byte that is 0 there has its high bit set here.
-        let found = rest.wrapping_sub(ONES) & !rest & (ONES << 7);
-        if found != 0 {
-            return at + found.trailing_zeros() as usize / 8 + 1;
+    let Some((chunk, rest)) = bytes.split_first_chunk() else {
+        let end = bytes.iter().position(|&b| b == b'\n');
+        return end.map_or(text.len(), |end| at + end + 1);
+    };
+    if let Some(end) = find_in_chunk(chunk, b'\n') {
+        return at + end + 1;
+    }
+    find_byte(rest, b'\n').map_or(text.len(), |end| at + 16 + end + 1)
+}
+
+/// Whether a return with no `\n` after it ends a line of `text`.
+fn has_lone_return(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    // Read to the end, so that many bytes are compared at once.
+    let pairs = bytes.iter().zip(bytes.iter().skip(1));
+    bytes.last() == Some(&b'\r')
+        || (find_byte(bytes, b'\r').is_some()
+            && pairs.fold(false, |lone, (&a, &b)| lone | ((a == b'\r') & (b != b'\n'))))
+}
+
+/// Where the first `byte` of `bytes` is, in less than a third of what
+/// `str::find` takes for a line of common length.
+fn find_byte(bytes: &[u8], byte: u8) -> Option<usize> {
+    let (chunks, rest) = bytes.as_chunks::<16>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        // Each chunk is read to its end, so that it is compared at once.
+        if chunk.iter().fold(false, |found, &b| found | (b == byte)) {
+            return find_in_chunk(chunk, byte).map(|at| i * 16 + at);
         }
     }
-    text[at..].find('\n').map_or(text.len(), |end| at + end + 1)
+    let found = rest.iter().position(|&b| b == byte);
+    found.map(|at| chunks.len() * 16 + at)
+}
+
+#[inline(always)]
+fn find_in_chunk(chunk: &[u8; 16], byte: u8) -> Option<usize> {
+    const ONES: u128 = u128::MAX / 255;
+    let rest = u128::from_le_bytes(*chunk) ^ (ONES * byte as u128);
+    // The first byte that is 0 there has its high bit set here.
+    let found = rest.wrapping_sub(ONES) & !rest & (ONES << 7);
+    (found != 0).then(|| found.trailing_zeros() as usize / 8)
 }
 
 /// Whether `line` starts an [`Open`] block in any container it may be in, but
@@ -958,6 +1222,10 @@ mod tests {
         options
     }
 
+    fn breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
+        list_breaks(text, options, has_lone_return(text))
+    }
+
     #[test]
     fn punctuation_is_what_the_pattern_says() {
         for c in ('\0'..='\u{FFFF}').chain('\u{1F100}'..='\u{1F1FF}') {
@@ -1058,7 +1326,7 @@ mod tests {
             "- a\n<div>\n```\n```\n- ```\n2. z",
             "- a\n<b>\n# b\n- ```\n2. z",
         ] {
-            assert!(list_breaks(text, &options()).is_empty(), "{text:?}");
+            assert!(breaks(text, &options()).is_empty(), "{text:?}");
         }
     }
 
@@ -1076,7 +1344,7 @@ mod tests {
             "# a\n[^1]: b\n```\nx\n```\n",
         ] {
             let text = format!("{before}2. ```\n- z");
-            assert_eq!(list_breaks(&text, &options()), [text.len() - 3], "{text:?}");
+            assert_eq!(breaks(&text, &options()), [text.len() - 3], "{text:?}");
         }
         assert_eq!(
             blocks("- # a\n  2. ```\n- b\n# c\n2. ```\n- z"),
@@ -1105,7 +1373,7 @@ mod tests {
             for before in ["- a\n", "a\n", ""] {
                 let head = format!("{before}{line}\n```\nx\n```\n- ```");
                 let text = format!("{head}\n1. z");
-                assert_eq!(list_breaks(&text, &options()), [head.len() + 1], "{text:?}");
+                assert_eq!(breaks(&text, &options()), [head.len() + 1], "{text:?}");
                 let blocks = blocks(&text);
                 assert_eq!(
                     blocks[blocks.len() - 3..],
@@ -1156,7 +1424,7 @@ mod tests {
                 for end in ["\n", "\r\n"] {
                     let text = format!("{before}\n{fence}\n{fence}\n- {fence}\n1. z");
                     let text = text.replace('\n', end);
-                    let breaks = list_breaks(&text, &options());
+                    let breaks = breaks(&text, &options());
                     let expected = if found { vec![text.len() - 4] } else { vec![] };
                     assert_eq!(breaks, expected, "{text:?}");
                     let root = to_mdast(&text, options()).unwrap();
@@ -1178,7 +1446,7 @@ mod tests {
         for before in ["- a | b\n<br />", "* c\n- a | b\n</b >"] {
             for end in ["\n", "\r\n"] {
                 let text = format!("{before}\n```\n```\n- ```\n1. z").replace('\n', end);
-                assert_eq!(list_breaks(&text, &options()), [text.len() - 4], "{text:?}");
+                assert_eq!(breaks(&text, &options()), [text.len() - 4], "{text:?}");
                 let last = blocks(&text).pop();
                 assert_eq!(last, Some(("ordered", "1. z")), "{text:?}");
             }
@@ -1190,16 +1458,12 @@ mod tests {
     fn a_line_of_many_items() {
         for markers in ["- ", "- * ", "- 1. "] {
             let text = format!("# a\n2. {}```\n- z", markers.repeat(20_000));
-            assert_eq!(list_breaks(&text, &options()), [text.len() - 3]);
+            assert_eq!(breaks(&text, &options()), [text.len() - 3]);
         }
         // A rule in an item is none of its marker.
         for (line, found) in [("- - -", false), ("- * * *", true)] {
             let text = format!("{line}\n  ```\n1. a");
-            assert_eq!(
-                !list_breaks(&text, &options()).is_empty(),
-                found,
-                "{text:?}"
-            );
+            assert_eq!(!breaks(&text, &options()).is_empty(), found, "{text:?}");
         }
     }
 
@@ -1219,7 +1483,7 @@ mod tests {
                 for after in ["```\nx\n```\n", "# h\n"] {
                     let head = format!("{before}{line}\n{after}- ```");
                     let text = format!("{head}\n1. z");
-                    assert_eq!(list_breaks(&text, &options()), [head.len() + 1], "{text:?}");
+                    assert_eq!(breaks(&text, &options()), [head.len() + 1], "{text:?}");
                     let blocks = blocks(&text);
                     assert_eq!(
                         blocks[blocks.len() - 2..],
@@ -1232,7 +1496,7 @@ mod tests {
         // Left open, it does.
         for line in ["<!-- c", "<script>", "<?php", "<pre>a"] {
             let text = format!("- a\n{line}\n```\nx\n```\n- ```\n1. z");
-            assert!(list_breaks(&text, &options()).is_empty(), "{text:?}");
+            assert!(breaks(&text, &options()).is_empty(), "{text:?}");
         }
     }
 
@@ -1250,14 +1514,14 @@ mod tests {
         ] {
             for length in 0..70 {
                 let text = format!("{}\n{before}{list}", "a".repeat(length));
-                let breaks = list_breaks(&text, &options());
+                let breaks = breaks(&text, &options());
                 assert_eq!(breaks, [text.len() - 4], "{text:?}");
             }
         }
         // The lines from the last one that starts over still count.
         for (between, found) in [("- b", true), ("\n  a", true), ("a", false)] {
             let text = format!("<div>\n\n{}{between}\n1. ```\n- z\n", "- a\n".repeat(20));
-            let breaks = list_breaks(&text, &options());
+            let breaks = breaks(&text, &options());
             assert_eq!(!breaks.is_empty(), found, "{text:?}");
         }
     }
@@ -1395,7 +1659,7 @@ mod tests {
             assert!(!has_html_end(&line[..line.len() - 1], "</pre>"), "{line:?}");
         }
         assert_eq!(
-            list_breaks("<PRE>\n# a\n</Pre>\n- ```\n1. a", &options()),
+            breaks("<PRE>\n# a\n</Pre>\n- ```\n1. a", &options()),
             ["<PRE>\n# a\n</Pre>\n- ```\n".len()]
         );
     }
@@ -1412,12 +1676,12 @@ mod tests {
             "- a\nlazy\n```\nx\n```\n",
         ] {
             let text = format!("{before}- ```\n1. a");
-            assert_eq!(list_breaks(&text, &options()), [text.len() - 4], "{text:?}");
+            assert_eq!(breaks(&text, &options()), [text.len() - 4], "{text:?}");
         }
         // No paragraph goes on after a rule or a heading's `---`.
         for before in ["***\n", "Heading\n---\n"] {
             let text = format!("{before}2. ```\n- a");
-            assert_eq!(list_breaks(&text, &options()), [text.len() - 3], "{text:?}");
+            assert_eq!(breaks(&text, &options()), [text.len() - 3], "{text:?}");
         }
     }
 
@@ -1427,9 +1691,9 @@ mod tests {
         let mut options = options();
         let text = "---\na: |\n  - ```\n  1. a\n---\n\n- ```\n1. a";
         options.constructs.frontmatter = true;
-        assert_eq!(list_breaks(text, &options), [text.len() - 4]);
+        assert_eq!(breaks(text, &options), [text.len() - 4]);
         for text in ["\u{feff}```\n- ```\n1. a\n```", "a\r```\n- ```\n1. a\n```"] {
-            assert!(list_breaks(text, &options).is_empty(), "{text:?}");
+            assert!(breaks(text, &options).is_empty(), "{text:?}");
         }
     }
 
@@ -1472,6 +1736,164 @@ mod tests {
                 matches!(root.children().unwrap()[0], Node::Yaml(_)),
                 "{text:?}: {root:?}"
             );
+        }
+    }
+
+    /// `text` read, and read by the parser alone.
+    fn read_both(text: &str) -> [Mdast; 2] {
+        let alone = markdown::to_mdast(text, &options()).unwrap();
+        [to_mdast(text, options()).unwrap(), alone].map(Mdast)
+    }
+
+    #[test]
+    fn line_ends_are_where_they_are() {
+        for len in 0..70 {
+            for after in ["", "\n", "\nb", "\n\n and a longer line after it\n"] {
+                let text = format!("é{}{after}", "a".repeat(len));
+                let end = text.find('\n');
+                assert_eq!(find_byte(text.as_bytes(), b'\n'), end, "{text:?}");
+                let next = end.map_or(text.len(), |end| end + 1);
+                assert_eq!(line_end(&text, 0), next, "{text:?}");
+            }
+        }
+        for (text, lone) in [("", false), ("a\r\nb\r\n", false), ("a\r\n\r", true)] {
+            assert_eq!(has_lone_return(text), lone, "{text:?}");
+        }
+        assert!(has_lone_return("a\r\nb\rc\r\n"));
+    }
+
+    #[test]
+    fn a_line_of_as_many_containers_as_are_read_is_read_as_it_is() {
+        let rule = "* ".repeat(500);
+        let mut texts = vec![rule.clone(), format!("> {rule}"), format!("a\n\n{rule}\nb")];
+        for marker in ["- ", "> ", ">", "1. ", "+\t", "> - ", "[^a]: "] {
+            let count = MAX_LINE_CONTAINERS / if marker == "> - " { 2 } else { 1 };
+            for count in [1, 2, count] {
+                texts.push(format!("{}**a** b\n\nc\n", marker.repeat(count)));
+            }
+        }
+        for text in texts {
+            assert!(deep_markers(&text, false).is_empty(), "{text}");
+            let [read, alone] = read_both(&text);
+            assert!(*read == *alone, "{text}");
+        }
+    }
+
+    /// The blocks at the root: what they are, where they start and their text.
+    fn outline(root: &Node) -> Vec<(std::mem::Discriminant<Node>, usize, String)> {
+        let block = |n: &Node| {
+            let text = crate::mdast_tree::plain_text(std::slice::from_ref(n));
+            let start = n.position().unwrap().start.offset;
+            (std::mem::discriminant(n), start, text)
+        };
+        root.children().unwrap().iter().map(block).collect()
+    }
+
+    #[test]
+    fn what_is_below_the_deepest_container_keeps_its_text() {
+        for marker in ["- ", "> ", ">", "1. ", "12) ", "+\t", "> - "] {
+            let line = marker.repeat(200);
+            for text in [
+                format!("{line}**a** b\n\nc `d`\n"),
+                format!("\u{feff}{line}_a_ b\n\nc\n"),
+                format!("a\n\n{line}# A\nb\n\nc\n"),
+                format!("a\r\r{line}b\r\rc\r"),
+                format!("{line}x\n\n{line}y\n\nz"),
+                format!("{line}[a]: /u\n\n[a]\n"),
+                format!("{line}* * *\na\n"),
+                format!("{line}>\na\n"),
+                format!("{line}-     > - - a\n\nb"),
+                format!("{line}-\t\t> ---\n\nb"),
+            ] {
+                let [read, alone] = read_both(&text);
+                assert_eq!(outline(&read), outline(&alone), "{text}");
+            }
+        }
+        // Quoted lines go on with the same paragraph, or end it.
+        let q = "> ".repeat(200);
+        for text in [
+            format!("{q}a `b\n{q}c` d\n{q}e\n\nf"),
+            format!("{q}a\n{q}\n{q}b\n\nf"),
+            format!("{q}```\n{q}a\n{q}```\nb"),
+            format!("{q}\nb"),
+        ] {
+            let [read, alone] = read_both(&text);
+            assert_eq!(outline(&read), outline(&alone), "{text}");
+        }
+    }
+
+    #[test]
+    fn positions_are_those_in_the_text() {
+        let line = "- 1. > ".repeat(50);
+        let text = format!("a\n\n{line}b *c*\n\nd\n\n{line}e\nf\n\n{line}>\ng\n");
+        let root = Mdast(to_mdast(&text, options()).unwrap());
+        let mut stack = vec![&*root];
+        while let Some(node) = stack.pop() {
+            let position = node.position().unwrap();
+            for point in [&position.start, &position.end] {
+                let before = &text[..point.offset];
+                let start = before.rfind('\n').map_or(0, |i| i + 1);
+                assert_eq!(point.line, 1 + before.matches('\n').count(), "{node:?}");
+                assert_eq!(point.column, 1 + point.offset - start, "{node:?}");
+            }
+            if let Node::Text(t) = node {
+                let written = &text[position.start.offset..position.end.offset];
+                assert_eq!(t.value, written);
+            }
+            stack.extend(node.children().into_iter().flatten());
+        }
+    }
+
+    #[test]
+    fn many_markers_that_are_no_containers_stay() {
+        let line = "> - 1. +\t* 23) ".repeat(40);
+        let numbers = "2. ".repeat(100);
+        for text in [
+            format!("```\n{line}x\n```\n"),
+            format!("- ```\n  {line}x\n  ```\n"),
+            format!("    {line}x\n"),
+            format!("<pre>\n{line}x\n</pre>\n"),
+            format!("a `b\n{numbers}c`\n"),
+            format!("a\n{numbers} \nb\n"),
+            format!("![a\n{numbers}b](u \"c\n{numbers}d\")\n"),
+        ] {
+            assert!(!deep_markers(&text, false).is_empty(), "{text}");
+            let [read, alone] = read_both(&text);
+            assert!(*read == *alone, "{text}");
+        }
+        // Beside ones that are.
+        let deep = "> ".repeat(200);
+        let text = format!("```\n{line}x\n```\n\n{deep}a\n\n    {line}y\n");
+        let [read, alone] = read_both(&text);
+        assert_eq!(outline(&read), outline(&alone));
+    }
+
+    /// What the parser reads of a line of many markers does not grow with them.
+    #[test]
+    fn a_line_of_many_markers_is_not_a_tree_as_deep() {
+        let dashes = "- ".repeat(MAX_LINE_CONTAINERS);
+        for (before, marker, after) in [
+            ("", "- ", "x"),
+            ("", "> ", "x"),
+            ("", "> - ", "x"),
+            ("", "1. ", "x"),
+            ("", "[^a]: ", "x"),
+            ("", "- [^a]: ", "x"),
+            // Without the quotes these are rules.
+            (&*dashes, "> ", ""),
+            (&*dashes, "> - ", "--"),
+        ] {
+            let text = format!("{before}{}{after}", marker.repeat(20_000));
+            let left_out = deep_markers(&text, false);
+            assert!(without(&text, &left_out).len() < 1_000, "{marker}");
+            let root = Mdast(to_mdast(&text, options()).unwrap());
+            let mut nodes = 0;
+            let mut stack = vec![&*root];
+            while let Some(node) = stack.pop() {
+                nodes += 1;
+                stack.extend(node.children().into_iter().flatten());
+            }
+            assert!(nodes < 4 * MAX_LINE_CONTAINERS, "{marker}: {nodes}");
         }
     }
 
