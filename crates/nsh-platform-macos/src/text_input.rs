@@ -2450,7 +2450,7 @@ macro_rules! define_text_view {
                 #[unsafe(method(draggingEntered:))]
                 fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
                     $surface(self)
-                        .and_then(|surface| crate::file_drop::text_entered(&surface, sender))
+                        .and_then(|surface| crate::file_drop::text_entered(&surface, sender, || is_sink(self)))
                         // SAFETY: NSTextView's own method.
                         .unwrap_or_else(|| unsafe { msg_send![super(self), draggingEntered: sender] })
                 }
@@ -7759,15 +7759,14 @@ fn edited_in(root: &NshView) -> Option<Retained<NSTextView>> {
 /// composes nothing: what it shows does not depend on AppKit's geometry
 /// being current.
 fn is_idle_sink(text: &NSTextView) -> bool {
-    let Some(area) = text.downcast_ref::<TextArea>() else {
-        return false;
-    };
-    !text.hasMarkedText()
-        && area
-            .ivars()
-            .get()
-            .and_then(|cx| cx.input.upgrade())
-            .is_some_and(|input| input.config.borrow().caret_hidden)
+    is_sink(text) && !text.hasMarkedText()
+}
+
+/// [`is_idle_sink`], whether it composes or not.
+fn is_sink(text: &NSTextView) -> bool {
+    text.downcast_ref::<TextArea>()
+        .and_then(|area| area.ivars().get()?.input.upgrade())
+        .is_some_and(|input| input.config.borrow().caret_hidden)
 }
 
 /// Puts the scroll offsets around `area` into AppKit's geometry before an

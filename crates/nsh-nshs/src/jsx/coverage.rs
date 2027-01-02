@@ -16,7 +16,7 @@ use nshs::{
     },
 };
 
-use crate::jsx::text::quote;
+use crate::{jsx::text::quote, resolve::unprefixed};
 
 /// The module of the functions the compiled code calls.
 const RUNTIME: &str = "nsh:coverage";
@@ -34,7 +34,7 @@ impl Coverage {
     fn counted(&self, path: &str) -> Option<String> {
         let (root, path) = (self.root.replace('\\', "/"), path.replace('\\', "/"));
         let path = path
-            .strip_prefix(root.trim_end_matches('/'))?
+            .strip_prefix(unprefixed(&root).trim_end_matches('/'))?
             .strip_prefix('/')?;
         let (stem, extension) = path.rsplit_once('.')?;
         let outside = |part: &str| matches!(part, "node_modules" | ".nsh");

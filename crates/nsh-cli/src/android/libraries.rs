@@ -1494,8 +1494,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn d8_merges_globals_once_per_jar_even_from_cache() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = dir("globals");
         let sdk = Sdk {
             root: dir.clone(),
@@ -1516,7 +1514,7 @@ mod tests {
         fs::write(platform.join("android.jar"), []).unwrap();
         // Stand in for d8: two record jars, one with two dex files, and a plain jar.
         let d8 = sdk.tool("d8");
-        fs::write(
+        crate::test_program::write(
             &d8,
             r#"#!/bin/sh
 set -eu
@@ -1535,9 +1533,7 @@ case "$arg" in
     */b.jar) touch "$globals/classes.globals" ;;
 esac
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(d8, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let help = dir.join("d8.help");
         fs::write(&help, "--globals <file>\n--globals-output <file>").unwrap();
         for _ in 0..2 {

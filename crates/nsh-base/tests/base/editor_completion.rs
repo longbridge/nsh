@@ -1041,6 +1041,36 @@ fn escape_closes_the_list_and_a_non_word_character_ends_the_session() {
 }
 
 #[test]
+fn stepping_over_a_closing_bracket_closes_the_list() {
+    let mut app = start(props(""));
+    typed(&mut app, "(");
+    typed(&mut app, "pr");
+    see(&mut app, "process");
+    // The bracket is there already: the caret moves past it, no edit.
+    typed(&mut app, ")");
+    gone(&mut app, "process");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("(pr)\n"));
+    see(&mut app, "Accepted -");
+}
+
+#[test]
+fn stepping_over_a_closing_bracket_clears_the_inline_completion() {
+    let mut app = start(HarnessProps {
+        answer: false,
+        inline: Some("ln!".into()),
+        ..props("")
+    });
+    typed(&mut app, "(");
+    typed(&mut app, "print");
+    app.wait_for(r"text:/^Inline \d+ at 6$/").unwrap();
+    see(&mut app, "ln!");
+    typed(&mut app, ")");
+    gone(&mut app, "ln!");
+    see(&mut app, &value("(print)"));
+}
+
+#[test]
 fn a_trigger_character_asks_with_an_empty_query() {
     let mut app = start(props("a"));
     typed(&mut app, "");
