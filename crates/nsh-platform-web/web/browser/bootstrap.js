@@ -2271,7 +2271,10 @@
 					const refreshing = refetching;
 					refetching = false;
 					if (sourced && (key === void 0 || key === null || key === false)) {
-						state.set(invoke(802, [handle.id]));
+						reactive.batch(() => {
+							error.set(void 0);
+							state.set(invoke(802, [handle.id]));
+						});
 						letGo();
 						return;
 					}
