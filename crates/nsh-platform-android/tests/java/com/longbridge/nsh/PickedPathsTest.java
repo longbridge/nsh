@@ -65,59 +65,47 @@ public final class PickedPathsTest {
         if (open.size() != PickedPaths.MAX_DEPTH) throw new AssertionError("depth " + open.size());
     }
 
-    private static void copyEnforcesByteBudget() throws Exception {
-        File directory = Files.createTempDirectory("nsh-picked-paths-budget-").toFile();
-        File exact = new File(directory, "exact.bin");
-        File multiChunk = new File(directory, "multi-chunk.bin");
-        File overSmall = new File(directory, "over-small.bin");
-        File overMulti = new File(directory, "over-multi.bin");
-        File empty = new File(directory, "empty.bin");
-        File overZero = new File(directory, "over-zero.bin");
-        File negative = new File(directory, "negative.bin");
+    private static void copyIntoFolderRemovesEmptyFolderOnFailure() throws Exception {
+        File directory = Files.createTempDirectory("nsh-picked-paths-folder-").toFile();
+        File missingStreamDir = new File(directory, "missing-stream");
+        File missingStreamFile = new File(missingStreamDir, "file.bin");
+        File failedDir = new File(directory, "failed");
+        File failedFile = new File(failedDir, "file.bin");
+        File okDir = new File(directory, "ok");
+        File okFile = new File(okDir, "file.bin");
         try {
-            long written = PickedPaths.copy(counting(4096), exact, 4096);
-            if (written != 4096 || exact.length() != 4096) {
-                throw new AssertionError("exact boundary copy failed: " + written);
-            }
-            byte[] bytes = Files.readAllBytes(exact.toPath());
-            for (int i = 0; i < bytes.length; i++) {
-                if (bytes[i] != (byte) i) throw new AssertionError("exact boundary byte " + i + " differs");
-            }
-            long multiWritten = PickedPaths.copy(counting(100_000), multiChunk, 100_000);
-            if (multiWritten != 100_000 || multiChunk.length() != 100_000) {
-                throw new AssertionError("multi-chunk exact copy failed: " + multiWritten);
-            }
             try {
-                PickedPaths.copy(counting(4097), overSmall, 4096);
-                throw new AssertionError("over-limit small copy accepted");
+                PickedPaths.copyIntoFolder(null, missingStreamDir, missingStreamFile);
+                throw new AssertionError("missing stream accepted");
             } catch (IOException expected) {}
-            if (overSmall.exists()) throw new AssertionError("partial small copy left behind");
+            if (missingStreamDir.exists()) throw new AssertionError("folder created for missing stream");
+
             try {
-                PickedPaths.copy(counting(100_001), overMulti, 100_000);
-                throw new AssertionError("over-limit multi-chunk copy accepted");
+                PickedPaths.copyIntoFolder(new InputStream() {
+                    public int read() throws IOException { throw new IOException("provider disconnected"); }
+                }, failedDir, failedFile);
+                throw new AssertionError("failed stream accepted");
             } catch (IOException expected) {}
-            if (overMulti.exists()) throw new AssertionError("partial multi-chunk copy left behind");
-            if (PickedPaths.copy(counting(0), empty, 0) != 0 || empty.length() != 0) {
-                throw new AssertionError("zero-byte copy at zero budget failed");
+            if (failedFile.exists()) throw new AssertionError("partial copy left behind");
+            if (failedDir.exists()) throw new AssertionError("empty folder left behind after failed copy");
+
+            PickedPaths.copyIntoFolder(counting(4096), okDir, okFile);
+            if (okFile.length() != 4096) throw new AssertionError("folder copy length: " + okFile.length());
+
+            try {
+                PickedPaths.copyIntoFolder(counting(16), okDir, new File(okDir, "other.bin"));
+                throw new AssertionError("existing folder reused");
+            } catch (IOException expected) {}
+            if (!okDir.exists() || !okFile.exists() || okFile.length() != 4096) {
+                throw new AssertionError("pre-existing folder modified on collision");
             }
-            try {
-                PickedPaths.copy(counting(1), overZero, 0);
-                throw new AssertionError("non-empty copy at zero budget accepted");
-            } catch (IOException expected) {}
-            if (overZero.exists()) throw new AssertionError("partial copy at zero budget left behind");
-            try {
-                PickedPaths.copy(counting(0), negative, -1);
-                throw new AssertionError("negative budget accepted");
-            } catch (IOException expected) {}
-            if (negative.exists()) throw new AssertionError("file created for negative budget");
         } finally {
-            Files.deleteIfExists(exact.toPath());
-            Files.deleteIfExists(multiChunk.toPath());
-            Files.deleteIfExists(overSmall.toPath());
-            Files.deleteIfExists(overMulti.toPath());
-            Files.deleteIfExists(empty.toPath());
-            Files.deleteIfExists(overZero.toPath());
-            Files.deleteIfExists(negative.toPath());
+            Files.deleteIfExists(missingStreamFile.toPath());
+            Files.deleteIfExists(missingStreamDir.toPath());
+            Files.deleteIfExists(failedFile.toPath());
+            Files.deleteIfExists(failedDir.toPath());
+            Files.deleteIfExists(okFile.toPath());
+            Files.deleteIfExists(okDir.toPath());
             Files.delete(directory.toPath());
         }
     }
@@ -125,7 +113,7 @@ public final class PickedPathsTest {
     public static void main(String[] args) throws Exception {
         readsWhateverLengthIsTold();
         foldersEnd();
-        copyEnforcesByteBudget();
+        copyIntoFolderRemovesEmptyFolderOnFailure();
         File directory = Files.createTempDirectory("nsh-picked-paths-").toFile();
         File file = new File(directory, "large file.bin");
         long size = 513L * 1024 * 1024 + 17;

@@ -59,10 +59,6 @@ import java.util.List;
  */
 final class FileDrops implements View.OnDragListener {
     private static final String TAG = "nsh";
-    /** At most this many files are accepted in one drop ({@code nsh_core::picker::MAX_PICKED}). */
-    private static final int MAX_FILES = 100;
-    /** Cumulative byte budget across one drop ({@code nsh_core::picker::MAX_PICKED_FILE_BYTES}). */
-    private static final long MAX_BYTES = 512L * 1024 * 1024;
 
     private final Mounter mounter;
     private final View root;
@@ -284,10 +280,7 @@ final class FileDrops implements View.OnDragListener {
         if (mounter.wants(id, Native.FILE_DRAG_LEAVE)) mounter.event(id, Native.FILE_DRAG_LEAVE);
     }
 
-    /**
-     * App-owned copies of up to {@link #MAX_FILES} of {@code uris}' contents within {@link #MAX_BYTES} total bytes,
-     * as {@code file:} URLs; items that cannot be read or exceed the remaining budget are left out.
-     */
+    /** App-owned copies of {@code uris}' contents, as {@code file:} URLs; those that cannot be read are left out. */
     private static String[] copy(ContentResolver resolver, List<Uri> uris, File cache) {
         List<String> copied = new ArrayList<>();
         File directory = new File(cache, "nsh-dropped-" + java.util.UUID.randomUUID());
@@ -295,42 +288,21 @@ final class FileDrops implements View.OnDragListener {
             Log.w(TAG, "cannot create the dropped files' cache");
             return new String[0];
         }
-        int limit = Math.min(uris.size(), MAX_FILES);
-        if (uris.size() > MAX_FILES) {
-            Log.w(TAG, "dropped " + uris.size() + " files; keeping at most " + MAX_FILES);
-        }
-        long remaining = MAX_BYTES;
         boolean usedDirectory = false;
-        for (int i = 0; i < limit; i++) {
+        for (int i = 0; i < uris.size(); i++) {
             Uri uri = uris.get(i);
             if ("file".equals(uri.getScheme())) {
-                String path = uri.getPath();
-                if (path == null) continue;
-                File local = new File(path);
-                if (local.isFile()) {
-                    long length = local.length();
-                    if (length > remaining) {
-                        Log.w(TAG, "dropped file exceeds remaining byte budget: " + length + " > " + remaining);
-                        continue;
-                    }
-                    remaining -= length;
-                }
                 copied.add(uri.toString());
                 continue;
             }
             // Separate roots keep identical names from different providers.
             File parent = new File(directory, Integer.toString(i));
             File file = new File(parent, name(resolver, uri));
-            boolean parentCreated = false;
             try (InputStream in = resolver.openInputStream(uri)) {
-                if (!parent.mkdir()) throw new java.io.IOException("cannot create the dropped file's folder");
-                parentCreated = true;
-                long written = PickedPaths.copy(in, file, remaining);
-                remaining -= written;
+                PickedPaths.copyIntoFolder(in, parent, file);
                 copied.add(Uri.fromFile(file).toString());
                 usedDirectory = true;
             } catch (Exception e) {
-                if (parentCreated && !parent.delete()) parent.deleteOnExit();
                 Log.w(TAG, "cannot copy a dropped file", e);
             }
         }

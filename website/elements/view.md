@@ -241,8 +241,7 @@ Files, Safari or the app's own web views. The closest view
 that listens takes them, as on desktops. A drag's items carry no file URLs, only data in types that are read
 when they are dropped, so `onFileDragEnter` gives `uris: []` there, and `onFileDrop` gives the `file:` URLs of copies
 in the app's temporary directory (`pagePosition` too), in the drag's order. NSH leaves the copies there, where the
-system removes them in time: move or upload what the app keeps. Each drop accepts at most 100 files and 512 MiB in
-total; items past either limit are skipped. An item that offers only text or a link
+system removes them in time: move or upload what the app keeps. An item that offers only text or a link
 is no file, and is not offered. A text input inside the view keeps what it accepts: UIKit's text drop takes text and
 links, so an image that also carries its link (from a web page) goes into the input as its link.
 
@@ -252,8 +251,7 @@ same hit testing as touches. As on iOS, Android opens a drag's data only at the 
 `uris: []`, and `onFileDrop` gives the `file:` URLs of copies in the app's cache directory, named as the providing app
 names them (with the extension of their type when the name has none), in the drag's order, with `pagePosition`;
 then the view hears `onFileDragLeave`. NSH leaves the copies there, where the system removes them in time: move or
-upload what the app keeps. Each drop accepts at most 100 files and 512 MiB in total; items past either limit are
-skipped. A drag that offers only text or links is no file drag and stays with text inputs; a drag
+upload what the app keeps. A drag that offers only text or links is no file drag and stays with text inputs; a drag
 of files over a text input inside the view goes to the view.
 
 Views with `onFileDrop` also receive web links dragged from a browser in `links` on both `onFileDragEnter` and

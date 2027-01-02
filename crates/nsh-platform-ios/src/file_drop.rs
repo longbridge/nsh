@@ -20,14 +20,12 @@
 
 use std::{
     ffi::CStr,
-    fs::File,
-    io::{self, Read, Write},
-    path::Path,
+    io,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use block2::RcBlock;
-use nsh_core::picker::{MAX_PICKED, MAX_PICKED_FILE_BYTES};
 use objc2::{
     msg_send,
     rc::{Allocated, Retained},
@@ -39,10 +37,6 @@ use objc2_foundation::{NSArray, NSData, NSError, NSString, NSURL};
 const COPY: isize = 2;
 /// `UIDropOperationForbidden`.
 const FORBIDDEN: isize = 1;
-/// At most this many files are copied in one drop.
-const MAX_DROPPED_FILES: usize = MAX_PICKED as usize;
-/// Cumulative byte budget across all files copied in one drop.
-const MAX_DROPPED_BYTES: u64 = MAX_PICKED_FILE_BYTES;
 
 fn class(name: &CStr) -> Option<&'static AnyClass> {
     AnyClass::get(name)
@@ -277,90 +271,33 @@ fn file_name(suggested: &str, written: &std::path::Path) -> String {
     }
 }
 
-/// Streams `src` into `dst` in 64 KiB chunks while reserving each chunk from
-/// `remaining` before writing it, recording the bytes reserved in `reserved`.
-fn stream_within_budget(
-    src: &mut File,
-    dst: &mut File,
-    remaining: &Mutex<u64>,
-    reserved: &mut u64,
-) -> io::Result<()> {
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = match src.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        let chunk = n as u64;
-        {
-            let mut budget = remaining.lock().unwrap_or_else(|e| e.into_inner());
-            if chunk > *budget {
-                return Err(io::Error::other(format!(
-                    "dropped files exceed {MAX_DROPPED_BYTES}-byte limit"
-                )));
-            }
-            *budget -= chunk;
-            *reserved += chunk;
-        }
-        dst.write_all(&buf[..n])?;
-    }
-    dst.flush()
-}
-
-/// Copies `from` to a new file `to` while enforcing the shared `remaining`
-/// byte budget across concurrent item copies. Removes any partial copy and
-/// returns its reserved bytes to `remaining` if the budget is exceeded or an
-/// I/O error occurs.
-fn copy_within_budget(from: &Path, to: &Path, remaining: &Mutex<u64>) -> io::Result<()> {
-    let mut src = File::open(from)?;
-    if let Ok(meta) = src.metadata() {
-        let budget = *remaining.lock().unwrap_or_else(|e| e.into_inner());
-        if meta.len() > budget {
-            return Err(io::Error::other(format!(
-                "dropped file ({} bytes) exceeds remaining budget ({budget} bytes)",
-                meta.len()
-            )));
-        }
-    }
-    let mut dst = File::create_new(to)?;
-    let mut reserved = 0u64;
-    let result = stream_within_budget(&mut src, &mut dst, remaining, &mut reserved);
-    drop(dst);
-    if let Err(err) = result {
-        let _ = std::fs::remove_file(to);
-        if reserved > 0 {
-            let mut budget = remaining.lock().unwrap_or_else(|e| e.into_inner());
-            *budget = budget.saturating_add(reserved);
-        }
+/// Copies `written` into a new per-item folder `item_dir`, removing any
+/// partial destination file and the empty `item_dir` if copying fails.
+fn copy_item(written: &Path, item_dir: &Path, suggested: &str) -> io::Result<PathBuf> {
+    let to = item_dir.join(file_name(suggested, written));
+    std::fs::create_dir_all(item_dir)?;
+    if let Err(err) = std::fs::copy(written, &to) {
+        let _ = std::fs::remove_file(&to);
+        let _ = std::fs::remove_dir(item_dir);
         return Err(err);
     }
-    Ok(())
+    Ok(to)
 }
 
-/// Reads up to `MAX_DROPPED_FILES` files `session` offers into the app's
-/// temporary directory within a cumulative `MAX_DROPPED_BYTES` budget, then
+/// Reads the files `session` offers into the app's temporary directory, then
 /// calls `done` with their `file:` URLs in the drag's order (on a queue of
 /// the providers'; empty when none could be read).
 pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 'static) {
-    let mut files: Vec<_> = providers(session)
+    let files: Vec<_> = providers(session)
         .into_iter()
         .filter_map(|p| file_type(&p).map(|t| (p, t)))
         .collect();
-    if files.len() > MAX_DROPPED_FILES {
-        log::warn!(
-            "dropped {} files; keeping at most {MAX_DROPPED_FILES}",
-            files.len()
-        );
-        files.truncate(MAX_DROPPED_FILES);
-    }
     let Some(dir) = (!files.is_empty()).then(drop_directory).flatten() else {
         done(Vec::new());
         return;
     };
     struct Reading<F> {
-        dir: std::path::PathBuf,
+        dir: PathBuf,
         uris: Vec<Option<String>>,
         left: usize,
         done: Option<F>,
@@ -371,14 +308,12 @@ pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 
         left: files.len(),
         done: Some(done),
     }));
-    let remaining = Arc::new(Mutex::new(MAX_DROPPED_BYTES));
     for (index, (provider, kind)) in files.into_iter().enumerate() {
         // SAFETY: NSItemProvider's `suggestedName` (iOS 11).
         let suggested: Option<Retained<NSString>> = unsafe { msg_send![&provider, suggestedName] };
         let suggested = suggested.map(|n| n.to_string()).unwrap_or_default();
         let item_dir = dir.join(index.to_string());
         let reading = reading.clone();
-        let remaining = remaining.clone();
         let handler = RcBlock::new(move |url: *mut NSURL, _error: *mut NSError| {
             // SAFETY: the URL of the file the provider wrote, valid until
             // this returns (null on failure).
@@ -387,20 +322,23 @@ pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 
             let uri = url
                 .and_then(|url| url.path())
                 .and_then(|path| {
-                    let written = std::path::PathBuf::from(path.to_string());
-                    let to = item_dir.join(file_name(&suggested, &written));
-                    std::fs::create_dir_all(&item_dir).ok()?;
-                    if let Err(err) = copy_within_budget(&written, &to, &remaining) {
-                        log::warn!("cannot copy a dropped file: {err}");
-                        logged = true;
-                        let _ = std::fs::remove_dir(&item_dir);
-                        return None;
+                    let written = PathBuf::from(path.to_string());
+                    match copy_item(&written, &item_dir, &suggested) {
+                        Ok(to) => Some(to),
+                        Err(err) => {
+                            log::warn!("cannot copy a dropped file: {err}");
+                            logged = true;
+                            None
+                        }
                     }
-                    Some(to)
                 })
                 .and_then(|to| {
                     let path = NSString::from_str(&to.to_string_lossy());
-                    NSURL::fileURLWithPath(&path).absoluteString()
+                    NSURL::fileURLWithPath(&path).absoluteString().or_else(|| {
+                        let _ = std::fs::remove_file(&to);
+                        let _ = std::fs::remove_dir(&item_dir);
+                        None
+                    })
                 })
                 .map(|uri| uri.to_string());
             if uri.is_none() && !logged {
@@ -416,7 +354,7 @@ pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 
                 let dir = std::mem::take(&mut state.dir);
                 drop(state);
                 if uris.is_empty() {
-                    let _ = std::fs::remove_dir_all(&dir);
+                    let _ = std::fs::remove_dir(&dir);
                 }
                 done(uris);
             }
@@ -517,15 +455,12 @@ impl TextReading {
 #[cfg(test)]
 mod tests {
     use std::{
-        fs::{self, File},
+        fs,
         path::{Path, PathBuf},
-        sync::{
-            Mutex,
-            atomic::{AtomicU64, Ordering},
-        },
+        sync::atomic::{AtomicU64, Ordering},
     };
 
-    use super::{copy_within_budget, file_name, stream_within_budget};
+    use super::{copy_item, file_name};
 
     struct TempDir(PathBuf);
 
@@ -563,85 +498,20 @@ mod tests {
     }
 
     #[test]
-    fn copy_within_budget_accepts_exact_boundary() {
-        let dir = TempDir::new("exact");
-        let payload: Vec<u8> = (0..100_000).map(|i| (i & 0xff) as u8).collect();
-        let src = dir.path().join("src.bin");
-        let dst = dir.path().join("dst.bin");
-        fs::write(&src, &payload).unwrap();
+    fn failed_copies_leave_no_empty_item_directory() {
+        let dir = TempDir::new("cleanup");
+        let src = dir.path().join("photo.jpeg");
+        let payload = b"jpeg-bytes";
+        fs::write(&src, payload).unwrap();
 
-        let remaining = Mutex::new(payload.len() as u64);
-        copy_within_budget(&src, &dst, &remaining).unwrap();
-        assert_eq!(*remaining.lock().unwrap(), 0);
-        assert_eq!(fs::read(&dst).unwrap(), payload);
+        let ok_dir = dir.path().join("0");
+        let copied = copy_item(&src, &ok_dir, "Beach").unwrap();
+        assert_eq!(copied, ok_dir.join("Beach.jpeg"));
+        assert_eq!(fs::read(&copied).unwrap(), payload);
 
-        let empty_src = dir.path().join("empty-src.bin");
-        let empty_dst = dir.path().join("empty-dst.bin");
-        fs::write(&empty_src, []).unwrap();
-        copy_within_budget(&empty_src, &empty_dst, &remaining).unwrap();
-        assert!(fs::read(&empty_dst).unwrap().is_empty());
-    }
-
-    #[test]
-    fn copy_within_budget_rejects_overflow_and_removes_partial_file() {
-        let dir = TempDir::new("overflow");
-        let src = dir.path().join("big.bin");
-        let dst = dir.path().join("big-copy.bin");
-        fs::write(&src, vec![0xab; 4097]).unwrap();
-
-        let remaining = Mutex::new(4096);
-        assert!(copy_within_budget(&src, &dst, &remaining).is_err());
-        assert!(!dst.exists());
-        assert_eq!(*remaining.lock().unwrap(), 4096);
-    }
-
-    #[test]
-    fn copy_within_budget_enforces_cumulative_budget_across_files() {
-        let dir = TempDir::new("cumulative");
-        let first = dir.path().join("first.bin");
-        let oversized = dir.path().join("oversized.bin");
-        let second = dir.path().join("second.bin");
-        let third = dir.path().join("third.bin");
-        fs::write(&first, vec![1u8; 60]).unwrap();
-        fs::write(&oversized, vec![2u8; 50]).unwrap();
-        fs::write(&second, vec![3u8; 40]).unwrap();
-        fs::write(&third, vec![4u8; 1]).unwrap();
-
-        let remaining = Mutex::new(100);
-        let first_dst = dir.path().join("first-copy.bin");
-        let oversized_dst = dir.path().join("oversized-copy.bin");
-        let second_dst = dir.path().join("second-copy.bin");
-        let third_dst = dir.path().join("third-copy.bin");
-
-        copy_within_budget(&first, &first_dst, &remaining).unwrap();
-        assert_eq!(*remaining.lock().unwrap(), 40);
-
-        assert!(copy_within_budget(&oversized, &oversized_dst, &remaining).is_err());
-        assert!(!oversized_dst.exists());
-        assert_eq!(*remaining.lock().unwrap(), 40);
-
-        copy_within_budget(&second, &second_dst, &remaining).unwrap();
-        assert_eq!(*remaining.lock().unwrap(), 0);
-
-        assert!(copy_within_budget(&third, &third_dst, &remaining).is_err());
-        assert!(!third_dst.exists());
-    }
-
-    #[test]
-    fn stream_within_budget_stops_mid_stream_and_accounts_reserved_bytes() {
-        let dir = TempDir::new("midstream");
-        let src_path = dir.path().join("stream-src.bin");
-        let dst_path = dir.path().join("stream-dst.bin");
-        fs::write(&src_path, vec![0x5a; 100_000]).unwrap();
-
-        let mut src = File::open(&src_path).unwrap();
-        let mut dst = File::create_new(&dst_path).unwrap();
-        let budget = 70 * 1024;
-        let remaining = Mutex::new(budget);
-        let mut reserved = 0;
-
-        assert!(stream_within_budget(&mut src, &mut dst, &remaining, &mut reserved).is_err());
-        assert!(reserved <= budget);
-        assert_eq!(reserved + *remaining.lock().unwrap(), budget);
+        let missing_src = dir.path().join("missing.jpeg");
+        let failed_dir = dir.path().join("1");
+        assert!(copy_item(&missing_src, &failed_dir, "Missing").is_err());
+        assert!(!failed_dir.exists());
     }
 }

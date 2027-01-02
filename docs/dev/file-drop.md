@@ -14,10 +14,8 @@ iOS (`UIDropInteraction`) and Android (`View.DRAG_FLAG_GLOBAL` drags from
 another app in split screen or a freeform window) deliver the same events. Their
 drags carry no local paths until the drop, so `on_file_drag_enter` reports no
 URLs there, and the drop copies each item into the app's temporary directory
-and reports those copies' `file:` URLs (capped at 100 items and 512 MiB total
-bytes per drop, matching `nsh_core::picker::{MAX_PICKED, MAX_PICKED_FILE_BYTES}`;
-items exceeding the remaining budget are skipped without leaving partial copies).
-Neither platform delivers web links yet (`links` is empty).
+and reports those copies' `file:` URLs. Neither platform delivers web links yet
+(`links` is empty).
 
 Both also deliver a drag of text (`EventKind::TextDrop`, Rust components only:
 `RichEditor` inserts it where it was let go). A text input keeps the text drags
