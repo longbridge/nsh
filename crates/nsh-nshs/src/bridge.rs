@@ -128,9 +128,13 @@ fn value(raw: JsRaw) -> AnyValue {
 
 impl Bridge {
     pub(crate) fn new(shared: &Rc<RefCell<Shared>>, system: System, posts: Posts) -> Rc<Self> {
+        let locals = Locals::default();
+        if let Some(files) = system.media_files.clone() {
+            nsh_core::runtime::bind_media_files(&locals, files);
+        }
         Rc::new(Self {
             shared: Rc::downgrade(shared),
-            system: RefCell::new(system.with_locals(Locals::default())),
+            system: RefCell::new(system.with_locals(locals)),
             posts,
             ..Self::default()
         })

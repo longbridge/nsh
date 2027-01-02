@@ -3644,6 +3644,9 @@ impl<M: TextEngine> Core<M> {
             }
             at = inst.above;
         }
+        if !listeners.is_empty() {
+            self.grant_user_media_files(kind, payload);
+        }
         let mut handled = false;
         for (owner, listener) in listeners {
             handled |= self.run_listener(owner, &listener, payload);
@@ -9770,6 +9773,27 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Mirrors dropped or pasted local `file:` URIs into `self.media_files`
+    /// when a mounted Rust `FileDrop` or `Paste` listener receives them
+    /// (never on `FileDragEnter`).
+    fn grant_user_media_files(&self, kind: EventKind, payload: &EventPayload) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (kind, payload);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let uris = match (kind, payload) {
+                (EventKind::Paste, EventPayload::Paste(paste)) => &paste.uris,
+                (
+                    EventKind::FileDrop,
+                    EventPayload::FileDrop(uris) | EventPayload::FileDropAt { uris, .. },
+                ) => uris,
+                (EventKind::FileDrop, EventPayload::FileContents(contents)) => &contents.uris,
+                _ => return,
+            };
+            self.media_files.grant_user_files(uris);
+        }
+    }
+
     /// Runs `host`'s component's handlers of `kind` on its node `id`, in
     /// the order the element was given them; false when it has none.
     fn handle(
@@ -9783,6 +9807,9 @@ impl<M: TextEngine> Core<M> {
         let mut handled = false;
         let mut from = 0;
         while let Some((at, listener)) = self.next_handler(host, id, kind, from) {
+            if !handled {
+                self.grant_user_media_files(kind, payload);
+            }
             from = at + 1;
             // A listener may release the component: the rest go with it.
             if !self.run_listener(host, &listener, payload) {

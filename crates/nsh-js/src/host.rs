@@ -1146,6 +1146,13 @@ impl Host {
         *self.shared.system_media_session.borrow_mut() = media_session;
     }
 
+    /// Shares the core's local media roots with the VM so run-scoped user
+    /// file and folder grants cover local media sources as well as `fs/promises`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_media_files(&self, files: std::sync::Arc<nsh_core::access::MediaFiles>) {
+        nsh_core::runtime::bind_media_files(&self.shared.system_locals, files);
+    }
+
     /// Installs the host WebSocket transport.
     pub fn set_websocket_transport(
         &self,

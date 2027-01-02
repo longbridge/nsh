@@ -205,8 +205,9 @@ loads is what was checked: `Access::http_url` (the engine's requests) and `Acces
 core writes the result back over it) return the checked URL's serialization. For media, `//` and relative paths take
 the bundle's base URL (the page's on the web) and are refused without one; `asset:` paths stay inside the app's files
 (`access::is_inside_assets`, shared with `fetch`); a local file (`file:`, or with no base an absolute path) is read
-under `capabilities.fs.read` (`MediaFiles`: held to the roots by its text, then resolved on every check, since the
-platforms' loaders open what they get); a source that platforms read differently is granted only by `*` (#979). The
+under `capabilities.fs.read` or a run-scoped user file, folder or save grant (`MediaFiles`: held to the roots or user
+grants by its text, narrowed by any host grant, then resolved on every check, since the platforms' loaders open what
+they get, and cleared when the VM exits or reloads); a source that platforms read differently is granted only by `*` (#979). The
 spellings of a key are merged and may appear together (gpui-shell's
 `scheme` and `path_prefixes` read as they are); rules serialize in one form (`schemes`, `pathPrefixes`). What cannot
 match is a parse error rather than a silent grant of nothing: a scheme outside the four, port 0, a path without a
@@ -253,9 +254,10 @@ The system's file dialogs and file manager for local paths (`nsh_core::file_dial
 filesystem anyway, and no capability gates them. The dialogs give only what the user chose; the core refuses relative
 paths before the platform sees them. Their JS face, `nsh/desktop`'s `openPath`, `revealPath`, `moveToTrash` and
 `FileDialog` (`runtime/desktop_files.rs`), checks a capability in its module call, as `openUrl` does: `fs.read`
-for opening and revealing, `fs.write` for the trash (it removes), `picker` for `FileDialog` (whose confirmed open paths
-grant run-scoped read access and whose confirmed save path grants run-scoped write and read access to that exact file,
-still bounded by any host grant).
+for opening and revealing, `fs.write` for the trash (it removes), `picker` for `FileDialog` (whose confirmed open paths grant run-scoped read access for `fs/promises` and local media
+sources, and whose confirmed save path grants run-scoped write and read access — including local media sources — to
+that exact file, still bounded by any host grant; dropped and pasted `file:` URIs grant run-scoped read access to
+those exact files the same way).
 
 `nsh`'s native SDK transport (`embedding.md` "The host channel") checks `capabilities.host` for calls and
 posts before invoking embedding code, using the same name rules and grants as the platform transport. Its bounds are checked in Rust (`nsh_core::host_channel`, `nsh-js` `host_channel.rs`): event names of 1 to 256 bytes,

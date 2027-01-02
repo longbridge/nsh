@@ -4600,7 +4600,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 Arc::new(move |uri: &str| assets.read(uri)) as nsh_core::image::loader::ReadAsset
             }),
             access: access.clone(),
-            media_files,
+            media_files: media_files.clone(),
             // The same cache as the platform's ([`Engine::image_cache`]).
             disk: resources.image_cache,
             // `None`: the platform's, if it set one
@@ -4943,6 +4943,8 @@ impl<M: TextEngine + 'static> Driver<M> {
                         extension_assets_changed,
                         app_url: app_url.clone(),
                         media_session: media_session.clone(),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        media_files,
                         data_dir: data_dir(&config),
                         // Nowhere on the web, where no file runs.
                         #[cfg(not(target_arch = "wasm32"))]

@@ -47,7 +47,8 @@ mod webview;
 #[doc(hidden)]
 pub use extensions::requests as extension_requests;
 pub use extensions::{ExtensionInfo, ExtensionState};
-pub use fs::grant_user_files;
+#[doc(hidden)]
+pub use fs::{bind_media_files, grant_user_files};
 pub use runtime_info::{JsEngine, RuntimeInfo, runtime_info};
 pub use updater::{
     AndroidInstallOutcome, AndroidUpdater, PackageVersion, UpdatePrompt, UpdatePromptOptions,
