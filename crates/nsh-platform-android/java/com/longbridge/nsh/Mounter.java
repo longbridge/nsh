@@ -2,6 +2,7 @@ package com.longbridge.nsh;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.animation.PropertyValuesHolder;
 import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.content.Context;
@@ -734,10 +735,52 @@ final class Mounter {
         }
     }
 
+    /** Counts the batches ({@link Box.Frame#led}). */
+    int batch;
+    /** The scroll views that went less far than this batch asked, or farther ({@link ScrollBox#shortY}). */
+    final java.util.ArrayList<ScrollBox> missed = new java.util.ArrayList<>();
+    /** The rows led in this batch that are yet to be placed ({@link #placeLed}). */
+    private final java.util.ArrayList<View> led = new java.util.ArrayList<>();
+
+    /**
+     * A list's row about to slide to its place, which the core put where it showed, moved by what it scrolled the
+     * list ({@code list_motion.rs}): where the list, still at its old height, could not scroll that far yet, the row
+     * starts short by as much. The list pays the rest as it shrinks ({@code payOwed}), and the row goes with it.
+     * Returns whether it is such a row.
+     */
+    private boolean startShort(View v, Box.Frame f) {
+        for (int i = 0; i < missed.size(); i++) {
+            ScrollBox list = missed.get(i);
+            if (list.content != v.getParent()) continue;
+            int dx = list.shortX(), dy = list.shortY();
+            f.left -= dx;
+            f.right -= dx;
+            f.top -= dy;
+            f.bottom -= dy;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Places the led rows that did not slide. One that does is placed once, where it starts: it waits for that through
+     * the frames and the scroll that come between, and for nothing else, which could see where it is.
+     */
+    private void placeLed() {
+        for (int i = 0; i < led.size(); i++) {
+            View v = led.get(i);
+            if (Box.frame(v).led == batch) Box.place(v);
+        }
+        led.clear();
+    }
+
     void apply(byte[] bytes, Object[] objects, long seq) {
+        batch++;
+        missed.clear();  // Some may have paid what they owed since the last one.
         ByteBuffer b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         while (b.hasRemaining()) {
             int op = b.getInt();
+            if (op != FRAME && op != SCROLL_BY && op != LAYOUT_ANIMATION && !led.isEmpty()) placeLed();
             switch (op) {
                 case CREATE: create(b.getInt(), b.getInt()); break;
                 case INSERT: insert(b.getInt(), b.getInt(), b.getInt()); break;
@@ -1163,6 +1206,7 @@ final class Mounter {
                     throw new IllegalStateException("nsh: unknown mount opcode " + op);
             }
         }
+        if (!led.isEmpty()) placeLed();
         if (!replaced.isEmpty()) dropReplaced();
         if (!dirtySticky.isEmpty()) {
             for (int i = 0; i < dirtySticky.size(); i++) {
@@ -2020,6 +2064,12 @@ final class Mounter {
         replaced.clear();
     }
 
+    /**
+     * From 0 to 1, for every animation of a frame: each reads its place from its {@link AnimatorTween} and never the
+     * animated value, which this holder keeps, so they can share one.
+     */
+    private static final PropertyValuesHolder PROGRESS = PropertyValuesHolder.ofFloat("", 0, 1);
+
     private void frame(int id, float x, float y, float w, float h) {
         // What `FrameContent` said holds for this frame alone.
         boolean follows = frameContentId == id;
@@ -2037,7 +2087,7 @@ final class Mounter {
             Box.place(root);
             return;
         }
-        if (headerItems.contains(id)) {
+        if (!headerItems.isEmpty() && headerItems.contains(id)) {
             // A header item: the toolbar (or the row of a leading item and its title) places it at its size.
             headerSizes.put(id, new int[] {px(w), px(h)});
             if (v.getParent() instanceof android.widget.Toolbar || v.getParent() instanceof StackBox.ScreenBox.HeaderRow) {
@@ -2054,7 +2104,7 @@ final class Mounter {
         // A view never placed has no frame to move from; one placed zero
         // high (a collapsed reveal) or zero wide grows from it, as on iOS.
         // A view of this batch appears in its place, unless the core put it where its move starts.
-        boolean fresh = created.contains(id);
+        boolean fresh = !created.isEmpty() && created.contains(id);
         if (fresh && t == null) placed.add(id);
         boolean moves = t != null && (!fresh || placed.contains(id)) && (f.right > f.left || f.bottom > f.top);
         int[] to = {px(x), px(y), px(x + w), px(y + h)};
@@ -2071,9 +2121,21 @@ final class Mounter {
             }
         }
         Animator running = layoutAnimators.get(id);
+        if (moves && f.led == batch) {
+            f.led = 0;
+            // All of its way is the list's to scroll: it stands in its place already, but for a pixel of rounding.
+            if (!missed.isEmpty() && startShort(v, f) && running == null && taken == null
+                    && Math.abs(f.left - to[0]) <= 1 && Math.abs(f.top - to[1]) <= 1
+                    && Math.abs(f.right - to[2]) <= 1 && Math.abs(f.bottom - to[3]) <= 1) {
+                moves = false;
+            } else if (t.delay > 0) {
+                Box.place(v);  // The animation places it as it starts, after the delay.
+            }
+        }
         if (running != null && !moves) running.cancel();
         if (moves) {
-            ValueAnimator a = ValueAnimator.ofFloat(0, 1);
+            ValueAnimator a = new ValueAnimator();
+            a.setValues(PROGRESS);
             a.setDuration(t.duration);
             a.setStartDelay(t.delay);
             AnimatorTween tween = tween(t, new float[] {f.left, f.top, f.right, f.bottom}, new float[] {to[0], to[1], to[2], to[3]});
@@ -2115,7 +2177,13 @@ final class Mounter {
             f.top = to[1];
             f.right = to[2];
             f.bottom = to[3];
-            Box.place(v);
+            if (layoutAnimation != null && t == null && v.getParent() instanceof ScrollBox.Content) {
+                f.led = batch;
+                led.add(v);
+            } else {
+                f.led = 0;
+                Box.place(v);
+            }
         }
         if (!stacks.isEmpty() && wasEmpty != (to[2] <= to[0] || to[3] <= to[1])) bottomBarDirty = true;
         if (v instanceof ImageBox) {
