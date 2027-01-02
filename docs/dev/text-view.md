@@ -446,10 +446,10 @@ role `checkbox` with their checked state, a disclosure's summary role `button` w
 The typesetter (`text_view/math.rs`: RaTeX and the glyph outlines) and the KaTeX fonts are about 0.5 MB of Brotli that
 pages without formulas should not pay for. `nsh package` keeps the code in a side module with the gate
 `nsh_feature_math` (`onDemand`, so neither `prefetchSides` nor `preloadSides` touches it) and publishes the fonts as
-`nsh-math.bin`. The first formula a `TextView` makes calls `runtime_data::load("math")`: `loadData` loads the side
-module, runs its gate, then hands over the fonts. Until then the formula shows as its TeX; the rows that have one are
-made again afterwards (`text_view/formula.rs`). A page without a `sides` table (the dev host) runs the gate from the
-module, which has everything.
+`nsh-math.bin`. The first formula a `TextView` makes calls `runtime_data::load("math")`: `loadData` downloads the side
+module and the fonts at the same time, runs the gate, then hands over the fonts. Until then the formula shows as its
+TeX; the rows that have one are made again afterwards (`text_view/formula.rs`). A page without a `sides` table (the dev
+host) runs the gate from the module, which has everything.
 
 ## Performance
 

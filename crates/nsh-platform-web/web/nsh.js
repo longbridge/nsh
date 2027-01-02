@@ -4098,8 +4098,9 @@ class Player {
    * Fetches the runtime's data `name` (`nsh-<name>.bin`, or the URL
    * `data[name]` names) and hands it to the engine; a file that is missing
    * or does not load is handed over as none (the code it would highlight
-   * stays plain). The code of the gate `nsh_feature_<name>`, if any, comes
-   * first: a side module, or an export of a module published whole.
+   * stays plain). The code of the gate `nsh_feature_<name>`, if any, is there
+   * before it, downloaded at the same time: a side module, or an export of a
+   * module published whole.
    */
   async loadData(name) {
     // A part of nsh/base or of the app's own UI sets (`ui_set:<set>__<part>`)
@@ -4138,11 +4139,14 @@ class Player {
     }
     const url = this.data?.[name] ?? new URL(`nsh-${name}.bin`, import.meta.url);
     let bytes = null;
+    const file = fetch(url);
+    // Nobody awaits it once the gate failed.
+    file.catch(() => {});
     try {
       const gate = `nsh_feature_${name}`;
       if (this.options.sides?.[gate]) await this.loadSide(gate, this.options.sides);
       else this.wasm[gate]?.();
-      const response = await fetch(url);
+      const response = await file;
       if (!response.ok) throw new Error(`${response.status} ${response.statusText}`.trim());
       bytes = new Uint8Array(await response.arrayBuffer());
     } catch (err) {

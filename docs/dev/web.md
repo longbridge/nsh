@@ -375,8 +375,9 @@ Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the sam
 pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime
 links `imagesize`.
 
-The code highlighter (syntect, `nsh_feature_syntaxes`) is always a side module, which the page loads with the syntaxes
-the first time code shows in a language (`loadData("syntaxes")`), as it loads `nsh_feature_math` for the first formula.
+The code highlighter (syntect, `nsh_feature_syntaxes`) is always a side module, which the page downloads beside the
+syntaxes the first time code shows in a language (`loadData("syntaxes")`), as it does `nsh_feature_math` beside the
+fonts for the first formula.
 It is published for an app that links `TextView`, `Editor`, `DiffView` or `RichEditor`, or a UI set of its own, whose
 Rust code may make them (`GatePlan::lazy`).
 
