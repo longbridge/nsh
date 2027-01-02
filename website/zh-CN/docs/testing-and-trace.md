@@ -441,7 +441,7 @@ Tab 和键盘焦点仍按布局判断：即使把抽屉平移到窗口外，Tab 
 
 | 步骤 | 说明 |
 |---|---|
-| `await app.press(selector, options?)` | 按下该视图，或者它外层最近的可按压视图（文字外面的按钮）：手指按下后触发 `onPressDown`，抬起后再触发 `onPressUp` 和 `onPress`，与各平台报告一次点按的顺序一致：外层监听触摸的视图都能收到这根手指（例如 Overlay 的 `onPressOutside`），响应者的 `onResponderRelease` 在 `onPress` 之前。在 Windows 上，指针下最近的可聚焦视图会在 `onPressDown` 前获得焦点。按下 `focusable={false}` 视图或其内容时，焦点留在原处。文本中的片段按在它的文字上（`await app.press("Privacy policy")`），headless 以及 iOS、Android 和桌面平台都支持。500 ms 内再次按下同一视图算作第二次点击（`clicks: 2`，即双击），与各平台的计数方式一致。在 iOS 上，`ios.headerLeftItems` 或 `ios.headerRightItems` 的标题栏按钮（由 UIKit 绘制）也能按 `id:<key>` 或它的标签按下：触发按下，或打开它的菜单。视图被禁用时 reject。`options.button` 改为用鼠标的 `"middle"`、`"back"` 或 `"forward"` 按键按下（默认为 `"primary"`）：该视图及外层监听的视图收到对应 `button` 的 `onMouseDown` 和 `onMouseUp`，在 `"back"` 未触发返回导航时随后还会收到 `onAuxClick`，不会触发 `onPress`；目前在桌面和 Web 的 headless 以及 `--target windows` 下可用，其他 `--target` 宿主以 `ERR_NSH_TEST_UNSUPPORTED` reject；手机没有鼠标。 |
+| `await app.press(selector, options?)` | 按下该视图，或者它外层最近的可按压视图（文字外面的按钮）：手指按下后触发 `onPressDown`，抬起后再触发 `onPressUp` 和 `onPress`，与各平台报告一次点按的顺序一致：外层监听触摸的视图都能收到这根手指（例如 Overlay 的 `onPressOutside`），响应者的 `onResponderRelease` 在 `onPress` 之前。在 Windows 和 Linux 上，指针下最近的可聚焦视图会在 `onPressDown` 前获得焦点。按下 `focusable={false}` 视图或其内容时，焦点留在原处。文本中的片段按在它的文字上（`await app.press("Privacy policy")`），headless 以及 iOS、Android 和桌面平台都支持。500 ms 内再次按下同一视图算作第二次点击（`clicks: 2`，即双击），与各平台的计数方式一致。在 iOS 上，`ios.headerLeftItems` 或 `ios.headerRightItems` 的标题栏按钮（由 UIKit 绘制）也能按 `id:<key>` 或它的标签按下：触发按下，或打开它的菜单。视图被禁用时 reject。`options.button` 改为用鼠标的 `"middle"`、`"back"` 或 `"forward"` 按键按下（默认为 `"primary"`）：该视图及外层监听的视图收到对应 `button` 的 `onMouseDown` 和 `onMouseUp`，在 `"back"` 未触发返回导航时随后还会收到 `onAuxClick`，不会触发 `onPress`；目前在桌面和 Web 的 headless 以及 `--target windows` 下可用，其他 `--target` 宿主以 `ERR_NSH_TEST_UNSUPPORTED` reject；手机没有鼠标。 |
 | `await app.longPress(selector)` | 按住它（或它外层最近的可按压或监听触摸的视图），持续它的 `delayLongPress`（500 ms）：依次触发 `onPressDown`、`onLongPress`，手指抬起后触发 `onPressUp`，之后不再触发 `onPress`。触摸处理函数能收到这根手指（`ContextMenu`、`Tooltip` 会打开），按 `timestamp` 算，抬起正好在按下这段时间之后。 |
 | `await app.clear(selector)` | 清空输入框，相当于全选后删除。 |
 | `await app.type(selector, text)` | 在输入框（或该视图内的第一个输入框；`text:` 也匹配输入框的内容或占位文字）已有内容的末尾逐键输入：输入框先获得焦点，然后每个字符触发一次 `onKeyPress` 和一次 `onChange`，不超过 `maxLength`。单行输入框中的 `\n` 相当于回车键。 |
@@ -475,7 +475,7 @@ Tab 和键盘焦点仍按布局判断：即使把抽屉平移到窗口外，Tab 
 | `app.nativeProps(selector)` | 返回匹配视图承载的已注册原生组件（`native()`、`nativeComponent`）：`name` 和应用最后设置的 `props`（JSON）。没有匹配时返回 `null`；视图不承载原生组件或选择器匹配不唯一时报错。仅无界面运行支持。 |
 | `await app.nativeEvent(selector, name, data?)` | 让匹配的原生组件像它的平台视图一样发出事件 `name`，携带 `data`（任意 JSON 值）：应用的 `onNativeEvent` 或组件的 `on<Name>` 处理函数会收到。应用安静后 resolve。组件没有声明的事件名找不到处理函数，会被忽略，与真实平台一致（拼错的事件名不会让该步骤失败）。没有匹配的视图、选择器匹配不唯一、视图不承载原生组件，或没有任何监听接收它的事件（没有 `onNativeEvent`；声明了 `events` 的 `nativeComponent` 有监听）时报错。仅无界面运行支持。 |
 | `app.nativeCommands(selector)` | 返回匹配的原生组件自挂载以来收到的命令（`ref.command`），按顺序排列：每条命令含 `name` 和 `args`（任意 JSON 值）。读取不会清除记录，视图移除时记录一并丢弃。没有匹配时返回 `null`，一条都没收到时返回 `[]`；视图不承载原生组件或选择器匹配不唯一时报错。仅无界面运行支持，加 `--target` 时报 `ERR_NSH_TEST_UNSUPPORTED`。 |
-| `app.accessibility(selector?)` | 返回无障碍树：屏幕上带 `role` 或 `accessibilityLabel` 的视图，每个节点含 `role`、`label`、`name`（`role:<role>[<name>]` 匹配的无障碍名称：有 `accessibilityLabel` 时取它，否则把视图内的文字拼起来；根节点为空字符串）、`disabled`、`selected`、`checked`（`"true"`、`"false"` 或 `"mixed"`）、`expanded`、`pressed`（切换按钮的切换状态：`"true"`、`"false"` 或 `"mixed"`；未设置 `accessibilityState.pressed` 时省略）、`current`（ARIA 标记，如 `"page"` 或 `"true"`，未设置时省略）、`busy`（`accessibilityState.busy`）、`value`（`accessibilityValue.text`；未设置时省略）、`level`、`description` 和 `children`。传 selector 时从匹配视图开始（屏幕上没有匹配时返回 `null`）；不传时从没有 role 的根节点开始。 |
+| `app.accessibility(selector?)` | 返回无障碍树：屏幕上带 `role` 或 `accessibilityLabel` 的视图，每个节点含 `role`、`label`、`name`（`role:<role>[<name>]` 匹配的无障碍名称：有 `accessibilityLabel` 时取它，否则把视图内的文字拼起来；根节点为空字符串）、`disabled`、`selected`、`checked`（`"true"`、`"false"` 或 `"mixed"`）、`expanded`、`pressed`（切换按钮的切换状态：`"true"`、`"false"` 或 `"mixed"`；未设置 `accessibilityState.pressed` 时省略）、`current`（ARIA 标记，如 `"page"` 或 `"true"`，未设置时省略）、`busy`（`accessibilityState.busy`）、`required` 和 `invalid`（表单控件的必填和校验失败状态，均默认为 `false`）、`value`（`accessibilityValue.text`；未设置时省略）、`level`、`description` 和 `children`。传 selector 时从匹配视图开始（屏幕上没有匹配时返回 `null`）；不传时从没有 role 的根节点开始。 |
 | `app.storage()` | 应用存储当前保存的内容。 |
 | `await app.back()` | 像用户那样返回（导航栏的返回按钮、下滑关闭弹出页；弹出页里推入了页面时按它标题栏的返回按钮；桌面上在有键盘焦点的窗口里）。最前面打开着菜单、弹出框或其他监听 `onCancel` 的浮层时，由它处理。否则，最新的模态窗口里（没有模态窗口时就在整个屏幕上）最内层、布局尺寸不为零（不在尺寸为零的标签页里）的导航栈弹出栈顶页面（`onDismiss`），栈顶页面设置了 `preventBack` 时改为询问它（`onBackRequest`）；没有可返回的栈时，最新的模态窗口请求关闭（`onRequestClose`）。没有可返回的内容时 reject。 |
 | `await app.forward()` | 像浏览器的前进按钮那样在浏览器历史中前进。仅限 `--target web`；其他情况下以 `ERR_NSH_TEST_UNSUPPORTED` reject。 |
@@ -550,7 +550,7 @@ await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISAB
 
 `app.viewStyle("id:card")` 可以不截图就检查视图是否变暗或高亮。`boxShadow` 按 CSS 顺序列出视图解析后的阴影层，没有阴影层时省略。每层包含以点为单位的 `x`、`y`、`blur` 和 `spread`，格式为 `#rrggbbaa` 的解析后颜色 `color`，以及 `inset`。
 
-它读取的是应用设置的值：动画进行中返回动画的终值，而不是屏幕上的当前帧。原生控件自己绘制的默认背景不在结果里，需要用 `app.screenshot` 检查。
+它读取的是应用设置的值：动画进行中返回动画的终值，而不是屏幕上的当前帧。绑定了动画值（`createAnimatedValue`、`createMotion`）的样式返回该动画值：应用最后设置的值，或动画的终值。使用 `--target` 时，拖动和滚动带来的变化不计入。无限循环的动画，返回的是途中某一刻的值。原生控件自己绘制的默认背景不在结果里，需要用 `app.screenshot` 检查。
 
 无界面运行不绘制原生组件，但会保留它注册的名称和最后的属性，因此用到原生组件的界面不需要设备也能测试：
 

@@ -232,16 +232,21 @@ impl Restyled {
         (self.write)(&mut style, value);
         Box::new(style.view)
     }
-}
 
-impl Subject for Restyled {
-    fn aim(&mut self, to: f32) {
-        let new = self.style_at(to);
+    /// Its style is `new` from now on.
+    fn set(&mut self, new: Box<ViewStyle>) {
         let old = std::mem::replace(&mut self.style, new);
         match restyle(&old, &mut self.style, false) {
             Some(restyle) => self.live.restyle(restyle),
             None => self.live.stop_style(),
         }
+    }
+}
+
+impl Subject for Restyled {
+    fn aim(&mut self, to: f32) {
+        let new = self.style_at(to);
+        self.set(new);
     }
 
     fn step(&mut self, now: f64) -> bool {
@@ -560,6 +565,48 @@ fn a_target_set_again_changes_nothing() {
     }
 }
 
+/// A card whose press shows while it follows the finger: what its
+/// transition does not move changes on every frame.
+#[test]
+fn a_transition_goes_on_while_another_property_changes() {
+    let write: fn(&mut Style, f32) = |s, v| {
+        for (key, value) in [
+            ("transitionProperty", StyleValue::Str("opacity, filter")),
+            ("opacity", StyleValue::Number(v)),
+            ("filter", StyleValue::Str(&format!("blur({}px)", 10.0 * v))),
+        ] {
+            s.set(key, value).unwrap();
+        }
+    };
+    let reads: [fn(&ViewStyle) -> f32; 2] =
+        [|s| s.opacity, |s| crate::blur_radius(filters(s)).0 / 10.0];
+    for (timing, delay) in [("ease", 0.0), ("ease", 100.0), (SPRING, 0.0)] {
+        for read in reads {
+            let run = |dragged: bool| {
+                let view = Restyled::new(timing, 0.0, write, read);
+                frames(view, 70, |view, i| {
+                    if i == 0 || dragged {
+                        let mut new = view.style_at(1.0);
+                        new.transition.as_mut().unwrap().delay = delay;
+                        let _ = new.transform.push(TransformKind::TranslateX, i as f32);
+                        view.set(new);
+                    }
+                })
+            };
+            let (_, undisturbed) = run(false);
+            let (view, values) = run(true);
+            same(&values, &undisturbed);
+            assert_eq!(values.last(), Some(&1.0));
+            // The rest of the style is the last one set.
+            assert_eq!(
+                pure_2d_translation(&view.style.transform),
+                Some((69.0, 0.0))
+            );
+            assert!(view.live.idle());
+        }
+    }
+}
+
 #[test]
 fn colors_on_a_spring_keep_their_speed() {
     let mut text = TextColor::default();
@@ -718,8 +765,8 @@ fn rich(s: &mut Style, v: f32) {
     );
     set("filter", format!("blur({}px)", 2.0 + 20.0 * v));
     let mut set = |key: &str, value: f32| s.set(key, StyleValue::Number(value)).unwrap();
-    set("borderTopLeftRadius", 4.0 + 50.0 * v);
     set("borderRadius", 30.0 * v);
+    set("borderTopLeftRadius", 4.0 + 50.0 * v);
     set("borderWidth", 1.0 + 9.0 * v);
     set("opacity", 0.2 + 0.8 * v);
 }

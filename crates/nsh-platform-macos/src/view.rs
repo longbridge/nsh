@@ -50,6 +50,7 @@ use nsh_core::{
     geometry::{Point, Size, point},
     overlay::room,
 };
+use nsh_platform_apple::text_shadow::origin_anchor;
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
@@ -1226,7 +1227,8 @@ define_class!(
             };
             if !layer.contentsAreFlipped() {
                 // Drawing is top down, as in a flipped view.
-                CGContext::translate_ctm(c, 0.0, layer.bounds().size.height);
+                let bounds = layer.bounds();
+                CGContext::translate_ctm(c, 0.0, 2.0 * bounds.origin.y + bounds.size.height);
                 CGContext::scale_ctm(c, 1.0, -1.0);
                 base.d = -1.0;
             }
@@ -1238,12 +1240,21 @@ define_class!(
                 None => crate::canvas::LayerPart::Whole { asynchronous },
             };
             let frame = layer.frame();
-            // `desired_content_bounds` keeps text layers at a zero origin, so
-            // only cropped canvas layers shift into the view's space.
+            // A text layer's space is the view's own (`set_content_frame`), so
+            // only cropped canvas layers shift into it.
             if part == crate::canvas::LayerPart::Suffix {
                 CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
             } else {
-                crate::text::draw(cx, &state, layer.bounds().size);
+                if let Some(drawn) = &state.text {
+                    let reach = crate::text::reach(layer);
+                    // Only a shadow's layer is larger than what its view cuts.
+                    let size = if drawn.text.shadow.is_some() {
+                        NshView(view.clone()).view_frame().size
+                    } else {
+                        reach
+                    };
+                    crate::text::draw(cx, &state, reach, size, base);
+                }
                 if state.text.is_none() && (frame.origin.x != 0.0 || frame.origin.y != 0.0) {
                     CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
                 }
@@ -2235,8 +2246,9 @@ define_class!(
             })
         }
 
-        // AppKit offers `AXPress` and `AXShowMenu` on every view that
-        // implements them: only on the views they act on.
+        // AppKit offers `AXPress`, `AXShowMenu` and `AXExpanded` on every
+        // view that implements them: only on the views they act on, or that
+        // have the state (VoiceOver reads "collapsed" of one that says no).
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
         fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
             crate::access::on_main(|| {
@@ -2264,6 +2276,10 @@ define_class!(
                     crate::access::offers(&NshView(self.retain()), "increment")
                 } else if selector == sel!(accessibilityPerformDecrement) {
                     crate::access::offers(&NshView(self.retain()), "decrement")
+                } else if selector == sel!(isAccessibilityExpanded) {
+                    self.ivars().state.try_borrow().is_ok_and(|s| {
+                        s.props().accessibility.state.expanded.is_some()
+                    })
                 } else if let Some(allowed) = crate::access::table::allows(&NshView(self.retain()), selector) {
                     allowed
                 } else if let Some(allowed) = crate::access::text_spans::allows_selection(&NshView(self.retain()), selector) {
@@ -4645,16 +4661,14 @@ impl NshView {
             return None;
         }
         if let Some(drawn) = &state.text {
-            let width = crate::text::drawn_width(drawn, size.width, state.clips());
-            // Underlines can reach under the box.
-            let below = if state.clips() {
-                0.0
-            } else {
-                crate::text::underline_overflow(&drawn.layout)
-            };
-            return Some(CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(width, size.height + below),
+            let clips = state.clips();
+            let plain = crate::text::plain_size(drawn, size, clips);
+            return Some(crate::text::drawn_box(
+                &drawn.text,
+                &drawn.layout,
+                drawn.content,
+                plain,
+                clips,
             ));
         }
         state.canvas.as_ref()?.content_bounds(size)
@@ -4709,7 +4723,7 @@ impl NshView {
             return Some(SelectionPlacement {
                 host,
                 position: content.position(),
-                size: content.bounds().size,
+                size: crate::text::reach(&content),
                 z: content.zPosition(),
                 transform: content.transform(),
                 opacity: content.opacity(),
@@ -4897,10 +4911,11 @@ impl NshView {
             .as_deref()
             .map(|(l, _)| l.clone());
         if let Some(layer) = existing {
-            let frame_changed = self.content_frame(&layer) != bounds;
+            let old = self.content_frame(&layer);
+            let frame_changed = old != bounds;
             if frame_changed {
                 let resized = layer.bounds().size != bounds.size;
-                self.set_content_frame(&layer, bounds);
+                self.set_content_frame(&layer, old, bounds);
                 if resized {
                     layer.setContentsScale(self.content_scale(bounds.size));
                 }
@@ -4950,26 +4965,37 @@ impl NshView {
         // Above the decoration behind it (fills, gradients, inset
         // shadows), below the children and the borders in front.
         layer.setZPosition(crate::decor::BEHIND / 2.0);
-        layer.setFrame(bounds);
+        self.set_content_frame(&layer, CGRect::ZERO, bounds);
         *self.ivars().content.borrow_mut() = Some(Box::new((layer.clone(), drawer)));
         layer
     }
 
     /// Where its content layer is in its own space: a leaf's content layer
     /// is placed in its parent's, at its own origin
-    /// ([`NshView::set_layer_geometry`]).
+    /// ([`NshView::set_layer_geometry`]), and a text's has the view's space.
     fn content_frame(&self, layer: &CALayer) -> CGRect {
-        if self.is_leaf_layer() {
+        if self.is_leaf_layer() || self.kind() == ViewKind::Text {
             layer.bounds()
         } else {
             layer.frame()
         }
     }
 
-    /// Puts its content layer at `bounds` ([`NshView::content_frame`]).
-    fn set_content_frame(&self, layer: &CALayer, bounds: CGRect) {
-        if self.is_leaf_layer() {
-            layer.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), bounds.size));
+    /// Moves its content layer from `old` to `bounds`
+    /// ([`NshView::content_frame`]; zero for a new one). A text's shadow can pass the view's top left: the layer's own space is
+    /// the view's then too, anchored at the view's origin, so that what
+    /// places a leaf's layer, and the layers in it, need not know.
+    fn set_content_frame(&self, layer: &CALayer, old: CGRect, bounds: CGRect) {
+        if self.is_leaf_layer() || self.kind() == ViewKind::Text {
+            layer.setBounds(bounds);
+            // Zero with a zero origin, which all but shadowed texts have:
+            // those do not pay for a look at it.
+            if old.origin != CGPoint::ZERO || bounds.origin != CGPoint::ZERO {
+                let anchor = origin_anchor(bounds);
+                if layer.anchorPoint() != anchor {
+                    layer.setAnchorPoint(anchor);
+                }
+            }
         } else {
             layer.setFrame(bounds);
         }
@@ -5187,10 +5213,9 @@ impl NshView {
         layer.setTransform(IDENTITY);
         layer.setOpacity(1.0);
         layer.setHidden(false);
-        layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
         layer.setZPosition(crate::decor::BEHIND / 2.0);
-        let size = layer.bounds().size;
-        layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), size));
+        layer.setAnchorPoint(origin_anchor(layer.bounds()));
+        layer.setPosition(CGPoint::new(0.0, 0.0));
         if let Some(host) = self.with_body(NSView::layer) {
             host.addSublayer(&layer);
         }
@@ -5577,13 +5602,14 @@ impl NshView {
         let local_y = rect.origin.y.0 as CGFloat - origin.y;
         // Layer space is y up unless its contents are flipped
         // (`drawLayer:inContext:` flips the drawing the same way).
+        let bounds = layer.bounds();
         let y = if layer.contentsAreFlipped() {
             local_y
         } else {
-            layer.bounds().size.height - (local_y + rect.size.height.0 as CGFloat)
+            bounds.size.height - (local_y + rect.size.height.0 as CGFloat)
         };
         layer.setNeedsDisplayInRect(CGRect::new(
-            CGPoint::new(local_x, y),
+            CGPoint::new(bounds.origin.x + local_x, bounds.origin.y + y),
             CGSize::new(rect.size.width.0 as CGFloat, rect.size.height.0 as CGFloat),
         ));
     }
@@ -5951,11 +5977,16 @@ impl NshView {
         let had_layer = content
             .as_ref()
             .is_some_and(|l| l.bounds().size.width > 0.0 && l.bounds().size.height > 0.0);
+        let mut shifted = false;
         let resized = match content {
             Some(layer) => {
-                let changed = self.content_frame(&layer) != bounds;
+                let old = self.content_frame(&layer);
+                let changed = old != bounds;
+                // Its picture is pinned to the layer's top left, which a
+                // text's shadow can move.
+                shifted = old.origin != bounds.origin;
                 if changed {
-                    self.set_content_frame(&layer, bounds);
+                    self.set_content_frame(&layer, old, bounds);
                 }
                 self.clip_content(&layer);
                 changed
@@ -5972,7 +6003,8 @@ impl NshView {
         // picture at all: a text that got its content while its box was still
         // empty (a new view whose frame a live resize holds back, `unplaced`)
         // drew nothing then, and its `MountItem::Text` will not come again.
-        let keeps = had_layer && self.state().text.as_ref().is_some_and(|t| !t.cut.get());
+        let keeps =
+            had_layer && !shifted && self.state().text.as_ref().is_some_and(|t| !t.cut.get());
         if !keeps {
             self.content_resized();
         }
@@ -6059,9 +6091,17 @@ impl NshView {
         // Each place writes them again, mostly to the same values: only
         // changes are written, as each write is a property Core Animation
         // records and commits.
-        let anchor = CGPoint::new(0.0, 0.0);
-        if layer.anchorPoint() != anchor {
-            layer.setAnchorPoint(anchor);
+        let (at, zero) = (layer.anchorPoint(), CGPoint::new(0.0, 0.0));
+        if at != zero {
+            // A leaf text's shadow can pass its top left.
+            let anchor = if self.is_leaf_layer() {
+                origin_anchor(layer.bounds())
+            } else {
+                zero
+            };
+            if at != anchor {
+                layer.setAnchorPoint(anchor);
+            }
         }
         let origin = self.layer_origin();
         if layer.position() != origin {
@@ -7585,6 +7625,15 @@ impl NshView {
         crate::sight::placed(rect)
     }
 
+    /// The area a text with a shadow draws in, in its own space.
+    pub(crate) fn sight_drawn(&self) -> Option<crate::sight::Span> {
+        if self.kind() != ViewKind::Text {
+            return None;
+        }
+        self.state().text.as_ref()?.text.shadow?;
+        self.desired_content_bounds().map(crate::sight::placed)
+    }
+
     /// Its planned frame (placed or waiting to be placed) as a
     /// [`crate::sight::Span`].
     pub(crate) fn planned_span(&self) -> crate::sight::Span {
@@ -7764,6 +7813,10 @@ impl crate::sight::Tree for Views {
 
     fn content(&self, node: &NshView) -> ((f32, f32), f32, bool) {
         node.sight_content()
+    }
+
+    fn drawn(&self, node: &NshView) -> Option<crate::sight::Span> {
+        node.sight_drawn()
     }
 }
 

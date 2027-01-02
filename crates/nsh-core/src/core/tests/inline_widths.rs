@@ -1027,6 +1027,600 @@ fn a_label_that_grows_with_its_box_leaves_room_beside_it() {
     assert!(frame(&sent, VIEW).2 <= 160.0);
 }
 
+/// A view that leaves a text, or comes from somewhere else, is laid out in the
+/// width of what it is put in, on its own or in a span. Another view stays in
+/// each text: its attachments were fitted to the width it has by then.
+#[test]
+fn a_view_put_in_a_text_takes_its_width() {
+    const LONG: &str = "a label on several lines that is wider than the window is";
+    const BOXES: [&str; 2] = ["w-[60px]", "w-[200px]"];
+    const COLUMN: NodeId = 50;
+    const OTHER: NodeId = 51;
+    const SPAN: NodeId = 70;
+    // The text in a box, and another one in a column that is 120 wide.
+    let page = |class: &str, home: NodeId, spanned: bool| {
+        let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+        let mut ops = Vec::new();
+        for (around, class, text, stays) in
+            [(1000, class, TEXT, 20), (COLUMN, "w-[120px]", OTHER, 60)]
+        {
+            ops.extend(create(around, Tag::View, class));
+            ops.extend(create(text, Tag::Text, "text-[10px]"));
+            ops.extend(create(stays, Tag::View, "px-2"));
+            ops.extend(create(stays + 1, Tag::Text, "text-[10px]"));
+            ops.extend([
+                raw(stays + 2, "hi"),
+                insert(stays + 1, stays + 2),
+                insert(stays, stays + 1),
+                insert(text, stays),
+                insert(around, text),
+                insert(ROOT_ID, around),
+            ]);
+        }
+        ops.extend(create(VIEW, Tag::View, "px-2"));
+        ops.extend(create(LABEL, Tag::Text, "text-[10px]"));
+        ops.extend([raw(LABEL_TEXT, LONG), insert(LABEL, LABEL_TEXT)]);
+        ops.push(insert(VIEW, LABEL));
+        let moved = if spanned {
+            ops.extend(create(SPAN, Tag::Text, "text-[10px]"));
+            ops.push(insert(SPAN, VIEW));
+            SPAN
+        } else {
+            VIEW
+        };
+        ops.push(insert(home, moved));
+        apply(&mut c, ops);
+        let sent = settled(&mut c);
+        (c, sent, moved)
+    };
+    for spanned in [false, true] {
+        for [from, to] in [BOXES, [BOXES[1], BOXES[0]]] {
+            // Taken out while the box changes, and put back.
+            let (mut c, mut sent, moved) = page(from, TEXT, spanned);
+            let out = Op::Remove {
+                parent: TEXT,
+                child: moved,
+            };
+            for op in [out, class_op(1000, to), insert(TEXT, moved)] {
+                apply(&mut c, vec![op]);
+                sent.items.extend(settled(&mut c).items);
+            }
+            let (_, fresh, _) = page(to, TEXT, spanned);
+            assert_eq!(frames(&sent), frames(&fresh), "back in {to}, {spanned}");
+        }
+        for (home, goes) in [(OTHER, TEXT), (COLUMN, TEXT), (TEXT, OTHER), (TEXT, COLUMN)] {
+            for class in BOXES {
+                let (mut c, mut sent, moved) = page(class, home, spanned);
+                apply(&mut c, vec![insert(goes, moved)]);
+                sent.items.extend(settled(&mut c).items);
+                let (_, fresh, _) = page(class, goes, spanned);
+                assert_eq!(
+                    frames(&sent),
+                    frames(&fresh),
+                    "{home} to {goes}, {class}, {spanned}"
+                );
+            }
+        }
+    }
+}
+
+/// A view that the box of its text cut is put back once that box is wider: the
+/// text, as wide as it, has room for more than the width it is laid out for.
+#[test]
+fn a_view_put_back_takes_the_room_there_is_by_then() {
+    const LABEL_THERE: &str = "a label on several lines";
+    for text in ["", "max-w-full", "max-w-[150px]", "mx-auto max-w-full"] {
+        for around in ["", "items-start", "self-start", "flex-row"] {
+            let boxed = |width: &str| format!("{around} {width}");
+            let page =
+                |width: &str| paragraph(LongestLine, &boxed(width), text, "", "px-2", LABEL_THERE);
+            let (mut c, mut sent) = page("w-[60px]");
+            let out = Op::Remove {
+                parent: TEXT,
+                child: VIEW,
+            };
+            let wider = class_op(1000, &boxed("w-[200px]"));
+            for op in [out, wider, insert(TEXT, VIEW)] {
+                apply(&mut c, vec![op]);
+                sent.items.extend(settled(&mut c).items);
+            }
+            let fresh = page("w-[200px]").1;
+            assert_eq!(frames(&sent), frames(&fresh), "{around:?} {text:?}");
+        }
+    }
+}
+
+/// Nor is the box around a text a limit where the text can be wider than it is,
+/// or where it is itself as wide as the text; and one that comes with a wider
+/// view gets the room that one makes.
+#[test]
+fn a_view_put_back_is_cut_by_nothing_else() {
+    const LABEL_THERE: &str = "a label on several lines";
+    const BETWEEN: NodeId = 40;
+    // Not every step changes what is shown.
+    let rest = |c: &mut Core<LongestLine>, sent: &mut MountBatch| {
+        while let Some(next) = c.commit() {
+            sent.items.extend(next.items);
+        }
+    };
+    // With a box between, if it has a class, and a view after it, if any.
+    let page = |around: &str, between: &str, text: &str, after: &str| {
+        let (mut c, mut sent) = paragraph(LongestLine, around, text, "", "px-2", LABEL_THERE);
+        let mut ops = Vec::from(create(20, Tag::View, ""));
+        ops.extend(create(21, Tag::Text, "text-[10px]"));
+        ops.extend([raw(22, after), insert(21, 22), insert(20, 21)]);
+        if !after.is_empty() {
+            ops.push(insert(TEXT, 20));
+        }
+        if !between.is_empty() {
+            ops.extend(create(BETWEEN, Tag::View, between));
+            ops.extend([insert(BETWEEN, TEXT), insert(1000, BETWEEN)]);
+        }
+        apply(&mut c, ops);
+        rest(&mut c, &mut sent);
+        (c, sent)
+    };
+    let out = || Op::Remove {
+        parent: TEXT,
+        child: VIEW,
+    };
+    let wide = |class: &str| class_op(TEXT, &format!("text-[10px] {class}"));
+
+    for around in ["flex-row w-[40px]", "items-start w-[40px]"] {
+        let (mut c, mut sent) = page(around, "", "max-w-[60px]", "");
+        for op in [out(), wide("max-w-[150px]"), insert(TEXT, VIEW)] {
+            apply(&mut c, vec![op]);
+            rest(&mut c, &mut sent);
+        }
+        let fresh = page(around, "", "max-w-[150px]", "").1;
+        assert_eq!(frames(&sent), frames(&fresh), "{around}");
+    }
+    for (between, text) in [("max-w-full", "max-w-full"), ("max-w-full", "max-w-3/4")] {
+        let (mut c, mut sent) = page("items-start w-[60px]", between, text, "");
+        let wider = class_op(1000, "items-start w-[200px]");
+        for op in [out(), wider, insert(TEXT, VIEW)] {
+            apply(&mut c, vec![op]);
+            rest(&mut c, &mut sent);
+        }
+        let fresh = page("items-start w-[200px]", between, text, "").1;
+        assert_eq!(frames(&sent), frames(&fresh), "{text}");
+    }
+    let after = [
+        "another label",
+        "a label that is wider than the text can be",
+    ];
+    for (text, later, after) in [
+        ("", "", after[0]),
+        ("max-w-[60px]", "max-w-[150px]", after[0]),
+        ("max-w-[60px]", "max-w-[150px]", after[1]),
+    ] {
+        let (mut c, mut sent) = page("items-start w-[60px]", "", text, "");
+        let wider = class_op(1000, "items-start w-[200px]");
+        let both = vec![
+            insert(TEXT, VIEW),
+            raw(23, after),
+            insert(21, 23),
+            insert(TEXT, 20),
+        ];
+        for ops in [vec![out()], vec![wider, wide(later)], both] {
+            apply(&mut c, ops);
+            rest(&mut c, &mut sent);
+        }
+        let mut fresh = page("items-start w-[200px]", "", later, after);
+        assert_eq!(frames(&sent), frames(&fresh.1), "{later} {after}");
+        // Also what limits it from then on.
+        for (c, sent) in [(&mut c, &mut sent), (&mut fresh.0, &mut fresh.1)] {
+            let label = "another label on several lines";
+            apply(
+                c,
+                vec![Op::SetText {
+                    id: 12,
+                    text: label.into(),
+                }],
+            );
+            rest(c, sent);
+        }
+        assert_eq!(frames(&sent), frames(&fresh.1), "{later} {after}, later");
+    }
+}
+
+/// The width a text had for the views it held is not one for a view from another
+/// text, though the text comes out as wide.
+#[test]
+fn a_view_that_replaces_another_is_fitted() {
+    let page =
+        |around: &str, label: &str| paragraph(LongestLine, around, "max-w-full", "", "px-0", label);
+    let (mut c, mut sent) = page("items-start w-[60px]", "nine char nine char");
+    let mut ops = Vec::from(create(1001, Tag::View, "items-start w-[60px]"));
+    ops.extend(create(50, Tag::Text, "text-[10px] max-w-full"));
+    ops.extend(create(20, Tag::View, "px-0"));
+    ops.extend(create(21, Tag::Text, "text-[10px]"));
+    let label = "eleven char eleven char";
+    ops.extend([raw(22, label), insert(21, 22), insert(20, 21)]);
+    ops.extend([insert(50, 20), insert(1001, 50), insert(ROOT_ID, 1001)]);
+    apply(&mut c, ops);
+    sent.items.extend(settled(&mut c).items);
+    let out = Op::Remove {
+        parent: TEXT,
+        child: VIEW,
+    };
+    for ops in [
+        vec![out, class_op(1000, "items-start w-[45px]")],
+        vec![insert(TEXT, 20)],
+    ] {
+        apply(&mut c, ops);
+        sent.items.extend(settled(&mut c).items);
+    }
+    let fresh = page("items-start w-[45px]", label).1;
+    assert_eq!(frame(&sent, TEXT), frame(&fresh, TEXT));
+    assert_eq!(frame(&sent, 20), frame(&fresh, VIEW));
+}
+
+/// The maximum of a text is not what cuts a view where the box around it is less:
+/// that box gets wider while the view is out.
+#[test]
+fn a_view_put_back_is_cut_by_its_box_or_its_text() {
+    const LABEL_THERE: &str = "a label on several lines that is longer than any of its boxes";
+    for text in ["max-w-[250px]", "max-w-[150px]", "max-w-full"] {
+        for between in ["max-w-full", "max-w-full flex-row"] {
+            let page = |width: &str| {
+                let around = format!("items-start {width}");
+                let (mut c, mut sent) =
+                    paragraph(LongestLine, &around, text, "", "px-2", LABEL_THERE);
+                let mut ops = Vec::from(create(40, Tag::View, between));
+                ops.extend([insert(40, TEXT), insert(1000, 40)]);
+                apply(&mut c, ops);
+                while let Some(next) = c.commit() {
+                    sent.items.extend(next.items);
+                }
+                (c, sent)
+            };
+            for [from, to] in [[200, 300], [300, 200], [100, 200]] {
+                let [from, to] = [from, to].map(|w| format!("w-[{w}px]"));
+                let (mut c, mut sent) = page(&from);
+                let out = Op::Remove {
+                    parent: TEXT,
+                    child: VIEW,
+                };
+                let sized = class_op(1000, &format!("items-start {to}"));
+                for op in [out, sized, insert(TEXT, VIEW)] {
+                    apply(&mut c, vec![op]);
+                    while let Some(next) = c.commit() {
+                        sent.items.extend(next.items);
+                    }
+                }
+                assert_eq!(
+                    frames(&sent),
+                    frames(&page(&to).1),
+                    "{text}, {between}, {from} to {to}"
+                );
+            }
+        }
+    }
+}
+
+/// Percentages of a text as wide as its content make it wider once: a view that
+/// has one is no wider each time it is put back.
+#[test]
+fn a_share_put_back_does_not_grow() {
+    for view in ["w-1/2", "w-full", "px-2 w-3/4", "max-w-1/2"] {
+        let around = "items-start w-[300px]";
+        let words = "words before it ";
+        let (mut c, mut sent) = paragraph(LongestLine, around, "", words, view, "a label");
+        let widths = |sent: &MountBatch| (frame(sent, TEXT).2, frame(sent, VIEW).2);
+        let first = widths(&sent);
+        for round in 0..3 {
+            let out = Op::Remove {
+                parent: TEXT,
+                child: VIEW,
+            };
+            for op in [out, insert(TEXT, VIEW)] {
+                apply(&mut c, vec![op]);
+                sent.items.extend(settled(&mut c).items);
+            }
+            assert_eq!(widths(&sent), first, "{view}, {round}");
+        }
+    }
+}
+
+/// A share of the width of another text says nothing of this one: neither of one
+/// that had no view yet, nor of one that is narrower than the view was there.
+#[test]
+fn a_share_from_another_text_is_one_of_this() {
+    const OTHER: NodeId = 50;
+    for (around, class, other) in [
+        ("items-start w-[400px]", "", ""),
+        ("items-start w-[80px]", "max-w-full", "w-[80px] h-[10px]"),
+    ] {
+        let page = |home: NodeId| {
+            let mut c = Core::new(LongestLine, size_pt(480.0, 480.0));
+            let mut ops = Vec::new();
+            for (around, class, text) in [(1000, around, TEXT), (1001, "w-[300px]", OTHER)] {
+                ops.extend(create(around, Tag::View, class));
+                ops.push(insert(ROOT_ID, around));
+                ops.extend(create(text, Tag::Text, "text-[10px]"));
+                ops.push(insert(around, text));
+            }
+            ops.push(class_op(TEXT, &format!("text-[10px] {class}")));
+            ops.extend([raw(3, "words here "), insert(TEXT, 3)]);
+            if !other.is_empty() {
+                ops.extend(create(20, Tag::View, other));
+                ops.extend([insert(TEXT, 20), raw(4, " "), insert(TEXT, 4)]);
+            }
+            ops.extend(create(VIEW, Tag::View, "w-1/2"));
+            ops.extend(create(LABEL, Tag::Text, "text-[10px]"));
+            ops.extend([raw(LABEL_TEXT, "a label"), insert(LABEL, LABEL_TEXT)]);
+            ops.extend([insert(VIEW, LABEL), insert(home, VIEW)]);
+            apply(&mut c, ops);
+            let sent = settled(&mut c);
+            (c, sent)
+        };
+        let (mut c, mut sent) = page(OTHER);
+        assert_eq!(frame(&sent, VIEW).2, 150.0);
+        apply(&mut c, vec![insert(TEXT, VIEW)]);
+        sent.items.extend(settled(&mut c).items);
+        let fresh = page(TEXT).1;
+        assert_eq!(frames(&sent), frames(&fresh), "{around}");
+    }
+}
+
+/// A share of a box leaves the margins beside it, in a column; and a view of a
+/// width of its own in the text does not say that others were cut in it.
+#[test]
+fn a_view_put_back_has_the_room_beside_margins_and_others() {
+    const LABEL_THERE: &str = "a label on several lines that is longer than any of its boxes";
+    for text in ["mx-4 max-w-full", "mx-2 max-w-3/4"] {
+        let page = |width: &str| {
+            let around = format!("items-start {width}");
+            paragraph(LongestLine, &around, text, "", "px-2", LABEL_THERE)
+        };
+        let (mut c, mut sent) = page("w-[180px]");
+        let out = Op::Remove {
+            parent: TEXT,
+            child: VIEW,
+        };
+        let wider = class_op(1000, "items-start w-[200px]");
+        for op in [out, wider, insert(TEXT, VIEW)] {
+            apply(&mut c, vec![op]);
+            sent.items.extend(settled(&mut c).items);
+        }
+        assert_eq!(frames(&sent), frames(&page("w-[200px]").1), "{text}");
+    }
+
+    // From a text in a narrow box to one that is as wide, for a view in it.
+    const OTHER: NodeId = 50;
+    let page = |home: NodeId| {
+        let mut c = Core::new(LongestLine, size_pt(480.0, 480.0));
+        let mut ops = Vec::new();
+        for (around, class, text) in [
+            (1000, "items-start w-[300px]", TEXT),
+            (1001, "w-[100px]", OTHER),
+        ] {
+            ops.extend(create(around, Tag::View, class));
+            ops.extend(create(text, Tag::Text, "text-[10px]"));
+            ops.extend([insert(around, text), insert(ROOT_ID, around)]);
+        }
+        ops.extend(create(20, Tag::View, "w-[100px] h-[10px]"));
+        ops.extend([raw(3, " "), insert(TEXT, 20), insert(TEXT, 3)]);
+        ops.extend(create(VIEW, Tag::View, ""));
+        ops.extend(create(LABEL, Tag::Text, "text-[10px]"));
+        ops.extend([
+            raw(LABEL_TEXT, "a label on several lines"),
+            insert(LABEL, LABEL_TEXT),
+            insert(VIEW, LABEL),
+            insert(home, VIEW),
+        ]);
+        apply(&mut c, ops);
+        let sent = settled(&mut c);
+        (c, sent)
+    };
+    let (mut c, mut sent) = page(OTHER);
+    apply(&mut c, vec![insert(TEXT, VIEW)]);
+    sent.items.extend(settled(&mut c).items);
+    assert_eq!(frames(&sent), frames(&page(TEXT).1));
+}
+
+/// A text with view 30 and, where it is `there`, the view with a long label
+/// after it.
+fn with_another(
+    around: &str,
+    text: &str,
+    other: &str,
+    there: bool,
+) -> (Core<LongestLine>, MountBatch) {
+    let mut c = Core::new(LongestLine, size_pt(480.0, 480.0));
+    let mut ops = Vec::from(create(1000, Tag::View, around));
+    ops.extend(create(TEXT, Tag::Text, text));
+    // As wide as the box where that cuts the other one: the text stays as wide.
+    ops.extend(create(30, Tag::View, other));
+    ops.extend(create(VIEW, Tag::View, ""));
+    ops.extend(create(LABEL, Tag::Text, "text-[10px]"));
+    let label = "a label on several lines that is longer than any";
+    ops.extend([raw(LABEL_TEXT, label), insert(LABEL, LABEL_TEXT)]);
+    ops.extend([
+        insert(VIEW, LABEL),
+        raw(31, " "),
+        insert(TEXT, 30),
+        insert(TEXT, 31),
+    ]);
+    if there {
+        ops.push(insert(TEXT, VIEW));
+    }
+    ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+    apply(&mut c, ops);
+    let sent = settled(&mut c);
+    (c, sent)
+}
+
+/// The view that was cut is out, not the one that stays: what is known of the
+/// text while it is says nothing of the one that comes back.
+#[test]
+fn a_cut_view_comes_back_beside_one_that_stayed() {
+    const STAYS: &str = "w-[100px] h-[10px]";
+    for (text, then) in [
+        ("shrink min-w-0", STAYS),
+        ("shrink min-w-0 max-w-[250px]", STAYS),
+        // One that changes in the same commit.
+        ("shrink min-w-0", "w-[100px] h-[11px]"),
+        ("shrink min-w-0 max-w-[250px]", "w-[100px] h-[11px]"),
+    ] {
+        let page = |width: &str, other: &str| {
+            let around = format!("flex-row {width}");
+            with_another(&around, &format!("text-[10px] {text}"), other, true)
+        };
+        let (mut c, mut sent) = page("w-[100px]", STAYS);
+        let out = Op::Remove {
+            parent: TEXT,
+            child: VIEW,
+        };
+        let wider = class_op(1000, "flex-row w-[300px]");
+        let mut back = vec![insert(TEXT, VIEW)];
+        if then != STAYS {
+            back.push(class_op(30, then));
+        }
+        for ops in [vec![out], vec![wider], back] {
+            apply(&mut c, ops);
+            sent.items.extend(settled(&mut c).items);
+        }
+        let fresh = page("w-[300px]", then).1;
+        assert_eq!(frames(&sent), frames(&fresh), "{text} {then}");
+        assert_eq!(frame(&sent, 30), frame(&fresh, 30), "{text} {then}");
+    }
+}
+
+/// A view with a width of its own that is put back is no reason to cut one
+/// that comes after it.
+#[test]
+fn a_view_with_a_width_put_back_cuts_no_other() {
+    let page = |width: &str, there: bool| {
+        let around = format!("flex-row {width}");
+        let text = "text-[10px] shrink min-w-0";
+        with_another(&around, text, "w-[120px] max-w-full h-[10px]", there)
+    };
+    let (mut c, mut sent) = page("w-[100px]", false);
+    let out = Op::Remove {
+        parent: TEXT,
+        child: 30,
+    };
+    let back = Op::Insert {
+        parent: TEXT,
+        child: 30,
+        before: Some(31),
+    };
+    for ops in [
+        vec![out],
+        vec![back],
+        vec![class_op(1000, "flex-row w-[300px]"), insert(TEXT, VIEW)],
+    ] {
+        apply(&mut c, ops);
+        sent.items.extend(settled(&mut c).items);
+    }
+    let fresh = page("w-[300px]", true).1;
+    assert_eq!(frame(&sent, VIEW), frame(&fresh, VIEW));
+    assert_eq!(frame(&sent, 30), frame(&fresh, 30));
+}
+
+/// A text that loses its view before it is ever shown counts as one without,
+/// and as one with again when the view is back.
+#[test]
+fn a_view_put_back_out_of_sight_is_listed_once() {
+    let label = "a label on several lines";
+    let (mut c, _) = paragraph(crate::ApproxTextEngine, "", "", "", "", "");
+    let mut ops = Vec::new();
+    ops.extend(create(2000, Tag::Scroll, "h-[100px]"));
+    ops.push(insert(ROOT_ID, 2000));
+    for id in 2001..2061 {
+        ops.extend(create(id, Tag::View, "h-[100px]"));
+        ops.push(insert(2000, id));
+    }
+    ops.extend(create(3000, Tag::View, "items-start w-[90px]"));
+    ops.extend(create(3001, Tag::Text, "text-[10px] max-w-full"));
+    ops.extend(create(3002, Tag::View, ""));
+    ops.extend(create(3003, Tag::Text, "text-[10px]"));
+    ops.extend([
+        raw(3004, label),
+        insert(3003, 3004),
+        insert(3002, 3003),
+        insert(3001, 3002),
+        insert(3000, 3001),
+        insert(2000, 3000),
+    ]);
+    let run = |c: &mut Core<_>, ops: Vec<Op>| {
+        apply(c, ops);
+        while c.commit().is_some() {}
+    };
+    run(&mut c, ops);
+    let text = c.key(3001).unwrap();
+    let listed = |c: &Core<_>| c.attachment_blocks.iter().filter(|&&k| k == text).count();
+    assert!(!c.nodes[text as usize].created);
+    assert_eq!(listed(&c), 1);
+    let out = || {
+        vec![Op::Remove {
+            parent: 3001,
+            child: 3002,
+        }]
+    };
+    for _ in 0..2 {
+        run(&mut c, out());
+        assert_eq!(listed(&c), 0);
+        run(&mut c, vec![insert(3001, 3002)]);
+        assert_eq!(listed(&c), 1);
+    }
+    run(&mut c, out());
+    c.set_scroll_offset(2000, point(Points::ZERO, Points(6000.0)), u32::MAX);
+    while c.commit().is_some() {}
+    assert!(c.nodes[text as usize].created);
+    let wide = class_op(3000, "items-start w-[200px]");
+    run(&mut c, vec![wide, insert(3001, 3002)]);
+    assert_eq!(listed(&c), 1);
+    assert_eq!(c.measure(3001).unwrap().frame.size.width, Points(132.0));
+}
+
+/// A view put back beside one that changed while it was out has the width it
+/// would have had if it had stayed. Not yet: it wraps in what the text was wide
+/// without it.
+#[test]
+#[ignore = "known: it is cut beside another view between auto margins in a grid"]
+fn a_view_put_back_beside_one_that_changed_is_not_cut() {
+    let page = |other: &str| {
+        let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+        let mut ops = Vec::from(create(1000, Tag::View, "grid w-[60px]"));
+        ops.extend(create(TEXT, Tag::Text, "text-[10px] ml-auto"));
+        ops.extend([raw(3, "ab "), insert(TEXT, 3)]);
+        for (id, label) in [(VIEW, "hello world and more"), (20, other)] {
+            ops.extend(create(id, Tag::View, ""));
+            ops.extend(create(id + 1, Tag::Text, "text-[10px]"));
+            ops.extend([raw(id + 2, label), insert(id + 1, id + 2)]);
+            ops.extend([insert(id, id + 1), insert(TEXT, id)]);
+        }
+        ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        apply(&mut c, ops);
+        let sent = settled(&mut c);
+        (c, sent)
+    };
+    let (mut c, mut sent) = page("hello");
+    let out = Op::Remove {
+        parent: TEXT,
+        child: VIEW,
+    };
+    let other = Op::SetText {
+        id: 22,
+        text: "hello world".into(),
+    };
+    let back = Op::Insert {
+        parent: TEXT,
+        child: VIEW,
+        before: Some(20),
+    };
+    for ops in [vec![out], vec![other], vec![back]] {
+        apply(&mut c, ops);
+        sent.items.extend(settled(&mut c).items);
+    }
+    let fresh = page("hello world").1;
+    assert_eq!(frame(&sent, VIEW), frame(&fresh, VIEW));
+    assert_eq!(frame(&sent, TEXT), frame(&fresh, TEXT));
+}
+
 /// A web view that takes the place of a text whose views were fitted keeps
 /// that it was sent a command: the next commit forgets only what was fitted.
 #[test]

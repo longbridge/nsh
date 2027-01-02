@@ -313,18 +313,538 @@ fn a_destination_released_mid_drag_is_not_dropped_on() {
 }
 
 #[test]
-fn the_source_released_mid_drag_ends_it() {
-    let mut c = board();
+fn a_rebound_row_ignores_its_old_can_drop_answer() {
+    use std::cell::RefCell;
+
+    use EventKind::*;
+
+    use crate::element::{Callback, CallbackHandle, JsCall};
+
+    // Keep both JS calls pending while their answers reach the core.
+    struct Pending(RefCell<Vec<JsCall>>);
+    impl CallbackHandle for Pending {
+        fn call_now(&self, _: JsCall) {
+            unreachable!()
+        }
+
+        fn post(&self, call: JsCall) {
+            self.0.borrow_mut().push(call);
+        }
+    }
+
+    let calls = Rc::new(Pending(RefCell::default()));
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(0.0, 0.0, 40.0, 40.0));
+    add(&mut c, 4, Tag::View, ROOT_ID, &at(0.0, 40.0, 40.0, 40.0));
+    let mut ops = listen(4, &DESTINATION);
+    ops.push(Op::SetProp {
+        id: 4,
+        prop: Prop::CanDrop(Some(CanDrop::js(Callback::from_handle(calls.clone())))),
+    });
+    apply(&mut c, ops);
+    hold(&mut c, 2, (20.0, 10.0));
+    let session = c.drag.session().unwrap();
+    send(&mut c, TouchPhase::Move, PointerType::Mouse, 60.0);
+    assert!(drag_events(&mut c).is_empty());
+
+    // The same view shows a different row without moving.
+    c.drag_cell_rebound(c.key(4).unwrap());
+    c.drag_tick(session);
+    let pending = calls.0.take();
+    assert_eq!(pending.len(), 2);
+    c.drop_answered(session, 4, 1, true);
+    assert!(drag_events(&mut c).is_empty());
+    c.drop_answered(session, 4, 2, true);
+    assert_eq!(
+        drag_events(&mut c),
+        [(4, DragEnter, 0.0), (4, DragOver, 20.0)]
+    );
+    send(&mut c, TouchPhase::End, PointerType::Mouse, 60.0);
+    assert_eq!(drag_events(&mut c), [(4, Drop, 20.0)]);
+}
+
+/// The ways view `id` leaves the tree, by when the JS engine frees its
+/// element: once it is out of it, much later (never, here), and at once.
+fn leaves(id: NodeId) -> [Vec<Op>; 3] {
+    let remove = || Op::Remove {
+        parent: ROOT_ID,
+        child: id,
+    };
+    [
+        vec![remove()],
+        vec![remove(), Op::Release { id }],
+        vec![Op::Release { id }],
+    ]
+}
+
+#[test]
+fn a_drag_goes_on_without_its_source_whenever_that_is_released() {
     use PointerType::Mouse;
+    for ops in leaves(2) {
+        let mut c = board();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        drag_events(&mut c);
+        let case = format!("{ops:?}");
+        apply(&mut c, ops);
+        // The destinations keep their places.
+        apply(
+            &mut c,
+            vec![style_op(4, &[("marginTop", StyleValue::Number(40.0))])],
+        );
+        c.commit();
+        assert!(drag_events(&mut c).is_empty(), "{case}");
+        let session = c.drag.session().expect("it goes on");
+        c.drag_tick(session);
+        send(&mut c, TouchPhase::Move, Mouse, 70.0);
+        send(&mut c, TouchPhase::End, Mouse, 70.0);
+        let over = (8, EventKind::DragOver, 30.0);
+        let drop = (8, EventKind::Drop, 30.0);
+        assert_eq!(drag_events(&mut c), [over, drop], "{case}");
+        assert!(c.drag.session().is_none() && c.drag.escape_window().is_none());
+    }
+}
+
+#[test]
+fn a_press_on_a_source_that_left_starts_no_drag() {
+    use PointerType::Mouse;
+    for ops in leaves(2) {
+        let mut c = board();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        apply(&mut c, ops);
+        c.commit();
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        assert!(c.drag.session().is_none());
+        assert!(drag_events(&mut c).is_empty());
+    }
+}
+
+#[test]
+fn a_destination_that_left_hears_no_leave() {
+    use PointerType::Mouse;
+    for ops in leaves(4) {
+        let mut c = board();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        // Over 4, past 8 in it.
+        send(&mut c, TouchPhase::Move, Mouse, 110.0);
+        assert_eq!(drag_events(&mut c)[0], (4, EventKind::DragEnter, 0.0));
+        apply(&mut c, ops);
+        c.commit();
+        send(&mut c, TouchPhase::Move, Mouse, 120.0);
+        send(&mut c, TouchPhase::End, Mouse, 120.0);
+        assert!(drag_events(&mut c).is_empty());
+    }
+}
+
+#[test]
+fn a_destination_is_asked_once_it_is_in_the_tree() {
+    use PointerType::Mouse;
+    use StyleValue::Number;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    // Put in the tree itself, with the page it is in, or out of a page that
+    // stays out of it.
+    let ways = [
+        (None, insert(ROOT_ID, 12)),
+        (Some(insert(14, 12)), insert(ROOT_ID, 14)),
+        (Some(insert(14, 12)), insert(ROOT_ID, 12)),
+    ];
+    for (before, comes_in) in ways {
+        let case = format!("{before:?}, {comes_in:?}");
+        let mut c = board();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = asked.clone();
+        // As JS mounts one: it listens before it is put in the tree.
+        let create = |id| Op::Create { id, tag: Tag::View };
+        let mut ops = vec![
+            create(12),
+            create(14),
+            style_op(12, &[("height", Number(100.0))]),
+            Op::SetProp {
+                id: 12,
+                prop: Prop::CanDrop(Some(CanDrop::new(move |_: &DragValue| {
+                    asked.fetch_add(1, Relaxed);
+                    true
+                }))),
+            },
+        ];
+        ops.extend(listen(12, &DESTINATION));
+        apply(&mut c, ops);
+        c.commit();
+        let session = c.drag.session().unwrap();
+        c.drag_tick(session);
+        apply(&mut c, before.into_iter().collect());
+        c.commit();
+        c.drag_tick(session);
+        c.drag_tick(session);
+        assert_eq!(count.load(Relaxed), 0, "not while it is out of it: {case}");
+        apply(&mut c, vec![comes_in]);
+        c.commit();
+        c.drag_tick(session);
+        drag_events(&mut c);
+        send(&mut c, TouchPhase::Move, Mouse, 250.0);
+        send(&mut c, TouchPhase::End, Mouse, 251.0);
+        assert_eq!(count.load(Relaxed), 1, "{case}");
+        let drop = (12, EventKind::Drop, 11.0);
+        assert!(drag_events(&mut c).contains(&drop), "{case}");
+    }
+}
+
+#[test]
+fn every_destination_of_a_page_is_asked_as_the_page_comes_in() {
+    use PointerType::Mouse;
+    let mut c = board();
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    // Two pages out of the tree, the destinations of both by turns.
+    let mut ops = vec![create(20), create(40)];
+    for id in [22, 42, 24, 44, 26] {
+        ops.extend([create(id), insert(if id < 40 { 20 } else { 40 }, id)]);
+        ops.extend(listen(id, &DESTINATION));
+    }
+    apply(&mut c, ops);
+    c.commit();
     send(&mut c, TouchPhase::Start, Mouse, 10.0);
     send(&mut c, TouchPhase::Move, Mouse, 60.0);
-    drag_events(&mut c);
-    apply(&mut c, vec![Op::Release { id: 2 }]);
+    let session = c.drag.session().unwrap();
+    for (page, takes) in [
+        (20, [Some(true), None, Some(true), None, Some(true)]),
+        (40, [Some(true); 5]),
+    ] {
+        apply(&mut c, vec![insert(ROOT_ID, page)]);
+        c.commit();
+        c.drag_tick(session);
+        assert_eq!([22, 42, 24, 44, 26].map(|id| c.drag.takes(id)), takes);
+    }
+}
+
+#[test]
+fn a_row_bound_as_it_comes_in_is_asked_once() {
+    use PointerType::Mouse;
+    let mut c = board();
+    send(&mut c, TouchPhase::Start, Mouse, 10.0);
+    send(&mut c, TouchPhase::Move, Mouse, 60.0);
+    let session = c.drag.session().unwrap();
+    // As JS makes a list's cell: it listens, is put in, then is bound.
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let mut ops = vec![
+        create(14),
+        create(12),
+        style_op(12, &[("height", StyleValue::Number(100.0))]),
+    ];
+    ops.extend(listen(12, &DESTINATION));
+    ops.extend([insert(14, 12), insert(ROOT_ID, 14)]);
+    apply(&mut c, ops);
+    let cell = c.key(14).unwrap();
+    c.drag_cell_rebound(cell);
     c.commit();
-    assert_eq!(drag_events(&mut c), [(8, EventKind::DragLeave, 0.0)]);
-    assert!(c.drag.escape_window().is_none());
-    send(&mut c, TouchPhase::End, Mouse, 60.0);
-    assert!(drag_events(&mut c).is_empty());
+    drag_events(&mut c);
+    send(&mut c, TouchPhase::Move, Mouse, 250.0);
+    c.drag_tick(session);
+    c.drag_tick(session);
+    let of_row: Vec<_> = drag_events(&mut c)
+        .into_iter()
+        .filter(|e| e.0 == 12 && e.1 != EventKind::DragOver)
+        .collect();
+    assert_eq!(of_row, [(12, EventKind::DragEnter, 0.0)]);
+}
+
+#[test]
+fn a_release_right_after_a_page_came_in_drops_on_it() {
+    use PointerType::Mouse;
+    let mut c = board();
+    send(&mut c, TouchPhase::Start, Mouse, 10.0);
+    send(&mut c, TouchPhase::Move, Mouse, 60.0);
+    let mut ops = vec![
+        Op::Create {
+            id: 12,
+            tag: Tag::View,
+        },
+        style_op(12, &[("height", StyleValue::Number(100.0))]),
+    ];
+    ops.extend(listen(12, &DESTINATION));
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: 12,
+        before: None,
+    });
+    apply(&mut c, ops);
+    c.commit();
+    send(&mut c, TouchPhase::End, Mouse, 250.0);
+    assert!(drag_events(&mut c).contains(&(12, EventKind::Drop, 10.0)));
+}
+
+#[test]
+fn a_drag_of_a_closed_dialog_asks_nothing_in_the_next_one() {
+    use PointerType::Mouse;
+    for ops in leaves(30) {
+        let case = format!("{ops:?}");
+        let mut c = core();
+        add(&mut c, 30, Tag::Modal, ROOT_ID, &[]);
+        add(
+            &mut c,
+            2,
+            Tag::View,
+            30,
+            &[("height", StyleValue::Number(40.0))],
+        );
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::DragValue(Some(DragValue::new("bot"))),
+            }],
+        );
+        c.commit();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        assert!(c.drag.session().is_some());
+        // The next dialog may take the key of the one released.
+        apply(&mut c, ops);
+        add(&mut c, 50, Tag::Modal, ROOT_ID, &[]);
+        add(&mut c, 52, Tag::View, 50, &[]);
+        apply(&mut c, listen(52, &DESTINATION));
+        assert_ne!(c.drag.takes(52), Some(true), "{case}");
+    }
+}
+
+#[test]
+fn destinations_asked_together_are_each_asked_in_their_own_window_or_dialog() {
+    use PointerType::Mouse;
+    let mut c = core();
+    for dialog in [30, 60] {
+        add(&mut c, dialog, Tag::Modal, ROOT_ID, &[]);
+    }
+    // A popup of the first dialog, and a view of the window.
+    add(&mut c, 40, Tag::Overlay, 30, &[]);
+    add(&mut c, 80, Tag::View, ROOT_ID, &[]);
+    let source = [("height", StyleValue::Number(40.0))];
+    add(&mut c, 2, Tag::View, 30, &source);
+    let drag_value = Prop::DragValue(Some(DragValue::new("bot")));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: drag_value,
+        }],
+    );
+    // Two in each, so that one follows another of its own and of others'.
+    let mut destinations = Vec::new();
+    for (parent, takes) in [(30, true), (60, false), (40, true), (80, false)] {
+        for id in [parent + 2, parent + 4] {
+            add(&mut c, id, Tag::View, parent, &[]);
+            apply(&mut c, listen(id, &DESTINATION));
+            destinations.push((id, takes));
+        }
+    }
+    c.commit();
+    send(&mut c, TouchPhase::Start, Mouse, 10.0);
+    send(&mut c, TouchPhase::Move, Mouse, 60.0);
+    for (id, takes) in destinations {
+        assert_eq!(c.drag.takes(id), Some(takes), "{id}");
+    }
+}
+
+#[test]
+fn a_destination_that_listens_by_another_name_is_asked_as_it_comes_in() {
+    use PointerType::Mouse;
+    let mut c = board();
+    // As a Rust component whose view's root is another component: the
+    // listeners given to that one are its alias's.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 12,
+                tag: Tag::View,
+            },
+            style_op(12, &[("height", StyleValue::Number(100.0))]),
+        ],
+    );
+    c.alias(90, 12).unwrap();
+    let asked = CanDrop::new(|v: &DragValue| v.downcast_ref::<&str>() == Some(&"bot"));
+    apply(&mut c, listen(90, &DESTINATION));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 90,
+            prop: Prop::CanDrop(Some(asked)),
+        }],
+    );
+    send(&mut c, TouchPhase::Start, Mouse, 10.0);
+    send(&mut c, TouchPhase::Move, Mouse, 60.0);
+    assert_eq!(c.drag.takes(12), None);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 12,
+            before: None,
+        }],
+    );
+    c.commit();
+    let session = c.drag.session().unwrap();
+    c.drag_tick(session);
+    assert_eq!(c.drag.takes(12), Some(true));
+}
+
+#[test]
+fn a_popup_of_the_dialog_a_drag_is_in_is_asked_before_it_shows() {
+    use PointerType::Mouse;
+    // The dialog the popup goes in, or the surface beside it.
+    for (parent, takes) in [(30, true), (ROOT_ID, false)] {
+        let mut c = core();
+        add(&mut c, 30, Tag::Modal, ROOT_ID, &[]);
+        add(
+            &mut c,
+            2,
+            Tag::View,
+            30,
+            &[("height", StyleValue::Number(40.0))],
+        );
+        add(&mut c, 4, Tag::View, 30, &[]);
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::DragValue(Some(DragValue::new("bot"))),
+            }],
+        );
+        c.commit();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        // A destination in a popup, then another asked in the same batch,
+        // before the popup has a host.
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let create = |id, tag| Op::Create { id, tag };
+        let mut ops = vec![create(40, Tag::Overlay), create(42, Tag::View)];
+        ops.extend(listen(42, &DESTINATION));
+        ops.extend([insert(40, 42), insert(parent, 40)]);
+        ops.extend(listen(4, &DESTINATION));
+        apply(&mut c, ops);
+        c.commit();
+        let session = c.drag.session().unwrap();
+        c.drag_tick(session);
+        assert_eq!(c.drag.takes(42), Some(takes), "in {parent}");
+    }
+}
+
+#[test]
+fn a_destination_moved_out_of_a_closed_dialog_is_asked_whenever_that_is_released() {
+    use PointerType::Mouse;
+    for ops in leaves(30) {
+        let case = format!("{ops:?}");
+        let mut c = board();
+        add(&mut c, 30, Tag::Modal, ROOT_ID, &[]);
+        add(&mut c, 32, Tag::View, 30, &[]);
+        apply(&mut c, listen(32, &DESTINATION));
+        c.commit();
+        apply(&mut c, ops);
+        c.commit();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        assert_eq!(c.drag.takes(32), None, "{case}");
+        apply(
+            &mut c,
+            vec![Op::Insert {
+                parent: ROOT_ID,
+                child: 32,
+                before: None,
+            }],
+        );
+        c.commit();
+        let session = c.drag.session().unwrap();
+        c.drag_tick(session);
+        assert_eq!(c.drag.takes(32), Some(true), "{case}");
+    }
+}
+
+#[test]
+fn the_scroll_view_of_a_page_as_large_as_the_one_it_replaces_is_stepped() {
+    let mut c = scroll_around_view(0.0, 30.0);
+    hold(&mut c, 6, (10.0, 30.0));
+    c.component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch(TouchPhase::Move, PointerType::Mouse, 10.0, 296.0, &[6]),
+    );
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(2));
+    apply(&mut c, [6, 4, 2].map(|id| Op::Release { id }).into());
+    for (id, tag, parent, height) in [
+        (20, Tag::Scroll, ROOT_ID, 300.0),
+        (22, Tag::View, 20, 1000.0),
+        (24, Tag::View, 22, 30.0),
+    ] {
+        add(
+            &mut c,
+            id,
+            tag,
+            parent,
+            &[("height", StyleValue::Number(height))],
+        );
+    }
+    c.commit();
+    let session = c.drag.session().unwrap();
+    c.drag_tick(session);
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(20));
+}
+
+#[test]
+fn a_drag_ends_as_the_dialog_it_started_in_goes() {
+    use StyleValue::Number;
+    for next in ["tick", "move", "release"] {
+        for ops in leaves(30) {
+            let mut c = core();
+            add(&mut c, 30, Tag::Modal, ROOT_ID, &[]);
+            add(&mut c, 2, Tag::View, 30, &[("height", Number(40.0))]);
+            add(&mut c, 4, Tag::View, 30, &[("height", Number(100.0))]);
+            let mut wanted = listen(4, &DESTINATION);
+            wanted.push(Op::SetProp {
+                id: 2,
+                prop: Prop::DragValue(Some(DragValue::new("bot"))),
+            });
+            apply(&mut c, wanted);
+            c.commit();
+            send(&mut c, TouchPhase::Start, PointerType::Mouse, 10.0);
+            send(&mut c, TouchPhase::Move, PointerType::Mouse, 60.0);
+            assert_eq!(drag_events(&mut c)[0], (4, EventKind::DragEnter, 0.0));
+            apply(&mut c, ops);
+            c.commit();
+            match next {
+                "tick" => {
+                    let session = c.drag.session().expect("until it looks again");
+                    c.drag_tick(session);
+                }
+                "move" => send(&mut c, TouchPhase::Move, PointerType::Mouse, 70.0),
+                _ => send(&mut c, TouchPhase::End, PointerType::Mouse, 60.0),
+            }
+            assert!(c.drag.session().is_none());
+            assert!(c.drag.escape_window().is_none());
+            assert!(drag_events(&mut c).is_empty());
+        }
+    }
 }
 
 #[test]
@@ -925,7 +1445,9 @@ fn a_view_moved_from_its_place_clips_where_it_is_drawn() {
             Tag::View,
             &[("overflow", Str("hidden")), ("transform", Str(by))],
         );
-        assert_eq!(over(&mut c, 2, 220.0, 160.0).map(|o| o.0), Some(6), "{by}");
+        // The destination moves with the clip: it starts at 190, not 150.
+        assert_eq!(over(&mut c, 2, 160.0, 160.0), None, "{by}");
+        assert_eq!(over(&mut c, 2, 220.0, 160.0), Some((6, 30.0, 10.0)), "{by}");
         assert_eq!(over(&mut c, 2, 245.0, 160.0), None, "{by}");
     }
     // A scale is not worked out: it cuts nothing off.
@@ -955,13 +1477,37 @@ fn a_view_moved_from_its_place_clips_where_it_is_drawn() {
     add(&mut c, 8, Tag::Scroll, 6, &[("height", Number(200.0))]);
     add(&mut c, 10, Tag::View, 8, &[("height", Number(1500.0))]);
     add(&mut c, 12, Tag::View, ROOT_ID, &[("height", Number(20.0))]);
+    // Unlike 10, this small target is entirely off screen without pinning.
+    add(&mut c, 14, Tag::View, 10, &[("height", Number(30.0))]);
     apply(&mut c, listen(10, &DESTINATION));
+    apply(&mut c, listen(14, &DESTINATION));
     hold(&mut c, 12, (15.0, 410.0));
     for offset in [0.0, 500.0] {
         c.set_scroll_offset(2, point(px(0.0), px(offset)), u32::MAX);
-        assert_eq!(over(&mut c, 12, 15.0, 100.0).map(|o| o.0), Some(10));
+        assert_eq!(over(&mut c, 12, 15.0, 15.0), Some((14, 15.0, 15.0)));
+        assert_eq!(over(&mut c, 12, 15.0, 100.0), Some((10, 15.0, 100.0)));
         assert_eq!(over(&mut c, 12, 15.0, 250.0), None, "{offset}");
     }
+}
+
+#[test]
+fn a_drag_reaches_a_destination_translated_past_its_layout_box() {
+    use StyleValue::Str;
+    let mut c = clipping(
+        Tag::View,
+        &[
+            ("overflow", Str("hidden")),
+            ("transform", Str("translateX(-40px)")),
+        ],
+    );
+    // Shown from 110 to 160, laid out from 150. The pointer is ten
+    // points inside the visible edge, both on the way in and on release.
+    assert_eq!(over(&mut c, 2, 120.0, 160.0), Some((6, 10.0, 10.0)));
+    assert_eq!(data(&c, 6), ["drag-over"]);
+    let drop = hears(&mut c, TouchPhase::End, 120.0, 160.0);
+    assert_eq!(drop.len(), 1);
+    assert_eq!((drop[0].0, drop[0].1), (6, EventKind::Drop));
+    assert_eq!(drop[0].2.position, point(px(10.0), px(10.0)));
 }
 
 #[test]
@@ -1069,6 +1615,49 @@ fn a_popup_in_a_scroll_view_is_not_clipped_by_it() {
     assert_eq!(over(&mut c, 2, 210.0, 210.0), Some((8, 10.0, 10.0)));
     // Its own clip counts.
     assert_eq!(over(&mut c, 2, 260.0, 210.0), None);
+}
+
+#[test]
+fn a_destination_and_scroll_edge_moved_into_another_root_stop_taking_a_drag() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(0.0, 0.0, 20.0, 20.0));
+    add(
+        &mut c,
+        4,
+        Tag::Scroll,
+        ROOT_ID,
+        &at(100.0, 100.0, 100.0, 100.0),
+    );
+    add(
+        &mut c,
+        6,
+        Tag::View,
+        4,
+        &[("width", Number(100.0)), ("height", Number(1000.0))],
+    );
+    apply(&mut c, listen(6, &DESTINATION));
+    hold(&mut c, 2, (15.0, 10.0));
+    assert_eq!(over(&mut c, 2, 150.0, 196.0), Some((6, 50.0, 96.0)));
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(4));
+    let boxes = [4, 6].map(|id| c.shown(c.key(id).unwrap()).unwrap());
+    let session = c.drag.session().unwrap();
+
+    // Same boxes and same drag, but the pointer is outside this modal's page.
+    add(&mut c, 8, Tag::Modal, ROOT_ID, &[]);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 8,
+            child: 4,
+            before: None,
+        }],
+    );
+    c.commit();
+    assert_eq!([4, 6].map(|id| c.shown(c.key(id).unwrap()).unwrap()), boxes);
+    assert_eq!(over(&mut c, 2, 150.0, 196.0), None);
+    assert_eq!(c.drag.session(), Some(session));
+    assert_eq!(c.auto_scroll(), None);
 }
 
 #[test]
@@ -1306,6 +1895,184 @@ fn zooming_under_a_held_drag_brings_a_destination_to_it_and_away() {
 }
 
 #[test]
+fn a_held_drag_notices_a_frame_change_without_a_page_measurement() {
+    let mut c = zoomed(1.0);
+    let session = c.drag.session().unwrap();
+    assert!(hears(&mut c, TouchPhase::Move, 80.0, 90.0).is_empty());
+    c.drag_tick(session);
+    assert!(drag_events(&mut c).is_empty());
+    // Move 6 under the resting pointer without a scroll or a new commit.
+    let key = c.key(6).unwrap();
+    let mut frame = c.nodes[key as usize].frame;
+    frame.origin.x = px(60.0);
+    frame.origin.y = px(40.0);
+    c.set_frame(key, frame);
+    c.drag_tick(session);
+    assert_eq!(
+        drag_events(&mut c),
+        [
+            (6, EventKind::DragEnter, 0.0),
+            (6, EventKind::DragOver, 10.0)
+        ]
+    );
+}
+
+#[test]
+fn a_held_drag_follows_a_translation_from_its_own_drag_over_style() {
+    let mut c = zoomed(2.0);
+    let session = c.drag.session().unwrap();
+    apply(
+        &mut c,
+        vec![class_op(6, "data-drag-over:translate-y-[5px]")],
+    );
+    c.commit();
+    assert_eq!(over(&mut c, 2, 80.0, 80.0), Some((6, 20.0, 10.0)));
+
+    // Moving the flag restyles 6 without a scroll, a new frame or a move.
+    c.drag_tick(session);
+    assert_eq!(drag_events(&mut c), [(6, EventKind::DragOver, 5.0)]);
+    c.drag_tick(session);
+    assert!(drag_events(&mut c).is_empty());
+    let drop = hears(&mut c, TouchPhase::End, 80.0, 80.0);
+    assert_eq!(drop.len(), 1);
+    assert_eq!((drop[0].0, drop[0].1), (6, EventKind::Drop));
+    assert_eq!(drop[0].2.position, point(px(20.0), px(5.0)));
+}
+
+#[test]
+fn a_drag_shares_a_translated_parent_but_only_one_branch_falls_back_to_layout() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(280.0, 0.0, 40.0, 40.0));
+    add(&mut c, 4, Tag::Scroll, ROOT_ID, &at(0.0, 0.0, 260.0, 300.0));
+    let content = [
+        ("height", Number(600.0)),
+        ("transform", Str("translateX(40px)")),
+    ];
+    add(&mut c, 6, Tag::View, 4, &content);
+    for (column, x) in [(8, 0.0), (10, 100.0)] {
+        let mut style = at(x, 0.0, 100.0, 100.0).to_vec();
+        if column == 10 {
+            style.push(("transform", Str("scale(2)")));
+        }
+        add(&mut c, column, Tag::View, 6, &style);
+        let row = column + 4;
+        add(&mut c, row, Tag::View, column, &at(0.0, 40.0, 40.0, 40.0));
+        apply(&mut c, listen(row, &DESTINATION));
+    }
+    hold(&mut c, 2, (300.0, 20.0));
+    for scroll in [0.0, 20.0] {
+        c.set_scroll_offset(4, point(px(0.0), px(scroll)), u32::MAX);
+        let y = 50.0 - scroll;
+        assert_eq!(over(&mut c, 2, 50.0, y), Some((12, 10.0, 10.0)));
+        assert_eq!(over(&mut c, 2, 110.0, y), Some((14, 10.0, 10.0)));
+        assert_eq!(over(&mut c, 2, 150.0, y), None);
+    }
+    // Removing the scale makes this branch inherit the translation too.
+    apply(&mut c, vec![style_op(10, &at(100.0, 0.0, 100.0, 100.0))]);
+    c.commit();
+    assert_eq!(over(&mut c, 2, 150.0, 30.0), Some((14, 10.0, 10.0)));
+    apply(&mut c, vec![Op::Release { id: 6 }]);
+    assert_eq!(over(&mut c, 2, 150.0, 30.0), None);
+}
+
+#[test]
+fn a_translated_row_hears_which_half_the_drag_is_over_and_drops_on() {
+    let mut row = at(20.0, 10.0, 40.0, 40.0).to_vec();
+    row.push(("transform", StyleValue::Str("translateY(40px)")));
+    for zoom in [0.5, 1.0, 2.0] {
+        for y in [10.0, 30.0] {
+            let mut c = zoomed(zoom);
+            apply(&mut c, vec![style_op(6, &row)]);
+            c.commit();
+            // The row starts 50 points into the scroll view's content.
+            let (x, page_y) = (30.0 * zoom, 40.0 + (50.0 + y) * zoom);
+            assert_eq!(over(&mut c, 2, x, page_y), Some((6, 10.0, y)));
+            let drop = hears(&mut c, TouchPhase::End, x, page_y);
+            assert_eq!(drop.len(), 1);
+            let (id, kind, e) = &drop[0];
+            assert_eq!((*id, *kind), (6, EventKind::Drop));
+            assert_eq!(e.position, point(px(10.0), px(y)));
+            assert_eq!(e.position.y.0 > e.size.height.0 / 2.0, y > 20.0);
+        }
+    }
+}
+
+#[test]
+fn a_destination_translated_under_zoom_moves_away_before_release() {
+    let mut c = zoomed(2.0);
+    let frame = at(20.0, 10.0, 40.0, 20.0);
+    let mut moved = frame.to_vec();
+    moved.push(("transform", StyleValue::Str("translateX(100%)")));
+    apply(&mut c, vec![style_op(6, &moved)]);
+    c.commit();
+    // From 40..120 to 120..200 on screen, still 40 points wide in events.
+    assert_eq!(over(&mut c, 2, 80.0, 80.0), None);
+    assert_eq!(over(&mut c, 2, 160.0, 80.0), Some((6, 20.0, 10.0)));
+    apply(&mut c, vec![style_op(6, &frame)]);
+    c.commit();
+    let heard = hears(&mut c, TouchPhase::End, 160.0, 80.0);
+    assert!(!heard.iter().any(|(_, kind, _)| *kind == EventKind::Drop));
+}
+
+#[test]
+fn a_scroll_edge_can_move_under_a_resting_drag() {
+    let mut c = zoomed(1.0);
+    hears(&mut c, TouchPhase::Move, 100.0, 176.0);
+    assert!(c.auto_scroll().is_none());
+    // A new scroll view ends four points below the pointer.
+    add(&mut c, 8, Tag::Scroll, 4, &at(20.0, 60.0, 120.0, 80.0));
+    add(
+        &mut c,
+        10,
+        Tag::View,
+        8,
+        &[("height", StyleValue::Number(1000.0))],
+    );
+    c.commit();
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(8));
+    // Its edge scrolls away and back without a pointer move.
+    c.set_scroll_offset(4, point(px(0.0), px(40.0)), u32::MAX);
+    assert!(c.auto_scroll().is_none());
+    c.set_scroll_offset(4, point(px(0.0), px(0.0)), u32::MAX);
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(8));
+
+    // A different scroll view takes its place between ticks. There are
+    // just as many nodes, but the replacement is near the pointer.
+    hears(&mut c, TouchPhase::Move, 100.0, 216.0);
+    assert!(c.auto_scroll().is_none());
+    let count = c.nodes.len();
+    apply(&mut c, vec![Op::Release { id: 10 }, Op::Release { id: 8 }]);
+    add(&mut c, 12, Tag::Scroll, 4, &at(20.0, 100.0, 120.0, 80.0));
+    add(
+        &mut c,
+        14,
+        Tag::View,
+        12,
+        &[("height", StyleValue::Number(1000.0))],
+    );
+    c.commit();
+    assert_eq!(c.nodes.len(), count);
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(12));
+}
+
+#[test]
+fn a_translated_scroll_view_steps_at_its_drawn_edge() {
+    use StyleValue::{Number, Str};
+    let mut c = zoomed(2.0);
+    let mut style = at(20.0, 10.0, 60.0, 80.0).to_vec();
+    style.push(("transform", Str("translateY(50%)")));
+    add(&mut c, 8, Tag::Scroll, 4, &style);
+    add(&mut c, 10, Tag::View, 8, &[("height", Number(1000.0))]);
+    c.commit();
+    // Before translation the bottom was at 40 + 90 * 2, now 40 + 130 * 2.
+    hears(&mut c, TouchPhase::Move, 100.0, 212.0);
+    assert_eq!(c.auto_scroll(), None);
+    hears(&mut c, TouchPhase::Move, 100.0, 292.0);
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(8));
+}
+
+#[test]
 fn a_scroll_view_in_a_zoomed_one_steps_near_its_edge_as_it_shows() {
     use StyleValue::Number;
     for zoom in [0.5, 1.0, 2.0] {
@@ -1335,6 +2102,152 @@ fn a_scroll_view_in_a_zoomed_one_steps_near_its_edge_as_it_shows() {
     }
 }
 
+fn add_destinations(
+    c: &mut Core<FakeEngine>,
+    root: NodeId,
+    rows: u32,
+    columns: u32,
+    wrappers: u32,
+    translated: bool,
+) {
+    let mut ids = (10..).step_by(2);
+    for column in 0..columns {
+        let mut parent = root;
+        if columns > 1 {
+            parent = ids.next().unwrap();
+            let x = column as f32 * 50.0;
+            add(c, parent, Tag::View, root, &at(x, 0.0, 50.0, 480.0));
+        }
+        for row in 0..rows / columns {
+            let mut view = parent;
+            for depth in 0..=wrappers {
+                let id = ids.next().unwrap();
+                let y = if depth == 0 { row as f32 * 40.0 } else { 0.0 };
+                add(c, id, Tag::View, view, &at(0.0, y, 50.0, 40.0));
+                view = id;
+            }
+            if translated {
+                apply(c, vec![class_op(view, "translate-x-2")]);
+            }
+            apply(c, listen(view, &DESTINATION));
+        }
+    }
+}
+
+/// Moving within a row can reuse its geometry. Crossing rows changes
+/// `data-drag-over`. Neither case scrolls or commits between moves.
+#[test]
+#[ignore]
+fn per_move_cost_of_a_drag_without_scrolling() {
+    for (rows, columns, wrappers, translated, crossing) in [
+        (2000, 1, 0, false, true),
+        (2000, 1, 0, false, false),
+        (50, 1, 0, false, false),
+        (2000, 1, 0, true, false),
+        (3, 1, 4, false, false),
+        (200, 5, 0, false, false),
+        (200, 5, 1, false, true),
+        (1000, 1, 2, false, true),
+        (1000, 1, 2, false, false),
+    ] {
+        let mut c = core();
+        add(&mut c, 2, Tag::View, ROOT_ID, &at(280.0, 0.0, 40.0, 40.0));
+        add_destinations(&mut c, ROOT_ID, rows, columns, wrappers, translated);
+        hold(&mut c, 2, (300.0, 20.0));
+        let ys = [20.0, if crossing { 60.0 } else { 21.0 }];
+        let hit = ys.map(|y| {
+            hears(&mut c, TouchPhase::Move, 20.0, y)
+                .into_iter()
+                .find(|e| e.1 == EventKind::DragOver)
+                .expect("over a destination")
+                .0
+        });
+        assert_eq!(hit[0] != hit[1], crossing);
+
+        let moves = ys.map(|y| touch(TouchPhase::Move, PointerType::Mouse, 20.0, y, &[2, ROOT_ID]));
+        let mut events = Vec::new();
+        let mut times = [0.0; 21];
+        for time in &mut times {
+            let start = std::time::Instant::now();
+            for i in 0..32 {
+                c.component_event(ROOT_ID, EventKind::Touch, &moves[i % 2]);
+                c.take_events(&mut events);
+                events.clear();
+            }
+            *time = start.elapsed().as_secs_f64() * 1e9 / 32.0;
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{rows} rows, {columns} columns, {wrappers} wrappers, translated={translated}, crossing={crossing}: {:.1} ns/move",
+            times[times.len() / 2]
+        );
+    }
+}
+
+/// Measure just the first move after a scroll step. Each step invalidates
+/// the boxes even though the pointer stays over the same destination.
+#[test]
+#[ignore]
+fn per_move_cost_of_a_drag_after_scrolling() {
+    use StyleValue::{Number, Str};
+    for style in ["plain", "translated", "sticky"] {
+        for (rows, columns, wrappers) in [
+            (2000, 1, 0),
+            (1000, 1, 1),
+            (1000, 1, 2),
+            (1000, 1, 3),
+            (200, 5, 0),
+            (200, 5, 1),
+            (12, 3, 3),
+            (3, 1, 20),
+            (1, 1, 0),
+        ] {
+            let mut c = core();
+            add(&mut c, 2, Tag::View, ROOT_ID, &at(280.0, 0.0, 40.0, 40.0));
+            add(&mut c, 4, Tag::Scroll, ROOT_ID, &at(0.0, 0.0, 260.0, 300.0));
+            let height = (rows / columns) as f32 * 40.0 + 500.0;
+            add(&mut c, 6, Tag::View, 4, &[("height", Number(height))]);
+            if style == "sticky" {
+                let sticky = [
+                    ("position", Str("sticky")),
+                    ("top", Number(0.0)),
+                    ("height", Number(4.0)),
+                ];
+                add(&mut c, 8, Tag::View, 6, &sticky);
+            }
+            add_destinations(&mut c, 6, rows, columns, wrappers, style == "translated");
+            hold(&mut c, 2, (300.0, 20.0));
+            assert_eq!(c.pinning_scrolls > 0, style == "sticky");
+            let hit = over(&mut c, 2, 20.0, 20.0).expect("over a destination");
+            let moves = [20.0, 21.0]
+                .map(|y| touch(TouchPhase::Move, PointerType::Mouse, 20.0, y, &[2, ROOT_ID]));
+            let mut events = Vec::new();
+            let mut times = [0.0; 11];
+            for time in &mut times {
+                let mut elapsed = std::time::Duration::ZERO;
+                for i in 0..16 {
+                    c.set_scroll_offset(4, point(px(0.0), px(1.0 + (i % 2) as f32)), u32::MAX);
+                    let start = std::time::Instant::now();
+                    c.component_event(ROOT_ID, EventKind::Touch, &moves[i % 2]);
+                    elapsed += start.elapsed();
+                    c.take_events(&mut events);
+                    events.clear();
+                }
+                *time = elapsed.as_secs_f64() * 1e9 / 16.0;
+            }
+            assert_eq!(
+                over(&mut c, 2, 20.0, 20.0),
+                Some((hit.0, hit.1, hit.2 + 2.0))
+            );
+            times.sort_by(f64::total_cmp);
+            println!(
+                "scroll {style}, {rows} rows, {columns} columns, {wrappers} wrappers: {:.1} ns/move",
+                times[times.len() / 2]
+            );
+        }
+    }
+}
+
 /// What a drag costs per frame on a dense page, against the 8.3 ms frame of
 /// a 120 Hz display: a scroll view of `rows` destinations, each a row of
 /// four views with a horizontal scroll view of its own, one drag held near
@@ -1344,8 +2257,19 @@ fn a_scroll_view_in_a_zoomed_one_steps_near_its_edge_as_it_shows() {
 #[test]
 #[ignore]
 fn per_frame_cost_of_a_drag_on_a_dense_page() {
+    for (rows, style) in [
+        (50, "plain"),
+        (2000, "plain"),
+        (2000, "sticky"),
+        (2000, "translated"),
+    ] {
+        println!("{style}, {rows} rows");
+        drag_on_a_dense_page(rows, style);
+    }
+}
+
+fn dense_page(rows: u32, wrappers: u32, style: &str) -> Core<FakeEngine> {
     use StyleValue::Number;
-    let rows: u32 = 2000;
     let mut c = core();
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
     add(
@@ -1367,6 +2291,18 @@ fn per_frame_cost_of_a_drag_on_a_dense_page() {
         id
     };
     for row in 0..rows {
+        let mut parent = 6;
+        for _ in 0..wrappers {
+            let id = alloc();
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(style_op(id, &[("height", Number(40.0))]));
+            ops.push(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+            parent = id;
+        }
         let target = alloc();
         ops.push(Op::Create {
             id: target,
@@ -1380,11 +2316,16 @@ fn per_frame_cost_of_a_drag_on_a_dense_page() {
             ],
         ));
         ops.push(Op::Insert {
-            parent: 6,
+            parent,
             child: target,
             before: None,
         });
         ops.extend(listen(target, &DESTINATION));
+        match style {
+            "sticky" if row == 0 => ops.push(class_op(target, "sticky top-0")),
+            "translated" => ops.push(class_op(target, "translate-x-2")),
+            _ => {}
+        }
         if row % 2 == 0 {
             ops.push(Op::SetProp {
                 id: target,
@@ -1425,6 +2366,58 @@ fn per_frame_cost_of_a_drag_on_a_dense_page() {
     }
     apply(&mut c, ops);
     c.commit();
+    c
+}
+
+/// Measure a tick with the pointer still, first without movement and then
+/// just after a scroll report, before a pointer move can refresh any boxes.
+#[test]
+#[ignore]
+fn per_tick_cost_of_a_drag() {
+    for (rows, wrappers, style) in [
+        (2000, 0, "plain"),
+        (2000, 0, "translated"),
+        (2000, 0, "sticky"),
+        (50, 0, "plain"),
+        (3, 20, "plain"),
+    ] {
+        let mut c = dense_page(rows, wrappers, style);
+        hold(&mut c, 2, (300.0, 10.0));
+        let hit = over(&mut c, 2, 150.0, 100.0).expect("over a destination");
+        let session = c.drag.session().unwrap();
+        assert!(c.auto_scroll().is_none());
+        let mut events = Vec::new();
+        for scrolling in [false, true] {
+            let mut times = [0.0; 11];
+            for time in &mut times {
+                let mut elapsed = std::time::Duration::ZERO;
+                for i in 0..32 {
+                    if scrolling {
+                        c.set_scroll_offset(4, point(px(0.0), px(1.0 + (i % 2) as f32)), u32::MAX);
+                    }
+                    let start = std::time::Instant::now();
+                    c.drag_tick(session);
+                    elapsed += start.elapsed();
+                    c.take_events(&mut events);
+                    events.clear();
+                }
+                *time = elapsed.as_secs_f64() * 1e9 / 32.0;
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "tick {style}, {rows} rows, {wrappers} wrappers, scrolling={scrolling}: {:.1} ns/tick",
+                times[times.len() / 2]
+            );
+        }
+        assert_eq!(
+            over(&mut c, 2, 150.0, 100.0),
+            Some((hit.0, hit.1, hit.2 + 2.0))
+        );
+    }
+}
+
+fn drag_on_a_dense_page(rows: u32, style: &str) {
+    let mut c = dense_page(rows, 0, style);
     let nodes = c.nodes.len();
     let at = |y: f32| {
         touch(

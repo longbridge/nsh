@@ -94,6 +94,7 @@ impl<M: TextEngine> Core<M> {
             cull_settled_reclaim_epoch: u64::MAX,
             cull_settled_holders: Vec::new(),
             cull_witness: Default::default(),
+            tab_beside: Default::default(),
             cull_walking: false,
             columns: rustc_hash::FxHashMap::default(),
             hit_epoch: 0,
@@ -108,7 +109,6 @@ impl<M: TextEngine> Core<M> {
             placeholders_resized: false,
             attachments_resized: false,
             attachments_fitted: Vec::new(),
-            attached_keys: Vec::new(),
             containers: Vec::new(),
             left_containers: 0,
             outer_asked: Vec::new(),
@@ -266,6 +266,7 @@ impl<M: TextEngine> Core<M> {
             audio_players: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             temp_session: None,
+            left_too: None,
         }
     }
 

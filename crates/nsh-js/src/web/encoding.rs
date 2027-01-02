@@ -136,7 +136,7 @@ native!(
         let bytes = if js::is_undefined(input) {
             Vec::new()
         } else {
-            js::buffer_source(cx, input).ok_or_else(|| {
+            js::buffer_source(cx, input)?.ok_or_else(|| {
                 js::type_error(cx, "The provided value is not an ArrayBuffer or ArrayBufferView")
             })?
         };
