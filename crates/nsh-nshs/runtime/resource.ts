@@ -8,7 +8,7 @@
 // starts a load; the effect's cleanup aborts the load and marks it as no
 // longer counting, so a load superseded or orphaned changes nothing when it
 // ends. The load's `signal` is an `AbortController`'s (`nsh:globals`).
-import { batch, Cell, Computation, computation, derive, lookup, memo, notify, onCleanup, parkable, provide, runNew as runComputation, settle, track, untracked, write } from "nsh-reactive";
+import { batch, Cell, CLEAN, Computation, computation, current, derive, lookup, memo, notify, onCleanup, parkable, provide, runNew as runComputation, settle, track, untracked, write } from "nsh-reactive";
 import type { Resource, ResourceInfo, ResourceState } from "nsh:decl.d.ts";
 import type { JSX } from "nsh:types";
 
@@ -266,7 +266,7 @@ export function computedOrResource<T, A>(
   if (made === null) {
     parkable(c, [cell]);
     return (): T => {
-      settle(c);
+      if (c.state !== CLEAN) current(c);
       track(cell);
       return cell.value as T;
     };
@@ -274,6 +274,14 @@ export function computedOrResource<T, A>(
   made.hold();
   made.from(c);
   return made.face();
+}
+
+/** Brings `c`, which sets the `cell` of a `linkedSignal`, up to date for the
+ * app reading it: one whose last run threw runs again only while there is no
+ * value, as one the app set since holds. */
+function settleLinked(c: Computation, cell: Cell<any>): void {
+  if (cell.value === undefined) current(c);
+  else settle(c);
 }
 
 /** `linkedSignal(fn)`: a signal set to `fn()` again whenever what it reads
@@ -287,19 +295,31 @@ export function linkedSignal(fn: () => any, options?: any): any {
     const v = fn();
     if (first) {
       first = false;
-      cell.value = v;
-      return;
+      if (cell.value === undefined) {
+        cell.value = v;
+        return;
+      }
+      // (The first run threw, and the app set a value since.)
     }
     write(cell, v);
   });
   runComputation(c);
   const read = (): any => {
-    settle(c);
+    if (c.state !== CLEAN) settleLinked(c, cell);
     track(cell);
     return cell.value;
   };
-  read.set = (next: any): void => write(cell, next);
-  read.update = (f: (v: any) => any): void => write(cell, f(cell.value));
+  // (Up to date first, or the run still to come would replace the value.)
+  read.set = (next: any): void => {
+    if (c.state !== CLEAN) current(c);
+    write(cell, next);
+  };
+  read.update = (f: (v: any) => any): void => {
+    if (c.state !== CLEAN) settleLinked(c, cell);
+    const next = f(cell.value);
+    if (c.state !== CLEAN) current(c);
+    write(cell, next);
+  };
   return read;
 }
 
