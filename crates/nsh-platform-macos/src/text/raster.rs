@@ -33,6 +33,12 @@
 //! of sight when its batch is applied drops its raster
 //! ([`super::drop_raster`]), so no picture waits for a view that may never
 //! show.
+//!
+//! A text with a blurred shadow is the exception: Core Graphics would blur
+//! the shadow of each of its runs on the main thread. Recolored, a short one
+//! is painted here again, and whatever is left to the main thread is painted
+//! there as it is here ([`repaint`]), of a long text only the lines that
+//! changed.
 
 use std::{
     any::Any,
@@ -45,8 +51,8 @@ use std::{
 
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
 use nsh_core::{
-    AttributedText, Bounds, Command, MountBatch, MountItem, NodeId, Points, TextLayout, ViewKind,
-    desktop::DesktopCommand,
+    AttributedText, Bounds, Color, Command, MountBatch, MountItem, NodeId, Points, TextLayout,
+    ViewKind, canvas::Damage, desktop::DesktopCommand,
 };
 use objc2::rc::Retained;
 use objc2_core_foundation::{
@@ -730,7 +736,14 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
                 .and_then(Weak::upgrade)
                 .is_some_and(|prev| Arc::ptr_eq(&prev, &layout.0));
             state.layouts.insert(id, Arc::downgrade(&layout.0));
-            if same_layout && !resized.contains(&id) {
+            // Only its colors changed: the main thread draws those lines again,
+            // unless they have a blurred shadow. Not even those did if it is
+            // still in its atlas, or only now leaves that for another.
+            let recolored = same_layout && !resized.contains(&id);
+            let unchanged =
+                || state.homes.contains_key(&id) || moves.iter().any(|moved| moved.id == id);
+            let sharp = || text.shadow.is_none_or(|shadow| shadow.radius.0 <= 0.0);
+            if recolored && (sharp() || unchanged()) {
                 return None;
             }
             // Skip texts strictly outside a clipping ancestor's viewport (e.g.
@@ -748,7 +761,7 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
             } else {
                 super::underline_overflow(layout)
             };
-            Some(Job {
+            let job = Job {
                 id,
                 created: created.contains(&id),
                 clips,
@@ -763,7 +776,15 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
                     super::overflow_width(text, *content, size.width.0 as CGFloat, false),
                     size.height.0 as CGFloat + below,
                 ),
-            })
+            };
+            // Of a long one the main thread draws only a part ([`Job::part`]).
+            let short = || {
+                job.blurred(scale).is_some()
+                    && job
+                        .pixels(scale)
+                        .is_some_and(|(_, h)| h <= ATLAS_ITEM_HEIGHT)
+            };
+            (!recolored || short()).then_some(job)
         })
         .collect();
     (jobs, moves)
@@ -1331,14 +1352,60 @@ impl Target<'_> {
                 row,
                 size: (w, h),
             };
-            self.job.draw(cx, laid, scale, pixels);
+            self.job
+                .draw(cx, laid, scale, pixels, Look::default(), None);
         }
         CGContext::restore_g_state(c);
         self.raster(scale)
     }
 }
 
-/// A text of a batch to paint.
+/// What a view shows its text with that the text itself does not tell.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Look {
+    /// An animated or transitioning color, over the spans' own.
+    pub(super) color: Option<Color>,
+    /// The characters highlighted in the picture itself.
+    pub(super) selected: Option<(u32, u32)>,
+}
+
+/// A picture that [`repaint`] made, to draw only what changes in it the next
+/// time.
+pub(super) struct Painted {
+    /// Its surface's address: it is the picture while the layer shows it.
+    surface: usize,
+    text: Arc<AttributedText>,
+    look: Look,
+    /// Its layer's bounds and density, and the view's size without a shadow.
+    layer: CGRect,
+    scale: CGFloat,
+    view: CGSize,
+    /// Where its shadow was cast from ([`Job::draw`]).
+    grid: (isize, isize),
+}
+
+/// The rows `from` to `to` of a picture `height` rows high, and those from
+/// `top` to `end`, whose glyphs cast into them.
+struct Part {
+    from: usize,
+    to: usize,
+    top: usize,
+    end: usize,
+    height: usize,
+    /// [`Painted::grid`].
+    grid: (isize, isize),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many pictures this thread drew a part of alone.
+    pub(super) static PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The fewest lines of a text of which a part is worth drawing alone.
+const PART_LINES: usize = 6;
+
+/// A text to paint: of a batch, or for its view ([`repaint`]).
 struct Job {
     id: NodeId,
     /// Its view is new in this batch.
@@ -1408,8 +1475,12 @@ impl Job {
     /// Its picture's size in pixels at `scale`, if it is painted off the
     /// main thread at all.
     fn pixels(&self, scale: CGFloat) -> Option<(usize, usize)> {
-        let paint = self.paint_size()?;
-        let (w, h) = ((paint.width * scale).ceil(), (paint.height * scale).ceil());
+        Self::in_pixels(self.paint_size()?, scale)
+    }
+
+    /// A picture of `size` points in pixels, unless it is too large.
+    fn in_pixels(size: CGSize, scale: CGFloat) -> Option<(usize, usize)> {
+        let (w, h) = ((size.width * scale).ceil(), (size.height * scale).ceil());
         if !(w >= 1.0 && h >= 1.0) || w > MAX_SIDE as CGFloat || h > MAX_SIDE as CGFloat {
             return None;
         }
@@ -1526,7 +1597,8 @@ impl Job {
         pixels: Picture,
         shadow: blur::Shadow,
         [left, top, right, bottom]: [usize; 4],
-    ) -> Option<()> {
+        color: Option<Color>,
+    ) -> Option<Option<(isize, isize)>> {
         let (w, h) = pixels.size;
         let wide = left + w + right;
         let strips = [
@@ -1553,7 +1625,7 @@ impl Job {
                         (top as CGFloat - y as CGFloat) / scale - origin.y,
                     );
                     let (text, content) = (&self.text, self.content);
-                    super::paint_in(cx, text, laid, content, None, None, None, self.size);
+                    super::paint_in(cx, text, laid, content, None, color, None, self.size);
                 })?;
             }
             let (row, size) = (w * 4, (w, h));
@@ -1567,71 +1639,196 @@ impl Job {
         };
         // SAFETY: as the caller's, and the strips' own memory, kept until
         // here.
-        unsafe { blur::cast(blur::Source(&source), pixels, shadow) };
+        let grid = unsafe { blur::cast(blur::Source(&source), pixels, shadow, None) };
         drop(memory);
-        Some(())
+        Some(grid.map(|(x, y)| (x - left as isize, y - top as isize)))
     }
 
     /// Draws it in `cx`, in points from its picture's top left, y down.
-    /// `pixels` are the picture's in the context's memory.
+    /// `pixels` are the picture's in the context's memory. Returns where its
+    /// blurred shadow was cast from ([`blur::cast`]), for a part of it to go
+    /// on from.
+    ///
+    /// Of a `part`, `pixels` are its rows from the top to the end, and none
+    /// of it is cast where ink that passes the picture may cast into them.
     ///
     /// # Safety
     ///
     /// `pixels` are empty, writable and this call's alone.
-    unsafe fn draw(&self, cx: &CGContext, laid: &CoreTextLayout, scale: CGFloat, pixels: Picture) {
+    unsafe fn draw(
+        &self,
+        cx: &CGContext,
+        laid: &CoreTextLayout,
+        scale: CGFloat,
+        pixels: Picture,
+        Look { color, selected }: Look,
+        part: Option<&Part>,
+    ) -> Option<(isize, isize)> {
         let c = Some(cx);
         let origin = self.layer().origin;
+        if let Some(part) = part {
+            CGContext::translate_ctm(c, 0.0, -(part.top as CGFloat) / scale);
+        }
         if origin != CGPoint::ZERO {
             CGContext::translate_ctm(c, -origin.x, -origin.y);
         }
         let (text, content, plain) = (&self.text, self.content, self.size);
         let Some(shadow) = self.blurred(scale) else {
             let base = Some(pixel_space(scale));
-            super::paint_in(cx, text, laid, content, None, None, base, plain);
-            return;
+            super::paint_in(cx, text, laid, content, selected, color, base, plain);
+            return None;
         };
-        super::paint_in(cx, text, laid, content, None, None, None, plain);
+        super::paint_in(cx, text, laid, content, None, color, None, plain);
         CGContext::flush(c);
         let clip = super::clip_of(content, laid, plain);
         // SAFETY: as the caller's; the context has drawn what it was given.
-        unsafe {
+        let cast = unsafe {
             // Ink may pass the picture (an accent above a short line, a
             // leaning letter) and its shadow fall into it. Clipped glyphs
             // cast nothing from there.
             let past = match clip {
                 None => {
-                    let (w, h) = pixels.size;
+                    let (w, h) = (pixels.size.0, part.map_or(pixels.size.1, |p| p.height));
                     let size = CGSize::new(w as CGFloat / scale, h as CGFloat / scale);
                     let (inked, passes) = (pixels.inked_sides(), self.passes(laid, size));
-                    let passed = std::array::from_fn(|i| inked[i] || passes[i]);
+                    let passed = std::array::from_fn(|i| {
+                        // A part that ends at other lines has all that casts
+                        // into it.
+                        let ends = match (i, part) {
+                            (1, Some(part)) => part.top == 0,
+                            (3, Some(part)) => part.end == part.height,
+                            _ => true,
+                        };
+                        ends && (inked[i] || passes[i])
+                    });
                     self.room_past(passed, shadow, scale)
                 }
                 Some(_) => [0; 4],
             };
-            if past == [0; 4]
-                || self
-                    .cast_from_past(laid, scale, pixels, shadow, past)
-                    .is_none()
-            {
-                blur::cast(blur::Source(&[(pixels, 0, 0)]), pixels, shadow);
+            let grid = part.map(|p| (p.grid.0, p.grid.1 - p.top as isize));
+            let whole = || blur::cast(blur::Source(&[(pixels, 0, 0)]), pixels, shadow, grid);
+            if past == [0; 4] {
+                whole()
+            } else if part.is_some() {
+                return None;
+            } else {
+                let grid = self.cast_from_past(laid, scale, pixels, shadow, past, color);
+                // No part of it could be drawn alone, if ink passes its sides.
+                let parts = past[0] == 0 && past[2] == 0;
+                grid.unwrap_or_else(whole).filter(|_| parts)
             }
-        }
-        if text.has_backgrounds() {
+        };
+        if text.has_backgrounds() || selected.is_some() {
             CGContext::save_g_state(c);
             CGContext::set_blend_mode(c, CGBlendMode::DestinationOver);
             if let Some(clip) = clip {
                 CGContext::clip_to_rect(c, clip);
             }
-            super::draw_backgrounds(cx, text, laid, content, true);
+            // From the top down: each goes under what is there.
+            if let Some(range) = selected {
+                super::fill_selection(cx, text, laid, content, range);
+            }
+            if text.has_backgrounds() {
+                super::draw_backgrounds(cx, text, laid, content, true);
+            }
             CGContext::restore_g_state(c);
         }
+        cast
+    }
+
+    /// Draws the rows from `part.from` to `part.to` of its picture into
+    /// `pixels`, all of it, and copies the rest from `old`, the same picture
+    /// with other rows there; whether it could.
+    ///
+    /// # Safety
+    ///
+    /// As [`Job::draw`]'s; `old` is readable and as large.
+    unsafe fn draw_part(
+        &self,
+        laid: &CoreTextLayout,
+        scale: CGFloat,
+        pixels: Picture,
+        look: Look,
+        part: &Part,
+        old: Picture,
+    ) -> Option<()> {
+        let (w, h) = pixels.size;
+        let rows = part.end - part.top;
+        let mut drawn = vec![0u8; w * rows * 4];
+        let base = drawn.as_mut_ptr();
+        let size = (w, rows);
+        let mut cast = None;
+        // SAFETY: `rows` rows of `w` pixels of its own, and the caller's.
+        unsafe {
+            paint_at(base.cast(), w * 4, size, scale, |cx| {
+                let row = w * 4;
+                let drawn = Picture { base, row, size };
+                cast = self.draw(cx, laid, scale, drawn, look, Some(part));
+            })?;
+            cast?;
+            for y in 0..h {
+                let from = if (part.from..part.to).contains(&y) {
+                    base.add((y - part.top) * w * 4).cast_const()
+                } else {
+                    old.base.add(y * old.row).cast_const()
+                };
+                std::ptr::copy_nonoverlapping(from, pixels.base.add(y * pixels.row), w * 4);
+            }
+        }
+        Some(())
+    }
+
+    /// The rows of its picture of `h` pixel rows to draw again where `was`,
+    /// which the picture shows, and it are drawn otherwise, if they are few.
+    fn part(&self, laid: &CoreTextLayout, scale: CGFloat, h: usize, was: &Painted) -> Option<Part> {
+        let shadow = self.blurred(scale)?;
+        let Damage::Rect(rect) =
+            super::recolored_damage(&was.text, &self.text, laid, self.content, 1.0)
+        else {
+            return None;
+        };
+        let top = (rect.origin.y.0 as CGFloat - self.layer().origin.y) * scale;
+        let bottom = top + rect.size.height.0 as CGFloat * scale;
+        let inside = |v: CGFloat| v.clamp(0.0, h as CGFloat) as usize;
+        let (from, to) = (inside(top.floor()), inside(bottom.ceil()));
+        // What casts into them, from a row on that the density halves at.
+        let (reach, step) = blur::reach(shadow.radius);
+        let reach = reach as isize;
+        let up = from.saturating_add_signed(-(reach + shadow.dy).max(0));
+        let up = up.saturating_sub((up as isize - was.grid.1).rem_euclid(step as isize) as usize);
+        let end = to.saturating_add_signed((reach - shadow.dy).max(0)).min(h);
+        (from < to && (end - up) * 2 <= h).then_some(Part {
+            from,
+            to,
+            top: up,
+            end,
+            height: h,
+            grid: was.grid,
+        })
     }
 
     /// Its picture at `scale`, or `None` when the main thread is to draw
     /// it (nothing to show, too large, not CoreText's, or no surface).
     fn paint(&self, scale: CGFloat) -> Option<Raster> {
+        self.paint_over(scale, Look::default(), None, &mut None)
+    }
+
+    /// [`Job::paint`] with a `look`, and where its shadow was cast from
+    /// ([`Job::draw`]). What `old`, a surface as large, shows is taken from
+    /// it where it stays.
+    fn paint_over(
+        &self,
+        scale: CGFloat,
+        look: Look,
+        old: Option<(&IOSurfaceRef, &Painted)>,
+        grid: &mut Option<(isize, isize)>,
+    ) -> Option<Raster> {
         let laid = self.layout.downcast::<CoreTextLayout>()?;
-        let (w, h) = self.pixels(scale)?;
+        let (w, h) = match look.selected {
+            // A highlight reaches past the glyphs.
+            Some(_) => Self::in_pixels(self.layer().size, scale)?,
+            None => self.pixels(scale)?,
+        };
         // A stepped size (plus `[min_h, 1.25·min_h]` height reuse in the pool),
         // so that a text whose size changes every frame (a window resize or a
         // streaming text growing line by line) paints into a pooled surface
@@ -1655,7 +1852,8 @@ impl Job {
                 row: surface.bytes_per_row(),
                 size: (w, h),
             };
-            let painted = if let Some(ascii) = laid.ascii_fast() {
+            let ascii = laid.ascii_fast().filter(|_| self.text.shadow.is_none());
+            let painted = if let Some(ascii) = ascii {
                 let row = surface.bytes_per_row();
                 let origin = surface.base_address().as_ptr().cast::<u8>();
                 let clear_rows = (h + ATLAS_GAP).min(sh);
@@ -1672,7 +1870,7 @@ impl Job {
                     Some(())
                 } else {
                     paint_into(&surface, (w, h), scale, |cx| {
-                        self.draw(cx, laid, scale, pixels);
+                        self.draw(cx, laid, scale, pixels, look, None);
                     })
                 }
             } else {
@@ -1691,8 +1889,28 @@ impl Job {
                         std::ptr::write_bytes(origin.add(r * row), 0, right * 4);
                     }
                 }
-                paint_into(&surface, (w, h), scale, |cx| {
-                    self.draw(cx, laid, scale, pixels);
+                let part = old.and_then(|(shown, was)| {
+                    let part = self.part(laid, scale, h, was)?;
+                    let lock = IOSurfaceLockOptions::ReadOnly;
+                    if shown.lock(lock, std::ptr::null_mut()) != 0 {
+                        return None;
+                    }
+                    let from = Picture {
+                        base: shown.base_address().as_ptr().cast::<u8>(),
+                        row: shown.bytes_per_row(),
+                        size: (w, h),
+                    };
+                    let drawn = self.draw_part(laid, scale, pixels, look, &part, from);
+                    shown.unlock(lock, std::ptr::null_mut());
+                    *grid = drawn.map(|()| part.grid);
+                    #[cfg(test)]
+                    PARTS.with(|n| n.set(n.get() + usize::from(drawn.is_some())));
+                    drawn
+                });
+                part.or_else(|| {
+                    paint_into(&surface, (w, h), scale, |cx| {
+                        *grid = self.draw(cx, laid, scale, pixels, look, None);
+                    })
                 })
             };
             surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
@@ -2189,6 +2407,78 @@ pub(crate) fn trim_idle() {
     POOL.collect(now(), true);
 }
 
+/// Paints `drawn` for its content `layer` and shows it there, as the engine
+/// thread would: a text whose shadow is blurred ([`super::blur`]), which Core
+/// Graphics would blur again for each run. Its view is `view` large without
+/// the shadow and `clips` or not. `None` when Core Animation is to draw it;
+/// else whether the picture misses some of the text ([`super::cut`]).
+pub(super) fn repaint(
+    layer: &CALayer,
+    drawn: &super::DrawnText,
+    view: CGSize,
+    clips: bool,
+    look: Look,
+) -> Option<bool> {
+    let scale = layer.contentsScale();
+    let job = Job {
+        // Of no batch: nothing is told by it.
+        id: NodeId::default(),
+        created: false,
+        text: drawn.text.clone(),
+        layout: drawn.layout.clone(),
+        content: drawn.content,
+        size: view,
+        clips,
+    };
+    // Not one on its way to another size: `show` would refuse the picture.
+    if layer.bounds().size != job.layer().size || job.blurred(scale).is_none() {
+        return None;
+    }
+    let bounds = layer.bounds();
+    // SAFETY: reading the layer's contents.
+    let shown = unsafe { layer.contents() };
+    // A highlight changes where hidden characters show, which the lines that
+    // are drawn otherwise do not tell.
+    let was = drawn.painted.take().filter(|was| {
+        look.selected.is_none()
+            && was.look == look
+            && was.layer == bounds
+            && was.scale == scale
+            && was.view == view
+    });
+    let old = was
+        .as_deref()
+        .zip(shown.as_deref())
+        .and_then(|(was, shown)| {
+            let at: *const objc2::runtime::AnyObject = shown;
+            // SAFETY: the surface `was` was painted into (its address), which the
+            // layer holds: an IOSurfaceRef is an Objective-C object.
+            (at as usize == was.surface).then(|| (unsafe { &*at.cast::<IOSurfaceRef>() }, was))
+        });
+    let mut grid = None;
+    let raster = job.paint_over(scale, look, old, &mut grid)?;
+    // No batch may come that would have the pool look at what this replaces.
+    POOL.batch(now(), collect_after);
+    if !show(layer, &raster) {
+        return None;
+    }
+    let lines = drawn.layout.downcast::<CoreTextLayout>()?.lines.len();
+    drawn
+        .painted
+        .set(grid.filter(|_| lines >= PART_LINES).map(|grid| {
+            Box::new(Painted {
+                surface: surface_key(&raster.surface),
+                text: drawn.text.clone(),
+                look,
+                layer: bounds,
+                scale,
+                view,
+                grid,
+            })
+        }));
+    Some(raster.cuts())
+}
+
 /// Shows `raster` in `layer`, the content layer of a text drawn with
 /// nothing the raster leaves out; whether it could (the layer's size and
 /// density are those it was painted for).
@@ -2252,9 +2542,9 @@ mod tests {
     use objc2_quartz_core::CALayer;
 
     use super::{
-        super::CoreTextEngine, ATLAS_GAP, ATLAS_STEP, COMPACT_QUIET, HAND_OVER, MOVE_AGE, POOL,
-        Painting, Place, Pool, QUIET, RETRIES, Raster, Rasters, SURFACE_STEP_X, State, compact,
-        prerender, prerender_into, stepped, surface_key,
+        super::CoreTextEngine, ATLAS_GAP, ATLAS_STEP, COMPACT_QUIET, HAND_OVER, Look, MOVE_AGE,
+        POOL, Painting, Place, Pool, QUIET, RETRIES, Raster, Rasters, SURFACE_STEP_X, State,
+        compact, prerender, prerender_into, stepped, surface_key,
     };
     use crate::test_appkit::lock as detached_views_lock;
 
@@ -2491,7 +2781,7 @@ mod tests {
                 ..AttributedText::default()
             };
             text.push(
-                "Shadow",
+                "Shadow    ",
                 ResolvedTextStyle {
                     font_size: Points(15.0),
                     line_height: Points(20.0),
@@ -2532,20 +2822,137 @@ mod tests {
             let mut rasters = prerender(&batch, scale, &mut State::default());
             let raster = rasters.take(2, &text, &layout).expect("a raster");
             let place = raster.place.expect("a tight raster place");
+            // What its view shows it with when it draws it again.
+            let (color, selected) = (Some(Color(0x00a0_00ff)), Some((1, 10)));
+            let (jobs, _) = super::jobs(&batch, scale, &mut State::default());
+            let again = jobs[0].paint_over(scale, Look { color, selected }, None, &mut None);
+            let again = again.expect("a raster");
             for flipped in [true, false] {
-                let (text, layout) = (text.clone(), layout.clone());
-                let expected = drawn_in_content_layer(
-                    CGSize::new(view.width.0 as CGFloat, view.height.0 as CGFloat),
-                    scale,
-                    flipped,
-                    Box::new(move |cx, base| {
-                        let laid = layout.downcast::<super::super::CoreTextLayout>().unwrap();
-                        super::super::paint(cx, &text, laid, content, None, None, base);
-                    }),
-                );
+                let expected = |Look { color, selected }: Look| {
+                    let (text, layout) = (text.clone(), layout.clone());
+                    drawn_in_content_layer(
+                        CGSize::new(view.width.0 as CGFloat, view.height.0 as CGFloat),
+                        scale,
+                        flipped,
+                        Box::new(move |cx, base| {
+                            let laid = layout.downcast::<super::super::CoreTextLayout>().unwrap();
+                            super::super::paint(cx, &text, laid, content, selected, color, base);
+                        }),
+                    )
+                };
                 // A blur of the glyphs' own pixels ([`super::super::blur`]).
                 let slack = if radius == 0.0 { 0 } else { 8 };
-                assert_near(&raster.surface, place, &expected, slack);
+                assert_near(&raster.surface, place, &expected(Look::default()), slack);
+                let expected = expected(Look { color, selected });
+                assert_near(&again.surface, again.place.unwrap(), &expected, slack);
+            }
+        }
+    }
+
+    /// A long text with a blurred shadow of which a few words change their
+    /// color draws the lines around them alone, as drawing all of it would.
+    #[test]
+    fn a_part_drawn_again_is_as_all_of_it() {
+        let engine = CoreTextEngine::default();
+        let text = |radius: f32, offset_y: f32, boxed: bool, color: u32, at: usize| {
+            let mut text = AttributedText {
+                shadow: Some(nsh_core::TextShadow {
+                    color: Color(0x0000_ffff),
+                    offset_x: Points(1.0),
+                    offset_y: Points(offset_y),
+                    radius: Points(radius),
+                }),
+                ..AttributedText::default()
+            };
+            for line in 0..60 {
+                let here = line == at;
+                let style = ResolvedTextStyle {
+                    font_size: Points(15.0),
+                    line_height: Points(20.0),
+                    color: Color(if here { color } else { 0x0000_00ff }),
+                    background: (boxed && line % 2 == 0).then_some(nsh_core::TextBackground {
+                        color: Color(0x00ff_0080),
+                        radius: Points(3.0),
+                        node: 9,
+                        top: Points(0.0),
+                        bottom: Points(0.0),
+                    }),
+                    ..ResolvedTextStyle::default()
+                };
+                text.push(&format!("Line {line} of many\n"), style);
+            }
+            Arc::new(text)
+        };
+        let bytes = |raster: &Raster| {
+            let (x, y, w, h) = raster.place.expect("a place");
+            let (surface, mut out) = (&raster.surface, Vec::new());
+            // SAFETY: locked for reading while its rows are copied.
+            unsafe {
+                surface.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
+                let base = surface.base_address().as_ptr().cast::<u8>();
+                for row in y..y + h {
+                    let row = base.add(row * surface.bytes_per_row() + x * 4);
+                    out.push(std::slice::from_raw_parts(row, w * 4).to_vec());
+                }
+                surface.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
+            }
+            out
+        };
+        let shadows = [
+            (0.5, 1.0),
+            (3.0, 4.0),
+            (8.0, 4.0),
+            (9.0, -12.0),
+            (24.0, 0.0),
+        ];
+        for (i, (radius, offset_y)) in shadows.into_iter().enumerate() {
+            for (scale, boxed, at) in [(1.0, false, 0), (2.0, true, 30), (2.0, false, 59)] {
+                let was = text(radius, offset_y, boxed, 0xff00_00ff, at);
+                let new = text(radius, offset_y, boxed, 0x00a0_00ff, at);
+                let prepared = engine.prepare(&was);
+                let size = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, size);
+                let job = |text: &Arc<AttributedText>| {
+                    let frame = Bounds::new(Point::default(), size);
+                    let (id, text, layout) = (2, text.clone(), layout.clone());
+                    let content = frame;
+                    let items = vec![
+                        MountItem::Frame { id, frame },
+                        MountItem::Text {
+                            id,
+                            text,
+                            layout,
+                            content,
+                        },
+                    ];
+                    let batch = MountBatch { items };
+                    super::jobs(&batch, scale, &mut State::default())
+                        .0
+                        .remove(0)
+                };
+                let mut grid = None;
+                let first = job(&was).paint_over(scale, Look::default(), None, &mut grid);
+                let (first, job) = (first.expect("a raster"), job(&new));
+                let painted = super::Painted {
+                    surface: 0,
+                    text: was,
+                    look: Look::default(),
+                    layer: job.layer(),
+                    scale,
+                    view: job.size,
+                    grid: grid.expect("a shadow"),
+                };
+                let laid = layout.downcast::<super::super::CoreTextLayout>().unwrap();
+                let h = first.place.unwrap().3;
+                let part = job.part(laid, scale, h, &painted).expect("a part");
+                assert!(part.end - part.top <= h / 2);
+                let old = Some((&*first.surface, &painted));
+                let drawn = job.paint_over(scale, Look::default(), old, &mut grid);
+                let all = job.paint(scale).expect("a raster");
+                let (drawn, all) = (bytes(&drawn.expect("a raster")), bytes(&all));
+                let other = drawn.iter().zip(&all).position(|(a, b)| a != b);
+                assert_eq!(other, None, "{i}: {radius} at {scale}, line {at}");
+                assert!(all != bytes(&first), "nothing changed");
             }
         }
     }

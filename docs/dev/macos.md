@@ -484,8 +484,12 @@ before each redirect and cancels one the grant does not allow, reporting it to t
 - **A blurred text shadow is cast from the painted glyphs** (`text/blur.rs`): off the main thread the glyphs are drawn without
   a shadow, what they cover is blurred once for the whole text, and it goes under them (span backgrounds go under it in
   turn). Core Graphics would blur each run again, at twice the radius on a 2x display. The kernel is Core Graphics' own (a
-  Gaussian of half the radius, cut at the radius), so a text Core Animation draws again keeps its shadow; from 6 pixels on
-  it is blurred at a half, a quarter… of the density.
+  Gaussian of half the radius, cut at the radius); from 6 pixels on it is blurred at a half, a quarter… of the density.
+  Core Animation does not draw these texts again either: a short one that only changes color is painted on the engine
+  thread, and the rest (one scrolled into view, an animated color, a selection over span backgrounds) in its layer's
+  `display` by the same code (`raster::repaint`; the layer becomes an `NshTextLayer` only then). Of a text of 6 lines or
+  more, only the rows around the recolored lines are painted, when they are at most half of it, and the rest is copied
+  from the picture it shows. `backgroundClip: "text"` and a layer on its way to another size are still Core Animation's.
 - **Frames**: native animations, JS frame requests, scroll glides and transitions run on one display link per surface
   (`NSView::displayLinkWithTarget_selector`) while something animates, which drives every window of the surface, the
   app's own (`Window.open`) too. AppKit fires a view's link only while some of the view's window shows on a screen
