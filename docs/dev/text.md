@@ -360,21 +360,36 @@
   the runs.
 - **Span padding**: horizontal padding on a nested `<Text>` takes room in the line as a zero-height attachment at each
   end of the span (`span_padding`; `TextContext::spacers` marks them, so they place no view), in the span's style so
-  its background covers them. Each is glued to the span's characters by a U+2060 WORD JOINER on its inner side
-  (`text::PADDING_GLUE`): `[U+FFFC][U+2060]text[U+2060][U+FFFC]`. UAX #14 keeps the characters on both sides of a
+  its background covers them. `AttributedText::push_padding` appends each attachment and its inner U+2060 WORD JOINER
+  (`text::PADDING_GLUE`) as one run: `[U+FFFC][U+2060]text[U+2060][U+FFFC]`. UAX #14 keeps the characters on both sides of a
   word joiner together, and every engine breaks lines by UAX #14 (CoreText, ICU in `StaticLayout`, Pango,
-  DirectWrite, the web's `wrap::glue`), so a line breaks before the leading padding and after the trailing one as
-  around the span's characters, never between them and their padding: no orphan padding box at a line's start or end
+  DirectWrite, the web's `wrap::glue`). After `collect_text`, `AttributedText::join_padding` checks each outer
+  edge separately. It skips spaces, nonwrapping text and edges held by a neighboring spacer's inner joiner.
+  Two padded spans right beside each other (tags, keys) stay apart: a line may break between them, as they are boxes of
+  their own. An edge is inside a word (`inside_word`) where a Latin, Greek or Cyrillic letter stands before it and such
+  a letter, a digit, or a hyphen and a letter after it. There the attachment itself stands on U+2060 in place of
+  U+FFFC: `n[U+2060][U+2060]Vec[U+2060][U+2060]s`. Both take one UTF-16 unit and three bytes, so no offset moves and
+  the engine shapes no more characters than without it. Find an attachment by its offset
+  (`AttributedText::attachments`), not only by U+FFFC. Every other edge keeps U+FFFC, and a line breaks there as
+  UAX #14 breaks beside an object: not next to a bracket, comma or quotation mark, but otherwise it may, also in `1990`
+  padded before `s`. Between ideographs that is right. Cursive letters would join across a U+2060, and it takes the bidi level of
+  what precedes it, so in right-to-left text the padding could stand on the wrong side of a number or a word; after one
+  of the letters above it runs left to right in any paragraph. Thai and its like need the platform's dictionary.
+  CoreText deletes the glyph of a U+2060 even under a run delegate, so the letters would not move over for the padding:
+  the Apple engines lay out U+00A0 in its place (`core_text::laid_out_characters`), one unit as well and just as glued.
+  Android writes U+FFFC over every `ReplacementSpan` before it looks for breaks (`MeasuredParagraph`), so the text is
+  measured through `TextLayouts.JoinedText`, which leaves these attachments out when asked for that class. Android 8
+  has no `PrecomputedText` to measure so, and still breaks there.
   (Some engines use U+034F COMBINING GRAPHEME JOINER for this; a combining mark would join the grapheme cluster
   before it, the space before a padded span, so an engine that breaks only between clusters could not break after
   that space). The joiner is default ignorable: no engine draws it or gives it an advance. Both are synthetic:
   `TextGeometry` skips them in its offsets (the core adds the glue's offsets to the spacers), and copies, screen
   readers and `text_without_attachments` leave the glue out with the padding (`AttributedText::is_padding_glue`:
-  a word joiner beside an empty attachment, which macOS's link elements also skip when they map VoiceOver's label
-  offsets back into the text). The web isolates exactly these joiners as zero-width atoms and leaves them out of its
-  DOM runs (browser copy, search and selection therefore leave them out too) while hit offsets stay those of the
-  laid-out text; its wide-word splitting counts the glued padding, and its last-resort cuts cross no attachment or
-  U+2060.
+  a word joiner beside an empty attachment or under one, which macOS's link elements also skip when they map
+  VoiceOver's label offsets back into the text). The web isolates exactly these joiners as zero-width atoms and
+  leaves them out of its DOM runs (browser copy, search and selection therefore leave them out too) while hit
+  offsets stay those of the laid-out text; its wide-word splitting counts the glued padding, and its last-resort
+  cuts cross no attachment or U+2060.
 - **Baseline shift**: `verticalAlign` on a nested `<Text>` moves its characters off its parent's baseline, as CSS
   shifts an inline box: `sub` and `super` (a fifth or a third of the parent's font size and a point, rounded down
   to whole points, Blink's and WebKit's offsets), a length in points (`4`, `"0.25rem"`, negative lowers) or a

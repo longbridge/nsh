@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use nsh_core::{FamilyName, ResolvedTextStyle, TextAlign};
+use nsh_core::{AttributedText, FamilyName, Points, ResolvedTextStyle, TextAlign};
 use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFIndex, CFMutableAttributedString, CFNumber, CFRange,
     CFRetained, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize,
@@ -17,6 +17,42 @@ use objc2_core_text::{
     CTLine, CTRun, kCTFontAttributeName, kCTFontTraitsAttribute, kCTFontWeightTrait,
     kCTKernAttributeName, kCTLanguageAttributeName, kCTRunDelegateAttributeName,
 };
+
+/// The characters CoreText lays out for `text`, as many UTF-16 units as it
+/// has. A span's padding inside a word stands on U+2060
+/// (`AttributedText::join_padding`), and CoreText deletes the glyph of such a
+/// default ignorable with its run delegate: the line stays as wide, but the
+/// letters after it don't move and the padding has no place. A no-break space
+/// holds the word together as well and keeps its glyph, which the delegate
+/// makes as wide as the padding.
+pub fn laid_out_characters(text: &AttributedText) -> std::borrow::Cow<'_, str> {
+    let mut padding = text
+        .attachments
+        .iter()
+        .filter(|a| a.height <= Points::ZERO)
+        .map(|a| a.index)
+        .peekable();
+    // Padding always has a word joiner of its own on the span's side, so one
+    // that stands on another makes two. Most padded texts have none.
+    if padding.peek().is_none() || !text.text.contains("\u{2060}\u{2060}") {
+        return (&*text.text).into();
+    }
+    let (mut out, mut copied, mut at) = (String::new(), 0, 0);
+    for (i, c) in text.text.char_indices() {
+        while padding.next_if(|&p| p < at).is_some() {}
+        if c == '\u{2060}' && padding.peek() == Some(&at) {
+            out.push_str(&text.text[copied..i]);
+            out.push('\u{a0}');
+            copied = i + c.len_utf8();
+        }
+        at += c.len_utf16() as u32;
+    }
+    if copied == 0 {
+        return (&*text.text).into();
+    }
+    out.push_str(&text.text[copied..]);
+    out.into()
+}
 
 struct CFStringKey(CFRetained<CFString>);
 // SAFETY: CFStrings are immutable and thread-safe.
@@ -2825,6 +2861,28 @@ mod tests {
     };
 
     use super::*;
+
+    /// Only the word joiners under a span's padding change, and no offset.
+    #[test]
+    fn padding_on_a_word_joiner_is_laid_out_on_a_no_break_space() {
+        let style = ResolvedTextStyle::default();
+        let mut text = AttributedText::default();
+        text.push("😀n\u{2060}\u{2060}bc\u{2060}\u{fffc} d\u{2060}", style);
+        assert_eq!(laid_out_characters(&text), text.text);
+        for (index, height) in [(3, 0.0), (8, 0.0), (11, 5.0)] {
+            text.attachments.push(nsh_core::TextAttachment {
+                index,
+                width: Points(6.0),
+                height: Points(height),
+            });
+        }
+        let laid_out = laid_out_characters(&text);
+        assert_eq!(laid_out, "😀n\u{a0}\u{2060}bc\u{2060}\u{fffc} d\u{2060}");
+        assert_eq!(
+            laid_out.encode_utf16().count(),
+            text.text.encode_utf16().count()
+        );
+    }
 
     /// A default underline sits where the browser puts it (a 1 pt line
     /// whose top is 1 pt below the baseline at 16 pt, whatever the font)

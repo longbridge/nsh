@@ -6,12 +6,12 @@ import android.graphics.Typeface;
 import android.graphics.text.LineBreaker;
 import android.text.Layout;
 import android.text.PrecomputedText;
+import android.text.Spannable;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
-import android.text.style.AbsoluteSizeSpan;
 import android.text.style.LeadingMarginSpan;
 import android.text.style.LineHeightSpan;
 import android.text.style.MetricAffectingSpan;
@@ -508,11 +508,14 @@ final class TextLayouts {
         private int nextGeometry;
 
         final TextDirectionHeuristic direction;
+        /** Its lines were broken over a {@link JoinedText}. */
+        final boolean joined;
 
         Prepared(CharSequence text, TextPaint paint, Layout.Alignment alignment, boolean justify,
                  boolean endAligned, int maxLines, TextUtils.TruncateAt ellipsize, float density,
-                 int indent, TextDirectionHeuristic direction) {
+                 int indent, TextDirectionHeuristic direction, boolean joined) {
             this.direction = direction;
+            this.joined = joined;
             this.text = text;
             this.paint = paint;
             this.alignment = alignment;
@@ -706,7 +709,8 @@ final class TextLayouts {
             }
             Layout g;
             if (justify) {
-                g = build(new SpannableString(l.getText()), l.getWidth());
+                SpannableString spans = new SpannableString(l.getText());
+                g = build(joined ? new JoinedText(spans, 0) : spans, l.getWidth());
                 // Same spans, same width: the same lines. Were they not, offsets
                 // would not mean the same places; the drawn layout answers then.
                 boolean same = g.getLineCount() == l.getLineCount();
@@ -937,7 +941,7 @@ final class TextLayouts {
         static final Directions LEFT_TO_RIGHT =
                 StaticLayout.Builder.obtain("a", 0, 1, new TextPaint(), 100).build().getLineDirections(0);
 
-        /** The font size asked for, in pixels: the paint's is whole, as {@code AbsoluteSizeSpan} draws ({@link #lines}). */
+        /** The font size asked for, in pixels: the paint's is whole, as {@link FontSpan} draws ({@link #lines}). */
         final float fontSize;
         private final int height, descent;
         /** Where its ellipsis is, up to the text's end; the text's length when it has none. */
@@ -1073,17 +1077,25 @@ final class TextLayouts {
                                 float shadowDx, float shadowDy, float shadowRadius, float[] attachments,
                                 String strutFamily, int strutWeight, boolean strutItalic, float strutSize,
                                 float strutLineHeight) {
-        SpannableString s = new SpannableString(text);
+        boolean joined = joinsWords(text, attachments);
+        // A few spans are searched as fast as they are kept.
+        int spans = ints.length / SPAN_INTS, room = spans <= 4 ? 0 : spans * 3 + attachments.length / 6 + 4;
+        Spannable s = joined ? new JoinedText(new SpannableString(text), room) : new SpannableString(text);
         TextPaint paint = paint(density, shadowColor, shadowDx, shadowDy, shadowRadius);
-        int spans = ints.length / SPAN_INTS;
         // The span background being extended over neighboring runs.
         Background background = null;
         int backgroundStart = 0, backgroundEnd = 0;
+        // The line height being extended over neighboring runs: `StaticLayout` asks each span of a paragraph on each
+        // of its lines, whether or not the span is on it.
+        ExactLineHeight exact = null;
+        int exactStart = 0, exactEnd = 0;
         android.graphics.Paint.FontMetrics metrics = new android.graphics.Paint.FontMetrics();
         TextPaint measure = new TextPaint();
         // Each run's range and pixel size, for `Strut`.
         int[] runStarts = new int[spans], runEnds = new int[spans], runSizes = new int[spans];
         int runs = 0;
+        // The strut's typeface, where a run has it (mostly): finding one builds its key.
+        Typeface strutFace = null;
         for (int i = 0; i < spans; i++) {
             int o = i * SPAN_INTS;
             int start = ints[o], end = Math.min(ints[o + 1], text.length());
@@ -1100,6 +1112,10 @@ final class TextLayouts {
             // `verticalAlign` on the spans it is in: its baseline raised by it (negative: lowered).
             int shift = Math.round(floats[i * SPAN_FLOATS + 8] * density);
             Typeface typeface = typeface(family, weight, (flags & ITALIC) != 0, axes);
+            if (strutFace == null && axes == null && weight == strutWeight && (flags & ITALIC) != 0 == strutItalic
+                    && java.util.Objects.equals(family, strutFamily)) {
+                strutFace = typeface;
+            }
             if (i == 0) {
                 // Base metrics (empty lines, ellipsis) follow the first run.
                 paint.setTextSize(size);
@@ -1108,10 +1124,16 @@ final class TextLayouts {
                 paint.setFontVariationSettings(paintAxes(weight, axes));
             }
             int f = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
-            s.setSpan(new AbsoluteSizeSpan(Math.round(size)), start, end, f);
             s.setSpan(new RunColor(color), start, end, f);
-            s.setSpan(new FontSpan(typeface, spacing, features, paintAxes(weight, axes)), start, end, f);
-            if (lineHeight > 0) s.setSpan(new ExactLineHeight(lineHeight), start, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+            s.setSpan(new FontSpan(Math.round(size), typeface, spacing, features, paintAxes(weight, axes)), start, end, f);
+            if (lineHeight > 0) {
+                if (exact == null || exact.height != lineHeight || exactEnd != start) {
+                    if (exact != null) s.setSpan(exact, exactStart, exactEnd, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+                    exact = new ExactLineHeight(lineHeight);
+                    exactStart = start;
+                }
+                exactEnd = end;
+            }
             runStarts[runs] = start;
             runEnds[runs] = end;
             runSizes[runs] = Math.round(size);
@@ -1144,6 +1166,7 @@ final class TextLayouts {
                 backgroundEnd = end;
             }
         }
+        if (exact != null) s.setSpan(exact, exactStart, exactEnd, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
         if (background != null) s.setSpan(background, backgroundStart, backgroundEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         // Shifted runs, after every other line height span (the strut's
         // too, below): each grows the lines it is on to hold it.
@@ -1163,7 +1186,7 @@ final class TextLayouts {
         if (strutHeight > 0 && text.length() > 0) {
             // After the runs' line heights: it chooses last.
             int strutPx = Math.round(strutSize * density);
-            measure.setTypeface(typeface(strutFamily, strutWeight, strutItalic));
+            measure.setTypeface(strutFace != null ? strutFace : typeface(strutFamily, strutWeight, strutItalic));
             measure.setTextSize(strutPx);
             Paint.FontMetricsInt font = measure.getFontMetricsInt();
             s.setSpan(new Strut(font.ascent, font.descent, strutHeight, strutPx, runs, runStarts, runEnds, runSizes),
@@ -1252,12 +1275,148 @@ final class TextLayouts {
                     .setTextDirection(direction)
                     .build();
             measured = PrecomputedText.create(s, params);
+            if (joined) ((JoinedText) s).copied();
         }
         Prepared prepared = new Prepared(measured, paint, alignment, align == ALIGN_JUSTIFY, endAligned, maxLines,
-                truncate, density, margin, direction);
+                truncate, density, margin, direction, joined);
         if (owner != null) owner.prepared = prepared;
         if (text.length() > 0) prepared.lineHeightPx = Math.max(0, strutLineHeight * density);
         return prepared;
+    }
+
+    /**
+     * Whether padding in {@code text} joins the letters beside it: its attachment stands on U+2060 then
+     * (`AttributedText::join_padding` in nsh-core). Not on Android 8, which has no {@code PrecomputedText}.
+     */
+    private static boolean joinsWords(String text, float[] attachments) {
+        if (android.os.Build.VERSION.SDK_INT < 28) return false;
+        for (int i = 0; i + 5 < attachments.length; i += 6) {
+            int at = (int) attachments[i];
+            if (at >= 0 && at < text.length() && text.charAt(at) == '\u2060') return true;
+        }
+        return false;
+    }
+
+    /**
+     * Spans to break lines over where padding stands inside a word. Android writes U+FFFC over every
+     * {@code ReplacementSpan} it finds before it looks for breaks ({@code MeasuredParagraph}), and a line may break on
+     * either side of that character. Asked for that class alone, this leaves out the attachments on U+2060, so the
+     * joiner stays and holds the word together. They are still measured and drawn: those ask for
+     * {@code MetricAffectingSpan}. Were an Android version to ask in another way, lines would break around the padding
+     * as around any attachment.
+     */
+    private static final class JoinedText implements Spannable, android.text.GetChars {
+        private final SpannableString text;
+        /**
+         * The spans set here with their start, end and flags, until {@link #copied}. {@code PrecomputedText} copies
+         * them by asking for each of these in turn, which {@code SpannableString} answers by a search through all.
+         * Null: not kept.
+         */
+        private Object[] spans;
+        private int[] places;
+        private int count;
+        /** Where {@link #find} found the last one. */
+        private int last;
+
+        /** {@code room}: how many spans to expect, or 0 to keep none. */
+        JoinedText(SpannableString text, int room) {
+            this.text = text;
+            if (room > 0) {
+                spans = new Object[room];
+                places = new int[room * 3];
+            }
+        }
+
+        /** The text is measured: only {@link #text} is needed from here on. */
+        void copied() {
+            spans = null;
+            places = null;
+            count = 0;
+        }
+
+        @Override
+        public void setSpan(Object span, int start, int end, int flags) {
+            text.setSpan(span, start, end, flags);
+            if (spans == null) return;
+            if (count == spans.length) {
+                spans = java.util.Arrays.copyOf(spans, count * 2);
+                places = java.util.Arrays.copyOf(places, count * 6);
+            }
+            spans[count] = span;
+            places[count * 3] = start;
+            places[count * 3 + 1] = end;
+            places[count * 3 + 2] = flags;
+            count++;
+        }
+
+        @Override
+        public void removeSpan(Object span) {
+            throw new UnsupportedOperationException();
+        }
+
+        /** The index of {@code span} in {@link #spans}, from the last one found on, or -1. */
+        private int find(Object span) {
+            for (int i = last; i < count; i++) if (spans[i] == span) return last = i;
+            for (int i = 0; i < last && i < count; i++) if (spans[i] == span) return last = i;
+            return -1;
+        }
+
+        @Override
+        public <T> T[] getSpans(int start, int end, Class<T> type) {
+            T[] found = text.getSpans(start, end, type);
+            if ((Class<?>) type != android.text.style.ReplacementSpan.class) return found;
+            int kept = 0;
+            for (T span : found) if (text.charAt(getSpanStart(span)) != '\u2060') found[kept++] = span;
+            return kept == found.length ? found : java.util.Arrays.copyOf(found, kept);
+        }
+
+        @Override
+        public int getSpanStart(Object span) {
+            int i = find(span);
+            return i < 0 ? text.getSpanStart(span) : places[i * 3];
+        }
+
+        @Override
+        public int getSpanEnd(Object span) {
+            int i = find(span);
+            return i < 0 ? text.getSpanEnd(span) : places[i * 3 + 1];
+        }
+
+        @Override
+        public int getSpanFlags(Object span) {
+            int i = find(span);
+            return i < 0 ? text.getSpanFlags(span) : places[i * 3 + 2];
+        }
+
+        @Override
+        public int nextSpanTransition(int start, int limit, Class type) {
+            return text.nextSpanTransition(start, limit, type);
+        }
+
+        @Override
+        public void getChars(int start, int end, char[] out, int at) {
+            text.getChars(start, end, out, at);
+        }
+
+        @Override
+        public int length() {
+            return text.length();
+        }
+
+        @Override
+        public char charAt(int index) {
+            return text.charAt(index);
+        }
+
+        @Override
+        public CharSequence subSequence(int start, int end) {
+            return text.subSequence(start, end);
+        }
+
+        @Override
+        public String toString() {
+            return text.toString();
+        }
     }
 
     /**
@@ -1773,14 +1932,15 @@ final class TextLayouts {
 
     /**
      * Whether the character at {@code index} is the glue of a span's
-     * padding: a U+2060 WORD JOINER beside an empty attachment, as
+     * padding: a U+2060 WORD JOINER beside an empty attachment or under one, as
      * `AttributedText::is_padding_glue` in nsh-core. The whole text answers,
      * not only the copied range: a range can start or end between the glue
      * and its attachment.
      */
     private static boolean isPaddingGlue(Spanned spanned, CharSequence text, int index) {
         return spanned != null && text.charAt(index) == '\u2060'
-                && (emptyAttachmentAt(spanned, index - 1) || emptyAttachmentAt(spanned, index + 1));
+                && (emptyAttachmentAt(spanned, index - 1) || emptyAttachmentAt(spanned, index + 1)
+                || emptyAttachmentAt(spanned, index));
     }
 
     /** Whether an empty attachment's placeholder is at {@code index}. */
@@ -1855,16 +2015,15 @@ final class TextLayouts {
                 }
                 ascent += shift;
             }
-            Paint.FontMetricsInt own = paint.getFontMetricsInt();
-            fontAscent = own.ascent;
-            fontDescent = own.descent;
-            if (fm != null) {
-                fm.ascent = Math.min(own.ascent, -Math.max(0, ascent));
-                fm.top = Math.min(own.top, fm.ascent);
-                fm.descent = Math.max(own.descent, height - ascent);
-                fm.bottom = Math.max(own.bottom, fm.descent);
-                fm.leading = own.leading;
-            }
+            Paint.FontMetricsInt font = fm != null ? fm : new Paint.FontMetricsInt();
+            paint.getFontMetricsInt(font);
+            fontAscent = font.ascent;
+            fontDescent = font.descent;
+            // The line holds it too.
+            font.ascent = Math.min(font.ascent, -Math.max(0, ascent));
+            font.top = Math.min(font.top, font.ascent);
+            font.descent = Math.max(font.descent, height - ascent);
+            font.bottom = Math.max(font.bottom, font.descent);
             return width;
         }
 
@@ -2061,13 +2220,15 @@ final class TextLayouts {
     }
 
     private static final class FontSpan extends MetricAffectingSpan {
+        private final int sizePx;
         private final Typeface typeface;
         private final float spacingPx;
         private final String features;
         /** {@link #paintAxes}. */
         private final String axes;
 
-        FontSpan(Typeface typeface, float spacingPx, String features, String axes) {
+        FontSpan(int sizePx, Typeface typeface, float spacingPx, String features, String axes) {
+            this.sizePx = sizePx;
             this.typeface = typeface;
             this.spacingPx = spacingPx;
             this.features = features;
@@ -2075,6 +2236,7 @@ final class TextLayouts {
         }
 
         private void apply(TextPaint paint) {
+            paint.setTextSize(sizePx);
             if (paint.getTypeface() != typeface) {
                 paint.setTypeface(typeface);
                 // It drops the axes a paint holds, but getFontVariationSettings still returns them, and setting the same

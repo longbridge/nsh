@@ -753,10 +753,12 @@ pub const ATTACHMENT_CHAR: char = '\u{FFFC}';
 /// The character the core glues a span's horizontal padding to its text
 /// with (UAX #14 WJ, U+2060 WORD JOINER): after the empty attachment
 /// ([`TextAttachment::height`] 0) that pads its start, before the one
-/// that pads its end. Every engine's line breaker keeps the characters on
-/// both sides of it together, so a line never breaks between a padded
-/// span's text and its padding, and breaks before the padding at its start
-/// and after the padding at its end as it would around the span's
+/// that pads its end. An attachment whose outer edge is inside a word
+/// of Latin, Greek or Cyrillic letters stands on it too, in place of
+/// [`ATTACHMENT_CHAR`] (`AttributedText::join_padding`). Every engine's line breaker keeps the
+/// characters on both sides of it together, so a line never breaks between
+/// a padded span's text and its padding, and breaks before the padding at
+/// its start and after the padding at its end as it would around the span's
 /// characters. It is the default ignorable U+2060, which no engine draws
 /// or gives an advance; copies, screen readers and [`TextGeometry`] leave
 /// it out as they do the padding.
@@ -844,7 +846,81 @@ impl AttachmentCopyText {
     }
 }
 
+const PADDING_PAIR: usize = ATTACHMENT_CHAR.len_utf8() + PADDING_GLUE.len_utf8();
+
+/// Whether the outer edge at `edge` of padding `i` is inside a word of letters
+/// that run left to right, whatever the paragraph's direction.
+fn inside_word(s: &str, pads: &[(usize, u32)], i: usize, edge: usize) -> bool {
+    let letter = |c: char| {
+        c.is_ascii_alphabetic()
+            || matches!(c, '\u{C0}'..='\u{24F}' | '\u{370}'..='\u{3FF}' | '\u{400}'..='\u{481}' | '\u{48A}'..='\u{52F}' | '\u{1E00}'..='\u{1FFF}')
+                && !matches!(c, '\u{D7}' | '\u{F7}')
+    };
+    let (mut start, mut end) = (pads[i].0, pads[i].0 + PADDING_PAIR);
+    let mut before = pads[..i]
+        .iter()
+        .rev()
+        .map(|p| p.0 + PADDING_PAIR)
+        .peekable();
+    let mut after = pads[i + 1..].iter().map(|p| p.0).peekable();
+    // Held by another span's joiner, or between two padded spans.
+    if edge == start && before.peek() == Some(&start) || edge == end && after.peek() == Some(&end) {
+        return false;
+    }
+    // Past the padding of nested and empty spans, not past a view, which
+    // stands on U+FFFC as well.
+    while before.next_if_eq(&start).is_some() {
+        start -= PADDING_PAIR;
+    }
+    while after.next_if_eq(&end).is_some() {
+        end += PADDING_PAIR;
+    }
+    let Some(a) = s[..start].chars().next_back() else {
+        return false;
+    };
+    let mut after = s[end..].chars();
+    letter(a)
+        && after.next().is_some_and(|b| {
+            letter(b) || b.is_ascii_digit() || b == '-' && after.next().is_some_and(letter)
+        })
+}
+
 impl AttributedText {
+    /// Puts the padding attachments of the finished paragraph that would
+    /// split a word on U+2060 in place of U+FFFC. Both characters take three
+    /// bytes and one UTF-16 unit, so no offset moves.
+    #[inline(never)]
+    pub(crate) fn join_padding(&mut self, pads: &[(usize, u32)], spacers: &mut Vec<u32>) {
+        spacers.clear();
+        spacers.reserve(pads.len() * 2);
+        for (i, &(byte, unit)) in pads.iter().enumerate() {
+            spacers.push(unit);
+            spacers.push(unit + 1);
+            let opens = self.text[byte..].starts_with(ATTACHMENT_CHAR);
+            let edge = if opens { byte } else { byte + PADDING_PAIR };
+            if edge > 0
+                && edge < self.text.len()
+                && self.text.as_bytes()[edge - 1] != b' '
+                && self.text.as_bytes()[edge] != b' '
+                && !self.no_wrap
+                && inside_word(&self.text, pads, i, edge)
+            {
+                let at = if opens {
+                    byte
+                } else {
+                    byte + PADDING_GLUE.len_utf8()
+                };
+                let placeholder = at..at + ATTACHMENT_CHAR.len_utf8();
+                debug_assert!(self.text[placeholder.clone()].starts_with(ATTACHMENT_CHAR));
+                // SAFETY: one whole character gives way to another of as
+                // many bytes, so the text stays UTF-8.
+                unsafe {
+                    PADDING_GLUE.encode_utf8(&mut self.text.as_bytes_mut()[placeholder]);
+                }
+            }
+        }
+    }
+
     /// Whether the text was made selectable (`userSelect: "text"`, `select-text`).
     pub fn is_selectable(&self) -> bool {
         self.selectable == Some(true)
@@ -938,25 +1014,24 @@ impl AttributedText {
             return std::borrow::Cow::Borrowed(&self.text);
         }
         let mut out = String::with_capacity(self.text.len());
-        self.each_shown(0..self.len_utf16(), |s, _| out.push_str(s));
-        if spacers {
-            // Offsets in `out` shift where hidden runs were dropped: find the
-            // empty attachments by counting placeholders instead.
-            let shown: Vec<bool> = self
-                .attachments
-                .iter()
-                .filter(|a| !self.hidden_at(a.index))
-                .map(|a| a.height > Points::ZERO)
-                .collect();
-            let mut nth = 0;
-            out.retain(|c| {
-                if c != ATTACHMENT_CHAR {
-                    return true;
+        let mut attachments = self.attachments.iter().peekable();
+        self.each_shown(0..self.len_utf16(), |s, mut at| {
+            let mut start = 0;
+            for (i, c) in s.char_indices() {
+                if c == ATTACHMENT_CHAR {
+                    while attachments.next_if(|a| a.index < at).is_some() {}
+                    if attachments
+                        .next_if(|a| a.index == at)
+                        .is_some_and(|a| a.height <= Points::ZERO)
+                    {
+                        out.push_str(&s[start..i]);
+                        start = i + c.len_utf8();
+                    }
                 }
-                nth += 1;
-                shown.get(nth - 1).copied().unwrap_or(true)
-            });
-        }
+                at += c.len_utf16() as u32;
+            }
+            out.push_str(&s[start..]);
+        });
         std::borrow::Cow::Owned(out)
     }
 
@@ -1198,10 +1273,9 @@ impl AttributedText {
     }
 
     /// Whether the character `c` at UTF-16 offset `at` is the glue of a
-    /// span's padding: a U+2060 WORD JOINER beside an empty attachment,
-    /// which the core puts on the inner side of a padded span's spacers so
-    /// a line never breaks between them and its characters. Like the
-    /// spacers, it is no content: copies and what screen readers read
+    /// span's padding: a U+2060 WORD JOINER beside an empty attachment, or
+    /// one standing for it where the padding is inside a word. Like the
+    /// other spacers, it is no content: copies and what screen readers read
     /// ([`Self::visible_text`], [`Self::text_without_attachments`]) leave
     /// it out, and a platform mapping offsets in those back into the text
     /// skips it.
@@ -1212,7 +1286,7 @@ impl AttributedText {
                 .binary_search_by_key(&index, |a| a.index)
                 .is_ok_and(|i| self.attachments[i].height <= Points::ZERO)
         };
-        c == PADDING_GLUE && (at.checked_sub(1).is_some_and(empty) || empty(at + 1))
+        c == PADDING_GLUE && (at.checked_sub(1).is_some_and(empty) || empty(at + 1) || empty(at))
     }
 
     /// Calls `f` with the pieces of `s` (at UTF-16 offset `at`) between
@@ -1338,6 +1412,24 @@ impl AttributedText {
             index,
             width: size.width,
             height: size.height,
+        });
+    }
+
+    /// The attachment of a span's padding, with its joiner on the inner side.
+    pub(crate) fn push_padding(&mut self, width: f32, start: bool, style: ResolvedTextStyle) {
+        let index = self.len_utf16() + u32::from(!start);
+        self.push_run(
+            if start {
+                "\u{fffc}\u{2060}"
+            } else {
+                "\u{2060}\u{fffc}"
+            },
+            style,
+        );
+        self.attachments.push(TextAttachment {
+            index,
+            width: Points(width),
+            height: Points::ZERO,
         });
     }
 
@@ -2394,22 +2486,41 @@ impl TextEngine for ApproxTextEngine {
         // Both empty (no allocation) in most texts: the characters of two
         // UTF-16 units, and the word joiners.
         let (mut astral, mut joiners) = (Vec::new(), Vec::new());
+        // The first attachment not passed yet. An index: an iterator here
+        // costs every character of three bytes an instruction.
+        let mut next = 0;
         for c in text.text.chars() {
             if c.len_utf16() == 2 {
                 astral.extend(u32::try_from(chars).ok());
             } else if c == PADDING_GLUE {
-                joiners.extend(u32::try_from(chars).ok());
+                // One an attachment stands on is as wide as that.
+                let unit = chars + astral.len();
+                let at = |i: usize| text.attachments.get(i).map(|a| a.index as usize);
+                while at(next).is_some_and(|at| at < unit) {
+                    next += 1;
+                }
+                if at(next) != Some(unit) {
+                    joiners.extend(u32::try_from(chars).ok());
+                }
             }
             chars += 1;
         }
         // Empty (no allocation) for a text of one line. Word joiners take
         // no room.
         let breaks = match text.text.contains('\n') {
-            true => text
-                .text
-                .split('\n')
-                .map(|l| l.chars().filter(|&c| c != PADDING_GLUE).count())
-                .collect(),
+            true => {
+                let (mut start, mut passed) = (0, 0);
+                text.text
+                    .split('\n')
+                    .map(|l| {
+                        let end = start + l.chars().count();
+                        let to = joiners.partition_point(|&j| (j as usize) < end);
+                        let wide = end - start - (to - passed);
+                        (start, passed) = (end + 1, to);
+                        wide
+                    })
+                    .collect()
+            }
             false => Vec::new(),
         };
         let metrics = FontExtent::new(font * 1.2, Points::ZERO, font * 0.5);

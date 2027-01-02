@@ -6150,6 +6150,50 @@ mod tests {
         });
     }
 
+    /// Padding inside a word stands on U+2060 in place of U+FFFC
+    /// (`AttributedText::join_padding`): it takes the same room there, and
+    /// the line does not break beside it.
+    #[test]
+    fn padding_inside_a_word_keeps_the_word_whole() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            ..Default::default()
+        };
+        let text = |pad: &str| {
+            let mut text = AttributedText::default();
+            text.push("aaaa non", style);
+            text.push(&format!("{pad}\u{2060}bc\u{2060}{pad}"), style);
+            text.push("like dd", style);
+            for index in [8, 13] {
+                text.attachments.push(nsh_core::TextAttachment {
+                    index,
+                    width: Points(6.0),
+                    height: Points::ZERO,
+                });
+            }
+            engine.prepare(&text)
+        };
+        let (split, joined) = (text("\u{fffc}"), text("\u{2060}"));
+        let natural = engine.measure(&split, None);
+        assert_eq!(engine.measure(&joined, None), natural);
+        let places = |text| engine.attachments(&engine.layout(text, natural));
+        assert!(places(&joined).iter().all(Option::is_some));
+        assert_eq!(places(&joined), places(&split));
+        // Room for `aaaa nonbcli`: the word goes to the next line whole.
+        let starts = |text, width: Points| -> Vec<u32> {
+            let size = engine.measure(text, Some(width));
+            let size = nsh_core::Size { width, ..size };
+            let lines = engine.lines(&engine.layout(text, size));
+            lines.iter().map(|l| l.start).collect()
+        };
+        let mut word = AttributedText::default();
+        word.push("aaaa nonbcli", style);
+        let width = engine.measure(&engine.prepare(&word), None).width + Points(12.0);
+        assert_eq!(starts(&split, width), [0, 14]);
+        assert_eq!(starts(&joined, width)[..2], [0, 5]);
+    }
+
     #[test]
     fn max_lines_and_attachments() {
         let engine = PangoTextEngine::new("sans-serif".into());

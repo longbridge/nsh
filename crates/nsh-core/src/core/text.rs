@@ -434,7 +434,7 @@ impl<M: TextEngine> Core<M> {
         let in_line = self.attachments_in_line(&attached);
         let mut parts = TextAttachments {
             alignments: crate::AttachmentAlignments::default(),
-            spacers: Vec::new(),
+            padding: Vec::new(),
             in_line: in_line.iter(),
         };
         self.collect_text(key, base, &mut text, &mut parts, false);
@@ -442,7 +442,7 @@ impl<M: TextEngine> Core<M> {
         text.spans.shrink_to_fit();
         let TextAttachments {
             alignments,
-            spacers,
+            padding,
             ..
         } = parts;
         self.hide_attachments(key, false);
@@ -469,7 +469,11 @@ impl<M: TextEngine> Core<M> {
             && (node.view_style.transition.is_some() || node.inherits.color_transition.is_some());
         let cx = self.text_cx(layout);
         cx.deferred = deferred;
-        cx.spacers = spacers;
+        if !padding.is_empty() {
+            text.join_padding(&padding, &mut cx.spacers);
+        } else if !cx.spacers.is_empty() {
+            cx.spacers = Vec::new();
+        }
         let pretty_changed = cx.pretty.is_some() != pretty;
         if pretty_changed {
             cx.pretty = pretty.then(|| Box::new(Pretty::new()));
@@ -676,28 +680,19 @@ impl<M: TextEngine> Core<M> {
                     // their padding (`crate::text::PADDING_GLUE`). Both are
                     // synthetic: offsets for the app skip them.
                     let (first, last) = span_padding(child, out.rtl);
-                    let pad =
-                        |out: &mut AttributedText, spacers: &mut Vec<u32>, w: f32, start: bool| {
-                            if w <= 0.0 {
-                                return;
-                            }
-                            let glue = |out: &mut AttributedText, spacers: &mut Vec<u32>| {
-                                spacers.push(out.len_utf16());
-                                let mut buf = [0; 4];
-                                out.push(crate::text::PADDING_GLUE.encode_utf8(&mut buf), inner);
-                            };
-                            if !start {
-                                glue(out, spacers);
-                            }
-                            spacers.push(out.len_utf16());
-                            out.push_attachment(crate::geometry::size_pt(w, 0.0), inner);
-                            if start {
-                                glue(out, spacers);
-                            }
-                        };
-                    pad(out, &mut parts.spacers, first, true);
+                    let pad = |out: &mut AttributedText,
+                               parts: &mut TextAttachments<'_>,
+                               w: f32,
+                               start: bool| {
+                        if w <= 0.0 {
+                            return;
+                        }
+                        parts.padding.push((out.text.len(), out.len_utf16()));
+                        out.push_padding(w, start, inner);
+                    };
+                    pad(out, parts, first, true);
                     self.collect_text(c, inner, out, parts, in_press || press);
-                    pad(out, &mut parts.spacers, last, false);
+                    pad(out, parts, last, false);
                     // A link with a hint (its URL) hears the pointer come
                     // over its characters and leave them. A span that takes
                     // no presses (a `RichEditor`'s link mark: the editor's

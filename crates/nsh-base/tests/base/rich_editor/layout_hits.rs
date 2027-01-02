@@ -139,12 +139,11 @@ fn edge(layout: &nsh_core::TextLayout, k: u32) -> Point<Points> {
 fn presses_in_a_padded_larger_mark_land_on_character_edges() {
     let mut app = start_mixed_doc(mixed_doc());
     let (text, attributed, layout) = laid(&app);
-    let ph = nsh_core::ATTACHMENT_CHAR;
     // The core pads the code span with a placeholder on each side, glued to
-    // its characters by a word joiner.
+    // its characters by a word joiner; these are on one as well, as the
+    // padding is inside a word.
     assert_eq!(
-        text,
-        format!("ab{ph}\u{2060}cd\u{2060}{ph}ef"),
+        text, "ab\u{2060}\u{2060}cd\u{2060}\u{2060}ef",
         "{attributed:?}"
     );
     // Laid-out index → document position: each placeholder and joiner
@@ -174,10 +173,10 @@ fn presses_and_carets_stay_aligned_with_an_inline_image_and_padded_mark() {
     let (text, attributed, layout) = laid(&app);
     let ph = nsh_core::ATTACHMENT_CHAR;
     // `ab` + image attachment + left pad + `cd` + right pad + `ef`, the
-    // pads glued to `cd` by word joiners.
+    // pads glued to `cd` by word joiners, and the right one to `ef`.
     assert_eq!(
         text,
-        format!("ab{ph}{ph}\u{2060}cd\u{2060}{ph}ef"),
+        format!("ab{ph}{ph}\u{2060}cd\u{2060}\u{2060}ef"),
         "{attributed:?}"
     );
     app.press("text:Measure").unwrap();

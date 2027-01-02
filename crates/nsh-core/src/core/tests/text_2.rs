@@ -2089,6 +2089,219 @@ fn incremental_baseline_layout_equals_layout_from_scratch() {
 }
 
 #[test]
+fn span_padding_does_not_split_the_word_around_it() {
+    for (before, after, nested) in [
+        ("a non", "-like word", false),
+        ("two ", "s here", false),
+        ("see (", "), please", false),
+        ("请使用", "类型来", false),
+        ("я", "2", false),
+        ("😀 left ", "右", true),
+        ("one ", " two", false),
+        ("", "s first", false),
+        ("last ", "", true),
+    ] {
+        let mut c = core();
+        apply(&mut c, hidden_span_ops(false));
+        let pad = |id| style_op(id, &[("paddingHorizontal", StyleValue::Number(4.0))]);
+        if nested {
+            apply(&mut c, vec![pad(6)]);
+        }
+        apply(
+            &mut c,
+            vec![
+                Op::SetText {
+                    id: 3,
+                    text: before.into(),
+                },
+                Op::SetText {
+                    id: 8,
+                    text: after.into(),
+                },
+                pad(4),
+            ],
+        );
+        let text = text_item(&c.commit().unwrap()).unwrap();
+        let plain = format!("{before}bc{after}");
+        assert_eq!(text.copied_text(0..text.len_utf16()), plain);
+        let link = &text.links[0];
+        assert_eq!(text.copied_text(link.start..link.end), "bc");
+        let breaks: Vec<_> = unicode_linebreak::linebreaks(&text.text)
+            .map(|(i, _)| {
+                text.copied_text(0..text.text[..i].encode_utf16().count() as u32)
+                    .len()
+            })
+            .collect();
+        let expected: Vec<_> = unicode_linebreak::linebreaks(&plain)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(breaks, expected, "{plain}");
+    }
+}
+
+#[test]
+fn padding_inside_a_word_stands_on_a_joiner_where_letters_do_not_change() {
+    for (before, inner, after, joined) in [
+        ("a non", "bc", "-like", [true, true]),
+        ("see ", "bc", ", and", [false, false]),
+        ("请使用", "bc", "类型", [false, false]),
+        ("сло", "во", "м", [true, true]),
+        ("café", "λόγος", "2", [true, true]),
+        ("a", "b", "- c", [true, false]),
+        ("ng", "ườ", "ệt", [true, true]),
+        // A word joiner would join these letters across the padding, or move
+        // it to the other side of the number or word: as without one.
+        ("של", "ום", "ים", [false, false]),
+        ("ال", "قطار", "ات", [false, false]),
+        ("של", "bc", "ים", [false, false]),
+        ("של", "12", "ים", [false, false]),
+        ("בשנים ", "1990", "–1995", [false, false]),
+        ("קובץ ", "abc", "-ים", [false, false]),
+        ("קובץ a", "bc", "d", [true, true]),
+        ("in ", "1990", "-1995", [false, false]),
+        // Only a letter before the padding holds it.
+        ("→", "→", "→", [false, false]),
+        ("한", "bc", "ゃ", [false, false]),
+    ] {
+        let mut c = core();
+        apply(&mut c, hidden_span_ops(false));
+        apply(
+            &mut c,
+            [(3, before), (5, inner), (7, ""), (8, after)]
+                .map(|(id, text)| Op::SetText {
+                    id,
+                    text: text.into(),
+                })
+                .into_iter()
+                .chain([style_op(
+                    4,
+                    &[("paddingHorizontal", StyleValue::Number(4.0))],
+                )])
+                .collect(),
+        );
+        let text = text_item(&c.commit().unwrap()).unwrap();
+        let [l, r] = joined.map(|j| if j { '\u{2060}' } else { '\u{fffc}' });
+        assert_eq!(
+            text.text,
+            format!("{before}{l}\u{2060}{inner}\u{2060}{r}{after}")
+        );
+        let plain = format!("{before}{inner}{after}");
+        let all = 0..text.len_utf16();
+        assert_eq!(text.copied_text(all.clone()), plain);
+        assert_eq!(
+            text.copied_utf16_len(all.clone()) as usize,
+            plain.encode_utf16().count()
+        );
+        assert_eq!(text.copied_html(all.clone()).0, plain);
+        assert_eq!(text.visible_text(), plain);
+        assert_eq!(text.text_without_attachments(all), plain);
+        // The padding has its own width, whatever it stands on.
+        let units = plain.chars().count() as f32;
+        let engine = crate::ApproxTextEngine;
+        let prepared = engine.prepare(&text);
+        let width = engine.measure(&prepared, None).width.0;
+        let font = text.spans[0].style.font_size.0;
+        assert!(
+            (width - units * font * 0.55 - 8.0).abs() < 0.01,
+            "{plain}: {width}"
+        );
+    }
+}
+
+/// A view stands on U+FFFC as well, and is no part of the word beside it.
+#[test]
+fn padding_beside_a_view_is_not_inside_a_word() {
+    let mut text = crate::AttributedText::default();
+    let style = ResolvedTextStyle::default();
+    let (mut pads, mut spacers) = (Vec::new(), Vec::new());
+    text.push("ab", style);
+    text.push_attachment(crate::geometry::size_pt(9.0, 9.0), style);
+    for (start, inner) in [(true, "cd"), (false, "ef")] {
+        pads.push((text.text.len(), text.len_utf16()));
+        text.push_padding(4.0, start, style);
+        text.push(inner, style);
+    }
+    text.join_padding(&pads, &mut spacers);
+    assert_eq!(text.text, "ab\u{fffc}\u{fffc}\u{2060}cd\u{2060}\u{2060}ef");
+    assert_eq!(spacers, [3, 4, 7, 8]);
+}
+
+/// Padded spans right beside each other (tags, keys) are boxes of their own:
+/// a line may still break between them, and not beside the letters around.
+#[test]
+fn a_line_breaks_between_two_padded_spans() {
+    let mut c = core();
+    apply(&mut c, hidden_span_ops(false));
+    let pad = |id| style_op(id, &[("paddingHorizontal", StyleValue::Number(4.0))]);
+    let set = |id, text: &str| Op::SetText {
+        id,
+        text: text.into(),
+    };
+    apply(
+        &mut c,
+        vec![
+            set(3, "a"),
+            set(8, "d"),
+            pad(4),
+            Op::Create {
+                id: 9,
+                tag: Tag::Text,
+            },
+            pad(9),
+            Op::CreateText {
+                id: 10,
+                text: "x".into(),
+            },
+            Op::Insert {
+                parent: 9,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 9,
+                before: Some(8),
+            },
+        ],
+    );
+    let text = text_item(&c.commit().unwrap()).unwrap();
+    assert_eq!(text.copied_text(0..text.len_utf16()), "abcxd");
+    let (joined, apart) = ("\u{2060}\u{2060}", "\u{2060}\u{fffc}\u{fffc}\u{2060}");
+    assert_eq!(text.text, format!("a{joined}bc{apart}x{joined}d"));
+}
+
+#[test]
+fn span_padding_leaves_thai_word_breaks_to_the_platform() {
+    let mut c = core();
+    apply(&mut c, hidden_span_ops(false));
+    apply(
+        &mut c,
+        vec![
+            Op::SetText {
+                id: 3,
+                text: "ภาษา".into(),
+            },
+            Op::SetText {
+                id: 5,
+                text: "ไทย".into(),
+            },
+            Op::SetText {
+                id: 7,
+                text: "".into(),
+            },
+            Op::SetText {
+                id: 8,
+                text: "สวยมาก".into(),
+            },
+            style_op(4, &[("paddingHorizontal", StyleValue::Number(4.0))]),
+        ],
+    );
+    let text = text_item(&c.commit().unwrap()).unwrap();
+    assert_eq!(text.copied_text(0..text.len_utf16()), "ภาษาไทยสวยมาก");
+    assert_eq!(text.text, "ภาษา\u{fffc}\u{2060}ไทย\u{2060}\u{fffc}สวยมาก");
+}
+
+#[test]
 fn span_padding_widens_its_box_in_the_line() {
     // <Text>a <Text bg paddingHorizontal=4>b</Text> c</Text>
     let mut c = core();

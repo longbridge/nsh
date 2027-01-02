@@ -1242,7 +1242,7 @@ Things that were found the hard way. Read the section of the area you change bef
   callbacks and quadratic pastes. `AndroidTextEngine::round_input_line_height` therefore snaps a multiline input's
   explicit `lineHeight` to whole device pixels (in both `Core::input_text` measurement and `MountItem::Input`,
   re-rounded on `fonts_changed` / `remount` when density or `ui_scale` changes), and `InputBox` rounds its paint text
-  size to whole pixels like `TextLayouts` (`AbsoluteSizeSpan`) so natural metrics and baselines agree across all
+  size to whole pixels like `TextLayouts` (`FontSpan`) so natural metrics and baselines agree across all
   densities (such as `2.625`, where `15 * 2.625 = 39.375` otherwise gives 47 px vs `TextLayouts`'s 46 px). `InputBox`
   then picks the cheapest exact path:
   - **API 35+ loose (`lineHeight >= natural`)**: `TextView.setMinimumFontMetrics` (invalidating any existing

@@ -1144,7 +1144,14 @@ impl Builder<'_> {
             let b = range.start + off;
             let span = self.span_of_byte(b);
             let level = levels.as_ref().map_or(base.number(), |l| l[off].number());
-            let attachment = c == ATTACHMENT_CHAR;
+            // Padding inside a word stands on a word joiner.
+            let attachment = c == ATTACHMENT_CHAR
+                || c == '\u{2060}'
+                    && self
+                        .t
+                        .attachments
+                        .binary_search_by_key(&self.utf16[b], |a| a.index)
+                        .is_ok();
             match pieces.last_mut() {
                 Some(p) if p.span == span && p.level == level && !attachment && !p.attachment => {
                     p.end = b + c.len_utf8();
@@ -3976,6 +3983,46 @@ pub(crate) mod tests {
         );
         let (large, _) = at(24.0, None);
         assert!(large > small, "{large} {small}");
+    }
+
+    /// Padding inside a word stands on U+2060 in place of U+FFFC
+    /// (`AttributedText::join_padding`): it takes the same room there, and
+    /// the line does not break beside it.
+    #[test]
+    fn padding_inside_a_word_keeps_the_word_whole() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let style = ResolvedTextStyle::default();
+        let padded = |pad: &str| {
+            let span = format!("{pad}\u{2060}bc\u{2060}{pad}");
+            let mut t = text(&[("aaaa non", style), (&span, style), ("like dd", style)]);
+            for index in [8, 13] {
+                t.attachments.push(nsh_core::TextAttachment {
+                    index,
+                    width: Points(6.0),
+                    height: Points::ZERO,
+                });
+            }
+            engine.prepare(&t)
+        };
+        let (split, joined) = (padded("\u{fffc}"), padded("\u{2060}"));
+        let natural = engine.measure(&split, None);
+        assert_eq!(engine.measure(&joined, None), natural);
+        let places = |t| engine.attachments(&engine.layout(t, natural));
+        assert!(places(&joined).iter().all(Option::is_some));
+        assert_eq!(places(&joined), places(&split));
+        // Room for `aaaa nonbcli`: the word goes to the next line whole.
+        let starts = |t, width: Points| -> Vec<u32> {
+            let size = engine.measure(t, Some(width));
+            let size = nsh_core::geometry::size(width, size.height);
+            let lines = engine.lines(&engine.layout(t, size));
+            lines.iter().map(|l| l.start).collect()
+        };
+        let word = engine.prepare(&text(&[("aaaa nonbcli", style)]));
+        let width = engine.measure(&word, None).width + Points(12.0);
+        assert_eq!(starts(&split, width), [0, 14]);
+        assert_eq!(starts(&joined, width)[..2], [0, 5]);
     }
 
     #[test]

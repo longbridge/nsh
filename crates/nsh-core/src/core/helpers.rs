@@ -637,8 +637,8 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
 pub(super) struct TextAttachments<'a> {
     /// Where each sits in its line.
     pub(super) alignments: crate::AttachmentAlignments,
-    /// The empty attachments standing for spans' horizontal padding.
-    pub(super) spacers: Vec<u32>,
+    /// Byte and UTF-16 offsets of each padding attachment and its inner joiner.
+    pub(super) padding: Vec<(usize, u32)>,
     /// How those not met yet stand in their line, in the order they are met
     /// ([`Core::attachments_of`]).
     pub(super) in_line: std::slice::Iter<'a, InLine>,

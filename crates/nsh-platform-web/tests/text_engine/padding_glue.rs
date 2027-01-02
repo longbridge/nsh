@@ -217,3 +217,53 @@ fn narrow_lines_have_no_orphan_padding() {
         "{lines:?}"
     );
 }
+
+/// Padding inside a word stands on a word joiner in place of U+FFFC: it
+/// keeps its room, no line breaks beside it, and the page never holds it.
+#[test]
+fn padding_inside_a_word_keeps_the_word_whole() {
+    let engine = WebTextEngine::default();
+    let style = ResolvedTextStyle::default();
+    let text = |pad: &str| {
+        let mut text = AttributedText::default();
+        text.push("aaaa non", style);
+        text.push(&format!("{pad}\u{2060}"), style);
+        text.push("bc", style);
+        text.push(&format!("\u{2060}{pad}"), style);
+        text.push("like dd", style);
+        for index in [8, 13] {
+            text.attachments.push(nsh_core::TextAttachment {
+                index,
+                width: Points(4.0),
+                height: Points::ZERO,
+            });
+        }
+        text
+    };
+    let (split, joined) = (text("\u{fffc}"), text("\u{2060}"));
+    let wide = |t| layout(&engine, t, None);
+    assert_eq!(
+        engine.measure(&engine.prepare(&split), None),
+        engine.measure(&engine.prepare(&joined), None)
+    );
+    assert_eq!(
+        engine.attachments(&wide(&split)),
+        engine.attachments(&wide(&joined))
+    );
+    assert_eq!(runs(&wide(&joined)), "aaaa nonbclike dd");
+    // Room for `aaaa nonbc`, not for the whole word.
+    let width = char_width(&engine) * 11.0 + 8.0;
+    let starts = |t| -> Vec<u32> {
+        let laid = layout(&engine, t, Some(width));
+        engine.lines(&laid).iter().map(|l| l.start).collect()
+    };
+    assert_eq!(starts(&split), [0, 14]);
+    assert_eq!(starts(&joined), [0, 5, 19]);
+    // A word wider than the line is cut between its characters, never
+    // beside the padding.
+    let narrow = layout(&engine, &joined, Some(char_width(&engine) * 3.5));
+    for line in engine.lines(&narrow) {
+        assert!(!(8..=9).contains(&line.start), "{line:?}");
+        assert!(!(12..=14).contains(&line.start), "{line:?}");
+    }
+}
