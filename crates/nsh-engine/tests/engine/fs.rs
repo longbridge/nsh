@@ -1404,6 +1404,12 @@ fn sum(bytes: &[u8]) -> u32 {
 
 const MIB: usize = 1024 * 1024;
 
+/// Whether `readFile` refuses files past 64 MiB: nshs has no bytes that are
+/// read from the file as they are used (`reads_as_used` of nsh-core's `fs`).
+fn refuses_large_files() -> bool {
+    crate::vm::nshs()
+}
+
 /// A file of `len` bytes that are nothing but `parts`, each at its place.
 fn sparse(path: &std::path::Path, len: usize, parts: &[(usize, &[u8])]) {
     use std::os::unix::fs::FileExt;
@@ -1422,6 +1428,9 @@ const BOTH_GRANTS: &str =
 /// them stays with the array.
 #[test]
 fn a_large_file_is_used_like_an_array() {
+    if refuses_large_files() {
+        return;
+    }
     let (root, app) = support_dir("large-read");
     let size = 200 * MIB + 3;
     let parts: [(usize, &[u8]); 3] = [(0, b"first"), (100 * MIB, b"middle"), (size - 4, b"last")];
@@ -1498,6 +1507,9 @@ const thrown = (f) => { try { return String(f()); } catch (e) { return e.constru
 /// at that moment, several at once, and none is put into memory for it.
 #[test]
 fn parts_of_a_large_file_go_where_bytes_go() {
+    if refuses_large_files() {
+        return;
+    }
     let (root, app) = support_dir("large-parts");
     let size = 70 * MIB;
     let content: Vec<u8> = (0..size as u32).map(|n| (n / 251) as u8).collect();
@@ -1586,6 +1598,9 @@ const send = async (body) => (await fetch("https://a.example/", { method: "PUT",
 /// one gets some of the old and some of the new, and the app goes on.
 #[test]
 fn a_large_file_that_changed_is_an_error() {
+    if refuses_large_files() {
+        return;
+    }
     let (root, app) = support_dir("large-changed");
     for name in ["written", "shortened"] {
         sparse(&app.join(name), 70 * MIB, &[(0, b"first")]);
@@ -1635,7 +1650,7 @@ const run = async (name, change) => {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// An app keeps only so many large files open.
+/// An app keeps only so many large files open. (nshs refuses the first.)
 #[test]
 fn large_files_in_use_are_bounded() {
     let (root, app) = support_dir("large-open");
@@ -1658,9 +1673,13 @@ import fs from "fs/promises";
         Some(root.clone()),
         Default::default(),
     );
-    assert_eq!(
-        shown(&rx, "done"),
-        "done ERR_NSH_QUOTA_EXCEEDED,ERR_NSH_QUOTA_EXCEEDED,68157440"
-    );
+    let expected = match refuses_large_files() {
+        true => {
+            "done Error: `large` is 68157440 bytes, over the 67108864-byte limit for \
+             fs.readFile; read it in pieces or keep it out of the script"
+        }
+        false => "done ERR_NSH_QUOTA_EXCEEDED,ERR_NSH_QUOTA_EXCEEDED,68157440",
+    };
+    assert_eq!(shown(&rx, "done"), expected);
     let _ = std::fs::remove_dir_all(root);
 }

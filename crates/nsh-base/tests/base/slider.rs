@@ -17,13 +17,17 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{Slider, SliderApi, SliderThumb, SliderThumbContext, SliderValue, slider};
+use nsh_base::{
+    ColorChannel, ColorPickerEvent, ColorSpace, Slider, SliderApi, SliderThumb, SliderThumbContext,
+    SliderValue, color_area, color_picker, color_slider, slider,
+};
 use nsh_core::{
     Command, EventKind, EventPayload, MountItem, NodeId, PayloadValue, PointerType, ROOT_ID, Size,
     TouchEvent, TouchPhase, TouchPoint,
+    element::{input, overlay},
     geometry::{Axis, point},
     keymap::When,
-    platform::Os,
+    platform::{Idiom, Os},
     prelude::*,
 };
 use nsh_engine::EngineConfig;
@@ -808,6 +812,18 @@ fn touch_track(app: &mut Headless, phase: TouchPhase, x: f32) {
 }
 
 fn touch_track_at(app: &mut Headless, phase: TouchPhase, x: f32, timestamp: f64) {
+    touch_track_of(app, "High", 2, phase, x, timestamp);
+}
+
+/// A finger at `x` on the track of the thumb `label`, `up` views above it.
+fn touch_track_of(
+    app: &mut Headless,
+    label: &str,
+    up: usize,
+    phase: TouchPhase,
+    x: f32,
+    timestamp: f64,
+) {
     let nodes = app.screen().layout_nodes();
     let parent = |id: NodeId| {
         nodes
@@ -816,14 +832,14 @@ fn touch_track_at(app: &mut Headless, phase: TouchPhase, x: f32, timestamp: f64)
             .map(|n| n.parent)
             .expect("on screen")
     };
-    let thumb = app.screen().id("label:High").unwrap();
-    let track = parent(parent(thumb));
+    let thumb = app.screen().id(&format!("label:{label}")).unwrap();
+    let track = (0..up).fold(thumb, |id, _| parent(id));
     let bounds = nodes
         .iter()
         .find(|n| n.id == track)
         .expect("on screen")
         .bounds;
-    // The view found is the track [`Bubbles`] makes 200 long: the slider's
+    // The view found is the track the app makes 200 long: the slider's
     // parts were laid out otherwise.
     assert_eq!(bounds.size.width, px(200.0), "the track");
     let origin = bounds.origin;
@@ -868,6 +884,159 @@ fn a_press_on_the_track_marks_the_thumb_it_moves() {
     assert_eq!(marked(&mut app), ["end-dragging"]);
     touch_track(&mut app, TouchPhase::End, 150.0);
     assert!(marked(&mut app).is_empty());
+}
+
+/// A field and sliders in the places a press may find them: on the page, in
+/// an editor's `focusable={false}` toolbar, in a popup of that toolbar,
+/// disabled, and in a disabled region; and the two parts of a color picker
+/// that are sliders too. Each is 200 long with 10 square thumbs. The app says
+/// how often a slider's value changed, and whether the field has the focus.
+#[component]
+fn Tracks() -> impl IntoElement {
+    let changes = signal(0_u32);
+    let editing = signal(false);
+    let track = |label: &'static str| {
+        slider()
+            .test_id(label)
+            .accessibility_label(label)
+            .default_value(SliderValue::Single(20.0))
+            .on_change(move |_: &SliderValue| changes.update(|n| *n += 1))
+            .track_style(|s| s.w(px(200.0)).h(px(20.0)).justify_center())
+            .indicator_style(|s| s.h(px(4.0)))
+            .thumb_style(|s| s.size(px(10.0)))
+    };
+    let hue = |label: &'static str| {
+        color_slider()
+            .test_id(label)
+            .accessibility_label(label)
+            .color_space(ColorSpace::Hsb)
+            .channel(ColorChannel::Hue)
+            .w(px(200.0))
+            .h(px(20.0))
+            .justify_center()
+            .track_style(|s| s.h(px(10.0)))
+            .thumb_style(|s| s.size(px(10.0)))
+    };
+    view()
+        .w(px(200.0))
+        .child(text(move || format!("Changes {}", changes.get())))
+        .child(text(move || format!("Editing {}", editing.get())))
+        .child(
+            input()
+                .test_id("field")
+                .on_focus(move || editing.set(true))
+                .on_blur(move || editing.set(false)),
+        )
+        .child(track("page"))
+        .child(
+            view()
+                .focusable(false)
+                .child(track("toolbar"))
+                .child(overlay().top(px(400.0)).left(px(0.0)).child(track("popup"))),
+        )
+        .child(track("disabled").disabled(true))
+        .child(view().disabled(true).child(track("region")))
+        .child(
+            color_picker()
+                .default_value(Hsla::from(rgb(0x3b82f6)))
+                .on_change(move |_: &ColorPickerEvent| changes.update(|n| *n += 1))
+                .child(
+                    color_area()
+                        .test_id("area")
+                        .accessibility_label("area")
+                        .w(px(200.0))
+                        .h(px(100.0))
+                        .thumb_style(|s| s.size(px(10.0))),
+                )
+                .child(hue("hue"))
+                .child(view().focusable(false).child(hue("toolbar-hue"))),
+        )
+}
+
+/// The field of [`Tracks`] is editing; then the pointer goes down at `x` in
+/// `part` and up again. Whether the press changed a value, whether Right then
+/// does (the part's thumb has the focus), and whether the field had it still.
+fn press_track(app: &mut Headless, part: &str, x: f32) -> (bool, bool, bool) {
+    let changes = |app: &mut Headless| {
+        app.wait(Duration::from_millis(50)).unwrap();
+        let texts = app.screen().texts();
+        let said = texts.iter().find(|t| t.starts_with("Changes "));
+        said.expect("the app says its changes").to_string()
+    };
+    app.type_text("id:field", "a").unwrap();
+    app.wait_for("text:Editing true").unwrap();
+    let before = changes(app);
+    // The track of a slider holds its indicator, which holds the thumb.
+    let up = if part == "area" || part.ends_with("hue") {
+        1
+    } else {
+        2
+    };
+    touch_track_of(app, part, up, TouchPhase::Start, x, 0.0);
+    touch_track_of(app, part, up, TouchPhase::End, x, 0.0);
+    let pressed = changes(app);
+    let editing = app.shows("Editing true");
+    app.press_key("right").unwrap();
+    let stepped = changes(app);
+    (pressed != before, stepped != pressed, editing)
+}
+
+/// As a Win32 trackbar and a `GtkScale` do; an `NSSlider` takes no focus
+/// from the pointer.
+#[test]
+fn a_press_on_the_track_focuses_the_thumb_where_the_system_does() {
+    for (os, focuses) in [
+        (Os::Windows, true),
+        (Os::Linux, true),
+        (Os::MacOs, false),
+        (Os::Web, false),
+    ] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(400.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<Tracks>())
+        };
+        config.environment.os = os;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("id:field").unwrap();
+        for (part, x) in [
+            ("page", 150.0),
+            ("popup", 150.0),
+            ("area", 150.0),
+            ("hue", 60.0),
+        ] {
+            let (moved, keys, _) = press_track(&mut app, part, x);
+            assert_eq!((moved, keys), (true, focuses), "{os:?} {part}");
+        }
+        // A toolbar's slider moves and leaves the focus to the field.
+        for (part, x) in [("toolbar", 150.0), ("toolbar-hue", 100.0)] {
+            let (moved, keys, _) = press_track(&mut app, part, x);
+            assert_eq!((moved, keys), (true, false), "{os:?} {part}");
+        }
+        for part in ["disabled", "region"] {
+            let (_, keys, _) = press_track(&mut app, part, 150.0);
+            assert!(!keys, "{os:?} {part}");
+        }
+        let (_, _, editing) = press_track(&mut app, "toolbar", 50.0);
+        assert!(editing, "{os:?}: a toolbar took the focus from the field");
+    }
+}
+
+/// The keys go on from the thumb the press moved, the nearer one.
+#[test]
+fn a_press_on_a_ranges_track_gives_the_keys_to_the_thumb_it_moves() {
+    for (x, pressed, stepped) in [
+        (150.0, "text:Value 20-75", "text:Value 20-80"),
+        (20.0, "text:Value 10-60", "text:Value 15-60"),
+    ] {
+        let (mut app, _) = start_bubbles(Os::Linux);
+        touch_track(&mut app, TouchPhase::Start, x);
+        app.wait_for(pressed).unwrap();
+        touch_track(&mut app, TouchPhase::End, x);
+        app.wait(Duration::from_millis(50)).unwrap();
+        app.press_key("right").unwrap();
+        app.wait_for(stepped).unwrap();
+    }
 }
 
 #[test]
@@ -1539,4 +1708,53 @@ fn switching_from_range_to_single_drops_start_thumb_focus_and_drag() {
         !marked(&mut app).iter().any(|m| m.ends_with("-dragging")),
         "unmounting the start thumb must clear its drag state"
     );
+}
+
+#[test]
+fn pressing_or_micro_dragging_without_changing_value_emits_no_change_end() {
+    let mut app = start(controlled(50.0));
+    app.wait_for("text:Value 50").unwrap();
+
+    // The thumb moves less than a step and lifts: no change, so no end.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "label:Volume".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+            TouchAction::Move {
+                position: point(px(6.0), px(5.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.settle();
+    assert!(app.shows("Value 50"));
+    assert!(app.shows("Changes"));
+    assert!(app.shows("Ends"));
+
+    // A drag to another step and back did change it: one end, at the value
+    // it started from.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "label:Volume".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+            TouchAction::Move {
+                position: point(px(45.0), px(5.0)),
+            },
+            TouchAction::Move {
+                position: point(px(5.0), px(5.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.wait_for("text:Ends 50").unwrap();
+    assert!(app.shows("Value 50"));
+    assert!(!app.shows("Changes"));
 }
