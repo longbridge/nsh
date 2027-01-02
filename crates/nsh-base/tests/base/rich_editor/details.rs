@@ -286,3 +286,99 @@ fn backspace_deletes_a_fold_that_holds_nothing_in_the_app() {
     keys(&mut app, &["Backspace"]);
     see(&mut app, "Tree doc(paragraph)");
 }
+
+#[test]
+fn edits_above_the_viewport_past_details_keep_visible_text_in_place() {
+    let mut content = vec![details("折叠", true, "隐藏内容")];
+    for i in 0..45 {
+        content.push(json!({
+            "type": "paragraph",
+            "content": [{ "type": "text", "text": format!("row{i:02}") }]
+        }));
+    }
+    let doc = json!({ "type": "doc", "content": content });
+    let made = session(doc);
+    let editor = made.clone();
+    let mut app = start_session(move || made.clone(), Os::Linux, false, Idiom::Desktop);
+    see(&mut app, "row00");
+
+    let text_top = |app: &Headless, target: &str| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == target))
+            .map(|n| n.bounds.top().0)
+    };
+
+    // At scroll_y == 0, folding and unfolding the top details keeps the editor
+    // at the top rather than shifting scroll_y downward.
+    let summary_at_top = text_top(&app, "折叠").expect("summary at top");
+    app.press("label:折叠").unwrap();
+    app.wait_for_gone("text:隐藏内容", Duration::from_secs(2))
+        .expect("details closes");
+    assert!(
+        (text_top(&app, "折叠").expect("summary stays") - summary_at_top).abs() < 1.0,
+        "closing details at top keeps scroll at 0"
+    );
+
+    // Scroll down past the closed details block (whose stale detailsContent
+    // frame remains in Geometry::frames) into the paragraphs below.
+    app.scroll("id:editor", px(260.0)).unwrap();
+    app.wait(Duration::from_millis(80)).unwrap();
+
+    let visible = {
+        let nodes = app.screen().layout_nodes();
+        let box_rect = nodes
+            .iter()
+            .find(|n| n.test_id.as_deref() == Some("editor"))
+            .unwrap()
+            .bounds;
+        nodes
+            .iter()
+            .filter(|n| n.bounds.top() >= box_rect.top() && n.bounds.bottom() <= box_rect.bottom())
+            .filter_map(|n| Some((n.text.as_ref()?.text.text.to_string(), n.bounds.top().0)))
+            .find(|(t, _)| t.starts_with("row"))
+            .expect("a visible row below the closed details")
+    };
+
+    // Insert 4 paragraphs above the viewport without scroll_into_view:
+    // the visible row below stays at the same screen y.
+    {
+        let state = editor.state();
+        let schema = state.schema();
+        let extra = schema
+            .node_from_json(&paragraphs(&["ins0", "ins1", "ins2", "ins3"]))
+            .unwrap();
+        let mut tr = state.tr();
+        tr.insert(0, extra.content().clone()).unwrap();
+        editor.dispatch(tr).unwrap();
+    }
+    app.wait(Duration::from_millis(100)).unwrap();
+    let after_insert = text_top(&app, &visible.0).expect("visible row still mounted");
+    assert!(
+        (after_insert - visible.1).abs() < 1.5,
+        "inserting above viewport shifted {} from {} to {}",
+        visible.0,
+        visible.1,
+        after_insert
+    );
+
+    // Delete those 4 paragraphs above the viewport without scroll_into_view:
+    // the visible row stays at the same screen y.
+    {
+        let state = editor.state();
+        let delete_to: usize = (0..4).map(|i| state.doc().child(i).node_size()).sum();
+        let mut tr = state.tr();
+        tr.delete(0, delete_to).unwrap();
+        editor.dispatch(tr).unwrap();
+    }
+    app.wait(Duration::from_millis(100)).unwrap();
+    let after_delete = text_top(&app, &visible.0).expect("visible row still mounted");
+    assert!(
+        (after_delete - visible.1).abs() < 1.5,
+        "deleting above viewport shifted {} from {} to {}",
+        visible.0,
+        visible.1,
+        after_delete
+    );
+}

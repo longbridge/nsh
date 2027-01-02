@@ -3585,6 +3585,7 @@ impl Rv {
         if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
             self.document_frames_changed();
         }
+        self.schedule_anchor_check();
         self.table_moved(id, parent);
         self.layout_rev.update(|r| *r += 1);
     }
@@ -3601,6 +3602,7 @@ impl Rv {
         if id == DOC {
             self.document_frames_changed();
         }
+        self.schedule_anchor_check();
         self.table_moved(id, None);
         self.layout_rev.update(|r| *r += 1);
     }
@@ -3614,6 +3616,7 @@ impl Rv {
         }
         geo.holders.insert(id, origin);
         drop(geo);
+        self.schedule_anchor_check();
         self.table_moved(id, None);
         self.layout_rev.update(|r| *r += 1);
     }
