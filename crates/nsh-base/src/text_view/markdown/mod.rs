@@ -269,16 +269,22 @@ fn split_closing_tags(parser: &Parser, source: &str, root: &mut Node) {
             opened && closes_above_more(&html.value)
         });
         if let Some(first) = first {
-            let rest = children.split_off(first);
-            children.reserve(rest.len() * 2);
-            for child in rest {
+            let splits =
+                |child: &Node| matches!(child, Node::Html(html) if closes_above_more(&html.value));
+            let more = children[first..]
+                .iter()
+                .filter(|child| splits(child))
+                .count();
+            let mut apart = Vec::with_capacity(children.len() + more);
+            for (i, child) in std::mem::take(children).into_iter().enumerate() {
                 match child {
-                    Node::Html(html) if closes_above_more(&html.value) => {
-                        push_closing_tags_apart(parser, source, html, children);
+                    Node::Html(html) if i >= first && closes_above_more(&html.value) => {
+                        push_closing_tags_apart(parser, source, html, &mut apart);
                     }
-                    child => children.push(child),
+                    child => apart.push(child),
                 }
             }
+            *children = apart;
         }
         // In text every tag is a node of its own.
         stack.extend(children.iter_mut().filter(|child| {
@@ -1118,6 +1124,8 @@ impl<'a> Converter<'a> {
             _ => return None,
         };
         self.blocks_into(&nodes[at + 1..close], children);
+        // Most sections have a block or two, and a text many sections.
+        children.shrink_to_fit();
         if let Some(Block::Custom(node)) = element.last_mut()
             && node.content.is_empty()
         {
