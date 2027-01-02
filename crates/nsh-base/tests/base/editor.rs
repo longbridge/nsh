@@ -1082,7 +1082,10 @@ fn RegexSearchHarness(props: RegexSearchProps) -> impl IntoElement {
             .h(px(20.0))
             .on_press(move || api(&*f))
     };
-    let query = props.query;
+    let mut query = EditorSearch::new(props.query);
+    query.regex = true;
+    let mut scoped = query.clone();
+    scoped.in_selection = true;
     view()
         .child(
             view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
@@ -1110,12 +1113,19 @@ fn RegexSearchHarness(props: RegexSearchProps) -> impl IntoElement {
                         .test_id("search")
                         .w(px(20.0))
                         .h(px(20.0))
-                        .on_press(move || {
-                            let mut s = EditorSearch::new(query.clone());
-                            s.regex = true;
-                            search.set(Some(s));
-                        }),
+                        .on_press(move || search.set(Some(query.clone()))),
                 )
+                .child(button(
+                    "search-adjacent",
+                    Box::new(move |a| {
+                        let at = |column| EditorPosition::new(0, column);
+                        a.set_selections(vec![
+                            EditorSelection::new(at(0), at(1)),
+                            EditorSelection::new(at(1), at(2)),
+                        ]);
+                        search.set(Some(scoped.clone()));
+                    }),
+                ))
                 .child(button(
                     "find-next",
                     Box::new(|a| a.run(EditorCommand::FindNext)),
@@ -1337,6 +1347,28 @@ fn find_next_and_previous_step_through_zero_length_regex_matches() {
         app.press("id:find-prev").unwrap();
         see(&mut app, expected_matches);
         see(&mut app, expected_sel);
+    }
+}
+
+#[test]
+fn find_previous_visits_the_empty_match_between_adjacent_selections() {
+    for text in ["ab", "一b"] {
+        let mut app = start_regex_search(text, "b*");
+        app.press("id:search-adjacent").unwrap();
+        // The first selection ends in an empty match where the second matches b.
+        see(&mut app, "Matches 3 2");
+        for (command, current, selection) in [
+            ("id:find-prev", "Matches 3 1", "Sel 0:1"),
+            ("id:find-prev", "Matches 3 0", "Sel 0:0"),
+            ("id:find-prev", "Matches 3 2", "Sel 0:1-0:2"),
+            ("id:find-next", "Matches 3 0", "Sel 0:0"),
+            ("id:find-next", "Matches 3 1", "Sel 0:1"),
+            ("id:find-next", "Matches 3 2", "Sel 0:1-0:2"),
+        ] {
+            app.press(command).unwrap();
+            see(&mut app, current);
+            see(&mut app, selection);
+        }
     }
 }
 
