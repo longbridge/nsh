@@ -466,15 +466,12 @@ impl HistoryState {
 
 // What an undo or redo transaction carries for the plugin's state.
 struct HistoryMeta {
-    redo: bool,
     state: HistoryState,
 }
 
 fn apply_transaction(history: &HistoryState, old: &EditorState, tr: &Transaction) -> HistoryState {
     if let Some(meta) = tr.get_meta_any::<HistoryMeta>(HISTORY_META) {
-        let mut state = meta.state.clone();
-        state.after_history = Some(meta.redo);
-        return state;
+        return meta.state.clone();
     }
     let mut history = history.clone();
     let appended = tr.is_appended();
@@ -656,14 +653,46 @@ fn hist_transaction(
     state: &EditorState,
     redo: bool,
 ) -> Option<Transaction> {
-    let (mut tr, mut next) = pop_transaction(history, state, redo)?;
-    while leaves_document(&tr, state.doc()) {
-        let Some(more) = pop_transaction(&next, state, redo) else {
+    let branch = if redo { &history.undone } else { &history.done };
+    let mut popped = branch.pop_event(state, false)?;
+    let mut changed = !leaves_document(&popped.tr, state.doc());
+    while !changed {
+        let Some(more) = popped.remaining.pop_event(state, false) else {
             break;
         };
-        (tr, next) = more;
+        popped = more;
+        changed = !leaves_document(&popped.tr, state.doc());
     }
-    tr.set_meta_any(HISTORY_META, Arc::new(HistoryMeta { redo, state: next }));
+    let other = if redo { &history.done } else { &history.undone };
+    let (mut tr, remaining, other) = if changed {
+        let selection = popped.selection.resolve(popped.tr.doc());
+        let added = other.add_transform(
+            &popped.tr,
+            Some(state.selection().get_bookmark()),
+            &history.options,
+            false,
+        );
+        let mut tr = popped.tr;
+        tr.set_selection(selection);
+        (tr, popped.remaining, added)
+    } else {
+        (state.tr(), Branch::default(), other.clone())
+    };
+    let (done, undone) = if redo {
+        (other, remaining)
+    } else {
+        (remaining, other)
+    };
+    let next = HistoryState {
+        done,
+        undone,
+        prev_ranges: None,
+        prev_time: 0,
+        prev_composition: None,
+        after_history: changed.then_some(redo),
+        options: history.options.clone(),
+    };
+    tr.set_meta_any(HISTORY_META, Arc::new(HistoryMeta { state: next }));
     tr.set_origin(TransactionOrigin::History);
     tr.set_meta(ADD_TO_HISTORY, Value::Bool(false));
     Some(tr)
@@ -714,41 +743,6 @@ fn same_within(old: &Fragment, new: &Fragment, from: usize, to: usize) -> bool {
             || a.same_markup(b) && same_within(a.content(), b.content(), inner(from), inner(to));
     }
     old_nodes[first..last] == new_nodes[first..last]
-}
-
-/// The transaction of one event, and the history after it.
-fn pop_transaction(
-    history: &HistoryState,
-    state: &EditorState,
-    redo: bool,
-) -> Option<(Transaction, HistoryState)> {
-    let branch = if redo { &history.undone } else { &history.done };
-    let popped = branch.pop_event(state, false)?;
-    let selection = popped.selection.resolve(popped.tr.doc());
-    let other = if redo { &history.done } else { &history.undone };
-    let added = other.add_transform(
-        &popped.tr,
-        Some(state.selection().get_bookmark()),
-        &history.options,
-        false,
-    );
-    let (done, undone) = if redo {
-        (added, popped.remaining)
-    } else {
-        (popped.remaining, added)
-    };
-    let new_state = HistoryState {
-        done,
-        undone,
-        prev_ranges: None,
-        prev_time: 0,
-        prev_composition: None,
-        after_history: None,
-        options: history.options.clone(),
-    };
-    let mut tr = popped.tr;
-    tr.set_selection(selection);
-    Some((tr, new_state))
 }
 
 fn build_command(redo: bool, scroll: bool) -> impl Fn(&EditorState, Dispatch<'_>) -> bool {
@@ -1159,5 +1153,167 @@ mod tests {
         assert_eq!(state.doc().text_content(), "y.R");
         state = run(&state, undo);
         assert_eq!(state.doc().text_content(), "abxy.R");
+    }
+
+    fn cancel_composition(state: &EditorState, at: usize, text: &str, time: u64) -> EditorState {
+        let mut tr = state.tr();
+        close_history(&mut tr);
+        tr.insert_text(text, Some(at), None);
+        tr.delete(at, at + text.len()).unwrap();
+        tr.set_time(time);
+        apply(state, tr)
+    }
+
+    #[test]
+    fn skipping_a_cancelled_composition_does_not_push_it_to_redo() {
+        let start = new_state();
+        let typed = type_at(&start, "abc", 1000);
+        let cancelled = cancel_composition(&typed, 4, "ni", 2000);
+        assert_eq!(undo_depth(&cancelled), 2);
+        assert_eq!(redo_depth(&cancelled), 0);
+
+        let undone = run(&cancelled, undo);
+        assert!(undone.doc().eq(start.doc()));
+        assert_eq!(undo_depth(&undone), 0);
+        assert_eq!(redo_depth(&undone), 1);
+
+        let redone = run(&undone, redo);
+        assert!(redone.doc().eq(typed.doc()));
+        assert_eq!(undo_depth(&redone), 1);
+        assert_eq!(redo_depth(&redone), 0);
+        assert!(!redo(&redone, None));
+    }
+
+    #[test]
+    fn undoing_only_cancelled_compositions_drains_without_populating_redo() {
+        let start = new_state();
+        let cancelled = cancel_composition(&start, 1, "ni", 1000);
+        let cancelled = cancel_composition(&cancelled, 1, "hao", 2000);
+        assert_eq!(undo_depth(&cancelled), 2);
+        assert_eq!(redo_depth(&cancelled), 0);
+
+        let mut tr = None;
+        assert!(undo(&cancelled, Some(&mut |t| tr = Some(t))));
+        let tr = tr.unwrap();
+        assert!(tr.steps.is_empty(), "draining no-ops must not emit steps");
+        let drained = apply(&cancelled, tr);
+        assert!(drained.doc().eq(start.doc()));
+        assert_eq!(undo_depth(&drained), 0);
+        assert_eq!(redo_depth(&drained), 0);
+        assert!(!undo(&drained, None));
+        assert!(!redo(&drained, None));
+
+        // A cancelled composition below a real edit must drain without
+        // disturbing the already-undone real edit on the redo branch.
+        let with_noop = cancel_composition(&start, 1, "ni", 1000);
+        let typed = type_at(&with_noop, "abc", 2000);
+        assert_eq!(undo_depth(&typed), 2);
+        let undone_real = run(&typed, undo);
+        assert!(undone_real.doc().eq(start.doc()));
+        assert_eq!((undo_depth(&undone_real), redo_depth(&undone_real)), (1, 1));
+
+        let mut drain_tr = None;
+        assert!(undo(&undone_real, Some(&mut |t| drain_tr = Some(t))));
+        let drain_tr = drain_tr.unwrap();
+        assert!(drain_tr.steps.is_empty());
+        let drained = apply(&undone_real, drain_tr);
+        assert_eq!((undo_depth(&drained), redo_depth(&drained)), (0, 1));
+        assert!(!undo(&drained, None));
+
+        let redone = run(&drained, redo);
+        assert!(redone.doc().eq(typed.doc()));
+        assert_eq!((undo_depth(&redone), redo_depth(&redone)), (1, 0));
+        assert!(!redo(&redone, None));
+    }
+
+    #[test]
+    fn skipping_cancelled_composition_after_remote_edit_preserves_mapping() {
+        let start = new_state();
+        let typed = type_at(&start, "abc", 1000);
+        let cancelled = cancel_composition(&typed, 2, "ni", 2000);
+        let cancelled = cancel_composition(&cancelled, 2, "hao", 3000);
+        let mut remote_tr = cancelled.tr();
+        remote_tr.insert_text("R", Some(1), None);
+        remote_tr.set_add_to_history(false);
+        let remote = apply(&cancelled, remote_tr);
+        assert_eq!(remote.doc().text_content(), "Rabc");
+        assert_eq!(undo_depth(&remote), 3);
+
+        let undone = run(&remote, undo);
+        assert_eq!(undone.doc().text_content(), "R");
+        assert_eq!(undo_depth(&undone), 0);
+        assert_eq!(redo_depth(&undone), 1);
+
+        let redone = run(&undone, redo);
+        assert_eq!(redone.doc().text_content(), "Rabc");
+        assert_eq!(undo_depth(&redone), 1);
+        assert_eq!(redo_depth(&redone), 0);
+        assert!(!redo(&redone, None));
+    }
+
+    #[test]
+    fn redo_drops_skipped_noop_events_without_polluting_done() {
+        struct ReinsertOnEmptyUndo;
+        impl PluginSpec for ReinsertOnEmptyUndo {
+            fn key(&self) -> PluginKey {
+                PluginKey::new("reinsert-on-empty-undo")
+            }
+
+            fn append_transaction(
+                &self,
+                trs: &[Transaction],
+                old: &EditorState,
+                new: &EditorState,
+            ) -> Option<Transaction> {
+                if trs.iter().any(is_history_transaction)
+                    && old.doc().text_content() == "a"
+                    && new.doc().text_content().is_empty()
+                {
+                    let mut tr = new.tr();
+                    tr.insert_text("a", Some(1), None);
+                    return Some(tr);
+                }
+                None
+            }
+        }
+
+        let config = EditorStateConfig::new(starter::schema()).plugins(vec![
+            history(HistoryOptions::default()),
+            Arc::new(ReinsertOnEmptyUndo),
+        ]);
+        let start = EditorState::create(config).unwrap();
+
+        // Case 1: undone has [real ("b"), no-op ("a" undone then reinserted)].
+        let a = type_at(&start, "a", 1000);
+        let ab = type_at(&a, "b", 2000);
+        let after_undo_b = run(&ab, undo);
+        assert_eq!(after_undo_b.doc().text_content(), "a");
+        let after_undo_a = run(&after_undo_b, undo);
+        assert_eq!(after_undo_a.doc().text_content(), "a");
+        assert_eq!(
+            (undo_depth(&after_undo_a), redo_depth(&after_undo_a)),
+            (0, 2)
+        );
+
+        let redone = run(&after_undo_a, redo);
+        assert_eq!(redone.doc().text_content(), "ab");
+        assert_eq!((undo_depth(&redone), redo_depth(&redone)), (1, 0));
+        assert!(!redo(&redone, None));
+
+        // Case 2: undone has only the no-op event; redo drains it cleanly.
+        let only_a = type_at(&start, "a", 1000);
+        let after_undo = run(&only_a, undo);
+        assert_eq!(after_undo.doc().text_content(), "a");
+        assert_eq!((undo_depth(&after_undo), redo_depth(&after_undo)), (0, 1));
+
+        let mut tr = None;
+        assert!(redo(&after_undo, Some(&mut |t| tr = Some(t))));
+        let tr = tr.unwrap();
+        assert!(tr.steps.is_empty());
+        let drained = apply(&after_undo, tr);
+        assert_eq!(drained.doc().text_content(), "a");
+        assert_eq!((undo_depth(&drained), redo_depth(&drained)), (0, 0));
+        assert!(!undo(&drained, None));
+        assert!(!redo(&drained, None));
     }
 }
