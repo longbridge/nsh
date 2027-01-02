@@ -108,6 +108,12 @@ Default bundles and packages are `.nsh/out/`; `--out` still overrides that locat
 output only through `nsh-cli`'s `output_dir.rs`, which stays inside it; check a file another program writes there with
 `output_dir::check`. Existing directories are never deleted automatically. Follow the CoC project constraint in `AGENTS.md`.
 
+`nsh build`'s `app.json` describes the app its bundle is built with: the id, links, file types and data and log
+directories come from the `nsh.json` of the app's directory (`nsh_bundler::app_dir::app_dir_of`,
+`package::bundle_config_dir`), whichever module of the app is the entry: the file the bundle's `appInfo()` and
+capabilities come from. The main window and lifecycle options stay the entry's own (`config_dir_of`), as the bundle
+reads them.
+
 ## Output
 
 
