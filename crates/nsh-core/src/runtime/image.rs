@@ -173,34 +173,16 @@ fn blob_size(url: &str, data: &ImageData) -> Result<ImageSize, JsError> {
     })
 }
 
-/// The VM's roots its local images are read under, resolved the first time
-/// a call names a source ([`crate::access::MediaFiles`]).
-#[derive(Default)]
-struct Files(std::cell::OnceCell<crate::access::MediaFiles>);
-
-impl crate::element::Local for Files {}
-
 /// Whether the app may load the image at `url`, as the core checks the
 /// `Command::ImageInfo` it sends (against the same base): why not when it
 /// may not.
-fn granted(sys: &System, url: &str) -> Result<(), JsError> {
+pub(crate) fn granted(sys: &System, url: &str) -> Result<(), JsError> {
     // An app without capabilities reads local files unchecked: no roots to
     // resolve (`media_url` answers it before it looks at them).
-    let files = (!sys.access.is_unrestricted()).then(|| sys.locals.get::<Files>());
-    let files = files.as_ref().map(|files| {
-        files.0.get_or_init(|| {
-            let available = crate::access::native_files(sys.os);
-            crate::access::MediaFiles::new(
-                &sys.access,
-                sys.data_dir.as_deref(),
-                &sys.paths,
-                available,
-            )
-        })
-    });
+    let files = (!sys.access.is_unrestricted()).then(|| super::fs::media_files(sys));
     if sys
         .access
-        .media_url(url, sys.base_url.as_deref(), files)
+        .media_url(url, sys.base_url.as_deref(), files.as_deref())
         .is_some()
     {
         return Ok(());

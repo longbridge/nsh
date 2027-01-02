@@ -188,6 +188,10 @@ impl Script {
                 .and_then(|config| nsh_updater::Config::parse(config).ok())
                 .is_some_and(|config| config.extensions.is_some()),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let media_files = Some(system.media_files);
+        #[cfg(target_arch = "wasm32")]
+        let media_files = None;
         let options = nsh_nshs::Options {
             extensions: run,
             ui_sets,
@@ -208,6 +212,7 @@ impl Script {
             .with_updater(system.updater)
             .with_app_url(system.app_url)
             .with_media_session(system.media_session)
+            .with_media_files(media_files)
             .with_base_url(bundle.base_url.clone())
             .with_os(env.os)
             .with_clipboard_images(env.clipboard_images),

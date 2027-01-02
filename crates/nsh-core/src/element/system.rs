@@ -112,6 +112,11 @@ pub struct System {
     /// [`Core::media_session_cell`](crate::Core::media_session_cell)).
     #[doc(hidden)]
     pub media_session: crate::media_session::MediaSessionCell,
+    /// The engine's shared local media roots (`MediaFiles`), bound to each
+    /// VM's [`Locals`] when it starts so run-scoped user grants cover local
+    /// media sources too.
+    #[doc(hidden)]
+    pub media_files: Option<Arc<crate::access::MediaFiles>>,
     /// What `//` media sources resolve against, the page's URL on the web
     /// ([`Access::media_url`]); `None`: such a source names no URL.
     pub base_url: Option<Arc<str>>,
@@ -147,6 +152,7 @@ impl System {
             updater: None,
             app_url: Default::default(),
             media_session: Default::default(),
+            media_files: None,
             base_url: None,
         }
     }
@@ -224,6 +230,13 @@ impl System {
         media_session: crate::media_session::MediaSessionCell,
     ) -> Self {
         self.media_session = media_session;
+        self
+    }
+
+    /// Shares the engine's local media roots with the VM.
+    #[doc(hidden)]
+    pub fn with_media_files(mut self, media_files: Option<Arc<crate::access::MediaFiles>>) -> Self {
+        self.media_files = media_files;
         self
     }
 

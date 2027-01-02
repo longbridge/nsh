@@ -1144,6 +1144,97 @@ impl crate::element::Local for UserFiles {}
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_USER_FILES: usize = 4096;
 
+/// The engine's shared [`crate::access::MediaFiles`] bound to this VM's
+/// [`crate::element::Locals`], so run-scoped user file, folder and save
+/// grants also cover local media sources and are cleared when the VM exits
+/// or reloads.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct BoundMediaFiles(std::cell::RefCell<Option<std::sync::Arc<crate::access::MediaFiles>>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BoundMediaFiles {
+    fn clear(&self) {
+        if let Some(files) = self.0.borrow_mut().take() {
+            files.clear_user_grants();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for BoundMediaFiles {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::element::Local for BoundMediaFiles {
+    fn close(&self) {
+        self.clear();
+    }
+}
+
+/// Binds `files` to a VM's [`crate::element::Locals`], clearing any prior
+/// user grants immediately and again when the VM's locals close or drop.
+#[doc(hidden)]
+pub fn bind_media_files(
+    locals: &crate::element::Locals,
+    files: std::sync::Arc<crate::access::MediaFiles>,
+) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = (locals, files);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        files.clear_user_grants();
+        let bound = locals.get::<BoundMediaFiles>();
+        if let Some(previous) = bound.0.borrow_mut().replace(files) {
+            previous.clear_user_grants();
+        }
+    }
+}
+
+/// Returns the [`crate::access::MediaFiles`] bound to `sys.locals`, or
+/// creates and binds a fallback seeded with any existing run-scoped user
+/// grants in `sys.locals` (for standalone `System` tests without an engine).
+pub(crate) fn media_files(sys: &System) -> std::sync::Arc<crate::access::MediaFiles> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = sys;
+        std::sync::Arc::default()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let bound = sys.locals.get::<BoundMediaFiles>();
+        if let Some(files) = bound.0.borrow().as_ref() {
+            return files.clone();
+        }
+        if let Some(files) = sys.media_files.clone() {
+            return files;
+        }
+        let available = crate::access::native_files(sys.os);
+        let files = std::sync::Arc::new(crate::access::MediaFiles::new(
+            &sys.access,
+            sys.data_dir.as_deref(),
+            &sys.paths,
+            available,
+        ));
+        for (given, real) in sys.locals.get::<UserFiles>().0.borrow().iter() {
+            files.grant_user_file(given.clone(), real.clone());
+        }
+        for (given, real) in sys.locals.get::<UserFolders>().0.borrow().iter() {
+            files.grant_user_folder(given.clone(), real.clone());
+        }
+        for (given, real) in sys.locals.get::<UserSaveFiles>().0.borrow().iter() {
+            if let (Some(parent), Some(name)) = (real.parent(), real.file_name()) {
+                files.grant_save_file(given.clone(), parent.to_path_buf(), PathBuf::from(name));
+            }
+        }
+        *bound.0.borrow_mut() = Some(files.clone());
+        files
+    }
+}
+
 /// Lets the app read the local files `uris` name (`file:` URLs) at their
 /// exact paths for the rest of the VM's run: the user pasted or dropped
 /// them, as a file chosen in a picker. `nsh-js` calls it as it hands a
@@ -1158,6 +1249,7 @@ pub fn grant_user_files(locals: &crate::element::Locals, uris: &[String]) {
         if uris.is_empty() {
             return;
         }
+        let media = locals.get::<BoundMediaFiles>().0.borrow().clone();
         let files = locals.get::<UserFiles>();
         let mut files = files.0.borrow_mut();
         for uri in uris {
@@ -1172,7 +1264,10 @@ pub fn grant_user_files(locals: &crate::element::Locals, uris: &[String]) {
                 continue;
             }
             files.retain(|(given, _)| *given != path);
-            files.push((path, real));
+            files.push((path.clone(), real.clone()));
+            if let Some(media) = &media {
+                media.grant_user_file(path, real);
+            }
         }
         let over = files.len().saturating_sub(MAX_USER_FILES);
         files.drain(..over);
@@ -1215,6 +1310,7 @@ pub(crate) fn grant_picked_paths(locals: &crate::element::Locals, paths: &[PathB
     let _ = (locals, paths);
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let media = locals.get::<BoundMediaFiles>().0.borrow().clone();
         let mut files = Vec::new();
         let folders = locals.get::<UserFolders>();
         let mut folders = folders.0.borrow_mut();
@@ -1229,7 +1325,10 @@ pub(crate) fn grant_picked_paths(locals: &crate::element::Locals, paths: &[PathB
                     continue;
                 }
                 folders.retain(|(g, _)| *g != given);
-                folders.push((given, real));
+                folders.push((given.clone(), real.clone()));
+                if let Some(media) = &media {
+                    media.grant_user_folder(given, real);
+                }
             } else {
                 files.push(crate::platform::clipboard::file_url(
                     &given.display().to_string(),
@@ -1265,13 +1364,17 @@ pub(crate) fn grant_save_path(locals: &crate::element::Locals, path: &Path) {
         if !real_parent.is_dir() {
             return;
         }
-        let real = real_parent.join(name);
+        let file_name = PathBuf::from(name);
+        let real = real_parent.join(&file_name);
         let files = locals.get::<UserSaveFiles>();
         let mut files = files.0.borrow_mut();
         files.retain(|(g, _)| *g != given);
-        files.push((given, real));
+        files.push((given.clone(), real));
         let over = files.len().saturating_sub(MAX_USER_FILES);
         files.drain(..over);
+        if let Some(media) = locals.get::<BoundMediaFiles>().0.borrow().as_ref() {
+            media.grant_save_file(given, real_parent, file_name);
+        }
     }
 }
 
@@ -2970,6 +3073,100 @@ pub(crate) mod confined {
         Ok(file)
     }
 
+    /// Opens a single granted regular file `name` inside its parent directory
+    /// `dir` (`root`) without following a leaf symlink, even when that symlink
+    /// targets a sibling file inside `root` (`root` itself is not a granted
+    /// folder).
+    pub(crate) fn open_exact_file(
+        dir: &Dir,
+        root: &Path,
+        name: &Path,
+    ) -> io::Result<std::fs::File> {
+        let mut parts = name.components();
+        let Some(std::path::Component::Normal(leaf)) = parts.next() else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        if parts.next().is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(unix)]
+        {
+            let _ = root;
+            use std::os::fd::{AsRawFd, FromRawFd};
+
+            let c_leaf = c_name(leaf)?;
+            // SAFETY: `dir` is a live directory descriptor and `c_leaf` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `openat` returned an owned file descriptor.
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                let kind = if meta.is_dir() {
+                    io::ErrorKind::IsADirectory
+                } else {
+                    io::ErrorKind::InvalidInput
+                };
+                return Err(io::Error::new(kind, "not a regular file"));
+            }
+            Ok(file)
+        }
+        #[cfg(windows)]
+        {
+            let _ = leaf;
+            use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+
+            use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+            if dir.symlink_metadata(name)?.is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "not granted",
+                ));
+            }
+            let file = open_file(dir, name, false)?.into_std();
+            let mut buf = vec![0u16; 512];
+            let final_path = loop {
+                // SAFETY: `file` is an open handle and `buf` holds `buf.len()` u16s.
+                let len = unsafe {
+                    GetFinalPathNameByHandleW(
+                        file.as_raw_handle(),
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        0,
+                    )
+                } as usize;
+                if len == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if len < buf.len() {
+                    break PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+                }
+                buf.resize(len + 1, 0);
+            };
+            if !crate::access::same_path(&final_path, &root.join(name)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "not granted",
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (root, leaf);
+            Ok(open_file(dir, name, false)?.into_std())
+        }
+    }
+
     pub(super) fn stats(meta: Metadata) -> super::Stats {
         let millis = |time: io::Result<cap_std::time::SystemTime>| {
             // A time before the epoch is negative; one the file system does
@@ -4598,5 +4795,171 @@ pub(crate) mod tests {
             assert!(d.contains(line), "{line}\n{d}");
         }
         assert!(!d.contains("declare class"), "{d}");
+    }
+
+    /// Run-scoped user drops, picked paths/folders and save destinations
+    /// mirror into bound `MediaFiles` (and standalone `System` fallback
+    /// `Image.getSize` / `prefetch` checks), respect host narrowing, and
+    /// clear when `Locals` drops or closes.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn user_grants_allow_media_and_clear_on_locals_drop() {
+        use std::{path::Path, sync::Arc};
+
+        use crate::{
+            access::{Access, Capabilities, MediaFiles, TrustedPaths},
+            element::{Quotas, System, codes},
+        };
+
+        let base = std::env::temp_dir().join(format!("nsh-fs-user-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("picked/sub")).unwrap();
+        std::fs::create_dir_all(base.join("save")).unwrap();
+        let base = crate::access::canonicalize(&base).unwrap();
+        let dropped = base.join("dropped.png");
+        let secret = base.join("secret.png");
+        let picked = base.join("picked");
+        let picked_a = picked.join("a.png");
+        let picked_sub = picked.join("sub/b.png");
+        let save_out = base.join("save/out.png");
+        std::fs::write(&dropped, b"dropped").unwrap();
+        std::fs::write(&secret, b"secret").unwrap();
+        std::fs::write(&picked_a, b"picked-a").unwrap();
+        std::fs::write(&picked_sub, b"picked-b").unwrap();
+
+        let declared = Capabilities::from_json(&serde_json::json!({
+            "network": { "hosts": ["api.example.com"] }
+        }))
+        .unwrap();
+        let access = Arc::new(Access {
+            declared: declared.clone(),
+            granted: None,
+        });
+        let url_of = |p: &Path| crate::platform::clipboard::file_url(p.to_str().unwrap());
+        let denied = |res: Result<(), crate::element::JsError>| {
+            assert_eq!(res.unwrap_err().code(), Some(codes::ACCESS_DENIED));
+        };
+
+        // 1. Bound `Arc<MediaFiles>` (engine path): mirrors grants and clears on Locals drop.
+        let media = Arc::new(MediaFiles::new(
+            &access,
+            None,
+            &TrustedPaths::default(),
+            true,
+        ));
+        {
+            let sys = System::new(
+                access.clone(),
+                None,
+                TrustedPaths::default(),
+                Quotas::default(),
+            );
+            super::bind_media_files(&sys.locals, media.clone());
+            denied(crate::runtime::image::granted(&sys, &url_of(&dropped)));
+            assert_eq!(
+                access.media_url(&url_of(&dropped), None, Some(&media)),
+                None
+            );
+
+            super::grant_user_files(&sys.locals, &[url_of(&dropped)]);
+            assert!(crate::runtime::image::granted(&sys, &url_of(&dropped)).is_ok());
+            assert!(
+                access
+                    .media_url(&url_of(&dropped), None, Some(&media))
+                    .is_some()
+            );
+            denied(crate::runtime::image::granted(&sys, &url_of(&secret)));
+
+            super::grant_picked_paths(&sys.locals, std::slice::from_ref(&picked));
+            assert!(crate::runtime::image::granted(&sys, &url_of(&picked_a)).is_ok());
+            assert!(
+                access
+                    .media_url(&url_of(&picked_a), None, Some(&media))
+                    .is_some()
+            );
+
+            super::grant_save_path(&sys.locals, &save_out);
+            assert!(crate::runtime::image::granted(&sys, &url_of(&save_out)).is_ok());
+            assert!(
+                access
+                    .media_url(&url_of(&save_out), None, Some(&media))
+                    .is_some()
+            );
+        }
+        // Dropping `sys` (and its `Locals`) clears user grants from the shared `MediaFiles`.
+        for p in [&dropped, &picked_a, &save_out] {
+            assert_eq!(access.media_url(&url_of(p), None, Some(&media)), None);
+        }
+
+        // Explicit `close_all()` (VM teardown) also clears immediately.
+        let sys = System::new(
+            access.clone(),
+            None,
+            TrustedPaths::default(),
+            Quotas::default(),
+        );
+        super::bind_media_files(&sys.locals, media.clone());
+        super::grant_user_files(&sys.locals, &[url_of(&dropped)]);
+        assert!(
+            access
+                .media_url(&url_of(&dropped), None, Some(&media))
+                .is_some()
+        );
+        sys.locals.close_all();
+        assert_eq!(
+            access.media_url(&url_of(&dropped), None, Some(&media)),
+            None
+        );
+
+        // 2. Standalone `System` without `bind_media_files`: works whether
+        //    grants happen before or after the first `image::granted` check.
+        let pre = System::new(
+            access.clone(),
+            None,
+            TrustedPaths::default(),
+            Quotas::default(),
+        );
+        super::grant_user_files(&pre.locals, &[url_of(&dropped)]);
+        super::grant_picked_paths(&pre.locals, std::slice::from_ref(&picked));
+        super::grant_save_path(&pre.locals, &save_out);
+        for p in [&dropped, &picked_a, &save_out] {
+            assert!(crate::runtime::image::granted(&pre, &url_of(p)).is_ok());
+        }
+        denied(crate::runtime::image::granted(&pre, &url_of(&secret)));
+
+        let post = System::new(
+            access.clone(),
+            None,
+            TrustedPaths::default(),
+            Quotas::default(),
+        );
+        denied(crate::runtime::image::granted(&post, &url_of(&dropped)));
+        super::grant_user_files(&post.locals, &[url_of(&dropped)]);
+        assert!(crate::runtime::image::granted(&post, &url_of(&dropped)).is_ok());
+
+        // 3. Host grant narrowing applies to `Image.getSize` / `prefetch`.
+        let narrowed = Arc::new(Access {
+            declared,
+            granted: Some(
+                Capabilities::from_json(&serde_json::json!({
+                    "fs": { "read": [picked.join("sub").to_str().unwrap()] }
+                }))
+                .unwrap(),
+            ),
+        });
+        let narrowed_sys = System::new(narrowed, None, TrustedPaths::default(), Quotas::default());
+        super::grant_user_files(&narrowed_sys.locals, &[url_of(&dropped)]);
+        super::grant_picked_paths(&narrowed_sys.locals, std::slice::from_ref(&picked));
+        denied(crate::runtime::image::granted(
+            &narrowed_sys,
+            &url_of(&dropped),
+        ));
+        denied(crate::runtime::image::granted(
+            &narrowed_sys,
+            &url_of(&picked_a),
+        ));
+        assert!(crate::runtime::image::granted(&narrowed_sys, &url_of(&picked_sub)).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

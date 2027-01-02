@@ -73,10 +73,12 @@
 //! paths or prefixes a rule covers every path. Rules serialize in one form:
 //! `schemes` and `pathPrefixes`.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::Ordering;
 use std::{
     borrow::Cow,
     path::{Component, Path, PathBuf},
-    sync::LazyLock,
+    sync::{Arc, LazyLock, RwLock, atomic::AtomicBool},
 };
 
 use serde_json::{Map, Value};
@@ -633,6 +635,31 @@ pub(crate) fn in_root(path: &Path, (expanded, canonical): &(PathBuf, PathBuf)) -
     inside(path, canonical).or_else(|| inside(path, expanded))
 }
 
+/// Whether `left` and `right` name the same path, component by component
+/// (ignoring ASCII case and verbatim prefixes on Windows).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+    inside(left, right).is_some_and(|rest| rest.as_os_str().is_empty())
+}
+
+/// The most run-scoped user grants kept per kind: the oldest go first.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_USER_FILES: usize = 4096;
+
+/// Run-scoped local files, folders and save destinations the user handed
+/// the app (pasted, dropped or picked in a file dialog), checked alongside
+/// static `capabilities.fs.read` roots when loading local media sources.
+#[derive(Debug, Default)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct UserMediaGrants {
+    /// Exact files: `(lexical_given, canonical_real)`.
+    files: Vec<(PathBuf, PathBuf)>,
+    /// Picked folders: `(lexical_given, canonical_real)`.
+    folders: Vec<(PathBuf, PathBuf)>,
+    /// Save destinations: `(lexical_given, resolved_parent, file_name)`.
+    save_files: Vec<(PathBuf, PathBuf, PathBuf)>,
+}
+
 /// Whether apps have the native file system here that `capabilities.fs`
 /// grants (`fs/promises`, local media files, shared files): on every
 /// native OS (the desktops, iOS, Android — the capability confines each
@@ -643,11 +670,11 @@ pub fn native_files(os: crate::platform::Os) -> bool {
     cfg!(not(target_arch = "wasm32")) && os != crate::platform::Os::Web
 }
 
-/// The `capabilities.fs.read` roots local media files are read under, as
-/// `fs/promises` reads files: the app's declared roots and the host's grant
-/// (which narrows them), their anchors (`${dataDir}`, `${pluginDir}`,
-/// `${homeDir}`) expanded and resolved once, when they are made
-/// ([`Access::media_url`]).
+/// The `capabilities.fs.read` roots (and run-scoped user-granted files and
+/// folders) local media files are read under, as `fs/promises` reads files:
+/// the app's declared roots and the host's grant (which narrows them),
+/// their anchors (`${dataDir}`, `${pluginDir}`, `${homeDir}`) expanded and
+/// resolved once, when they are made ([`Access::media_url`]).
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -659,6 +686,18 @@ pub struct MediaFiles {
     granted: Option<Vec<(PathBuf, PathBuf)>>,
     /// Whether both grant `"/"`, and with it the paths [`wsl_path`] reads.
     wsl: bool,
+    /// Whether the app declares capabilities (`!access.is_unrestricted()`).
+    /// `false` for [`MediaFiles::default`] and unrestricted apps, so
+    /// [`Self::open`] returns `None` and callers open paths directly.
+    restricted: bool,
+    /// Whether the native filesystem is available on this platform.
+    available: bool,
+    /// Fast-path flag: true only when [`Self::user`] holds at least one
+    /// run-scoped grant, so static-root checks take no lock.
+    has_user: Arc<AtomicBool>,
+    /// Shared run-scoped user grants mirrored from the VM's locals or
+    /// pure-Rust drop/paste events.
+    user: Arc<RwLock<UserMediaGrants>>,
 }
 
 impl MediaFiles {
@@ -678,8 +717,12 @@ impl MediaFiles {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let restricted = !access.is_unrestricted();
             if !available {
-                return Self::default();
+                return Self {
+                    restricted,
+                    ..Self::default()
+                };
             }
             let data = data_dir.map(Path::to_path_buf).unwrap_or_default();
             let roots = |grants: &Capabilities| {
@@ -695,68 +738,242 @@ impl MediaFiles {
                 declared: roots(&access.declared),
                 granted: access.granted.as_ref().map(roots),
                 wsl: access.each(|grants| grants.fs.read.iter().any(|root| root == "/")),
+                restricted,
+                available: true,
+                has_user: Arc::default(),
+                user: Arc::default(),
             }
         }
     }
 
+    /// Grants run-scoped media read access to one exact file `(given, real)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn grant_user_file(&self, given: PathBuf, real: PathBuf) {
+        if !self.available || real.parent().is_none() || real.file_name().is_none() {
+            return;
+        }
+        let mut user = self.user.write().unwrap_or_else(|e| e.into_inner());
+        user.files.retain(|(g, _)| !same_path(g, &given));
+        user.files.push((given, real));
+        let over = user.files.len().saturating_sub(MAX_USER_FILES);
+        user.files.drain(..over);
+        self.has_user.store(true, Ordering::Release);
+    }
+
+    /// Grants run-scoped media read access to the local `file:` URIs in `uris`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn grant_user_files(&self, uris: &[String]) {
+        if !self.available || uris.is_empty() {
+            return;
+        }
+        let mut added = Vec::new();
+        for uri in uris {
+            let Some(path) = file_url_path(uri) else {
+                continue;
+            };
+            let given = lexical(&path);
+            let Ok(real) = canonicalize(&given) else {
+                continue;
+            };
+            if real.parent().is_none() || real.file_name().is_none() {
+                continue;
+            }
+            added.push((given, real));
+        }
+        if added.is_empty() {
+            return;
+        }
+        let mut user = self.user.write().unwrap_or_else(|e| e.into_inner());
+        for (given, real) in added {
+            user.files.retain(|(g, _)| !same_path(g, &given));
+            user.files.push((given, real));
+        }
+        let over = user.files.len().saturating_sub(MAX_USER_FILES);
+        user.files.drain(..over);
+        self.has_user.store(true, Ordering::Release);
+    }
+
+    /// Grants run-scoped media read access to a picked folder `(given, real)`
+    /// and everything below it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn grant_user_folder(&self, given: PathBuf, real: PathBuf) {
+        if !self.available || real.parent().is_none() {
+            return;
+        }
+        let mut user = self.user.write().unwrap_or_else(|e| e.into_inner());
+        user.folders.retain(|(g, _)| !same_path(g, &given));
+        user.folders.push((given, real));
+        let over = user.folders.len().saturating_sub(MAX_USER_FILES);
+        user.folders.drain(..over);
+        self.has_user.store(true, Ordering::Release);
+    }
+
+    /// Grants run-scoped media read access to an exact save destination
+    /// `(given, resolved_parent, file_name)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn grant_save_file(
+        &self,
+        given: PathBuf,
+        resolved_parent: PathBuf,
+        file_name: PathBuf,
+    ) {
+        if !self.available || file_name.as_os_str().is_empty() {
+            return;
+        }
+        let mut user = self.user.write().unwrap_or_else(|e| e.into_inner());
+        user.save_files.retain(|(g, _, _)| !same_path(g, &given));
+        user.save_files.push((given, resolved_parent, file_name));
+        let over = user.save_files.len().saturating_sub(MAX_USER_FILES);
+        user.save_files.drain(..over);
+        self.has_user.store(true, Ordering::Release);
+    }
+
+    /// Forgets all run-scoped user grants (on VM bind, exit or reload).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clear_user_grants(&self) {
+        let mut user = self.user.write().unwrap_or_else(|e| e.into_inner());
+        user.files.clear();
+        user.folders.clear();
+        user.save_files.clear();
+        self.has_user.store(false, Ordering::Release);
+    }
+
     /// Opens `path` (what [`Access::media_url`] granted) to read through
-    /// the declared root that holds it, as `fs/promises` reads: every
-    /// component is opened inside the root, so a link made after the check
-    /// cannot lead out of it. `None` with no roots (an app reading what the
-    /// platform allows): the caller opens the path itself.
+    /// the declared root or user grant that holds it, as `fs/promises` reads:
+    /// every component is opened inside the root, so a link made after the
+    /// check cannot lead out of it. `None` for unrestricted apps (or
+    /// [`MediaFiles::default`]): the caller opens the path itself.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open(&self, path: &Path) -> Option<std::io::Result<std::fs::File>> {
         use crate::runtime::fs::confined;
 
-        if self.declared.is_empty() {
+        if !self.restricted {
             return None;
         }
         let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not granted");
         let path = lexical(path);
+        // Check static `capabilities.fs.read` roots first with zero locking.
         // A host grant may contain the declared root or narrow it. Open
         // through the inner root in either case, so a link cannot escape it.
         let grants = self.granted.as_deref();
-        let covers = |roots: &[(PathBuf, PathBuf)], inner: &Path| {
-            roots
-                .iter()
-                .any(|root| in_root(&path, root).is_some() && inside(inner, &root.1).is_some())
-        };
-        let declared = self
-            .declared
-            .iter()
-            .filter(|(_, root)| grants.is_none_or(|roots| covers(roots, root)));
-        let granted = grants
-            .unwrap_or_default()
-            .iter()
-            .filter(|(_, root)| covers(&self.declared, root));
-        let Some(((_, canonical), relative)) = declared
-            .chain(granted)
-            .filter_map(|root| Some((root, in_root(&path, root)?)))
-            .max_by_key(|((_, canonical), _)| canonical.components().count())
-        else {
-            let Some((root, path)) = self.wsl.then(|| wsl_path(&path)).flatten() else {
-                return Some(Err(refused()));
+        if !self.declared.is_empty() {
+            let covers = |roots: &[(PathBuf, PathBuf)], inner: &Path| {
+                roots
+                    .iter()
+                    .any(|root| in_root(&path, root).is_some() && inside(inner, &root.1).is_some())
             };
-            return Some((|| {
-                // Not resolved by the check ([`Self::readable`]).
-                let relative = inside(&path, &root).ok_or_else(refused)?;
-                let dir = crate::runtime::fs::confined::open_root(&root)?;
-                let (relative, _) = crate::runtime::fs::through_links(&root, &relative, true)?;
-                let file = crate::runtime::fs::confined::open_file(&dir, &relative, false)?;
-                Ok(file.into_std())
-            })());
+            let declared = self
+                .declared
+                .iter()
+                .filter(|(_, root)| grants.is_none_or(|roots| covers(roots, root)));
+            let granted = grants
+                .unwrap_or_default()
+                .iter()
+                .filter(|(_, root)| covers(&self.declared, root));
+            if let Some(((_, canonical), relative)) = declared
+                .chain(granted)
+                .filter_map(|root| Some((root, in_root(&path, root)?)))
+                .max_by_key(|((_, canonical), _)| canonical.components().count())
+            {
+                return Some((|| {
+                    let dir = confined::open_root(canonical)?;
+                    let (dir, relative) = confined::enter(dir, relative);
+                    Ok(confined::open_file(&dir, &relative, false)?.into_std())
+                })());
+            }
+        }
+        // Run-scoped user-granted files, save files and folders.
+        if self.available && self.has_user.load(Ordering::Acquire) {
+            let target = {
+                let user = self.user.read().unwrap_or_else(|e| e.into_inner());
+                let host_holds = |real: &Path| {
+                    grants.is_none_or(|roots| {
+                        roots
+                            .iter()
+                            .any(|(_, canonical)| inside(real, canonical).is_some())
+                    })
+                };
+                let exact_file = user.files.iter().rev().find_map(|(given, real)| {
+                    if !(same_path(&path, given) || same_path(&path, real)) || !host_holds(real) {
+                        return None;
+                    }
+                    Some((
+                        real.parent()?.to_path_buf(),
+                        PathBuf::from(real.file_name()?),
+                        false,
+                    ))
+                });
+                let exact_save = exact_file.or_else(|| {
+                    user.save_files
+                        .iter()
+                        .rev()
+                        .find_map(|(given, parent, name)| {
+                            let real = parent.join(name);
+                            if !(same_path(&path, given) || same_path(&path, &real))
+                                || !host_holds(&real)
+                            {
+                                return None;
+                            }
+                            Some((parent.clone(), name.clone(), false))
+                        })
+                });
+                exact_save.or_else(|| {
+                    user.folders
+                        .iter()
+                        .rev()
+                        .filter_map(|folder| {
+                            let relative = in_root(&path, folder)?;
+                            let real = folder.1.join(&relative);
+                            match grants {
+                                None => Some((folder.1.clone(), relative, true)),
+                                Some(host_roots) => host_roots
+                                    .iter()
+                                    .filter_map(|root| {
+                                        let rest = in_root(&real, root)?;
+                                        if inside(&root.1, &folder.1).is_some() {
+                                            Some((root.1.clone(), rest, true))
+                                        } else if inside(&folder.1, &root.1).is_some() {
+                                            Some((folder.1.clone(), relative.clone(), true))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .max_by_key(|(root, _, _)| root.components().count()),
+                            }
+                        })
+                        .max_by_key(|(root, _, _)| root.components().count())
+                })
+            };
+            if let Some((root, relative, descend)) = target {
+                return Some((|| {
+                    let dir = confined::open_root(&root)?;
+                    if descend {
+                        let (dir, relative) = confined::enter(dir, relative);
+                        Ok(confined::open_file(&dir, &relative, false)?.into_std())
+                    } else {
+                        confined::open_exact_file(&dir, &root, &relative)
+                    }
+                })());
+            }
+        }
+        let Some((root, path)) = self.wsl.then(|| wsl_path(&path)).flatten() else {
+            return Some(Err(refused()));
         };
         Some((|| {
-            let dir = confined::open_root(canonical)?;
-            let (dir, relative) = confined::enter(dir, relative);
-            Ok(confined::open_file(&dir, &relative, false)?.into_std())
+            // Not resolved by the check ([`Self::readable`]).
+            let relative = inside(&path, &root).ok_or_else(refused)?;
+            let dir = crate::runtime::fs::confined::open_root(&root)?;
+            let (relative, _) = crate::runtime::fs::through_links(&root, &relative, true)?;
+            let file = crate::runtime::fs::confined::open_file(&dir, &relative, false)?;
+            Ok(file.into_std())
         })())
     }
 
-    /// `path`'s canonical form, if a declared root holds it and the host's
-    /// grant does too. Symlinks are resolved here, not by the loader: the
-    /// platform's loaders open what they are given, with nothing to keep
-    /// them in a root (`fs/promises` works in the opened root instead).
+    /// `path`'s canonical form, if a declared root or run-scoped user grant
+    /// holds it and the host's grant does too. Symlinks are resolved here,
+    /// not by the loader: the platform's loaders open what they are given,
+    /// with nothing to keep them in a root (`fs/promises` works in the
+    /// opened root instead).
     fn readable(&self, path: &Path) -> Option<PathBuf> {
         #[cfg(target_arch = "wasm32")]
         {
@@ -765,7 +982,7 @@ impl MediaFiles {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if !absolute(path) || self.declared.is_empty() {
+            if !absolute(path) {
                 return None;
             }
             // By its text first, as `fs/promises` checks: a path outside
@@ -774,25 +991,85 @@ impl MediaFiles {
             let within = |roots: &[(PathBuf, PathBuf)]| {
                 roots.iter().any(|root| in_root(&path, root).is_some())
             };
-            if !within(&self.declared) || !self.granted.as_deref().is_none_or(within) {
-                // Its links are resolved when it is opened ([`Self::open`]):
-                // resolving them here could start the distribution on the
-                // engine thread.
-                return self.wsl.then(|| wsl_path(&path)).flatten().map(|wsl| wsl.1);
-            }
-            // Then resolved, on every check (a path granted once may be a
-            // link out of the root by the next), as `authorize_file`
-            // resolves: a link whose target does not exist is refused, not
-            // taken for a file to come.
-            #[cfg(test)]
-            RESOLVES.with(|n| n.set(n.get() + 1));
-            let real = resolved_path(&path).ok()?;
-            let holds = |roots: &[(PathBuf, PathBuf)]| {
+            let holds = |roots: &[(PathBuf, PathBuf)], real: &Path| {
                 roots
                     .iter()
-                    .any(|(_, canonical)| inside(&real, canonical).is_some())
+                    .any(|(_, canonical)| inside(real, canonical).is_some())
             };
-            (holds(&self.declared) && self.granted.as_deref().is_none_or(holds)).then_some(real)
+            let mut resolved_real: Option<PathBuf> = None;
+            let resolve = |cache: &mut Option<PathBuf>| -> Option<PathBuf> {
+                if let Some(real) = cache {
+                    return Some(real.clone());
+                }
+                // Resolved on every check (a path granted once may be a
+                // link out of the root by the next), as `authorize_file`
+                // resolves: a link whose target does not exist is refused,
+                // not taken for a file to come.
+                #[cfg(test)]
+                RESOLVES.with(|n| n.set(n.get() + 1));
+                let real = resolved_path(&path).ok()?;
+                *cache = Some(real.clone());
+                Some(real)
+            };
+            // Check static `capabilities.fs.read` roots first with zero locking.
+            if !self.declared.is_empty()
+                && within(&self.declared)
+                && self.granted.as_deref().is_none_or(within)
+            {
+                let real = resolve(&mut resolved_real)?;
+                if holds(&self.declared, &real)
+                    && self.granted.as_deref().is_none_or(|g| holds(g, &real))
+                {
+                    return Some(real);
+                }
+            }
+            // Run-scoped user-granted files, save files and folders.
+            if self.available && self.has_user.load(Ordering::Acquire) {
+                let (exact_targets, folder_roots) = {
+                    let user = self.user.read().unwrap_or_else(|e| e.into_inner());
+                    let mut exact_targets = Vec::new();
+                    for (given, real) in user.files.iter().rev() {
+                        if (same_path(&path, given) || same_path(&path, real))
+                            && self.granted.as_deref().is_none_or(|g| holds(g, real))
+                        {
+                            exact_targets.push(real.clone());
+                        }
+                    }
+                    for (given, parent, name) in user.save_files.iter().rev() {
+                        let target = parent.join(name);
+                        if (same_path(&path, given) || same_path(&path, &target))
+                            && self.granted.as_deref().is_none_or(|g| holds(g, &target))
+                        {
+                            exact_targets.push(target);
+                        }
+                    }
+                    let mut folder_roots = Vec::new();
+                    for folder in user.folders.iter().rev() {
+                        if let Some(relative) = in_root(&path, folder) {
+                            let candidate = folder.1.join(relative);
+                            if self.granted.as_deref().is_none_or(|g| {
+                                g.iter().any(|root| in_root(&candidate, root).is_some())
+                            }) {
+                                folder_roots.push(folder.1.clone());
+                            }
+                        }
+                    }
+                    (exact_targets, folder_roots)
+                };
+                if !exact_targets.is_empty() || !folder_roots.is_empty() {
+                    let real = resolve(&mut resolved_real)?;
+                    let allowed = (exact_targets.iter().any(|t| same_path(&real, t))
+                        || folder_roots.iter().any(|r| inside(&real, r).is_some()))
+                        && self.granted.as_deref().is_none_or(|g| holds(g, &real));
+                    if allowed {
+                        return Some(real);
+                    }
+                }
+            }
+            // Its links are resolved when it is opened ([`Self::open`]):
+            // resolving them here could start the distribution on the
+            // engine thread.
+            self.wsl.then(|| wsl_path(&path)).flatten().map(|wsl| wsl.1)
         }
     }
 }
@@ -5747,5 +6024,257 @@ mod tests {
         assert_eq!(granted.to_json()["mediaSession"], serde_json::json!(true));
         let denied = caps(serde_json::json!({ "mediaSession": false }));
         assert_eq!(denied.to_json().get("mediaSession"), None);
+    }
+
+    /// Run-scoped user-granted files, picked folders and save destinations
+    /// allow local media loading on a capability-declaring app with empty
+    /// `fs.read`, respect host `granted` narrowing, avoid disk resolves for
+    /// ungranted paths, and clear cleanly when forgotten.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn user_granted_media_files_open_and_narrow_by_host() {
+        use std::io::Read;
+
+        let base = std::env::temp_dir().join(format!("media-user-grants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        std::fs::create_dir_all(base.join("picked/nested")).unwrap();
+        std::fs::create_dir_all(base.join("picked/sub")).unwrap();
+        std::fs::create_dir_all(base.join("save")).unwrap();
+        let base = canonicalize(&base).unwrap();
+        let dropped = base.join("outside/dropped.png");
+        let sibling = base.join("outside/sibling.png");
+        let nested = base.join("picked/nested/pic.png");
+        let sub_ok = base.join("picked/sub/ok.png");
+        let save_out = base.join("save/export.png");
+        let save_sibling = base.join("save/other.png");
+        std::fs::write(&dropped, b"dropped").unwrap();
+        std::fs::write(&sibling, b"sibling").unwrap();
+        std::fs::write(&nested, b"nested").unwrap();
+        std::fs::write(&sub_ok, b"sub-ok").unwrap();
+        std::fs::write(&save_sibling, b"save-other").unwrap();
+
+        // Unrestricted default keeps `open` returning `None`.
+        assert!(MediaFiles::default().open(&dropped).is_none());
+
+        let network_only = Access {
+            declared: Capabilities::from_json(&serde_json::json!({
+                "network": { "hosts": ["api.example.com"] }
+            }))
+            .unwrap(),
+            granted: None,
+        };
+        let files = MediaFiles::new(&network_only, None, &TrustedPaths::default(), true);
+        let url_of = |p: &Path| crate::platform::clipboard::file_url(p.to_str().unwrap());
+        let read_with = |media: &MediaFiles, p: &Path| -> Option<String> {
+            let mut text = String::new();
+            media.open(p)?.ok()?.read_to_string(&mut text).ok()?;
+            Some(text)
+        };
+
+        // Before any grant: zero disk resolves, `media_url` denies and `open`
+        // refuses (never falls back to `None`).
+        let before = resolves();
+        assert_eq!(
+            network_only.media_url(&url_of(&dropped), None, Some(&files)),
+            None
+        );
+        assert_eq!(resolves(), before);
+        assert!(matches!(files.open(&dropped), Some(Err(_))));
+
+        // Exact user-dropped file.
+        files.grant_user_files(&[url_of(&dropped)]);
+        assert!(
+            network_only
+                .media_url(&url_of(&dropped), None, Some(&files))
+                .is_some()
+        );
+        assert!(
+            network_only
+                .media_url(dropped.to_str().unwrap(), None, Some(&files))
+                .is_some()
+        );
+        assert_eq!(read_with(&files, &dropped).as_deref(), Some("dropped"));
+        let before = resolves();
+        assert_eq!(
+            network_only.media_url(&url_of(&sibling), None, Some(&files)),
+            None
+        );
+        assert_eq!(resolves(), before);
+        assert!(matches!(files.open(&sibling), Some(Err(_))));
+
+        // Picked folder grants everything below it.
+        let picked = base.join("picked");
+        files.grant_user_folder(picked.clone(), picked.clone());
+        assert!(
+            network_only
+                .media_url(&url_of(&nested), None, Some(&files))
+                .is_some()
+        );
+        assert_eq!(read_with(&files, &nested).as_deref(), Some("nested"));
+
+        // Save destination works before creation and after writing.
+        files.grant_save_file(
+            save_out.clone(),
+            base.join("save"),
+            PathBuf::from("export.png"),
+        );
+        assert!(
+            network_only
+                .media_url(&url_of(&save_out), None, Some(&files))
+                .is_some()
+        );
+        std::fs::write(&save_out, b"saved").unwrap();
+        assert_eq!(read_with(&files, &save_out).as_deref(), Some("saved"));
+        assert_eq!(
+            network_only.media_url(&url_of(&save_sibling), None, Some(&files)),
+            None
+        );
+        assert!(matches!(files.open(&save_sibling), Some(Err(_))));
+
+        // Clearing user grants revokes everything and restores zero disk work.
+        files.clear_user_grants();
+        let before = resolves();
+        for p in [&dropped, &nested, &save_out] {
+            assert_eq!(network_only.media_url(&url_of(p), None, Some(&files)), None);
+            assert!(matches!(files.open(p), Some(Err(_))));
+        }
+        assert_eq!(resolves(), before);
+
+        // Host grant narrows user-granted files, save files and folders.
+        let narrowed = Access {
+            declared: network_only.declared.clone(),
+            granted: Some(
+                Capabilities::from_json(&serde_json::json!({
+                    "fs": { "read": [base.join("picked/sub").to_str().unwrap()] }
+                }))
+                .unwrap(),
+            ),
+        };
+        let host_files = MediaFiles::new(&narrowed, None, &TrustedPaths::default(), true);
+        host_files.grant_user_files(&[url_of(&dropped)]);
+        host_files.grant_user_folder(picked.clone(), picked);
+        host_files.grant_save_file(
+            save_out.clone(),
+            base.join("save"),
+            PathBuf::from("export.png"),
+        );
+        for refused in [&dropped, &nested, &save_out] {
+            assert_eq!(
+                narrowed.media_url(&url_of(refused), None, Some(&host_files)),
+                None
+            );
+            assert!(matches!(host_files.open(refused), Some(Err(_))));
+        }
+        assert!(
+            narrowed
+                .media_url(&url_of(&sub_ok), None, Some(&host_files))
+                .is_some()
+        );
+        assert_eq!(read_with(&host_files, &sub_ok).as_deref(), Some("sub-ok"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Replacing a user-granted file or save destination with a symlink, or
+    /// following a symlink out of a picked folder or a narrower host grant,
+    /// is refused by both `Access::media_url` and `MediaFiles::open`.
+    #[cfg(unix)]
+    #[test]
+    fn user_granted_media_files_refuse_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("media-user-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        std::fs::create_dir_all(base.join("picked/sub")).unwrap();
+        std::fs::create_dir_all(base.join("save")).unwrap();
+        let base = canonicalize(&base).unwrap();
+        let secret = base.join("secret.png");
+        let dropped = base.join("outside/dropped.png");
+        let outside_sibling = base.join("outside/sibling.png");
+        let picked = base.join("picked");
+        let picked_other = base.join("picked/other.png");
+        let save_out = base.join("save/export.png");
+        let save_sibling = base.join("save/sibling.png");
+        std::fs::write(&secret, b"secret").unwrap();
+        std::fs::write(&dropped, b"dropped").unwrap();
+        std::fs::write(&outside_sibling, b"outside-sibling").unwrap();
+        std::fs::write(&picked_other, b"other").unwrap();
+        std::fs::write(&save_out, b"saved").unwrap();
+        std::fs::write(&save_sibling, b"save-sibling").unwrap();
+
+        let network_only = Access {
+            declared: Capabilities::from_json(&serde_json::json!({
+                "network": { "hosts": ["api.example.com"] }
+            }))
+            .unwrap(),
+            granted: None,
+        };
+        let files = MediaFiles::new(&network_only, None, &TrustedPaths::default(), true);
+        let url_of = |p: &Path| crate::platform::clipboard::file_url(p.to_str().unwrap());
+        files.grant_user_files(&[url_of(&dropped)]);
+        files.grant_user_folder(picked.clone(), picked.clone());
+        files.grant_save_file(
+            save_out.clone(),
+            base.join("save"),
+            PathBuf::from("export.png"),
+        );
+
+        // Swap exact dropped file for a symlink to an ungranted file outside
+        // its parent directory, and to an ungranted sibling in the same folder.
+        for target in [&secret, &outside_sibling] {
+            std::fs::remove_file(&dropped).unwrap();
+            symlink(target, &dropped).unwrap();
+            assert_eq!(
+                network_only.media_url(&url_of(&dropped), None, Some(&files)),
+                None
+            );
+            assert!(matches!(files.open(&dropped), Some(Err(_))));
+        }
+
+        // Symlink inside picked folder escaping to `secret.png`.
+        let escape = base.join("picked/escape.png");
+        symlink(&secret, &escape).unwrap();
+        assert_eq!(
+            network_only.media_url(&url_of(&escape), None, Some(&files)),
+            None
+        );
+        assert!(matches!(files.open(&escape), Some(Err(_))));
+
+        // Swap save destination for a symlink to `secret.png` or a sibling in
+        // the same directory.
+        for target in [&secret, &save_sibling] {
+            std::fs::remove_file(&save_out).unwrap();
+            symlink(target, &save_out).unwrap();
+            assert_eq!(
+                network_only.media_url(&url_of(&save_out), None, Some(&files)),
+                None
+            );
+            assert!(matches!(files.open(&save_out), Some(Err(_))));
+        }
+
+        // Host grant narrower than picked folder confines symlink opens to
+        // the host root, refusing a link to another file in the picked folder.
+        let sub_link = base.join("picked/sub/link.png");
+        symlink(&picked_other, &sub_link).unwrap();
+        let narrowed = Access {
+            declared: network_only.declared,
+            granted: Some(
+                Capabilities::from_json(&serde_json::json!({
+                    "fs": { "read": [base.join("picked/sub").to_str().unwrap()] }
+                }))
+                .unwrap(),
+            ),
+        };
+        let host_files = MediaFiles::new(&narrowed, None, &TrustedPaths::default(), true);
+        host_files.grant_user_folder(picked.clone(), picked);
+        assert_eq!(
+            narrowed.media_url(&url_of(&sub_link), None, Some(&host_files)),
+            None
+        );
+        assert!(matches!(host_files.open(&sub_link), Some(Err(_))));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

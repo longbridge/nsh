@@ -2190,3 +2190,168 @@ fn a_batch_names_the_icons_it_shows() {
     assert_eq!(icons(&c, &batch), [(blue_key, shown, 1.0)]);
     assert_eq!(shown, 40.0);
 }
+
+/// Pure-Rust apps with capabilities grant dropped and pasted `file:` URIs
+/// into `Core`'s `MediaFiles` when a mounted `FileDrop` or `Paste` listener
+/// receives them (never on `FileDragEnter`), so `<Image>` can render them
+/// without declaring `capabilities.fs.read`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pure_rust_file_drop_and_paste_grant_local_media_sources() {
+    use crate::prelude::*;
+
+    let base = std::env::temp_dir().join(format!("core-user-media-drop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let base = crate::access::canonicalize(&base).unwrap();
+    let dragged = base.join("dragged.png");
+    let dropped = base.join("dropped.png");
+    let pasted = base.join("pasted.png");
+    let other = base.join("other.png");
+    for file in [&dragged, &dropped, &pasted, &other] {
+        std::fs::write(file, b"png").unwrap();
+    }
+    let url_of = |p: &std::path::Path| crate::platform::clipboard::file_url(p.to_str().unwrap());
+    let dragged_url = url_of(&dragged);
+    let dropped_url = url_of(&dropped);
+    let pasted_url = url_of(&pasted);
+    let other_url = url_of(&other);
+
+    #[component]
+    fn DropAndPasteApp() -> impl IntoElement {
+        let src = signal("asset:/initial.png".to_owned());
+        view()
+            .on_file_drag_enter(move |event: &crate::element::FileDragEvent| {
+                if let Some(uri) = event.uris.first() {
+                    src.set(uri.clone());
+                }
+            })
+            .on_file_drop(move |event: &crate::element::FileDropEvent| {
+                if let Some(uri) = event.uris.first() {
+                    src.set(uri.clone());
+                }
+            })
+            .child(
+                crate::element::input().on_paste(move |event: &crate::PasteEvent| {
+                    if let Some(uri) = event.uris.first() {
+                        src.set(uri.clone());
+                    }
+                }),
+            )
+            .child(image(move || crate::element::ImageSrc::from(src.get())))
+    }
+
+    let access = Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(&serde_json::json!({
+            "network": { "hosts": ["api.example.com"] }
+        }))
+        .unwrap(),
+        granted: None,
+    });
+    let mut c = core();
+    c.set_access(access.clone());
+    c.set_media_files(Arc::new(crate::access::MediaFiles::new(
+        &access,
+        None,
+        &crate::access::TrustedPaths::default(),
+        true,
+    )));
+    c.mount_root(&crate::element::Root::of::<DropAndPasteApp>());
+    let batch = c.commit().unwrap();
+    let drop_target = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::FileDrop) => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let paste_target = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Paste) => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let mounted_image = |batch: &MountBatch| -> Option<Option<String>> {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::Image { source, .. } => Some(source.as_ref().map(|s| s.uri.to_string())),
+            _ => None,
+        })
+    };
+
+    // 1. `FileDragEnter` never grants access: `<Image>` source is refused.
+    assert!(c.component_event(
+        drop_target,
+        EventKind::FileDragEnter,
+        &EventPayload::FileDrop(vec![dragged_url.clone()])
+    ));
+    let batch = c.commit().unwrap();
+    assert_eq!(mounted_image(&batch), Some(None));
+
+    // 2. `FileDrop` on a mounted listener grants the dropped file.
+    assert!(c.component_event(
+        drop_target,
+        EventKind::FileDrop,
+        &EventPayload::FileDrop(vec![dropped_url.clone()])
+    ));
+    let batch = c.commit().unwrap();
+    assert!(
+        matches!(mounted_image(&batch), Some(Some(ref uri)) if uri.ends_with("dropped.png")),
+        "{:?}",
+        mounted_image(&batch)
+    );
+
+    // 3. `Paste` on a mounted listener grants the pasted file.
+    let mut paste = crate::PasteEvent::new("");
+    paste.uris.push(pasted_url.clone());
+    assert!(c.component_event(
+        paste_target,
+        EventKind::Paste,
+        &EventPayload::Paste(Box::new(paste))
+    ));
+    let batch = c.commit().unwrap();
+    assert!(
+        matches!(mounted_image(&batch), Some(Some(ref uri)) if uri.ends_with("pasted.png")),
+        "{:?}",
+        mounted_image(&batch)
+    );
+
+    // 4. An ungranted sibling file is still refused by `Core`.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 900,
+                tag: Tag::Image,
+            },
+            Op::SetProp {
+                id: 900,
+                prop: crate::ops::Prop::Source(Some(ImageSource {
+                    uri: other_url.into(),
+                    size: None,
+                    scales: ImageScales::NONE,
+                    data: None,
+                })),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 900,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        batch.items.iter().find_map(|item| match item {
+            MountItem::Image {
+                id: 900, source, ..
+            } => Some(source.as_ref().map(|s| s.uri.to_string())),
+            _ => None,
+        }),
+        Some(None)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
