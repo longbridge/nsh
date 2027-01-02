@@ -1859,13 +1859,34 @@ pub(crate) fn batch_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
     r::batch(Js::new(cx), f)
 }
 
-/// Ends a listener's batch as `batch(fn)` does: shows what error
-/// boundaries caught while its effects ran, and throws the error a run
-/// kept. `true` when an exception is pending.
+/// Ends a listener's batch as `batch(fn)` does: shows what error boundaries
+/// caught, throws the round's error, and preserves any exception already
+/// pending on `cx` unless finishing raises an interrupt.
 pub(crate) fn finish_listener(cx: *mut JsContext) -> bool {
-    let v = finish(cx, UNDEFINED);
+    // SAFETY: stash any pending listener exception before `deliver_caught`
+    // runs JS or `finish` throws a round error.
+    let pending = unsafe { qjs::JS_HasException(cx).then(|| qjs::JS_GetException(cx)) };
     // SAFETY: an inline check; `undefined` or the exception marker.
-    unsafe { qjs::JS_IsException(v) }
+    let failed = unsafe { qjs::JS_IsException(finish(cx, UNDEFINED)) };
+    let Some(listener_error) = pending else {
+        return failed;
+    };
+    let winner = if failed {
+        // SAFETY: `finish` left an exception pending; an interrupt preempts an app error.
+        let finish_error = unsafe { qjs::JS_GetException(cx) };
+        let (keep, drop) = if !is_interrupt(listener_error) && is_interrupt(finish_error) {
+            (finish_error, listener_error)
+        } else {
+            (listener_error, finish_error)
+        };
+        unsafe { qjs::JS_FreeValue(cx, drop) };
+        keep
+    } else {
+        listener_error
+    };
+    // SAFETY: rethrows the owned winning exception.
+    unsafe { qjs::JS_Throw(cx, winner) };
+    true
 }
 
 /// Runs `f` with no listener (untracked).
@@ -1954,6 +1975,16 @@ unsafe extern "C" fn end_listener_batch(
     UNDEFINED
 }
 
+fn take_interrupt(cx: *mut JsContext) {
+    // SAFETY: an exception is pending; keep only an interrupt as the round's error.
+    let err = unsafe { qjs::JS_GetException(cx) };
+    if is_interrupt(err) {
+        keep_error(cx, err);
+    } else {
+        unsafe { qjs::JS_FreeValue(cx, err) };
+    }
+}
+
 /// The trampoline `(end) => end()` and its native `end`, made once per
 /// context; `None` when they could not be made.
 fn listener_call(cx: *mut JsContext) -> Option<(JsValue, JsValue)> {
@@ -1974,7 +2005,7 @@ fn listener_call(cx: *mut JsContext) -> Option<(JsValue, JsValue)> {
     };
     // SAFETY: as above.
     if unsafe { qjs::JS_IsException(call) } {
-        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+        take_interrupt(cx);
         return None;
     }
     // SAFETY: a valid context and a static C function.
@@ -2022,6 +2053,19 @@ pub(crate) fn call_listener(cx: *mut JsContext, f: JsValue, payload: JsValue) ->
         unsafe { qjs::JS_FreeValue(cx, called) };
     }
     let Some(batch) = batch else { return threw };
+    // Effects and first-time trampoline setup must not see or clobber the
+    // listener's pending exception.
+    // SAFETY: takes the pending exception, owned until rethrown.
+    let exception = threw.then(|| unsafe { qjs::JS_GetException(cx) });
+    flush_listener_batch(cx, batch);
+    if let Some(e) = exception {
+        // SAFETY: rethrows the owned exception.
+        unsafe { qjs::JS_Throw(cx, e) };
+    }
+    threw
+}
+
+fn flush_listener_batch(cx: *mut JsContext, batch: (bool, bool)) {
     // The trampoline costs about one call; it pays off from a few queued
     // runs on (each saves ~25 ns), so a lone effect ends from here.
     let trampoline = if r::queued(Js::new(cx)) >= TRAMPOLINE_MIN {
@@ -2031,11 +2075,8 @@ pub(crate) fn call_listener(cx: *mut JsContext, f: JsValue, payload: JsValue) ->
     };
     let Some((call, end)) = trampoline else {
         r::end_handler_batch(Js::new(cx), batch);
-        return threw;
+        return;
     };
-    // Effects must not see the listener's pending exception.
-    // SAFETY: takes the pending exception, owned until rethrown.
-    let exception = threw.then(|| unsafe { qjs::JS_GetException(cx) });
     let depth = unsafe { graph(cx) }.data.listener_batches.len();
     unsafe { graph(cx) }.data.listener_batches.push(batch);
     let mut args = [end];
@@ -2043,7 +2084,7 @@ pub(crate) fn call_listener(cx: *mut JsContext, f: JsValue, payload: JsValue) ->
     let r = unsafe { qjs::JS_Call(cx, call, UNDEFINED, 1, args.as_mut_ptr()) };
     if unsafe { qjs::JS_IsException(r) } {
         // The trampoline failed (e.g. stack overflow): end the batch here.
-        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+        take_interrupt(cx);
     } else {
         unsafe { qjs::JS_FreeValue(cx, r) };
     }
@@ -2051,11 +2092,6 @@ pub(crate) fn call_listener(cx: *mut JsContext, f: JsValue, payload: JsValue) ->
         let batch = unsafe { graph(cx) }.data.listener_batches.pop().unwrap();
         r::end_handler_batch(Js::new(cx), batch);
     }
-    if let Some(e) = exception {
-        // SAFETY: rethrows the owned exception.
-        unsafe { qjs::JS_Throw(cx, e) };
-    }
-    threw
 }
 
 #[cfg(test)]
@@ -2820,5 +2856,84 @@ mod tests {
 
             crate::state::uninstall(&cx);
         });
+    }
+
+    fn with_ctx<R>(f: impl FnOnce(rquickjs::Ctx<'_>, *mut super::JsContext) -> R) -> R {
+        use std::sync::atomic::Ordering::Relaxed;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (rt, flag, trip) = (Runtime::new().unwrap(), stop.clone(), stop);
+        rt.set_interrupt_handler(Some(Box::new(move || flag.swap(false, Relaxed))));
+        Context::full(&rt).unwrap().with(|cx| {
+            crate::state::install(&cx, std::rc::Rc::default(), &[], Default::default()).unwrap();
+            super::install_globals(&cx);
+            let t = rquickjs::Function::new(cx.clone(), move || trip.store(true, Relaxed));
+            cx.globals().set("__trip", t).unwrap();
+            let out = f(cx.clone(), cx.as_raw().as_ptr());
+            crate::state::uninstall(&cx);
+            out
+        })
+    }
+
+    fn drive_listener(b: bool, n: usize, fx: &str, f: &str) -> (bool, bool, String, bool) {
+        let (out, ok) = with_ctx(|cx, raw| {
+            let (root, ()) = super::with_root(raw, || {
+                if b {
+                    let sig = super::new_signal(raw, super::UNDEFINED);
+                    super::provide(raw, super::boundary_key(raw), sig);
+                    let v = unsafe { rquickjs::Value::from_raw(cx.clone(), sig) };
+                    cx.globals().set("__b", v).unwrap();
+                }
+                let _: () = cx.eval(format!(
+                    "const R=__nsh_reactive,[s,setS]=R.createSignal(0);globalThis.__s=s;globalThis.__setS=setS;globalThis.__caught=[];if(globalThis.__b)R.createRenderEffect(()=>{{const e=__b();if(e){{try{{throw 0;}}catch{{}}__caught.push(e[0]?.message);}}}});for(let i=0;i<{n};i++)R.createRenderEffect(()=>{{if(s()>0){{{fx}}}}});"
+                )).unwrap();
+            });
+            let f: rquickjs::Value<'_> = cx.eval(f).unwrap();
+            let threw = super::call_listener(raw, f.as_raw(), super::UNDEFINED);
+            let fin = super::finish_listener(raw);
+            let err = cx.catch();
+            let int = super::is_interrupt(err.as_raw());
+            let o = err.into_object();
+            let msg = o.and_then(|o| o.get("message").ok()).unwrap_or_default();
+            let q = "(__setS(0),__s()===0&&(!globalThis.__b||__caught.join()==='effect boom'))";
+            let ok = cx.eval::<bool, _>(q).map_err(|_| cx.catch()).ok() == Some(true);
+            super::dispose_owner(raw, root);
+            ((threw, fin, msg, int), ok)
+        });
+        assert!(ok);
+        out
+    }
+
+    #[test]
+    fn listener_exception_survives_direct_and_trampoline_batch_flush() {
+        let e = "throw new Error('effect boom');";
+        let f = "()=>{__setS(1);throw new Error('listener boom');}";
+        let run = |b, n, f| drive_listener(b, n, e, f);
+        for (n, b) in [(1, true), (1, false), (5, true), (5, false)] {
+            assert_eq!(run(b, n, f), (true, true, "listener boom".into(), false));
+        }
+        assert_eq!(run(false, 1, "()=>{}"), (false, false, "".into(), false));
+        let r = run(false, 1, "()=>__setS(1)");
+        assert_eq!(r, (false, true, "effect boom".into(), false));
+    }
+
+    #[test]
+    fn listener_finish_preserves_interrupt_precedence() {
+        let f1 = "()=>{__setS(1);throw 1;}";
+        let f2 = "()=>{__setS(1);__trip();while(true){}}";
+        for n in [1, 5] {
+            let a = drive_listener(false, n, "if(!i){__trip();while(true){}}", f1);
+            let b = drive_listener(false, n, "throw 1;", f2);
+            assert!(a.0 && a.1 && a.3 && b.0 && b.1 && b.3);
+        }
+        assert!(with_ctx(|cx, raw| {
+            let has = || unsafe { super::qjs::JS_HasException(raw) };
+            let _ = cx.eval::<(), _>("throw new Error('x')");
+            super::take_interrupt(raw);
+            let a = !has() && !super::finish_listener(raw);
+            let _ = cx.eval::<(), _>("__trip();while(true){}");
+            super::take_interrupt(raw);
+            let b = !has() && super::finish_listener(raw);
+            a && b && super::is_interrupt(cx.catch().as_raw())
+        }));
     }
 }
