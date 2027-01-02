@@ -152,9 +152,7 @@ impl Expansion {
     }
 
     fn ask(&mut self, asks: [u32; 2]) {
-        for (all, more) in self.asks.iter_mut().zip(asks) {
-            *all = all.saturating_add(more);
-        }
+        self.asks = sum(self.asks, asks);
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -197,6 +195,10 @@ impl Expansion {
         scaled.check()?;
         Ok(scaled)
     }
+}
+
+fn sum(first: [u32; 2], second: [u32; 2]) -> [u32; 2] {
+    [0, 1].map(|paint| first[paint].saturating_add(second[paint]))
 }
 
 fn saturated(count: u64) -> u32 {
@@ -491,11 +493,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let references = self.references(node, own, &out, depth)?;
         // Its clip path, mask and filters may have its paints too. Its pattern has those
         // of what is around, which `references` asks for.
-        let mut asks = Expansion::default();
-        asks.ask(std::mem::take(&mut out.asks));
-        asks.ask(references.asks);
+        let asks = sum(std::mem::take(&mut out.asks), references.asks);
         out.add(references)?;
-        out.add(self.copies(own, asks.asks, depth)?)?;
+        out.add(self.copies(own, asks, depth)?)?;
         Ok(out)
     }
 
@@ -579,7 +579,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return Ok(out);
         }
         // What markers ask for.
-        let mut asks = Expansion::default();
+        let mut asks = [0; 2];
         for property in Property::ALL {
             let links = self.references.named(own, property);
             if links.is_empty() {
@@ -610,7 +610,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
                     _ => {
                         let mut used = self.resource_use(link, times, depth)?;
                         if property.kind() == ResourceKind::Marker {
-                            asks.ask(std::mem::take(&mut used.asks));
+                            asks = sum(asks, std::mem::take(&mut used.asks));
                         }
                         out.add(used)?;
                         continue;
@@ -625,8 +625,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 out.asks[asked] = out.asks[asked].saturating_add(saturated(times));
             }
         }
-        if asks.asks != [0; 2] {
-            out.add(self.copies(own, asks.asks, depth)?)?;
+        if asks != [0; 2] {
+            out.add(self.copies(own, asks, depth)?)?;
         }
         Ok(out)
     }
