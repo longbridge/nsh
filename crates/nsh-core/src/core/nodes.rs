@@ -788,22 +788,24 @@ impl<M: TextEngine> Core<M> {
         // Every key comes here: the style is resolved once for both texts, and
         // the sample is built again only in another style.
         let style = self.input_style(key, placeholder);
-        let text = self.input_text_in(style, multiline, content);
-        let field_style = if placeholder {
-            self.input_style(key, false)
-        } else {
-            style
-        };
+        let text = self.input_text_in(&style, multiline, content);
+        // A placeholder's style is another one only without these.
+        let features = self.text_engine.supports_input_font_features();
+        let other = (placeholder && !features).then(|| self.input_style(key, false));
+        let field_style = other.as_ref().unwrap_or(&style);
         let locale = Some(self.components.shaping_locale);
         let max_lines = text.max_lines;
-        let field_stands = self.text_cx(layout).field.as_ref().is_some_and(|field| {
+        // A new input has no sample yet.
+        let created = self.nodes[key as usize].created;
+        let held = created.then(|| self.text_cx(layout).field.as_ref());
+        let field_stands = held.flatten().is_some_and(|field| {
             let field = &field.text;
-            field.paragraph_strut == Some(field_style)
+            field.paragraph_strut.as_ref() == Some(field_style)
                 && field.max_lines == max_lines
                 && field.locale == locale
         });
-        let field =
-            (!field_stands).then(|| self.input_text_in(field_style, multiline, FIELD_SAMPLE));
+        let field = (!field_stands)
+            .then(|| Arc::new(self.input_text_in(field_style, multiline, FIELD_SAMPLE)));
         let merge_paint_spans = self.merge_paint_spans();
         let cx = self.text_cx(layout);
         let same = cx.text.layout_eq_for(&text, merge_paint_spans);
@@ -811,7 +813,7 @@ impl<M: TextEngine> Core<M> {
             (Some(new), Some(f)) if f.text.layout_eq_for(&new, merge_paint_spans) => {
                 // Another color, say: measured the same, and kept to compare
                 // the next key's style with.
-                f.text = Arc::new(new);
+                f.text = new;
                 None
             }
             (field, _) => field,
@@ -835,10 +837,7 @@ impl<M: TextEngine> Core<M> {
             cx.field = kept;
         }
         if let Some(field) = field {
-            cx.field = Some(Box::new(TextContext::new_for(
-                Arc::new(field),
-                merge_paint_spans,
-            )));
+            cx.field = Some(Box::new(TextContext::new_for(field, merge_paint_spans)));
         }
         let node = &self.nodes[key as usize];
         let can_skip = same_field
@@ -881,7 +880,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn input_text(&self, key: Key, content: &str, placeholder: bool) -> AttributedText {
         let input = self.nodes[key as usize].input.as_ref();
         let multiline = input.is_some_and(|i| i.config.multiline);
-        self.input_text_in(self.input_style(key, placeholder), multiline, content)
+        self.input_text_in(&self.input_style(key, placeholder), multiline, content)
     }
 
     /// The text style of input `key`, or of its placeholder.
@@ -907,7 +906,7 @@ impl<M: TextEngine> Core<M> {
     /// `content` in an input's text `style` ([`Self::input_style`]).
     fn input_text_in(
         &self,
-        style: ResolvedTextStyle,
+        style: &ResolvedTextStyle,
         multiline: bool,
         content: &str,
     ) -> AttributedText {
@@ -916,16 +915,16 @@ impl<M: TextEngine> Core<M> {
             locale: Some(self.components.shaping_locale),
             ..AttributedText::default()
         };
-        text.paragraph_strut = Some(style);
+        text.paragraph_strut = Some(*style);
         if multiline {
-            text.push(&broken_runs(content), style);
+            text.push(&broken_runs(content), *style);
         } else {
-            text.push(content, style);
+            text.push(content, *style);
         }
         // An empty last line still takes space (a trailing line break, or no
         // text at all).
         if content.is_empty() || (multiline && content.ends_with('\n')) {
-            text.push("\u{200b}", style);
+            text.push("\u{200b}", *style);
         }
         text
     }
