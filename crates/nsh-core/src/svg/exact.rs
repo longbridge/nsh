@@ -23,7 +23,11 @@ use resvg::usvg::roxmltree::{Document, Node, NodeId};
 use super::{
     Error, MAX_DEPTH, MAX_STEPS, MAX_TEXT_CHARS, href, layers,
     limits::{is_known, style_text},
-    references::{ResourceKind, Span, attribute, filter_iris, func_iri, is_read, layout_cost},
+    references::{
+        ResourceKind, Span, attribute, filter_iris, func_iri, is_read, layout_cost, most_side,
+        round_vertices,
+    },
+    spans::{self, MAX_LAYOUT},
 };
 
 #[cfg(test)]
@@ -39,6 +43,16 @@ thread_local! {
 pub(super) fn check_text(doc: &Document<'_>) -> Result<bool, Error> {
     #[cfg(test)]
     RUNS.set(RUNS.get() + 1);
+    let (result, may_be_less) = count(doc, false);
+    if result.is_err() && may_be_less {
+        return count(doc, true).0;
+    }
+    result
+}
+
+/// [`check_text`], going by the positions of characters only if `by_chunk`. Also
+/// whether that may lay out less.
+fn count(doc: &Document<'_>, by_chunk: bool) -> (Result<bool, Error>, bool) {
     // `<use>` and `<tref>` resolve an id to the first element that carries it.
     let mut ids: HashMap<&str, Node<'_, '_>> = HashMap::new();
     for node in doc.descendants().filter(Node::is_element) {
@@ -62,12 +76,16 @@ pub(super) fn check_text(doc: &Document<'_>) -> Result<bool, Error> {
         kept: Vec::new(),
         visits: 0,
         steps: 0,
+        by_chunk,
+        may_be_less: false,
+        layout_memo: HashMap::new(),
+        may_hide: None,
     };
     let mut total = Expansion::default();
-    for child in doc.root().children() {
-        total.add(scan.expand(child, Context::default(), false, false, 0)?)?;
-    }
-    Ok(total.has_text)
+    let result = doc.root().children().try_for_each(|child| {
+        total.add(scan.expand(child, Context::default(), false, false, 0)?)
+    });
+    (result.map(|()| total.has_text), scan.may_be_less)
 }
 
 /// The most that usvg may convert again without keeping the result, as
@@ -82,6 +100,8 @@ struct Expansion {
     chars: usize,
     /// The text nodes of a part of a `<text>`.
     pieces: u64,
+    /// What laying out its texts takes: see [`spans::layout`].
+    layout: u64,
     /// See [`MAX_REPEATED`].
     repeated: u64,
     nodes: u64,
@@ -92,6 +112,7 @@ impl Expansion {
     fn add(&mut self, other: Expansion) -> Result<(), Error> {
         self.chars = self.chars.saturating_add(other.chars);
         self.pieces = self.pieces.saturating_add(other.pieces);
+        self.layout = self.layout.saturating_add(other.layout);
         self.repeated = self.repeated.saturating_add(other.repeated);
         self.nodes = self.nodes.saturating_add(other.nodes);
         self.has_text |= other.has_text;
@@ -99,7 +120,7 @@ impl Expansion {
     }
 
     fn check(&self) -> Result<(), Error> {
-        if self.chars > MAX_TEXT_CHARS {
+        if self.chars > MAX_TEXT_CHARS || self.layout > MAX_LAYOUT {
             return Err(Error::TooMuchText);
         }
         if self.nodes > u64::from(layers::MAX_VISITS) || self.repeated > MAX_REPEATED {
@@ -111,7 +132,7 @@ impl Expansion {
     /// What converting it once more takes, about as many quarters of a
     /// microsecond.
     fn again(&self) -> u64 {
-        layout_cost(self.chars)
+        layout_cost(self.chars, self.layout)
             .saturating_add(self.nodes)
             .saturating_add(self.repeated)
     }
@@ -127,6 +148,7 @@ impl Expansion {
                 .chars
                 .saturating_mul(usize::try_from(times).unwrap_or(usize::MAX)),
             pieces: 0,
+            layout: self.layout.saturating_mul(times),
             repeated: self.repeated.saturating_mul(times),
             nodes: self.nodes.saturating_mul(times),
             has_text: self.has_text,
@@ -179,6 +201,14 @@ struct TextScan<'a, 'input> {
     kept: Vec<(usize, Target)>,
     visits: u32,
     steps: u32,
+    /// Whether [`spans::layout`] tells what a text takes, and whether that may be
+    /// less if it does not.
+    by_chunk: bool,
+    may_be_less: bool,
+    /// What [`spans::layout`] says of a `<text>`, wherever it is drawn.
+    layout_memo: HashMap<NodeId, u64>,
+    /// What [`spans::may_hide`] says of the document, once a text needs it.
+    may_hide: Option<bool>,
 }
 
 impl<'a, 'input> TextScan<'a, 'input> {
@@ -336,9 +366,39 @@ impl<'a, 'input> TextScan<'a, 'input> {
         for child in node.children() {
             out.add(self.expand(child, own, true, false, depth + 1)?)?;
         }
+        out.add(Expansion {
+            layout: self.layout(node, out.pieces, out.chars as u64)?,
+            ..Expansion::default()
+        })?;
         out.add(self.references(node, own, out.pieces, depth)?)?;
         out.pieces = 0;
         Ok(out)
+    }
+
+    /// What laying out the `<text>` `node` takes, which has `pieces` and `chars`.
+    fn layout(&mut self, node: Node<'a, 'input>, pieces: u64, chars: u64) -> Result<u64, Error> {
+        /// All texts of so little together are below [`MAX_LAYOUT`], unless many
+        /// of their pieces have no characters.
+        const MAX_SMALL: u64 = 1024;
+        let most = spans::layout_bound(pieces, chars);
+        if most <= MAX_SMALL {
+            return Ok(most);
+        }
+        if !self.by_chunk {
+            self.may_be_less = true;
+            return Ok(most);
+        }
+        if let Some(&layout) = self.layout_memo.get(&node.id()) {
+            return Ok(layout.min(most));
+        }
+        let may_hide =
+            *(self.may_hide).get_or_insert_with(|| spans::may_hide(node.document(), true, None));
+        let layout = spans::layout(node, may_hide, None, |tref| {
+            let target = self.references.targets.get(&tref.id()).copied().flatten();
+            target.map_or(Ok(0), |target| Ok(self.text_chars(target)? as u64))
+        })?;
+        self.layout_memo.insert(node.id(), layout);
+        Ok(layout.min(most))
     }
 
     fn expand_tref(
@@ -728,6 +788,8 @@ struct References<'a, 'input> {
     links: Vec<u32>,
     /// By [`NodeId`]: [`vertex_bound`] of a shape once it is asked for.
     vertices: Vec<u32>,
+    /// [`most_side`] once a shape needs it.
+    side: Option<f64>,
     /// By [`NodeId`]: what an element declares, in `declarations`.
     declared: Vec<Span>,
     declarations: Vec<Declared>,
@@ -898,7 +960,7 @@ impl<'a, 'input> References<'a, 'input> {
         if let Some(&vertices) = vertices.filter(|&&vertices| vertices > 0) {
             return vertices.into();
         }
-        let vertices = vertex_bound(node);
+        let vertices = vertex_bound(node, &mut self.side);
         if vertices > 0 {
             set(&mut self.vertices, node, vertices);
         }
@@ -1172,16 +1234,20 @@ fn linked<'a, 'input>(doc: &'a Document<'input>) -> HashMap<&'a str, Node<'a, 'i
 fn style_texts<'a>(doc: &'a Document<'_>) -> Vec<Cow<'a, str>> {
     doc.descendants()
         .filter(|node| node.is_element() && node.tag_name().name() == "style")
-        .filter(|node| {
-            node.attribute("type")
-                .is_none_or(|kind| kind.is_empty() || kind.eq_ignore_ascii_case("text/css"))
-        })
+        .filter(|node| is_sheet(*node))
         .map(style_text)
         .collect()
 }
 
+/// Whether usvg reads a `<style>`.
+pub(super) fn is_sheet(style: Node<'_, '_>) -> bool {
+    style
+        .attribute("type")
+        .is_none_or(|kind| kind.is_empty() || kind.eq_ignore_ascii_case("text/css"))
+}
+
 /// An element as usvg shows it to a selector.
-struct Selected<'a, 'input>(Node<'a, 'input>);
+pub(super) struct Selected<'a, 'input>(pub(super) Node<'a, 'input>);
 
 impl simplecss::Element for Selected<'_, '_> {
     fn parent_element(&self) -> Option<Self> {
@@ -1232,13 +1298,15 @@ fn is_shape(node: Node<'_, '_>) -> bool {
 
 /// An upper bound on the vertices a shape has, for counting middle markers: 0
 /// for another element.
-fn vertex_bound(node: Node<'_, '_>) -> u32 {
+fn vertex_bound(node: Node<'_, '_>, side: &mut Option<f64>) -> u32 {
     let vertices = |name| attribute(node, name).map_or(1, vertices);
     match node.tag_name().name() {
         "path" => vertices("d"),
         "polyline" | "polygon" => vertices("points"),
         "line" => 2,
-        _ if is_shape(node) => 8,
+        _ if is_shape(node) => round_vertices(node, || {
+            *side.get_or_insert_with(|| most_side(node.document().descendants()))
+        }),
         _ => 0,
     }
 }

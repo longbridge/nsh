@@ -1119,6 +1119,152 @@ fn svg_safety_inherited_markers_are_bounded() {
 }
 
 #[test]
+fn svg_safety_text_in_markers_on_large_circles_is_bounded() {
+    // usvg makes more curves of a large circle than of a small one.
+    let text = "a".repeat(2000);
+    let doc = |shape: &str| {
+        format!(
+            r#"{OPEN}<marker id="m"><text>{text}</text></marker><g marker-mid="url(#m)"><{shape}/></g></svg>"#
+        )
+    };
+    for shape in [
+        r#"circle r="9e9""#,
+        r#"circle r="9e9%""#,
+        r#"circle r="9e9em""#,
+        r#"circle r="9e8in""#,
+        r#"ellipse rx="1" ry="9e9""#,
+        r#"rect width="9" height="9e9" ry="9e9""#,
+        r#"rect width="9e9" height="9" rx="9e9%""#,
+    ] {
+        assert_eq!(check(&doc(shape)), Err(Error::TooMuchText), "{shape}");
+    }
+    // Not where the radius is small, or cut to half of a side.
+    for shape in [
+        r#"circle r="100""#,
+        r#"circle r="5000" cx="5000""#,
+        r#"circle r="50%""#,
+        r#"ellipse rx="9""#,
+        r#"rect width="9" height="9" rx="9e9""#,
+        r#"rect width="9e9" height="9e9""#,
+        r#"rect width="9e9" height="9e9" rx="50%""#,
+    ] {
+        assert_eq!(check(&doc(shape)), Ok(true), "{shape}");
+    }
+    // So is a marker without text, and one with text that usvg does not keep.
+    let paths = r#"<path d="M0 0L1 1"/>"#.repeat(5000);
+    let hidden = "\u{a0}".repeat(8000);
+    let mask = r#"<rect mask="url(#t)" width="1" height="1"/>"#;
+    for (before, content) in [
+        (String::new(), &paths[..]),
+        (
+            format!(
+                r#"<mask id="t" maskUnits="userSpaceOnUse"><text>{hidden}</text></mask>{mask}"#
+            ),
+            mask,
+        ),
+    ] {
+        let doc = |radius: &str| {
+            format!(
+                r#"{OPEN}{before}<marker id="m">{content}</marker><circle r="{radius}" marker-mid="url(#m)"/></svg>"#
+            )
+        };
+        let large = check(&doc("9e13"));
+        assert!(matches!(large, Err(Error::TooManyNodes)), "{large:?}");
+        assert!(check(&doc("100")).is_ok());
+    }
+    // The same where a stylesheet names the marker.
+    let styled = |shape: &str| {
+        format!(
+            r#"{OPEN}<style>.a{{marker-mid:url(#m)}}</style><marker id="m"><text>{text}</text></marker><{shape} class="a"/></svg>"#
+        )
+    };
+    assert_eq!(check(&styled(r#"circle r="9e9""#)), Err(Error::TooMuchText));
+    assert_eq!(check(&styled(r#"circle r="100""#)), Ok(true));
+}
+
+#[test]
+fn svg_safety_radii_of_a_side_that_was_missing_are_bounded() {
+    // usvg takes no side from this `viewBox`, but the missing one is made from it.
+    for radius in ["50%", "50&#37;"] {
+        let doc = |height: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="a 0 0 1 {height}" width="9"><marker id="m"><path d="M0 0h1"/></marker><ellipse rx="9" ry="{radius}" marker-mid="url(#m)"/></svg>"#
+            )
+        };
+        let drawn = |height| parse_drawing(&doc(height), None).map(|_| ());
+        assert_eq!(drawn("1e30"), Err(Error::TooManyNodes), "{radius}");
+        assert_eq!(drawn("2"), Ok(()), "{radius}");
+    }
+}
+
+#[test]
+fn svg_safety_spans_of_a_text_are_bounded() {
+    // usvg lays out a text again for each of its text nodes.
+    let text = |span: &str, times: usize| {
+        let spans = span.repeat(times);
+        format!(r#"<text id="t" y="9">{spans}</text>"#)
+    };
+    let doc =
+        |body: &str| format!(r#"{OPEN}<g xmlns:s="http://www.w3.org/2000/svg">{body}</g></svg>"#);
+    for span in [
+        "<a>a</a>",
+        r#"<tspan fill="red">a</tspan>"#,
+        "a<!-- -->",
+        r#"<tspan dx="1">a</tspan>"#,
+        r#"<tspan x="1" display="none">a</tspan><a>a</a>"#,
+        r#"<tspan x="" s:x="1">a</tspan>"#,
+    ] {
+        assert_eq!(check(&doc(&text(span, 1000))), Ok(true), "{span}");
+        assert_eq!(
+            check(&doc(&text(span, 2500))),
+            Err(Error::TooMuchText),
+            "{span}"
+        );
+    }
+    // Those with a position are laid out alone.
+    assert_eq!(
+        check(&doc(&text(r#"<tspan x="1">a</tspan>"#, 9000))),
+        Ok(true)
+    );
+    let lines = r#"<tspan x="1" y="2"><a>a </a><a>b </a><a>c</a></tspan>"#;
+    assert_eq!(check(&doc(&text(lines, 3000))), Ok(true));
+
+    // Every time a text is laid out counts: 500 times 500 for each.
+    let text = text("<a>a</a>", 500);
+    let rects = |attribute: &str, times: usize| {
+        format!(r#"<rect width="9" height="9" {attribute}="url(#m)"/>"#).repeat(times)
+    };
+    let points = |times: usize| "1 ".repeat(times);
+    let copies = |times: usize| {
+        [
+            format!(
+                "<defs>{text}</defs>{}",
+                r##"<use href="#t"/>"##.repeat(times)
+            ),
+            format!(r#"<mask id="m">{text}</mask>{}"#, rects("mask", times)),
+            format!(
+                r#"<style>rect{{mask:url(#m)}}</style><mask id="m">{text}</mask>{}"#,
+                rects("class", times)
+            ),
+            format!(
+                r#"<marker id="m">{text}</marker><polyline points="{}" marker-mid="url(#m)"/>"#,
+                points(times)
+            ),
+        ]
+    };
+    for (few, many) in copies(4).iter().zip(&copies(60)) {
+        assert_eq!(check(&doc(few)), Ok(true), "{few}");
+        assert_eq!(check(&doc(many)), Err(Error::TooMuchText), "{many}");
+    }
+    // One that is converted once is laid out once.
+    let once = format!(
+        r#"<clipPath id="m">{text}</clipPath>{}"#,
+        rects("clip-path", 9)
+    );
+    assert_eq!(check(&doc(&once)), Ok(true));
+}
+
+#[test]
 fn svg_text_in_a_resource_of_a_rule_that_is_for_nothing_is_found() {
     // What is counted once is counted where the first of the two markers has it, but
     // only the second is drawn. Its text needs the fonts.
@@ -3390,6 +3536,78 @@ fn svg_text_of_nested_resources_by_class_is_counted_once() {
     };
     assert_eq!(count(body(100)).0, Ok(true));
     assert!(count(body(1000)).0.is_err());
+}
+
+#[test]
+fn svg_rules_for_what_a_pattern_draws_are_not_counted_for_all() {
+    let path = |class: &str| format!(r#"<path class="{class}" d="M0 0h9"/>"#);
+    let marker = |id: &str, body: String| format!(r#"<marker id="{id}">{body}</marker>"#);
+    let sheet = "<style>.l{marker-end:url(#m)}.h{marker-end:url(#n)}</style>";
+    let count = |head: String, hatch: String, lines: String| {
+        let head = marker("m", head);
+        let text = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg">{sheet}{head}{}<pattern id="p">{hatch}</pattern>{lines}<rect width="9" height="9" fill="url(#p)"/></svg>"##,
+            marker("n", r#"<path d="M0 0h1"/>"#.repeat(300)),
+        );
+        let runs = exact::RUNS.get();
+        let result = check_text(&xml(&text).unwrap(), None);
+        (result, exact::RUNS.get() - runs)
+    };
+    let head = || r#"<path d="M0 0h1"/>"#.to_string();
+    let lines = || path("l").repeat(4000);
+    let hatch = || path("h").repeat(200);
+    assert_eq!(count(head(), hatch(), lines()), (Ok(false), 0));
+    // Each line has an arrow head then, and that has the other marker.
+    assert!(count(path("h"), hatch(), lines()).0.is_err());
+    let around = format!(r#"<g class="h">{}</g>"#, head());
+    assert!(count(around, hatch(), lines()).0.is_err());
+    // So has each line here.
+    assert!(count(head(), hatch(), path("h").repeat(4000)).0.is_err());
+    // Also if only one selector of the rule is for what a resource draws.
+    for selectors in [".g .h,.k", ".g&gt;.h,.k", ".k,.g .h"] {
+        let sheet =
+            format!("<style>{selectors}{{marker-end:url(#n)}}.l{{marker-end:url(#m)}}</style>");
+        let text = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">{sheet}{}{}{}<g class="g">{}</g></svg>"#,
+            marker("m", path("k")),
+            marker("n", r#"<path d="M0 0h1"/>"#.repeat(300)),
+            path("l"),
+            path("h").repeat(4000),
+        );
+        let result = check_text(&xml(&text).unwrap(), None);
+        assert!(result.is_err(), "{selectors}");
+    }
+    // What is around the markers is inherited by the arrow heads.
+    let wrapped = format!(r#"<g class="h">{}</g>"#, marker("m", head()));
+    let text = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg">{sheet}{wrapped}{}{}</svg>"##,
+        marker("n", r#"<path d="M0 0h1"/>"#.repeat(300)),
+        lines()
+    );
+    assert!(check_text(&xml(&text).unwrap(), None).is_err());
+}
+
+#[test]
+fn svg_safety_text_that_paints_a_long_text_is_counted() {
+    // The text that is measured by its lines still has what its patterns lay out.
+    let spans = |count: usize| "<tspan>ww</tspan>".repeat(count);
+    let pattern = |id: usize| {
+        format!(
+            r#"<pattern id="p{id}" width="9" height="9"><text>{}</text></pattern>"#,
+            spans(1300)
+        )
+    };
+    let painted = |id: usize| format!(r#"<text><tspan x="1" fill="url(#p{id})">a</tspan></text>"#);
+    let one = format!("{OPEN}{}{}</svg>", pattern(0), painted(0));
+    assert_eq!(check(&one), Ok(true));
+    let two = format!(
+        "{OPEN}{}{}{}{}</svg>",
+        pattern(0),
+        pattern(1),
+        painted(0),
+        painted(1)
+    );
+    assert_eq!(check(&two), Err(Error::TooMuchText));
 }
 
 /// The bound of what rules add takes as many levels as they name resources, which only

@@ -392,7 +392,9 @@
   and a marker once per vertex), and it is nested at most 1024 elements deep: usvg lays out and outlines every glyph
   while parsing, before the layer estimate runs. The count visits an element at each place it is drawn, so what an
   element refers to is read from its attributes at the first visits only and then kept (`svg/references.rs`), and the
-  steps are limited too (`MAX_STEPS`): do not read attributes or look at ancestors at each visit. The count must never
+  steps are limited too (`MAX_STEPS`): do not read attributes or look at ancestors at each visit. usvg lays out a text
+  again for each `<tspan>` or `<a>` up to the next `x` or `y`, so the spans times the characters are limited as well
+  (`svg/spans.rs`), and a large circle has more vertices for markers than a small one. The count must never
   be less than what usvg lays out. `references.rs` adds up what is at most drawn, with the most that a rule of a
   stylesheet may name for each element, and if that is too much for the elements with a class, an id, a tag or an
   attribute that the rule asks for. Where that is over a limit or cannot be told, `svg/exact.rs` counts again with
