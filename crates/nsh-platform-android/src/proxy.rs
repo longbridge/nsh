@@ -188,17 +188,20 @@ extern "system" fn Java_com_longbridge_nsh_NativeProxy_call(
     let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handler(&mut env, &name, &args)
     }));
+    // A panic or a handler that mapped a failed JNI call to Ok can leave
+    // an exception pending. Clear it before making a local reference.
+    let pending = env.exception_check().unwrap_or(false);
+    if pending {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+    }
     match answer {
-        Ok(Ok(Some(value))) => env
+        Ok(Ok(Some(value))) if !pending => env
             .new_local_ref(value.as_obj())
             .map(JObject::into_raw)
             .unwrap_or(std::ptr::null_mut()),
-        Ok(Ok(None)) => std::ptr::null_mut(),
+        Ok(Ok(_)) => std::ptr::null_mut(),
         Ok(Err(error)) => {
-            if env.exception_check().unwrap_or(false) {
-                let _ = env.exception_describe();
-                let _ = env.exception_clear();
-            }
             log::warn!("nsh: a Java proxy's `{name}` failed: {error}");
             std::ptr::null_mut()
         }
