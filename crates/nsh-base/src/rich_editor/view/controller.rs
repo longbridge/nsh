@@ -3551,7 +3551,12 @@ impl Rv {
                     self.pass_on(event);
                 }
             } else if let Ok(p) = state.doc().resolve(sel.head()) {
-                self.set_selection(Selection::near(&p, 1), false);
+                let cursor = if GapCursor::valid(&p) {
+                    GapCursor::create(p)
+                } else {
+                    Selection::near(&p, 1)
+                };
+                self.set_selection(cursor, false);
             }
             return;
         }
