@@ -760,6 +760,263 @@ fn placeholders_of_absolutely_placed_rows_ask_for_their_rows() {
     }
 }
 
+#[test]
+fn grouped_placeholders_skip_clean_groups_and_track_rendered_siblings() {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(320.0)),
+                ("height", StyleValue::Number(400.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(4, &[("width", StyleValue::Number(320.0))]),
+        Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        },
+    ];
+    let mut rendered = Vec::new();
+    for i in 0..8u32 {
+        let id = 10 + i * 2;
+        rendered.push(id);
+        ops.push(Op::Create { id, tag: Tag::View });
+        ops.push(style_op(id, &[("height", StyleValue::Number(30.0))]));
+        ops.push(Op::Insert {
+            parent: 4,
+            child: id,
+            before: None,
+        });
+    }
+    let mut placeholders = Vec::new();
+    for i in 0..200u32 {
+        let id = 100 + i * 2;
+        placeholders.push(id);
+        ops.push(Op::Create { id, tag: Tag::View });
+        ops.push(Op::Placeholder { id });
+        ops.push(Op::Insert {
+            parent: 4,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    while c.commit().is_some() {}
+    let parent_key = c.key(4).unwrap();
+    let ph199_id = placeholders[199];
+    let ph199_key = c.key(ph199_id).unwrap();
+    let ph199_layout = c.nodes[ph199_key as usize].layout.unwrap();
+    let group = c.placeholder_groups.get(&parent_key).unwrap();
+    assert_eq!(group.items.len(), 200);
+    assert_eq!(group.rendered_children.len(), 8);
+    assert!(!group.dirty);
+    assert_eq!(group.unsettled, 0);
+    assert!(!c.nodes[ph199_key as usize].row_asked);
+    assert_eq!(c.layout.unrounded_layout(ph199_layout).size.height, 30.0);
+
+    // Growing a rendered sibling dirties the group and resizes placeholders.
+    apply(
+        &mut c,
+        rendered
+            .iter()
+            .map(|&id| style_op(id, &[("height", StyleValue::Number(60.0))]))
+            .collect(),
+    );
+    while c.commit().is_some() {}
+    assert_eq!(c.layout.unrounded_layout(ph199_layout).size.height, 60.0);
+
+    // Removing rendered siblings and making one absolute asks for placeholders.
+    let mut ops: Vec<Op> = rendered[1..]
+        .iter()
+        .map(|&id| Op::Remove {
+            parent: 4,
+            child: id,
+        })
+        .collect();
+    ops.push(style_op(
+        rendered[0],
+        &[("position", StyleValue::Str("absolute"))],
+    ));
+    apply(&mut c, ops);
+    while c.commit().is_some() {}
+    assert!(c.asked_rows.contains(&ph199_id));
+}
+
+#[test]
+#[ignore = "micro-benchmark"]
+fn bench_50k_row_growth_translate_placeholders() {
+    use std::time::Instant;
+
+    let mut c = core();
+    c.set_viewport(size_pt(320.0, 800.0));
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(320.0)),
+                ("height", StyleValue::Number(800.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(4, &[("width", StyleValue::Number(320.0))]),
+        Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        },
+    ];
+    let n = 50_000u32;
+    let mut first_row = 0u32;
+    for i in 0..n {
+        let id = 10 + i * 2;
+        if i == 5 {
+            first_row = id;
+        }
+        ops.push(Op::Create { id, tag: Tag::View });
+        ops.push(style_op(id, &[("height", StyleValue::Number(20.0))]));
+        ops.push(Op::Insert {
+            parent: 4,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    while c.commit().is_some() {}
+
+    for step in 0..2u32 {
+        let h = 20.0 + ((step + 1) % 2) as f32 * 10.0;
+        apply(
+            &mut c,
+            vec![style_op(first_row, &[("height", StyleValue::Number(h))])],
+        );
+        c.commit().unwrap();
+    }
+    let t0 = Instant::now();
+    for step in 0..10u32 {
+        let h = 20.0 + ((step + 1) % 2) as f32 * 10.0;
+        apply(
+            &mut c,
+            vec![style_op(first_row, &[("height", StyleValue::Number(h))])],
+        );
+        c.commit().unwrap();
+    }
+    let grow_us = t0.elapsed().as_secs_f64() * 1e6 / 10.0;
+
+    // 5,000 placeholders + 20 rendered rows inside a scroll view, unrelated relayout commit.
+    let mut pc = core();
+    pc.set_viewport(size_pt(320.0, 800.0));
+    let mut pops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(320.0)),
+                ("height", StyleValue::Number(800.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(3, &[("width", StyleValue::Number(320.0))]),
+        Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        },
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(4, &[("height", StyleValue::Number(20.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 4,
+            before: None,
+        },
+    ];
+    for i in 0..20u32 {
+        let id = 10 + i * 2;
+        pops.push(Op::Create { id, tag: Tag::View });
+        pops.push(style_op(id, &[("height", StyleValue::Number(40.0))]));
+        pops.push(Op::Insert {
+            parent: 3,
+            child: id,
+            before: None,
+        });
+    }
+    for i in 0..5_000u32 {
+        let id = 100 + i * 2;
+        pops.push(Op::Create { id, tag: Tag::View });
+        pops.push(Op::Placeholder { id });
+        pops.push(Op::Insert {
+            parent: 3,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut pc, pops);
+    while pc.commit().is_some() {}
+
+    for step in 0..2u32 {
+        let h = 20.0 + ((step + 1) % 2) as f32 * 5.0;
+        apply(
+            &mut pc,
+            vec![style_op(4, &[("height", StyleValue::Number(h))])],
+        );
+        pc.commit().unwrap();
+    }
+    let t1 = Instant::now();
+    for step in 0..20u32 {
+        let h = 20.0 + ((step + 1) % 2) as f32 * 5.0;
+        apply(
+            &mut pc,
+            vec![style_op(4, &[("height", StyleValue::Number(h))])],
+        );
+        pc.commit().unwrap();
+    }
+    let ph_us = t1.elapsed().as_secs_f64() * 1e6 / 20.0;
+
+    eprintln!(
+        "bench_50k_row_growth_translate_placeholders: grow_50k={grow_us:.1}us/frame placeholders_5k={ph_us:.1}us/commit"
+    );
+}
+
 fn placeholder(c: &mut Core<FakeEngine>, id: NodeId, class: &str) {
     c.apply(Op::Create { id, tag: Tag::View }).unwrap();
     c.apply(Op::Placeholder { id }).unwrap();

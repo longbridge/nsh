@@ -89,6 +89,38 @@ use super::{
 };
 use crate::{Color, chunked_slab::Slab};
 
+/// Frame-staleness state of a [`LayoutNode`] in a single byte (matching the
+/// size of the previous `bool`). Original pre-move locations live in
+/// [`LayoutTree::moved_origins`] only while a node is [`Stale::Moved`].
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Stale {
+    Clean,
+    Moved,
+    #[default]
+    Dirty,
+}
+
+/// Incremental layout summary for a large plain fixed-width LTR auto-height
+/// `Column` flex container ([`LayoutTree::column_plans`]).
+struct ColumnPlan {
+    children_len: usize,
+    child_index: FxHashMap<NodeId, usize>,
+    dirty_children: Vec<NodeId>,
+    known_width: f32,
+    content_width: f32,
+    parent_width: Option<f32>,
+    align_items: AlignItems,
+    definite_height: bool,
+    insets_y: f32,
+    overflow_bottom_delta: f32,
+    gap_y: f32,
+    last_output: LayoutOutput,
+}
+
+const COLUMN_PLAN_MIN: usize = 64;
+const COLUMN_PLAN_MAX_DIRTY: usize = 16;
+
 /// A node: its style, place in the tree, cache and layout, and what
 /// measures it when it is a leaf.
 struct LayoutNode<C> {
@@ -155,7 +187,7 @@ struct LayoutNode<C> {
     /// Its layout, its style or its children changed, or a node's under it
     /// did, since the core last emitted its frame
     /// ([`LayoutTree::mark_stale`]); a stale node's ancestors are stale.
-    stale: bool,
+    stale: Stale,
     /// Whether an ancestor's baseline alignment can read its first baseline,
     /// maintained incrementally ([`LayoutTree::sync_aligned`]).
     aligned: Aligned,
@@ -257,7 +289,7 @@ impl<C> LayoutNode<C> {
             children: Vec::new(),
             cache: LayoutCache::new(),
             unrounded: Layout::new(),
-            stale: true,
+            stale: Stale::Dirty,
             detailed: DetailedLayoutInfo::None,
             context: context.map(Box::new),
             tag: Tag::NONE,
@@ -335,6 +367,12 @@ pub(crate) struct LayoutTree<C> {
     /// How many layouts were asked of the cache, computed or not
     /// ([`crate::WorkCounts::layout_cache_hits`]).
     pub(super) lookups: u64,
+    /// Original pre-move `unrounded.location` values for nodes currently in
+    /// [`Stale::Moved`]. Cleared on [`Self::mark_stale`], [`Self::emitted`],
+    /// [`Self::remove`], and [`Self::set_grid`].
+    moved_origins: FxHashMap<NodeId, Point<f32>>,
+    /// Incremental plans for large eligible `Column` containers.
+    column_plans: FxHashMap<NodeId, ColumnPlan>,
 }
 
 /// Number of sets in [`LayoutTree::shared`]: 128 sets × 4 ways = 512 cached
@@ -470,6 +508,8 @@ impl<C> LayoutTree<C> {
             ratios: false,
             computed: 0,
             lookups: 0,
+            moved_origins: FxHashMap::default(),
+            column_plans: FxHashMap::default(),
         }
     }
 
@@ -625,9 +665,11 @@ impl<C> LayoutTree<C> {
         for (_, n) in self.nodes.iter_mut() {
             n.clear_cache();
             n.marks &= !(mark::TAKEN_OUT | mark::ROOT);
-            n.stale = true;
+            n.stale = Stale::Dirty;
             n.last = None;
         }
+        self.moved_origins.clear();
+        self.column_plans.clear();
         true
     }
 
@@ -1038,6 +1080,8 @@ impl<C> LayoutTree<C> {
         if self.nodes[key(node)].queued {
             self.dirty_boundaries.retain(|&b| b != node);
         }
+        self.moved_origins.remove(&node);
+        self.column_plans.remove(&node);
         let link = Link::to(node);
         if self.nodes[key(node)].marks & mark::TAKEN_OUT != 0 {
             self.set_left(node, None);
@@ -1103,7 +1147,7 @@ impl<C> LayoutTree<C> {
             self.sync_children_aligned(node);
         }
         if let Some(parent) = self.nodes[key(node)].parent.get() {
-            self.mark_dirty(parent);
+            self.mark_dirty_from(parent, Some(node));
         }
     }
 
@@ -1339,6 +1383,9 @@ impl<C> LayoutTree<C> {
 
     fn apply_shared_style(&mut self, node: NodeId, style: Rc<Style>) {
         self.mark_stale(node);
+        if !self.column_plans.is_empty() {
+            self.column_plans.remove(&node);
+        }
         let was_through = self.through(node);
         let (had_baseline, has_baseline_now, new_unstyled, children_baseline_changed) = {
             let n = &self.nodes[key(node)];
@@ -1376,7 +1423,7 @@ impl<C> LayoutTree<C> {
             }
         }
         if let Some(parent) = self.nodes[key(node)].parent.get() {
-            self.mark_dirty(parent);
+            self.mark_dirty_from(parent, Some(node));
         }
     }
 
@@ -1439,6 +1486,7 @@ impl<C> LayoutTree<C> {
                 self.sync_aligned(child);
             }
         }
+        self.column_plans.remove(&parent);
         self.mark_dirty(parent);
         self.mark_stale(child);
         self.placed(child);
@@ -1472,6 +1520,7 @@ impl<C> LayoutTree<C> {
                 self.sync_aligned(new_child);
             }
         }
+        self.column_plans.remove(&parent);
         self.mark_dirty(parent);
         self.mark_stale(new_child);
         self.placed(new_child);
@@ -1502,6 +1551,7 @@ impl<C> LayoutTree<C> {
         if self.baseline_nodes > 0 {
             self.sync_children_aligned(parent);
         }
+        self.column_plans.remove(&parent);
         self.mark_dirty(parent);
         for child in joining {
             self.placed(child);
@@ -1532,6 +1582,7 @@ impl<C> LayoutTree<C> {
         if self.baseline_nodes > 0 && self.through(parent) {
             self.sync_children_aligned(parent);
         }
+        self.column_plans.remove(&parent);
         self.mark_dirty(parent);
     }
 
@@ -1549,6 +1600,7 @@ impl<C> LayoutTree<C> {
         let parent_node = &mut self.nodes[key(parent)];
         if !parent_node.detached_children {
             parent_node.detached_children = true;
+            self.column_plans.remove(&parent);
             self.mark_dirty(parent);
         }
     }
@@ -1566,6 +1618,7 @@ impl<C> LayoutTree<C> {
         if self.baseline_nodes > 0 && self.through(parent) {
             self.sync_children_aligned(parent);
         }
+        self.column_plans.remove(&parent);
         self.mark_dirty(parent);
     }
 
@@ -1575,29 +1628,96 @@ impl<C> LayoutTree<C> {
     /// the module's docs), or up to the first boundary on the way, `node`
     /// included, which is queued to be laid out again on its own.
     pub(crate) fn mark_dirty(&mut self, node: NodeId) {
-        self.mark_stale(node);
+        self.mark_dirty_from(node, None);
+    }
+
+    fn mark_dirty_from(&mut self, node: NodeId, mut prev: Option<NodeId>) {
+        if prev.is_none() {
+            self.mark_stale(node);
+            if !self.column_plans.is_empty() {
+                self.column_plans.remove(&node);
+            }
+        } else {
+            self.mark_stale(node);
+        }
         let mut at = Some(node);
-        while let Some(node) = at {
-            self.nodes[key(node)].clear_cache();
-            if self.is_boundary(node) {
-                let n = &mut self.nodes[key(node)];
+        while let Some(cur) = at {
+            if !self.column_plans.is_empty()
+                && let Some(child) = prev
+                && let Some(plan) = self.column_plans.get_mut(&cur)
+                && !plan.dirty_children.contains(&child)
+            {
+                plan.dirty_children.push(child);
+                if plan.dirty_children.len() > COLUMN_PLAN_MAX_DIRTY {
+                    self.column_plans.remove(&cur);
+                }
+            }
+            self.nodes[key(cur)].clear_cache();
+            if self.is_boundary(cur) {
+                let n = &mut self.nodes[key(cur)];
                 if !n.queued {
                     n.queued = true;
-                    self.dirty_boundaries.push(node);
+                    self.dirty_boundaries.push(cur);
                 }
                 return;
             }
-            at = self.nodes[key(node)].parent.get();
+            prev = Some(cur);
+            at = self.nodes[key(cur)].parent.get();
         }
     }
 
-    /// Sets `node`'s unrounded layout; a changed one makes it stale.
+    /// Sets `node`'s unrounded layout; a changed one makes it stale, keeping
+    /// [`Stale::Moved`] when only `location` changed so the core can emit a
+    /// pure translation without walking its subtree.
     pub(crate) fn set_unrounded(&mut self, node: NodeId, layout: Layout) {
         let n = &mut self.nodes[key(node)];
-        if n.unrounded != layout {
-            n.unrounded = layout;
-            self.mark_stale(node);
+        if n.unrounded == layout {
+            return;
         }
+        if n.stale != Stale::Dirty && layout_box_eq(&n.unrounded, &layout) {
+            if n.stale == Stale::Clean {
+                let prev = n.unrounded.location;
+                self.moved_origins.insert(node, prev);
+                n.stale = Stale::Moved;
+            }
+            n.unrounded.location = layout.location;
+            let parent = n.parent.get();
+            if let Some(parent) = parent {
+                self.mark_stale(parent);
+            }
+            return;
+        }
+        n.unrounded = layout;
+        self.mark_stale(node);
+    }
+
+    /// Shifts a clean or moved child's vertical position without walking
+    /// ancestors; caller invokes [`Self::mark_stale`] on the container once.
+    pub(super) fn shift_child_y(&mut self, child: NodeId, new_y: f32) {
+        let n = &mut self.nodes[key(child)];
+        if n.unrounded.location.y == new_y {
+            return;
+        }
+        if n.stale == Stale::Clean {
+            let prev = n.unrounded.location;
+            self.moved_origins.insert(child, prev);
+            n.stale = Stale::Moved;
+        }
+        n.unrounded.location.y = new_y;
+    }
+
+    /// Whether `node` only translated since it was last emitted.
+    #[inline]
+    pub(crate) fn is_moved(&self, node: NodeId) -> bool {
+        self.nodes[key(node)].stale == Stale::Moved
+    }
+
+    /// Original pre-move `unrounded.location` if `node` only translated since
+    /// it was last emitted.
+    pub(crate) fn moved_from(&self, node: NodeId) -> Option<Point<f32>> {
+        (self.nodes[key(node)].stale == Stale::Moved)
+            .then(|| self.moved_origins.get(&node).copied())
+            .flatten()
     }
 
     /// `node`'s frame, and those of the nodes above it, are to be emitted
@@ -1605,10 +1725,14 @@ impl<C> LayoutTree<C> {
     /// a stale node: one the core's walks do not reach (a view not made yet,
     /// a list's cell) stays stale under emitted ones.
     pub(crate) fn mark_stale(&mut self, node: NodeId) {
+        let has_moved = !self.moved_origins.is_empty();
         let mut at = Some(node);
         while let Some(node) = at {
             let n = &mut self.nodes[key(node)];
-            n.stale = true;
+            if has_moved && n.stale == Stale::Moved {
+                self.moved_origins.remove(&node);
+            }
+            n.stale = Stale::Dirty;
             at = n.parent.get();
         }
     }
@@ -1616,12 +1740,21 @@ impl<C> LayoutTree<C> {
     /// Whether nothing in `node`'s subtree changed since
     /// [`LayoutTree::emitted`] was last called on it.
     pub(crate) fn stale(&self, node: NodeId) -> bool {
-        self.nodes[key(node)].stale
+        self.nodes[key(node)].stale != Stale::Clean
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_column_plan(&self, node: NodeId) -> bool {
+        self.column_plans.contains_key(&node)
     }
 
     /// The core emitted `node`'s frame (and goes on to its children).
     pub(crate) fn emitted(&mut self, node: NodeId) {
-        self.nodes[key(node)].stale = false;
+        let n = &mut self.nodes[key(node)];
+        if n.stale == Stale::Moved {
+            self.moved_origins.remove(&node);
+        }
+        n.stale = Stale::Clean;
     }
 
     /// Whether what changes inside `node` cannot change what its parent's
@@ -1962,7 +2095,7 @@ impl<C> LayoutTree<C> {
                 relaid.extend(view.tree.nodes[key(node)].tag.get());
             } else if let Some(parent) = parent {
                 let waiting = view.tree.dirty_boundaries.len();
-                view.tree.mark_dirty(parent);
+                view.tree.mark_dirty_from(parent, Some(node));
                 // At most one, unless it waits already.
                 dirtied.extend(view.tree.dirty_boundaries.drain(waiting..));
             }
@@ -3255,9 +3388,584 @@ where
             .child_ids(node)
             .any(|child| view.node(child).style.aspect_ratio.is_some())
     {
+        view.tree.column_plans.remove(&node);
         return ratio_flexbox(view, node, inputs);
     }
-    compute_flexbox_layout(view, node, inputs)
+    if view.tree.grid().is_none()
+        && !view.tree.column_plans.is_empty()
+        && let Some(out) = try_incremental_column(view, node, inputs)
+    {
+        return out;
+    }
+    let out = compute_flexbox_layout(view, node, inputs);
+    if view.tree.grid().is_none()
+        && inputs.run_mode == RunMode::PerformLayout
+        && view.tree.nodes[key(node)].children.len() >= COLUMN_PLAN_MIN
+    {
+        maybe_build_column_plan(view, node, inputs, &out);
+    }
+    out
+}
+
+fn layout_box_eq(a: &Layout, b: &Layout) -> bool {
+    a.order == b.order
+        && a.size == b.size
+        && a.scrollbar_size == b.scrollbar_size
+        && a.border == b.border
+        && a.padding == b.padding
+        && a.margin == b.margin
+        && a.scrollable_overflow_rect == b.scrollable_overflow_rect
+}
+
+fn column_container_eligible(style: &Style) -> Option<f32> {
+    if style.display != Display::Flex
+        || style.flex_direction != FlexDirection::Column
+        || style.flex_wrap != FlexWrap::NoWrap
+        || style.direction != Direction::Ltr
+        || !style.size.height.is_auto()
+        || !(style.min_size.height.is_auto()
+            || style.min_size.height == LengthPercentageAuto::length(0.0))
+        || !style.max_size.height.is_auto()
+        || !matches!(
+            style.justify_content,
+            taffy::JustifyContent::NORMAL
+                | taffy::JustifyContent::START
+                | taffy::JustifyContent::FLEX_START
+        )
+        || is_baseline(style.align_items)
+        || (style.overflow.x == Overflow::Scroll && style.scrollbar_width > 0.0)
+        || (style.overflow.y == Overflow::Scroll && style.scrollbar_width > 0.0)
+    {
+        return None;
+    }
+    let gap = style.gap.height.into_raw();
+    if gap.tag() != CompactLength::LENGTH_TAG {
+        return None;
+    }
+    let gap_y = gap.value();
+    if gap_y < 0.0 || !gap_y.is_finite() {
+        return None;
+    }
+    Some(gap_y)
+}
+
+fn is_auto_or_length(raw: CompactLength) -> bool {
+    raw.is_auto() || raw.tag() == CompactLength::LENGTH_TAG
+}
+
+fn column_child_eligible<C>(tree: &LayoutTree<C>, child: NodeId) -> bool {
+    let n = &tree.nodes[key(child)];
+    let s = &n.style;
+    s.position == Position::Relative
+        && s.display != Display::None
+        && s.inset.left.is_auto()
+        && s.inset.right.is_auto()
+        && s.inset.top.is_auto()
+        && s.inset.bottom.is_auto()
+        && s.flex_grow == 0.0
+        && s.flex_shrink == 0.0
+        && s.flex_basis.is_auto()
+        && s.aspect_ratio.is_none()
+        && !n.reads_parent.height
+        && !s.margin.top.is_auto()
+        && !s.margin.bottom.is_auto()
+        && s.min_size.height.into_raw().tag() == CompactLength::LENGTH_TAG
+        && is_auto_or_length(s.size.height.into_raw())
+        && is_auto_or_length(s.max_size.height.into_raw())
+        && !s.align_self.is_some_and(is_baseline)
+        && !tree.through(child)
+        && n.last.is_some()
+}
+
+fn resolve_width_dim(
+    raw: CompactLength,
+    content_width: f32,
+    box_add_x: f32,
+) -> Option<Option<f32>> {
+    if raw.is_auto() {
+        Some(None)
+    } else if raw.tag() == CompactLength::LENGTH_TAG {
+        Some(Some(raw.value() + box_add_x))
+    } else if raw.tag() == CompactLength::PERCENT_TAG {
+        Some(Some(raw.value() * content_width + box_add_x))
+    } else {
+        None
+    }
+}
+
+fn child_target_width_matches(
+    style: &Style,
+    parent_align_items: AlignItems,
+    content_width: f32,
+    margin: Rect<f32>,
+    insets_x: f32,
+    old_width: f32,
+) -> bool {
+    let box_add_x = if style.box_sizing == BoxSizing::ContentBox {
+        insets_x
+    } else {
+        0.0
+    };
+    let Some(pref_w) = resolve_width_dim(style.size.width.into_raw(), content_width, box_add_x)
+    else {
+        return false;
+    };
+    let Some(min_w) = resolve_width_dim(style.min_size.width.into_raw(), content_width, box_add_x)
+    else {
+        return false;
+    };
+    let Some(max_w) = resolve_width_dim(style.max_size.width.into_raw(), content_width, box_add_x)
+    else {
+        return false;
+    };
+    let expected = if let Some(w) = pref_w {
+        w.maybe_min(max_w).maybe_max(min_w).max(insets_x)
+    } else if style.size.width.is_auto() {
+        if style.margin.left.is_auto()
+            || style.margin.right.is_auto()
+            || !matches!(
+                style.align_self.unwrap_or(parent_align_items),
+                AlignItems::NORMAL | AlignItems::STRETCH
+            )
+        {
+            return false;
+        }
+        (content_width - margin.horizontal_axis_sum())
+            .max(0.0)
+            .maybe_min(max_w)
+            .maybe_max(min_w)
+            .max(insets_x)
+    } else {
+        return false;
+    };
+    expected == old_width
+}
+
+fn resolve_column_child_height<C, M>(
+    view: &mut View<'_, C, M>,
+    child: NodeId,
+    plan: &ColumnPlan,
+    old_in: &LayoutInput,
+    new_margin: Rect<f32>,
+    new_insets_y: f32,
+    old_width: f32,
+) -> Option<(f32, bool)>
+where
+    M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+{
+    let (min_h, max_h, pref_h) = {
+        let style = &view.tree.nodes[key(child)].style;
+        let box_add_y = if style.box_sizing == BoxSizing::ContentBox {
+            new_insets_y
+        } else {
+            0.0
+        };
+        let min_raw = style.min_size.height.into_raw();
+        let min_h = if min_raw.tag() == CompactLength::LENGTH_TAG {
+            Some(min_raw.value() + box_add_y)
+        } else {
+            return None;
+        };
+        let max_raw = style.max_size.height.into_raw();
+        let max_h = if max_raw.is_auto() {
+            None
+        } else if max_raw.tag() == CompactLength::LENGTH_TAG {
+            Some(max_raw.value() + box_add_y)
+        } else {
+            return None;
+        };
+        let pref_raw = style.size.height.into_raw();
+        let pref_h = if pref_raw.is_auto() {
+            None
+        } else if pref_raw.tag() == CompactLength::LENGTH_TAG {
+            Some(pref_raw.value() + box_add_y)
+        } else {
+            return None;
+        };
+        (min_h, max_h, pref_h)
+    };
+    if let Some(h) = pref_h {
+        let target_h = h.maybe_min(max_h).maybe_max(min_h).max(new_insets_y);
+        return target_h.is_finite().then_some((target_h, true));
+    }
+    let measure_in = LayoutInput {
+        run_mode: RunMode::ComputeSize,
+        sizing_mode: SizingMode::ContentSize,
+        axis: RequestedAxis::Vertical,
+        known_dimensions: Size {
+            width: Some(old_width),
+            height: None,
+        },
+        known_dimensions_are_definite: Size {
+            width: true,
+            height: false,
+        },
+        parent_size: old_in.parent_size,
+        available_space: Size {
+            width: AvailableSpace::Definite(
+                (plan.content_width - new_margin.horizontal_axis_sum()).max(0.0),
+            ),
+            height: AvailableSpace::MaxContent,
+        },
+        vertical_margins_are_collapsible: Line::FALSE,
+    };
+    let m = view.compute_child_layout(child, measure_in, None);
+    if !m.size.height.is_finite() {
+        return None;
+    }
+    let target_h = m
+        .size
+        .height
+        .maybe_min(max_h)
+        .maybe_max(min_h)
+        .max(new_insets_y);
+    target_h.is_finite().then_some((target_h, false))
+}
+
+#[inline(never)]
+fn maybe_build_column_plan<C, M>(
+    view: &mut View<'_, C, M>,
+    node: NodeId,
+    inputs: LayoutInput,
+    out: &LayoutOutput,
+) where
+    M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+{
+    let n = &view.tree.nodes[key(node)];
+    if n.children.len() < COLUMN_PLAN_MIN || n.aligned != Aligned::Edges || view.tree.through(node)
+    {
+        view.tree.column_plans.remove(&node);
+        return;
+    }
+    let Some(known_width) = inputs.known_dimensions.width else {
+        view.tree.column_plans.remove(&node);
+        return;
+    };
+    let Some(gap_y) = column_container_eligible(&n.style) else {
+        view.tree.column_plans.remove(&node);
+        return;
+    };
+    let none = |_, _| 0.0;
+    let padding = n
+        .style
+        .padding
+        .resolve_or_zero(inputs.parent_size.width, none);
+    let border = n
+        .style
+        .border
+        .resolve_or_zero(inputs.parent_size.width, none);
+    let insets_x = padding.left + padding.right + border.left + border.right;
+    let insets_y = padding.top + padding.bottom + border.top + border.bottom;
+    let content_width = (known_width - insets_x).max(0.0);
+    let overflow_bottom_delta = out.size.height - out.scrollable_overflow_rect.bottom();
+    if !content_width.is_finite() || overflow_bottom_delta < 0.0 || overflow_bottom_delta > insets_y
+    {
+        view.tree.column_plans.remove(&node);
+        return;
+    }
+    let mut child_index = FxHashMap::with_capacity_and_hasher(n.children.len(), Default::default());
+    let mut sum_h = insets_y;
+    for (idx, &child) in n.children.iter().enumerate() {
+        if !column_child_eligible(view.tree, child) {
+            view.tree.column_plans.remove(&node);
+            return;
+        }
+        let cn = &view.tree.nodes[key(child)];
+        let Some((_, ref last_out)) = cn.last else {
+            view.tree.column_plans.remove(&node);
+            return;
+        };
+        if last_out.scrollable_overflow_rect.bottom() > last_out.size.height
+            || last_out.scrollable_overflow_rect.top() < 0.0
+            || last_out.scrollable_overflow_rect.left() < 0.0
+            || last_out.scrollable_overflow_rect.right() > last_out.size.width
+        {
+            view.tree.column_plans.remove(&node);
+            return;
+        }
+        sum_h += cn.unrounded.size.height + cn.unrounded.margin.vertical_axis_sum();
+        if idx > 0 {
+            sum_h += gap_y;
+        }
+        child_index.insert(child, idx);
+    }
+    if (out.size.height - sum_h).abs() > 0.01 {
+        view.tree.column_plans.remove(&node);
+        return;
+    }
+    let children_len = n.children.len();
+    let align_items = n.style.align_items;
+    view.tree.column_plans.insert(
+        node,
+        ColumnPlan {
+            children_len,
+            child_index,
+            dirty_children: Vec::new(),
+            known_width,
+            content_width,
+            parent_width: inputs.parent_size.width,
+            align_items,
+            definite_height: inputs.known_dimensions_are_definite.height,
+            insets_y,
+            overflow_bottom_delta,
+            gap_y,
+            last_output: out.clone(),
+        },
+    );
+}
+
+#[inline(never)]
+fn try_incremental_column<C, M>(
+    view: &mut View<'_, C, M>,
+    node: NodeId,
+    inputs: LayoutInput,
+) -> Option<LayoutOutput>
+where
+    M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
+{
+    let mut plan = view.tree.column_plans.remove(&node)?;
+    let n = &view.tree.nodes[key(node)];
+    let eligible = n.children.len() == plan.children_len
+        && n.aligned == Aligned::Edges
+        && !view.tree.through(node)
+        && n.style.align_items == plan.align_items
+        && column_container_eligible(&n.style) == Some(plan.gap_y)
+        && inputs.known_dimensions.width == Some(plan.known_width)
+        && (inputs.run_mode == RunMode::ComputeSize
+            || inputs.known_dimensions_are_definite.height == plan.definite_height)
+        && inputs.parent_size.width == plan.parent_width
+        && plan.dirty_children.len() <= COLUMN_PLAN_MAX_DIRTY
+        && !plan.dirty_children.is_empty();
+    if !eligible {
+        return None;
+    }
+    if inputs.run_mode == RunMode::ComputeSize && inputs.axis != RequestedAxis::Vertical {
+        view.tree.column_plans.insert(node, plan);
+        return None;
+    }
+    let mut dirty_entries: Vec<(usize, NodeId)> = Vec::with_capacity(plan.dirty_children.len());
+    for &child in &plan.dirty_children {
+        let &idx = plan.child_index.get(&child)?;
+        if view.tree.nodes[key(node)].children.get(idx) != Some(&child)
+            || !column_child_eligible(view.tree, child)
+        {
+            return None;
+        }
+        dirty_entries.push((idx, child));
+    }
+    dirty_entries.sort_unstable_by_key(|&(idx, _)| idx);
+
+    let none = |_, _| 0.0;
+    if inputs.run_mode == RunMode::ComputeSize {
+        if inputs.known_dimensions.height.is_some() {
+            return None;
+        }
+        let mut total_delta = 0.0f32;
+        for &(_, child) in &dirty_entries {
+            let (old_layout, old_in, new_margin, new_insets_y) = {
+                let cn = &view.tree.nodes[key(child)];
+                let old_layout = cn.unrounded;
+                let (old_in, _) = cn.last.clone()?;
+                let new_padding = cn
+                    .style
+                    .padding
+                    .resolve_or_zero(Some(plan.content_width), none);
+                let new_border = cn
+                    .style
+                    .border
+                    .resolve_or_zero(Some(plan.content_width), none);
+                let new_margin = cn
+                    .style
+                    .margin
+                    .resolve_or_zero(Some(plan.content_width), none);
+                if new_padding != old_layout.padding
+                    || new_border != old_layout.border
+                    || new_margin != old_layout.margin
+                {
+                    return None;
+                }
+                let insets_x = new_padding.horizontal_axis_sum() + new_border.horizontal_axis_sum();
+                let insets_y = new_padding.vertical_axis_sum() + new_border.vertical_axis_sum();
+                if !child_target_width_matches(
+                    &cn.style,
+                    plan.align_items,
+                    plan.content_width,
+                    new_margin,
+                    insets_x,
+                    old_layout.size.width,
+                ) {
+                    return None;
+                }
+                (old_layout, old_in, new_margin, insets_y)
+            };
+            let (target_h, _) = resolve_column_child_height(
+                view,
+                child,
+                &plan,
+                &old_in,
+                new_margin,
+                new_insets_y,
+                old_layout.size.width,
+            )?;
+            total_delta += target_h - old_layout.size.height;
+        }
+        let new_h = (plan.last_output.size.height + total_delta).max(plan.insets_y);
+        view.tree.column_plans.insert(node, plan);
+        return Some(LayoutOutput::from_outer_size(Size {
+            width: inputs.known_dimensions.width.unwrap_or(0.0),
+            height: new_h,
+        }));
+    }
+
+    // Pass 1: resolve target height for each dirty child and total container delta.
+    let mut pending = Vec::with_capacity(dirty_entries.len());
+    let mut total_delta = 0.0f32;
+    for &(idx, child) in &dirty_entries {
+        let (old_layout, old_in, new_margin, new_insets_y) = {
+            let cn = &view.tree.nodes[key(child)];
+            let old_layout = cn.unrounded;
+            let (old_in, _) = cn.last.clone()?;
+            let new_padding = cn
+                .style
+                .padding
+                .resolve_or_zero(Some(plan.content_width), none);
+            let new_border = cn
+                .style
+                .border
+                .resolve_or_zero(Some(plan.content_width), none);
+            let new_margin = cn
+                .style
+                .margin
+                .resolve_or_zero(Some(plan.content_width), none);
+            if new_padding != old_layout.padding
+                || new_border != old_layout.border
+                || new_margin != old_layout.margin
+            {
+                return None;
+            }
+            let insets_x = new_padding.horizontal_axis_sum() + new_border.horizontal_axis_sum();
+            let insets_y = new_padding.vertical_axis_sum() + new_border.vertical_axis_sum();
+            if !child_target_width_matches(
+                &cn.style,
+                plan.align_items,
+                plan.content_width,
+                new_margin,
+                insets_x,
+                old_layout.size.width,
+            ) {
+                return None;
+            }
+            (old_layout, old_in, new_margin, insets_y)
+        };
+        let (target_h, definite_h) = resolve_column_child_height(
+            view,
+            child,
+            &plan,
+            &old_in,
+            new_margin,
+            new_insets_y,
+            old_layout.size.width,
+        )?;
+        total_delta += target_h - old_layout.size.height;
+        pending.push((
+            idx, child, old_layout, old_in, new_margin, target_h, definite_h,
+        ));
+    }
+
+    let new_h = (plan.last_output.size.height + total_delta).max(plan.insets_y);
+    if inputs.known_dimensions.height.is_some_and(|kh| kh != new_h) {
+        return None;
+    }
+    let new_container_inner_h = (new_h - plan.insets_y).max(0.0);
+
+    // Pass 2: run final PerformLayout for each dirty child against updated container height.
+    let mut updates: Vec<(usize, NodeId, LayoutOutput, Layout)> = Vec::with_capacity(pending.len());
+    let mut running_delta = 0.0f32;
+    for (idx, child, old_layout, old_in, new_margin, target_h, definite_h) in pending {
+        let final_in = LayoutInput {
+            known_dimensions: Size {
+                width: Some(old_layout.size.width),
+                height: Some(target_h),
+            },
+            known_dimensions_are_definite: Size {
+                width: old_in.known_dimensions_are_definite.width,
+                height: plan.definite_height || definite_h,
+            },
+            parent_size: Size {
+                width: old_in.parent_size.width,
+                height: old_in.parent_size.height.map(|_| new_container_inner_h),
+            },
+            available_space: Size {
+                width: old_in.available_space.width,
+                height: AvailableSpace::Definite(
+                    (new_container_inner_h - new_margin.vertical_axis_sum()).max(0.0),
+                ),
+            },
+            ..old_in
+        };
+        let new_out = view.compute_child_layout(child, final_in, None);
+        if new_out.size.width != old_layout.size.width
+            || new_out.size.height != target_h
+            || new_out.scrollable_overflow_rect.bottom() > new_out.size.height
+            || new_out.scrollable_overflow_rect.top() < 0.0
+            || new_out.scrollable_overflow_rect.left() < 0.0
+            || new_out.scrollable_overflow_rect.right() > new_out.size.width
+            || !new_out.size.height.is_finite()
+        {
+            return None;
+        }
+        let new_layout = Layout {
+            location: Point {
+                x: old_layout.location.x,
+                y: old_layout.location.y + running_delta,
+            },
+            size: new_out.size,
+            scrollbar_size: old_layout.scrollbar_size,
+            border: old_layout.border,
+            padding: old_layout.padding,
+            margin: old_layout.margin,
+            scrollable_overflow_rect: new_out.scrollable_overflow_rect,
+            order: old_layout.order,
+        };
+        running_delta += new_out.size.height - old_layout.size.height;
+        updates.push((idx, child, new_out, new_layout));
+    }
+
+    // Pass 3: apply dirty child layouts and shift trailing siblings in one pass.
+    let children = std::mem::take(&mut view.tree.nodes[key(node)].children);
+    let mut seg_delta = 0.0f32;
+    for (u_i, &(idx, child, ref new_out, new_layout)) in updates.iter().enumerate() {
+        let old_h = view.tree.nodes[key(child)].unrounded.size.height;
+        view.tree.set_unrounded(child, new_layout);
+        seg_delta += new_out.size.height - old_h;
+        let next_idx = updates.get(u_i + 1).map_or(children.len(), |u| u.0);
+        if seg_delta != 0.0 {
+            for &sib in &children[idx + 1..next_idx] {
+                let y = view.tree.nodes[key(sib)].unrounded.location.y;
+                view.tree.shift_child_y(sib, y + seg_delta);
+            }
+        }
+    }
+    view.tree.nodes[key(node)].children = children;
+    view.tree.mark_stale(node);
+
+    let new_h = (plan.last_output.size.height + seg_delta).max(plan.insets_y);
+    let mut new_out = plan.last_output.clone();
+    new_out.size.height = new_h;
+    let o = new_out.scrollable_overflow_rect;
+    new_out.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
+        Rect {
+            left: o.left(),
+            right: o.right(),
+            top: o.top(),
+            bottom: (new_h - plan.overflow_bottom_delta).max(0.0),
+        },
+        o.is_reversed(),
+    );
+    plan.dirty_children.clear();
+    plan.last_output = new_out.clone();
+    view.tree.column_plans.insert(node, plan);
+    Some(new_out)
 }
 
 /// [`flexbox`] of a container with an item that has an `aspectRatio`. Taffy

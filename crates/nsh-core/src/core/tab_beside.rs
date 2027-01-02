@@ -466,7 +466,7 @@ impl<M: TextEngine> Core<M> {
         }
         let fields = !fields.is_empty();
         let others = self.tab_beside.others;
-        (fields || others || !self.placeholders.is_empty()).then_some((fields, others))
+        (fields || others || self.has_placeholders()).then_some((fields, others))
     }
 
     #[inline(never)]

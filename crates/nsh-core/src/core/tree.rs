@@ -339,6 +339,7 @@ impl<M: TextEngine> Core<M> {
         new.parent = parent;
         let marked = new.positional.has(Positional::PLACEMENT);
         self.note_arrival(parent, marked);
+        self.placeholder_replaced_in_place(parent, old_key, new_key);
         self.drag_inserted(parent, new_key, NO_KEY);
         let group_readers = self.group_readers_linked(new_key, true);
         self.layout
@@ -576,7 +577,7 @@ impl<M: TextEngine> Core<M> {
                 old_parent != parent,
             );
         }
-        if (self.tab_beside).misses_moves(!self.placeholders.is_empty()) {
+        if (self.tab_beside).misses_moves(self.has_placeholders()) {
             self.tab_beside_put(child, parent, old_parent != NO_KEY);
         }
 
@@ -618,7 +619,7 @@ impl<M: TextEngine> Core<M> {
             let marked = node.positional.has(Positional::PLACEMENT);
             self.note_arrival(parent, marked);
         }
-        self.drag_inserted(parent, child, from);
+        self.drag_inserted(parent, child, old_parent);
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
             // Its logical parent changed: find its keyboard override again.
@@ -693,6 +694,9 @@ impl<M: TextEngine> Core<M> {
         self.raise_heights(child);
         self.key_content_changed(parent);
         self.sync_rank(child, Some(pos));
+        if !self.placeholder_groups.is_empty() || self.nodes[child as usize].placeholder {
+            self.placeholder_child_inserted(parent, child);
+        }
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
         if self.nodes[child as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
@@ -968,6 +972,9 @@ impl<M: TextEngine> Core<M> {
         }
         let was_inline = self.nodes[key as usize].inline;
         self.group_readers_linked(key, false);
+        if !self.placeholder_groups.is_empty() {
+            self.placeholder_child_removed(parent, key);
+        }
         if !self.window_schemes.is_empty() {
             self.taking_out(key);
         }
@@ -1362,6 +1369,7 @@ impl<M: TextEngine> Core<M> {
         if node.kind == Kind::Text {
             self.attachment_blocks.retain(|&k| k != key);
         }
+        self.placeholder_released(key, id);
         if let Some(root) = node.root.as_ref() {
             self.resized_roots.retain(|&k| k != key);
             if let Some(slot) = root.root_slot {
