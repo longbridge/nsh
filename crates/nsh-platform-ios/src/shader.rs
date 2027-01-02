@@ -1233,7 +1233,7 @@ fn picture_size(w: CGFloat, h: CGFloat, scale: CGFloat) -> Option<(usize, usize,
 /// Draws the layers of `layer`'s tree that are due to draw: `renderInContext:`
 /// takes their contents as they are.
 fn display_tree(layer: &CALayer, scaled_text: bool) {
-    if !(scaled_text && crate::text_view::is_text_layer(layer)) {
+    if !(scaled_text && crate::text_view::paints_scaled_text_directly(layer)) {
         layer.displayIfNeeded();
     }
     // SAFETY: a getter; the sublayers are retained while they are drawn.
@@ -1934,18 +1934,21 @@ mod tests {
     #[test]
     fn decorated_text_view_in_scaled_picture_preserves_z_order_and_backing_store() {
         use nsh_core::{
-            AttributedText, Bounds, Color, Point, ResolvedTextStyle, Size, TextEngine, TextSpan,
+            AttributedText, Bounds, Color, Point, ResolvedTextStyle, Size, TextEngine, TextShadow,
+            TextSpan,
         };
         use objc2::{MainThreadMarker, MainThreadOnly};
-        use objc2_core_graphics::CGColor;
+        use objc2_core_graphics::{CGColor, CGMutablePath};
+        use objc2_quartz_core::{CACornerMask, kCAFillRuleEvenOdd};
 
         // SAFETY: detached views created and rendered on this thread alone.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let ct = crate::text::CoreTextEngine::default();
         let shader_view = view(ShaderRole::Effect);
-        // A decorated TextView (backgroundColor + sublayer + overflow) renders
-        // in Core Animation's z-order when scaled down past MAX_SIDE: red
-        // background, blue text, then the green inline sublayer on top.
+        // A decorated TextView (backgroundColor, partial `maskedCorners`,
+        // sublayer and overflow) renders in Core Animation's order when scaled
+        // down past MAX_SIDE: red background, blue text, then green inline
+        // sublayer on top, with only the masked top-right corner rounded.
         let rect = CGRect::new(CGPoint::ZERO, CGSize::new(300.0, 5000.0));
         let host = UIView::initWithFrame(UIView::alloc(mtm), rect);
         let children = UIView::initWithFrame(UIView::alloc(mtm), rect);
@@ -1976,6 +1979,9 @@ mod tests {
         ));
         tv.layer()
             .setBackgroundColor(Some(&CGColor::new_srgb(1.0, 0.0, 0.0, 1.0)));
+        tv.layer().setCornerRadius(24.0);
+        tv.layer()
+            .setMaskedCorners(CACornerMask::LayerMaxXMinYCorner);
         tv.set_layout(
             Arc::new(text),
             layout,
@@ -2018,49 +2024,245 @@ mod tests {
             "TextLayer painted blue CoreText glyphs directly at the scaled density"
         );
         assert_eq!(bg_px, &[255, 0, 0, 255], "backgroundColor sits behind text");
+        let scale_5000 = ph as f64 / 5000.0;
+        let rx_corner = (277.0 * scale_5000) as usize;
+        let top_corner_y = (4802.0 * scale_5000) as usize;
+        let bot_corner_y = (4857.0 * scale_5000) as usize;
+        assert_eq!(
+            &px[top_corner_y * st + rx_corner * 4..top_corner_y * st + rx_corner * 4 + 4],
+            &[0, 0, 0, 0],
+            "masked top-right corner is rounded"
+        );
+        assert_eq!(
+            &px[bot_corner_y * st + rx_corner * 4..bot_corner_y * st + rx_corner * 4 + 4],
+            &[255, 0, 0, 255],
+            "unmasked bottom-right corner stays square"
+        );
 
-        // Also verify `whitespace-nowrap` text wider than its box (`OverflowDrawer` sublayer).
-        if MainThreadMarker::new().is_some() {
-            let mut nowrap_attr = AttributedText {
-                spans: vec![TextSpan {
-                    start: 0,
-                    end: utf16_len,
-                    style: ResolvedTextStyle {
-                        font_size: Points(40.0),
-                        line_height: Points(50.0),
-                        color: Color(0x0000_ffff),
-                        ..Default::default()
-                    },
-                }],
-                text: s.into(),
-                ..Default::default()
-            };
-            nowrap_attr.no_wrap = true;
-            let nw_prep = ct.prepare(&nowrap_attr);
-            let nw_full = Size::new(Points(280.0), Points(60.0));
-            let nw_layout = ct.layout(&nw_prep, nw_full);
-            let nw_tv = crate::text_view::TextView::new(mtm);
-            nw_tv.setContentScaleFactor(3.0);
-            nw_tv.setFrame(CGRect::new(
-                CGPoint::new(0.0, 4900.0),
-                CGSize::new(40.0, 60.0),
-            ));
-            nw_tv.set_layout(
-                Arc::new(nowrap_attr),
-                nw_layout,
-                Bounds::new(Point::new(Points(0.0), Points(0.0)), nw_full),
+        // `whitespace-nowrap` text wider than its box (`OverflowDrawer` sublayer),
+        // verified unconditionally on the test worker thread.
+        let mut nowrap_attr = AttributedText {
+            spans: vec![TextSpan {
+                start: 0,
+                end: utf16_len,
+                style: ResolvedTextStyle {
+                    font_size: Points(40.0),
+                    line_height: Points(50.0),
+                    color: Color(0x0000_ffff),
+                    ..Default::default()
+                },
+            }],
+            text: s.into(),
+            no_wrap: true,
+            ..Default::default()
+        };
+        let nw_prep = ct.prepare(&nowrap_attr);
+        let nw_full = Size::new(Points(280.0), Points(60.0));
+        let nw_layout = ct.layout(&nw_prep, nw_full);
+        let nw_tv = crate::text_view::TextView::new(mtm);
+        nw_tv.setContentScaleFactor(3.0);
+        nw_tv.setFrame(CGRect::new(
+            CGPoint::new(0.0, 4900.0),
+            CGSize::new(40.0, 60.0),
+        ));
+        nw_tv.set_layout(
+            Arc::new(nowrap_attr.clone()),
+            nw_layout,
+            Bounds::new(Point::new(Points(0.0), Points(0.0)), nw_full),
+        );
+        children_opt.as_ref().unwrap().addSubview(&nw_tv);
+
+        // Even-odd `CAShapeLayer` mask punches an inner hole; an empty
+        // non-shape mask falls back to `CALayer` and hides the layer; a short
+        // unclipped `TextView` stops its own text at `bounds`.
+        nowrap_attr.no_wrap = false;
+        let eo_prep = ct.prepare(&nowrap_attr);
+        let eo_layout = ct.layout(&eo_prep, tsize);
+        let eo_tv = crate::text_view::TextView::new(mtm);
+        eo_tv.setContentScaleFactor(3.0);
+        eo_tv.setFrame(CGRect::new(
+            CGPoint::new(0.0, 4500.0),
+            CGSize::new(280.0, 60.0),
+        ));
+        eo_tv
+            .layer()
+            .setBackgroundColor(Some(&CGColor::new_srgb(1.0, 0.0, 0.0, 1.0)));
+        let eo_path = CGMutablePath::new();
+        // SAFETY: valid mutable path and null transform; two concentric
+        // same-winding rects form a hole only under `kCAFillRuleEvenOdd`.
+        unsafe {
+            CGMutablePath::add_rect(
+                Some(&eo_path),
+                std::ptr::null(),
+                CGRect::new(CGPoint::ZERO, CGSize::new(280.0, 60.0)),
             );
-            nw_tv.layoutSubviews();
-            children_opt.as_ref().unwrap().addSubview(&nw_tv);
-            let (px2, pw2, ph2, stride2) =
-                children_picture(&mut slot, &children_opt, &host, &shader_view, 3.0).unwrap();
-            let y_nw = ((4930.0 / 5000.0) * ph2 as f64) as usize;
-            let row_nw = &px2[y_nw * stride2 as usize..y_nw * stride2 as usize + pw2 as usize * 4];
-            let overflow_blue = (60..130).any(|x| row_nw[x * 4 + 2] > 180 && row_nw[x * 4] < 80);
-            assert!(
-                overflow_blue,
-                "OverflowDrawer TextLayer paints nowrap text past the narrow view bounds"
+            CGMutablePath::add_rect(
+                Some(&eo_path),
+                std::ptr::null(),
+                CGRect::new(CGPoint::new(80.0, 0.0), CGSize::new(80.0, 60.0)),
             );
         }
+        let eo_mask = CAShapeLayer::new();
+        eo_mask.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(280.0, 60.0)));
+        eo_mask.setPath(Some(&eo_path));
+        // SAFETY: an immutable Core Animation constant.
+        eo_mask.setFillRule(unsafe { kCAFillRuleEvenOdd });
+        // SAFETY: owned by `eo_tv`'s layer for this test.
+        unsafe { eo_tv.layer().setMask(Some(&eo_mask)) };
+        eo_tv.set_layout(
+            Arc::new(nowrap_attr.clone()),
+            eo_layout,
+            Bounds::new(Point::new(Points(0.0), Points(0.0)), tsize),
+        );
+        assert!(crate::text_view::paints_scaled_text_directly(
+            &eo_tv.layer()
+        ));
+        children_opt.as_ref().unwrap().addSubview(&eo_tv);
+
+        let hidden_tv = crate::text_view::TextView::new(mtm);
+        hidden_tv.setContentScaleFactor(3.0);
+        hidden_tv.setFrame(CGRect::new(
+            CGPoint::new(0.0, 4600.0),
+            CGSize::new(280.0, 60.0),
+        ));
+        hidden_tv
+            .layer()
+            .setBackgroundColor(Some(&CGColor::new_srgb(1.0, 0.0, 0.0, 1.0)));
+        let empty_mask = CALayer::new();
+        // SAFETY: an empty mask layer hides `hidden_tv` in Core Animation.
+        unsafe { hidden_tv.layer().setMask(Some(&empty_mask)) };
+        assert!(!crate::text_view::paints_scaled_text_directly(
+            &hidden_tv.layer()
+        ));
+        children_opt.as_ref().unwrap().addSubview(&hidden_tv);
+
+        let two_lines = "████████\n████████";
+        let two_utf16 = two_lines.encode_utf16().count() as u32;
+        let tall_attr = AttributedText {
+            spans: vec![TextSpan {
+                start: 0,
+                end: two_utf16,
+                style: ResolvedTextStyle {
+                    font_size: Points(40.0),
+                    line_height: Points(50.0),
+                    color: Color(0x0000_ffff),
+                    ..Default::default()
+                },
+            }],
+            text: two_lines.into(),
+            ..Default::default()
+        };
+        let tall_prep = ct.prepare(&tall_attr);
+        let tall_full = Size::new(Points(280.0), Points(110.0));
+        let tall_layout = ct.layout(&tall_prep, tall_full);
+        let short_tv = crate::text_view::TextView::new(mtm);
+        short_tv.setContentScaleFactor(3.0);
+        short_tv.setFrame(CGRect::new(
+            CGPoint::new(0.0, 4300.0),
+            CGSize::new(280.0, 24.0),
+        ));
+        assert!(!short_tv.layer().masksToBounds());
+        short_tv.set_layout(
+            Arc::new(tall_attr),
+            tall_layout,
+            Bounds::new(Point::new(Points(0.0), Points(0.0)), tall_full),
+        );
+        children_opt.as_ref().unwrap().addSubview(&short_tv);
+
+        let (px2, pw2, ph2, stride2) =
+            children_picture(&mut slot, &children_opt, &host, &shader_view, 3.0).unwrap();
+        let st2 = stride2 as usize;
+        let y_nw = ((4930.0 / 5000.0) * ph2 as f64) as usize;
+        let row_nw = &px2[y_nw * st2..y_nw * st2 + pw2 as usize * 4];
+        let overflow_blue = (60..130).any(|x| row_nw[x * 4 + 2] > 180 && row_nw[x * 4] < 80);
+        assert!(
+            overflow_blue,
+            "OverflowDrawer TextLayer paints nowrap text past the narrow view bounds"
+        );
+        let y_eo = ((4530.0 / 5000.0) * ph2 as f64) as usize;
+        let hole_x = (120.0 * (ph2 as f64 / 5000.0)) as usize;
+        let solid_x = (30.0 * (ph2 as f64 / 5000.0)) as usize;
+        assert_eq!(
+            &px2[y_eo * st2 + hole_x * 4..y_eo * st2 + hole_x * 4 + 4],
+            &[0, 0, 0, 0],
+            "even-odd CAShapeLayer hole stays clipped out"
+        );
+        assert!(
+            px2[y_eo * st2 + solid_x * 4 + 3] > 200,
+            "outside even-odd hole paints normally"
+        );
+        let y_hidden = ((4630.0 / 5000.0) * ph2 as f64) as usize;
+        assert_eq!(
+            &px2[y_hidden * st2 + solid_x * 4..y_hidden * st2 + solid_x * 4 + 4],
+            &[0, 0, 0, 0],
+            "empty non-shape mask falls back to CALayer and hides the layer"
+        );
+        let y_spilled = ((4370.0 / 5000.0) * ph2 as f64) as usize;
+        let row_spilled = &px2[y_spilled * st2..y_spilled * st2 + pw2 as usize * 4];
+        assert!(
+            row_spilled.iter().all(|&b| b == 0),
+            "second line outside short TextView bounds is clipped as CABackingStore clips it"
+        );
+
+        // `textShadow` offsets and blurs scale with `picture_scale` in the raw
+        // `CGBitmapContext` instead of being interpreted as unscaled pixels.
+        let tall_rect = CGRect::new(CGPoint::ZERO, CGSize::new(300.0, 14000.0));
+        let tall_host = UIView::initWithFrame(UIView::alloc(mtm), tall_rect);
+        let tall_children = UIView::initWithFrame(UIView::alloc(mtm), tall_rect);
+        let sh_str = "██████";
+        let sh_attr = AttributedText {
+            spans: vec![TextSpan {
+                start: 0,
+                end: sh_str.encode_utf16().count() as u32,
+                style: ResolvedTextStyle {
+                    font_size: Points(30.0),
+                    line_height: Points(36.0),
+                    color: Color(0x0000_ffff),
+                    ..Default::default()
+                },
+            }],
+            text: sh_str.into(),
+            shadow: Some(TextShadow {
+                color: Color(0x00ff_00ff),
+                offset_x: Points(0.0),
+                offset_y: Points(40.0),
+                radius: Points(0.0),
+            }),
+            ..Default::default()
+        };
+        let sh_prep = ct.prepare(&sh_attr);
+        let sh_layout = ct.layout(&sh_prep, Size::new(Points(240.0), Points(36.0)));
+        let sh_tv = crate::text_view::TextView::new(mtm);
+        sh_tv.setContentScaleFactor(3.0);
+        sh_tv.setFrame(CGRect::new(
+            CGPoint::new(0.0, 13500.0),
+            CGSize::new(240.0, 200.0),
+        ));
+        sh_tv.set_layout(
+            Arc::new(sh_attr),
+            sh_layout,
+            Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(240.0), Points(36.0)),
+            ),
+        );
+        tall_children.addSubview(&sh_tv);
+        tall_host.addSubview(&tall_children);
+        let tall_opt = Some(tall_children);
+        let (px3, pw3, ph3, stride3) =
+            children_picture(&mut slot, &tall_opt, &tall_host, &shader_view, 3.0).unwrap();
+        let st3 = stride3 as usize;
+        let y_scaled_shadow = ((13558.0 / 14000.0) * ph3 as f64) as usize;
+        let y_unscaled_bug = ((13655.0 / 14000.0) * ph3 as f64) as usize;
+        let row_shadow = &px3[y_scaled_shadow * st3..y_scaled_shadow * st3 + pw3 as usize * 4];
+        let row_bug = &px3[y_unscaled_bug * st3..y_unscaled_bug * st3 + pw3 as usize * 4];
+        assert!(
+            (0..pw3 as usize).any(|x| row_shadow[x * 4 + 1] > 150 && row_shadow[x * 4 + 2] < 80),
+            "green textShadow lands at +40 pt scaled by picture_scale"
+        );
+        assert!(
+            row_bug.iter().all(|&b| b == 0),
+            "textShadow does not overshoot to +40 unscaled device pixels"
+        );
     }
 }

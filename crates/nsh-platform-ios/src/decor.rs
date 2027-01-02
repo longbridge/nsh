@@ -1374,7 +1374,7 @@ pub(crate) fn corner_mask(radii: &CornerRadii) -> CACornerMask {
 
 /// Corner radii of `layer` as Core Animation draws them (uniform radius,
 /// masked corners, and continuous vs circular curve).
-fn layer_radii(layer: &CALayer) -> CornerRadii {
+pub(crate) fn layer_radii(layer: &CALayer) -> CornerRadii {
     let r = px(layer.cornerRadius() as f32);
     let masked = layer.maskedCorners();
     let at = |corner: CACornerMask| if masked.contains(corner) { r } else { px(0.0) };

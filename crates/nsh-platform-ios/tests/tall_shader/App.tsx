@@ -66,7 +66,7 @@ const Controls = () => (
 );
 
 mount(() => (
-  <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+  <View testID="root" style={{ flex: 1, backgroundColor: "#ffffff" }}>
     {mode() === "content" && (
       <ShaderEffect
         source={MIRROR_FLIP_CONTENT}
@@ -77,9 +77,6 @@ mount(() => (
         style={{ position: "absolute", left: 0, top: 0, width: WIDTH, height: HEIGHT }}
       >
         <View style={{ width: WIDTH, height: HEIGHT, backgroundColor: "#ff0000" }}>
-          <Text style={{ position: "absolute", left: 8, top: 40, color: "#111827" }}>
-            Tall shader vector text row
-          </Text>
           <View
             style={{
               position: "absolute",
@@ -90,6 +87,19 @@ mount(() => (
               backgroundColor: "#0000ff",
             }}
           />
+          <Text
+            style={{
+              position: "absolute",
+              left: WIDTH / 2,
+              top: HEIGHT - 450,
+              width: WIDTH / 2,
+              fontSize: 64,
+              lineHeight: 72,
+              color: "#00ff00",
+            }}
+          >
+            {"████\n████"}
+          </Text>
         </View>
       </ShaderEffect>
     )}

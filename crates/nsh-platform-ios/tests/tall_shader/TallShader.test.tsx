@@ -69,14 +69,19 @@ async function colorAt(
   const base = targetX * pixel;
   const [r, g, b] = [prev[base], prev[base + depth], prev[base + 2 * depth]];
   if (b > 180 && r < 100 && g < 100) return "blue";
+  // Display P3 simulator screenshots map sRGB `#00ff00` to `rgb(117, 252, 76)`.
+  if (g > 180 && r < 140 && b < 100) return "green";
   if (r > 180 && g < 100 && b < 100) return "red";
   return `rgb(${r},${g},${b})`;
 }
 
 async function settledTopLeftColor(app: App): Promise<string> {
+  const root = app.layout("id:root")!;
   let last = "other";
   for (let i = 0; i < 16; i++) {
-    last = await colorAt(await app.screenshot(), 0.15, 0.22, () => app.wait(0));
+    last = await colorAt(await app.screenshot(), 80 / root.width, 60 / root.height, () =>
+      app.wait(0),
+    );
     if (last === "blue") return last;
     await app.wait(250);
   }
@@ -89,6 +94,13 @@ test("sample_content covers the whole box when a shader effect exceeds MAX_SIDE"
   await app.waitFor("text:size:300x5000");
   await app.waitFor("text:shader-ready", { timeout: 20_000 });
   expect(await settledTopLeftColor(app)).toBe("blue");
+  const root = app.layout("id:root")!;
+  const png = await app.screenshot();
+  const strip: string[] = [];
+  for (const ptY of [240, 300, 360]) {
+    strip.push(await colorAt(png, 80 / root.width, ptY / root.height, () => app.wait(0)));
+  }
+  expect(strip).toContain("green");
 });
 
 test("sample_backdrop covers the whole box when a backdrop reader exceeds MAX_SIDE", async () => {
