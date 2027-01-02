@@ -52,7 +52,11 @@ export function createResource(invoke, reactive, live, wake) {
       reactive.cleanup(() => { invoke(803, [handle.id]); controller?.abort(); });
       const begin = reactive.untracked(() => {
         const refreshing = refetching; refetching = false;
-        if (sourced && (key === undefined || key === null || key === false)) { state.set(invoke(802, [handle.id])); letGo(); return undefined; }
+        if (sourced && (key === undefined || key === null || key === false)) {
+          reactive.batch(() => { error.set(undefined); state.set(invoke(802, [handle.id])); });
+          letGo();
+          return undefined;
+        }
         const [run, status] = invoke(801, [handle.id]);
         controller = new AbortController();
         state.set(status);

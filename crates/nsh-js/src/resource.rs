@@ -662,7 +662,10 @@ fn begin(
     if unset {
         let state = d.runs.skip();
         free_opt(cx, source);
-        write(cx, obj, |d| d.state, state_name(cx, state));
+        reactive::batch_with(cx, || {
+            write(cx, obj, |d| d.error, UNDEFINED);
+            write(cx, obj, |d| d.state, state_name(cx, state));
+        });
         // Nothing loads: no longer a first load to wait for.
         release(cx, obj);
         return Ok(None);
@@ -923,6 +926,40 @@ unsafe extern "C" fn mutate(
 #[cfg(test)]
 mod tests {
     use crate::Host;
+
+    #[test]
+    fn an_unset_source_clears_the_last_error() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { resource, signal } from "nsh";
+            const id = signal(2);
+            const user = resource(id, (id) => {
+                if (id === 2) throw new Error("no user 2");
+                return `user ${id}`;
+            });
+            const seen = [];
+            const see = (next) => {
+                id.set(next);
+                seen.push(`${user.state()} ${user()} ${user.error()?.message}`);
+            };
+            see(2);
+            see(null);
+            // With a value, which an unset source keeps.
+            see(1);
+            see(2);
+            see(false);
+            if (seen.join("|") !== [
+                "errored undefined no user 2",
+                "unresolved undefined undefined",
+                "ready user 1 undefined",
+                "errored user 1 no user 2",
+                "ready user 1 undefined",
+            ].join("|")) throw new Error(JSON.stringify(seen));
+            "#,
+        )
+        .unwrap();
+    }
 
     #[test]
     fn throwing_getters_propagate_without_leaking_uninitialized_or_dangling_exceptions() {

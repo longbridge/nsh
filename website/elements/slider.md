@@ -269,6 +269,9 @@ keys:
 | Page Up, Page Down | A tenth of the range up or down (along the scale), by at least one step. |
 | Home, End | As far down or up as the thumb goes (a range's start up to its end). |
 
+On Windows and Linux a press anywhere on the track focuses the thumb it moves, as the systems' own sliders do. Inside a
+`focusable={false}` view (an editor's toolbar) the press leaves the focus where it is.
+
 The horizontal slider follows its track's layout direction, including a `direction` set by an ancestor.
 In a right-to-left track its `min` is at the right end: Left is a step up, Right a step down, and a drag to the left
 raises the value. A vertical slider keeps Right and Up as a step up.
