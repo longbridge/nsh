@@ -13,7 +13,7 @@ import {
   templateText,
 } from "native:nsh";
 import { Cell, Failure, Owner, batch, boundaryKey, currentOwner, dispose, guarded, memo, onCleanup, provide, recover, root, runWithOwner, sharesReads, track, untracked, write } from "nsh-reactive";
-import { ViewNode, dropPlaceholder, giveRef, growing, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
+import { ViewNode, dropPlaceholder, enterEventOf, giveRef, growing, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
 import type { JSX } from "nsh:types";
 
 export * from "nsh:dom";
@@ -26,8 +26,11 @@ export function font(url: string, family: string): string {
   return family;
 }
 
-// The host stopped the code that ran.
-setRecover(recover);
+// The host stopped the code that ran: no run is left, nor a view's event.
+setRecover((): void => {
+  recover();
+  enterEventOf(0);
+});
 
 /** Display frames: the `requestAnimationFrame` callbacks (`nsh:globals`),
  * with the time the frame began (`ago` ms before now). */
@@ -476,6 +479,17 @@ export function ref<T>(target: any, node: T, name?: string): boolean {
     );
   }
   return false;
+}
+
+/** `ref={object[key]}` whose field refused the node with `error`: thrown on,
+ * unless the field's type (that of what `field` reads) has only functions.
+ * That is a component's `ref={props.ref}` which no one passed: nothing to do.
+ * (Asked after the assignment: the answer takes longer than that does.) */
+export function refField<T>(error: any, field: () => T): void {
+  const held = { field: 0 };
+  // (Known when this is compiled for `T`.)
+  const calls = { [K in keyof held as NonNullable<T> extends never ? never : NonNullable<T> extends Function ? K : never]: true };
+  if (!("field" in calls)) throw error;
 }
 
 /** What JSX has of static parts: an element with its constant props, and the

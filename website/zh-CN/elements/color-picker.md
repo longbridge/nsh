@@ -268,7 +268,7 @@ Rust 中 `ColorPickerEvent::Change(Hsla, SharedString)` 和 `ColorPickerEvent::C
 
 ## 键盘
 
-在 macOS 和 Web 上，每个拇指都是键盘焦点的一站（Tab）：
+在 macOS 和 Web 上，每个拇指都是键盘焦点的一站（Tab）。在 Windows 和 Linux 上，按下滑块或区域的任意位置也会让它的拇指获得焦点，位于 `focusable={false}` 视图中时除外：
 
 | 按键 | 滑块上 | 区域上 |
 |---|---|---|

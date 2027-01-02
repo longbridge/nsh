@@ -800,7 +800,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Overlay `key`, a view `position: fixed` made one, is a view again:
     /// out of its root view, laid out in its parent.
-    fn unfix_view(&mut self, key: Key) {
+    pub(super) fn unfix_view(&mut self, key: Key) {
         self.set_native_overlay_anchor(key, None);
         let (id, created) = (
             self.nodes[key as usize].id,

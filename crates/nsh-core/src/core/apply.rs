@@ -212,7 +212,7 @@ impl<M: TextEngine> Core<M> {
                     self.components.js_child_hosts.remove(&id);
                 }
                 if !self.components.left_each.is_empty() {
-                    self.components.left_each.remove(&id);
+                    self.forget_left(id);
                 }
                 None
             }
@@ -367,6 +367,10 @@ impl<M: TextEngine> Core<M> {
                 let node = &mut self.nodes[key as usize];
                 let before = node.events;
                 node.events.set(event, enabled);
+                // Nobody is told of the end of a composition any more.
+                if !enabled && event == EventKind::CompositionChange {
+                    self.composition_told(id, false);
+                }
                 if PRESSES.contains(&event) || HANDLED.contains(&event) {
                     self.sync_grid_role(key);
                 }
@@ -375,6 +379,13 @@ impl<M: TextEngine> Core<M> {
                 {
                     self.mark_relations_dirty();
                 }
+                if event == EventKind::Press && enabled != before.contains(event) {
+                    if enabled {
+                        self.note_tab_stop(key);
+                    } else {
+                        self.tab_beside.goes_stale();
+                    }
+                }
                 if event == EventKind::Layout && enabled && !before.contains(event) {
                     self.report_frame(key);
                 }
@@ -382,7 +393,8 @@ impl<M: TextEngine> Core<M> {
                     self.forget_whole_selection(id);
                 }
                 if event == EventKind::Drop && enabled != before.contains(event) {
-                    self.drop_listened(id, enabled);
+                    // The node's own id: the one it is released and asked by.
+                    self.drop_listened(self.nodes[key as usize].id, enabled);
                 }
                 if event == EventKind::ContentSizeChange {
                     let node = &mut self.nodes[key as usize];
