@@ -88,11 +88,12 @@ impl TabBeside {
         !self.far.is_empty() && self.find_far(parent, None)
     }
 
-    /// Whether stops were looked for beside a focus: another focus looks for
-    /// its own, whatever moved.
+    /// Whether stops were looked for beside a focus, and one may have no view:
+    /// another focus looks for its own, whatever moved, and while all have
+    /// views nothing is noted ([`Core::gave_up_stops`] has them looked for).
     #[inline]
-    pub(super) fn has_focus(&self) -> bool {
-        self.focus.is_some()
+    pub(super) fn misses_moves(&self, placeholders: bool) -> bool {
+        self.focus.is_some() && (self.others || !self.fields.is_empty() || placeholders)
     }
 
     /// The next commit with a focus looks for the stops beside it again.
@@ -104,7 +105,7 @@ impl TabBeside {
     /// Node `id` is released: another may take its key.
     #[inline]
     pub(super) fn released(&mut self, key: Key, id: NodeId) {
-        if !self.far.is_empty() || !self.kept.is_empty() {
+        if !self.far.is_empty() || self.kept.contains(&id) {
             self.forget(key, id);
         }
     }
@@ -221,9 +222,20 @@ impl<M: TextEngine> Core<M> {
             k == key
         };
         let beside = &self.tab_beside;
+        if beside.stale {
+            return;
+        }
+        let node = &self.nodes[key as usize];
+        let mut ids = beside.focus.iter().chain(&beside.kept);
         // For a link, the text it is in was kept.
-        let span = self.nodes[key as usize].layout.is_none();
-        if !beside.stale && (span || beside.focus.iter().chain(&beside.kept).any(|&id| held(id))) {
+        let left = node.layout.is_none()
+            || if node.children.is_empty() {
+                // Most views hold nothing: no way up from each stop.
+                ids.any(|&id| id == node.id)
+            } else {
+                ids.any(|&id| held(id))
+            };
+        if left {
             self.tab_beside.goes_stale();
         }
     }

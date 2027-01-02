@@ -540,7 +540,7 @@ impl<M: TextEngine> Core<M> {
                 old_parent != parent,
             );
         }
-        if self.tab_beside.has_focus() {
+        if (self.tab_beside).misses_moves(!self.placeholders.is_empty()) {
             self.tab_beside_put(child, old_parent != NO_KEY);
         }
 
