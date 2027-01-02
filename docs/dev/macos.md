@@ -479,6 +479,16 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   window server holds them. Once no batch came for a second, the kept surfaces nothing shows are made volatile, so a
   closed window's texts stop counting as the app's memory and the system may take it back under pressure; a surface is
   made non-volatile again before it is painted into.
+- **A text too long for one layer is drawn in tiles** (`text/tiles.rs`, `NshView::draw_tiles`): Core Animation makes
+  no backing store of 1 GiB or more (width × height × 4 bytes, whatever format the picture gets). It never asks the
+  delegate to draw, logs nothing, and the layer stays empty. A text 900 points wide gets there at 74,500 points on a 2x
+  screen. So the content layer of a text with a side over `LONG_PX` (8,192) device pixels draws nothing, and holds a
+  sublayer for each part of 4,096 × 1,024 pixels that can be seen (`Sights::sight`), which the same delegate draws in
+  the commit that brings it into sight. A tile goes once it is more than its own height out of sight. The view counts as
+  waiting (`NshView::has_waiting`), so what moves it tells `sight::moved`, and `Surface::revisit` has each such text
+  look again. Painting, whole or in part, goes through the lines within the clip and four more on each side
+  (`reached_lines`): a glyph that reaches farther from its line is cut at the tile's edge. Tiles are drawn at the zoom's
+  own density, not bound to 4,096 pixels a side as a zoomed content layer is.
 - **Frames**: native animations, JS frame requests, scroll glides and transitions run on one display link per surface
   (`NSView::displayLinkWithTarget_selector`) while something animates, which drives every window of the surface, the
   app's own (`Window.open`) too. AppKit fires a view's link only while some of the view's window shows on a screen

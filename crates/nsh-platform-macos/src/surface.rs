@@ -2347,6 +2347,7 @@ impl Surface {
             && mounter.adopt_stale(&mut self.resized.borrow_mut())
             && mounter.revisit()
         {
+            crate::text::tiles::revisit();
             self.revisited.set(moves);
         }
     }
@@ -3112,6 +3113,74 @@ mod tests {
         let surface = list_with_texts();
         settle(&surface, vec![MountItem::Delete { id: 110 }]);
         assert!(!surface.mounter.borrow().misses_a_pass());
+    }
+
+    /// Where the tiles of text `id` start, in points from its top, in order.
+    #[track_caller]
+    fn tiles(surface: &Surface, id: NodeId) -> Vec<f64> {
+        let view = surface.mounter.borrow().views[&id].clone();
+        assert!(view.is_leaf_layer());
+        let content = view.shown_layer().expect("its content layer");
+        // SAFETY: a main-thread read of the layer's sublayers.
+        let tiles = unsafe { content.sublayers() };
+        let mut tops: Vec<f64> = (tiles.iter().flatten())
+            .map(|tile| tile.frame().origin.y)
+            .collect();
+        tops.sort_by(f64::total_cmp);
+        // SAFETY: only whether it has contents is read.
+        let draws = content.needsDisplay() || unsafe { content.contents() }.is_some();
+        assert_ne!(draws, !tops.is_empty(), "both the text and its tiles draw");
+        tops
+    }
+
+    /// A text too long for one layer draws the parts of it that show, each
+    /// 1,024 pixels high, and keeps those less than one out of sight.
+    #[test]
+    fn a_long_text_draws_the_parts_that_show() {
+        let _guard = detached_views_lock();
+        let surface = shown_surface();
+        let scroll = |dy| MountItem::ScrollBy {
+            id: 10,
+            dx: Points(0.0),
+            dy: Points(dy),
+        };
+        let long = |h| MountItem::Frame {
+            id: 12,
+            frame: at(0.0, 0.0, 200.0, h),
+        };
+        let mut items = Vec::new();
+        let list = at(0.0, 0.0, 300.0, 100.0);
+        items.extend(mount(10, ViewKind::Scroll, nsh_core::ROOT_ID, list));
+        let page = at(0.0, 0.0, 300.0, 20_000.0);
+        items.extend(mount(11, ViewKind::View, 10, page));
+        items.extend(mount(12, ViewKind::Text, 11, at(0.0, 0.0, 200.0, 20_000.0)));
+        items.push(MountItem::ScrollContent {
+            id: 10,
+            size: nsh_core::Size::new(Points(300.0), Points(20_000.0)),
+        });
+        items.push(written(12, "Line\n".repeat(1000).trim_end()));
+        settle(&surface, items);
+        assert_eq!(tiles(&surface, 12), [0.0], "as it is mounted");
+        for (dy, shown) in [
+            (450.0, &[0.0, 512.0][..]),
+            (100.0, &[0.0, 512.0]),
+            (1000.0, &[1536.0]),
+            (-500.0, &[1024.0, 1536.0]),
+            (-500.0, &[512.0, 1024.0]),
+            (18_000.0, &[18_432.0]),
+        ] {
+            settle(&surface, vec![scroll(dy)]);
+            assert_eq!(tiles(&surface, 12), shown, "scrolled by {dy}");
+        }
+        settle(&surface, vec![scroll(30.0)]);
+        // It changes: only what shows is drawn again.
+        settle(&surface, vec![scroll(-560.0), written(12, "Another text")]);
+        assert_eq!(tiles(&surface, 12), [17_920.0]);
+        // Too short for tiles, and long again.
+        settle(&surface, vec![long(4_096.0), scroll(-18_000.0)]);
+        assert!(tiles(&surface, 12).is_empty());
+        settle(&surface, vec![long(4_097.0)]);
+        assert_eq!(tiles(&surface, 12), [0.0]);
     }
 
     /// A shared element's move clips what it holds to its moving frame: what

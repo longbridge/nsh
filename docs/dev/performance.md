@@ -4,6 +4,29 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Long texts in tiles on macOS (`nsh-platform-macos` `text/tiles.rs`, 2027-01-02, against `36dcb4d50`): a text with a
+side over 8,192 pixels is drawn where it shows, and not in one layer as large as itself. Lines of Menlo 12/18 in a
+window of 900 × 600 points at 2x (arm64, macOS 27 in a virtual machine, release), CPU time of the process, medians of
+five runs of each build by turns (nine for 263 lines written). Texts of 88 lines and of one line keep their one layer:
+
+| Case | CPU time, ms | `main` again | Peak memory, MB | `main` again |
+|---|---:|---:|---:|---:|
+| Open, 88 lines | 17 → 18 | 17 | 28.7 → 28.7 | 28.7 |
+| Open, 263 lines | 19 → 14 | 19 | 32.4 → 19.4 | 32.3 |
+| Open, 3,497 lines | 72 → 27 | 74 | 225.8 → 25.3 | 225.8 |
+| 300 frames of 14 points, 263 lines | 327 → 337 | 320 | 32.5 → 23.1 | 32.4 |
+| 300 frames of 60 points, 263 lines | 183 → 195 | 184 | 32.4 → 23.1 | 32.5 |
+| 300 frames of 60 points, 3,497 lines | 341 → 387 | 336 | 230.8 → 29.7 | 230.8 |
+| 300 frames of 208 points, 3,497 lines | 309 → 524 | 306 | 242.8 → 32.9 | 242.7 |
+| 200 lines written at the end of 63 | 1,167 → 1,102 | 1,172 | 146.7 → 152.2 | 152.5 |
+| 200 lines written at the end of 3,297 | 5,310 → 1,664 | 5,141 | 774.8 → 111.8 | 768.0 |
+| Open, 1,166 texts of a line | 29 → 31 | 31 | 23.2 → 23.0 | 23.2 |
+| Scroll through them in 300 frames | 877 → 860 | 842 | 35.6 → 35.8 | 35.9 |
+
+A scroll draws what it brings into sight, which opening the text did before: 0.7 ms a frame at 208 points a frame.
+Four fifths of Core Animation's time for the tiles is glyphs. Tiles of twice the height, tiles whose layers are used
+again, and tiles painted into the surfaces of `raster.rs`'s pool took the same time, the last with twice the memory.
+
 HTML copy sweep and sticky lookups (`nsh-core` `text.rs`, `core/{list,sticky}.rs`, 2027-01-02, Linux x86-64,
 release without LTO, `codegen-units = 16`, one pinned CPU, against `d18c2aca7`): `copied_html` compares up to
 8 links in the range one by one, and pre-indexes the hrefs of more and sweeps `each_shown` monotonically with a

@@ -72,7 +72,10 @@ use objc2_foundation::{
 use objc2_quartz_core::{CALayer, CALayerDelegate, CATransform3D, kCAGravityBottomLeft};
 use rustc_hash::FxHashMap;
 
-use crate::surface::Surface;
+use crate::{
+    surface::Surface,
+    text::tiles::{self, Tiles},
+};
 
 /// Scroll position and extent of a [`ViewKind::Scroll`] view.
 #[derive(Debug, Clone)]
@@ -712,14 +715,18 @@ struct RootIvars {
 /// A layer paired with its [`Drawer`] delegate for text or canvas painting.
 type ContentLayer = (Retained<CALayer>, Retained<Drawer>);
 
-/// Canvas-only auxiliary layers (animated suffix overlay and panned clip).
+/// The layers few views have beside their content layer: a canvas's
+/// overlay and clip, a long text's tiles.
 #[derive(Default)]
-struct CanvasLayers {
+struct ExtraLayers {
     /// A canvas's small animated suffix, above its static content.
     overlay: Option<ContentLayer>,
     /// A panned canvas's content layer draws past its bounds: this layer
     /// holds it and clips it to them ([`NshView::clip_content`]).
     pan_clip: Option<Retained<CALayer>>,
+    /// What a long text draws in, in its content layer
+    /// ([`NshView::draw_tiles`]).
+    tiles: Option<Tiles>,
 }
 
 /// Bookkeeping for views that host layer-only leaf children (#2066).
@@ -760,8 +767,8 @@ pub(crate) struct Ivars {
     /// Text and canvas views: the layer their content is drawn in
     /// ([`NshView::redraw`]), and its delegate.
     content: RefCell<Option<Box<ContentLayer>>>,
-    /// Canvas-only extra layers (overlay and pan clip).
-    canvas_layers: RefCell<Option<Box<CanvasLayers>>>,
+    /// The layers few views have beside that one.
+    extra_layers: RefCell<Option<Box<ExtraLayers>>>,
     /// Packed boolean flags (`FLAG_*`) so `ViewIvars` stays within the 448-byte
     /// tiny-zone budget alongside `tracking`.
     flags: Cell<u8>,
@@ -1068,7 +1075,7 @@ impl Ivars {
             glass_content: RefCell::new(None),
             root: RefCell::new(None),
             content: RefCell::new(None),
-            canvas_layers: RefCell::new(None),
+            extra_layers: RefCell::new(None),
             flags: Cell::new(0),
             waiting: Cell::new(0),
             scrolls: Cell::new(Scrolls::own(id, kind)),
@@ -1099,7 +1106,7 @@ impl Ivars {
             glass_content,
             root,
             content,
-            canvas_layers,
+            extra_layers,
             flags,
             waiting,
             scrolls,
@@ -1124,7 +1131,7 @@ impl Ivars {
         self.glass_content.replace(glass_content.into_inner());
         self.root.replace(root.into_inner());
         self.content.replace(content.into_inner());
-        self.canvas_layers.replace(canvas_layers.into_inner());
+        self.extra_layers.replace(extra_layers.into_inner());
         self.flags.replace(flags.into_inner());
         self.waiting.replace(waiting.into_inner());
         self.scrolls.replace(scrolls.into_inner());
@@ -1173,10 +1180,18 @@ impl Ivars {
     }
 
     fn has_overlay(&self) -> bool {
-        self.canvas_layers
+        self.extra_layers
             .borrow()
             .as_deref()
             .is_some_and(|c| c.overlay.is_some())
+    }
+
+    /// Whether its text is drawn in tiles ([`NshView::draw_tiles`]).
+    fn has_tiles(&self) -> bool {
+        self.extra_layers
+            .borrow()
+            .as_deref()
+            .is_some_and(|e| e.tiles.is_some())
     }
 }
 
@@ -1233,8 +1248,8 @@ define_class!(
                 base.d = -1.0;
             }
             let asynchronous = layer.drawsAsynchronously();
-            let canvas_layers = view.ivars().canvas_layers.borrow();
-            let part = match canvas_layers.as_deref().and_then(|c| c.overlay.as_ref()) {
+            let extra_layers = view.ivars().extra_layers.borrow();
+            let part = match extra_layers.as_deref().and_then(|c| c.overlay.as_ref()) {
                 Some((top, _)) if std::ptr::eq(&**top, layer) => crate::canvas::LayerPart::Suffix,
                 Some(_) => crate::canvas::LayerPart::Prefix { asynchronous },
                 None => crate::canvas::LayerPart::Whole { asynchronous },
@@ -1246,7 +1261,17 @@ define_class!(
                 CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
             } else {
                 if let Some(drawn) = &state.text {
-                    let reach = crate::text::reach(layer);
+                    let content = view.ivars().content.borrow();
+                    let whole = match content.as_deref() {
+                        Some((whole, _))
+                            if view.ivars().has_tiles() && !std::ptr::eq(&**whole, layer) =>
+                        {
+                            CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
+                            whole
+                        }
+                        _ => layer,
+                    };
+                    let reach = crate::text::reach(whole);
                     // Only a shadow's layer is larger than what its view cuts.
                     let size = if drawn.text.shadow.is_some() {
                         NshView(view.clone()).view_frame().size
@@ -1317,7 +1342,10 @@ fn redraw_dropped(view: &ViewObj, layer: &CALayer) {
                 view.id()
             );
             view.clear_canvas_painted();
-            layer.setNeedsDisplay();
+            // The flag stands for all the tiles of a long text.
+            if !view.draw_tiles(Some(tiles::ALL)) {
+                layer.setNeedsDisplay();
+            }
         }
     });
 }
@@ -4677,6 +4705,7 @@ impl NshView {
     /// Removes any retained content and overlay layers so Core Animation
     /// releases their backing stores immediately.
     fn clear_content_layers(&self) {
+        self.clear_tiles();
         if self.is_leaf_layer() {
             // A leaf's content layer is what shows it in its parent: kept
             // (in its place among its siblings), only emptied, with no size
@@ -4694,7 +4723,7 @@ impl NshView {
         } else if let Some(entry) = self.ivars().content.borrow_mut().take() {
             entry.0.removeFromSuperlayer();
         }
-        if let Some(extra) = self.ivars().canvas_layers.borrow_mut().take() {
+        if let Some(extra) = self.ivars().extra_layers.borrow_mut().take() {
             if let Some((layer, _)) = extra.overlay {
                 layer.removeFromSuperlayer();
             }
@@ -4763,7 +4792,7 @@ impl NshView {
         let has_selection = self
             .try_state()
             .is_some_and(|s| s.text.as_ref().is_some_and(|t| t.shows_selection()));
-        if self.show_raster(&layer) {
+        if self.draw_tiles(Some(tiles::ALL)) || self.show_raster(&layer) {
             if has_selection {
                 crate::surface::quiet(|| crate::text::sync_selection(self));
             }
@@ -4775,6 +4804,66 @@ impl NshView {
         if has_selection {
             crate::surface::quiet(|| crate::text::sync_selection(self));
         }
+    }
+
+    /// Draws its text in tiles if it is too long for its content layer
+    /// ([`crate::text::tiles`]): those that come into sight, and those with
+    /// some of `changed` (in its own space). Whether it is that long.
+    fn draw_tiles(&self, changed: Option<CGRect>) -> bool {
+        if self.kind() != ViewKind::Text {
+            return false;
+        }
+        let content = self.ivars().content.borrow();
+        let Some((layer, drawer)) = content.as_deref() else {
+            return false;
+        };
+        if !tiles::long(layer.bounds().size, layer.contentsScale()) {
+            if self.clear_tiles() {
+                layer.setNeedsDisplay();
+            }
+            return false;
+        }
+        let density = self.tile_pixel_ratio();
+        let sight = crate::sight::Sights::default().sight(&Views, self.clone());
+        if !self.ivars().has_tiles() {
+            // It drew itself while it was shorter, or is about to.
+            self.drop_picture(layer);
+            self.adjust_waiting(1, true);
+            tiles::watch(self);
+        }
+        let mut extra = self.ivars().extra_layers.borrow_mut();
+        let extra = extra.get_or_insert_with(Box::default);
+        extra.tiles.get_or_insert_with(Tiles::default).show(
+            layer,
+            ProtocolObject::from_ref(&**drawer),
+            density,
+            sight,
+            changed,
+        );
+        true
+    }
+
+    /// Draws its text in no tiles any more; whether it did.
+    fn clear_tiles(&self) -> bool {
+        if !self.ivars().has_tiles() {
+            return false;
+        }
+        // A text has no other extra layer.
+        if let Some(mut tiles) = self.ivars().extra_layers.take().and_then(|e| e.tiles) {
+            tiles.clear();
+        }
+        self.adjust_waiting(1, false);
+        true
+    }
+
+    /// Draws the tiles of a long text that came into sight; whether its
+    /// text is still drawn in tiles.
+    pub(crate) fn follow_sight(&self) -> bool {
+        if !self.ivars().has_tiles() {
+            return false;
+        }
+        // One that changed out of sight is drawn again once it shows.
+        self.is_stale() || self.draw_tiles(None)
     }
 
     /// Shows the picture of its text the engine thread painted, if it has
@@ -4850,7 +4939,7 @@ impl NshView {
             .canvas
             .as_ref()
             .and_then(|canvas| canvas.layer_bounds(self.ns().frame().size));
-        let mut extra = self.ivars().canvas_layers.borrow_mut();
+        let mut extra = self.ivars().extra_layers.borrow_mut();
         let Some(bounds) = bounds else {
             if let Some(c) = extra.as_deref_mut()
                 && let Some((layer, _)) = c.overlay.take()
@@ -5116,17 +5205,11 @@ impl NshView {
         let is_text = self.kind() == ViewKind::Text || self.state().text.is_some();
         if let Some((layer, _)) = self.ivars().content.borrow().as_deref() {
             if is_text {
-                // SAFETY: reading `contents` and clearing it drops any outdated
-                // bitmap / `IOSurface` and also takes back any pending
-                // `setNeedsDisplay` so Core Animation does not draw while
-                // waiting out of sight.
-                if layer.needsDisplay() || unsafe { layer.contents() }.is_some() {
-                    unsafe { layer.setContents(None) };
-                }
-                // It shows no atlas place any more: what Core Animation draws
-                // into it later is all of its picture (#5097).
-                if layer.contentsRect() != crate::text::UNIT_RECT {
-                    layer.setContentsRect(crate::text::UNIT_RECT);
+                self.drop_picture(layer);
+                if let Some(extra) = self.ivars().extra_layers.borrow_mut().as_deref_mut()
+                    && let Some(tiles) = &mut extra.tiles
+                {
+                    tiles.clear();
                 }
             } else if layer.needsDisplay()
                 // SAFETY: only whether it has contents is read.
@@ -5137,9 +5220,23 @@ impl NshView {
                 unsafe { layer.setContents(None) };
             }
         }
-        if is_text {
-            self.ivars().set_flag(Ivars::FLAG_RASTERED, false);
+    }
+
+    /// Empties `layer`, its text's content layer.
+    fn drop_picture(&self, layer: &CALayer) {
+        // SAFETY: reading `contents` and clearing it drops any outdated
+        // bitmap / `IOSurface` and also takes back any pending
+        // `setNeedsDisplay` so Core Animation does not draw while
+        // waiting out of sight.
+        if layer.needsDisplay() || unsafe { layer.contents() }.is_some() {
+            unsafe { layer.setContents(None) };
         }
+        // It shows no atlas place any more: what Core Animation draws
+        // into it later is all of its picture (#5097).
+        if layer.contentsRect() != crate::text::UNIT_RECT {
+            layer.setContentsRect(crate::text::UNIT_RECT);
+        }
+        self.ivars().set_flag(Ivars::FLAG_RASTERED, false);
     }
 
     /// Its content layer, made (empty, at its size) if it has none: what
@@ -5236,7 +5333,7 @@ impl NshView {
         let Some(host) = self.with_body(NSView::layer) else {
             return;
         };
-        let mut extra = self.ivars().canvas_layers.borrow_mut();
+        let mut extra = self.ivars().extra_layers.borrow_mut();
         if !panned {
             if let Some(c) = extra.as_deref_mut()
                 && let Some(clip) = c.pan_clip.take()
@@ -5509,14 +5606,19 @@ impl NshView {
             return;
         }
         let stale = self.is_stale();
-        let update = |layer: &CALayer, clear_painted: bool| {
-            let factor = content_density(scale, zoom, layer.bounds().size);
+        let text = self.kind() == ViewKind::Text;
+        let mut tiled = self.ivars().has_tiles();
+        let mut update = |layer: &CALayer, clear_painted: bool| {
+            let size = layer.bounds().size;
+            let factor = content_density(scale, zoom, size);
+            let long = text && tiles::long(size, factor);
+            tiled |= long;
             if layer.contentsScale() != factor {
                 if clear_painted {
                     self.clear_canvas_painted();
                 }
                 layer.setContentsScale(factor);
-                if !stale {
+                if !stale && !long {
                     layer.setNeedsDisplay();
                 }
             }
@@ -5524,10 +5626,13 @@ impl NshView {
         if let Some((layer, _)) = self.ivars().content.borrow().as_deref() {
             update(layer, true);
         }
-        if let Some(extra) = self.ivars().canvas_layers.borrow().as_deref()
+        if let Some(extra) = self.ivars().extra_layers.borrow().as_deref()
             && let Some((layer, _)) = &extra.overlay
         {
             update(layer, false);
+        }
+        if tiled && !stale {
+            self.draw_tiles(None);
         }
     }
 
@@ -5569,6 +5674,17 @@ impl NshView {
     /// text's recolored lines).
     pub(crate) fn redraw_rect(&self, rect: nsh_core::Bounds<nsh_core::Points>) {
         crate::shader::ui_changed(self);
+        if self.ivars().has_tiles() {
+            if self.content_layer().is_some() {
+                self.draw_tiles(Some(ns_rect(
+                    rect.origin.x.0,
+                    rect.origin.y.0,
+                    rect.size.width.0,
+                    rect.size.height.0,
+                )));
+            }
+            return;
+        }
         // When `before ∪ after` from `set_args` stays within the current tile
         // frame, skip rescanning all ops in `content_bounds` and keep the
         // existing backing store.

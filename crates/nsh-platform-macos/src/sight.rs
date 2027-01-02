@@ -16,7 +16,7 @@
 
 use std::cell::Cell;
 
-pub(crate) use nsh_platform_apple::sight::{Sights, Span, Tree};
+pub(crate) use nsh_platform_apple::sight::{Sight, Sights, Span, Tree};
 use objc2_foundation::NSRect;
 
 /// A frame as a [`Span`].

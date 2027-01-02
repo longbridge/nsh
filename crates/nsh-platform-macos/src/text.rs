@@ -58,6 +58,7 @@ use objc2_quartz_core::CAShapeLayer;
 
 mod ascii;
 mod raster;
+pub(crate) mod tiles;
 
 #[cfg(test)]
 pub(crate) use raster::prerender;
@@ -3347,7 +3348,7 @@ fn paint_clipped_background(
         ),
     ));
     let glyphs = CGMutablePath::new();
-    for line in &text.lines {
+    for line in reached_lines(cx, attributed, text, content) {
         background_clip::add_line_glyphs(&glyphs, attributed, &line.line, line.origin, space);
     }
     background_clip::paint(cx, &glyphs, background, gradients, size);
@@ -3689,6 +3690,7 @@ fn paint_in(
 ) {
     let c = Some(cx);
     CGContext::save_g_state(c);
+    let lines = reached_lines(cx, attributed, text, content);
     let clip = attributed
         .shadow
         .and_then(|_| glyph_clip(content, &text.lines, |l| (&l.line, l.origin), plain));
@@ -3697,7 +3699,7 @@ fn paint_in(
         CGContext::clip_to_rect(c, clip);
     }
     if attributed.has_backgrounds() {
-        draw_backgrounds(cx, attributed, text, content);
+        draw_backgrounds(cx, attributed, lines, content);
     }
     if let Some(range) = selected {
         CGContext::set_fill_color_with_color(c, Some(&cg_color(selection_tint(attributed))));
@@ -3757,7 +3759,7 @@ fn paint_in(
         CGContext::clip_to_rect(c, in_text_space(clip, content));
     }
     let mut stretches = Stretches::new(attributed);
-    for line in &text.lines {
+    for line in lines {
         draw_glyphs(cx, line, &mut stretches);
         if text.strikethrough {
             draw_decorations(cx, line, &mut stretches);
@@ -3779,20 +3781,49 @@ fn paint_in(
     CGContext::restore_g_state(c);
 }
 
-/// Fills the span backgrounds of `layout` (view coordinates, y down),
+/// The lines of `text`, laid out in `content`, that may draw within the
+/// clip of `cx` (y down, in points). A tile of a long text ([`tiles`]) and a
+/// redraw of a few recolored lines ([`damage`]) show a small part of them.
+fn reached_lines<'a>(
+    cx: &CGContext,
+    attributed: &AttributedText,
+    text: &'a LaidLines,
+    content: nsh_core::Bounds<nsh_core::Points>,
+) -> &'a [LaidLine] {
+    /// How many lines above and below its own a line's glyphs (stacked
+    /// marks, a tight line height) may reach.
+    const OVERHANG: usize = 4;
+    let clip = CGContext::clip_bounding_box(Some(cx));
+    // Core Graphics' blur ends at its radius, in whole pixels.
+    let shadow = attributed.shadow.map_or(0.0, |shadow| {
+        shadow.offset_y.0.abs() + shadow.radius.0.max(0.0) + 1.0
+    });
+    let bottom = CGFloat::from(content.origin.y.0 + content.size.height.0);
+    let (above, below) = (
+        clip.origin.y - CGFloat::from(shadow),
+        clip.origin.y + clip.size.height + CGFloat::from(shadow),
+    );
+    // Lines go down the box, each with its baseline up from the bottom.
+    let first = (text.lines).partition_point(|line| bottom - line.origin.y < above);
+    let end = (text.lines).partition_point(|line| bottom - line.origin.y <= below);
+    let end = (end + OVERHANG).min(text.lines.len());
+    &text.lines[first.saturating_sub(OVERHANG).min(end)..end]
+}
+
+/// Fills the span backgrounds of `lines` (view coordinates, y down),
 /// behind the selection and the glyphs: per line, its runs (CoreText
 /// splits them where a background starts or ends) joined by
 /// [`nsh_core::BackgroundBox::join`], as tall as their fonts.
 fn draw_backgrounds(
     cx: &CGContext,
     text: &AttributedText,
-    layout: &CoreTextLayout,
+    lines: &[LaidLine],
     content: nsh_core::Bounds<nsh_core::Points>,
 ) {
     let c = Some(cx);
     let bottom = (content.origin.y.0 + content.size.height.0) as CGFloat;
     let mut pieces = Vec::new();
-    for line in &layout.lines {
+    for line in lines {
         pieces.clear();
         // SAFETY: the line's own run array (of CTRuns), valid out pointers
         // and a one-glyph range inside each non-empty run.
@@ -7185,6 +7216,100 @@ mod tests {
             solid(&clipped),
             solid(&glyphs)
         );
+    }
+
+    /// Painted in strips, as the tiles of a long text are, a text has the
+    /// pixels it has painted whole: each strip takes in the glyphs, marks,
+    /// boxes, lines and shadows that reach it from the lines beside it.
+    #[test]
+    fn a_text_painted_in_strips_is_the_text_painted_whole() {
+        use objc2_core_foundation::CGSize;
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+        let mut text = AttributedText::default();
+        for n in 0..40 {
+            let style = ResolvedTextStyle {
+                font_size: Points(if n % 5 == 0 { 30.0 } else { 12.0 }),
+                line_height: Points(14.0),
+                background: (n % 3 == 0).then_some(nsh_core::TextBackground {
+                    color: nsh_core::Color(0xffe08aff),
+                    radius: Points(3.0),
+                    node: n,
+                    top: Points(4.0),
+                    bottom: Points(4.0),
+                }),
+                decoration: nsh_core::TextDecoration {
+                    underline: n % 4 == 1,
+                    line_through: n % 4 == 2,
+                },
+                ..ResolvedTextStyle::default()
+            };
+            text.push(
+                &format!("{n} gj\u{30a}\u{302}\u{30a}\u{302} 漢字 😀\n"),
+                style,
+            );
+        }
+        text.shadow = Some(nsh_core::TextShadow {
+            color: nsh_core::Color(0x0000ffff),
+            offset_x: Points(0.0),
+            offset_y: Points(20.0),
+            radius: Points(3.0),
+        });
+        let engine = CoreTextEngine::default();
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, size);
+        let layout = layout
+            .downcast::<super::CoreTextLayout>()
+            .expect("CoreText");
+        let content = nsh_core::Bounds::new(Default::default(), size);
+        let (w, h) = (size.width.0.ceil() as usize, size.height.0.ceil() as usize);
+        let all = CGSize::new(f64::INFINITY, f64::INFINITY);
+        // The pixels of rows `from..to`, painted as a layer of that height.
+        let strip = |from: usize, to: usize, color, plain| -> Vec<u8> {
+            // SAFETY: a constant of CoreGraphics; CoreGraphics allocates
+            // the pixels (null data) and frees them with the context.
+            let cx = unsafe {
+                let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).expect("sRGB");
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    to - from,
+                    8,
+                    w * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }
+            .expect("a bitmap context");
+            CGContext::translate_ctm(Some(&cx), 0.0, to as f64);
+            CGContext::scale_ctm(Some(&cx), 1.0, -1.0);
+            let base = super::raster::pixel_space(1.0);
+            super::paint_in(&cx, &text, layout, content, None, color, base, plain);
+            let len = CGBitmapContextGetBytesPerRow(Some(&cx)) * (to - from);
+            // SAFETY: the context's `len` bytes, which it keeps.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(CGBitmapContextGetData(Some(&cx)).cast::<u8>(), len)
+            };
+            pixels.to_vec()
+        };
+        let red = nsh_core::Color(0xff0000ff);
+        // As it is, in an animated color, and with what passes a smaller
+        // view cut but for its shadow: the last two in a layer of their own.
+        let small = CGSize::new(w as f64 * 0.5, h as f64 - 40.0);
+        for (color, plain) in [(None, all), (Some(red), all), (None, small)] {
+            let whole = strip(0, h, color, plain);
+            let strips: Vec<u8> = (0..h)
+                .step_by(16)
+                .flat_map(|from| strip(from, (from + 16).min(h), color, plain))
+                .collect();
+            let apart = whole.iter().zip(&strips).position(|(a, b)| a != b);
+            let row = apart.map(|i| i / (w * 4));
+            assert_eq!(row, None, "a row of {h} differs, {color:?} in {plain:?}");
+            assert!(whole.iter().any(|&b| b != 0));
+        }
     }
 
     /// The baseline of the first line, the attachment's top and the line's

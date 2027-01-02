@@ -258,7 +258,7 @@ impl<N> Sights<N> {
     /// first ancestor already resolved in this pass (or the first hidden
     /// one: nothing under it shows), then resolves the views it passed,
     /// outermost first.
-    fn sight<T: Tree<Node = N>>(&mut self, tree: &T, node: N) -> Sight {
+    pub fn sight<T: Tree<Node = N>>(&mut self, tree: &T, node: N) -> Sight {
         let mut chain = std::mem::take(&mut self.chain);
         let mut at = node;
         let mut outer = loop {
