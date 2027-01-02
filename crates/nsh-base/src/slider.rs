@@ -3,8 +3,11 @@
 
 use nsh_core::{
     AccessibilityActionDef, AccessibilityValue, KeyEvent,
-    element::{JsHost, JsIn, JsOwned, JsValue, PropError, Renderer, Style, TsTypes, layout_rtl},
+    element::{
+        JsHost, JsIn, JsOwned, JsValue, PropError, Renderer, Style, TsTypes, layout_rtl, os,
+    },
     geometry::{Along, Axis},
+    platform::Os,
     prelude::*,
 };
 
@@ -396,6 +399,19 @@ struct Ctl {
     /// keep it.
     owner: Owner,
     cx: Scope<SliderEvent>,
+    /// The thumbs, for the keyboard focus (the start's only on a range).
+    start: ElementRef,
+    end: ElementRef,
+}
+
+/// A press beside `thumb` moved it: on Windows and Linux it gives the thumb
+/// the keyboard focus, as a press on the thumb itself does there. A trackbar
+/// and a `GtkScale` are one control and take the focus wherever they are
+/// pressed; an `NSSlider` takes none from the pointer.
+pub(crate) fn focus_by_track(thumb: ElementRef) {
+    if matches!(os(), Os::Windows | Os::Linux) && !is_terminal() {
+        thumb.focus_in_place();
+    }
 }
 
 impl Ctl {
@@ -543,6 +559,7 @@ impl Ctl {
 
     /// A press on the track: the nearer thumb (a single value's only one)
     /// jumps to the value under the pointer, and a drag goes on from there.
+    /// On Windows and Linux it takes the keyboard focus.
     fn press_track(self, e: &ResponderEvent) {
         if self.disabled.get_untracked() {
             return;
@@ -571,6 +588,10 @@ impl Ctl {
         }));
         self.set_dragging(Some(thumb));
         self.drag_to(0.0);
+        focus_by_track(match thumb {
+            Thumb::Start => self.start,
+            Thumb::End => self.end,
+        });
     }
 
     /// A press on `thumb`: a drag moves it by the pointer's offset.
@@ -615,9 +636,9 @@ impl Ctl {
             drag.undecided = false;
             self.set_dragging(Some(drag.thumb));
         }
-        drag.moved = true;
         let next = drag.value.with(drag.thumb, v);
         let changed = next != drag.value;
+        drag.moved |= changed;
         drag.value = next;
         self.drag.replace(Some(drag));
         if changed {
@@ -698,6 +719,8 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     let axis = props.axis.get_untracked();
     let track_ref = (axis == Axis::Horizontal).then(element_ref);
     let rtl = track_ref.map(|track| track.layout_rtl());
+    let start = element_ref();
+    let end = element_ref();
     let ctl = Ctl {
         controlled: props.value,
         own: signal(props.default_value.get_untracked()),
@@ -715,6 +738,8 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
         pending: signal(None),
         owner: Owner::current(),
         cx,
+        start,
+        end,
     };
     // While a drag moves the thumbs and no screen reader runs, the value
     // screen readers get waits for the drag's end: no props item per move.
@@ -722,8 +747,6 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
     let disabled = props.disabled;
     // In a terminal: the Cell grid the terminal's slider is drawn on.
     let grid = is_terminal().then(Grid::new);
-    let start = element_ref();
-    let end = element_ref();
     cx.methods(SliderApi {
         start,
         end,

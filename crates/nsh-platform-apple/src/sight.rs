@@ -172,6 +172,13 @@ pub trait Tree {
     fn overflow(&self, _node: &Self::Node) -> Option<Span> {
         None
     }
+
+    /// The area it draws in itself, in its own space, when that passes its
+    /// frame (a text's shadow): asked once its frame is out of sight.
+    /// `None` by default.
+    fn drawn(&self, _node: &Self::Node) -> Option<Span> {
+        None
+    }
 }
 
 /// The ancestors resolved in one pass: each one's [`Sight`], shared by
@@ -225,21 +232,23 @@ impl<N> Sights<N> {
                     }
                     let frame = tree.frame(node);
                     let overflow = overflow.then(|| tree.overflow(node)).flatten();
-                    match (tree.transform(node), overflow) {
+                    let transform = tree.transform(node);
+                    let seen = |past: Option<Span>| match (transform, past) {
                         (None, None) => admits(sight, frame),
                         (None, Some(o)) => admits(sight, union(frame, moved(o, frame))),
-                        (transform, overflow) => {
+                        (transform, past) => {
                             // The sight mapped back into its own space (a
                             // conservative box), against its own box.
                             let own = (0.0, 0.0, frame.2 - frame.0, frame.3 - frame.1);
-                            let area = overflow.map_or(own, |o| union(own, o));
+                            let area = past.map_or(own, |o| union(own, o));
                             if area.2 <= area.0 || area.3 <= area.1 {
                                 return false;
                             }
                             let local = inner(sight, frame, ((0.0, 0.0), 1.0), false, transform);
                             admits(local, area)
                         }
-                    }
+                    };
+                    seen(overflow) || tree.drawn(node).is_some_and(|drawn| seen(Some(drawn)))
                 }
             },
         }

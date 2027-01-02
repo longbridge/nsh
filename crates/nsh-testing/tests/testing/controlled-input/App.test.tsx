@@ -63,3 +63,18 @@ test("a write of the value it had leaves a composition alone, and answers its co
   await app.waitFor("text:heard: 12nihao");
   expect(app.value("id:pinyin")).toBe("12");
 });
+
+for (const platform of ["ios", "android"] as const) {
+  test(`keys typed before a sent draft is emptied stay on ${platform}`, async () => {
+    const app = await open("./App.tsx", { platform });
+    await app.type("id:message", "one\nt");
+    expect(app.value("id:message")).toBe("t");
+    await app.type("id:message", "wo\nthree\n");
+    expect(app.texts()).toContain("sent: one|two|three");
+    expect(app.value("id:message")).toBe("");
+    await app.type("id:message", "a");
+    await app.press("Mark");
+    await app.type("id:message", "b");
+    expect(app.value("id:message")).toBe("a[m]b");
+  });
+}

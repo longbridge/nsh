@@ -24,10 +24,16 @@
 //! resolver (it would hide its tree from this estimate), so it counts as
 //! over budget if one ever reaches the walker.
 //!
+//! The walk also finds the shapes that are too large for tiny-skia 0.12 to
+//! fill ([`is_too_large`]), at the scale resvg draws them at.
+//!
 //! The same walk adds up the stack that resvg's calls take ([`super::stack`]).
 
 use filtra::types::{Primitive, TransferFunction};
-use resvg::{tiny_skia::Transform, usvg};
+use resvg::{
+    tiny_skia::{PathStroker, Rect, Transform},
+    usvg,
+};
 
 use super::stack;
 
@@ -53,7 +59,8 @@ pub(super) struct Peak {
 }
 
 /// What resvg takes to draw `tree` with `transform` into a canvas of `size`
-/// pixels; `None` when the drawing visits more than [`MAX_VISITS`] nodes.
+/// pixels; `None` when the drawing visits more than [`MAX_VISITS`] nodes, or
+/// has a shape that is too large to fill.
 pub(super) fn peak(tree: &usvg::Tree, transform: Transform, size: (u32, u32)) -> Option<Peak> {
     let size = (f64::from(size.0), f64::from(size.1));
     let clamp = Clamp {
@@ -65,6 +72,7 @@ pub(super) fn peak(tree: &usvg::Tree, transform: Transform, size: (u32, u32)) ->
         visits: 0,
         stack: stack::LEAF,
         most: 0,
+        moved: 0.0,
     };
     let pixels = walk.nodes(tree.root(), &transform, &clamp, stack::NODES)?;
     Some(Peak {
@@ -116,6 +124,135 @@ fn extent((w, h): (f64, f64), ts: Transform) -> (f64, f64) {
     (sx * w + kx * h, ky * w + sy * h)
 }
 
+/// How far from the top of a pixmap, up and down, tiny-skia can follow the
+/// rows of a shape it fills with antialiasing: it counts four to a pixel in an
+/// `i32`. Of a taller shape it mostly draws nothing, if it can draw at all.
+const MAX_ROW: f64 = (1 << 29) as f64;
+
+/// The leftmost pixel a shape starts at for tiny-skia, which keeps the edge as
+/// an `i32` no less than -2,147,483,520. It keeps the width as another, so a
+/// wider shape ends `i32::MAX` pixels from there: [`MIN_COLUMNS`] into the
+/// pixmap, and what it fills goes on.
+const MIN_COLUMN: f64 = MIN_COLUMNS - i32::MAX as f64;
+
+/// The columns of a pixmap that are covered by a shape of any width.
+const MIN_COLUMNS: f64 = 127.0;
+
+/// The longest side of a tile or layer within the budget.
+const MAX_LAYER_SIDE: f64 = super::MAX_LAYER_PIXELS as f64;
+
+/// Whether `bounds`, the box of a shape's points, is too large for tiny-skia
+/// to fill with antialiasing once `ts` maps it, in a layer of `clamp`, and in
+/// groups that were `moved` by that much at most.
+#[cold]
+#[inline(never)]
+fn is_too_large(bounds: Rect, ts: Transform, clamp: Clamp, moved: f32) -> bool {
+    // tiny-skia skips a shape of no area.
+    if bounds.width() == 0.0 || bounds.height() == 0.0 {
+        return false;
+    }
+    let (width, height) = (f64::from(bounds.width()), f64::from(bounds.height()));
+    let (w, h) = extent((width, height), ts);
+    // Each point is rounded to an `f32` as it is mapped.
+    let reach = reach(bounds.left(), bounds.top(), bounds.right(), bounds.bottom());
+    let reach = f64::from(reach) / f64::from(1 << 20);
+    let (x, y) = extent((reach, reach), ts);
+    let (w, h) = (w + x, h + y);
+    // A shape smaller than the range is in it, or beside the pixmap.
+    let is_tall = h >= MAX_ROW;
+    let is_wide = w >= -MIN_COLUMN && clamp.plain.0 > MIN_COLUMNS;
+    if !is_tall && !is_wide {
+        return false;
+    }
+    // How far from there resvg may draw it: in a layer, which starts
+    // somewhere in the tile or the limits around it, and with the last bits of
+    // each translation lost, in up to 2^15 groups one in another.
+    let slack =
+        MAX_LAYER_SIDE + clamp.filtered.0 + clamp.filtered.1 + f64::from(moved) / f64::from(1 << 9);
+    let [sx, ky, kx, sy, tx, ty] = [ts.sx, ts.ky, ts.kx, ts.sy, ts.tx, ts.ty].map(f64::from);
+    let (x, y) = (
+        f64::from(bounds.left()) + width / 2.0,
+        f64::from(bounds.top()) + height / 2.0,
+    );
+    let (x, y) = (sx * x + kx * y + tx, ky * x + sy * y + ty);
+    let (w, h) = (w / 2.0 + slack, h / 2.0 + slack);
+    // One beside the pixmap is not drawn.
+    if x + w < 0.0 || y + h < 0.0 || x - w > clamp.plain.0 || y - h > clamp.plain.1 {
+        return false;
+    }
+    (is_tall && y.abs() + h > MAX_ROW) || (is_wide && x - w < MIN_COLUMN)
+}
+
+/// The largest coordinate in a box of these sides, either way.
+fn reach(left: f32, top: f32, right: f32, bottom: f32) -> f32 {
+    larger(larger(right, -left), larger(bottom, -top))
+}
+
+/// `a.max(b)`, which is one instruction on arm64 but several on x86-64, where this is one.
+/// There it is `b` if either is no number.
+#[inline(always)]
+fn larger(a: f32, b: f32) -> f32 {
+    if cfg!(target_arch = "x86_64") {
+        if a > b { a } else { b }
+    } else {
+        a.max(b)
+    }
+}
+
+/// How far from the origin the points of a shape may be for it to be far from
+/// too large in `ts` wherever they are, as nearly every shape is.
+fn small_reach(ts: &Transform) -> f32 {
+    let scale = larger(ts.sx.abs() + ts.kx.abs(), ts.ky.abs() + ts.sy.abs());
+    (1 << 26) as f32 / scale
+}
+
+/// [`is_too_large`] for the fill and the stroke of `path`.
+#[cold]
+#[inline(never)]
+fn is_path_too_large(path: &usvg::Path, ts: Transform, clamp: Clamp, moved: f32) -> bool {
+    // Only antialiasing counts rows in quarters.
+    if !path.is_visible() || !path.rendering_mode().use_shape_antialiasing() {
+        return false;
+    }
+    let data = path.data();
+    if path.fill().is_some() && is_too_large(data.bounds(), ts, clamp, moved) {
+        return true;
+    }
+    let Some(stroke) = path.stroke() else {
+        return false;
+    };
+    let mut stroke = stroke.to_tiny_skia();
+    // tiny-skia draws a stroke up to a pixel wide as lines, which it clips
+    // to the pixmap first. One that is about a pixel wide is either.
+    let side = |x: f32, y: f32| {
+        let (x, y) = ((x * stroke.width).abs(), (y * stroke.width).abs());
+        x.max(y) + x.min(y) / 2.0
+    };
+    if side(ts.sx, ts.ky).max(side(ts.kx, ts.sy)) < 0.999 {
+        return false;
+    }
+    // It fills the outline of a wider one, whose points are at most the miter
+    // limit times the width from the path's, and the control points of its
+    // curves at most three times as far out as those. The outline itself may
+    // take long to make, so only where that is too large.
+    let bounds = data.bounds();
+    let pen = 3.0 * stroke.width * stroke.miter_limit;
+    let around = bounds.outset(bounds.width() + pen, bounds.height() + pen);
+    if around.is_some_and(|around| !is_too_large(around, ts, clamp, moved)) {
+        return false;
+    }
+    // A dash's caps may pass the outline of the whole path by less than the
+    // width.
+    let caps = stroke.dash.take().map_or(0.0, |_| stroke.width);
+    let scale = PathStroker::compute_resolution_scale(&ts);
+    let Some(outline) = data.stroke(&stroke, scale) else {
+        // tiny-skia does not draw it either, but may draw its dashes.
+        return caps > 0.0;
+    };
+    let bounds = outline.bounds().outset(caps, caps);
+    bounds.is_none_or(|bounds| is_too_large(bounds, ts, clamp, moved))
+}
+
 /// The walk over a tree, counting the nodes it visits.
 struct Walk {
     visits: u32,
@@ -123,6 +260,8 @@ struct Walk {
     stack: usize,
     /// The most there was.
     most: usize,
+    /// How far a group was moved at most, in pixels.
+    moved: f32,
 }
 
 impl Walk {
@@ -130,6 +269,11 @@ impl Walk {
     fn enter(&mut self, stack: usize) {
         self.stack += stack;
         self.most = self.most.max(self.stack);
+    }
+
+    /// Notes where `ts` places a group.
+    fn place(&mut self, ts: &Transform) {
+        self.moved = larger(ts.ty.abs(), larger(ts.tx.abs(), self.moved));
     }
 
     /// Counts work as slow as visiting `nodes` nodes.
@@ -150,13 +294,14 @@ impl Walk {
     ) -> Option<f64> {
         self.enter(stack);
         let mut peak = 0.0f64;
+        let small = small_reach(ts);
         self.charge(parent.children().len())?;
         for node in parent.children() {
             let cost = match node {
                 usvg::Node::Group(group) => self.group(group, ts, clamp)?,
-                usvg::Node::Path(path) => self.paints(path, ts, clamp)?,
+                usvg::Node::Path(path) => self.paints(path, ts, clamp, small)?,
                 usvg::Node::Text(text) => self.group(text.flattened(), ts, clamp)?,
-                usvg::Node::Image(image) => self.image(image)?,
+                usvg::Node::Image(image) => self.image(image, ts, clamp, small)?,
             };
             peak = peak.max(cost);
         }
@@ -167,25 +312,52 @@ impl Walk {
     /// An image: its decoded pixmap while it is drawn. A nested SVG
     /// document is refused by the resolver; should one reach here, it is
     /// over budget (its own tree and layers were never walked).
-    fn image(&mut self, image: &usvg::Image) -> Option<f64> {
+    #[inline(never)]
+    fn image(
+        &mut self,
+        image: &usvg::Image,
+        ts: &Transform,
+        clamp: &Clamp,
+        small: f32,
+    ) -> Option<f64> {
         self.most = self.most.max(self.stack + stack::IMAGE);
-        let area = match image.kind() {
-            usvg::ImageKind::SVG(_) => f64::MAX,
+        let (size, pixel) = match image.kind() {
+            usvg::ImageKind::SVG(_) => return Some(f64::MAX),
             // resvg decodes a GIF's first frame at the frame's own size, which
-            // may exceed the logical screen `imagesize` reports.
-            usvg::ImageKind::GIF(data) => gif_area(data.as_slice()).unwrap_or(0.0),
+            // may exceed the logical screen `imagesize` reports. Its RGBA
+            // frame, indexed buffer and resvg's pixmap are alive together
+            // (9 bytes a pixel, 2.25 layer pixels).
+            usvg::ImageKind::GIF(data) => (gif_size(data.as_slice()), 9.0 / 4.0),
             usvg::ImageKind::JPEG(data)
             | usvg::ImageKind::PNG(data)
-            | usvg::ImageKind::WEBP(data) => imagesize::blob_size(data.as_slice())
-                .map_or(0.0, |size| size.width as f64 * size.height as f64),
+            | usvg::ImageKind::WEBP(data) => {
+                let size = imagesize::blob_size(data.as_slice()).ok();
+                (
+                    size.map(|size| (size.width as f32, size.height as f32)),
+                    1.0,
+                )
+            }
         };
-        Some(area)
+        let Some((w, h)) = size else {
+            return Some(0.0);
+        };
+        // resvg fills the box of its pixels with it.
+        let is_small = larger(w, h) < small;
+        if !is_small
+            && image.is_visible()
+            && Rect::from_xywh(0.0, 0.0, w, h)
+                .is_some_and(|bounds| is_too_large(bounds, *ts, *clamp, self.moved))
+        {
+            return None;
+        }
+        Some(f64::from(w) * f64::from(h) * pixel)
     }
 
     /// A group: its layer when it is isolated, beside its children and then
     /// its filters, clip path and mask, one after another.
     fn group(&mut self, group: &usvg::Group, ts: &Transform, clamp: &Clamp) -> Option<f64> {
         let ts = ts.pre_concat(group.transform());
+        self.place(&ts);
         if !group.should_isolate() {
             return self.nodes(group, &ts, clamp, stack::NODES);
         }
@@ -206,8 +378,10 @@ impl Walk {
         let Some(back) = rest.invert() else {
             return Some(0.0);
         };
+        let ts = back.pre_concat(*ts);
+        self.place(&ts);
         let clamp = clamp.transform(back);
-        self.isolated(group, &back.pre_concat(*ts), &clamp, clamp.filtered)
+        self.isolated(group, &ts, &clamp, clamp.filtered)
     }
 
     /// The layer of a group, at most `limit`, that is drawn with `ts`.
@@ -317,7 +491,11 @@ impl Walk {
                         plain: size,
                     };
                     let ts = Transform::from_scale(sx, sy);
+                    // resvg puts it where the filter's region starts, which
+                    // may be anywhere.
+                    let moved = std::mem::replace(&mut self.moved, f32::INFINITY);
                     content = content.max(self.nodes(root, &ts, &clamp, PART_NODES)?);
+                    self.moved = moved;
                 }
                 Primitive::GaussianBlur(b) => {
                     scratch = scratch.max(blur(b.std_dev_x, b.std_dev_y));
@@ -351,7 +529,9 @@ impl Walk {
         layer: f64,
         clamp: &Clamp,
     ) -> Option<f64> {
-        let children = self.clipped(clip.root(), &ts.pre_concat(clip.transform()), layer, clamp)?;
+        let inner = ts.pre_concat(clip.transform());
+        self.place(&inner);
+        let children = self.clipped(clip.root(), &inner, layer, clamp)?;
         let nested = match clip.clip_path() {
             Some(clip) => {
                 self.stack += stack::PART;
@@ -375,20 +555,22 @@ impl Walk {
     ) -> Option<f64> {
         self.enter(CLIPPED);
         let mut peak = 0.0f64;
+        let small = small_reach(ts);
         self.charge(parent.children().len())?;
         for node in parent.children() {
             let cost = match node {
                 usvg::Node::Group(group) => {
                     let ts = ts.pre_concat(group.transform());
+                    self.place(&ts);
                     let children = self.clipped(group, &ts, layer, clamp)?;
                     match group.clip_path() {
                         Some(clip) => layer + children.max(self.clip(clip, &ts, layer, clamp)?),
                         None => children,
                     }
                 }
-                usvg::Node::Path(path) => self.paints(path, ts, clamp)?,
+                usvg::Node::Path(path) => self.paints(path, ts, clamp, small)?,
                 usvg::Node::Text(text) => self.clipped(text.flattened(), ts, layer, clamp)?,
-                usvg::Node::Image(image) => self.image(image)?,
+                usvg::Node::Image(image) => self.image(image, ts, clamp, small)?,
             };
             peak = peak.max(cost);
         }
@@ -409,6 +591,13 @@ impl Walk {
         if !mask.root().has_children() {
             return Some(0.0);
         }
+        // Its alpha mask is its region, filled.
+        let region = mask.rect();
+        let reach = reach(region.left(), region.top(), region.right(), region.bottom());
+        let is_small = reach < small_reach(ts);
+        if !is_small && is_too_large(region.to_rect(), *ts, *clamp, self.moved) {
+            return None;
+        }
         let content = self.nodes(mask.root(), ts, clamp, PART_NODES)?;
         let nested = match mask.mask() {
             Some(mask) => {
@@ -422,44 +611,65 @@ impl Walk {
         Some(1.25 * layer + content.max(nested))
     }
 
-    /// A path's fill and stroke: a pattern draws its content into a tile of
-    /// its own, the pattern's box at the path's scale, and a gradient copies
-    /// its stops.
-    fn paints(&mut self, path: &usvg::Path, ts: &Transform, clamp: &Clamp) -> Option<f64> {
-        let fill = path.fill().map(|fill| fill.paint());
-        let stroke = path.stroke().map(|stroke| stroke.paint());
-        let mut peak = 0.0f64;
-        for paint in [fill, stroke].into_iter().flatten() {
-            let pattern = match paint {
-                usvg::Paint::Pattern(pattern) => pattern,
-                usvg::Paint::LinearGradient(gradient) => {
-                    peak = peak.max(self.stops(gradient)?);
-                    continue;
-                }
-                usvg::Paint::RadialGradient(gradient) => {
-                    peak = peak.max(self.stops(gradient)?);
-                    continue;
-                }
-                usvg::Paint::Color(_) => continue,
-            };
-            let (sx, sy) = ts.pre_concat(pattern.transform()).get_scale();
-            let rect = pattern.rect();
-            let (w, h) = ((rect.width() * sx).round(), (rect.height() * sy).round());
-            // resvg draws nothing of a tile smaller than a pixel.
-            if w < 1.0 || h < 1.0 {
-                continue;
+    /// A path's fill and stroke. Points less than `small` from the origin make
+    /// no shape that is too large ([`small_reach`]).
+    #[inline(always)]
+    fn paints(
+        &mut self,
+        path: &usvg::Path,
+        ts: &Transform,
+        clamp: &Clamp,
+        small: f32,
+    ) -> Option<f64> {
+        let (fill, stroke) = (path.fill(), path.stroke());
+        // `small` leaves room for three times as far ([`is_path_too_large`]).
+        let pen = stroke.map_or(0.0, |s| s.width().get() * s.miterlimit().get());
+        let bounds = path.data().bounds();
+        let reach = reach(bounds.left(), bounds.top(), bounds.right(), bounds.bottom());
+        let is_small = reach + pen < small;
+        if !is_small {
+            // It may take the outline of the path to tell.
+            self.charge(path.data().len() / 16)?;
+            if is_path_too_large(path, *ts, *clamp, self.moved) {
+                return None;
             }
-            let ts = Transform::from_scale(w / rect.width(), h / rect.height());
-            let size = (f64::from(w), f64::from(h));
-            let tile = size.0 * size.1;
-            let clamp = Clamp {
-                plain: size,
-                ..*clamp
-            };
-            let content = self.nodes(pattern.root(), &ts, &clamp, PART_NODES)?;
-            peak = peak.max(tile + content);
+        }
+        let mut peak = 0.0;
+        for paint in [fill.map(|f| f.paint()), stroke.map(|s| s.paint())] {
+            if let Some(paint) = paint
+                && !matches!(paint, usvg::Paint::Color(_))
+            {
+                peak = self.paint(paint, ts, clamp)?.max(peak);
+            }
         }
         Some(peak)
+    }
+
+    /// What a path is filled or stroked with: a pattern draws its content into
+    /// a tile of its own, the pattern's box at the path's scale, and a gradient
+    /// copies its stops.
+    #[inline(never)]
+    fn paint(&mut self, paint: &usvg::Paint, ts: &Transform, clamp: &Clamp) -> Option<f64> {
+        let pattern = match paint {
+            usvg::Paint::Color(_) => return Some(0.0),
+            usvg::Paint::LinearGradient(gradient) => return self.stops(gradient),
+            usvg::Paint::RadialGradient(gradient) => return self.stops(gradient),
+            usvg::Paint::Pattern(pattern) => pattern,
+        };
+        let (sx, sy) = ts.pre_concat(pattern.transform()).get_scale();
+        let rect = pattern.rect();
+        let (w, h) = ((rect.width() * sx).round(), (rect.height() * sy).round());
+        // resvg draws nothing of a tile smaller than a pixel.
+        if w < 1.0 || h < 1.0 {
+            return Some(0.0);
+        }
+        let ts = Transform::from_scale(w / rect.width(), h / rect.height());
+        let size = (f64::from(w), f64::from(h));
+        let clamp = Clamp {
+            plain: size,
+            ..*clamp
+        };
+        Some(size.0 * size.1 + self.nodes(pattern.root(), &ts, &clamp, PART_NODES)?)
     }
 
     /// A gradient's stops, copied a few times. In linear RGB resvg puts up to
@@ -475,14 +685,12 @@ impl Walk {
     }
 }
 
-/// A GIF's first frame as resvg decodes it: the frame's Image Descriptor size
-/// (not the logical screen `imagesize` reads), whose RGBA frame, indexed
-/// buffer and resvg's pixmap are alive together (9 bytes a pixel, 2.25 layer
-/// pixels).
-fn gif_area(data: &[u8]) -> Option<f64> {
+/// The size of a GIF's first frame as resvg decodes it: the frame's Image
+/// Descriptor size (not the logical screen `imagesize` reads).
+fn gif_size(data: &[u8]) -> Option<(f32, f32)> {
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
     let mut decoder = options.read_info(std::io::Cursor::new(data)).ok()?;
     let frame = decoder.next_frame_info().ok()??;
-    Some(f64::from(frame.width) * f64::from(frame.height) * 9.0 / 4.0)
+    Some((f32::from(frame.width), f32::from(frame.height)))
 }

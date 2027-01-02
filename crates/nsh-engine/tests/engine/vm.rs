@@ -117,7 +117,7 @@ fn kept(entry: &std::path::Path) -> std::path::PathBuf {
 #[cfg(feature = "nshs")]
 fn of_app(app: App) -> Bundle {
     // (What does not compile is logged only.)
-    let _ = env_logger::builder().try_init();
+    crate::logs::capture();
     // (Compiled ahead, as the bundler builds for QuickJS.)
     let cache = std::env::temp_dir().join("nsh-engine-tests-nshs");
     let bundle = Bundle::nshs(app.entry.to_string_lossy().replace('\\', "/"), app.source)
@@ -152,7 +152,7 @@ pub(crate) fn source(code: String) -> Bundle {
     #[cfg(feature = "nshs")]
     if nshs() {
         // (What does not compile is logged only.)
-        let _ = env_logger::builder().try_init();
+        crate::logs::capture();
         let last = LAST.with_borrow(Clone::clone);
         return match last {
             Some(app) if app.code == code => of_app(app),

@@ -1080,7 +1080,9 @@ fn a_rust_text_field_clears_after_typing_on((engine, rx): (Engine, Receiver<Moun
     control.dispatch_event(clear, EventKind::Press, EventPayload::None);
     let after = until(&rx, |b| shows(b, "name "));
     let value = after.iter().flat_map(|b| &b.items).find_map(|i| match i {
-        MountItem::InputValue { id, text, count } if *id == input => Some((text.clone(), *count)),
+        MountItem::InputValue { id, text, count } if *id == input => {
+            Some((text.clone(), *count & 0xff_ffff))
+        }
         _ => None,
     });
     assert_eq!(value, Some((String::new(), 2)));
@@ -8875,10 +8877,17 @@ mount(() => (
         // Without a value the calendar would open on the month of the day the
         // test runs on.
         let props = &format!(r#"defaultMonth="2026-12-01" {props}"#);
-        let source = source
-            .replace("DISABLED", disabled)
-            .replace("PROPS", props)
-            .replace("START", start);
+        // (A prop is given once: nshs takes no second one.)
+        let source = [
+            "disabledMatcher={matcher}",
+            "onChange={(e: any) => change(e.value)}",
+        ]
+        .into_iter()
+        .filter(|given| props.contains(given.split_inclusive('=').next().unwrap()))
+        .fold(source.to_owned(), |source, given| source.replace(given, ""))
+        .replace("DISABLED", disabled)
+        .replace("PROPS", props)
+        .replace("START", start);
         let (engine, rx) = start_in(
             &source,
             Environment {
@@ -9716,7 +9725,7 @@ fn a_base_number_input_steps_its_field_and_refuses_text_that_is_no_number() {
             .flat_map(|b| &b.items)
             .filter_map(|i| match i {
                 MountItem::InputValue { id, text, count } if *id == field => {
-                    Some((text.clone(), *count))
+                    Some((text.clone(), *count & 0xff_ffff))
                 }
                 _ => None,
             })

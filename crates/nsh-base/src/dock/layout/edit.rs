@@ -76,12 +76,40 @@ impl PaneTree {
 
     /// Move a panel to a new home without ever removing it from the tree's
     /// perspective, so the caller never reports a drag as a removal. A no-op
-    /// when the tree cannot resolve `target`.
+    /// when the tree cannot resolve `target`, when splitting a node whose sole
+    /// panel is `panel`, or when moving `panel` to its current slot without
+    /// changing activation.
     pub fn move_panel(&mut self, panel: impl Into<PanelId>, target: InsertTarget) -> EditResult {
         let panel = panel.into();
         self.edit(|tree| {
             if !tree.can_insert(target) {
                 return false;
+            }
+            match target {
+                InsertTarget::Split { node, .. }
+                    if tree.node_holds_only_panel(node, panel.as_str()) =>
+                {
+                    return false;
+                }
+                InsertTarget::Tabs { node, ix, activate } => {
+                    if let Some(path) = tree.path_of_node(node)
+                        && let NodeKind::Tabs { panels, active_ix } =
+                            tree.node_at_mut(&path).kind_mut()
+                        && let Some(current_ix) =
+                            panels.iter().position(|p| p.as_str() == panel.as_str())
+                    {
+                        let last_ix = panels.len() - 1;
+                        let landing_ix = ix.unwrap_or(last_ix).min(last_ix);
+                        if landing_ix == current_ix {
+                            if activate && *active_ix != current_ix {
+                                *active_ix = current_ix;
+                                return true;
+                            }
+                            return false;
+                        }
+                    }
+                }
+                InsertTarget::Split { .. } => {}
             }
             let detached = tree.detach_panel(panel.as_str());
             let inserted = tree.apply_insert(panel, target);
@@ -174,6 +202,27 @@ impl PaneTree {
 }
 
 impl PaneTree {
+    /// Whether `panel` is the sole panel inside the subtree rooted at `node`.
+    fn node_holds_only_panel(&self, node: NodeId, panel: &str) -> bool {
+        let Some(target) = self.find_node(node) else {
+            return false;
+        };
+        let mut found = false;
+        let mut only = true;
+        target.walk(&mut |candidate| {
+            if let NodeKind::Tabs { panels, .. } = candidate.kind_ref() {
+                for id in panels {
+                    if id.as_str() == panel && !found {
+                        found = true;
+                    } else {
+                        only = false;
+                    }
+                }
+            }
+        });
+        found && only
+    }
+
     /// Whether [`Self::apply_insert`] can resolve `target`.
     fn can_insert(&self, target: InsertTarget) -> bool {
         match target {
@@ -721,5 +770,233 @@ mod tests {
         );
         assert!(result.changed());
         assert!(tree.contains_panel(panel(3)));
+    }
+
+    #[test]
+    fn splitting_a_sole_panel_group_beside_itself_is_a_no_op() {
+        let (mut tree, tabs) = tree_with_one_group();
+        assert!(tree.split(tabs, panel(2), Placement::Right, None).changed());
+        let root = tree.root().id();
+        assert!(
+            tree.set_sizes(root, vec![Some(px(200.)), Some(px(300.))])
+                .changed()
+        );
+        let before = tree.clone();
+
+        // Same-axis, cross-axis, and explicit-size self-splits must keep the
+        // group's NodeId and explicit slot size intact.
+        for (placement, size) in [
+            (Placement::Right, None),
+            (Placement::Bottom, None),
+            (Placement::Left, Some(px(120.))),
+        ] {
+            let result = tree.move_panel(
+                panel(1),
+                InsertTarget::Split {
+                    node: tabs,
+                    placement,
+                    size,
+                },
+            );
+            assert!(!result.changed());
+            assert_eq!(tree, before);
+            assert!(tree.find_node(tabs).is_some());
+        }
+
+        // Splitting a sole-panel root split (or `RootKind::Any` sole-panel root)
+        // beside itself must also be a no-op with zero node reallocations.
+        let (mut root_tree, sole_tabs) = tree_with_one_group();
+        let sole_root = root_tree.root().id();
+        let before_root = root_tree.clone();
+        for placement in [Placement::Bottom, Placement::Right] {
+            let result = root_tree.move_panel(
+                panel(1),
+                InsertTarget::Split {
+                    node: sole_root,
+                    placement,
+                    size: None,
+                },
+            );
+            assert!(!result.changed());
+            assert_eq!(root_tree, before_root);
+            assert_eq!(root_tree.root().id(), sole_root);
+            assert!(root_tree.find_node(sole_tabs).is_some());
+        }
+
+        let mut any_tree = PaneTree::new(RootKind::Any);
+        let any_tabs = any_tree.set_root_tabs_for_test(vec![panel(1)], 0);
+        any_tree.normalize();
+        let before_any = any_tree.clone();
+        let result = any_tree.move_panel(
+            panel(1),
+            InsertTarget::Split {
+                node: any_tabs,
+                placement: Placement::Right,
+                size: None,
+            },
+        );
+        assert!(!result.changed());
+        assert_eq!(any_tree, before_any);
+
+        // Insert-on-move for an absent panel beside a sole-panel group still works.
+        let result = root_tree.move_panel(
+            panel(9),
+            InsertTarget::Split {
+                node: sole_tabs,
+                placement: Placement::Right,
+                size: None,
+            },
+        );
+        assert!(result.changed());
+        assert!(root_tree.contains_panel(panel(9)));
+        assert!(root_tree.is_normalized());
+    }
+
+    #[test]
+    fn splitting_a_panel_beside_its_own_multi_panel_group_creates_a_sibling() {
+        let (mut tree, tabs) = tree_with_one_group();
+        assert!(
+            tree.insert_panel(
+                panel(2),
+                InsertTarget::Tabs {
+                    node: tabs,
+                    ix: None,
+                    activate: false,
+                },
+            )
+            .changed()
+        );
+
+        let result = tree.move_panel(
+            panel(1),
+            InsertTarget::Split {
+                node: tabs,
+                placement: Placement::Right,
+                size: None,
+            },
+        );
+
+        assert!(result.changed());
+        assert!(tree.is_normalized());
+        let new_group = tree
+            .find_panel_node(panel(1))
+            .expect("panel 1 lives in a new sibling group");
+        assert_ne!(new_group, tabs);
+        let PaneRef::Tabs { panels, .. } = tree.find_node(tabs).unwrap().kind() else {
+            panic!()
+        };
+        assert_eq!(panels, [panel(2)]);
+        let PaneRef::Tabs { panels, .. } = tree.find_node(new_group).unwrap().kind() else {
+            panic!()
+        };
+        assert_eq!(panels, [panel(1)]);
+    }
+
+    #[test]
+    fn moving_a_tab_to_its_current_slot_keeps_the_active_tab_intact() {
+        let (mut tree, tabs) = tree_with_one_group();
+        for n in [2, 3] {
+            assert!(
+                tree.insert_panel(
+                    panel(n),
+                    InsertTarget::Tabs {
+                        node: tabs,
+                        ix: None,
+                        activate: false,
+                    },
+                )
+                .changed()
+            );
+        }
+        let before = tree.clone();
+
+        // Moving the active tab onto its own slot with `activate: false` must
+        // not shift `active_ix` to its neighbour or report a change.
+        let result = tree.move_panel(
+            panel(1),
+            InsertTarget::Tabs {
+                node: tabs,
+                ix: Some(0),
+                activate: false,
+            },
+        );
+        assert!(!result.changed());
+        assert_eq!(tree, before);
+
+        // Same-slot move with `activate: true` on the already-active tab is a no-op.
+        let result = tree.move_panel(
+            panel(1),
+            InsertTarget::Tabs {
+                node: tabs,
+                ix: Some(0),
+                activate: true,
+            },
+        );
+        assert!(!result.changed());
+        assert_eq!(tree, before);
+
+        // Moving an inactive tab to its own slot (`Some(ix)`, `None`, or
+        // out-of-range clamped to last) without activating is a no-op.
+        for (p, ix) in [(panel(2), Some(1)), (panel(3), None), (panel(3), Some(99))] {
+            let result = tree.move_panel(
+                p,
+                InsertTarget::Tabs {
+                    node: tabs,
+                    ix,
+                    activate: false,
+                },
+            );
+            assert!(!result.changed());
+            assert_eq!(tree, before);
+        }
+
+        // Moving an inactive tab to its own slot with `activate: true` updates
+        // `active_ix` in place and reports a change.
+        let result = tree.move_panel(
+            panel(2),
+            InsertTarget::Tabs {
+                node: tabs,
+                ix: Some(1),
+                activate: true,
+            },
+        );
+        assert!(result.changed());
+        let PaneRef::Tabs { panels, active_ix } = tree.find_node(tabs).unwrap().kind() else {
+            panic!()
+        };
+        assert_eq!(panels, [panel(1), panel(2), panel(3)]);
+        assert_eq!(active_ix, 1);
+
+        let result = tree.move_panel(
+            panel(3),
+            InsertTarget::Tabs {
+                node: tabs,
+                ix: None,
+                activate: true,
+            },
+        );
+        assert!(result.changed());
+        let PaneRef::Tabs { panels, active_ix } = tree.find_node(tabs).unwrap().kind() else {
+            panic!()
+        };
+        assert_eq!(panels, [panel(1), panel(2), panel(3)]);
+        assert_eq!(active_ix, 2);
+
+        // A real same-group reorder still moves the panel to the requested slot.
+        let result = tree.move_panel(
+            panel(1),
+            InsertTarget::Tabs {
+                node: tabs,
+                ix: Some(2),
+                activate: true,
+            },
+        );
+        assert!(result.changed());
+        assert!(tree.is_normalized());
+        let PaneRef::Tabs { panels, active_ix } = tree.find_node(tabs).unwrap().kind() else {
+            panic!()
+        };
+        assert_eq!(panels, [panel(2), panel(3), panel(1)]);
+        assert_eq!(active_ix, 2);
     }
 }

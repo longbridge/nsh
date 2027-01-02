@@ -954,7 +954,7 @@ final class Mounter {
                 case SCROLL_BY: {
                     View v = views.get(b.getInt());
                     float dx = b.getFloat(), dy = b.getFloat();
-                    if (v instanceof ScrollBox) ((ScrollBox) v).scrollByPx(px(dx), px(dy));
+                    if (v instanceof ScrollBox) ((ScrollBox) v).scrollByPx(dx * density, dy * density);
                     break;
                 }
                 case REFRESHING: {
