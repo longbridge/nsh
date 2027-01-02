@@ -170,8 +170,11 @@ public final class InputCompositionRegression extends Instrumentation {
         held.append(bold);
         method.commitText(" two", 1);
         method.setSelection(5, 5);
+        android.view.autofill.AutofillId autofill = field.edit.getAutofillId();
         field.setValue("", field.count);
         check(field.edit.getText() == held, "emptying the field restarts its keyboard");
+        check(field.edit.getAutofillId().equals(autofill), "emptying the field changes its autofill id");
+        check(field.edit.getAutofillType() == View.AUTOFILL_TYPE_TEXT, "the field takes no autofill");
         check(held.length() == 0 && field.edit.getSelectionStart() == 0 && field.edit.getSelectionEnd() == 0,
                 "the emptied field holds \"" + held + "\"");
         field.edit.onTextContextMenuItem(undo);
@@ -182,6 +185,7 @@ public final class InputCompositionRegression extends Instrumentation {
         check(held.toString().equals("new"), "after it was emptied the field takes \"" + held + "\"");
         check(held.getSpans(0, 3, android.text.style.StyleSpan.class).length == 0, "the new text is bold");
         InputBox fresh = input(host);
+        check(!fresh.edit.getAutofillId().equals(autofill), "two fields share an autofill id");
         configure(fresh, 0xff000000, false, true, true, 2, lineHeightDp);
         fresh.edit.onCreateInputConnection(new EditorInfo()).commitText("new", 1);
         check(lineHeights(held) == lineHeights(fresh.edit.getText()), "the new text has " + lineHeights(held) + " line heights");

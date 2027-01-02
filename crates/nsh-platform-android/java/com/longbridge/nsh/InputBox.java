@@ -74,7 +74,10 @@ final class InputBox extends FrameLayout implements Node {
     private boolean applying;
     /** The text changed without a new `Editable` and its undo history ({@link #refill}), which no longer fits it. */
     private boolean undoStale;
-    /** The saved state of an input nobody has typed in: restored, the undo history is empty ({@link #empty}). */
+    /**
+     * The saved state of the first input made, before anything was typed: restored, the undo history is empty, which
+     * no public call only does ({@link #empty}).
+     */
     private static android.os.Parcelable newInput;
     /** The keyboard's last edit was a Delete key, which the engine takes: the text deleted is still in the field. */
     private boolean deleteKey;
@@ -270,6 +273,18 @@ final class InputBox extends FrameLayout implements Node {
             }
 
             @Override
+            public boolean getFreezesText() {
+                // `newInput` has no text: one with it is restored with `setText`.
+                return newInput != null && super.getFreezesText();
+            }
+
+            @Override
+            public int getAutofillType() {
+                // Nor an autofill id, which Android gives a field that can be filled as it is made, and restores.
+                return newInput == null ? View.AUTOFILL_TYPE_NONE : super.getAutofillType();
+            }
+
+            @Override
             public void sendAccessibilityEventUnchecked(AccessibilityEvent event) {
                 // The app empties the field ({@link #empty}): a screen reader hears that the content changed, as from
                 // `setText`, not that the user deleted it.
@@ -419,6 +434,7 @@ final class InputBox extends FrameLayout implements Node {
                 if (reportsScroll) post(InputBox.this::reportScroll);
             }
         };
+        if (newInput == null) newInput = edit.onSaveInstanceState();
         edit.setBackground(new ColorDrawable(0));
         edit.setPadding(0, 0, 0, 0);
         edit.setIncludeFontPadding(false);
@@ -1970,24 +1986,11 @@ final class InputBox extends FrameLayout implements Node {
             if (span instanceof CharacterStyle || span instanceof ParagraphStyle) content.removeSpan(span);
         }
         edit.endBatchEdit();
-        if (newInput == null) newInput = newInput(edit.getContext());
         edit.onRestoreInstanceState(newInput);
         undoStale = false;
         // The action key submits a word without the end of its composition.
         composing = null;
         return true;
-    }
-
-    /** {@link #newInput}: Android has no public call that only forgets the undo history. */
-    private static android.os.Parcelable newInput(android.content.Context context) {
-        EditText input = new EditText(context) {
-            @Override
-            public boolean getFreezesText() {
-                return false; // A state with a text is restored with `setText`.
-            }
-        };
-        input.setSelection(0); // With neither a text nor a selection there is no state.
-        return input.onSaveInstanceState();
     }
 
     /**
