@@ -2,8 +2,8 @@
 //! panel of it is ordered front, so a tooltip that showed as the pointer
 //! rested on a window behind brought that window over the one in use, and so
 //! did a hover card. Only what the user opens there comes forward with its
-//! window: a right press leaves the window where it is, and the menu would
-//! be covered.
+//! window: a right press or an assistive technology leaves the window where it
+//! is, and the menu would be covered.
 //!
 //! An app that is not active orders no window over others, so the check says
 //! that it is skipped then. Its windows are transparent.
@@ -21,7 +21,7 @@ use nsh_platform_macos::{
     objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained},
     objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
-        NSEventModifierFlags, NSEventType, NSWindow, NSWindowStyleMask,
+        NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{
         NSArray, NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSSize,
@@ -119,6 +119,13 @@ fn press(app: &NSApplication, window: &NSWindow, kinds: [NSEventType; 2]) {
     }
 }
 
+/// Opens the menu in `view` as an assistive technology does (`AXShowMenu`).
+fn show_menu(view: &NSView) -> bool {
+    // SAFETY: it takes nothing and returns a BOOL.
+    let opened: bool = unsafe { msg_send![view, accessibilityPerformShowMenu] };
+    opened || view.subviews().iter().any(|view| show_menu(&view))
+}
+
 pub(super) fn run() {
     SHOWN.store(0, Ordering::SeqCst);
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
@@ -207,6 +214,15 @@ pub(super) fn run() {
         Some(front.clone()),
         "a hover card brought its window over the one a press in it opened"
     );
+    hide();
+
+    assert!(show_menu(&surface.view()), "no view opens a menu");
+    assert!(until(&app, has_panel), "`AXShowMenu` opened no menu");
+    assert_eq!(
+        first(),
+        Some(behind.clone()),
+        "the menu an assistive technology opened is behind a window"
+    );
     close();
-    println!("overlay_window_order: only a menu opened by a press brings its window forward");
+    println!("overlay_window_order: only a menu the user opens brings its window forward");
 }

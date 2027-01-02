@@ -106,7 +106,7 @@ thread_local! {
     static LOOKED: Cell<usize> = const { Cell::new(0) };
     /// See [`refocusing`].
     static REFOCUSING: Cell<bool> = const { Cell::new(false) };
-    /// The window of the last press in a root view and the one that had the
+    /// The window of the last press ([`note_press`]) and the one that had the
     /// keyboard then, by their numbers ([`in_use`]).
     static PRESSED: Cell<(NSInteger, NSInteger)> = const { Cell::new((0, 0)) };
 }
@@ -465,9 +465,12 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     crate::sight::moved();
 }
 
-/// Notes a press in a root view of `window`, or in one of its overlays.
-pub(crate) fn note_press(window: &NSWindow) {
-    PRESSED.set((window.windowNumber(), key_number(window)));
+/// Notes that the user acts on `view`, in a window or in an overlay: a press,
+/// or an action of an assistive technology.
+pub(crate) fn note_press(view: &NSView) {
+    if let Some(window) = view.window() {
+        PRESSED.set((window.windowNumber(), key_number(&window)));
+    }
 }
 
 /// Whether the user works in `window`: it has the keyboard, or was pressed

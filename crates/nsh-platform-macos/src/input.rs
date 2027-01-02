@@ -2208,6 +2208,7 @@ pub(crate) fn accessibility_press(surface: &Surface, view: &NshView) -> bool {
     if !takes_accessibility_press(surface, view) {
         return false;
     }
+    crate::popup::note_press(view.ns());
     if crate::access::perform_named(view, "activate") {
         return true;
     }
@@ -2258,6 +2259,7 @@ pub(crate) fn accessibility_span_press(
     let Some(events) = span_events(surface, view, node) else {
         return false;
     };
+    crate::popup::note_press(view.ns());
     activate(surface, node, events, "accessibility");
     true
 }
@@ -2281,6 +2283,7 @@ pub(crate) fn accessibility_show_menu(surface: &Surface, view: &NshView) -> bool
     if !takes_accessibility_show_menu(surface, view) {
         return false;
     }
+    crate::popup::note_press(view.ns());
     let rtl = surface.mounter.try_borrow().is_ok_and(|m| m.rtl);
     let (id, size) = {
         let s = view.state();
