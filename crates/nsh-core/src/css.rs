@@ -173,7 +173,8 @@ fn basis(w: &str) -> Option<&str> {
 /// Whether `s` is CSS's `currentColor` keyword (ASCII case insensitive, as
 /// CSS keywords are).
 pub(crate) fn is_current_color(s: &str) -> bool {
-    s.trim().eq_ignore_ascii_case("currentcolor")
+    const WORD: &str = "currentcolor";
+    s.eq_ignore_ascii_case(WORD) || (s.len() > WORD.len() && s.trim().eq_ignore_ascii_case(WORD))
 }
 
 /// The spans of `s` that are the word `currentColor` (in any case), not

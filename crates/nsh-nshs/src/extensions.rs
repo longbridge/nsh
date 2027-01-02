@@ -136,8 +136,9 @@ impl ExtensionCode {
         ui_sets: &[nsh_core::element::Registry],
     ) -> Result<(Self, Vec<std::path::PathBuf>), Error> {
         let path = path.replace('\\', "/");
-        let (dir, file) = path.rsplit_once('/').unwrap_or(("", &path));
-        let sources = hot::Sources::of_extension(&path, format!("ext/{id}/"));
+        let path = &*resolve::unprefixed(&path);
+        let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+        let sources = hot::Sources::of_extension(path, format!("ext/{id}/"));
         let options = Options {
             ui_sets,
             ..Options::default()
@@ -154,7 +155,7 @@ impl ExtensionCode {
         }
         let name = |path: &str| under(&base, path).unwrap_or(path).to_owned();
         let code = Self {
-            entry: name(&path),
+            entry: name(path),
             files: texts.iter().map(|(n, t)| (name(n), t.clone())).collect(),
             found: (found.iter())
                 .map(|(importer, of)| {

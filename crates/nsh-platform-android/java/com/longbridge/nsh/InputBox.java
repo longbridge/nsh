@@ -14,11 +14,14 @@ import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextWatcher;
 import android.text.method.ArrowKeyMovementMethod;
+import android.text.style.CharacterStyle;
 import android.text.style.LineHeightSpan;
+import android.text.style.ParagraphStyle;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -71,8 +74,15 @@ final class InputBox extends FrameLayout implements Node {
     private boolean applying;
     /** The text changed without a new `Editable` and its undo history ({@link #refill}), which no longer fits it. */
     private boolean undoStale;
+    /**
+     * The saved state of the first input made, before anything was typed: restored, the undo history is empty, which
+     * no public call only does ({@link #empty}).
+     */
+    private static android.os.Parcelable newInput;
     /** The keyboard's last edit was a Delete key, which the engine takes: the text deleted is still in the field. */
     private boolean deleteKey;
+    /** The text the keyboard composes (a word it may still change), for the keys {@link KeyConnection} reports. */
+    private CharSequence composing;
     private boolean configured;
     /** The input type of the last props ({@link InputType}). */
     private int inputType;
@@ -263,6 +273,29 @@ final class InputBox extends FrameLayout implements Node {
             }
 
             @Override
+            public boolean getFreezesText() {
+                // `newInput` has no text: one with it is restored with `setText`.
+                return newInput != null && super.getFreezesText();
+            }
+
+            @Override
+            public int getAutofillType() {
+                // Nor an autofill id, which Android gives a field that can be filled as it is made, and restores.
+                return newInput == null ? View.AUTOFILL_TYPE_NONE : super.getAutofillType();
+            }
+
+            @Override
+            public void sendAccessibilityEventUnchecked(AccessibilityEvent event) {
+                // The app empties the field ({@link #empty}): a screen reader hears that the content changed, as from
+                // `setText`, not that the user deleted it.
+                if (applying && isCursorVisible() && event.getEventType() == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+                    event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+                    event.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT);
+                }
+                super.sendAccessibilityEventUnchecked(event);
+            }
+
+            @Override
             public void getFocusedRect(android.graphics.Rect r) {
                 // Android's directional search measures the views it could go to by this too, and TextView answers
                 // with the caret, a sliver at one side: a wide control beyond the field came out nearer, so an arrow
@@ -401,6 +434,7 @@ final class InputBox extends FrameLayout implements Node {
                 if (reportsScroll) post(InputBox.this::reportScroll);
             }
         };
+        if (newInput == null) newInput = edit.onSaveInstanceState();
         edit.setBackground(new ColorDrawable(0));
         edit.setPadding(0, 0, 0, 0);
         edit.setIncludeFontPadding(false);
@@ -980,12 +1014,10 @@ final class InputBox extends FrameLayout implements Node {
      * connection rather than with key events.
      */
     private final class KeyConnection extends InputConnectionWrapper {
-        /** The text being composed (a word the keyboard may still change). */
-        private CharSequence composing;
-
         KeyConnection(InputConnection target) {
             super(target, true);
             deleteKey = false;
+            composing = null;
         }
 
         @Override
@@ -1309,8 +1341,8 @@ final class InputBox extends FrameLayout implements Node {
         // before its caret) keeps the caret after it, where an input method
         // reads the text it moves through.
         boolean atEnd = start == selection && selection == edit.length();
-        boolean refilled = atEnd && refill(text);
-        if (!refilled) {
+        boolean kept = text.isEmpty() && empty() || atEnd && refill(text);
+        if (!kept) {
             edit.setText(usesLineHeightSpans ? styledWithLineHeight(text) : text);
             undoStale = false;
         } else if (usesLineHeightSpans) {
@@ -1941,6 +1973,33 @@ final class InputBox extends FrameLayout implements Node {
         while (i < len && s.charAt(i) != '\n') i++;
         if (i < len) i++;
         return i;
+    }
+
+    /**
+     * Empties the focused field (a message sent) as an edit: `setText` restarts the keyboard's input, and Android drops
+     * what the keyboard types until it has heard of that. What else `setText` forgets is forgotten here: the undo
+     * history, the styles of pasted text and the word composed. False for an editor's hidden input ({@link #refill}).
+     */
+    private boolean empty() {
+        Editable content = edit.getText();
+        if (!edit.isFocused() || !edit.isCursorVisible() || content == null) return false;
+        // The end of the batch tells the keyboard where the caret is now, before it types on.
+        edit.beginBatchEdit();
+        // Without the filters, as in `refill`.
+        InputFilter[] filters = content.getFilters();
+        content.setFilters(new InputFilter[0]);
+        content.delete(0, content.length());
+        content.setFilters(filters);
+        // The styles of pasted text can outlast it, and would be those of the text typed next.
+        for (Object span : content.getSpans(0, 0, Object.class)) {
+            if (span instanceof CharacterStyle || span instanceof ParagraphStyle) content.removeSpan(span);
+        }
+        edit.endBatchEdit();
+        edit.onRestoreInstanceState(newInput);
+        undoStale = false;
+        // The action key submits a word without the end of its composition.
+        composing = null;
+        return true;
     }
 
     /**

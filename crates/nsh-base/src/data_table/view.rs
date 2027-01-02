@@ -1553,8 +1553,9 @@ fn row_number(dt: Dt, row: Memo<Option<usize>>) -> impl IntoElement {
 }
 
 /// What marks a cell besides its row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct CellFlags {
+    in_range: Option<ReadSignal<bool>>,
     selected: bool,
     column_selected: bool,
     active: bool,
@@ -1636,13 +1637,14 @@ fn cell_content(
         })
     };
     let flags = {
-        let cell_marks = dt.cell_marks;
+        let dt = dt.clone();
         computed(move || {
-            let (sel_cell, sel_col, active_cell) = cell_marks.get();
+            let (sel_cell, sel_col, active_cell, has_range) = dt.cell_marks.get();
             let (Some(row), Some(def)) = (row.get(), def.get()) else {
                 return CellFlags::default();
             };
             CellFlags {
+                in_range: has_range.then(|| dt.range_mark(next_cell_key(), row, def)),
                 selected: sel_cell == Some((row, def)),
                 column_selected: sel_col == Some(def),
                 active: active_cell == Some((row, def)),
@@ -1687,9 +1689,14 @@ fn cell_content(
                 None => v,
             })
             .role(AccessibilityRole::Cell)
-            .accessibility_state(move || AccessibilityState {
-                selected: flags.get().selected || flags.get().column_selected,
-                ..AccessibilityState::default()
+            .accessibility_state(move || {
+                let f = flags.get();
+                AccessibilityState {
+                    selected: f.selected
+                        || f.column_selected
+                        || f.in_range.is_some_and(|mark| mark.get()),
+                    ..AccessibilityState::default()
+                }
             })
             // Out of flow at a size of fixed points, as the row is: a text
             // that changes as the table scrolls lays out its cell alone.

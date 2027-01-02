@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 
-use nsh_core::{CornerRadii, Points};
+use nsh_core::{ClipPath, CornerRadii, Points, Size};
 use windows::{
     Graphics::{IGeometrySource2D, IGeometrySource2D_Impl},
     System::DispatcherQueueController,
@@ -26,7 +26,8 @@ use windows::{
         Foundation::HWND,
         Graphics::{
             Direct2D::{
-                D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1CreateFactory, ID2D1Factory, ID2D1Geometry,
+                D2D1_COMBINE_MODE_INTERSECT, D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1CreateFactory,
+                ID2D1Factory, ID2D1Geometry,
             },
             Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute},
         },
@@ -113,6 +114,16 @@ pub(crate) fn compositor() -> Result<Compositor> {
     })
 }
 
+/// Where a frame drew a backdrop view (`windows={{ backdrop }}`): its
+/// composition placement, optional `clipPath` (in logical points), and the
+/// window DPI scale used to map clip-path lengths into physical pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BackdropPlacement {
+    pub(crate) placement: Placement,
+    pub(crate) clip_path: Option<ClipPath>,
+    pub(crate) scale: f32,
+}
+
 /// The blur under one window's backdrop views: a target in the window's
 /// lower slot, and a sprite of the brush per view.
 pub(crate) struct Backdrops {
@@ -131,6 +142,8 @@ pub(crate) struct Backdrops {
 struct Outline {
     size: (i32, i32),
     radii: CornerRadii,
+    scale: f32,
+    clip_path: Option<ClipPath>,
 }
 
 impl IGeometrySource2D_Impl for Outline_Impl {}
@@ -151,7 +164,36 @@ impl IGeometrySource2DInterop_Impl for Outline_Impl {
 impl Outline {
     fn geometry(&self, factory: &ID2D1Factory) -> Result<ID2D1Geometry> {
         let rect = crate::geom::rect(0.0, 0.0, self.size.0 as f32, self.size.1 as f32);
-        crate::decor::rounded_path(factory, rect, self.radii)
+        let box_geometry = crate::decor::rounded_path(factory, rect, self.radii)?;
+        let Some(clip_path) = &self.clip_path else {
+            return Ok(box_geometry);
+        };
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        let logical_size = Size::new(
+            Points(self.size.0 as f32 / scale),
+            Points(self.size.1 as f32 / scale),
+        );
+        let clip_geometry =
+            crate::decor::clip_path_geometry(factory, clip_path, logical_size, scale)?;
+        // SAFETY: COM calls on live objects from `factory`; the sink is closed
+        // before the combined geometry is returned.
+        unsafe {
+            let combined = factory.CreatePathGeometry()?;
+            let sink = combined.Open()?;
+            box_geometry.CombineWithGeometry(
+                &clip_geometry,
+                D2D1_COMBINE_MODE_INTERSECT,
+                None,
+                0.05,
+                &sink,
+            )?;
+            sink.Close()?;
+            combined.cast()
+        }
     }
 }
 
@@ -165,14 +207,24 @@ struct Sprite {
     mask: CompositionGeometricClip,
     corners: CompositionRoundedRectangleGeometry,
     /// What was applied last.
-    applied: Option<Placement>,
+    applied: Option<BackdropPlacement>,
 }
 
 impl Sprite {
     /// Moving a view keeps its geometry. Only a new outline needs a path.
-    fn update_clip(&self, compositor: &Compositor, p: &Placement, size: Vector2) -> Result<()> {
-        if self.applied.is_some_and(|old| {
-            old.size == p.size && old.radii == p.radii && old.continuous == p.continuous
+    fn update_clip(
+        &self,
+        compositor: &Compositor,
+        bp: &BackdropPlacement,
+        size: Vector2,
+    ) -> Result<()> {
+        let p = &bp.placement;
+        if self.applied.as_ref().is_some_and(|old| {
+            old.placement.size == p.size
+                && old.placement.radii == p.radii
+                && old.placement.continuous == p.continuous
+                && old.clip_path == bp.clip_path
+                && (bp.clip_path.is_none() || old.scale == bp.scale)
         }) {
             return Ok(());
         }
@@ -180,7 +232,9 @@ impl Sprite {
             continuous: p.continuous,
             ..CornerRadii::circular(p.radii.map(Points).into())
         };
-        if let Some(r) = crate::decor::uniform_radius(radii) {
+        if bp.clip_path.is_none()
+            && let Some(r) = crate::decor::uniform_radius(radii)
+        {
             self.corners.SetSize(size)?;
             self.corners.SetCornerRadius(Vector2 { X: r, Y: r })?;
             return self.mask.SetGeometry(&self.corners);
@@ -188,6 +242,8 @@ impl Sprite {
         let source: IGeometrySource2D = Outline {
             size: p.size,
             radii,
+            scale: bp.scale,
+            clip_path: bp.clip_path.clone(),
         }
         .into();
         let path = compositor.CreatePathGeometryWithPath(&CompositionPath::Create(&source)?)?;
@@ -229,7 +285,7 @@ impl Backdrops {
 
     /// Shows the blur at each of `at` (where a frame drew the backdrop
     /// views, in paint order), making or dropping sprites as needed.
-    pub(crate) fn place(&mut self, at: &[Placement]) -> Result<()> {
+    pub(crate) fn place(&mut self, at: &[BackdropPlacement]) -> Result<()> {
         if self.sprites.len() > at.len() {
             let children = self.root.Children()?;
             while self.sprites.len() > at.len() {
@@ -259,10 +315,11 @@ impl Backdrops {
                 applied: None,
             });
         }
-        for (s, p) in self.sprites.iter_mut().zip(at) {
-            if s.applied == Some(*p) {
+        for (s, bp) in self.sprites.iter_mut().zip(at) {
+            if s.applied.as_ref() == Some(bp) {
                 continue;
             }
+            let p = &bp.placement;
 
             // The ancestors' clip, window pixels: the outer visual spans
             // from the window's corner to the clip's far corner.
@@ -297,8 +354,8 @@ impl Backdrops {
                 Y: p.size.1 as f32,
             };
             s.sprite.SetSize(size)?;
-            s.update_clip(&self.compositor, p, size)?;
-            s.applied = Some(*p);
+            s.update_clip(&self.compositor, bp, size)?;
+            s.applied = Some(bp.clone());
         }
         Ok(())
     }
@@ -318,5 +375,171 @@ impl Drop for Backdrops {
                 std::mem::size_of::<BOOL>() as u32,
             )
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{ClipInset, Style, StyleValue};
+
+    use super::*;
+
+    fn factory() -> ID2D1Factory {
+        // SAFETY: standalone Direct2D factory for geometry hit-testing.
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None) }
+            .expect("Direct2D factory")
+    }
+
+    fn contains(geometry: &ID2D1Geometry, x: f32, y: f32) -> bool {
+        // SAFETY: COM call on a live geometry from the test's factory.
+        unsafe {
+            geometry
+                .FillContainsPoint(Vector2 { X: x, Y: y }, None, 0.05)
+                .expect("FillContainsPoint")
+                .as_bool()
+        }
+    }
+
+    fn parse_clip(css: &str) -> ClipPath {
+        let mut style = Style::default();
+        style
+            .set("clipPath", StyleValue::Str(css))
+            .expect("valid clipPath");
+        style.view.clip_path().cloned().expect("parsed clipPath")
+    }
+
+    #[test]
+    fn outline_geometry_clips_to_inset_with_rounded_corners() {
+        let factory = factory();
+        let inset = ClipPath::Inset(
+            ClipInset::new()
+                .top(Points(10.0))
+                .bottom(Points(10.0))
+                .left(Points(20.0))
+                .right(Points(20.0))
+                .rounded(Points(8.0)),
+        );
+
+        // 1.0x scale: 100x60 px, inset rect is [20, 10, 80, 50] with r = 8 px.
+        let g1 = Outline {
+            size: (100, 60),
+            radii: CornerRadii::default(),
+            scale: 1.0,
+            clip_path: Some(inset.clone()),
+        }
+        .geometry(&factory)
+        .unwrap();
+        assert!(contains(&g1, 50.0, 30.0));
+        assert!(!contains(&g1, 19.0, 30.0));
+        assert!(!contains(&g1, 50.0, 9.0));
+        // Outside the 8 px rounded corner at (20, 10) vs inside it.
+        assert!(!contains(&g1, 21.0, 11.0));
+        assert!(contains(&g1, 25.0, 15.0));
+
+        // 1.5x scale: 150x90 px, inset rect scales to [30, 15, 120, 75] with r = 12 px.
+        let g15 = Outline {
+            size: (150, 90),
+            radii: CornerRadii::default(),
+            scale: 1.5,
+            clip_path: Some(inset),
+        }
+        .geometry(&factory)
+        .unwrap();
+        assert!(contains(&g15, 75.0, 45.0));
+        assert!(!contains(&g15, 25.0, 45.0));
+        assert!(contains(&g15, 31.0, 45.0));
+        assert!(!contains(&g15, 31.5, 16.5));
+        assert!(contains(&g15, 38.0, 23.0));
+
+        // Negative inset stays clipped to the view's own box bounds.
+        let negative = ClipPath::Inset(ClipInset::new().inset(Points(-10.0)));
+        let g_neg = Outline {
+            size: (100, 60),
+            radii: CornerRadii::default(),
+            scale: 1.0,
+            clip_path: Some(negative),
+        }
+        .geometry(&factory)
+        .unwrap();
+        assert!(contains(&g_neg, 50.0, 30.0));
+        assert!(!contains(&g_neg, -5.0, 30.0));
+        assert!(!contains(&g_neg, 105.0, 30.0));
+    }
+
+    #[test]
+    fn outline_geometry_clips_to_polygon_fill_rules_and_scale() {
+        let factory = factory();
+        let nonzero = parse_clip("polygon(nonzero, 50% 5%, 80% 95%, 5% 38%, 95% 38%, 20% 95%)");
+        let evenodd = parse_clip("polygon(evenodd, 50% 5%, 80% 95%, 5% 38%, 95% 38%, 20% 95%)");
+
+        for (scale, size) in [(1.0f32, (100, 100)), (1.5f32, (150, 150))] {
+            let g_nz = Outline {
+                size,
+                radii: CornerRadii::default(),
+                scale,
+                clip_path: Some(nonzero.clone()),
+            }
+            .geometry(&factory)
+            .unwrap();
+            let g_eo = Outline {
+                size,
+                radii: CornerRadii::default(),
+                scale,
+                clip_path: Some(evenodd.clone()),
+            }
+            .geometry(&factory)
+            .unwrap();
+
+            // Self-intersecting center: included under NonZero, hole under EvenOdd.
+            assert!(contains(&g_nz, 50.0 * scale, 50.0 * scale));
+            assert!(!contains(&g_eo, 50.0 * scale, 50.0 * scale));
+            // Upper tip: inside under both fill rules.
+            assert!(contains(&g_nz, 50.0 * scale, 20.0 * scale));
+            assert!(contains(&g_eo, 50.0 * scale, 20.0 * scale));
+            // Outside the star: excluded under both.
+            assert!(!contains(&g_nz, 10.0 * scale, 10.0 * scale));
+            assert!(!contains(&g_eo, 10.0 * scale, 10.0 * scale));
+        }
+
+        // Absolute point offsets in a polygon scale with `scale` (10 pt -> 15 px at 1.5x).
+        let framed = parse_clip(
+            "polygon(10px 10px, calc(100% - 10px) 10px, calc(100% - 10px) calc(100% - 10px), 10px calc(100% - 10px))",
+        );
+        let g_scaled = Outline {
+            size: (150, 150),
+            radii: CornerRadii::default(),
+            scale: 1.5,
+            clip_path: Some(framed),
+        }
+        .geometry(&factory)
+        .unwrap();
+        assert!(!contains(&g_scaled, 12.0, 75.0));
+        assert!(contains(&g_scaled, 18.0, 75.0));
+        assert!(contains(&g_scaled, 132.0, 75.0));
+        assert!(!contains(&g_scaled, 138.0, 75.0));
+    }
+
+    #[test]
+    fn outline_geometry_intersects_clip_path_with_view_corner_radii() {
+        let factory = factory();
+        let triangle = parse_clip("polygon(0% 0%, 100% 0%, 0% 100%)");
+
+        for (scale, size) in [(1.0f32, (100, 100)), (1.5f32, (150, 150))] {
+            let g = Outline {
+                size,
+                radii: CornerRadii::all(Points(30.0 * scale)),
+                scale,
+                clip_path: Some(triangle.clone()),
+            }
+            .geometry(&factory)
+            .unwrap();
+
+            // Inside the triangle, but cut off by the view's rounded top-left corner.
+            assert!(!contains(&g, 5.0 * scale, 5.0 * scale));
+            // Inside both the triangle and the rounded box.
+            assert!(contains(&g, 25.0 * scale, 25.0 * scale));
+            // Inside the rounded box, but outside the triangle.
+            assert!(!contains(&g, 75.0 * scale, 75.0 * scale));
+        }
     }
 }

@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Core, Key, NO_KEY, Positional};
 use crate::{
@@ -129,20 +129,18 @@ impl<M: TextEngine> Core<M> {
             // Removed by an earlier handler of this round (its owner went):
             // it hears nothing more, and its target, which may read what
             // went with that owner, is not asked.
-            if !watches.borrow().measures.iter().any(|k| k.id == w.id) {
+            if watches.borrow().measure_at(w.id).is_none() {
                 continue;
             }
             let now = untracked(|| (w.target)()).and_then(|id| self.measure_in_root(id));
             if now == w.last {
                 continue;
             }
-            if let Some(kept) = watches
-                .borrow_mut()
-                .measures
-                .iter_mut()
-                .find(|k| k.id == w.id)
             {
-                kept.last = now;
+                let mut borrowed = watches.borrow_mut();
+                if let Some(i) = borrowed.measure_at(w.id) {
+                    borrowed.measures[i].last = now;
+                }
             }
             // Gone or not laid out: nothing to place, and the next element
             // found is heard.
@@ -153,11 +151,8 @@ impl<M: TextEngine> Core<M> {
                 log::error!(target: "js", "a measure watch failed: {message}");
             }
             self.apply_actions();
-            self.measure_ran.push(w.id);
-            match self.measure_runs.iter_mut().find(|(id, _)| *id == w.id) {
-                Some((_, runs)) => *runs += 1,
-                None => self.measure_runs.push((w.id, 1)),
-            }
+            self.measure_ran.insert(w.id);
+            *self.measure_runs.entry(w.id).or_insert(0) += 1;
             ran = true;
         }
         self.measure_seen = seen;
@@ -173,11 +168,7 @@ impl<M: TextEngine> Core<M> {
     /// that something else made, and keeps it to hear in the next commit.
     pub(super) fn settle_measure_watches(&mut self) {
         let restless = |id: u32| {
-            self.measure_ran.contains(&id)
-                && self
-                    .measure_runs
-                    .iter()
-                    .any(|&(of, runs)| of == id && runs > 1)
+            self.measure_ran.contains(&id) && self.measure_runs.get(&id).copied().unwrap_or(0) > 1
         };
         if !self.measure_ran.iter().any(|&id| restless(id)) {
             return;
@@ -194,13 +185,9 @@ impl<M: TextEngine> Core<M> {
         let _entered = self.components.runtime.enter();
         for (id, target) in targets {
             let now = untracked(|| target()).and_then(|node| self.measure_in_root(node));
-            if let Some(kept) = watches
-                .borrow_mut()
-                .measures
-                .iter_mut()
-                .find(|k| k.id == id)
-            {
-                kept.last = now;
+            let mut borrowed = watches.borrow_mut();
+            if let Some(i) = borrowed.measure_at(id) {
+                borrowed.measures[i].last = now;
             }
         }
         log::warn!(
@@ -602,45 +589,149 @@ impl<M: TextEngine> Core<M> {
     /// For each of `nodes`, its index and its ancestors' among their parents'
     /// children, from below `top` down: what orders nodes as the tree does.
     /// `None` for one that is not `top` or below it.
-    fn tree_paths(&self, top: Key, nodes: &[Option<NodeId>]) -> Vec<Option<Vec<u32>>> {
+    pub(super) fn tree_paths(&self, top: Key, nodes: &[Option<NodeId>]) -> Vec<Option<Vec<u32>>> {
+        // Keep short groups and adjacent siblings off the hash table path.
+        // Index a wide parent only after repeated scans of its children.
+        const INDEX_MIN_CHILDREN: usize = 32;
+        const MAP_SCAN_FACTOR: usize = 8;
+        const ANCESTOR_TRACK_SCANNED: usize = 16;
+
+        enum ChildLookup {
+            Scanning { last_pos: usize, scanned: usize },
+            Mapped(FxHashMap<Key, u32>),
+        }
+
+        #[inline]
+        fn build_child_map(children: &[Key]) -> FxHashMap<Key, u32> {
+            let mut map = FxHashMap::with_capacity_and_hasher(children.len(), Default::default());
+            for (i, &c) in children.iter().enumerate() {
+                map.insert(c, i as u32);
+            }
+            map
+        }
+
+        /// Finds `key` in `children`, checking adjacent positions to `hint`
+        /// first. Returns `(position, extra_elements_scanned)`.
+        #[inline]
+        fn find_near(children: &[Key], key: Key, hint: usize) -> Option<(usize, usize)> {
+            let next = hint + 1;
+            if children.get(next) == Some(&key) {
+                return Some((next, 0));
+            }
+            if let Some(prev) = hint.checked_sub(1)
+                && children.get(prev) == Some(&key)
+            {
+                return Some((prev, 0));
+            }
+            if children.get(hint) == Some(&key) {
+                return Some((hint, 0));
+            }
+            // After a reorder the next item can be near the start of a
+            // wide parent. Scanning the tail first would visit every other
+            // child on a short backwards jump.
+            children
+                .iter()
+                .position(|&c| c == key)
+                .map(|pos| (pos, pos + 1))
+        }
+
+        impl ChildLookup {
+            #[inline]
+            fn position(&mut self, children: &[Key], key: Key) -> Option<u32> {
+                match self {
+                    Self::Mapped(map) => map.get(&key).copied(),
+                    Self::Scanning { last_pos, scanned } => {
+                        let (pos, steps) = find_near(children, key, *last_pos)?;
+                        *last_pos = pos;
+                        *scanned += steps;
+                        if *scanned >= children.len() * MAP_SCAN_FACTOR {
+                            *self = Self::Mapped(build_child_map(children));
+                        }
+                        Some(pos as u32)
+                    }
+                }
+            }
+        }
+
+        let can_index = nodes.len() > 16;
+        let lookup_ancestor = |parent: Key,
+                               child: Key,
+                               indices: &mut Option<FxHashMap<Key, ChildLookup>>|
+         -> Option<u32> {
+            let children = &self.nodes[parent as usize].children;
+            if !can_index || children.len() < INDEX_MIN_CHILDREN {
+                return children
+                    .iter()
+                    .position(|&c| c == child)
+                    .map(|at| at as u32);
+            }
+            if let Some(entry) = indices.as_mut().and_then(|m| m.get_mut(&parent)) {
+                return entry.position(children, child);
+            }
+            let pos = children.iter().position(|&c| c == child)?;
+            if pos + 1 >= ANCESTOR_TRACK_SCANNED {
+                indices.get_or_insert_with(FxHashMap::default).insert(
+                    parent,
+                    ChildLookup::Scanning {
+                        last_pos: pos,
+                        scanned: pos + 1,
+                    },
+                );
+            }
+            Some(pos as u32)
+        };
+
         let mut paths: Vec<Option<Vec<u32>>> = Vec::with_capacity(nodes.len());
         let mut last_parent = NO_KEY;
+        let mut last_parent_scanned = 0usize;
+        let mut indices: Option<FxHashMap<Key, ChildLookup>> = None;
+
         for node in nodes {
             let key = node.and_then(|id| self.key(id).ok());
             let parent = key.map_or(NO_KEY, |key| self.nodes[key as usize].parent);
             let path = key.and_then(|key| {
                 if parent == NO_KEY || parent != last_parent || key == top {
-                    return self.tree_path(top, key);
+                    last_parent_scanned = 0;
+                    // Room for most trees: growing it costs more than the walk.
+                    let mut path = Vec::with_capacity(16);
+                    let mut cur = key;
+                    while cur != top {
+                        let p = self.nodes[cur as usize].parent;
+                        if p == NO_KEY {
+                            return None;
+                        }
+                        let at = lookup_ancestor(p, cur, &mut indices)?;
+                        path.push(at);
+                        cur = p;
+                    }
+                    path.reverse();
+                    return Some(path);
                 }
                 // A sibling of the last one takes the same way.
                 let mut path = paths.last()?.clone()?;
-                *path.last_mut()? = self.child_index(parent, key)?;
+                let last_slot = path.last_mut()?;
+                let children = &self.nodes[parent as usize].children;
+                let pos = if let Some(entry) = indices.as_mut().and_then(|m| m.get_mut(&parent)) {
+                    entry.position(children, key)?
+                } else {
+                    let (pos, steps) = find_near(children, key, *last_slot as usize)?;
+                    if steps > 0 && can_index && children.len() >= INDEX_MIN_CHILDREN {
+                        last_parent_scanned += steps;
+                        if last_parent_scanned >= children.len() * MAP_SCAN_FACTOR {
+                            indices
+                                .get_or_insert_with(FxHashMap::default)
+                                .insert(parent, ChildLookup::Mapped(build_child_map(children)));
+                        }
+                    }
+                    pos as u32
+                };
+                *last_slot = pos;
                 Some(path)
             });
-            paths.push(path);
             last_parent = parent;
+            paths.push(path);
         }
         paths
-    }
-
-    fn tree_path(&self, top: Key, mut key: Key) -> Option<Vec<u32>> {
-        // Room for most trees: growing it costs more than the walk.
-        let mut path = Vec::with_capacity(16);
-        while key != top {
-            let parent = self.nodes[key as usize].parent;
-            if parent == NO_KEY {
-                return None;
-            }
-            path.push(self.child_index(parent, key)?);
-            key = parent;
-        }
-        path.reverse();
-        Some(path)
-    }
-
-    fn child_index(&self, parent: Key, key: Key) -> Option<u32> {
-        let children = &self.nodes[parent as usize].children;
-        children.iter().position(|&c| c == key).map(|at| at as u32)
     }
 
     /// Resolves the scroll watches' targets and runs those whose target

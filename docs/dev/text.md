@@ -20,7 +20,8 @@
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform` (`capitalize` starts words where browsers do: after
   any punctuation or symbol but an apostrophe, a middle dot or `_` inside a word; `style::capitalize`), `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
-  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
+  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down using the text's
+  height after any font size adjustment), and `fontSmoothing`.
   `fontSmoothing` defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance.
   Choose `antialiased` for grayscale antialiasing, or set `auto` explicitly to reset an inherited value.
   The setting affects drawing only and stays out of

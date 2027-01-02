@@ -21,7 +21,7 @@ async function walk(app: App, inner = () => 0) {
   return places;
 }
 
-for (const platform of ["macos", "windows", "linux"]) {
+for (const platform of ["macos", "windows", "linux", "web"]) {
   test(`${platform}: a focused row is never behind a bar`, async () => {
     const behind = (await walk(await start("inset", platform))).filter(([, y]) => y < 64 || y + 48 > HEIGHT - 80);
     expect(behind).toEqual([]);

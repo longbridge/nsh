@@ -916,7 +916,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         VScroll(Context context) {
             super(context);
-            glide = new Glide(context);
+            glide = new Glide(context, true);
         }
 
         boolean scrollsRows() {
@@ -1001,6 +1001,12 @@ final class ScrollBox extends FrameLayout implements Node {
             cancel.recycle();
             endSheetTouch(true);
             return false;
+        }
+
+        @Override
+        public boolean onGenericMotionEvent(MotionEvent e) {
+            if (!enabled && e.getActionMasked() == MotionEvent.ACTION_SCROLL) return false;
+            return super.onGenericMotionEvent(e);
         }
 
         @Override
@@ -1155,7 +1161,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
         HScroll(Context context) {
             super(context);
-            glide = new Glide(context);
+            glide = new Glide(context, false);
         }
 
         /**
@@ -1194,6 +1200,12 @@ final class ScrollBox extends FrameLayout implements Node {
             super.dispatchTouchEvent(cancel);
             cancel.recycle();
             return false;
+        }
+
+        @Override
+        public boolean onGenericMotionEvent(MotionEvent e) {
+            if (!enabled && e.getActionMasked() == MotionEvent.ACTION_SCROLL) return false;
+            return super.onGenericMotionEvent(e);
         }
 
         @Override
@@ -1741,7 +1753,9 @@ final class ScrollBox extends FrameLayout implements Node {
      * The fling of the platform scroll views, run here: the same
      * {@code OverScroller} call as {@code ScrollView.fling} /
      * {@code HorizontalScrollView.fling} (so the same curve), without its
-     * overfling past the end and plus a shift.
+     * overfling past the end and plus a shift. On the same axis too:
+     * some systems (HyperOS 3.0.15, Honor's Android 17) have another curve
+     * on each.
      * The platform's fling keeps its scroller private and sets the position
      * its curve reached every frame ({@code computeScroll}): a
      * {@code scrollTo} during it (the core's anchoring {@code ScrollBy}, as
@@ -1756,6 +1770,7 @@ final class ScrollBox extends FrameLayout implements Node {
         /** {@code OverScroller}'s default duration, which {@code ScrollView.smoothScrollBy} uses. */
         private static final int SMOOTH_SCROLL_MS = 250;
         private final OverScroller curve;
+        private final boolean vertical;
         private int shift;
         private int last;
         private boolean bounded;
@@ -1764,8 +1779,18 @@ final class ScrollBox extends FrameLayout implements Node {
         /** The bounded curve's end and direction; no direction for an animated scroll. */
         private int max, dir;
 
-        Glide(Context context) {
+        Glide(Context context, boolean vertical) {
             curve = new OverScroller(context);
+            this.vertical = vertical;
+        }
+
+        private void fling(int pos, int velocity, int min, int max) {
+            if (vertical) curve.fling(0, pos, 0, velocity, 0, 0, min, max, 0, 0);
+            else curve.fling(pos, 0, velocity, 0, min, max, 0, 0, 0, 0);
+        }
+
+        private int position() {
+            return vertical ? curve.getCurrY() : curve.getCurrX();
         }
 
         void start(int pos, int velocity, int max, boolean bounces) {
@@ -1780,11 +1805,11 @@ final class ScrollBox extends FrameLayout implements Node {
                 // never shows, yet it kept running there. Content that grew under it (a page appended to a
                 // list resting at its end) let the clamped positions through: the view jumped past where the
                 // fling had stopped and sprang back.
-                curve.fling(pos, 0, velocity, 0, 0, Math.max(0, max), 0, 0, 0, 0);
+                fling(pos, velocity, 0, this.max);
             } else {
                 // Keep the release curve but consume deltas against the live view.
                 // A layout or anchor adjustment must not restart the curve.
-                curve.fling(0, 0, velocity, 0, Integer.MIN_VALUE, Integer.MAX_VALUE, 0, 0, 0, 0);
+                fling(0, velocity, Integer.MIN_VALUE, Integer.MAX_VALUE);
             }
         }
 
@@ -1802,12 +1827,13 @@ final class ScrollBox extends FrameLayout implements Node {
             dir = 0;
             shift = 0;
             last = 0;
-            curve.startScroll(from, 0, to - from, 0, SMOOTH_SCROLL_MS);
+            if (vertical) curve.startScroll(0, from, 0, to - from, SMOOTH_SCROLL_MS);
+            else curve.startScroll(from, 0, to - from, 0, SMOOTH_SCROLL_MS);
         }
 
         /** Where a running animated scroll goes, else `at`; a fling is caught where it is. */
         int goal(int at) {
-            return running() && smooth ? curve.getFinalX() + shift : at;
+            return running() && smooth ? (vertical ? curve.getFinalY() : curve.getFinalX()) + shift : at;
         }
 
         void shift(int d) {
@@ -1825,7 +1851,7 @@ final class ScrollBox extends FrameLayout implements Node {
         /** The position for this frame, or {@code Integer.MIN_VALUE} when not gliding. */
         int step(int current) {
             if (!curve.computeScrollOffset()) return Integer.MIN_VALUE;
-            int pos = curve.getCurrX();
+            int pos = position();
             if (bounded) return pos + shift;
             int target = current + (pos - last);
             last = pos;
@@ -1840,7 +1866,7 @@ final class ScrollBox extends FrameLayout implements Node {
         int absorb(int actual) {
             // Called right after a frame of the curve: the frame that reaches the end also finishes it
             if (!bounded || dir == 0) return 0;
-            int pos = curve.getCurrX();
+            int pos = position();
             if (dir > 0 ? pos < max : pos > 0) return 0;
             int velocity = Math.round(curve.getCurrVelocity()) * dir;
             stop();
@@ -2943,7 +2969,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 pulling = false;
                 // The disc stops short of a long pull: let go, it heads back from where it is, not after a pause.
                 if (refreshIndicator) setPull(Math.min(pull, discTravel()));
-                if (pull >= refreshThreshold * d) {
+                if (e.getActionMasked() == MotionEvent.ACTION_UP && pull >= refreshThreshold * d) {
                     setRefreshing(true);
                     mounter.event(id, Native.REFRESH);
                 } else {

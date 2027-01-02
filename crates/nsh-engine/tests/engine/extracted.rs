@@ -274,13 +274,18 @@ fn an_extensions_files_are_those_of_its_own_package() {
 /// What the installed app ships is no package's: it starts at once.
 #[test]
 fn an_installed_program_does_not_wait() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let dir = Dir::new();
     let assets = dir.put("assets", "bin/tool", "printf package");
-    let installed = dir.put("installed", "bin/tool", "#!/bin/sh\nprintf installed\n");
-    let mode = std::fs::Permissions::from_mode(0o755);
-    std::fs::set_permissions(installed.join("bin/tool"), mode).unwrap();
+    let installed = dir.put("installed", "bin/text", "#!/bin/sh\nprintf installed\n");
+    // `cp` writes the program: were it open for writing here, a process another
+    // test starts meanwhile would inherit it, and it would not start ("Text
+    // file busy").
+    let copied = std::process::Command::new("/bin/sh")
+        .args(["-ec", "cp text tool; chmod 755 tool"])
+        .current_dir(installed.join("bin"))
+        .status()
+        .unwrap();
+    assert!(copied.success());
     let comparison = extracted::compare(&assets);
     let tool = r#""asset:/bin/tool""#;
     let mut paths = TrustedPaths::default();

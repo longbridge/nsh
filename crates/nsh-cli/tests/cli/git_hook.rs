@@ -1,7 +1,9 @@
 //! `nsh` in a Git hook: the variables Git sets there name the user's
 //! repository, and an nshm's clone is another one.
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
+
+use crate::test_program;
 
 struct Directory(std::path::PathBuf);
 impl Drop for Directory {
@@ -95,14 +97,14 @@ fn a_hook_leaves_the_users_repository_alone() {
     git(&repo, "commit -q -m app");
     git(&repo, "worktree add -q -b feature ../linked");
     let hook = repo.join(".git/hooks/pre-commit");
-    write(
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    test_program::write(
         &hook,
         &format!(
             "#!/bin/sh\ncd app && NSH_HOME='{}' '{nsh}' test --changed\n",
             root.join("other-home").display()
         ),
     );
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
 
     let state =
         || git(&repo, "config remote.origin.url") + &git(&repo, "for-each-ref --format=%(refname)");

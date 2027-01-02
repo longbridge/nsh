@@ -182,9 +182,9 @@ Markdown），以及按 schema 的 `renderHTML` 写出的 HTML，邮件、文档
 
 ### 粘贴和拖入的文件
 
-文件交给应用，由应用决定它们变成什么（图片节点、附件、指向上传副本的链接）；编辑器不为它们插入任何内容，选区保持不变，应用在选区处插入自己生成的内容。粘贴图片或在文件管理器中复制的文件时调用 `onPasteFiles`，参数为 `{ paste: { files, tooLarge, uris, text, html } }`：`files` 是带字节的图片（`{ name, mime, data }`），`uris` 是被复制文件的 `file:` URL，`text` 和 `html` 是随文件一起复制的文字（从 Office 复制时会同时带上选区截图和文字），应用可改为插入文字。在原生平台上，收到事件的应用可以读取这些 URL 对应的文件，范围与粘贴到 `Input` 时相同。`pasteMaxSize` 指定读取每个文件的字节上限。超过上限的文件以 `{ name, mime, size }` 列在 `tooLarge` 中，即使所有文件都超过了上限。在桌面平台上，从其他应用拖到编辑器上的文件或网页链接调用它的 `onFileDrop`，参数为 `{ uris, mimeTypes, links }`，与[视图的文件拖放](./view.md#桌面文件拖放)相同；`onFileDragEnter` / `onFileDragLeave` 跟随拖动，可用于显示「松开以添加附件」之类的提示。没有 `onFileDrop` 时，拖入的文件和链接交给外层监听的视图。
+文件交给应用，由应用决定它们变成什么（图片节点、附件、指向上传副本的链接）；编辑器不为它们插入任何内容，选区保持不变，应用在选区处插入自己生成的内容。粘贴图片或在文件管理器中复制的文件时调用 `onPasteFiles`，参数为 `{ paste: { files, tooLarge, uris, text, html } }`：`files` 是带字节的图片（`{ name, mime, data }`），`uris` 是被复制文件的 `file:` URL，`text` 和 `html` 是随文件一起复制的文字（从 Office 复制时会同时带上选区截图和文字），应用可改为插入文字。在原生平台上，收到事件的应用可以读取这些 URL 对应的文件，范围与粘贴到 `Input` 时相同。`pasteMaxSize` 指定读取每个文件的字节上限。超过上限的文件以 `{ name, mime, size }` 列在 `tooLarge` 中，即使所有文件都超过了上限。在桌面平台上，从其他应用拖到编辑器上的文件或网页链接调用它的 `onFileDrop`，参数为 `{ uris, mimeTypes, links }`，与[视图的文件拖放](./view.md#桌面文件拖放)相同；`onFileDragEnter` / `onFileDragLeave` 跟随拖动，可用于显示「松开以添加附件」之类的提示。没有 `onFileDrop` 时，拖入的文件和链接交给外层监听的视图。没有视图接收的链接作为文档里的链接插入。
 
-从其他应用或其他视图拖到编辑器上的文字插在松手的位置：光标移到那里，文字像粘贴一样插入（拖动带 HTML 时一并使用，经过 `transformPasted` 和 `handlePaste`），算一步撤销。目前 iOS 会派发文字拖放；桌面平台和 Android 上文字拖动仍由平台处理。
+从其他应用或其他视图拖到编辑器上的文字插在松手的位置：光标移到那里，文字像粘贴一样插入（拖动带 HTML 时一并使用，经过 `transformPasted` 和 `handlePaste`），算一步撤销。在桌面平台和网页上，文字拖过编辑器时，拖放光标显示它会插在哪里。
 
 ```tsx
 <RichEditor
@@ -225,6 +225,8 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 导出 Markdown 时，文字首尾的 Unicode 空格会移到粗体、斜体和删除线标记外。例如，`**&#160;计划**` 会导出为一个不换行空格，后面紧跟 `**计划**`。
 
 粗体、斜体和删除线可以从软换行处开始或结束。例如，取消同一段落中第二行的加粗后，RichEditor 会把结束标记 `**` 写在软换行之前。重新导入后，第一行仍是粗体。
+
+空段落在导出为 Markdown 再导入后仍会保留。每个空段落多写两个空行，所以两段之间有三个空行时，中间会读出一个空段落。其他 Markdown 阅读器仍将其显示为普通的段落间隔。
 
 同一段中的空行也会保留。例如，`**计划&#10;&#10;下一步**` 导出为 Markdown 再导入后仍是一个段落，两行文字都保持粗体，中间保留一个空行。
 为了保留段末的软换行，RichEditor 会把换行符写成 `&#10;`，把回车符写成 `&#13;`。

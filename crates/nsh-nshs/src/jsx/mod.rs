@@ -34,7 +34,8 @@
 //! the `children` getter; spreads keep getters (`merge(Comp, ...parts)`,
 //! which calls the component, so its props type gives the literal parts'
 //! callbacks their parameter types). A spread whose value changes
-//! (`{...props()}`) is passed as a function.
+//! (`{...props()}`) is passed as a function. The element's type arguments
+//! (`<Choice<"a" | "b"> … />`) are the call's.
 //!
 //! The code is generated as text with holes, parsed
 //! ([`nshs::syntax::parse_expr`]), given the JSX element's span, and the
@@ -54,7 +55,10 @@ mod hot;
 mod scopes;
 mod text;
 
-use std::{cell::Cell, collections::HashMap};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+};
 
 use nshs::{
     diagnostics::{Diagnostic, Diagnostics, FileId, Span},
@@ -132,6 +136,7 @@ pub const HELPERS: &[&str] = &[
     "append",
     "insert",
     "prop",
+    "handler",
     "bindProp",
     "bindUnder",
     "spread",
@@ -282,6 +287,7 @@ impl SyntaxTransform for NshJsx {
             vars: Cell::new(0),
             components: &self.components,
             primitives: imported_primitives(module),
+            functions: functions(module, ns.as_deref()),
             templates: Vec::new(),
             template_ids: HashMap::new(),
             host_props: None,
@@ -366,6 +372,27 @@ fn imported_primitives(module: &Module) -> HashMap<String, Compiled> {
     out
 }
 
+/// The names of `module`'s generic functions (below its namespace `ns`) and of
+/// what it imports.
+fn functions(module: &Module, ns: Option<&str>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for item in &module.items {
+        match item {
+            Item::Function(f) if !f.type_params.is_empty() => {
+                let name = f.name.name.as_str();
+                let own = ns.and_then(|ns| name.strip_prefix(ns)?.strip_prefix('.'));
+                out.insert(own.unwrap_or(name).to_owned());
+            }
+            Item::Import(i) => {
+                let names = i.names.iter().map(|n| &n.local).chain(&i.default);
+                out.extend(names.map(|n| n.name.clone()));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn helper(name: &str) -> usize {
     HELPERS.iter().position(|h| *h == name).expect("a helper")
 }
@@ -402,6 +429,41 @@ impl Gen {
         self.holes.push(e);
         format!("{HOLE}{}", self.holes.len() - 1)
     }
+
+    /// Gives `callee` (what [`Compiler::callee`] returned) the type
+    /// arguments of its element (`<Comp<T> …>`).
+    fn instantiate(&mut self, callee: String, type_args: Vec<TypeExpr>) -> String {
+        let Some(span) = type_args.first().map(TypeExpr::span) else {
+            return callee;
+        };
+        let instantiation = |expr: Expr| Expr {
+            span: expr.span,
+            kind: ExprKind::Instantiation {
+                expr: Box::new(expr),
+                type_args,
+            },
+        };
+        match hole_index(&callee).and_then(|i| self.holes.get_mut(i)) {
+            Some(hole) => {
+                let null = Expr {
+                    kind: ExprKind::Null,
+                    span,
+                };
+                *hole = instantiation(std::mem::replace(hole, null));
+                callee
+            }
+            // (A helper's name.)
+            None => self.hole(instantiation(Expr {
+                kind: ExprKind::Ident(Ident { name: callee, span }),
+                span,
+            })),
+        }
+    }
+}
+
+/// The number of the hole named `name`.
+fn hole_index(name: &str) -> Option<usize> {
+    name.strip_prefix(HOLE)?.parse().ok()
 }
 
 /// How a child's value is written.
@@ -425,6 +487,8 @@ struct Compiler<'s> {
     vars: Cell<usize>,
     components: &'s [(String, String)],
     primitives: HashMap<String, Compiled>,
+    /// The module's generic functions and the names it imports.
+    functions: HashSet<String>,
     templates: Vec<String>,
     template_ids: HashMap<String, usize>,
     /// The props type of the host element whose attributes are compiled
@@ -636,10 +700,7 @@ struct Splice {
 impl VisitMut for Splice {
     fn visit_expr(&mut self, e: &mut Expr) {
         if let ExprKind::Ident(id) = &e.kind
-            && let Some(hole) = id
-                .name
-                .strip_prefix(HOLE)
-                .and_then(|n| n.parse::<usize>().ok())
+            && let Some(hole) = hole_index(&id.name)
                 .and_then(|i| self.holes.get_mut(i))
                 .and_then(Option::take)
         {
@@ -647,5 +708,24 @@ impl VisitMut for Splice {
             return;
         }
         visit::walk_expr(self, e);
+        // The type arguments of a component called directly are the call's:
+        // no value is made of the instantiated function.
+        if let ExprKind::Call {
+            callee, type_args, ..
+        } = &mut e.kind
+            && let ExprKind::Instantiation {
+                expr,
+                type_args: given,
+            } = &mut callee.kind
+        {
+            *type_args = std::mem::take(given);
+            **callee = std::mem::replace(
+                expr,
+                Expr {
+                    kind: ExprKind::Null,
+                    span: callee.span,
+                },
+            );
+        }
     }
 }

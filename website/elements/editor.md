@@ -599,7 +599,7 @@ Folds nest: folding a block keeps the folds inside it folded, so unfolding the b
 `foldRecursive` folds a block and every block inside it, `unfoldRecursive` unfolds them all, `foldLevel(n)` folds
 every block at nesting level `n`, and `foldSelection` (or `foldRange(range)`) folds any lines, wherever folds start.
 `onFoldChange` reports the folded ranges after every change, and `folds()` / `setFolds(ranges)` read and restore
-them, to keep them with the file.
+them, to keep them with the file. A block stays folded through edits around it; an edit of its own lines unfolds it.
 
 ```tsx
 const ranges = signal<EditorFoldRange[]>([]);

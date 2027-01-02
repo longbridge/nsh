@@ -809,12 +809,28 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
         // Deferred: drawn when the swap chain has room (`WM_NSH_PAINT` to
         // the popup). DeviceLost: stop the pass immediately so the host
         // retries with bounded backoff. Failed: tried again on the next frame.
-        match drawn {
-            PopupDrawn::Shown => {}
+        // Redraw: host backdrops were just given up; repaint once more with
+        // `takes_backdrops() == false` so any `backdropFilter` fallback paints.
+        let redraw = match drawn {
+            PopupDrawn::Shown => false,
+            PopupDrawn::Redraw => true,
             PopupDrawn::DeviceLost => return true,
             PopupDrawn::Deferred | PopupDrawn::Failed => continue,
-        }
+        };
         popup.preview.set(preview);
+        if redraw {
+            popup.drawn.set(None);
+            // SAFETY: posts a custom wake message to a popup window owned by this thread.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(popup.hwnd),
+                    crate::window::WM_NSH_PAINT,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+            continue;
+        }
         if popup.shift.get() != (0, 0) && popup.composition.has_backdrops() {
             // This frame brought the blur: the next one is drawn unshifted.
             popup.drawn.set(None);
@@ -1854,7 +1870,14 @@ mod tests {
             continuous: false,
             alpha: 1.0,
         };
-        preview.popup.composition.backdrops_placed(&[at]);
+        preview
+            .popup
+            .composition
+            .backdrops_placed(&[crate::backdrop::BackdropPlacement {
+                placement: at,
+                clip_path: None,
+                scale: 1.0,
+            }]);
         if !preview.popup.composition.has_backdrops() {
             return; // Windows 10: no blur.
         }
@@ -2063,5 +2086,101 @@ mod tests {
         unsafe { DestroyWindow(view.hwnd()).unwrap() };
         assert!(!exists(last));
         assert!(CLOSED.with_borrow(|c| c.is_empty()));
+    }
+
+    #[test]
+    fn popup_backdrop_give_up_posts_redraw_and_completes_on_next_paint() {
+        use windows::Win32::{
+            Graphics::DirectComposition::{DCompositionCreateDevice2, IDCompositionDesktopDevice},
+            UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW},
+        };
+
+        if !crate::backdrop::supported() || crate::gfx::get().is_err() {
+            return;
+        }
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = view.surface().clone();
+        // SAFETY: shows the test host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let overlay = NshView::new(47, nsh_core::ViewKind::View);
+        {
+            let mut s = overlay.state_mut();
+            s.frame = crate::geom::rect(10.0, 10.0, 100.0, 60.0);
+            s.props.beyond_root = true;
+            s.style.windows_backdrop = Some(nsh_core::WindowsBackdrop::default());
+            s.style.effects = Some(std::sync::Arc::new(nsh_core::Effects {
+                backdrop_filters: vec![nsh_core::Filter::Blur(Points(12.0))],
+                ..nsh_core::Effects::default()
+            }));
+        }
+        overlay.insert_before(&surface.root, None);
+
+        sync(&surface);
+        let popup = surface
+            .popups
+            .list
+            .borrow()
+            .first()
+            .cloned()
+            .expect("popup opened");
+        assert!(popup.composition.takes_backdrops());
+
+        // Occupy the popup's upper composition slot so `backdrops_placed` hits `give_up`.
+        // SAFETY: plain DirectComposition calls on the test's own popup window.
+        let other: IDCompositionDesktopDevice = unsafe { DCompositionCreateDevice2(None) }.unwrap();
+        let taken = unsafe { other.CreateTargetForHwnd(popup.hwnd, true) }.unwrap();
+
+        let drain_paint = |hwnd: HWND| -> usize {
+            let mut count = 0;
+            let mut msg = MSG::default();
+            // SAFETY: drains queued `WM_NSH_PAINT` messages for this thread's test popup.
+            while unsafe {
+                PeekMessageW(
+                    &mut msg,
+                    Some(hwnd),
+                    crate::window::WM_NSH_PAINT,
+                    crate::window::WM_NSH_PAINT,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool()
+            {
+                count += 1;
+            }
+            count
+        };
+        let _ = drain_paint(popup.hwnd);
+
+        assert!(!paint(&surface, None));
+        assert!(!popup.composition.takes_backdrops());
+        assert!(
+            popup.drawn.get().is_none(),
+            "give_up must leave popup.drawn as None so the redraw runs"
+        );
+        assert!(
+            drain_paint(popup.hwnd) >= 1,
+            "give_up must post WM_NSH_PAINT to the popup"
+        );
+
+        // Second paint runs with `takes_backdrops() == false`, records `drawn`,
+        // and subsequent idle paints do not re-dirty or post another redraw.
+        assert!(
+            surface.paint_until(|| popup.drawn.get().is_some()),
+            "popup redraw after give_up must complete"
+        );
+        let presents = popup.swap.borrow().as_ref().unwrap().presents();
+        assert_eq!(presents, 2, "frame 1 (give_up) + frame 2 (fallback)");
+        let _ = drain_paint(popup.hwnd);
+        assert!(!paint(&surface, None));
+        assert!(popup.drawn.get().is_some());
+        assert_eq!(popup.swap.borrow().as_ref().unwrap().presents(), presents);
+        assert_eq!(drain_paint(popup.hwnd), 0);
+
+        drop(taken);
+        clear(&surface, view.hwnd());
+        // SAFETY: destroys the test host window owned by this thread.
+        unsafe { DestroyWindow(view.hwnd()).unwrap() };
     }
 }

@@ -844,7 +844,6 @@ impl<M: TextEngine> Core<M> {
     /// near: a `ScrollTo` from where it is headed. None away from the
     /// edges.
     pub(super) fn auto_scroll(&mut self) -> Option<(NodeId, Command)> {
-        use crate::platform::Os;
         let count = self.nodes.len();
         let drag = self.drag.active.as_deref()?;
         // Listed again only when nodes came or went.
@@ -928,12 +927,8 @@ impl<M: TextEngine> Core<M> {
                 }
                 None => scroll.target.map_or(scroll.offset, |(_, to)| to),
             };
-            // The room before the content, which offsets before 0 show. The
-            // browser host keeps none.
-            let lead = match self.components.environment.os {
-                Os::Web => Default::default(),
-                _ => scroll.behavior.content_inset,
-            };
+            // The room before the content, which offsets before 0 show.
+            let lead = scroll.behavior.content_inset;
             let (now, least) = if scroll.horizontal {
                 (offset.0, -lead.left.0)
             } else {

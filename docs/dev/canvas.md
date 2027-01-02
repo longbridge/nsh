@@ -30,8 +30,8 @@
   decoded `AnimationOp`, as `nsh_core::element` does for Rust components): a redraw sends no new graph nodes and keeps its slots. A drawing travels in its own op (`Op::Draw`), recorded into
   a Rust list of its own (`nsh-js` `canvas.rs`): creating animated values while drawing pushes ops of its own. Each
   operation is one variant of `CanvasOp` / `PathOp` with `#[derive(JsOps)]` (`nsh_core::js::ops`): `#[op(code = CV_…)]` reads its fields in order
-  (`OpArg`: numbers or animated values, paints, `Path2D` lists, string unions; an invalid color or font drops the
-  operation, as in HTML Canvas), and `method = …, params = …` / `property = …, initial = …` describe the methods and
+  (`OpArg`: numbers or animated values, paints, `Path2D` lists, string unions; an invalid color or font, or a
+  number that is not finite, drops the operation, as in HTML Canvas), and `method = …, params = …` / `property = …, initial = …` describe the methods and
   properties that only record (`moveTo`, `fillRect`, `lineWidth`, ...): `nsh-js` makes them natively from these specs
   (`CanvasOp::methods` / `properties`) and their declarations are generated (`canvas::declarations`); what has logic
   (overloads, `roundRect`'s radii, `save` / `restore`, gradients, images) is written in `canvas.rs`. The core's decoder

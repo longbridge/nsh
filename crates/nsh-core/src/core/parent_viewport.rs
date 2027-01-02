@@ -221,11 +221,15 @@ impl Asked {
     }
 }
 
-/// What a parent-viewport list is virtualized against in this update.
+/// What a parent-viewport list is virtualized against in this update, in the
+/// points of the view's content: what shows of it at a zoom of 2 is half the
+/// view's size.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OuterInput {
     /// The view.
     pub(super) view: Key,
+    /// The view's zoom: what is asked of it is in the points it scrolls by.
+    pub(super) zoom: f32,
     /// Where the list's content starts in the view's content.
     pub(super) start: f32,
     /// The offset the view's scrolls go to, its pending scrolls included.
@@ -324,9 +328,11 @@ impl<M: TextEngine> Core<M> {
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         let watched = list.watches_scroll_ownership();
         list.set_parent(parent);
+        let watched_changed = watched != list.watches_scroll_ownership();
+        self.mark_relations_dirty();
         // Switching modes changes whether the list watches the scroll
         // lifecycle itself.
-        if watched != list.watches_scroll_ownership() {
+        if watched_changed {
             self.mark(key, dirty::EVENTS);
         }
         let list = self.nodes[key as usize].list.as_mut().expect("list");
@@ -693,6 +699,7 @@ impl<M: TextEngine> Core<M> {
             k = n.parent;
         }
         let view = &self.nodes[outer.view as usize];
+        let mut zoom = 1.0;
         let (offset, viewport, min, max, settled) = if !outer.scrolls {
             let size = if outer.view == self.root {
                 self.viewport
@@ -717,11 +724,12 @@ impl<M: TextEngine> Core<M> {
                 None => {
                     let viewport = main(view.frame.size.width, view.frame.size.height);
                     let (min, max) = scroll_bounds(view)?;
+                    zoom = scroll.zoom;
                     (
-                        scroll_offset(view),
-                        viewport,
-                        min,
-                        max,
+                        scroll_offset(view) / zoom,
+                        viewport / zoom,
+                        min / zoom,
+                        max / zoom,
                         scroll.pending.is_empty() && scroll.asked.is_none(),
                     )
                 }
@@ -730,6 +738,7 @@ impl<M: TextEngine> Core<M> {
         self.nodes[key as usize].list.as_mut()?.outer_anchors = outer_anchors;
         Some(OuterInput {
             view: outer.view,
+            zoom,
             start,
             offset,
             viewport,

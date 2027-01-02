@@ -298,7 +298,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   scroll views) and kept from the pinch's start to its end (`input::WheelLatch`, one per surface): macOS
   `magnifyWithEvent:` (`input.rs` `pinch_event`), Linux GDK's touchpad pinch (its absolute scale turned into changes),
   GPUI's `PinchEvent` (`touchpad_pinch`; its Linux deltas change the absolute scale), the web Safari's `gesturestart` /
-  `gesturechange` / `gestureend` (`nsh.js` `pinchEvent`). Windows and the other browsers report a touchpad pinch as
+  `gesturechange` / `gestureend` (`nsh.js` `pinchEvent`; iOS Safari sends them for two fingers on the screen too, which
+  raise none). Windows and the other browsers report a touchpad pinch as
   Ctrl + wheel, which `onWheel` hears, so they raise no `onPinch`.
 - **`onMouseDown`** (any element): a mouse button went down over it or a view inside it (the DOM's `mousedown`), with
   `onMouseUp`'s payload: `button` names the pressed one and `pressedButton` is the same (`MouseEvent::pressed`; Rust
@@ -819,7 +820,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `window.windowScene`, its `activationState` read when the view moves to a window), UIApplication's
   (`didBecomeActive` / `willResignActive` / `didEnterBackground` / `willEnterForeground`) while it is in no window
   with a scene, by the notification: the scene and `applicationState` still say active during `willDeactivate` /
-  `willResignActive`; Android from `NshView`'s activity: resumed is `active`, paused or started again
+  `willResignActive`. An app extension (`.appex`) may not use `sharedApplication`: its window has a scene as well
+  (`_UIHostedWindowScene`), and while a surface is in none the state is what UIApplication's notifications, which UIKit
+  posts there too, said last, `background` before the first; Android from `NshView`'s activity: resumed is `active`, paused or started again
   `inactive`, stopped `background`, through one `ActivityLifecycleCallbacks` per application, registered by the first
   view attached and kept, which remembers each activity's last state: a view attached again starts from it). The change reaches JS through the engine's thread, and iOS may suspend the
   process seconds after `didEnterBackground` (Android's `onStop` is looser): `background` is for pausing work, and

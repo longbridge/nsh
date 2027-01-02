@@ -2145,9 +2145,7 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     if let Some(appearance) = window_appearance(surface, id) {
         view.ns().setAppearance(Some(&appearance));
     }
-    if crate::file_drop::accepting(surface) {
-        crate::file_drop::register(view.ns());
-    }
+    crate::file_drop::register(surface, view.ns());
     // Screen shaders of its first render were mounted on the root it was under.
     crate::shader::window_opened(surface, view);
     resized(surface, view);

@@ -52,6 +52,10 @@ export function insert(p: Node, v: any, marker?: Node): void {
 export function prop(n: Node, name: string, v: any): void {
   n.props.push(name + "=" + show(v));
 }
+/** `prop` of an event handler written in place. */
+export function handler(n: Node, name: string, v: any): void {
+  prop(n, name, v);
+}
 export function bindProp(n: Node, name: string, f: () => any, made?: boolean): void {
   n.props.push(name + (made === true ? "=made:" : "=bound:") + show(f()));
 }

@@ -502,6 +502,21 @@ impl Editing<'_> {
         self.commit(plan, EditKind::Typing)
     }
 
+    /// Inserts `text` as it is at every selection, a caret after each.
+    pub(crate) fn insert_plain(&mut self, text: &str) -> Outcome {
+        if self.options.read_only {
+            return Outcome::Nothing;
+        }
+        let text = normalize(text);
+        let selections = self.selections.clone();
+        let mut plan = Plan::new(selections.primary_index());
+        for s in selections.all() {
+            let i = plan.edit(s.range(), text.as_str());
+            plan.caret(Place::New(i, text.len()));
+        }
+        self.commit(plan, EditKind::Other)
+    }
+
     /// Pastes `text`: one line per selection when the counts match;
     /// `line_wise` text (copied from carets) goes in as whole lines above
     /// each caret's line.
@@ -2612,6 +2627,17 @@ mod tests {
         t.assert("xyzˇbc");
         t.edit(|cx| cx.replace(vec![(3..5, String::new())]));
         t.assert("xyzˇ");
+    }
+
+    #[test]
+    fn plain_text_goes_in_at_every_selection_with_a_caret_after_it() {
+        let mut t = Test::rust("«ab» «cd»\nˇ");
+        t.edit(|cx| cx.insert_plain("x\r\n("));
+        t.assert("x\n(ˇ x\n(ˇ\nx\n(ˇ");
+        // No text: the selections are deleted.
+        let mut t = Test::rust("«ab» c");
+        t.edit(|cx| cx.insert_plain(""));
+        t.assert("ˇ c");
     }
 
     #[test]

@@ -1244,6 +1244,11 @@ Things that were found the hard way. Read the section of the area you change bef
   layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
   stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
   the input still holds the text deleted: with `setText`, it stopped after one character.
+  A focused input the app empties (a message sent) is emptied as an edit too (`InputBox.empty`): `setText` makes Android
+  start the keyboard's connection again, and the keys sent to the old one until the keyboard hears of it are dropped. An
+  edit keeps what `setText` forgets, so `InputBox` removes the styles of the text that went, and restores the saved state
+  of an untouched field, the one public way to forget the undo history. A screen reader would hear the user delete the
+  text, so that event is made the one `setText` sends.
 - **Android, keyboards change text they have committed**: Gboard makes ". " of two spaces and puts the accent on a
   Vietnamese vowel with `replaceText` (Android 14 and later); other keyboards delete with `deleteSurroundingText` and
   commit again. A `BaseInputConnection` that keeps no text takes these calls and changes nothing, and a key sent with
@@ -1377,7 +1382,9 @@ Things that were found the hard way. Read the section of the area you change bef
   (`scrollToIndex`, `scrollToEnd`, `scrollTo` with `animated`) are the same: `smoothScrollTo` keeps its animation in
   that private scroller, so a list scrolled to a new row at its end went back by the row's growth past its estimate
   once the animation ran on to the target it started with. They run in the glide too (`Glide.scrollTo`: the platform's
-  `startScroll` and duration), and any command stops the glide in flight.
+  `startScroll` and duration), and any command stops the glide in flight. The glide gives its scroller the axis the view
+  scrolls along, as some phones have another curve on each: an unbounded fling at 2000 px/s goes 388 px on X and 906 px
+  on Y on a Redmi 26020RN1AC (HyperOS 3.0.15), one at 3500 px/s 1165 px and 1760 px on an Honor BKQ-AN00 (Android 17).
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
   A parent can move the view without laying it out again (a pager), which reports nothing: a view out of its window is

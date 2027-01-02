@@ -9,7 +9,7 @@
 // activates its pan (`activated`).
 import { clearJsResponder, deliversFiles, setDispatcher, setJsResponder, uncaught } from "native:nsh";
 import { batch, caughtFor, guarded, untracked } from "nsh-reactive";
-import { ViewNode, blobOf, enterEventOf, handlerOf, inEventOf, isAncestor, nodeOf, rootNode, typed } from "nsh:dom";
+import { ViewNode, blobOf, enterEventOf, gone, handlerOf, inEventOf, isAncestor, nodeOf, typed } from "nsh:dom";
 import type { CoalescedSample, GestureResponderEvent, Modifiers, PointerType, ResponderGestureState, TouchPoint } from "nsh:types";
 
 const TOUCH_HANDLERS: Set<string> = new Set<string>([
@@ -306,13 +306,19 @@ function runTouch(id: number, name: string, e: ResponderEvent): any {
   try {
     return h(e);
   } catch (error) {
-    // (The others still run: the gesture goes on.)
-    const node = nodeOf(id);
-    if (!caughtFor(node === undefined ? null : node.owner, error)) uncaught(error);
+    touchThrew(id, error);
     return undefined;
   } finally {
     enterEventOf(before);
   }
+}
+
+/** A touch handler of view `id` threw `error`: the error boundary around the
+ * view shows it and the gesture goes on; without one it ends what the event
+ * still had to do, as on QuickJS and the web. */
+function touchThrew(id: number, error: Error): void {
+  const node = nodeOf(id);
+  if (!caughtFor(node === undefined ? null : node.owner, error)) throw error;
 }
 
 function release(): void {
@@ -372,6 +378,9 @@ function negotiate(kind: string, path: number[], e: ResponderEvent, ours: Ours):
     const before = enterEventOf(id);
     try {
       return h(e, gs) === true;
+    } catch (error) {
+      touchThrew(id, error);
+      return false;
     } finally {
       enterEventOf(before);
     }
@@ -502,7 +511,12 @@ export function terminateRemoved(): void {
   const gone = removed;
   if (gone === null) return;
   removed = null;
-  untracked((): void => runTouch(gone.id, "onResponderTerminate", gone.event));
+  try {
+    untracked((): void => runTouch(gone.id, "onResponderTerminate", gone.event));
+  } catch (error) {
+    // (The change is made: what made it goes on.)
+    uncaught(error);
+  }
 }
 
 /** Makes the files `event` tells of `File`s, over the bytes of `handles`
@@ -520,6 +534,12 @@ function bringFiles(event: any, handles: number[]): void {
   }
 }
 
+/** Whether event `name` is told of a node that left the tree for good: a
+ * closed dialog, a page that slides out. */
+function outlives(name: string): boolean {
+  return name === "onDismiss" || name === "onTransitionStart" || name === "onTransitionEnd";
+}
+
 /** The core's events, delivered to the node's handler (`onPress`). */
 setDispatcher((id: number, name: string, payload: string): void => {
   if (name === "onTouch") {
@@ -534,13 +554,12 @@ setDispatcher((id: number, name: string, payload: string): void => {
   // (Before its handler, whose writes answer this edit, and without one: any
   // write after the edit counts.)
   if (name === "onChange" || name === "$typed") typed(id);
-  const handler = touchHandler(id, name);
-  if (typeof handler !== "function") return;
   const node = nodeOf(id);
-  const owner = node === undefined ? null : node.owner;
-  // (The focus a view had as it went for good: nsh-js frees the view then,
-  // and nothing hears of it.)
-  if (name === "onBlur" && node !== undefined && owner !== null && owner.disposed && !isAncestor(rootNode, node)) return;
+  if (node === undefined) return;
+  const handler = handlerOf(node, name);
+  if (typeof handler !== "function") return;
+  const owner = node.owner;
+  if (owner !== null && owner.disposed && gone(node) && !outlives(name)) return;
   // An empty payload is `undefined` (a press's default event comes encoded).
   const event: any = payload === "" ? undefined : JSON.parse(payload);
   if (name === "onPaste" || name === "onFileDrop") bringFiles(event, deliversFiles());

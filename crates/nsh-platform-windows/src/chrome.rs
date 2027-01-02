@@ -529,9 +529,12 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
                     crate::app::show_main(surface, hwnd);
                 }
                 // Shown again: hiding it dropped its swap chain, so its frame
-                // is drawn first, not once DWM composites it (#7442).
+                // is drawn first, not once DWM composites it (#7442). One that
+                // shows in another mode draws it there.
                 WindowRequest::Show | WindowRequest::Focus
-                    if !visible && !crate::window::is_minimized(hwnd) =>
+                    if !visible
+                        && !crate::window::is_minimized(hwnd)
+                        && !crate::window::waits_for_a_mode(hwnd) =>
                 {
                     surface.paint();
                 }
@@ -558,8 +561,14 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         // As the bar's item of the role, for the window that has the focus.
         DesktopCommand::PerformMenuRole(role) => {
-            // SAFETY: reads this thread's active window.
-            let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+            use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+            let active = if crate::window::in_background() {
+                // Windows may have activated another, one that was maximized.
+                crate::window::foreground()
+            } else {
+                // SAFETY: reads this thread's active window.
+                unsafe { GetActiveWindow() }
+            };
             let hwnd = if active.0.is_null() {
                 surface.hwnd()
             } else {
@@ -3006,6 +3015,10 @@ pub(crate) fn menu_command(surface: &Rc<Surface>, hwnd: HWND, command: u16) {
 /// An item was chosen in window `hwnd` (its menu bar, a context menu it
 /// showed, a shortcut pressed in it): the platform carries out its role on
 /// that window, the app hears about the rest.
+///
+/// A standalone app's host does not show. What is chosen in it, in the
+/// tray's menu or by `Menu.perform` while no window of the app is active, is
+/// for the window the user is in, or was in last.
 fn choose(
     surface: &Rc<Surface>,
     hwnd: HWND,
@@ -3014,33 +3027,41 @@ fn choose(
     area: Option<&NshView>,
 ) {
     let host = surface.hwnd();
-    match role {
+    // SAFETY: a plain query.
+    let shows = |hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool();
+    let window = if hwnd == host && top_level(host) && !shows(host) {
+        crate::presenting::window_for(surface)
+    } else {
+        Some(hwnd)
+    };
+    match (role, window) {
         // An embedding app's window is its own to close or keep.
-        Some(MenuRole::Quit) if top_level(host) => {
+        (Some(MenuRole::Quit), _) if top_level(host) => {
             // The app hears it and decides while it listens.
             if !crate::quit_request::ask(surface, false) {
                 quit(surface);
             }
         }
-        Some(MenuRole::Quit) => close_by_menu(host),
-        Some(MenuRole::Close) => close_by_menu(hwnd),
-        Some(MenuRole::Minimize | MenuRole::Hide) => {
+        (Some(MenuRole::Quit), _) => close_by_menu(host),
+        (Some(MenuRole::Close), Some(hwnd)) => close_by_menu(hwnd),
+        (Some(MenuRole::Minimize | MenuRole::Hide), Some(hwnd)) => {
             // SAFETY: a plain call.
             let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
         }
-        Some(MenuRole::Zoom) => toggle_maximize(hwnd),
+        (Some(MenuRole::Zoom), Some(hwnd)) => toggle_maximize(hwnd),
         // A window that cannot go full screen (a dialog) stays as it is.
-        Some(MenuRole::ToggleFullScreen) => {
+        (Some(MenuRole::ToggleFullScreen), Some(hwnd)) => {
             if crate::app_window::full_screen_eligible(hwnd) {
                 crate::window::toggle_full_screen(hwnd);
             }
         }
         // The area the app's menu is for, as its own menu would.
-        Some(role)
+        (Some(role), _)
             if area.is_some_and(|area| crate::selectable_view::menu_role(surface, area, role)) => {}
-        Some(role) if role.edits_text() => {
+        (Some(role), _) if role.edits_text() => {
             // The focused field's own keys, in the window's own tree.
-            let _root = crate::window::app_window_root(hwnd)
+            let _root = window
+                .and_then(crate::window::app_window_root)
                 .and_then(|id| crate::app_window::enter(surface, id));
             let (vk, shift) = match role {
                 MenuRole::Undo => (0x5A, false),

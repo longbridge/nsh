@@ -4754,7 +4754,7 @@ fn clipboard_bytes_after(format: u32, room: usize) -> Option<Vec<u8>> {
 }
 
 /// Windows' `HTML Format` (CF_HTML).
-fn html_format() -> u32 {
+pub(crate) fn html_format() -> u32 {
     use windows::{Win32::System::DataExchange::RegisterClipboardFormatW, core::w};
     // SAFETY: a plain registration of a constant name.
     unsafe { RegisterClipboardFormatW(w!("HTML Format")) }

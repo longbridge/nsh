@@ -2503,6 +2503,38 @@ fn bound_styles_change_alone() {
     let _ = Rc::new(());
 }
 
+/// Runs of a bound style between two commits: the last one counts, and
+/// nothing is sent when it is what the platform has.
+#[test]
+fn a_bound_style_that_changes_back_before_a_commit_sends_nothing() {
+    let mut c = core();
+    c.mount_root(&Root::new::<Lamp>(|| LampProps {}));
+    let batch = c.commit().unwrap();
+    let host = root_host(&batch);
+    let press =
+        |c: &mut Core<FakeEngine>| c.component_event(host, EventKind::Press, &EventPayload::None);
+    press(&mut c);
+    press(&mut c);
+    let styled = |batch: &MountBatch| {
+        let of_style = |item: &&MountItem| matches!(item, MountItem::ViewStyle { .. });
+        batch.items.iter().filter(of_style).count()
+    };
+    assert!(c.commit().is_none(), "nothing changed");
+    for _ in 0..3 {
+        press(&mut c);
+    }
+    let batch = c.commit().unwrap();
+    assert_eq!(styled(&batch), 1);
+    let style = view_style_of(&batch, host).unwrap();
+    assert_eq!(style.background_color, crate::style::Color(0xff00_00ff));
+    assert_eq!(style.opacity, 0.5);
+    // The queue is another one after a commit.
+    press(&mut c);
+    let batch = c.commit().unwrap();
+    let style = view_style_of(&batch, host).unwrap();
+    assert_eq!(style.background_color, crate::style::Color(0x0000_ffff));
+}
+
 /// Its own rows in a list, from a signal: a press on a row removes it,
 /// one on "add" appends one. A row's text says when it is the last.
 #[derive(Default)]

@@ -285,6 +285,24 @@ fn file_drop_classifies_web_links_and_drops_unacceptable_schemes() {
 }
 
 #[test]
+fn a_text_drop_carries_its_text_html_and_point() {
+    let value = json!({
+        "text": "hi",
+        "html": "<b>hi</b>",
+        "pagePosition": { "x": 15, "y": 25 },
+    });
+    let Some(EventPayload::TextDrop(drop)) = crate::event::payload(EventKind::TextDrop, value)
+    else {
+        panic!("a text drop");
+    };
+    assert_eq!(
+        (drop.text.as_str(), drop.html.as_str()),
+        ("hi", "<b>hi</b>")
+    );
+    assert_eq!(drop.page_position, point(px(15.0), px(25.0)));
+}
+
+#[test]
 fn file_drop_delivers_files_only_when_both_files_and_links_arrive() {
     let Some((EventKind::FileDrop, EventPayload::FileContents(read_file))) =
         crate::event::file_drop(

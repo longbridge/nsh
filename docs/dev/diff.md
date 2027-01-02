@@ -297,6 +297,33 @@ behind its text, over the tint. A change of `decorations` bumps `hl_rev`, so onl
 `highlighting={false}` drops the highlighter's tokens from the cells and stops `load_syntaxes` and
 `schedule_highlight`: the texts are not parsed while it is off.
 
+In a unified diff a row's place (`row_place`) has the background of the line's kind, in the gutter and in the code. The
+code is a box in its place. In it are two `dynamic`s: first what is under the text, the decorations' look of the row and
+over it the selected line's tint, then the text. So new text leaves what is under it, a new selection leaves the text,
+and a line of another kind changes a color instead of making the row again. In a browser a line of code is as wide as
+its row, so a drag that ends beside its text is on it and not on the look or the tint before it.
+
+A row's numbers are in a box in the row's place too, and the selected line's tint in a `dynamic` before it. The box has
+the line's name for tests (`diff-line:new:2`), so it is made again when the row gets another line, and the core updates
+its views where they are. This keeps macOS's native views as few as they can be, and changing one of these costs its
+main thread 10% to 60% more (nsh-docs, `dev/diff.md`):
+
+- The tint is not in the box: a region in an element made again is made again too, with all its views.
+- The box is right in the place, and the numbers in the box with no other named view: a view with a `testID` is an
+  `NSView`, and a number is only a layer unless it is named or beside an `NSView`.
+- The tint has a background and no props, so over a line of code it is a layer too, and leaves the text one.
+
+In a split diff, and where the app styles a `line` part (its insets may leave a gap), the background is not on the places
+but in the boxes (`background_in_box`): in the code's with the part's styles, so the look and the tint follow the insets,
+and in the numbers' with the tint over it. The code's box is made again with each new cell (another line, its tokens, its
+wrapping), with only the tint in a `dynamic`. A background that changes on a view with the app's classes is lowered afresh
+for each row and merged with them, and the core's caches keep the merged lists up to their limits, so a box that stayed
+filled them patch by patch. Boxes made with the same styles share one list.
+
+This is because all the places of a row must have the same style. The core keeps the rules of each style it has seen, and
+no two rows have the same place, so a background on some of a row's places, or another one on each side of a split row,
+adds one more for each row: a diff scrolled to its end held up to twice as many (+2% to +11% of the peak heap).
+
 ## Parts and their defaults
 
 | Part | Default |
@@ -314,7 +341,7 @@ behind its text, over the tint. A change of `decorations` bumps `hl_rev`, so onl
 | `indicatorAdded` / `indicatorDeleted` | `bars`: a 3 point bar at the gutter's edge; `classic`: `+` / `−` in green / red |
 | `separator` | `⋯` and the count (or the hunk header) on `muted`, `muted-foreground`; a press expands the gap |
 | `hunkActions` | The box of the app's actions, 8 points from the right of a change's first row |
-| `lineSelected` | Over the selected rows of their side, gutter and text: the theme's selection color |
+| `lineSelected` | Over the selected rows of their side, gutter and code, under the numbers and the text: the theme's selection color |
 | `annotation` | The box of an annotation, under its line across its side (split) or the view (unified) |
 | `addAnnotation` | The box of the add control: the gutter's width, a line tall, the control at its right |
 | `fileHeader` | A file's header: `▾` / `▸`, the path (`old → new` when moved), `+n` green and `−n` red on `secondary`, a `border` line below; a press collapses or expands the file |
