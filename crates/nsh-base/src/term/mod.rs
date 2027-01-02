@@ -29,13 +29,13 @@ use std::{
 };
 
 use nsh_core::{
-    element::{Os, Style, measure_text},
+    element::{Os, Style, measure_text, watch_scroll},
     platform::FontScaling,
     prelude::*,
     time::{Instant, now},
 };
 
-use self::vt::CursorStyle;
+use self::vt::{CursorStyle, DroppedLines};
 pub use self::{
     emulator::{
         TerminalColor, TerminalCursor, TerminalEmulator, TerminalEmulatorEvent,
@@ -722,6 +722,34 @@ fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height
     term.resize(TerminalSize::new(cols, rows));
 }
 
+/// Where a terminal's view is in its lines.
+#[derive(Clone, Copy)]
+enum ViewAt {
+    /// The list did not tell yet.
+    Unknown,
+    End,
+    /// So many lines are above it.
+    Below(usize),
+}
+
+/// Where the view of `list` is, for as long as the current owner lives.
+fn watch_view(list: ElementRef, lh: Memo<Points>) -> Rc<Cell<ViewAt>> {
+    let at = Rc::new(Cell::new(ViewAt::Unknown));
+    let view = at.clone();
+    watch_scroll(
+        move || list.node(),
+        move |e| {
+            let (lh, above) = (lh.get_untracked().0, e.offset.y.0);
+            let left = e.content_size.height.0 - e.size.height.0 - above;
+            view.set(match left < lh / 2.0 {
+                true => ViewAt::End,
+                false => ViewAt::Below((above / lh) as usize),
+            });
+        },
+    );
+    at
+}
+
 /// A terminal: a program's output drawn with the platform's text engine,
 /// the user's keys sent back to it. It owns the emulation, the scrollback
 /// (scrolled like a list, following the end while the user is there), the
@@ -740,11 +768,13 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     let size = TerminalSize::default();
     let scrollback = props.scrollback.get_untracked() as usize;
     let mut cursor_style = CursorStyle::default();
+    let mut dropped = DroppedLines::default();
     let emu = match use_context::<TerminalEmulatorFactory>() {
         Some(factory) => factory.make(size, scrollback),
         None => {
             let emu = VtEmulator::new(size, scrollback);
             cursor_style = emu.cursor_style();
+            dropped = emu.dropped_lines();
             Box::new(emu)
         }
     };
@@ -804,8 +834,16 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         });
     }
 
+    // The number of the top line, which grows by one for each line dropped
+    // but for those the rows stayed in place for.
+    let top = Rc::new(Cell::new(0));
     let count = {
-        let term = term.clone();
+        let (term, top) = (term.clone(), top.clone());
+        // As of the last output: the lines dropped, and how many there were.
+        let last = Cell::new((0, 0));
+        // Where the view is, watched from the first line dropped: until then
+        // no output asks.
+        let view: Cell<Option<Rc<Cell<ViewAt>>>> = Cell::new(None);
         move || {
             term.rev.get();
             let emu = term.emu.borrow();
@@ -816,7 +854,26 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
             if term.mouse_tracking.get_untracked() != tracking {
                 term.mouse_tracking.set(tracking);
             }
-            emu.line_count()
+            let (gone, count) = (dropped.get(), emu.line_count());
+            let (last_gone, last_count) = last.replace((gone, count));
+            if gone != last_gone {
+                let at = view
+                    .take()
+                    .unwrap_or_else(|| term.owner.run(|| watch_view(term.list, lh)));
+                // Output that replaces most of what the view shows: to change
+                // the rows' text in place takes less than to make new rows.
+                let replaced = match at.get() {
+                    ViewAt::Unknown => 0,
+                    ViewAt::End => (gone + count).saturating_sub(last_gone + last_count),
+                    ViewAt::Below(above) => (gone - last_gone).saturating_sub(above),
+                };
+                let rows = term.screen_size(emu.as_ref()).rows as usize;
+                if replaced * 2 <= rows {
+                    top.set(top.get() + gone - last_gone);
+                }
+                view.set(Some(at));
+            }
+            count
         }
     };
     let (focused, program_blink) = (term.focused, term.program_blink);
@@ -842,6 +899,9 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
             at,
         )
     })
+    // A line stays the same row when a full scrollback drops the oldest:
+    // the view keeps the lines it shows, and those selected.
+    .first_number(move || top.get())
     .element_ref(&term.list)
     .alignment(ListAlignment::Bottom)
     .estimated_item_size(lh.get_untracked());

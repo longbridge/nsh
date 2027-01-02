@@ -240,6 +240,25 @@ impl SparseRowDeltas {
         self.recompute_block_prefix(from);
     }
 
+    /// Drops the first `n` rows: the others move up by as many.
+    fn drop_front(&mut self, n: u32) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        self.blocks.retain_mut(|block| {
+            let gone = block.entries.partition_point(|&(row, _)| row < n);
+            if gone > 0 {
+                block.entries.drain(..gone);
+                block.sum = block.entries.iter().map(|e| e.1).sum();
+            }
+            for (row, _) in &mut block.entries {
+                *row -= n;
+            }
+            !block.entries.is_empty()
+        });
+        self.recompute_block_prefix(0);
+    }
+
     /// Rebuilds from a strictly increasing sequence of `(row, delta)`.
     fn rebuild_from_sorted(&mut self, iter: impl Iterator<Item = (u32, f64)>) {
         self.clear();
@@ -1346,7 +1365,10 @@ impl ListState {
         self.items_changed = true;
         self.prefetched = None;
         self.pin = None;
-        self.reorder_sparse(diff);
+        match diff.dropped_front() {
+            Some(dropped) => self.reorder_slid(dropped, diff),
+            None => self.reorder_sparse(diff),
+        }
         // A page that comes in before the first row while as many rows go at
         // the end keeps the count: still a page to `onLoadMoreAtStart`. Not
         // for a list too short to leave the start, which would ask for page
@@ -1377,6 +1399,25 @@ impl ListState {
                 .chain(cut..first)
                 .find_map(|i| Some((diff.stayed(&at, i)?, self.item_at(i) - top)))
         })
+    }
+
+    /// [`Self::reorder`] of items whose first `dropped` went while others
+    /// came at the end: what the list knows of the rest moves up as it is.
+    fn reorder_slid(&mut self, dropped: u32, diff: &ListDiff) {
+        let at = |i: u32| i.checked_sub(dropped);
+        let anchor = self.reorder_anchor(diff, at);
+        let natural_before = self.natural_offset();
+        let items = std::mem::take(&mut self.sizes.items).into_iter();
+        self.sizes.items = items.filter_map(|(i, s)| Some((at(i)?, s))).collect();
+        self.count = diff.new_len;
+        self.follow_items(at);
+        if self.columns == 1 {
+            self.sizes.row_deltas.drop_front(dropped);
+            self.dirty = true;
+        } else {
+            self.rebuild_offsets();
+        }
+        self.after_items_changed(anchor, natural_before);
     }
 
     /// [`Self::reorder`] using sparse lookups: only the rows with state here
@@ -5912,6 +5953,52 @@ mod tests {
         // Inverted lists anchor to their end instead.
         l.set_inverted(true);
         assert_eq!(l.measured_extra(ExtraKind::Header, 50.0), 0.0);
+    }
+
+    /// Lines dropped at the top while others come at the end
+    /// ([`ListDiff::renumbered`]) leave the list as their keys would.
+    #[test]
+    fn rows_numbered_in_order_slide_as_keyed_rows_move() {
+        let slid = |numbered: bool, columns: u32, step: u32| {
+            let mut l = list(100, 50.0, 400.0);
+            l.set_columns(columns);
+            l.offset = 1000.0;
+            let mut binds = Vec::new();
+            let mut states = Vec::new();
+            for turn in 0..30 {
+                l.update_window(&mut binds);
+                for (slot, index) in binds.drain(..) {
+                    l.add_slot_cell(CellSlot::Item(slot), 100 + slot);
+                    l.rendered(100 + slot, index);
+                    // Some as the estimate, some not.
+                    l.measured(index, if (index + turn) % 3 == 0 { 50.0 } else { 61.5 });
+                }
+                let first = turn * step;
+                let (old, new) = (first..first + 100, first + step..first + step + 100);
+                let diff = if numbered {
+                    ListDiff::renumbered(
+                        (old.start as usize, old.len() as u32),
+                        (new.start as usize, new.len() as u32),
+                    )
+                } else {
+                    ListDiff::new(&old.collect::<Vec<_>>(), &new.collect::<Vec<_>>())
+                };
+                l.reorder(&diff.unwrap());
+                let sizes: Vec<_> = l.sizes.items.iter().map(|(&i, &s)| (i, s)).collect();
+                let rows: Vec<_> = (0..=l.row_count()).map(|r| l.row_prefix(r)).collect();
+                let cells: Vec<_> = l.slots.iter().map(|s| (s.index, s.requested)).collect();
+                states.push((l.offset, sizes, rows, cells));
+            }
+            states
+        };
+        for columns in [1, 3] {
+            for step in [1, 7, 40, 99] {
+                let (numbered, keyed) = (slid(true, columns, step), slid(false, columns, step));
+                for (turn, (a, b)) in numbered.iter().zip(&keyed).enumerate() {
+                    assert_eq!(a, b, "{columns} columns, {step} a turn, turn {turn}");
+                }
+            }
+        }
     }
 
     #[test]

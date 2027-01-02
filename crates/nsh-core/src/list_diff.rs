@@ -525,6 +525,48 @@ impl ListDiff {
         diff
     }
 
+    /// The diff of rows numbered in order, `old_len` of them from `old_first`
+    /// before and `new_len` from `new_first` now; `None` when they are the
+    /// same.
+    pub(crate) fn renumbered(
+        (old_first, old_len): (usize, u32),
+        (new_first, new_len): (usize, u32),
+    ) -> Option<Self> {
+        if (old_first, old_len) == (new_first, new_len) {
+            return None;
+        }
+        let gone = new_first.saturating_sub(old_first).min(old_len as usize) as u32;
+        let before = old_first.saturating_sub(new_first).min(new_len as usize) as u32;
+        let kept = (old_len - gone).min(new_len - before);
+        let mut diff = Self::of_runs(old_len, new_len, Vec::new());
+        diff.push(DiffRun::Inserted { len: before });
+        diff.push(DiffRun::Kept {
+            from: gone,
+            len: kept,
+        });
+        diff.push(DiffRun::Inserted {
+            len: new_len - before - kept,
+        });
+        Some(diff)
+    }
+
+    /// How many of the first rows went, when the others stayed and any new
+    /// ones came after them. Tells so of a diff made of runs only.
+    pub(crate) fn dropped_front(&self) -> Option<u32> {
+        if self.matched.is_some() {
+            return None;
+        }
+        match *self.runs() {
+            [DiffRun::Kept { from, len }]
+            | [DiffRun::Kept { from, len }, DiffRun::Inserted { .. }]
+                if from > 0 && from + len == self.old_len =>
+            {
+                Some(from)
+            }
+            _ => None,
+        }
+    }
+
     /// The diff of rows inside a list: `before` rows before them and
     /// `after` rows after them stayed as they were.
     pub fn widened(self, before: u32, after: u32) -> Self {
@@ -1400,6 +1442,24 @@ mod tests {
         for (at, removed, inserted) in [(0, 0, 1), (1, 1, 0), (3, 0, 2), (1, 2, 1)] {
             let d = ListDiff::splice(3, at, removed, inserted);
             assert_eq!(d.as_splice(), Some((at, removed, inserted)), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn rows_numbered_in_order_change_as_their_numbers_do_as_keys() {
+        let ranges = [0..0, 0..3, 0..5, 1..3, 2..5, 2..7, 3..4, 5..8, 9..9];
+        for old in &ranges {
+            for new in &ranges {
+                let numbers = |r: &std::ops::Range<u32>| (r.start as usize, r.len() as u32);
+                let d = ListDiff::renumbered(numbers(old), numbers(new));
+                let keys: [Vec<u32>; 2] = [old, new].map(|r| r.clone().collect());
+                let expected = diff(&keys[0], &keys[1]);
+                assert_eq!(
+                    d.filter(|d| d.old_len + d.new_len > 0),
+                    expected,
+                    "{old:?} to {new:?}"
+                );
+            }
         }
     }
 

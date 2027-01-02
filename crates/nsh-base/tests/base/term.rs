@@ -1211,6 +1211,99 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     assert!(!visible("text:next1")(app.screen()));
 }
 
+/// A read-only terminal five rows high that keeps 20 lines, and buttons
+/// that write 30 lines, the next one, the next four, and what clears all
+/// but the screen.
+#[component]
+fn Build() -> impl IntoElement {
+    let field = component_ref::<Terminal>();
+    let write = move |data: String| field.api::<TerminalApi>().unwrap().write(data);
+    let sized = signal(false);
+    let next = signal(0usize);
+    let button = |id: &'static str| view().test_id(id).size(px(20.0));
+    view()
+        .child(
+            view().test_id("box").w(px(400.0)).h(px(90.0)).child(
+                terminal()
+                    .component_ref(&field)
+                    .scrollback(20_u32)
+                    .read_only(true)
+                    .on_resize(move |_: &TerminalEvent| sized.set(true))
+                    .flex_1(),
+            ),
+        )
+        .child(button("seed").on_press(move || {
+            write((0..30).map(|i| format!("line{i}\r\n")).collect());
+        }))
+        .child(button("append").on_press(move || {
+            let n = next.get_untracked();
+            next.set(n + 1);
+            write(format!("next{n}\r\n"));
+        }))
+        .child(button("burst").on_press(move || {
+            let n = next.get_untracked();
+            next.set(n + 4);
+            write((n..n + 4).map(|n| format!("next{n}\r\n")).collect());
+        }))
+        .child(button("clear").on_press(move || write("\x1b[3J".into())))
+        .child(text(move || if sized.get() { "Sized" } else { "Waiting" }))
+}
+
+#[test]
+fn output_past_a_full_scrollback_leaves_the_lines_read_in_view_and_selected() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<Build>());
+    config.viewport = Size::new(px(650.0), px(600.0));
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Sized").unwrap();
+    // The opening shrink to five rows is over before the first write.
+    assert!(app.settle());
+    app.press("id:seed").unwrap();
+    app.wait_for("text:line29").unwrap();
+
+    let in_view = |app: &Headless, line: &str| {
+        let layout = app.screen().layout(&format!("text:{line}")).unwrap();
+        layout.is_some_and(|l| (0.0..90.0).contains(&l.bounds.origin.y.0))
+    };
+    let copy = |app: &mut Headless| {
+        app.set_clipboard(None);
+        app.press_key("mod+c").unwrap();
+        app.screen().clipboard().map(str::to_owned)
+    };
+    // Full: six lines are gone already, and each one more drops another.
+    app.wheel("id:box", point(px(0.0), px(-180.0))).unwrap();
+    assert!(in_view(&app, "line16") && in_view(&app, "line20"));
+    // From the middle of the line past its end.
+    app.drag("text:line18", point(px(60.0), px(0.0)), Default::default())
+        .unwrap();
+    assert_eq!(copy(&mut app).as_deref(), Some("e18"));
+    for _ in 0..3 {
+        app.press("id:append").unwrap();
+    }
+    app.press("id:burst").unwrap();
+    assert!(in_view(&app, "line16") && in_view(&app, "line20"));
+    assert!(!in_view(&app, "line21"));
+    assert_eq!(copy(&mut app).as_deref(), Some("e18"));
+
+    // At the end it goes on following.
+    app.wheel("id:box", point(px(0.0), px(600.0))).unwrap();
+    app.press("id:append").unwrap();
+    assert!(in_view(&app, "next7") && !in_view(&app, "next3"));
+    // There too a line stays selected, until output replaces the screen: no
+    // other line is selected in its place.
+    app.drag("text:next6", point(px(60.0), px(0.0)), Default::default())
+        .unwrap();
+    app.press("id:append").unwrap();
+    assert_eq!(copy(&mut app).as_deref(), Some("xt6"));
+    app.press("id:burst").unwrap();
+    assert!(in_view(&app, "next12") && !in_view(&app, "next8"));
+    assert_eq!(copy(&mut app), None);
+    // What clears the scrollback keeps the screen.
+    app.press("id:clear").unwrap();
+    assert!(in_view(&app, "next9") && in_view(&app, "next12"));
+}
+
 /// A terminal whose cursor blinks as `blink` says, with a button for each
 /// of `OUTPUTS`.
 #[component]

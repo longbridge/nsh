@@ -187,6 +187,9 @@ pub(crate) type KeysFn = Rc<dyn Fn() -> Rc<[u64]>>;
 /// hashing every row up front ([`List::key_at`]).
 pub(crate) type KeyAtFn = Rc<dyn Fn(usize) -> u64>;
 
+/// The number of the first of rows numbered in order, read in a binding.
+pub(crate) type FirstNumberFn = Rc<dyn Fn() -> usize>;
+
 /// One row's recycling pool kind, hashed, read in place by index only for rows
 /// entering the render window ([`List::item_type`]).
 pub(crate) type ItemTypeFn = Rc<dyn Fn(usize) -> u64>;
@@ -198,6 +201,9 @@ pub(crate) enum ListKeys {
     All(KeysFn),
     /// One row's key hashed on demand by index ([`List::key_at`]).
     At(KeyAtFn),
+    /// The number of the first row, the others counting on from it
+    /// ([`List::first_number`]).
+    From(FirstNumberFn),
 }
 
 #[inline]
@@ -322,6 +328,16 @@ impl List {
     /// earlier [`Self::keys`] or [`Self::key_at`].
     pub fn key_at<K: Hash>(mut self, key: impl Fn(usize) -> K + 'static) -> Self {
         self.list().keys = Some(ListKeys::At(Rc::new(move |i| hash_key(key(i)))));
+        self
+    }
+
+    /// The number of the first row, read in a binding, of rows numbered in
+    /// order: a log whose oldest lines go. It identifies the rows as
+    /// [`Self::key_at`] with `first + i` does, without reading or comparing
+    /// any. Replaces any earlier [`Self::keys`] or [`Self::key_at`].
+    #[doc(hidden)]
+    pub fn first_number(mut self, first: impl Fn() -> usize + 'static) -> Self {
+        self.list().keys = Some(ListKeys::From(Rc::new(first)));
         self
     }
 
