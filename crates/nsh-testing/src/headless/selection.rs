@@ -243,7 +243,7 @@ impl Headless {
             self.clear_selection();
         }
         let area = area?;
-        let local = self.in_area(area, at)?;
+        let local = self.screen.local_point(area, at)?;
         let texts = self.area_texts(area);
         let shift = self.held.shift;
         let selection = self.selection.get_or_insert_with(|| AreaSelection {
@@ -271,7 +271,7 @@ impl Headless {
         by: Point<Points>,
         at: Point<Points>,
     ) -> bool {
-        let Some(local) = self.in_area(area, at) else {
+        let Some(local) = self.screen.local_point(area, at) else {
             return false;
         };
         let Some(selection) = self.selection.as_mut().filter(|s| s.area == area) else {
@@ -406,12 +406,6 @@ impl Headless {
         if selection.reported != Selected::default() {
             self.send_selection(selection.area, Selected::default());
         }
-    }
-
-    /// `at` (root points) in `area`'s points.
-    fn in_area(&self, area: NodeId, at: Point<Points>) -> Option<Point<Points>> {
-        let origin = self.screen.bounds_in_root(area)?.origin;
-        Some(point(at.x - origin.x, at.y - origin.y))
     }
 
     /// Reports the selection to its view's `onSelectionChange` when it

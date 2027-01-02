@@ -284,7 +284,7 @@ view()
 |---|---|---|
 | `quote.get()` | `posts()` | The latest value: none before the first load ends, kept while loading again and after a failure. |
 | `quote.loading()` | `posts.loading()` | Whether a load runs. |
-| `quote.error()` | `posts.error()` | The last load's error, none once a load gives a value. |
+| `quote.error()` | `posts.error()` | The last load's error, none once a load gives a value or the source is not set. |
 | `quote.state()` | `posts.state()` | `Unresolved` / `"unresolved"` (nothing to load), `Pending` (the first load), `Ready`, `Refreshing` (loading again, the value kept), `Errored`. |
 | `quote.refetch()` | `posts.refetch()` | Loads again from the same source: a retry, a pull to refresh. |
 | `quote.mutate(value)` | `posts.mutate(value)` | Sets the value here with no load, an optimistic update, and clears the error. |
