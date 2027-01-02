@@ -4,23 +4,27 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
-HTML copy sweep and sticky lookups (`nsh-core` `text.rs`, `core/{list,sticky}.rs`, 2027-01-01, Linux x86-64,
-release without LTO, against `a05513ece`): `copied_html` pre-indexes link hrefs and sweeps `each_shown`
-monotonically; `ListState::active_sticky_index` hoists `blocks().body`, searches exponentially from the start
-(`1, 2, 4, ...`) so near-top scrolling stays fast while deep offsets are O(log k), and gives
-`update_window_for_turn` the previous sticky index in O(1); `update_sticky_views` sorts ranges once, walks in
-lockstep, and reuses `scroll.view_sticky` without per-scroller allocations when unchanged. Medians of five
-alternating pairs:
+HTML copy sweep and sticky lookups (`nsh-core` `text.rs`, `core/{list,sticky}.rs`, 2027-01-02, Linux x86-64,
+release without LTO, `codegen-units = 16`, one pinned CPU, against `d18c2aca7`): `copied_html` pre-indexes
+overlapping link hrefs and sweeps `each_shown` monotonically with a min-heap of active links;
+`ListState::active_sticky_index` hoists `blocks().body`, searches exponentially from the start (`1, 2, 4, ...`)
+when gaps are nonnegative so near-top scrolling stays fast while deep offsets take O(log k) probes, and gives
+`update_window_for_turn` the previous sticky index in O(1); `update_sticky_views` sorts ranges once, walks
+groups in lockstep, and reuses `self.sticky_scrollers` and `scroll.view_sticky` without per-scroller
+allocations when unchanged. Medians of five alternating pairs:
 
 | Case | Before | After | Speedup |
 |---|---:|---:|---:|
-| `copied_html(400 links)` | 8036.3 µs | 55.7 µs | 144× |
-| `copied_html(small)` | 0.227 µs | 0.119 µs | 1.91× |
-| `active_sticky_20k` | 728704.3 µs | 1547.9 µs | 471× |
-| `top_every20_x20k` (row 0, 2,000 headers) | 4978.8 µs | 4723.4 µs | 1.05× |
-| `top_every1_x20k` (row 0, 2,000 headers) | 4702.7 µs | 4633.6 µs | 1.01× |
-| `end_every1_x20k` (end, 2,000 headers) | 146390.2 µs | 5744.4 µs | 25.5× |
-| `update_sticky_views_300x4_x20` | 7598.8 µs | 618.0 µs | 12.3× |
+| `copied_html(400 links)` | 2200.6 µs | 36.0 µs | 61.1× |
+| `copied_html(small)` | 0.142 µs | 0.103 µs | 1.38× |
+| `copied_html(nested)` | 162.0 µs | 5.5 µs | 29.5× |
+| `active_sticky_20k` | 719244.4 µs | 1350.8 µs | 532× |
+| `top_every20_x20k` (row 0, 2,000 headers) | 4651.9 µs | 4582.0 µs | 1.02× |
+| `top_every1_x20k` (row 0, 2,000 headers) | 4641.9 µs | 4506.5 µs | 1.03× |
+| `end_every1_x20k` (end, 2,000 headers) | 145436.1 µs | 5377.5 µs | 27.1× |
+| `mixed_end_x20k` (measured, end, 2,000 headers) | 918506.9 µs | 14226.0 µs | 64.6× |
+| `update_sticky_views_1x4_x20k` | 2554.4 µs | 1609.0 µs | 1.59× |
+| `update_sticky_views_300x4_x20` | 2673.0 µs | 596.9 µs | 4.48× |
 
 In-place `each` placeholder replacement (`nsh-core` `core/{classes,style,tree}.rs`, 2027-01-01, Linux x86-64,
 release without LTO, 16 codegen units, one pinned CPU). Medians of 12 runs per build, rotating the order
