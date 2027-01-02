@@ -1282,7 +1282,7 @@ impl<'a, 'input> References<'a, 'input> {
         let by_rule = names.fold(0, |all, name| {
             all | kind_bit(self.resources[name.resource as usize].kind)
         });
-        let mut within = Within::of(rules)?;
+        let mut within = Within::of(rules, false)?;
         let mut paints = Paints::default();
         // What rules name for the last one that was compared, by what they ask for.
         let mut last = (None, 0);
@@ -1660,34 +1660,6 @@ impl<'a, 'input> References<'a, 'input> {
             }
         }
         Some(())
-    }
-
-    /// Of a fill and a stroke, how many an element in the resource at `index` may have as
-    /// `context-fill` or `context-stroke`, if no rule says so. This is for one that
-    /// [`Self::takes`] went through. `None` if the values are longer than is `left` to read.
-    pub(super) fn context_paints(&self, index: usize, left: &mut usize) -> Option<u64> {
-        let node = self.resources[index].node;
-        let mut paints = 0u8;
-        for node in node.ancestors().chain(node.descendants()) {
-            for attribute in node.attributes() {
-                let of = match attribute.name().as_bytes() {
-                    b"fill" => 1,
-                    b"stroke" => 2,
-                    b"style" => 3,
-                    _ => continue,
-                };
-                let value = attribute.value();
-                // Most are a color.
-                if value.len() < "context-fill".len() {
-                    continue;
-                }
-                *left = left.checked_sub(value.len() / 8)?;
-                if value.contains("context-") {
-                    paints |= of;
-                }
-            }
-        }
-        Some(paints.count_ones().into())
     }
 
     /// Whether an element that was read names a resource that `is_sought`, by its index.
@@ -2500,11 +2472,8 @@ impl<'a, 'input> References<'a, 'input> {
 
     #[inline(always)]
     fn read_class(&mut self, node: NodeId, class: &'a str) {
-        // Most that differ do so in the last byte.
-        let end = |class: &str| class.as_bytes().last().copied();
         if let Some((last, ..)) = self.classes.last()
-            && end(last) == end(class)
-            && *last == class
+            && is_same(last, class)
         {
             self.classed.push(node);
             return;
@@ -2913,7 +2882,7 @@ impl Seen {
     }
 }
 
-/// Whether two classes are the same. Most are too short for a call.
+/// Whether two names are the same. Most are too short for a call.
 #[inline(always)]
 fn is_same(one: &str, other: &str) -> bool {
     let (one, other) = (one.as_bytes(), other.as_bytes());
@@ -3857,13 +3826,18 @@ pub(super) struct Within<'a> {
     asked: u64,
     /// The tag and the classes of the last element, which most have as the next one.
     last: (&'a str, &'a str, u8),
+    /// A bit for a fill and for a stroke that are `context-fill` or `context-stroke`.
+    paints: u8,
+    /// How much more of the values of these is read, if any are. `None` if they are too long.
+    paints_left: Option<usize>,
     /// How much more is looked at.
     left: usize,
 }
 
 impl<'a> Within<'a> {
-    /// For the names that `rules` ask for. `None` if these are too long.
-    pub(super) fn of(rules: &Rules<'_>) -> Option<Self> {
+    /// For the names that `rules` ask for, and for `context-fill` and `context-stroke` if
+    /// `has_context`. `None` if these names are too long.
+    pub(super) fn of(rules: &Rules<'_>, has_context: bool) -> Option<Self> {
         let mut left = 1usize << 14;
         let is_sign = |byte: &u8| !matches!(SELECTOR[usize::from(*byte)], Sign::Name);
         let mut asked = 0;
@@ -3879,6 +3853,8 @@ impl<'a> Within<'a> {
             names: Vec::new(),
             asked,
             last: ("", "", 0),
+            paints: 0,
+            paints_left: has_context.then_some(1 << 14),
             left,
         })
     }
@@ -3886,6 +3862,26 @@ impl<'a> Within<'a> {
     fn clear(&mut self) {
         self.names.clear();
         self.last = ("", "", 0);
+        self.paints = 0;
+    }
+
+    /// Of a fill and a stroke, how many an element of the resource that was read last, or
+    /// one around it, has as `context-fill` or `context-stroke`. Rules are not read. `None`
+    /// if the values are too long.
+    pub(super) fn paints(&self) -> Option<u64> {
+        self.paints_left?;
+        Some(self.paints.count_ones().into())
+    }
+
+    /// Reads the `value` of a fill, a stroke or a style, which `paint` has the bits of.
+    fn add_paint(&mut self, value: &str, paint: u8) {
+        let Some(left) = self.paints_left else {
+            return;
+        };
+        self.paints_left = left.checked_sub(value.len() / 8);
+        if value.contains("context-") {
+            self.paints |= paint;
+        }
     }
 
     /// Adds what `node` has. `None` if there is too much.
@@ -3897,25 +3893,36 @@ impl<'a> Within<'a> {
         self.left = self.left.checked_sub(1 + attributes.len())?;
         let place = place.bit();
         let tag = node.tag_name().name();
-        let is_same = self.last.2 == place;
-        if !is_same || self.last.0 != tag {
+        let is_there = self.last.2 == place;
+        if !is_there || !is_same(self.last.0, tag) {
             self.add_name(0, tag, place)?;
         }
         let mut classes = "";
         for attribute in attributes {
-            match attribute.name() {
-                "id" => self.add_name(b'#', attribute.value(), place)?,
+            let paint = match attribute.name() {
+                "id" => {
+                    self.add_name(b'#', attribute.value(), place)?;
+                    continue;
+                }
                 "class" => {
                     classes = attribute.value();
-                    if is_same && self.last.1 == classes {
+                    if is_there && is_same(self.last.1, classes) {
                         continue;
                     }
                     self.left = self.left.checked_sub(classes.len() / 8)?;
                     for class in classes.split_ascii_whitespace() {
                         self.add_name(b'.', class, place)?;
                     }
+                    continue;
                 }
-                _ => {}
+                "fill" => 1,
+                "stroke" => 2,
+                "style" => 3,
+                _ => continue,
+            };
+            // Most are a color.
+            if attribute.value().len() >= "context-fill".len() {
+                self.add_paint(attribute.value(), paint);
             }
         }
         self.last = (tag, classes, place);
@@ -3930,7 +3937,7 @@ impl<'a> Within<'a> {
         let takes = self.names.len() + name.len() / 8;
         self.left = self.left.checked_sub(takes)?;
         let mut names = self.names.iter_mut();
-        match names.find(|it| (it.0, it.1) == (sign, name)) {
+        match names.find(|it| it.0 == sign && is_same(it.1, name)) {
             Some(it) => it.2 |= place,
             None => self.names.push((sign, name, place)),
         }
@@ -4420,7 +4427,7 @@ mod tests {
                 classes: OnceCell::new(),
             };
             let node = doc.root_element().first_child().unwrap();
-            Within::of(&rules).is_some_and(|mut it| it.add(node, Place::Around).is_some())
+            Within::of(&rules, false).is_some_and(|mut it| it.add(node, Place::Around).is_some())
         };
         let long = "a ".repeat(1 << 18);
         // One that has the same `class_bit` as a `b`.

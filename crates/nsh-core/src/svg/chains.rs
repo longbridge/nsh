@@ -27,6 +27,8 @@ struct Named {
     draws: Drawn,
     /// The bits of those that rules may name for what it draws, or for itself.
     takes: u64,
+    /// See [`Within::paints`].
+    paints: Option<u64>,
 }
 
 /// What a resource takes once more: see [`Load`](super::Load).
@@ -216,6 +218,7 @@ impl TextScan<'_, '_> {
             elements: load.again,
             draws: load.draws,
             takes: ALL,
+            paints: None,
         })
     }
 
@@ -266,11 +269,8 @@ impl TextScan<'_, '_> {
         let pattern = chains.pattern;
         // The same once more, with these paints for what each resource takes.
         let mut all = Vec::new();
-        let mut left = 1 << 14;
         for of in chains.named.iter_mut().chain(&mut chains.others) {
-            let paints = self
-                .references
-                .context_paints(of.index as usize, &mut left)?;
+            let paints = of.paints?;
             // The resource counts there, but has no paint itself.
             of.own = Cost {
                 again: (of.elements - 1) * paints,
@@ -340,10 +340,11 @@ impl TextScan<'_, '_> {
         for (at, of) in named.iter().enumerate() {
             bits[of.index as usize] = 1 << at;
         }
-        let mut within = Within::of(rules)?;
+        let mut within = Within::of(rules, self.references.has_context)?;
         for of in named.iter_mut().chain(&mut others) {
             let index = of.index as usize;
             of.takes = self.references.takes(index, rules, &bits, &mut within)?;
+            of.paints = within.paints();
         }
         let mut chains = Chains {
             named,
