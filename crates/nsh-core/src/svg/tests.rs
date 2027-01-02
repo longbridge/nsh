@@ -4137,6 +4137,19 @@ fn svg_context_paints_with_markers_from_rules_do_not_overflow() {
     assert!(size(context_paints(3, "pattern", &body).as_bytes()).is_ok());
 }
 
+/// usvg draws more markers on a large circle than on a small one, each with its own copy.
+#[test]
+fn svg_context_paints_in_markers_on_large_circles_are_bounded() {
+    let taken = |radius: &str| {
+        let marker = "<marker id='m'><path d='M0 0h1v1z' fill='context-fill'/></marker>";
+        let circle = format!("<circle r='{radius}' fill='url(#p)' marker-mid='url(#m)'/>");
+        let body = format!("{marker}{}", circle.repeat(150));
+        size(context_paints(30, "pattern", &body).as_bytes()).is_ok()
+    };
+    assert!(taken("100"));
+    assert!(!taken("9e13"));
+}
+
 /// Few elements have few copies, whatever they are of: only many of them are counted
 /// once more.
 #[test]

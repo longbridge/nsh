@@ -2834,7 +2834,7 @@ pub(super) fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
 /// An upper bound on the vertices a shape has, for counting middle markers:
 /// the `length` of its path data or points list, as counting characters cannot
 /// overrun the number of vertices. 0 for an element no marker is drawn on. One
-/// with a large radius, or an arc of one, can have more: see [`References::rounds`].
+/// with a large radius can have more: see [`References::rounds`].
 fn vertex_bound(tag: &str, length: usize) -> u32 {
     match (tag.len(), start(tag)) {
         (4, PATH) | (7 | 8, POLY) => length.max(1) as u32,
