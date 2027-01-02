@@ -739,6 +739,8 @@ final class Mounter {
     int batch;
     /** The scroll views that could not go as far as this batch asked ({@link ScrollBox#shortY}). */
     private final java.util.ArrayList<ScrollBox> missed = new java.util.ArrayList<>();
+    /** The rows led in this batch that are yet to be placed ({@link #placeLed}). */
+    private final java.util.ArrayList<View> led = new java.util.ArrayList<>();
 
     /**
      * A list's row about to slide to its place, which the core put where it showed, moved by what it scrolled the
@@ -747,8 +749,6 @@ final class Mounter {
      * Returns whether it is such a row.
      */
     private boolean startShort(View v, Box.Frame f) {
-        if (f.led != batch) return false;
-        f.led = 0;
         for (int i = 0; i < missed.size(); i++) {
             ScrollBox list = missed.get(i);
             if (list.content != v.getParent()) continue;
@@ -762,11 +762,27 @@ final class Mounter {
         return false;
     }
 
+    /**
+     * Places the led rows that did not slide. One that does is placed once, where it starts: it waits for that through
+     * the frames and the scroll that come between, and for nothing else, which could see where it is.
+     */
+    private void placeLed() {
+        for (int i = 0; i < led.size(); i++) {
+            View v = led.get(i);
+            Box.Frame f = Box.frame(v);
+            if (f.led != batch) continue;
+            f.led = 0;
+            Box.place(v);
+        }
+        led.clear();
+    }
+
     void apply(byte[] bytes, Object[] objects, long seq) {
         batch++;
         ByteBuffer b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         while (b.hasRemaining()) {
             int op = b.getInt();
+            if (!led.isEmpty() && op != FRAME && op != SCROLL_BY && op != LAYOUT_ANIMATION) placeLed();
             switch (op) {
                 case CREATE: create(b.getInt(), b.getInt()); break;
                 case INSERT: insert(b.getInt(), b.getInt(), b.getInt()); break;
@@ -1195,6 +1211,7 @@ final class Mounter {
                     throw new IllegalStateException("nsh: unknown mount opcode " + op);
             }
         }
+        if (!led.isEmpty()) placeLed();
         if (!replaced.isEmpty()) dropReplaced();
         if (!dirtySticky.isEmpty()) {
             for (int i = 0; i < dirtySticky.size(); i++) {
@@ -2110,9 +2127,11 @@ final class Mounter {
             }
         }
         Animator running = layoutAnimators.get(id);
-        if (moves && !missed.isEmpty() && startShort(v, f)) {
+        if (moves && f.led == batch) {
+            f.led = 0;
             // All of its way is the list's to scroll: it stands in its place already, but for a pixel of rounding.
-            if (running == null && taken == null && Math.abs(f.left - to[0]) <= 1 && Math.abs(f.top - to[1]) <= 1
+            if (!missed.isEmpty() && startShort(v, f) && running == null && taken == null
+                    && Math.abs(f.left - to[0]) <= 1 && Math.abs(f.top - to[1]) <= 1
                     && Math.abs(f.right - to[2]) <= 1 && Math.abs(f.bottom - to[3]) <= 1) {
                 moves = false;
             } else if (t.delay > 0) {
@@ -2164,8 +2183,13 @@ final class Mounter {
             f.top = to[1];
             f.right = to[2];
             f.bottom = to[3];
-            if (layoutAnimation != null && t == null) f.led = batch;
-            Box.place(v);
+            if (layoutAnimation != null && t == null && v.getParent() instanceof ScrollBox.Content) {
+                f.led = batch;
+                led.add(v);
+            } else {
+                f.led = 0;
+                Box.place(v);
+            }
         }
         if (!stacks.isEmpty() && wasEmpty != (to[2] <= to[0] || to[3] <= to[1])) bottomBarDirty = true;
         if (v instanceof ImageBox) {
