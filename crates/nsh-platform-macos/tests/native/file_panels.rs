@@ -10,14 +10,25 @@
 
 use std::{
     rc::Rc,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use nsh_core::{picker::FilePickRequest, prelude::*};
+use nsh_core::{
+    picker::{FilePickRequest, PickRequest},
+    prelude::*,
+};
 use nsh_platform_macos as platform;
 use platform::{
-    objc2::{MainThreadMarker, MainThreadOnly, rc::Retained},
+    objc2::{
+        MainThreadMarker, MainThreadOnly,
+        rc::Retained,
+        runtime::{AnyClass, AnyObject, Imp, Method, Sel},
+        sel,
+    },
     objc2_app_kit::{NSApplication, NSBackingStoreType, NSWindow, NSWindowStyleMask},
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -47,6 +58,78 @@ fn Panel() -> impl IntoElement {
 #[component]
 fn Idle() -> impl IntoElement {
     view().flex_1().child(text("Idle"))
+}
+
+/// Results recorded when `+[NSOpenPanel openPanel]` and
+/// `+[NSSavePanel savePanel]` return `nil`.
+static NIL_DONE: Mutex<Option<Vec<(&'static str, bool)>>> = Mutex::new(None);
+
+extern "C-unwind" fn nil_panel(_: &AnyClass, _: Sel) -> *mut AnyObject {
+    std::ptr::null_mut()
+}
+
+/// Replaces `+[NSOpenPanel openPanel]` and `+[NSSavePanel savePanel]` with
+/// functions returning `nil` until dropped.
+struct NilPanels([(&'static Method, Imp); 2]);
+
+impl NilPanels {
+    fn install() -> Self {
+        let open = AnyClass::get(c"NSOpenPanel")
+            .expect("NSOpenPanel")
+            .class_method(sel!(openPanel))
+            .expect("+[NSOpenPanel openPanel]");
+        let save = AnyClass::get(c"NSSavePanel")
+            .expect("NSSavePanel")
+            .class_method(sel!(savePanel))
+            .expect("+[NSSavePanel savePanel]");
+        // SAFETY: `nil_panel` matches the class factory signature, and the
+        // main thread is the only thread invoking AppKit panels.
+        unsafe {
+            let imp: Imp = std::mem::transmute(
+                nil_panel as extern "C-unwind" fn(&AnyClass, Sel) -> *mut AnyObject,
+            );
+            Self([
+                (open, open.set_implementation(imp)),
+                (save, save.set_implementation(imp)),
+            ])
+        }
+    }
+}
+
+impl Drop for NilPanels {
+    fn drop(&mut self) {
+        for (method, imp) in self.0 {
+            // SAFETY: Restores the method's original implementation.
+            unsafe { method.set_implementation(imp) };
+        }
+    }
+}
+
+/// Exercises every `FileDialog` and `Picker` panel call while panel creation
+/// returns `nil`.
+#[component]
+fn NilPanelRequests() -> impl IntoElement {
+    set_timeout(Duration::from_millis(20), move || {
+        spawn(async move {
+            let results = vec![
+                ("open_file", file_dialog().open_file().await.is_err()),
+                ("open_files", file_dialog().open_files().await.is_err()),
+                ("open_folder", file_dialog().open_folder().await.is_err()),
+                ("open_folders", file_dialog().open_folders().await.is_err()),
+                ("save_file", file_dialog().save_file().await.is_err()),
+                (
+                    "pick_files",
+                    pick_files(FilePickRequest::new(false, 1)).await.is_empty(),
+                ),
+                (
+                    "pick_images",
+                    pick_images(PickRequest::new(false, 1)).await.is_empty(),
+                ),
+            ];
+            *NIL_DONE.lock().unwrap() = Some(results);
+        });
+    });
+    view().flex_1().child(text("NilPanelRequests"))
 }
 
 /// The process's visible open and save panels (sheets included).
@@ -104,6 +187,27 @@ fn check(mtm: MainThreadMarker, kind: usize, what: &str, end: impl FnOnce(Rc<pla
     window.close();
 }
 
+fn check_nil_panels(mtm: MainThreadMarker) {
+    assert_eq!(panels(mtm), 0, "a panel is up before nil-panel check");
+    *NIL_DONE.lock().unwrap() = None;
+    let _nil = NilPanels::install();
+    let window = new_window(mtm);
+    let surface = platform::AppView::new(mtm, platform::AppOptions::default());
+    window.setContentView(Some(&surface.view()));
+    window.makeKeyAndOrderFront(None);
+    surface.load(platform::App::Rust(platform::Root::of::<NilPanelRequests>()));
+    until("all nil-panel requests to settle", || {
+        NIL_DONE.lock().unwrap().is_some()
+    });
+    let results = NIL_DONE.lock().unwrap().take().unwrap();
+    for (name, ok) in results {
+        assert!(ok, "{name} did not fail/resolve empty when panel was nil");
+    }
+    assert_eq!(panels(mtm), 0, "no panel should exist when creation is nil");
+    surface.stop();
+    window.close();
+}
+
 /// Runs after `window_press::run`, which launched the application.
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().unwrap();
@@ -115,5 +219,6 @@ pub(super) fn run() {
     check(mtm, 2, "stop", |surface| surface.stop());
     // The view dropped, as an embedding host's: `Picker.pickFiles`'s panel.
     check(mtm, 3, "the view dropped", drop);
-    println!("file panels: an app's open and save panels close with the app");
+    check_nil_panels(mtm);
+    println!("file panels: an app's open and save panels close with the app and handle nil");
 }
