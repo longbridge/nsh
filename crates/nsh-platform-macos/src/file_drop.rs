@@ -285,10 +285,6 @@ impl DragMetadata {
     }
 }
 
-fn offered(surface: &Surface) -> bool {
-    surface.file_drop.metadata.borrow().offered()
-}
-
 /// The operation a drop makes when the drag's source allows
 /// `mask`: a copy, else the generic operation, all some sources offer;
 /// never a move, which has the source remove what it dragged, or a link.
@@ -315,34 +311,49 @@ fn location(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> (
     (point.x as f32, point.y as f32)
 }
 
-/// Where the drag is when a drop there could be taken: it offers files,
-/// links or text, and an operation a drop makes.
-fn offered_at(
-    surface: &Surface,
-    sender: &ProtocolObject<dyn NSDraggingInfo>,
-) -> Option<(f32, f32)> {
-    let any = offered(surface) || may_be_text(surface);
-    (any && !operation(sender).is_empty()).then(|| location(surface, sender))
+/// A drag a drop could be taken of: it offers files, links or text, and an
+/// operation a drop makes.
+struct Offered {
+    at: (f32, f32),
+    operation: NSDragOperation,
+    /// It has files or links.
+    files: bool,
+    /// A view takes text, and the drag is not known to have none.
+    text: bool,
 }
 
-/// Whether a view takes text, and the drag is not known to have none.
-fn may_be_text(surface: &Surface) -> bool {
-    surface.file_drop.destinations.borrow().text != 0
-        && surface.file_drop.metadata.borrow().text.get() != Some(&false)
+fn offered(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<Offered> {
+    let takes_text = surface.file_drop.destinations.borrow().text != 0;
+    let (files, text) = {
+        let metadata = surface.file_drop.metadata.borrow();
+        let text = takes_text && metadata.text.get() != Some(&false);
+        (metadata.offered(), text)
+    };
+    if !files && !text {
+        return None;
+    }
+    let operation = operation(sender);
+    (!operation.is_empty()).then(|| Offered {
+        at: location(surface, sender),
+        operation,
+        files,
+        text,
+    })
 }
 
-/// What takes `sender`'s drag at `(x, y)`.
+/// What takes `sender`'s drag where it is.
 fn target(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
-    (x, y): (f32, f32),
+    drag: &Offered,
 ) -> Option<DropTarget> {
-    input::drop_target(surface, x, y, offered(surface), || {
+    let text = drag.text.then_some(|| {
         let metadata = surface.file_drop.metadata.borrow();
         *metadata
             .text
             .get_or_init(|| is_text(&sender.draggingPasteboard()))
-    })
+    });
+    input::drop_target(surface, drag.at.0, drag.at.1, drag.files, text)
 }
 
 /// `onFileDragOver` of the drag's target, if it listens, with the drag at
@@ -373,7 +384,8 @@ fn over(surface: &Surface, x: f32, y: f32, mouse: impl FnOnce() -> Mouse) {
 fn set_target(surface: &Surface, target: Option<DropTarget>) {
     let mut current = surface.file_drop.target.borrow_mut();
     let id = |target: &DropTarget| target.view().id();
-    if current.as_ref().map(id) == target.as_ref().map(id) {
+    let is = |target: &DropTarget| (id(target), matches!(target, DropTarget::Files(_)));
+    if current.as_ref().map(is) == target.as_ref().map(is) {
         return;
     }
     let over = surface.file_drop.over.take().is_some();
@@ -434,17 +446,18 @@ pub(crate) fn update(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> NSDragOperation {
-    let at = offered_at(surface, sender);
-    let next = at.and_then(|at| target(surface, sender, at));
-    let operation = if next.is_some() {
-        operation(sender)
+    let Some(drag) = offered(surface, sender) else {
+        set_target(surface, None);
+        return NSDragOperation::None;
+    };
+    let target = target(surface, sender, &drag);
+    let operation = if target.is_some() {
+        drag.operation
     } else {
         NSDragOperation::None
     };
-    set_target(surface, next);
-    if let Some((x, y)) = at {
-        over(surface, x, y, Mouse::now);
-    }
+    set_target(surface, target);
+    over(surface, drag.at.0, drag.at.1, Mouse::now);
     operation
 }
 
@@ -466,7 +479,7 @@ fn perform_board(
     board: &NSPasteboard,
 ) -> bool {
     let drag = drag_offers(board);
-    let target = input::drop_target(surface, x, y, !drag.is_empty(), || is_text(board));
+    let target = input::drop_target(surface, x, y, !drag.is_empty(), Some(|| is_text(board)));
     let destination = match target {
         Some(DropTarget::Files(view)) => view,
         Some(DropTarget::Text(view)) => {
@@ -585,7 +598,12 @@ impl DragOffers {
         DragMetadata {
             urls: self.urls.clone(),
             mime_types: offered_types(&self.contents),
-            text: OnceCell::new(),
+            // A file is known to be no text.
+            text: if self.urls.uris.is_empty() {
+                OnceCell::new()
+            } else {
+                OnceCell::from(false)
+            },
         }
     }
 
@@ -1223,7 +1241,7 @@ pub(crate) fn drop_test_urls(
     at: Point<Points>,
     uris: Vec<String>,
 ) -> Result<bool, String> {
-    let target = input::drop_target(surface, at.x.0, at.y.0, true, || false);
+    let target = input::drop_target(surface, at.x.0, at.y.0, true, None::<fn() -> bool>);
     let Some(DropTarget::Files(destination)) = target else {
         clear(surface);
         return Ok(false);
@@ -1261,9 +1279,6 @@ pub(crate) fn text_updated(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> Option<NSDragOperation> {
-    if !offered(surface) && !may_be_text(surface) {
-        return None;
-    }
     Some(update(surface, sender)).filter(|operation| !operation.is_empty())
 }
 
@@ -1273,8 +1288,8 @@ pub(crate) fn text_performed(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> Option<bool> {
-    offered_at(surface, sender)
-        .and_then(|at| target(surface, sender, at))
+    offered(surface, sender)
+        .and_then(|drag| target(surface, sender, &drag))
         .map(|_| perform(surface, sender))
 }
 

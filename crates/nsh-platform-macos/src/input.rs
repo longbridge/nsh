@@ -5744,41 +5744,40 @@ impl DropTarget {
     }
 }
 
-/// What takes a drag let go at `(x, y)` that has `files` (or links) or
-/// `text`, asked only where a view takes text: the closest listener to file
-/// drops under the pointer, else the closest one to text drops, within its
-/// modal root. None takes text on an input, whose text view takes what text
-/// it can itself.
+/// What takes a drag let go at `(x, y)`: the closest listener to file drops
+/// under the pointer, if it has `files` (or links), else the closest one to
+/// text drops, if it has `text` (`None` when it is known to have none),
+/// asked only where a view takes text. Both are within the modal under the
+/// pointer. None takes text on an input, whose text view takes what text it
+/// can itself.
 pub(crate) fn drop_target(
     surface: &Surface,
     x: f32,
     y: f32,
     files: bool,
-    text: impl FnOnce() -> bool,
+    text: Option<impl FnOnce() -> bool>,
 ) -> Option<DropTarget> {
-    let view = pick(&event_root(surface), x, y)?.view;
-    if files && let Some(view) = drop_listener(view.clone(), EventKind::FileDrop) {
-        return Some(DropTarget::Files(view));
-    }
-    if view.kind() == ViewKind::Input {
-        return None;
-    }
-    let view = drop_listener(view, EventKind::TextDrop)?;
-    text().then_some(DropTarget::Text(view))
-}
-
-/// The closest of `view` and the views around it, in its window and modal,
-/// that listens to drops of `kind`.
-fn drop_listener(mut view: NshView, kind: EventKind) -> Option<NshView> {
+    let mut view = pick(&event_root(surface), x, y)?.view;
+    let text = text.filter(|_| view.kind() != ViewKind::Input);
+    let mut takes_text = None;
     loop {
-        if view.state().events.contains(kind) {
-            return Some(view);
+        let events = view.state().events;
+        if files && events.contains(EventKind::FileDrop) {
+            return Some(DropTarget::Files(view));
+        }
+        if text.is_some() && takes_text.is_none() && events.contains(EventKind::TextDrop) {
+            takes_text = Some(view.clone());
         }
         if view.kind() == ViewKind::Modal || view.id() == ROOT_ID {
-            return None;
+            break;
         }
-        view = view.parent_view()?;
+        let Some(parent) = view.parent_view() else {
+            break;
+        };
+        view = parent;
     }
+    let (view, text) = (takes_text?, text?);
+    text().then_some(DropTarget::Text(view))
 }
 
 #[cfg(test)]
