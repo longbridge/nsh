@@ -3059,8 +3059,25 @@ impl Metrics {
 
     /// [`Self::space_before`] for [`Spacing::RowStart`]: the spaces that
     /// `grapheme` after `row` adds, before it or earlier in the row.
-    #[inline(never)]
+    #[inline]
     fn space_in_row(&self, row: &mut RowSides, grapheme: &str) -> f32 {
+        // An ideograph after another, most of Chinese, changes nothing
+        // (U+5000 to U+9FFF, as in [`Side::of`]).
+        if let RowSides {
+            last: Some(Side::Wide),
+            tagged: true,
+            run: None,
+        } = row
+            && matches!(grapheme.as_bytes()[0], 0xe5..=0xe9)
+        {
+            return 0.0;
+        }
+        self.next_in_row(row, grapheme)
+    }
+
+    /// [`Self::space_in_row`] of any other.
+    #[inline(never)]
+    fn next_in_row(&self, row: &mut RowSides, grapheme: &str) -> f32 {
         let side = Side::of(grapheme);
         let c = grapheme.chars().next().unwrap_or(' ');
         let cjk = is_cjk(c);
