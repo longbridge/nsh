@@ -26,6 +26,8 @@
 //!
 //! The walk also finds the shapes that are too large for tiny-skia 0.12 to
 //! fill ([`is_too_large`]), at the scale resvg draws them at.
+//!
+//! The same walk adds up the stack that resvg's calls take ([`super::stack`]).
 
 use filtra::types::{Primitive, TransferFunction};
 use resvg::{
@@ -33,17 +35,33 @@ use resvg::{
     usvg,
 };
 
+use super::stack;
+
 /// The most nodes the estimate visits, usvg's limit on a document's
 /// elements: a drawing that visits more (shared patterns, masks and clip
 /// paths count each time they are drawn) is refused, which also bounds the
 /// time the estimate takes.
 pub(super) const MAX_VISITS: u32 = 1_000_000;
 
-/// The pixels resvg holds at most at once, beside the canvas, to draw
-/// `tree` with `transform` into a canvas of `size` pixels; `None` when the
-/// drawing visits more than [`MAX_VISITS`] nodes, or has a shape that is too
-/// large to fill.
-pub(super) fn peak(tree: &usvg::Tree, transform: Transform, size: (u32, u32)) -> Option<f64> {
+/// The stack of the calls that draw what a pattern, a mask or an `feImage` holds.
+const PART_NODES: usize = stack::PART + stack::NODES;
+
+/// The stack of the calls that draw the children of a clip path, or of a group
+/// in one.
+const CLIPPED: usize = 2 * stack::PART;
+
+/// What resvg takes at most at once to draw a tree.
+pub(super) struct Peak {
+    /// The pixels, beside the canvas.
+    pub(super) pixels: f64,
+    /// The bytes of stack.
+    pub(super) stack: usize,
+}
+
+/// What resvg takes to draw `tree` with `transform` into a canvas of `size`
+/// pixels; `None` when the drawing visits more than [`MAX_VISITS`] nodes, or
+/// has a shape that is too large to fill.
+pub(super) fn peak(tree: &usvg::Tree, transform: Transform, size: (u32, u32)) -> Option<Peak> {
     let size = (f64::from(size.0), f64::from(size.1));
     let clamp = Clamp {
         filtered: (5.0 * size.0, 5.0 * size.1),
@@ -51,10 +69,16 @@ pub(super) fn peak(tree: &usvg::Tree, transform: Transform, size: (u32, u32)) ->
     };
     // resvg draws the root's children, not the root as a group.
     let mut walk = Walk {
-        visits: 0,
+        visits: MAX_VISITS as usize,
+        stack: stack::LEAF,
+        most: 0,
         moved: 0.0,
     };
-    walk.nodes(tree.root(), &transform, &clamp)
+    let pixels = walk.nodes(tree.root(), &transform, &clamp, stack::NODES)?;
+    Some(Peak {
+        pixels,
+        stack: walk.most,
+    })
 }
 
 /// The largest a layer gets each way, in pixels (the sizes of resvg's
@@ -231,12 +255,23 @@ fn is_path_too_large(path: &usvg::Path, ts: Transform, clamp: Clamp, moved: f32)
 
 /// The walk over a tree, counting the nodes it visits.
 struct Walk {
-    visits: u32,
+    /// How many more it may visit.
+    visits: usize,
+    /// The stack of the calls of resvg around what is visited.
+    stack: usize,
+    /// The most there was.
+    most: usize,
     /// How far a group was moved at most, in pixels.
     moved: f32,
 }
 
 impl Walk {
+    /// Goes into a call of resvg that takes `stack` bytes.
+    fn enter(&mut self, stack: usize) {
+        self.stack += stack;
+        self.most = self.most.max(self.stack);
+    }
+
     /// Notes where `ts` places a group.
     fn place(&mut self, ts: &Transform) {
         self.moved = larger(ts.ty.abs(), larger(ts.tx.abs(), self.moved));
@@ -244,13 +279,20 @@ impl Walk {
 
     /// Counts work as slow as visiting `nodes` nodes.
     fn charge(&mut self, nodes: usize) -> Option<()> {
-        let nodes = u32::try_from(nodes).unwrap_or(u32::MAX);
-        self.visits = self.visits.saturating_add(nodes);
-        (self.visits <= MAX_VISITS).then_some(())
+        self.visits = self.visits.checked_sub(nodes)?;
+        Some(())
     }
 
-    /// The children of `parent`, drawn one after another.
-    fn nodes(&mut self, parent: &usvg::Group, ts: &Transform, clamp: &Clamp) -> Option<f64> {
+    /// The children of `parent`, drawn one after another. The calls that draw
+    /// them take `stack` bytes.
+    fn nodes(
+        &mut self,
+        parent: &usvg::Group,
+        ts: &Transform,
+        clamp: &Clamp,
+        stack: usize,
+    ) -> Option<f64> {
+        self.enter(stack);
         let mut peak = 0.0f64;
         let small = small_reach(ts);
         self.charge(parent.children().len())?;
@@ -263,6 +305,7 @@ impl Walk {
             };
             peak = peak.max(cost);
         }
+        self.stack -= stack;
         Some(peak)
     }
 
@@ -277,6 +320,7 @@ impl Walk {
         clamp: &Clamp,
         small: f32,
     ) -> Option<f64> {
+        self.most = self.most.max(self.stack + stack::IMAGE);
         let (size, pixel) = match image.kind() {
             usvg::ImageKind::SVG(_) => return Some(f64::MAX),
             // resvg decodes a GIF's first frame at the frame's own size, which
@@ -315,7 +359,7 @@ impl Walk {
         let ts = ts.pre_concat(group.transform());
         self.place(&ts);
         if !group.should_isolate() {
-            return self.nodes(group, &ts, clamp);
+            return self.nodes(group, &ts, clamp, stack::NODES);
         }
         self.layer(group, &ts, clamp)
     }
@@ -360,7 +404,7 @@ impl Walk {
             ..*clamp
         };
         let layer = size.0 * size.1;
-        let mut after = self.nodes(group, ts, clamp)?;
+        let mut after = self.nodes(group, ts, clamp, stack::NODES)?;
         for filter in group.filters() {
             after = after.max(self.filter(filter, *ts, size)?);
         }
@@ -450,7 +494,7 @@ impl Walk {
                     // resvg puts it where the filter's region starts, which
                     // may be anywhere.
                     let moved = std::mem::replace(&mut self.moved, f32::INFINITY);
-                    content = content.max(self.nodes(root, &ts, &clamp)?);
+                    content = content.max(self.nodes(root, &ts, &clamp, PART_NODES)?);
                     self.moved = moved;
                 }
                 Primitive::GaussianBlur(b) => {
@@ -489,7 +533,12 @@ impl Walk {
         self.place(&inner);
         let children = self.clipped(clip.root(), &inner, layer, clamp)?;
         let nested = match clip.clip_path() {
-            Some(clip) => self.clip(clip, ts, layer, clamp)?,
+            Some(clip) => {
+                self.stack += stack::PART;
+                let nested = self.clip(clip, ts, layer, clamp)?;
+                self.stack -= stack::PART;
+                nested
+            }
             None => 0.0,
         };
         Some(1.25 * layer + children.max(nested))
@@ -504,6 +553,7 @@ impl Walk {
         layer: f64,
         clamp: &Clamp,
     ) -> Option<f64> {
+        self.enter(CLIPPED);
         let mut peak = 0.0f64;
         let small = small_reach(ts);
         self.charge(parent.children().len())?;
@@ -524,6 +574,7 @@ impl Walk {
             };
             peak = peak.max(cost);
         }
+        self.stack -= CLIPPED;
         Some(peak)
     }
 
@@ -547,9 +598,14 @@ impl Walk {
         if !is_small && is_too_large(region.to_rect(), *ts, *clamp, self.moved) {
             return None;
         }
-        let content = self.nodes(mask.root(), ts, clamp)?;
+        let content = self.nodes(mask.root(), ts, clamp, PART_NODES)?;
         let nested = match mask.mask() {
-            Some(mask) => self.mask(mask, ts, layer, clamp)?,
+            Some(mask) => {
+                self.stack += stack::PART;
+                let nested = self.mask(mask, ts, layer, clamp)?;
+                self.stack -= stack::PART;
+                nested
+            }
             None => 0.0,
         };
         Some(1.25 * layer + content.max(nested))
@@ -613,7 +669,7 @@ impl Walk {
             plain: size,
             ..*clamp
         };
-        Some(size.0 * size.1 + self.nodes(pattern.root(), &ts, &clamp)?)
+        Some(size.0 * size.1 + self.nodes(pattern.root(), &ts, &clamp, PART_NODES)?)
     }
 
     /// A gradient's stops, copied a few times. In linear RGB resvg puts up to

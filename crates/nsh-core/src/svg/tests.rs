@@ -602,7 +602,9 @@ fn svg_safety_gif_area_uses_the_frame_not_the_screen() {
     }
     let doc = image_href(&data_uri("image/gif", &bytes));
     let tree = parse_with(&doc, &usvg::Options::default(), &super::resolvers()).unwrap();
-    let pixels = super::layers::peak(&tree, tiny_skia::Transform::identity(), (10, 10)).unwrap();
+    let pixels = super::layers::peak(&tree, tiny_skia::Transform::identity(), (10, 10))
+        .unwrap()
+        .pixels;
     // 1000x1000 at 9 bytes a pixel is 2.25M layer pixels.
     assert!(pixels >= 2_250_000.0, "{pixels}");
 }
@@ -1537,8 +1539,9 @@ fn svg_a_glow_over_a_4k_canvas_draws() {
         &super::resolvers(),
     )
     .unwrap();
-    let pixels =
-        super::layers::peak(&tree, tiny_skia::Transform::identity(), (3840, 2160)).unwrap();
+    let pixels = super::layers::peak(&tree, tiny_skia::Transform::identity(), (3840, 2160))
+        .unwrap()
+        .pixels;
     assert!(pixels <= f64::from(super::MAX_LAYER_PIXELS), "{pixels}");
 }
 
