@@ -183,6 +183,60 @@ fn a_composition_over_the_word_before_the_caret_draws_it_once() {
     see(&mut app, "Sel 15-15");
 }
 
+/// A correction an input method makes as a composition, further back than the
+/// caret: what stands between the word and the caret keeps its marks, and a
+/// mention there stays one, while it composes, once it is committed and when
+/// it is cancelled.
+#[test]
+fn a_composed_correction_leaves_what_stands_after_the_word() {
+    use serde_json::json;
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let bold = json!({"type": "text", "text": "now", "marks": [{"type": "bold"}]});
+    let mention = json!({"type": "mention", "attrs": {"id": "a", "label": "Ann"}});
+    for (content, caret, old, new, after, rest) in [
+        (
+            json!([text("x helllo "), bold, text(" "), mention]),
+            15,
+            "helllo",
+            "hello",
+            " now \u{fffc}",
+            r#" ", bold("now"), " ", mention"#,
+        ),
+        // A letter more, right before the mention.
+        (
+            json!([text("x yo"), mention]),
+            6,
+            "yo",
+            "you",
+            "\u{fffc}",
+            r#"", mention"#,
+        ),
+    ] {
+        let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": content}]});
+        let tree = |word: &str| format!(r#"doc(paragraph("x {word}{rest}))"#);
+        for (os, end) in [
+            (Os::Ios, new),
+            (Os::Ios, old),
+            (Os::Android, new),
+            (Os::Android, old),
+        ] {
+            let made = session(doc.clone());
+            let editor = made.clone();
+            let mut app = start_session(move || made.clone(), os, false, Idiom::Desktop);
+            app.type_text("id:editor", "").unwrap();
+            keys(&mut app, &["end"]);
+            see(&mut app, &format!("Sel {caret}-{caret}"));
+            compose(&mut app, true, new);
+            sink_text(&mut app, &format!("x {new}{after}"));
+            assert_eq!(editor.state().doc().to_string(), tree(new), "{os:?}");
+            sink_text(&mut app, &format!("x {end}{after}"));
+            compose(&mut app, false, "");
+            see(&mut app, &format!("Tree {}", tree(end)));
+            assert!(!editor.composing(), "{os:?}");
+        }
+    }
+}
+
 /// Whether the editor's sink was told to end its input method's
 /// composition.
 fn commit_sent(app: &Headless) -> bool {

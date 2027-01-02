@@ -1982,6 +1982,14 @@ impl Rv {
             return false;
         }
         let state = self.session.settled_state();
+        // Drawn over, what stays between the change and the caret would show
+        // as the new text does.
+        if after.is_empty()
+            && common_suffix(&before, &edit.inserted) > 0
+            && !reads_as_one(&state, &before)
+        {
+            return false;
+        }
         // The next key of a composition changes the same place.
         let known = {
             let mut sink = self.sink.borrow_mut();
@@ -2579,26 +2587,20 @@ impl Rv {
     /// (input rules), else `insert_text` over it, which keeps the marks of
     /// the text it replaces (`marks_across`). Replayed as Backspaces and
     /// typing, a bold word replaced whole would take the marks of the text
-    /// before it. What both texts end with before the caret is not replaced:
-    /// a correction further back (iOS makes one as a tap moves the caret)
-    /// leaves the text after the word as it is, with its marks. False when
-    /// the caret's textblock does not read the text the sink replaced there,
-    /// or the new text breaks the line: the change is replayed then.
+    /// before it. What both texts end with before the caret is not replaced
+    /// ([`changed_text`]). False when the caret's textblock does not read the
+    /// text the sink replaced there, or the new text breaks the line: the
+    /// change is replayed then.
     fn sink_replace(&self, before: &str, after: &str, text: &str, composed: bool) -> bool {
         if text.contains('\n') || !self.editable() {
             return false;
         }
         let state = self.session.state();
-        let Some((from, to)) = caret_text_range(&state, before, after) else {
+        let Some((from, _)) = caret_text_range(&state, before, after) else {
             return false;
         };
-        // The first character is replaced in any case: the new text has its marks.
-        let kept = match (before.char_indices().nth(1), after) {
-            (Some((second, _)), "") => common_suffix(&before[second..], text),
-            _ => 0,
-        };
-        let (text, kept) = text.split_at(text.len() - kept);
-        let to = to - utf16_len(kept);
+        let (before, text) = changed_text(before, after, text);
+        let to = from + utf16_len(before) + utf16_len(after);
         if !text.is_empty()
             && self.some_hook(&state, |p, d| {
                 p.handle_text_input(&state, from, to, text, d)
@@ -2607,7 +2609,7 @@ impl Rv {
             return true;
         }
         let mut tr = state.tr();
-        insert_over(&mut tr, text, from, to);
+        insert_over(&mut tr, text, from, before, after);
         tr.set_origin(TransactionOrigin::Input);
         tr.scroll_into_view();
         if composed && let Some(composition) = &self.sink.borrow().composition {
@@ -7329,7 +7331,8 @@ pub(super) fn composed_transaction(
             tr.delete(from, to).ok()?;
             tr.ensure_marks(marks);
         } else {
-            insert_over(&mut tr, text, from, to);
+            let (before, text) = changed_text(before, after, text);
+            insert_over(&mut tr, text, from, before, after);
         }
         tr
     };
@@ -7422,12 +7425,47 @@ fn caret_text_range(state: &EditorState, before: &str, after: &str) -> Option<(u
     reads.then(|| (head - back, head + ahead))
 }
 
-/// Puts `text` over `from..to`, the text around the caret or before it. A
-/// caret there ends after it, where the sink's own caret stands for it
-/// ([`SinkEdit::caret`]), also when the text replaced started at the caret
-/// (which maps the caret before the new text).
-fn insert_over(tr: &mut Transaction, text: &str, from: usize, to: usize) {
-    tr.insert_text(text, Some(from), Some(to));
+/// Whether the text `before` the caret is one text, without other marks in it
+/// or a node such as a mention.
+fn reads_as_one(state: &EditorState, before: &str) -> bool {
+    caret_text_range(state, before, "")
+        .and_then(|(from, to)| state.doc().slice(from, to, false).ok())
+        .is_none_or(|slice| slice.content.child_count() == 1 && slice.content.child(0).is_text())
+}
+
+/// The text `before` the caret and the `text` that replaces it and the text
+/// `after` it, both cut where the rest is the same. That end stays as it is,
+/// with its marks, mentions and links: a correction can be further back than
+/// the caret (iOS makes one as a tap moves the caret). The first character is
+/// replaced in any case: the new text has its marks.
+fn changed_text<'a>(before: &'a str, after: &str, text: &'a str) -> (&'a str, &'a str) {
+    let kept = match (before.char_indices().nth(1), after) {
+        (Some((second, _)), "") => common_suffix(&before[second..], text),
+        _ => 0,
+    };
+    (&before[..before.len() - kept], &text[..text.len() - kept])
+}
+
+/// Puts `text` over the text from `from` on, which is `before` the caret and
+/// `after` it. What it only adds where no word begins goes in as if typed there
+/// ("wil now" to "will now"): the space or mention that stands after the word
+/// has other marks. A caret there ends after it, where the sink's own caret
+/// stands for it ([`SinkEdit::caret`]), also when the text replaced started at
+/// the caret (which maps the caret before the new text).
+fn insert_over(tr: &mut Transaction, text: &str, from: usize, before: &str, after: &str) {
+    let word_begins = before.starts_with(char::is_alphanumeric)
+        || before.is_empty() && after.starts_with(char::is_alphanumeric);
+    let added = text
+        .strip_suffix(after)
+        .and_then(|text| text.strip_suffix(before))
+        .filter(|added| !added.is_empty() && !word_begins);
+    match added {
+        Some(added) => tr.insert_text(added, Some(from), None),
+        None => {
+            let to = from + utf16_len(before) + utf16_len(after);
+            tr.insert_text(text, Some(from), Some(to))
+        }
+    };
     let end = from + utf16_len(text);
     if tr.selection().head() < end {
         let caret = TextSelection::create(tr.doc(), end, None);
