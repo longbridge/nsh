@@ -452,6 +452,9 @@ mod native {
     /// process outside the tree that goes on writing does not hold the exit
     /// back.
     const PIPE_BYTES: usize = 1024 * 1024;
+    /// The longest an exit waits for a VM to take the child's last output. The
+    /// room is the whole VM's, and another child may keep it full.
+    const LAST_OUTPUT: Duration = Duration::from_secs(10);
     const MAX_CHILDREN: usize = 32;
     /// The [`crate::element::Quotas`] kind children count under.
     const CHILDREN: &str = "process.children";
@@ -1866,6 +1869,7 @@ mod native {
         mailbox.exited.store(true, Ordering::Release);
         let drain = Duration::from_millis(100);
         let mut drain_until = Instant::now() + drain;
+        let give_up = Instant::now() + LAST_OUTPUT;
         while !(writer.is_finished() && out.is_finished() && err.is_finished())
             && Instant::now() < drain_until
             && !mailbox.stopped.load(Ordering::Acquire)
@@ -1873,7 +1877,7 @@ mod native {
             thread::sleep(Duration::from_millis(5));
             // A reader that waits for a busy VM still has output to hand over.
             if mailbox.waiting.load(Ordering::Acquire) != 0 {
-                drain_until = Instant::now() + drain;
+                drain_until = (Instant::now() + drain).min(give_up);
             }
         }
         io_stop.store(true, Ordering::Release);
