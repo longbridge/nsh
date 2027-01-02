@@ -631,7 +631,6 @@ impl Files {
             old_path: file.old_path.clone(),
             added: file.added,
             deleted: file.deleted,
-            collapsed: self.collapsed.contains(file.path.as_str()),
         })
     }
 
@@ -771,10 +770,11 @@ impl Hash for FileId {
     }
 }
 
-/// What a header or summary row shows, which is also its key: a new patch
+/// The fixed content of a header or summary row, also its key: a new patch
 /// keeps the rows that show the same, moved to where they are now, and
 /// makes the others again with plain texts. It has nothing else about the
-/// file, or a change above the file would make its row again.
+/// file, or a change above the file would make its row again. A default
+/// header keeps focus on a toggle by keeping its key.
 #[derive(Clone, PartialEq, Eq)]
 enum FileRow {
     Header {
@@ -782,7 +782,6 @@ enum FileRow {
         old_path: Option<SharedString>,
         added: u32,
         deleted: u32,
-        collapsed: bool,
     },
     /// The app's header: its renderer gets the whole file.
     Custom(DiffFile),
@@ -859,14 +858,13 @@ fn header(dv: Dv, item: ReadSignal<(usize, FileRow)>) -> AnyElement {
         .right_0()
         .top(move || Length::from(top()))
         .h(move || Length::from(lh()));
-    let (id, old_path, added, deleted, collapsed) = match item.get_untracked().1 {
+    let (id, old_path, added, deleted) = match item.get_untracked().1 {
         FileRow::Header {
             id,
             old_path,
             added,
             deleted,
-            collapsed,
-        } => (id, old_path, added, deleted, collapsed),
+        } => (id, old_path, added, deleted),
         FileRow::Custom(file) => {
             return place
                 .children(
@@ -889,8 +887,21 @@ fn header(dv: Dv, item: ReadSignal<(usize, FileRow)>) -> AnyElement {
     };
     let path = id.path;
     let name = file_name(old_path.as_deref(), &path);
+    let expanded = {
+        let path = path.clone();
+        let st = dv.st.clone();
+        computed(move || {
+            dv.rev.get();
+            !st.borrow().files.collapsed.contains(path.as_str())
+        })
+    };
     part(
         place
+            .role(AccessibilityRole::Button)
+            .accessibility_state(move || AccessibilityState {
+                expanded: Some(expanded.get()),
+                ..AccessibilityState::default()
+            })
             .flex_row()
             .items_center()
             .px(px(PAD))
@@ -899,7 +910,8 @@ fn header(dv: Dv, item: ReadSignal<(usize, FileRow)>) -> AnyElement {
             .border_b_1()
             .border_color(move || theme().border)
             .child(
-                text(if collapsed { "▸" } else { "▾" })
+                text(move || SharedString::from(if expanded.get() { "▾" } else { "▸" }))
+                    .accessibility_elements_hidden(true)
                     .text_color(move || theme().muted_foreground),
             )
             .child(

@@ -103,6 +103,8 @@ complete diff, Git applies that diff too, so its files are listed with the other
 
 A patch of several files shows each file under a header row: by default its path (`old → new` when renamed), its
 added and deleted line counts, and `▾`, and a press on it collapses the file to its header (`▸`) or expands it.
+Tab moves to the default header. Enter or Space toggles the file and keeps focus on the header.
+Screen readers hear a button and whether the file is expanded.
 `renderFileHeader` draws the headers the app's way (and shows one above a patch of a single file too), told the file
 (`DiffFile`): `index`, `path`, `oldPath` (renamed or copied from), `status` (`"modified"`, `"added"`, `"deleted"`,
 `"renamed"`, `"copied"`), `binary` (the patch shows no lines of it), `added`, `deleted`, `hunks`, `firstHunk` and
