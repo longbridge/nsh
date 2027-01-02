@@ -289,7 +289,14 @@ fn cells(row: &str) -> Vec<&str> {
 
 /// The inline syntax the end of `block` leaves open, closed.
 fn inline(block: &str) -> Cow<'_, str> {
-    let (before, tail) = block.split_at(last_run(block));
+    let marked = |b| matches!(b, b'*' | b'_' | b'~' | b'$' | b'`' | b'[' | b'<' | b'\\');
+    let at = match block.contains('\n') {
+        false => 0,
+        // Nothing to close: the lines are not read for their blocks.
+        true if !block.bytes().any(marked) => return Cow::Borrowed(block),
+        true => last_run(block),
+    };
+    let (before, tail) = block.split_at(at);
     let mut text = Cow::Borrowed(tail);
     if let Some(next) = tex(&text) {
         text = Cow::Owned(next);
