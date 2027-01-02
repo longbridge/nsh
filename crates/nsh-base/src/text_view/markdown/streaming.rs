@@ -407,8 +407,11 @@ impl Code {
 pub(super) fn spans(text: &str, tex: bool) -> (Vec<Span>, Option<Span>) {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
+    // Most text has neither, and every step of the repair asks for its code.
+    let Some(mut i) = bytes.iter().position(|b| matches!(b, b'`' | b'\\')) else {
+        return (spans, None);
+    };
     let mut ends = TexEnd::default();
-    let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
             if tex && let Some(end) = ends.end(text, i) {
@@ -651,10 +654,8 @@ fn tag_typed(after: &str) -> bool {
         Some(_) => return false,
     }
     // A tag's name, a URL's scheme or the start of a mail address.
-    let rest = after.trim_start_matches(|c: char| {
-        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+')
-    });
-    let name = &after[..after.len() - rest.len()];
+    let name = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+');
+    let (name, rest) = after.split_at(after.bytes().take_while(name).count());
     match rest.chars().next() {
         None => true,
         Some(' ' | '\t') => {
@@ -675,7 +676,9 @@ fn tag_typed(after: &str) -> bool {
 /// last one being typed. A word that ended with no `=` after it is prose
 /// (`a<b then `), but for the attributes written without a value.
 fn attributes_typed(mut rest: &str) -> bool {
+    // A section's first: what streamed Markdown writes.
     const BOOLEAN: &[&str] = &[
+        "open",
         "allowfullscreen",
         "async",
         "autofocus",
@@ -696,7 +699,6 @@ fn attributes_typed(mut rest: &str) -> bool {
         "muted",
         "nomodule",
         "novalidate",
-        "open",
         "playsinline",
         "readonly",
         "required",
@@ -705,10 +707,8 @@ fn attributes_typed(mut rest: &str) -> bool {
     ];
     loop {
         rest = rest.trim_start_matches([' ', '\t']);
-        let after = rest.trim_start_matches(|c: char| {
-            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
-        });
-        let name = &rest[..rest.len() - after.len()];
+        let name = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':');
+        let (name, after) = rest.split_at(rest.bytes().take_while(name).count());
         if after.is_empty() {
             return true;
         }
