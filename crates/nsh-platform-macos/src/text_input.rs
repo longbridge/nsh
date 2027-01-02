@@ -3539,6 +3539,9 @@ fn allows(cx: Option<&Ctx>, selector: Sel) -> Option<bool> {
     } else if selector == sel!(setAccessibilityFocused:) {
         let (surface, view, _) = cx?.get()?;
         crate::navigation::is_behind_modal(&surface, view.ns()).then_some(false)
+    } else if selector == sel!(isAccessibilityExpanded) {
+        let (_, view, _) = cx?.get()?;
+        Some(crate::access::combobox_field(&view).is_some())
     } else {
         None
     }
