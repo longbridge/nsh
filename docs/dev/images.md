@@ -3,6 +3,8 @@
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
   `BitmapFactory` sampling, same coalescing, the shared loader's 64 MiB limit a response or file (`ImageBytes.MAX_BYTES`).
+  When the last view waiting for a size goes away, `Images.cancel` cancels its queued decode. A decode already
+  running finishes and its result is discarded. Other sizes of the same image keep their own requests.
   `ImageBytes.read` checks for cancellation before each read, including on files and MediaStore streams. A cancelled
   download's connection is also closed, as an interrupt does not wake a thread waiting on a socket.
   `BitmapFactory` ignores a photo's EXIF orientation, so `Images.decode` turns the bitmap upright and `getSize` measures it so; downloads and file and asset reads run on threads of their own

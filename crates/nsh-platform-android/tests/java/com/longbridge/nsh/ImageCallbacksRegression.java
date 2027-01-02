@@ -9,6 +9,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import java.io.ByteArrayOutputStream;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -41,7 +43,8 @@ public final class ImageCallbacksRegression extends Instrumentation {
             for (int round = 0; round < ROUNDS; round++) if (beforeFrame(view, round)) early++;
             // The bytes and the decode take under a millisecond of the frame's: only a busy machine misses some.
             require(early >= ROUNDS / 4, "only " + early + " of " + ROUNDS + " images came before the frame drew");
-            result.putString("stream", "ImageCallbacksRegression: PASS (images come before the frame draws)\n");
+            cancelQueuedDecode();
+            result.putString("stream", "ImageCallbacksRegression: PASS (images before draw, queued decode cancellation)\n");
         } catch (Throwable error) {
             result.putString("stream", "ImageCallbacksRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -52,11 +55,50 @@ public final class ImageCallbacksRegression extends Instrumentation {
         finish(status, result);
     }
 
-    /** Requests an image in a turn that also invalidates {@code view}: whether it comes before that frame draws. */
-    private boolean beforeFrame(NshView view, int round) throws Exception {
+    private static byte[] png() {
         ByteArrayOutputStream encoded = new ByteArrayOutputStream();
         Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.PNG, 100, encoded);
-        byte[] png = encoded.toByteArray();
+        return encoded.toByteArray();
+    }
+
+    /** Two sizes of one asset queue behind busy decoders. Only the size still wanted should run. */
+    private void cancelQueuedDecode() throws Exception {
+        java.lang.reflect.Field field = Images.class.getDeclaredField("POOL");
+        field.setAccessible(true);
+        ThreadPoolExecutor pool = (ThreadPoolExecutor) field.get(null);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean loaded = new AtomicBoolean();
+        Images images = new Images(uri -> png());
+        Images.Callback gone = (image, error) -> {};
+        String uri = "asset:/cancel.png";
+        try {
+            for (int i = 0; i < pool.getCorePoolSize(); i++) pool.submit(() -> {
+                release.await();
+                return null;
+            });
+            await(() -> pool.getQueue().isEmpty(), "decoders never took the blocking jobs");
+            onMain(() -> {
+                images.request(uri, 16, 0, gone);
+                images.request(uri, 32, 0, gone);
+                images.request(uri, 32, 0, (image, error) -> loaded.set(image != null));
+            });
+            await(() -> pool.getQueue().size() == 2, "both sizes should be queued");
+            onMain(() -> {
+                images.cancel(uri, 16, 0, gone);
+                images.cancel(uri, 32, 0, gone);
+            });
+            // A discarded result also sends no callback. Check what can still run before releasing the workers.
+            pool.purge();
+            require(pool.getQueue().size() == 1, "expected one decode, got " + pool.getQueue().size());
+        } finally {
+            release.countDown();
+        }
+        await(loaded::get, "the shared decode never reached its remaining waiter");
+    }
+
+    /** Requests an image in a turn that also invalidates {@code view}: whether it comes before that frame draws. */
+    private boolean beforeFrame(NshView view, int round) throws Exception {
+        byte[] png = png();
         AtomicBoolean drawn = new AtomicBoolean(), loaded = new AtomicBoolean(), early = new AtomicBoolean();
         AtomicReference<String> failed = new AtomicReference<>();
         onMain(() -> {
