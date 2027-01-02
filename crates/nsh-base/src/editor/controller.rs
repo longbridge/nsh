@@ -1382,8 +1382,7 @@ impl Ed {
     /// FIFO order. Unlike [`Self::after_composition`], this does not call
     /// `focus()` so programmatic mutations do not steal focus back.
     pub(crate) fn after_composition_action(&self, action: impl FnOnce(&Self) + 'static) {
-        let queue_empty = self.held_actions.borrow().queue.is_empty();
-        if !self.is_composing() && queue_empty {
+        if self.takes_actions_now() {
             return action(self);
         }
         self.held_actions
@@ -1395,6 +1394,13 @@ impl Ed {
         } else {
             self.drain_held_actions();
         }
+    }
+
+    /// Whether a programmatic action runs at once: nothing is composed and
+    /// none waits before it. Callers with a text to hold check it first, so
+    /// that the text is copied only to wait.
+    pub(crate) fn takes_actions_now(&self) -> bool {
+        !self.is_composing() && self.held_actions.borrow().queue.is_empty()
     }
 
     /// Asks the platform to commit the active composition for queued
@@ -1560,6 +1566,9 @@ impl Ed {
         if self.st.borrow().options.read_only {
             return;
         }
+        if self.takes_actions_now() {
+            return self.insert_plain_now(text);
+        }
         let text = text.to_owned();
         self.after_composition_action(move |ed| ed.insert_plain_now(&text));
     }
@@ -1619,6 +1628,9 @@ impl Ed {
     pub(crate) fn paste(&self, text: &str) {
         if self.st.borrow().options.read_only {
             return;
+        }
+        if self.takes_actions_now() {
+            return self.paste_now(text);
         }
         let text = text.to_owned();
         self.after_composition_action(move |ed| ed.paste_now(&text));
@@ -1848,21 +1860,24 @@ impl Ed {
                 }
                 drain_actions = true;
             } else {
-                let (was_composing, had_preedit) = {
+                let (was_composing, had_preedit, held) = {
                     let mut sink = self.sink.borrow_mut();
                     let was = sink.composing;
                     sink.composing = false;
                     // Keep `sink.ending` intact: if blur immediately follows
                     // `end_composition_for_app`, a delayed commit from the platform
                     // must still be dropped.
-                    if let Some(held) = sink.held.take() {
-                        sink.text = held;
-                        sink.caret = None;
-                    }
+                    let held = sink.held.take();
                     drop(sink);
                     let preedit = self.st.borrow_mut().composition.take().is_some();
-                    (was, preedit)
+                    (was, preedit, held)
                 };
+                // What the sink holds stays in it: a browser that loses its
+                // tab or window reports the blur before the composition's end,
+                // and no change with that end, so this is the last of the word.
+                if let Some(held) = held {
+                    self.without_completions(|| self.sink_edited(&held));
+                }
                 if was_composing || had_preedit {
                     self.empty_sink();
                     if had_preedit {

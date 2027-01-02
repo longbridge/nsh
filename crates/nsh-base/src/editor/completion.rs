@@ -1855,6 +1855,9 @@ impl Ed {
         if self.read_only() || edits.is_empty() {
             return;
         }
+        if self.takes_actions_now() {
+            return self.edit_now(edits);
+        }
         let edits = edits.to_vec();
         self.after_composition_action(move |ed| ed.edit_now(&edits));
     }

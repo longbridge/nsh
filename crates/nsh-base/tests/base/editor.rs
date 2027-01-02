@@ -3263,7 +3263,7 @@ fn latin_composition_commits_before_insert_and_public_commands() {
 }
 
 #[test]
-fn blur_during_active_composition_clears_preedit_and_emits_end() {
+fn blur_during_active_composition_types_it_and_emits_end() {
     let mut app = composing_editor(false, false);
     compose(&mut app, true, "ni");
     sink_text(&mut app, "ni");
@@ -3272,23 +3272,39 @@ fn blur_during_active_composition_clears_preedit_and_emits_end() {
 
     // Blur arrives without a platform `CompositionChange(false)`.
     app.press("id:blur").unwrap();
-    see(&mut app, "Heard [true, false]");
-    app.wait_for_gone("text:nione", Duration::from_secs(5))
-        .unwrap();
-    see(&mut app, "one");
-    see(&mut app, "Value \"one\\ntwo\\nthree\"");
+    // What the sink held is typed, and the composition ends once.
+    see(
+        &mut app,
+        "Heard [true, change \"nione\\ntwo\\nthree\", false]",
+    );
+    see(&mut app, "Value \"nione\\ntwo\\nthree\"");
 
     // A late platform end event must not emit a duplicate `false`.
     compose(&mut app, false, "");
     app.wait(Duration::from_millis(50)).unwrap();
-    assert!(app.shows("Heard [true, false]"));
+    assert!(app.shows("Heard [true, change \"nione\\ntwo\\nthree\", false]"));
 
     // Refocusing restores key bindings and normal typing immediately.
     focus(&mut app);
     keys(&mut app, &["right"]);
-    see(&mut app, "Sel 0:1");
+    see(&mut app, "Sel 0:3");
     app.type_text("id:editor", "X").unwrap();
-    see(&mut app, "Value \"oXne\\ntwo\\nthree\"");
+    see(&mut app, "Value \"nioXne\\ntwo\\nthree\"");
+}
+
+/// A browser whose tab goes to the back reports the blur, then the
+/// composition's end, and no change: the word composed stays, once.
+#[test]
+fn a_blur_before_the_composition_s_end_keeps_what_the_sink_held() {
+    let mut app = composing_editor(false, false);
+    compose(&mut app, true, "hel");
+    sink_text(&mut app, "hel");
+    see(&mut app, "Value \"one\\ntwo\\nthree\"");
+    app.press("id:blur").unwrap();
+    see(&mut app, "Value \"helone\\ntwo\\nthree\"");
+    compose(&mut app, false, "");
+    app.wait(Duration::from_millis(50)).unwrap();
+    see(&mut app, "Value \"helone\\ntwo\\nthree\"");
 }
 
 /// A text color as a Rust app types it (`StyleRefinement`), not as

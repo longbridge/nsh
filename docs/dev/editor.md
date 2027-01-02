@@ -227,8 +227,10 @@ Incremental programmatic edits, selection moves and `run(command)` (`insert`, `p
 `replace`, `goToLine`, `run`) instead commit any active composition in place first via `after_composition_action`
 (FIFO queue with a `COMPOSITION_END_WAIT` fallback, or a synchronous commit before `replaceAll`), preserving composed
 words such as Latin typing on Android. If the editor loses focus while a composition is still open (blur without
-`CompositionChange(false)`), `focus_changed(false)` clears the preedit and composing state (or commits before draining
-any already-queued programmatic actions) and emits `CompositionChange(false)`.
+`CompositionChange(false)`), `focus_changed(false)` types what the sink holds, clears the preedit and composing state (or
+commits before draining any already-queued programmatic actions) and emits `CompositionChange(false)`. A browser tab or
+window that goes to the back reports the blur first and the end after it, with no change: the held text is all there is
+of the word.
 A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
 forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
 access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when
