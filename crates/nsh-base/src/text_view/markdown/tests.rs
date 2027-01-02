@@ -1463,6 +1463,25 @@ fn streamed_reference_brackets_and_unknown_tags_stay_text() {
 }
 
 #[test]
+fn streamed_text_after_a_less_than_sign_shows() {
+    // Every prefix shows all that arrived but the last word or two, which
+    // may still be a tag's.
+    for (source, held) in [
+        ("若 a<b，则交换二者的值。", "<b"),
+        ("If a<b then the loop goes on", "<b then"),
+    ] {
+        for (prefix, doc) in streamed_prefixes(source) {
+            let (text, prefix) = (doc.plain_text(), prefix.trim_end());
+            let rest = prefix.strip_prefix(text.as_str());
+            assert!(
+                rest.is_some_and(|rest| held.starts_with(rest)),
+                "{prefix:?}: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn streamed_closers_brackets_and_task_boxes_show_no_markers() {
     // Every prefix of a streamed reply: a closer typed in part, a label
     // whose `(` has not arrived and a task box alone never show their

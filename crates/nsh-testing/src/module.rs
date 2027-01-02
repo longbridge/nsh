@@ -1885,6 +1885,10 @@ pub struct AccessibilityNode {
     pub current: Option<String>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
+    /// Its `accessibilityState.required`: it needs input or a selection.
+    pub required: bool,
+    /// Its `accessibilityState.invalid`: its value failed validation.
+    pub invalid: bool,
     /// Its `accessibilityValue.text`.
     #[prop(skip_none)]
     pub value: Option<String>,
@@ -1911,6 +1915,8 @@ impl From<nsh_dev::protocol::AccessibilityNode> for AccessibilityNode {
             pressed: n.pressed,
             current: n.current,
             busy: n.busy,
+            required: n.required,
+            invalid: n.invalid,
             value: n.value,
             level: n.level,
             description: n.description,
@@ -3230,7 +3236,8 @@ impl App {
 
     /// The accessibility tree as assistive technologies read it: the
     /// views on screen with a role or a label, each with `role`, `label`,
-    /// `disabled`, `selected`, `checked`, `expanded`, `pressed`, `current`, `level`,
+    /// `name`, `disabled`, `selected`, `checked`, `expanded`, `pressed`,
+    /// `current`, `busy`, `required`, `invalid`, `value`, `level`,
     /// `description` and the nodes inside it (`children`). With a
     /// selector, from the view it names (`null` when none is on screen);
     /// without, from a root that has no role.

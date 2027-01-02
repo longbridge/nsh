@@ -131,6 +131,13 @@ fn WaitingPage() -> impl IntoElement {
         *REQUEST.lock().unwrap() = Some(request);
         UNDER_WAY.store(true, Ordering::SeqCst);
     })
+    .on_unavailable(|why: &str| {
+        // WebKitGTK cannot start its sandbox where the system denies it user
+        // namespaces, as Ubuntu 24.04 does: the host exits with the
+        // placeholder.
+        println!("no page: {why}");
+        UNDER_WAY.store(true, Ordering::SeqCst);
+    })
     .w(px(300.0))
     .h(px(160.0))
 }
@@ -263,6 +270,10 @@ fn a_host_with_its_view_in_a_thread_local_exits_normally() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         if stdout.contains("no display: skipped") {
             return;
+        }
+        if let Some((_, why)) = stdout.split_once("no page: ") {
+            let why = why.lines().next().unwrap_or_default();
+            eprintln!("host_exit: {case} ran without a page: {why}");
         }
         let dropped = stdout.contains("dropped");
         if !dropped || !output.status.success() {

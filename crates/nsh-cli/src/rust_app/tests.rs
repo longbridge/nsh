@@ -4037,6 +4037,15 @@ fn a_rust_apps_package_workspace_has_no_js_members() {
         assert!(package.iter().any(|m| m == member), "{package:?}");
     }
     assert_eq!(has_js(&members(true, true)), [true; 11]);
+    // A Rust app's headless runner has every part of `nsh/base`, as a TSX
+    // app's (#9734).
+    let test = std::fs::read_to_string(dir.join("true-true/.nsh/rust/test/Cargo.toml")).unwrap();
+    let base = format!("{} }}", cli_base_features());
+    assert!(
+        test.lines()
+            .any(|line| line.starts_with("nsh-base = ") && line.ends_with(&base)),
+        "{test}"
+    );
     assert_eq!(has_js(&members(false, false)), [true; 11]);
     assert_eq!(has_js(&members(false, true)), [true; 11]);
     let _ = std::fs::remove_dir_all(&dir);
@@ -4062,14 +4071,38 @@ fn a_tsx_app_has_no_rust_runners() {
     );
     let cargo = std::fs::read_to_string(app.workspace.join("test/Cargo.toml")).unwrap();
     assert!(cargo.contains("features = [\"js\", \"nshs\"]"), "{cargo}");
+    // Every part of `nsh/base`, as the CLI's own runner of a TSX app's
+    // tests: formulas typeset with or without the app's crates (#9734).
+    let base = format!("{} }}", cli_base_features());
     assert!(
-        cargo.lines().any(|line| line.starts_with("nsh-base = ")
-            && line.contains("features = [\"emoji-picker\"]")),
+        cargo
+            .lines()
+            .any(|line| line.starts_with("nsh-base = ") && line.ends_with(&base)),
         "{cargo}"
     );
     assert!(super::is_root(Path::new("/app/nsh.json")));
     assert!(!super::is_root(Path::new("/app/App.tsx")));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `nsh-base`'s features in the CLI's own manifest (`, features = […]`):
+/// those of the headless runner that runs a TSX app's tests.
+fn cli_base_features() -> String {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let manifest = std::fs::read_to_string(manifest).unwrap();
+    let line = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("nsh-base = { workspace = true"))
+        .expect("the CLI depends on nsh-base from the workspace");
+    line.strip_suffix(" }").unwrap().to_owned()
+}
+
+/// The generated headless runner and nshs compiler have the parts of
+/// `nsh/base` the CLI's own runner has: a part added to one list and not
+/// the other fails here (#9734).
+#[test]
+fn generated_runners_have_the_clis_base_features() {
+    assert_eq!(super::ALL_BASE_FEATURES, cli_base_features());
 }
 
 /// An app crate on `nsh-platform-linux` (a native entry of its own), in
@@ -4981,6 +5014,13 @@ fn a_nightly_builds_the_apps_compiler_with_nshs() {
                 cargo
                     .lines()
                     .any(|line| line.starts_with("nsh-nshs = ") && line.contains(rev)),
+                "{cargo}"
+            );
+            let base = format!("{} }}", cli_base_features());
+            assert!(
+                cargo
+                    .lines()
+                    .any(|line| line.starts_with("nsh-base = ") && line.ends_with(&base)),
                 "{cargo}"
             );
         }
