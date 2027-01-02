@@ -66,15 +66,15 @@ fn repair<'s>(source: &'s str, tail: bool, blank: &mut dyn FnMut(usize)) -> Opti
         None => {
             match held_line(tail) {
                 // The line before a held one had ended: it is not held.
-                Some(at) => inline(tail[..at].trim_end()),
+                Some(at) => inline(tail[..at].trim_end(), true),
                 None => {
-                    let text = inline(tail);
+                    let lines = tail.matches('\n').count();
+                    let text = inline(tail, lines > 0);
                     // Checked again after the repair, which may leave the
                     // last line's marker alone (`- **` without its `**`),
                     // but not on a line before it that had ended.
-                    let lines = tail.matches('\n').count();
                     match held_line(&text).filter(|&at| text[..at].matches('\n').count() == lines) {
-                        Some(at) => Cow::Owned(inline(text[..at].trim_end()).into_owned()),
+                        Some(at) => Cow::Owned(inline(text[..at].trim_end(), true).into_owned()),
                         None => text,
                     }
                 }
@@ -287,14 +287,17 @@ fn cells(row: &str) -> Vec<&str> {
     out
 }
 
-/// The inline syntax the end of `block` leaves open, closed.
-fn inline(block: &str) -> Cow<'_, str> {
-    let marked = |b| matches!(b, b'*' | b'_' | b'~' | b'$' | b'`' | b'[' | b'<' | b'\\');
-    let at = match block.contains('\n') {
-        false => 0,
-        // Nothing to close: the lines are not read for their blocks.
-        true if !block.bytes().any(marked) => return Cow::Borrowed(block),
-        true => last_run(block),
+/// The inline syntax the end of `block` leaves open, closed. `lines`:
+/// whether it may have more than one.
+fn inline(block: &str, lines: bool) -> Cow<'_, str> {
+    let at = if !lines {
+        0
+    } else if !has_marks(block) {
+        return Cow::Borrowed(block);
+    } else if has_runs(block) {
+        last_run(block)
+    } else {
+        0
     };
     let (before, tail) = block.split_at(at);
     let mut text = Cow::Borrowed(tail);
@@ -318,6 +321,46 @@ fn inline(block: &str) -> Cow<'_, str> {
         }
         _ => Cow::Borrowed(block),
     }
+}
+
+/// Whether any byte of `text` is one of `marks`. Every byte is read, with no
+/// way out at the first and the answer in a byte: so the compiler reads many
+/// at once.
+fn has_any<const N: usize>(text: &str, marks: [u8; N]) -> bool {
+    let is_mark = |b: u8| marks.iter().fold(0, |is, &mark| is | u8::from(b == mark));
+    text.bytes().fold(0, |found, b| found | is_mark(b)) != 0
+}
+
+/// Whether `block` has a mark that the repair closes or removes.
+fn has_marks(block: &str) -> bool {
+    has_any(block, *b"*_~$`[<\\")
+}
+
+/// Whether a line of `block` may start a run of its own ([`last_run`]), by
+/// what the lines start with: the lines of a paragraph are not read further.
+fn has_runs(block: &str) -> bool {
+    let starts = |b: u8| {
+        matches!(
+            b,
+            b'-' | b'+' | b'*' | b'_' | b'=' | b'#' | b'|' | b':' | b'0'..=b'9'
+        )
+    };
+    let indents = |b: u8| matches!(b, b'>' | b' ' | b'\t');
+    let marker = |line: &str| line.bytes().find(|&b| !indents(b)).is_some_and(starts);
+    let bytes = block.as_bytes();
+    // All lines at once, as in `has_any`: a letter starts most of them.
+    let after = bytes.get(1..).unwrap_or_default();
+    let some = bytes.iter().zip(after).fold(0, |found, (&b, &next)| {
+        let no_letter = (next | 0x20).wrapping_sub(b'a') >= 26;
+        found | (u8::from(b == b'\n') & u8::from(next < 0x80) & u8::from(no_letter))
+    });
+    if some != 0 && block.split('\n').skip(1).any(marker) {
+        return true;
+    }
+    let first = block.split('\n').next().unwrap_or_default();
+    marker(first)
+        && (is_heading(strip_containers(first))
+            || is_rule(first.trim_start_matches(['>', ' ', '\t'])))
 }
 
 /// Where the last run of inline content of `block` starts. Lines with no
@@ -476,7 +519,10 @@ impl Code {
     /// The code of `text`: its inline code, with `tex` its TeX formulas
     /// (`\\(…\\)`, `\\[…\\]`) too.
     fn of(text: &str, tex: bool) -> Self {
-        let (spans, open) = spans(text, tex);
+        let (spans, open) = match has_any(text, *b"`\\") {
+            true => spans(text, tex),
+            false => (Vec::new(), None),
+        };
         Self {
             spans,
             open,
@@ -751,10 +797,7 @@ fn tag(text: &str) -> Option<String> {
 /// (`$$`, `$`) left open, closed in the reverse order they opened; a marker
 /// with nothing after it yet is removed instead.
 fn close(orig: &str) -> Option<String> {
-    if !orig
-        .bytes()
-        .any(|b| matches!(b, b'*' | b'_' | b'~' | b'$' | b'`'))
-    {
+    if !has_any(orig, *b"*_~$`") {
         return None;
     }
     let mut code = Code::of(orig, true);
@@ -788,6 +831,11 @@ fn close(orig: &str) -> Option<String> {
     let mut idle_end = None;
     let mut i = 0;
     while i < scan_end {
+        // Code starts with a backtick or a backslash: the rest is text.
+        if !matches!(bytes[i], b'*' | b'_' | b'~' | b'$' | b'`' | b'\\') {
+            i += 1;
+            continue;
+        }
         if let Some((start, end)) = code.span_at(i)
             && start == i
         {
