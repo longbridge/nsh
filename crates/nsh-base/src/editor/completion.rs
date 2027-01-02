@@ -2258,6 +2258,7 @@ pub(crate) fn menu(ed: Ed) -> impl IntoElement {
                         .flex_row()
                         .items_start()
                         .gap(px(4.0))
+                        .line_height(super::controller::row_line(ed.props.line_height))
                         .child(list(ed.clone()))
                         .child(documentation(ed.clone())),
                 )

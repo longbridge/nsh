@@ -411,7 +411,7 @@ pub(crate) struct Rule {
     /// Names theme tokens ([`deps::THEME`]).
     theme: bool,
     /// Which of the lists put over each other it is from, the innermost
-    /// first ([`ClassList::merged`]).
+    /// first, where that tells ([`rule_flags::SIZE_OVER_LINE_HEIGHT`]).
     layer: u8,
 }
 
@@ -712,8 +712,8 @@ mod rule_flags {
     pub(super) const PSEUDO: u8 = 1 << 1;
     pub(super) const PARTS: u8 = 1 << 2;
     pub(super) const INTERACTIVE_BG: u8 = 1 << 3;
-    /// A text size went over the line height of another list
-    /// ([`ClassList::line_height`](super::ClassList::line_height)).
+    /// A text size went over the line height of another list: the rules
+    /// know their list ([`ClassList::line_height`](super::ClassList::line_height)).
     pub(super) const SIZE_OVER_LINE_HEIGHT: u8 = 1 << 4;
 }
 
@@ -786,9 +786,12 @@ impl ClassList {
     /// stack rank when moving changes their position or joining a parent
     /// changes their group and direction.
     pub(crate) fn may_set_stack_rank(&self) -> bool {
-        self.rules
-            .iter()
-            .any(|rule| rule.decls.iter().any(Decl::affects_stack_rank))
+        self.any_decl(Decl::affects_stack_rank)
+    }
+
+    /// Whether any rule declares what `decl` looks for.
+    fn any_decl(&self, decl: impl Fn(&Decl) -> bool) -> bool {
+        (self.rules.iter()).any(|rule| rule.decls.iter().any(&decl))
     }
 
     /// Group names this view defines (`""`: an unnamed `group`).
@@ -1023,16 +1026,13 @@ impl ClassList {
     fn line_height(&self, cx: &Context<'_>, data: Data<'_>) -> Option<&PropertyValue> {
         let mut size: Option<(&PropertyValue, u8)> = None;
         for rule in self.rules.iter().rev() {
-            if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
+            let under = size.is_some_and(|(_, layer)| rule.layer < layer);
+            if under || rule.cond.pseudo() || !rule.cond.matches(cx, data) {
                 continue;
             }
             for decl in rule.decls.iter().rev() {
                 match decl {
-                    Decl::Set(StyleKey::LineHeight, value)
-                        if size.is_none_or(|(_, layer)| rule.layer >= layer) =>
-                    {
-                        return Some(value);
-                    }
+                    Decl::Set(StyleKey::LineHeight, value) => return Some(value),
                     Decl::Default(StyleKey::LineHeight, value) => {
                         size = size.or(Some((value, rule.layer)));
                     }
@@ -1098,18 +1098,7 @@ impl ClassList {
         self.deps |= rule.cond.deps();
         self.positions |= rule.cond.position;
         if let Some((name, states)) = &rule.cond.group {
-            let data = !rule.cond.group_data.is_empty();
-            match self.group_reads.iter_mut().find(|r| r.name == *name) {
-                Some(read) => {
-                    read.states |= states;
-                    read.data |= data;
-                }
-                None => self.group_reads.push(GroupRead {
-                    name: name.clone(),
-                    states: *states,
-                    data,
-                }),
-            }
+            self.read_group(name, *states, !rule.cond.group_data.is_empty());
         }
         self.tracked |= rule.cond.states & !(state::DISABLED | state::ACCESSIBILITY);
         if rule.cond.states & state::FOCUS_WITHIN != 0 {
@@ -1140,35 +1129,62 @@ impl ClassList {
         self.rules.push(rule);
     }
 
-    /// `self`, then `over`: at equal rank `over`'s rules win (the app's
-    /// classes on a Rust component).
-    pub(crate) fn merged(&self, over: &ClassList) -> ClassList {
-        let mut list = self.clone();
-        let top = self.rules.iter().map(|rule| rule.layer).max();
-        let layer = top.map_or(0, |top| top.saturating_add(1));
-        for rule in &over.rules {
-            let mut rule = rule.clone();
-            rule.layer = rule.layer.saturating_add(layer);
-            list.add(rule);
+    /// Notes that a rule reads `states` (and `data`) of the group `name`.
+    fn read_group(&mut self, name: &str, states: u16, data: bool) {
+        match self.group_reads.iter_mut().find(|r| *r.name == *name) {
+            Some(read) => {
+                read.states |= states;
+                read.data |= data;
+            }
+            None => self.group_reads.push(GroupRead {
+                name: name.into(),
+                states,
+                data,
+            }),
         }
-        list.flags |= over.flags;
-        let any = |list: &ClassList, decl: fn(&Decl) -> bool| {
-            list.rules.iter().any(|rule| rule.decls.iter().any(decl))
+    }
+
+    /// `self`, then `over`: at equal rank `over`'s rules win (the app's
+    /// classes on a Rust component). Done again for each value of a style
+    /// that is bound, so what each list knows of its rules is put together,
+    /// not worked out again.
+    pub(crate) fn merged(&self, over: &ClassList) -> ClassList {
+        let mut list = ClassList {
+            rules: Vec::with_capacity(self.rules.len() + over.rules.len()),
+            deps: self.deps | over.deps,
+            tracked: self.tracked | over.tracked,
+            positions: self.positions | over.positions,
+            flags: self.flags | over.flags,
+            groups: self.groups.clone(),
+            group_reads: self.group_reads.clone(),
+            containers: self.containers.clone(),
+            unknown: self.unknown.clone(),
         };
-        let set = |d: &Decl| matches!(d, Decl::Set(StyleKey::LineHeight, _));
-        let of_size = |d: &Decl| matches!(d, Decl::Default(StyleKey::LineHeight, _));
-        if any(self, set) && any(over, of_size) {
+        if over.flags & rule_flags::DEFAULTS != 0
+            && over.any_decl(|d| matches!(d, Decl::Default(StyleKey::LineHeight, _)))
+            && self.any_decl(|d| matches!(d, Decl::Set(StyleKey::LineHeight, _)))
+        {
             list.flags |= rule_flags::SIZE_OVER_LINE_HEIGHT;
         }
-        list.deps |= over.deps;
+        list.rules
+            .extend(self.rules.iter().chain(&over.rules).cloned());
+        if list.flags & rule_flags::SIZE_OVER_LINE_HEIGHT != 0 {
+            let top = self.rules.iter().map(|rule| rule.layer).max();
+            let layers = top.map_or(0, |top| top.saturating_add(1));
+            for rule in &mut list.rules[self.rules.len()..] {
+                rule.layer = rule.layer.saturating_add(layers);
+            }
+        }
         list.groups.extend(over.groups.iter().cloned());
+        for read in &over.group_reads {
+            list.read_group(&read.name, read.states, read.data);
+        }
         for name in &over.containers {
             if !list.containers.contains(name) {
                 list.containers.push(name.clone());
             }
         }
         list.unknown.extend(over.unknown.iter().cloned());
-        list.tracked |= over.tracked;
         list.rules
             .sort_by(|a, b| (a.important, &a.rank).cmp(&(b.important, &b.rank)));
         list

@@ -3762,6 +3762,35 @@ fn merged_class_lists_keep_their_union_of_dependencies() {
     assert_eq!(merged.deps(), base.deps() | over.deps());
 }
 
+/// What a merged list knows of its rules is what the list of both strings
+/// does.
+#[test]
+fn merged_class_lists_are_the_list_of_both() {
+    let theme = themed();
+    for (base, over) in [
+        ("p-4 text-3xl border", "hover:bg-red-500 px-2 leading-4"),
+        (
+            "leading-4 placeholder:text-red-500",
+            "shadow md:p-2 selection:bg-red-500",
+        ),
+        (
+            "group/item @container/side nope",
+            "group @container/side @container nope",
+        ),
+        (
+            "group-hover/item:p-2 group-active:p-1",
+            "group-active/item:p-3 group-data-open/item:p-4 focus-within:p-5",
+        ),
+    ] {
+        let both = parse(&theme, &format!("{base} {over}"));
+        assert_eq!(
+            parse(&theme, base).merged(&parse(&theme, over)),
+            both,
+            "{base} + {over}"
+        );
+    }
+}
+
 #[test]
 fn a_text_size_brings_its_line_height_over_a_components() {
     let theme = themed();

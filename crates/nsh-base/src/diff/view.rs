@@ -102,9 +102,6 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
         // controller's `drawn_font` measures it.
         .font_family(move || crate::editor::controller::font_family(props.font_family.get()))
         .text_size(move || Length::from(props.font_size.get()))
-        .line_height(move || {
-            nsh_core::LineHeight::from(crate::terminal::row_height(props.line_height.get()))
-        })
         .on_scroll_drag_start(move |_: &Point<Points>| start_dv.user_scrolled())
         .on_wheel(move |_: &WheelEvent| wheel_dv.user_scrolled())
         .on_scroll(move |e: &ScrollEvent| {
@@ -129,6 +126,7 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
             view()
                 .relative()
                 .flex_shrink_0()
+                .line_height(crate::editor::controller::row_line(props.line_height))
                 .ml(move || super::controller::clamp_inset(props.content_inset.get()).left)
                 .mr(move || super::controller::clamp_inset(props.content_inset.get()).right)
                 .h(move || Length::from(height()))
