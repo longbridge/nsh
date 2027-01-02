@@ -174,7 +174,7 @@ impl<M: TextEngine> Core<M> {
         let ratio = self.frame_ratio();
         // A scroll that moves a table's rows walks the rows' origin, not
         // each cell.
-        if self.frames_stand(key, layout, origin, ratio) {
+        if self.frames_stand(key, layout, &origin, ratio) {
             let node = &mut self.nodes[key as usize];
             node.emitted = Some((origin, ratio));
             if node.prop_bits & prop_bit::CUT_BY_SHARE != 0 && node.kind == Kind::Text {
@@ -270,15 +270,14 @@ impl<M: TextEngine> Core<M> {
             // that stays (a box of a fixed width), which `set_frame` leaves,
             // and a box that rounds to the same frame can have room for all
             // of it now.
+            let mut cut = false;
             if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout) {
-                let cut = cx.cut != Cut::Around;
+                // What cuts one that is back is found once the text is laid out.
+                cut = !matches!(cx.cut, Cut::Around | Cut::Back);
                 if cx.content_box != content_box(&l)
                     || cx.whole_again(|| content_box(&unrounded).size.width.0)
                 {
                     self.queue_text(key);
-                }
-                if cut {
-                    self.queue_widened(key, layout);
                 }
             }
             let rare = self.nodes[key as usize].rare();
@@ -291,6 +290,10 @@ impl<M: TextEngine> Core<M> {
                 self.mount.push(MountItem::ViewProps { id, props });
             }
             if attached {
+                // One that has none any longer is asked once one is back.
+                if cut {
+                    self.queue_widened(key, layout);
+                }
                 self.emit_attached_frames(key, false);
             }
         }
@@ -380,7 +383,7 @@ impl<M: TextEngine> Core<M> {
         }
         let unrounded = *self.layout.unrounded_layout(layout);
         let ratio = self.frame_ratio();
-        if self.frames_stand(key, layout, Origin::default(), ratio) {
+        if self.frames_stand(key, layout, &Origin::default(), ratio) {
             self.nodes[key as usize].emitted = Some((Origin::default(), ratio));
             return;
         }
@@ -433,7 +436,7 @@ impl<M: TextEngine> Core<M> {
         &self,
         key: Key,
         layout: LayoutId,
-        origin: Origin,
+        origin: &Origin,
         ratio: taffy::Size<f32>,
     ) -> bool {
         let node = &self.nodes[key as usize];
@@ -464,7 +467,7 @@ impl<M: TextEngine> Core<M> {
     fn frames_stand_snapped(
         &self,
         layout: LayoutId,
-        origin: Origin,
+        origin: &Origin,
         at: Origin,
         ratio: taffy::Size<f32>,
     ) -> bool {

@@ -6,10 +6,11 @@
 //! context each element is a block of the model, or a container whose
 //! children are read in block context (a `<div>`, a `<section>`, an unknown
 //! element holding blocks), and runs of inline content between blocks
-//! become paragraphs. In inline context elements are inline content, and
-//! blocks met there (`<span><p>…</p></span>`) are their content on lines of
-//! their own. Whitespace collapses as a browser collapses it, except in
-//! `<pre>`.
+//! become paragraphs. A link or formatting around blocks (a card's `<a>`)
+//! goes around the content of each. In inline context elements are inline
+//! content, and blocks met there (`<span><p>…</p></span>`) are their content
+//! on lines of their own. Whitespace collapses as a browser collapses it,
+//! except in `<pre>`.
 
 use std::{collections::BTreeMap, mem, rc::Rc};
 
@@ -22,7 +23,7 @@ use super::{
     common::{Slugger, apply_patterns},
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Image, ImageLength, Inline, ListItem,
-        Table, TableCell, fill_row, inline_text,
+        MAX_FILLED_CELLS, Table, TableCell, fill_row, inline_text,
     },
 };
 
@@ -32,61 +33,102 @@ mod tests;
 /// Elements below this depth are not read: the tree is walked recursively,
 /// and malformed or hostile input may nest without bound.
 const MAX_DEPTH: usize = 256;
+/// How many links and formatting elements around a block are read: each is
+/// made again for every block in them, and the input is untrusted.
+const MAX_AROUND: usize = 16;
 
 /// Columns a cell's `colspan` spans at most.
 const MAX_COLSPAN: usize = 64;
 
+/// A cell whose `rowspan` goes on into the rows below it.
+struct Spanning {
+    /// The column it starts at.
+    column: usize,
+    /// The columns it spans.
+    span: usize,
+    /// How many more rows it covers.
+    rows: usize,
+}
+
 /// Elements that are blocks: read in block context, and the reason an
 /// unknown element holding them is a container.
-const BLOCKS: &[&str] = &[
-    "address",
-    "article",
-    "aside",
-    "blockquote",
-    "center",
-    "dd",
-    "details",
-    "dialog",
-    "dir",
-    "div",
-    "dl",
-    "dt",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "header",
-    "hgroup",
-    "hr",
-    "legend",
-    "li",
-    "main",
-    "menu",
-    "nav",
-    "ol",
-    "p",
-    "pre",
-    "search",
-    "section",
-    "summary",
-    "table",
-    "ul",
-];
+fn is_block(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "center"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "legend"
+            | "li"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "search"
+            | "section"
+            | "summary"
+            | "table"
+            | "ul"
+    )
+}
 
 /// Elements whose content is never shown: metadata, scripts, form controls
 /// and embedded objects with no text of their own.
-const DROPPED: &[&str] = &[
-    "audio", "base", "canvas", "colgroup", "datalist", "embed", "head", "iframe", "input", "link",
-    "meta", "noscript", "object", "option", "param", "script", "select", "source", "style", "svg",
-    "template", "textarea", "title", "track", "video",
-];
+fn is_dropped(name: &str) -> bool {
+    matches!(
+        name,
+        "audio"
+            | "base"
+            | "canvas"
+            | "colgroup"
+            | "datalist"
+            | "embed"
+            | "head"
+            | "iframe"
+            | "input"
+            | "link"
+            | "meta"
+            | "noscript"
+            | "object"
+            | "option"
+            | "param"
+            | "script"
+            | "select"
+            | "source"
+            | "style"
+            | "svg"
+            | "template"
+            | "textarea"
+            | "title"
+            | "track"
+            | "video"
+    )
+}
 
 /// HTML's elements (the living standard's, and the obsolete ones browsers
 /// still show), in order: a tag of another name in Markdown is text.
@@ -275,10 +317,7 @@ pub(crate) fn inlines(parser: &Parser, source: &str) -> Vec<Inline> {
         .rev()
         .find(|c| !is_blank_text(c))
         .cloned();
-    if last
-        .as_ref()
-        .and_then(element_name)
-        .is_some_and(|n| BLOCKS.contains(&n))
+    if last.as_ref().and_then(element_name).is_some_and(is_block)
         && matches!(out.last(), Some(Inline::Break))
     {
         out.pop();
@@ -357,6 +396,9 @@ struct Reader<'p> {
     slugger: Slugger,
     /// A task item's checkbox, read as its state rather than as content.
     checkbox: Option<Handle>,
+    /// The links and formatting around the block being read, outermost
+    /// first.
+    around: Vec<Handle>,
 }
 
 /// Blocks being read, and the run of inline content after the last one.
@@ -372,6 +414,7 @@ impl<'p> Reader<'p> {
             parser,
             slugger: Slugger::default(),
             checkbox: None,
+            around: Vec::new(),
         }
     }
 
@@ -414,7 +457,7 @@ impl<'p> Reader<'p> {
             return;
         };
         let name = &*name.local;
-        if is_hidden(node) || DROPPED.contains(&name) {
+        if is_hidden(node) || is_dropped(name) {
             return;
         }
         if let Some(ext) = self.extension(name) {
@@ -471,7 +514,15 @@ impl<'p> Reader<'p> {
                     .into_iter()
                     .find(|c| element_name(c) == Some("summary"));
                 let summary_content = match &summary {
-                    Some(summary) => self.inline_content(summary, depth),
+                    Some(summary) => {
+                        // A press on it opens the section, as in a browser,
+                        // not the link around that.
+                        let around = self.around.clone();
+                        self.around.retain(|node| element_name(node) != Some("a"));
+                        let content = self.inline_content(summary, depth);
+                        self.around = around;
+                        content
+                    }
                     None => Vec::new(),
                 };
                 let children = self.blocks_of(node, depth, summary.as_ref());
@@ -517,17 +568,23 @@ impl<'p> Reader<'p> {
                     },
                 );
             }
-            _ if BLOCKS.contains(&name) || (depth < MAX_DEPTH && contains_block(node, depth)) => {
+            _ if is_block(name) || (depth < MAX_DEPTH && contains_block(node, depth)) => {
                 // A container: its children are blocks among the others,
-                // aligned as it says (`<p align="center">`, `<center>`).
+                // aligned as it says (`<p align="center">`, `<center>`), and
+                // their content in it if it is a link or formatting.
                 self.flush(flow);
                 let start = flow.blocks.len();
+                let around = self.around.len();
+                if around < MAX_AROUND && is_formatting(node, name) {
+                    self.around.push(node.clone());
+                }
                 if depth < MAX_DEPTH {
-                    for child in children(node) {
-                        self.block_node(&child, flow, depth + 1);
+                    for child in node.children.borrow().iter() {
+                        self.block_node(child, flow, depth + 1);
                     }
                 }
                 self.flush(flow);
+                self.around.truncate(around);
                 let align = match name {
                     "center" => ColumnAlign::Center,
                     _ => element_align(node),
@@ -543,23 +600,39 @@ impl<'p> Reader<'p> {
         let mut loose = false;
         // Content outside `<li>` (invalid, but written) is an item of its own.
         let mut stray = Flow::default();
-        for child in children(node) {
-            if element_name(&child) == Some("li") {
+        for child in node.children.borrow().iter() {
+            if element_name(child) == Some("li") {
                 self.flush(&mut stray);
                 if !stray.blocks.is_empty() {
                     items.push(ListItem::new(mem::take(&mut stray.blocks)));
                 }
-                loose |= children(&child)
+                loose |= child
+                    .children
+                    .borrow()
                     .iter()
                     .any(|c| element_name(c) == Some("p"));
-                let checkbox = task_checkbox(&child);
+                let checkbox = task_checkbox(child);
                 let checked = checkbox.as_ref().map(|c| attr(c, "checked").is_some());
                 let saved = mem::replace(&mut self.checkbox, checkbox);
-                let children = self.blocks_of(&child, depth + 1, None);
+                let children = self.blocks_of(child, depth + 1, None);
                 self.checkbox = saved;
                 items.push(ListItem { checked, children });
             } else if depth < MAX_DEPTH {
-                self.block_node(&child, &mut stray, depth + 1);
+                // A list there belongs to the item before it: how Chrome's
+                // indent command, Gmail and Google Docs write a nested list.
+                let nested = matches!(element_name(child), Some("ul" | "ol" | "menu" | "dir"));
+                if nested {
+                    self.flush(&mut stray);
+                }
+                match items.last_mut() {
+                    Some(item) if nested && stray.blocks.is_empty() => {
+                        let mut list = Flow::default();
+                        self.block_node(child, &mut list, depth + 1);
+                        self.flush(&mut list);
+                        item.children.append(&mut list.blocks);
+                    }
+                    _ => self.block_node(child, &mut stray, depth + 1),
+                }
             }
         }
         self.flush(&mut stray);
@@ -581,6 +654,18 @@ impl<'p> Reader<'p> {
         if depth >= MAX_DEPTH {
             return;
         }
+        // The rows of a part of the table, each with how many follow it there:
+        // a cell spans rows of its own part only.
+        let part = |node: &Handle| {
+            let rows: Vec<_> = children(node)
+                .into_iter()
+                .filter(|r| element_name(r) == Some("tr"))
+                .collect();
+            let count = rows.len();
+            rows.into_iter()
+                .enumerate()
+                .map(move |(i, row)| (row, count - 1 - i))
+        };
         let mut rows = Vec::new();
         let mut foot = Vec::new();
         let mut has_head = false;
@@ -594,23 +679,12 @@ impl<'p> Reader<'p> {
                 }
                 Some("thead") if !has_head => {
                     has_head = true;
-                    let head = children(&child)
-                        .into_iter()
-                        .filter(|r| element_name(r) == Some("tr"));
                     // The head goes first wherever it is written.
-                    rows.splice(0..0, head);
+                    rows.splice(0..0, part(&child));
                 }
-                Some("thead" | "tbody") => rows.extend(
-                    children(&child)
-                        .into_iter()
-                        .filter(|r| element_name(r) == Some("tr")),
-                ),
-                Some("tfoot") => foot.extend(
-                    children(&child)
-                        .into_iter()
-                        .filter(|r| element_name(r) == Some("tr")),
-                ),
-                Some("tr") => rows.push(child),
+                Some("thead" | "tbody") => rows.extend(part(&child)),
+                Some("tfoot") => foot.extend(part(&child)),
+                Some("tr") => rows.push((child, 0)),
                 _ => {}
             }
         }
@@ -618,7 +692,7 @@ impl<'p> Reader<'p> {
         // first row of `<th>` alone. A table of `<td>` (as most emails
         // lay out theirs) has none.
         let head_row = has_head
-            || rows.first().is_some_and(|row| {
+            || rows.first().is_some_and(|(row, _)| {
                 let header: Vec<bool> = children(row)
                     .iter()
                     .filter_map(|c| match element_name(c) {
@@ -630,7 +704,10 @@ impl<'p> Reader<'p> {
                 !header.is_empty() && header.iter().all(|&th| th)
             });
         rows.extend(foot);
-        let mut rows = rows.into_iter().map(|row| self.row(&row, depth + 1));
+        let mut spanning = (Vec::new(), Vec::new());
+        let mut rows = rows
+            .into_iter()
+            .map(|(row, below)| self.row(&row, below, &mut spanning, depth + 1));
         let (head, head_align) = match head_row {
             true => match rows.next() {
                 Some(head) => head,
@@ -638,7 +715,15 @@ impl<'p> Reader<'p> {
             },
             false => (Vec::new(), Vec::new()),
         };
-        let rows: Vec<_> = rows.collect();
+        // Only the first row's alignments are used: the others' are dropped as
+        // they are read, as spans can make them long.
+        let mut first_align = None;
+        let rows: Vec<_> = rows
+            .map(|(row, align)| {
+                first_align.get_or_insert(align);
+                row
+            })
+            .collect();
         if head.is_empty() && rows.is_empty() {
             return;
         }
@@ -646,7 +731,7 @@ impl<'p> Reader<'p> {
         let width = |row: &[TableCell]| row.iter().map(TableCell::span).sum::<usize>();
         let columns = rows
             .iter()
-            .map(|(r, _)| width(r))
+            .map(|r| width(r))
             .chain([width(&head)])
             .max()
             .unwrap_or(0);
@@ -657,10 +742,10 @@ impl<'p> Reader<'p> {
         let mut align: Vec<ColumnAlign> = (0..columns)
             .map(|i| head_align.get(i).copied().unwrap_or_default())
             .collect();
-        if let Some((_, first)) = rows.first() {
+        if let Some(first) = first_align {
             for (a, b) in align.iter_mut().zip(first) {
                 if *a == ColumnAlign::None {
-                    *a = *b;
+                    *a = b;
                 }
             }
         }
@@ -672,23 +757,67 @@ impl<'p> Reader<'p> {
             align,
             // No header stays none, not a row of empty cells.
             head: if head.is_empty() { head } else { fill(head) },
-            rows: rows.into_iter().map(|(row, _)| fill(row)).collect(),
+            rows: rows.into_iter().map(fill).collect(),
         };
         self.push_block(flow, Block::Table(table));
     }
 
-    /// The cells of row `node`, and their alignments.
-    fn row(&mut self, node: &Handle, depth: usize) -> (Vec<TableCell>, Vec<ColumnAlign>) {
+    /// The cells of row `node`, and their alignments. Where a cell of the
+    /// rows before it is still `spanning`, the row has an empty cell, so its
+    /// own cells stay in their columns. `below` rows follow it in its part of
+    /// the table.
+    fn row(
+        &mut self,
+        node: &Handle,
+        below: usize,
+        (spanning, before): &mut (Vec<Spanning>, Vec<Spanning>),
+        depth: usize,
+    ) -> (Vec<TableCell>, Vec<ColumnAlign>) {
         let mut cells = Vec::new();
         let mut align = Vec::new();
+        let mut column = 0;
+        // The columns this row's cells find taken in the next one.
+        let mut taken: usize = spanning.iter().filter(|s| s.rows > 1).map(|s| s.span).sum();
+        // Two buffers in turn: a row reads the last one's and fills its own.
+        mem::swap(spanning, before);
+        let mut above = before.drain(..).peekable();
         for cell in children(node) {
             if !matches!(element_name(&cell), Some("th" | "td")) {
                 continue;
             }
-            let span = attr(&cell, "colspan")
-                .and_then(|s| s.trim().parse::<usize>().ok())
+            let span = number_attr(&cell, "colspan")
                 .unwrap_or(1)
                 .clamp(1, MAX_COLSPAN);
+            while let Some(s) = above.next_if(|s| s.column <= column) {
+                let covered = (s.column + s.span).saturating_sub(column);
+                if covered > 0 {
+                    cells.push(TableCell {
+                        colspan: (covered > 1).then_some(covered as u32),
+                        ..Default::default()
+                    });
+                    align.extend(std::iter::repeat_n(ColumnAlign::None, covered));
+                    column += covered;
+                }
+                if s.rows > 1 {
+                    spanning.push(Spanning {
+                        rows: s.rows - 1,
+                        ..s
+                    });
+                }
+            }
+            // `rowspan="0"` is the rest of the part.
+            let rows = match number_attr(&cell, "rowspan") {
+                Some(0) => below,
+                Some(n) => (n - 1).min(below),
+                None => 0,
+            };
+            // As many columns as a row is filled up with: a few cells could
+            // ask for thousands in every row below.
+            if rows > 0 && taken + span <= MAX_FILLED_CELLS {
+                taken += span;
+                spanning.push(Spanning { column, span, rows });
+            }
+            column += span;
             let a = element_align(&cell);
             let mut c = TableCell::new(self.inline_content(&cell, depth));
             c.colspan = (span > 1).then_some(span as u32);
@@ -696,6 +825,10 @@ impl<'p> Reader<'p> {
             // Each column it spans takes its alignment.
             align.extend(std::iter::repeat_n(a, span));
         }
+        spanning.extend(above.filter(|s| s.rows > 1).map(|s| Spanning {
+            rows: s.rows - 1,
+            ..s
+        }));
         (cells, align)
     }
 
@@ -712,8 +845,8 @@ impl<'p> Reader<'p> {
         if depth >= MAX_DEPTH {
             return;
         }
-        for child in children(node) {
-            self.inline_node(&child, out, depth + 1);
+        for child in node.children.borrow().iter() {
+            self.inline_node(child, out, depth + 1);
         }
     }
 
@@ -733,35 +866,26 @@ impl<'p> Reader<'p> {
         };
         let name = &*name.local;
         if is_hidden(node)
-            || DROPPED.contains(&name)
+            || is_dropped(name)
             || self.checkbox.as_ref().is_some_and(|c| Rc::ptr_eq(c, node))
         {
             return;
         }
         if let Some(ext) = self.extension(name) {
             let mut custom = self.custom(node, ext);
+            // What is around the block goes around the node, not in it.
+            let around = mem::take(&mut self.around);
             custom.content = self.inline_content(node, depth);
+            self.around = around;
             out.push(Inline::Custom(custom));
+            return;
+        }
+        if let Some(inline) = formatted(node, || self.inline_vec(node, depth)) {
+            out.push(inline);
             return;
         }
         let inline = match name {
             "br" => Inline::Break,
-            "strong" | "b" => Inline::Strong {
-                content: self.inline_vec(node, depth),
-            },
-            "em" | "i" | "cite" | "dfn" | "var" => Inline::Emphasis {
-                content: self.inline_vec(node, depth),
-            },
-            "del" | "s" | "strike" => Inline::Strikethrough {
-                content: self.inline_vec(node, depth),
-            },
-            "u" | "ins" => Inline::Underline {
-                content: self.inline_vec(node, depth),
-            },
-            "mark" => Inline::Highlight {
-                content: self.inline_vec(node, depth),
-                color: mark_color(node),
-            },
             "span" | "font" => match text_color(node) {
                 Some(color) => Inline::TextStyle {
                     content: self.inline_vec(node, depth),
@@ -773,35 +897,12 @@ impl<'p> Reader<'p> {
                     return;
                 }
             },
-            "sup" => Inline::Superscript {
-                content: self.inline_vec(node, depth),
-            },
-            "small" => Inline::Small {
-                content: self.inline_vec(node, depth),
-            },
-            "sub" => Inline::Subscript {
-                content: self.inline_vec(node, depth),
-            },
             "code" | "tt" | "samp" => Inline::Code {
                 code: collapsed(&text_content(node)),
             },
             "kbd" => Inline::Keyboard {
                 text: collapsed(&text_content(node)).trim().to_owned(),
             },
-            "a" => {
-                let content = self.inline_vec(node, depth);
-                match attr(node, "href").filter(|h| !h.trim().is_empty()) {
-                    Some(url) => Inline::Link {
-                        url: url.trim().to_owned(),
-                        title: attr(node, "title"),
-                        content,
-                    },
-                    None => {
-                        out.extend(content);
-                        return;
-                    }
-                }
-            }
             "img" => match attr(node, "src").filter(|s| !s.trim().is_empty()) {
                 Some(src) => {
                     let (width, height) = image_size(node);
@@ -842,7 +943,7 @@ impl<'p> Reader<'p> {
                 return;
             }
             "hr" => Inline::Break,
-            _ if BLOCKS.contains(&name) => {
+            _ if is_block(name) => {
                 // A block in inline context: its content on lines of its own.
                 if !out.is_empty() && !matches!(out.last(), Some(Inline::Break)) {
                     out.push(Inline::Break);
@@ -862,8 +963,8 @@ impl<'p> Reader<'p> {
     }
 
     /// Inline content `inlines` as a block holds it: whitespace collapsed,
-    /// line breaks at its ends dropped (a browser shows none), the pattern
-    /// extensions applied.
+    /// line breaks at its ends dropped (a browser shows none), in the links
+    /// and formatting around the block, the pattern extensions applied.
     fn finish(&self, inlines: Vec<Inline>) -> Vec<Inline> {
         let mut ws = Whitespace {
             pending: false,
@@ -878,6 +979,17 @@ impl<'p> Reader<'p> {
             .take_while(|i| matches!(i, Inline::Break))
             .count();
         inlines.drain(..leading);
+        if !inlines.is_empty() {
+            for node in self.around.iter().rev() {
+                // A link holds no link: the block's own stay.
+                if element_name(node) == Some("a") && super::document::has_links(&inlines) {
+                    continue;
+                }
+                if let Some(inline) = formatted(node, || mem::take(&mut inlines)) {
+                    inlines = vec![inline];
+                }
+            }
+        }
         let inlines = apply_patterns(&self.parser.extensions, inlines);
         super::common::without_links_and_images(&self.parser.options, inlines)
     }
@@ -1098,6 +1210,20 @@ fn attr(node: &Handle, name: &str) -> Option<String> {
         .map(|a| a.value.to_string())
 }
 
+/// The attribute `name` of an element as a number, where it is one.
+fn number_attr(node: &Handle, name: &str) -> Option<usize> {
+    with_attr(node, name, |value| value.trim().parse().ok())
+}
+
+/// What `read` makes of `node`'s attribute `name`, without a copy of it.
+fn with_attr<T>(node: &Handle, name: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let NodeData::Element { attrs, .. } = &node.data else {
+        return None;
+    };
+    let attrs = attrs.borrow();
+    read(&attrs.iter().find(|a| &*a.name.local == name)?.value)
+}
+
 fn attributes(node: &Handle) -> BTreeMap<String, String> {
     let NodeData::Element { attrs, .. } = &node.data else {
         return BTreeMap::new();
@@ -1116,9 +1242,19 @@ fn has_class(node: &Handle, class: &str) -> bool {
 /// Whether `node` is hidden from readers (`hidden`, `aria-hidden`, an
 /// inline `display: none`): KaTeX's HTML beside its MathML, icons.
 fn is_hidden(node: &Handle) -> bool {
-    attr(node, "hidden").is_some()
-        || attr(node, "aria-hidden").is_some_and(|v| v.trim() == "true")
-        || style(node, "display", display_none).unwrap_or(false)
+    let NodeData::Element { attrs, .. } = &node.data else {
+        return false;
+    };
+    let mut styled = false;
+    for a in attrs.borrow().iter() {
+        match &*a.name.local {
+            "hidden" => return true,
+            "aria-hidden" if a.value.trim() == "true" => return true,
+            "style" => styled = true,
+            _ => {}
+        }
+    }
+    styled && style(node, "display", display_none).unwrap_or(false)
 }
 
 /// An unknown display value must not undo an earlier `display: none`.
@@ -1163,26 +1299,27 @@ fn display_none(value: &str) -> Option<bool> {
 /// The last declaration the reader understands at the highest priority.
 /// Pages often put a fallback first, e.g. an RGB color before a Display P3 one.
 fn style<T>(node: &Handle, property: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
-    let style = attr(node, "style")?;
-    let mut last = None;
-    for decl in style.rsplit(';') {
-        let Some((key, value)) = decl.split_once(':') else {
-            continue;
-        };
-        if !key.trim().eq_ignore_ascii_case(property) {
-            continue;
-        }
-        if let Some((value, priority)) = value.rsplit_once('!')
-            && priority.trim().eq_ignore_ascii_case("important")
-        {
-            if let Some(value) = parse(value.trim()) {
-                return Some(value);
+    with_attr(node, "style", |style| {
+        let mut last = None;
+        for decl in style.rsplit(';') {
+            let Some((key, value)) = decl.split_once(':') else {
+                continue;
+            };
+            if !key.trim().eq_ignore_ascii_case(property) {
+                continue;
             }
-        } else if last.is_none() {
-            last = parse(value.trim());
+            if let Some((value, priority)) = value.rsplit_once('!')
+                && priority.trim().eq_ignore_ascii_case("important")
+            {
+                if let Some(value) = parse(value.trim()) {
+                    return Some(value);
+                }
+            } else if last.is_none() {
+                last = parse(value.trim());
+            }
         }
-    }
-    last
+        last
+    })
 }
 
 fn is_blank_text(node: &Handle) -> bool {
@@ -1209,7 +1346,7 @@ fn is_standalone(node: &Handle) -> bool {
     let Some(at) = siblings.iter().position(|s| Rc::ptr_eq(s, node)) else {
         return true;
     };
-    let is_block = |s: &Handle| element_name(s).is_some_and(|n| BLOCKS.contains(&n) || n == "br");
+    let is_block = |s: &Handle| element_name(s).is_some_and(|n| is_block(n) || n == "br");
     let before = siblings[..at].iter().rev().find(|s| !is_blank_text(s));
     let after = siblings[at + 1..].iter().find(|s| !is_blank_text(s));
     before.is_none_or(is_block) && after.is_none_or(is_block)
@@ -1218,9 +1355,11 @@ fn is_standalone(node: &Handle) -> bool {
 /// Whether a descendant of `node` is a block.
 fn contains_block(node: &Handle, depth: usize) -> bool {
     depth < MAX_DEPTH
-        && node.children.borrow().iter().any(|c| {
-            element_name(c).is_some_and(|n| BLOCKS.contains(&n)) || contains_block(c, depth + 1)
-        })
+        && node
+            .children
+            .borrow()
+            .iter()
+            .any(|c| element_name(c).is_some_and(is_block) || contains_block(c, depth + 1))
 }
 
 /// The text of `node` and its descendants, `<br>` as a line break.
@@ -1234,7 +1373,7 @@ fn text_content(node: &Handle) -> String {
                 NodeData::Text { contents } => out.push_str(&contents.borrow()),
                 NodeData::Element { .. } if is_hidden(child) => {}
                 NodeData::Element { name, .. } if &*name.local == "br" => out.push('\n'),
-                NodeData::Element { name, .. } if DROPPED.contains(&&*name.local) => {}
+                NodeData::Element { name, .. } if is_dropped(&name.local) => {}
                 NodeData::Element { .. } => walk(child, out, depth + 1),
                 _ => {}
             }
@@ -1318,6 +1457,49 @@ fn image_size(node: &Handle) -> (Option<ImageLength>, Option<ImageLength>) {
             .or_else(|| style(node, name, ImageLength::parse))
     };
     (length("width"), length("height"))
+}
+
+/// The link or formatting that element `node` puts around its `content`;
+/// none for another element, whose content is not asked for.
+fn formatted(node: &Handle, content: impl FnOnce() -> Vec<Inline>) -> Option<Inline> {
+    Some(match element_name(node)? {
+        "strong" | "b" => Inline::Strong { content: content() },
+        "em" | "i" | "cite" | "dfn" | "var" => Inline::Emphasis { content: content() },
+        "del" | "s" | "strike" => Inline::Strikethrough { content: content() },
+        "u" | "ins" => Inline::Underline { content: content() },
+        "mark" => Inline::Highlight {
+            content: content(),
+            color: mark_color(node),
+        },
+        "sup" => Inline::Superscript { content: content() },
+        "small" => Inline::Small { content: content() },
+        "sub" => Inline::Subscript { content: content() },
+        "a" => Inline::Link {
+            url: with_attr(node, "href", |h| {
+                Some(h.trim()).filter(|h| !h.is_empty()).map(str::to_owned)
+            })?,
+            title: attr(node, "title"),
+            content: content(),
+        },
+        _ => return None,
+    })
+}
+
+/// Whether `node`, named `name`, is a link or formatting to put around the
+/// content of the blocks in it ([`formatted`]). Not a `<b style="font-weight:normal">`, which Google Docs
+/// puts around all that is copied from it.
+fn is_formatting(node: &Handle, name: &str) -> bool {
+    match name {
+        "div" | "p" | "section" | "article" | "body" => false,
+        "a" => with_attr(node, "href", |h| (!h.trim().is_empty()).then_some(())).is_some(),
+        "strong" | "b" => {
+            let normal = |value: &str| Some(value.eq_ignore_ascii_case("normal") || value == "400");
+            style(node, "font-weight", normal) != Some(true)
+        }
+        "em" | "i" | "cite" | "dfn" | "var" | "del" | "s" | "strike" | "u" | "ins" | "mark"
+        | "sup" | "small" | "sub" => true,
+        _ => false,
+    }
 }
 
 /// The background `<mark>` `node` asks for, as a CSS color: its `color`

@@ -35,15 +35,19 @@ use objc2_ui_kit::{
     NSFontAttributeName, NSForegroundColorAttributeName, NSKernAttributeName,
     NSMutableParagraphStyle, NSObjectUIAccessibility, NSParagraphStyle,
     NSParagraphStyleAttributeName, NSTextAlignment, UIAccessibilityIdentification, UIColor,
-    UIControl, UIControlEvents, UIEdgeInsets, UIFont, UIKeyCommand, UIKeyboardAppearance,
-    UIKeyboardType, UILabel, UIPress, UIPressesEvent, UIResponder, UIReturnKeyType,
-    UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
-    UITextInlinePredictionType, UITextInput, UITextRange, UITextSelectionRect,
-    UITextSmartDashesType, UITextSmartInsertDeleteType, UITextSmartQuotesType,
-    UITextSpellCheckingType, UITextView, UIView, UIViewAutoresizing,
+    UIControl, UIControlEvents, UIEdgeInsets, UIEvent, UIFont, UIGestureRecognizer,
+    UIGestureRecognizerState, UIKeyCommand, UIKeyboardAppearance, UIKeyboardType, UILabel, UIPress,
+    UIPressesEvent, UIResponder, UIReturnKeyType, UITextAutocapitalizationType,
+    UITextAutocorrectionType, UITextField, UITextInlinePredictionType, UITextInput, UITextRange,
+    UITextSelectionRect, UITextSmartDashesType, UITextSmartInsertDeleteType, UITextSmartQuotesType,
+    UITextSpellCheckingType, UITextView, UITouch, UIView, UIViewAutoresizing, UIWindow,
 };
 
 use crate::{target::EventTarget, text};
+
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
 
 /// Limits shared by both input classes, read synchronously by delegate
 /// callbacks (which cannot wait for the mounter).
@@ -130,6 +134,9 @@ pub(crate) struct InputIvars {
     /// What a sink ([`is_sink`]) stands for to accessibility clients: its
     /// editor's text, selection and selection's rects ([`SinkText`]).
     sink_text: RefCell<Option<SinkText>>,
+    /// Whether a touch makes the keyboard's correction in a sink
+    /// (`InputConfig::correct_on_press`).
+    correct_on_press: Cell<bool>,
     /// What VoiceOver's hint is made of when it is read ([`hint`]): the
     /// description, the hint and `invalid` alone.
     help: RefCell<nsh_core::Accessibility>,
@@ -194,6 +201,7 @@ impl Default for InputIvars {
             resize: Cell::new(None),
             resizing: Cell::new(0),
             sink_text: RefCell::new(None),
+            correct_on_press: Cell::new(true),
             help: RefCell::default(),
         }
     }
@@ -2263,6 +2271,12 @@ pub(crate) fn is_composing(view: &UIView) -> bool {
     adopts && marked_text(view).is_some()
 }
 
+/// The text of an input view.
+fn text_of(view: &UIView) -> Option<Retained<NSString>> {
+    // SAFETY: UITextField and UITextView both declare `text`.
+    unsafe { msg_send![view, text] }
+}
+
 /// The text an input method is composing in an input view (its marked
 /// text), or `None` while no composition is in progress.
 pub(crate) fn marked_text(view: &UIView) -> Option<String> {
@@ -2665,11 +2679,12 @@ impl Input {
             return None;
         }
         let (edits, current) = (self.count, self.text() == self.known);
-        if let Some((text, _)) = self
+        if let Some((text, count)) = self
             .pending
-            .take_if(|(_, count)| current && *count == edits)
+            .take_if(|(_, count)| current && *count & EDITS == edits & EDITS)
         {
             self.composition = None;
+            self.count = count;
             self.set_text(&text);
             return Some((false, String::new()));
         }
@@ -2961,6 +2976,7 @@ impl Input {
             }
         }
         if let Some(ivars) = ivars_of(self.editor_view()) {
+            ivars.correct_on_press.set(config.correct_on_press);
             ivars.select_on_focus.set(config.select_text_on_focus);
             ivars.paste_max_size.set(config.paste_max_size);
             ivars.floating_listens.set(self.floating_listens);
@@ -3055,13 +3071,17 @@ impl Input {
             return false;
         }
         self.pending = None;
-        let stale = count != self.count;
+        let stale = count & EDITS != self.count & EDITS;
         self.apply_value(text, count);
         stale
     }
 
     fn apply_value(&mut self, text: &str, count: u32) {
-        if count != self.count || self.text() == text {
+        if count & EDITS != self.count & EDITS {
+            return;
+        }
+        self.count = count;
+        if self.text() == text {
             return;
         }
         self.set_text(text);
@@ -4019,8 +4039,12 @@ const NULL_RECT: CGRect = CGRect::new(
 /// lines above the editor's caret; the keyboard's bar still offers the
 /// correction. While an input method composes it is the sink itself
 /// ([`composing_sink_rect`]).
+///
+/// UIKit asks once it has a correction to show, a quarter of a second after
+/// the last letter, which is how NSH knows of one ([`PendingCorrection`]).
 fn sink_text_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
     if hides_text_rect(ivars.sink.get(), marked_text(view).is_some()) {
+        PendingCorrection::wait(view);
         return Some(NULL_RECT);
     }
     composing_sink_rect(view, ivars)
@@ -4045,6 +4069,134 @@ fn composing_sink_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
 fn hidden_caret_rect(view: &UIView, ivars: &InputIvars) -> CGRect {
     composing_sink_rect(view, ivars)
         .unwrap_or_else(|| CGRect::new(view.bounds().origin, CGSize::ZERO))
+}
+
+/// A correction the keyboard has for the last word of a sink, as UIKit asked
+/// where to show it ([`sink_text_rect`]).
+struct PendingCorrectionIvars {
+    sink: Weak<UIView>,
+    /// The sink's text then.
+    text: Option<Retained<NSString>>,
+}
+
+define_class!(
+    /// Has the keyboard make its correction as the next touch in the sink's
+    /// window ends, so that what was touched finds the corrected word: a Send
+    /// button, a menu's item, a tab. In a field that shows its text UIKit does so
+    /// itself, by the prompt over the word.
+    ///
+    /// It recognizes nothing and holds no touch back. The bar over the
+    /// keyboard is in a window of its own: a press there leaves the word alone,
+    /// in a field too.
+    #[unsafe(super(UIGestureRecognizer, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = PendingCorrectionIvars]
+    struct PendingCorrection;
+
+    impl PendingCorrection {
+        #[unsafe(method(touchesEnded:withEvent:))]
+        fn touches_ended(&self, _touches: &NSSet<UITouch>, _event: &UIEvent) {
+            self.make();
+            self.fail();
+        }
+
+        /// A held finger that opens a menu, say: the next touch makes it.
+        #[unsafe(method(touchesCancelled:withEvent:))]
+        fn touches_cancelled(&self, _touches: &NSSet<UITouch>, _event: &UIEvent) {
+            self.fail();
+        }
+
+        #[unsafe(method(canBePreventedByGestureRecognizer:))]
+        fn can_be_prevented(&self, _other: &UIGestureRecognizer) -> bool {
+            false
+        }
+    }
+);
+
+impl PendingCorrection {
+    /// Waits in the window of `sink`, in place of the last one there.
+    fn wait(sink: &UIView) {
+        let Some(window) = sink.window() else {
+            return;
+        };
+        if let Some(last) = Self::of(&window) {
+            window.removeGestureRecognizer(&last);
+        }
+        window.addGestureRecognizer(&Self::new(sink, sink.mtm()));
+    }
+
+    fn new(sink: &UIView, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PendingCorrectionIvars {
+            sink: Weak::new(sink),
+            text: text_of(sink),
+        });
+        // SAFETY: the designated initializer, without an action.
+        let this: Retained<Self> = unsafe {
+            msg_send![super(this), initWithTarget: Option::<&NSObject>::None, action: Option::<Sel>::None]
+        };
+        this.setDelaysTouchesEnded(false);
+        this
+    }
+
+    /// The one that waits in `window`.
+    fn of(window: &UIWindow) -> Option<Retained<Self>> {
+        let recognizers = window.gestureRecognizers()?;
+        recognizers.iter().find_map(|r| r.downcast().ok())
+    }
+
+    /// Has the keyboard make it: the keyboard finishes the word when it hears
+    /// that the caret moves. It hears so only for a correction it still has: it
+    /// takes milliseconds, and a Korean keyboard, which corrects nothing, would
+    /// end the syllable being typed.
+    ///
+    /// A press while the sink's editor has a list open is the list's: the
+    /// correction waits for the next one.
+    fn make(&self) {
+        let ivars = self.ivars();
+        if let Some(sink) = ivars.sink.load() {
+            if ivars_of(&sink).is_some_and(|sink| !sink.correct_on_press.get()) {
+                return;
+            }
+            if still_corrects(&sink, ivars.text.as_deref()) {
+                // SAFETY: UITextField and UITextView adopt UITextInput, whose
+                // `inputDelegate` is the keyboard's (nil without the focus).
+                unsafe {
+                    let keyboard: Option<Retained<AnyObject>> = msg_send![&sink, inputDelegate];
+                    if let Some(keyboard) = keyboard {
+                        let _: () = msg_send![&keyboard, selectionWillChange: &*sink];
+                        let _: () = msg_send![&keyboard, selectionDidChange: &*sink];
+                    }
+                }
+            }
+        }
+        if let Some(window) = self.view() {
+            window.removeGestureRecognizer(self);
+        }
+    }
+
+    /// Is done with this touch, and ready for the next one.
+    fn fail(&self) {
+        // SAFETY: `setState:` is the subclass API of UIGestureRecognizer.
+        let _: () = unsafe { msg_send![self, setState: UIGestureRecognizerState::Failed] };
+    }
+}
+
+/// VoiceOver is about to press `view`, which sends no touch
+/// ([`PendingCorrection`]).
+pub(crate) fn correct_before_press(view: &UIView) {
+    if let Some(correction) = view
+        .window()
+        .and_then(|window| PendingCorrection::of(&window))
+    {
+        correction.make();
+    }
+}
+
+/// Whether the keyboard may still have the correction it had for `text` in
+/// `sink`: the text is the same, and no input method composes in it (one may
+/// convert a word that stands there).
+fn still_corrects(sink: &UIView, text: Option<&NSString>) -> bool {
+    marked_text(sink).is_none() && text_of(sink).as_deref() == text
 }
 
 /// Whether an input gives no rect for its text: a sink, unless an input
@@ -4181,6 +4333,43 @@ mod tests {
         c.style.color = Color::TRANSPARENT;
         c.caret_hidden = false;
         assert!(!is_sink(&c));
+    }
+
+    /// A touch makes only the correction of the text a sink still holds: a
+    /// Korean syllable typed since, for which UIKit has none, is left to be
+    /// typed on.
+    #[test]
+    fn a_touch_makes_only_the_correction_of_the_text_a_sink_holds() {
+        // SAFETY: the views are made, used and dropped on this thread alone,
+        // outside any window, as in the tests above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (field, area) = (Field::new(mtm), Area::new(mtm));
+        let views: [&UIView; 2] = [&field, &area];
+        for view in views {
+            let corrects = |text: &str| {
+                // SAFETY: UITextField and UITextView declare `text`.
+                let _: () = unsafe { msg_send![view, setText: &*NSString::from_str(text)] };
+                still_corrects(view, Some(&NSString::from_str("recieve")))
+            };
+            assert!(corrects("recieve"));
+            assert!(!corrects("receive 하"));
+        }
+    }
+
+    /// A press while the sink's editor has a list open makes no correction and
+    /// leaves it to the next one.
+    #[test]
+    fn a_correction_waits_for_an_open_list() {
+        // SAFETY: as in the test above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (sink, window) = (Area::new(mtm), UIView::new(mtm));
+        let correction = PendingCorrection::new(&sink, mtm);
+        window.addGestureRecognizer(&correction);
+        for (list, waits) in [(true, true), (true, true), (false, false)] {
+            sink.ivars().correct_on_press.set(!list);
+            correction.make();
+            assert_eq!(correction.view().is_some(), waits, "a list is open: {list}");
+        }
     }
 
     #[test]

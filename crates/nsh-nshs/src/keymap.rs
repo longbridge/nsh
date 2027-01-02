@@ -315,6 +315,14 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
             send(&mut s);
         }
     });
+    // The window binding `id` fires in, as its root node (0: any).
+    let s = shared.clone();
+    let module = module.func("windowOf", move |id: f64| -> f64 {
+        (s.borrow().keymap.bindings.iter())
+            .find(|b| f64::from(b.id) == id)
+            .and_then(|b| b.window)
+            .map_or(0.0, f64::from)
+    });
     // Removes the bindings with ids `first..first + count` (once: later
     // calls find none).
     let s = shared.clone();

@@ -140,7 +140,7 @@ import { InputAccessoryView } from "nsh/mobile";
 <RichEditor editor={editor} autoCorrect autoCapitalize="sentences" />
 ```
 
-打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。被更正的单词保留原有格式：粗体单词仍是粗体。代码块中的文本总是按原样输入。
+打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。被更正的单词保留原有格式：粗体单词仍是粗体。代码块中的文本总是按原样输入。在 iOS 上，如果键盘对正在输入的单词有更正，用户触碰别处时会先更正，与 `Input` 一样，所以发送按钮或菜单项读到的是更正后的文本。[建议](#链接字数统计与建议)列表打开时，单词保持原样，按下哪一行就选中哪一行。
 
 ### 气泡菜单
 
@@ -616,7 +616,8 @@ editor.run(replaceNext()); // 替换选中的匹配，并选中下一个
 editor.run(replaceAll()); // 全部替换，一次撤销
 ```
 
-- `setSearchState(query, range?)` 设置查询：`search`（文本；`regexp: true` 时是正则表达式）、`caseSensitive`、`wholeWord`、`replace`，以及 `literal`。不设 `literal` 时，`search` 和 `replace` 里的 `\n`、`\t`、`\\` 分别是换行、制表符和反斜杠。`replace` 里 `$&` 表示整个匹配，`$1`..`$9` 表示正则表达式的分组。`range`（`{ from, to }`）只搜索文档的这一部分。空查询或无效的正则表达式找不到任何内容。
+- `setSearchState(query, range?)` 设置查询：`search`（文本；`regexp: true` 时是正则表达式）、`caseSensitive`、`wholeWord`、`replace`，以及 `literal`。不设 `literal` 时，`search` 和 `replace` 里的 `\n`、`\t`、`\\` 分别是换行、制表符和反斜杠。`range`（`{ from, to }`）只搜索文档的这一部分。空查询或无效的正则表达式找不到任何内容。
+- `replace` 里 `$&` 表示整个匹配，`$1`..`$9` 表示正则表达式的分组。两者都保留原文的格式。例如，把 Read **more** 替换成 `[$&]` 后，**more** 仍是粗体。要插入美元符号，写 `$$`。
 - 匹配只在一个段落（或其他块）之内，可以跨过粗体、链接等标记，但不会跨过图片或提及。
 - `findNext()` / `findPrev()` 选中下一个 / 上一个匹配，到头后回绕；`findNextNoWrap()` / `findPrevNoWrap()` 到头即停。`replaceNext()` 替换选中的匹配并选中下一个（`replaceNextNoWrap()` 不回绕）；`replaceCurrent()` 替换后保持新文本选中；`replaceAll()` 作为一次修改替换全部匹配。什么都没做时返回 `false`。
 - 正则表达式（如 `$`）可以在光标处匹配空字符串。继续查找会跳过当前位置的空匹配，替换会在这里插入替换文本。空匹配没有高亮。
@@ -706,8 +707,8 @@ Tab 与 Shift-Tab 在单元格之间移动，在最后一个单元格按 Tab 会
 
 文档可编辑时：
 
-- 在桌面平台上，每列的右边框和每行的下边框可以调整尺寸：指针显示调整光标和 `tableResizeHandle` 线条，表格随拖动变化，松开时在一步中设置 `colwidth` 或 `height`，撤销可以一次撤回。`resizable: false` 关闭此功能，`lastColumnResizable: false` 保持最后一列的宽度。
-- 选区所在的表格在其上边框每列上方、左边框每行旁边显示抓手（`tableGrip`）。按下抓手选中该列或该行；在桌面平台上拖动抓手会显示放置位置（`tableDropIndicator`），松开时移动到那里。
+- 在桌面平台上，每列的右边框和每行的下边框可以调整尺寸：指针显示调整光标和 `tableResizeHandle` 线条，表格随拖动变化，松开时在一步中设置 `colwidth` 或 `height`，撤销可以一次撤回。焦点和光标保持不变。`resizable: false` 关闭此功能，`lastColumnResizable: false` 保持最后一列的宽度。
+- 选区所在的表格在其上边框每列上方、左边框每行旁边显示抓手（`tableGrip`）。按下抓手选中该列或该行；在桌面平台上拖动抓手会显示放置位置（`tableDropIndicator`），松开时移动到那里。该部件是抓手中的短条；指针位于抓手任意位置时，`group-hover:` 为它设置样式。
 - 按下抓手后没有拖动就松开（触摸屏上为轻点），会在选中该列或该行之后调用 `onTableMenu`，参数为 `{ table, row, column, bounds }`：`table` 是表格之前的位置，行抓手带 `row`，列抓手带 `column`，`bounds` 是抓手在根视图中的边界，应用在这里打开该行或该列的菜单。拖动会移动行或列，不调用它；松开前抓手所在的表格或行列已被删除时也不调用。
 
 ```tsx
@@ -725,7 +726,7 @@ Tab 与 Shift-Tab 在单元格之间移动，在最后一个单元格按 Tab 会
   classes={{
     nodes: { tableHeader: "font-semibold", tableCell: "px-3 py-2" },
     selectedCell: "bg-primary/10",
-    tableGrip: "bg-muted-foreground/60 rounded-full",
+    tableGrip: "bg-muted-foreground/60 group-hover:bg-primary rounded-full",
   }}
 />
 ```

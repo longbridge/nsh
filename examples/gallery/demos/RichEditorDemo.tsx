@@ -139,7 +139,7 @@ const WRAP_TYPES: Record<Wrap, string> = { bullet: "bulletList", ordered: "order
 /** The innermost list's kind (what the list buttons change), and a quote. */
 function activeWraps(editor: RichEditorSession): Wrap[] {
   const lists = (["bullet", "ordered", "task"] as const)
-    .map((kind) => ({ kind, found: editor.findParentNode(WRAP_TYPES[kind]) as { depth: number } | null }))
+    .map((kind) => ({ kind, found: editor.findParentNode(WRAP_TYPES[kind]) }))
     .filter((l) => l.found)
     .sort((a, b) => b.found!.depth - a.found!.depth);
   return [...lists.slice(0, 1).map((l) => l.kind), ...(editor.isActive("blockquote") ? (["quote"] as const) : [])];

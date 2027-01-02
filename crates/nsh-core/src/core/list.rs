@@ -3268,16 +3268,19 @@ impl ListState {
         s.placed.replace(index) != Some(index)
     }
 
-    /// Cell `cell` was moved out of sight: it shows no row's place.
-    pub(super) fn unplace(&mut self, cell: u32) {
-        if let Some(s) = self.slots.iter_mut().find(|s| s.cell == cell) {
-            s.placed = None;
-        }
+    /// The cell of `slot` was moved out of sight: it shows no row's place.
+    pub(super) fn unplace(&mut self, slot: usize) {
+        self.slots[slot].placed = None;
     }
 
     pub(super) fn rendered(&mut self, cell: u32, index: u32) {
-        if let Some(slot) = self.slots.iter_mut().find(|s| s.cell == cell) {
-            slot.rendered = Some(index);
+        // The cell asked to show it, as nearly always, or else all of them.
+        let asked = self.by_index.get(&index).map(|&slot| slot as usize);
+        let slot = asked
+            .filter(|&slot| self.slots[slot].cell == cell)
+            .or_else(|| self.slots.iter().position(|s| s.cell == cell));
+        if let Some(slot) = slot {
+            self.slots[slot].rendered = Some(index);
             self.dirty = true;
         }
     }
@@ -3499,19 +3502,55 @@ impl ListState {
 
     /// The sticky item currently pinned to the viewport's start (or its
     /// sticky offset from it): the last one that starts before that.
+    #[cfg(test)]
     pub(super) fn active_sticky(&self) -> Option<u32> {
+        self.active_sticky_index().map(|i| self.sticky[i])
+    }
+
+    /// Position in [`Self::sticky`] of the currently pinned sticky item.
+    /// Checks the first few headers in order, as a check further on costs
+    /// more than it saves there, then at doubling distances: O(log k) checks
+    /// for a deep offset, with nonnegative gaps.
+    fn active_sticky_index(&self) -> Option<usize> {
+        const NEAR: usize = 8;
         if !self.sticky_enabled() {
             return None;
         }
         let at = self.natural_offset() + self.sticky_offset;
-        let mut active = None;
-        for &s in &self.sticky {
-            if s >= self.count || self.item_at(s) > at {
-                break;
-            }
-            active = Some(s);
+        let body = self.blocks().body;
+        // `sticky_enabled()` guarantees `self.columns == 1`, so `row_of(s) == s`.
+        let reached = |s: u32| {
+            s < self.count
+                && (body + self.row_prefix(s) as f32).partial_cmp(&at)
+                    != Some(std::cmp::Ordering::Greater)
+        };
+        // A negative gap can put the next header before a short row.
+        // Preserve the first unreached header as the cutoff even then.
+        if self.main_gap() < 0.0 {
+            return self
+                .sticky
+                .iter()
+                .take_while(|&&s| reached(s))
+                .count()
+                .checked_sub(1);
         }
-        active
+        let near = self.sticky.iter().take(NEAR);
+        let passed = near.take_while(|&&s| reached(s)).count();
+        if passed < NEAR {
+            return passed.checked_sub(1);
+        }
+        let mut lo = NEAR - 1;
+        let mut step = 1usize;
+        while let Some(&s) = self.sticky.get(lo + step)
+            && reached(s)
+        {
+            lo += step;
+            step *= 2;
+        }
+        let hi = lo + step;
+        let end = hi.min(self.sticky.len());
+        let offset = self.sticky[lo + 1..end].partition_point(|&s| reached(s));
+        Some(lo + offset)
     }
 
     /// Sticky items need one column and a list that is not inverted (as in
@@ -3599,14 +3638,11 @@ impl ListState {
         let at = self.natural_offset();
         let (start, end) = self.item_window(at);
         let range = self.items_in(start, end);
-        let sticky = self.active_sticky();
+        let sticky_idx = self.active_sticky_index();
+        let sticky = sticky_idx.map(|i| self.sticky[i]);
         // And the one before it: scrolled back, it shows at once, pushed by
         // the pinned one, before a round of binding could render it.
-        let before = sticky.and_then(|s| {
-            self.sticky[..self.sticky.partition_point(|&p| p < s)]
-                .last()
-                .copied()
-        });
+        let before = sticky_idx.and_then(|i| i.checked_sub(1).map(|prev| self.sticky[prev]));
         let mut kept = std::mem::take(&mut self.kept);
         let kept_len = kept.len();
         // The row a scroll went to is kept rendered too until it is
@@ -3676,17 +3712,20 @@ impl ListState {
         let stale = (self.free.iter()).any(|&s| self.slots[s as usize].stale);
         let first = self.paced;
         let typed = self.typed;
+        // Returns whether the item is left without a cell.
         let mut bind = |this: &mut Self, i: u32, own: bool| {
             if this.by_index.contains_key(&i) {
-                return;
+                return false;
             }
             let slots = &this.slots;
-            let shows = |s: &u32| {
-                let s = &slots[*s as usize];
-                s.rendered == Some(i) && s.requested == Some(i)
-            };
-            let own_slot = this.free.iter().rposition(shows);
-            if let Some(at) = own_slot {
+            if own {
+                let shows = |s: &u32| {
+                    let s = &slots[*s as usize];
+                    s.rendered == Some(i) && s.requested == Some(i)
+                };
+                let Some(at) = this.free.iter().rposition(shows) else {
+                    return true;
+                };
                 let slot = this.free.remove(at);
                 if typed && this.slots[slot as usize].item_type.is_none() {
                     this.slots[slot as usize].item_type = Some(item_type(i));
@@ -3694,10 +3733,7 @@ impl ListState {
                 this.slots[slot as usize].pending_type = this.slots[slot as usize].item_type;
                 this.slots[slot as usize].index = Some(i);
                 this.by_index.insert(i, slot);
-                return;
-            }
-            if own {
-                return;
+                return false;
             }
             let (slot, pending_type) = if typed {
                 let ty = item_type(i);
@@ -3773,19 +3809,35 @@ impl ListState {
             this.slots[slot as usize].index = Some(i);
             this.slots[slot as usize].pending_type = pending_type;
             this.by_index.insert(i, slot);
+            false
         };
         let count = self.count;
-        let passes: &[bool] = if self.free.is_empty() {
-            &[false]
-        } else {
-            &[true, false]
+        // Where several items come in and no free cell shows any (a jump), one
+        // look at each cell tells: one for every item is not needed.
+        let owned = |s: &u32| {
+            (self.slots[*s as usize].rendered).is_some_and(|i| {
+                range.is_some_and(|(first, last)| (first..=last).contains(&i))
+                    || before == Some(i)
+                    || sticky == Some(i)
+                    || kept.contains(&i)
+            })
         };
+        let passes: &[bool] =
+            if self.free.is_empty() || new_items > 1 && !self.free.iter().any(owned) {
+                &[false]
+            } else {
+                &[true, false]
+            };
+        // The second pass goes through the items from the first to the last
+        // that the one before left without a cell. None of them has one of its
+        // own there: cells only leave `free` in between.
+        let mut left = range.filter(|_| new_items > 0);
         for &own in passes {
-            if new_items > 0
-                && let Some((first, last)) = range
-            {
+            if let Some((first, last)) = left.take() {
                 for i in first..=last {
-                    bind(self, i, own);
+                    if bind(self, i, own) {
+                        left = Some((left.map_or(i, |(first, _)| first), i));
+                    }
                 }
             }
             for s in [before, sticky].into_iter().flatten() {
@@ -3951,30 +4003,61 @@ impl ListState {
     }
 
     /// The waiting cell [`Self::take_paced`] binds next: `(slot, index)`.
+    ///
+    /// Rows lie in the order of their items, so the nearest one past the
+    /// viewport's end is the first of those, and the nearest of the others
+    /// the last: the place of each cell need not be worked out.
     fn nearest_waiting(&self) -> Option<(u32, u32)> {
-        let at = self.natural_offset();
-        let (top, bottom) = (at, at + self.viewport);
-        let forward = self.forward;
-        let mut best: Option<((bool, f32), u32, u32)> = None;
-        for (slot, s) in self.slots.iter().enumerate() {
-            let Some(i) = s.index else { continue };
-            if s.requested == Some(i) {
-                continue;
-            }
-            let start = self.item_at(i);
-            let (distance, below) = if start >= bottom {
-                (start - bottom, true)
-            } else {
-                let end = start + self.row_size(self.row_of(i));
-                ((top - end).max(0.0), false)
-            };
-            // The side behind waits for the side ahead.
-            let key = (below != forward, distance);
-            if best.is_none_or(|(b, ..)| key.0.cmp(&b.0).then(key.1.total_cmp(&b.1)).is_lt()) {
-                best = Some((key, slot as u32, i));
-            }
+        let waiting = || {
+            (self.slots.iter().enumerate()).filter_map(|(slot, s)| {
+                let i = s.index?;
+                (s.requested != Some(i)).then_some((slot as u32, i))
+            })
+        };
+        let mut all = waiting();
+        let first = all.next()?;
+        let (low, high) = all.fold((first, first), |(low, high), cell| {
+            (
+                if cell.1 < low.1 { cell } else { low },
+                if cell.1 > high.1 { cell } else { high },
+            )
+        });
+        if low.1 == high.1 {
+            return Some(low);
         }
-        best.map(|(_, slot, i)| (slot, i))
+        let bottom = self.natural_offset() + self.viewport;
+        if self.item_at(low.1) >= bottom {
+            return Some(low);
+        }
+        if self.item_at(high.1) < bottom {
+            return Some(high);
+        }
+        // On both sides: the side behind waits for the side ahead.
+        let past = self.first_from(bottom);
+        let nearest = if self.forward {
+            waiting().filter(|c| c.1 >= past).min_by_key(|c| c.1)
+        } else {
+            waiting().filter(|c| c.1 < past).max_by_key(|c| c.1)
+        };
+        // A negative gap can put a row before the one it follows. One of
+        // those that wait comes all the same: the caller asks until none does.
+        nearest.or(Some(low))
+    }
+
+    /// The first item whose row starts at `y` (natural coordinates) or past
+    /// it.
+    fn first_from(&self, y: f32) -> u32 {
+        let body = self.blocks().body;
+        let starts_from = |row: u32| body + self.row_prefix(row) as f32 >= y;
+        let mut row = self.find_row(f64::from((y - body).max(0.0)));
+        // Sizes add up with other rounding than in the search.
+        while !starts_from(row) && row < self.row_count() {
+            row += 1;
+        }
+        while row > 0 && starts_from(row - 1) {
+            row -= 1;
+        }
+        row.saturating_mul(self.columns)
     }
 
     fn unbind(&mut self, slot: u32) {
@@ -5600,6 +5683,31 @@ mod tests {
     }
 
     #[test]
+    fn sticky_search_stops_at_the_first_unreached_header_with_negative_gaps() {
+        for horizontal in [false, true] {
+            let mut l = list(100, 50.0, 100.0);
+            l.set_horizontal(horizontal);
+            l.set_content(ListContentStyle {
+                row_gap: px(if horizontal { 0.0 } else { -10.0 }),
+                column_gap: px(if horizontal { -10.0 } else { 0.0 }),
+                ..Default::default()
+            });
+            l.set_sticky(vec![0, 1, 2, 30, 31]);
+            l.measured(30, 5.0);
+            assert_eq!((l.item_at(30), l.item_at(31)), (1200.0, 1195.0));
+            l.offset = 1196.0;
+            assert_eq!(l.active_sticky(), Some(2));
+            let mut binds = Vec::new();
+            l.update_window(&mut binds);
+            for header in [1, 2] {
+                assert!(binds.iter().any(|&(_, i)| i == header), "{binds:?}");
+            }
+            l.offset = 1200.0;
+            assert_eq!(l.active_sticky(), Some(31));
+        }
+    }
+
+    #[test]
     fn sticky_items_stick_at_their_offset() {
         let mut l = list(100, 50.0, 400.0);
         l.set_sticky(vec![0, 30]);
@@ -6099,6 +6207,99 @@ mod tests {
         l.set_columns(9);
         l.set_columns(5);
         assert_eq!(l.offset, 0.0);
+    }
+
+    /// Sizes add up with other rounding in the search for a row than in the
+    /// place of an item.
+    #[test]
+    fn the_first_row_from_an_offset_is_the_one_placed_there() {
+        for (estimated, gap, top) in [(207.2, 0.0, 153.6), (33.3, 0.1, 0.1), (20.7, 1.3, 7.7)] {
+            let mut l = ListState::new();
+            l.set_count(4000);
+            l.set_estimated(estimated);
+            l.content.row_gap = crate::geometry::px(gap);
+            l.content.padding.top = crate::geometry::px(top);
+            for i in (0..90).chain(3000..3090) {
+                l.measured(i, estimated * 0.7);
+            }
+            for row in 1..3999 {
+                let y = l.item_at(row);
+                assert_eq!(l.first_from(y.next_down()), row, "before {y}");
+                assert_eq!(l.first_from(y), row, "at {y}");
+                assert_eq!(l.first_from(y.next_up()), row + 1, "past {y}");
+            }
+        }
+    }
+
+    /// The waiting cell nearest the viewport comes next, the side ahead first,
+    /// wherever the offset is when the cells are asked for: a scroll moves it
+    /// before the window follows. One always comes while any waits.
+    #[test]
+    fn paced_cells_come_nearest_first_at_any_offset() {
+        for (estimated, gap, top) in [(207.2, 0.0, 153.6), (33.3, 0.1, 0.1), (30.0, -10.0, 0.0)] {
+            let mut waited = 0;
+            for n in 0..2000u32 {
+                let mut l = ListState::new();
+                l.paced = true;
+                l.set_count(4000);
+                l.set_estimated(estimated);
+                l.content.row_gap = crate::geometry::px(gap);
+                l.content.padding.top = crate::geometry::px(top);
+                if gap < 0.0 {
+                    // Folded rows start before the ones they follow.
+                    for i in (300..700).step_by(3) {
+                        l.measured(i, 0.0);
+                    }
+                }
+                l.viewport = 600.0;
+                l.offset = 9_000.0;
+                let mut binds = Vec::new();
+                l.update_window_for_turn(&mut binds, 0, &mut |_| 0);
+                l.forward = n % 2 == 0;
+                l.offset = 8_000.0 + n as f32 * 1.17;
+                if gap >= 0.0 && n % 3 == 0 {
+                    // Where a row starts right at the viewport's end.
+                    let row = (9_000.0 / (estimated + gap)) as u32 + n % 40;
+                    l.offset = l.item_at(row) - 600.0;
+                }
+                binds.clear();
+                loop {
+                    let at = l.natural_offset();
+                    let (top, bottom) = (at, at + l.viewport);
+                    let nearest = (l.slots.iter())
+                        .filter_map(|s| s.index.filter(|&i| s.requested != Some(i)))
+                        .map(|i| {
+                            let start = l.item_at(i);
+                            if start >= bottom {
+                                ((!l.forward, start - bottom), i)
+                            } else {
+                                let end = start + l.row_size(l.row_of(i));
+                                ((l.forward, (top - end).max(0.0)), i)
+                            }
+                        })
+                        .min_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                    let taken = l.take_paced(1, &mut binds);
+                    let Some((key, _)) = nearest else {
+                        assert_eq!(taken, 0);
+                        break;
+                    };
+                    assert_eq!(taken, 1, "none of the waiting cells came");
+                    waited += 1;
+                    if gap >= 0.0 {
+                        let (_, i) = binds[binds.len() - 1];
+                        let start = l.item_at(i);
+                        let got = if start >= bottom {
+                            (!l.forward, start - bottom)
+                        } else {
+                            let end = start + l.row_size(l.row_of(i));
+                            (l.forward, (top - end).max(0.0))
+                        };
+                        assert_eq!(got, key, "at {at}, forward {}", l.forward);
+                    }
+                }
+            }
+            assert!(waited > 2000, "{waited} cells waited");
+        }
     }
 
     #[test]

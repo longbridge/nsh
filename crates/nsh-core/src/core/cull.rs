@@ -84,7 +84,7 @@ const LEAD_MAX: f32 = 8.0;
 
 /// The fewest children a parent has for culling to note it as a
 /// [`Column`]: fewer are walked as quickly.
-const COLUMN_MIN: usize = 64;
+pub(super) const COLUMN_MIN: usize = 64;
 
 /// Up to how many children are gone through each time to tell whether any is
 /// culled, instead of one that is being remembered.
@@ -269,7 +269,12 @@ impl<M: TextEngine> Core<M> {
     /// for each view it looks at.
     #[inline]
     pub(super) fn reach_of(&self, key: Key) -> Option<(f32, f32)> {
-        let node = &self.nodes[key as usize];
+        self.reach_of_node(&self.nodes[key as usize])
+    }
+
+    /// [`Core::reach_of`] for a view at hand.
+    #[inline]
+    fn reach_of_node(&self, node: &Node) -> Option<(f32, f32)> {
         if node.rare.as_ref().is_some_and(|r| r.sticky.is_some()) {
             return None;
         }
@@ -513,19 +518,25 @@ impl<M: TextEngine> Core<M> {
     /// The frame of culled `key` and its subtree's, as
     /// [`Core::emit_frames_in`] gives made views theirs, with no mount
     /// items: what `onLayout`, `measure()` and [`Core::sync_culled`] read.
+    /// A made view in it does send its own (`Core::made_frames_in`).
     ///
     /// A subtree whose frames stand ([`Core::frames_stand`]) is not walked
     /// again: a row that grows at the end of a long document (a reply
     /// streamed in) lays its column out again each time, and the culled
     /// rows before it keep their frames.
     pub(super) fn cull_frames_in(&mut self, key: Key, hidden: bool, origin: Origin) {
-        let node = &mut self.nodes[key as usize];
-        node.culled = true;
-        let Some(layout) = node.layout else { return };
+        // `culled` is set where the node is written anyway: this runs for
+        // every culled view, most of them unchanged.
+        let Some(layout) = self.nodes[key as usize].layout else {
+            self.nodes[key as usize].culled = true;
+            return;
+        };
         let hidden = hidden || self.layout.displays_none(layout);
         let ratio = self.frame_ratio();
-        if !hidden && self.frames_stand(key, layout, origin, ratio) {
-            self.nodes[key as usize].emitted = Some((origin, ratio));
+        if !hidden && self.frames_stand(key, layout, &origin, ratio) {
+            let node = &mut self.nodes[key as usize];
+            node.culled = true;
+            node.emitted = Some((origin, ratio));
             return;
         }
         self.framing_culled();
@@ -568,6 +579,7 @@ impl<M: TextEngine> Core<M> {
             selection_margins
         };
         let node = &mut self.nodes[key as usize];
+        node.culled = true;
         if node.kind == Kind::Text && node.rare().selection_margins != selection_margins {
             node.rare_mut().selection_margins = selection_margins;
         }
@@ -600,32 +612,62 @@ impl<M: TextEngine> Core<M> {
             }
         }
         self.layout.emitted(layout);
-        let mut escapes = escaping;
-        let node = &self.nodes[key as usize];
-        if node.kind.is_container() && node.kind != Kind::List {
-            let inner = Origin::of(
-                taffy::Point {
-                    x: containing.at.x + unrounded.location.x,
-                    y: containing.at.y + unrounded.location.y,
-                },
-                unrounded.size,
-                ratio,
-            );
-            let children = std::mem::take(&mut self.nodes[key as usize].children);
-            for &child in &children {
-                let c = &self.nodes[child as usize];
-                if !c.is_layout_root() && !c.created {
-                    self.cull_frames_in(child, hidden, inner);
-                    escapes |= self.nodes[child as usize].escapes;
-                }
-            }
-            self.nodes[key as usize].children = children;
-        }
-        let node = &mut self.nodes[key as usize];
-        node.escapes = escapes;
         // Laid out again when it is shown, and when it is made
         // (`Core::mount_state`).
-        node.emitted = (!hidden).then_some((origin, ratio));
+        let emitted = (!hidden).then_some((origin, ratio));
+        let node = &mut self.nodes[key as usize];
+        if !node.kind.is_container() || node.kind == Kind::List || node.children.is_empty() {
+            node.escapes = escaping;
+            node.emitted = emitted;
+            return;
+        }
+        let children = std::mem::take(&mut node.children);
+        let inner = Origin::of(
+            taffy::Point {
+                x: containing.at.x + unrounded.location.x,
+                y: containing.at.y + unrounded.location.y,
+            },
+            unrounded.size,
+            ratio,
+        );
+        let mut escapes = escaping;
+        let mut made = false;
+        for &child in &children {
+            let c = &self.nodes[child as usize];
+            if c.created {
+                made = true;
+            } else if !c.is_layout_root() {
+                self.cull_frames_in(child, hidden, inner);
+                escapes |= self.nodes[child as usize].escapes;
+            }
+        }
+        if made {
+            escapes |= self.made_frames_in(&children, hidden, inner);
+        }
+        let node = &mut self.nodes[key as usize];
+        node.children = children;
+        node.escapes = escapes;
+        node.emitted = emitted;
+    }
+
+    /// The frames of those of `children`, a culled view's, that were made
+    /// before they were put in it, and their subtrees'; whether any of them
+    /// escapes. With the frame of its old place, [`Core::sync_culled`] would
+    /// take such a view for far away once the view around it is made, and it
+    /// would stay blank. Not inlined: few views need it, and
+    /// [`Core::cull_frames_in`] runs for every culled one.
+    #[cold]
+    #[inline(never)]
+    fn made_frames_in(&mut self, children: &[Key], hidden: bool, origin: Origin) -> bool {
+        let mut escapes = false;
+        for &child in children {
+            let c = &self.nodes[child as usize];
+            if c.created && !c.is_layout_root() {
+                self.emit_frames_in(child, hidden, origin);
+                escapes |= self.nodes[child as usize].escapes;
+            }
+        }
+        escapes
     }
 
     /// Scroll view `key` scrolled or was laid out again: what it culls is
@@ -650,6 +692,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.culls_content = enabled;
+        self.tab_beside.goes_stale();
         self.columns.clear();
         // Off: what is culled is made. On again: what went far away while
         // it was off is given up (the scroll views stay in `culling`).
@@ -760,11 +803,9 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
-        let holder_ancestors = if holders.is_empty() {
-            Default::default()
-        } else {
-            self.holder_ancestors(&holders)
-        };
+        // What is around them, for the first view that is far away: most
+        // scrolls of a page with rows of its own come to none.
+        let mut holder_ancestors = None;
         let mut made = false;
         let mut stack = std::mem::take(&mut self.cull_scratch);
         stack.clear();
@@ -826,6 +867,7 @@ impl<M: TextEngine> Core<M> {
                     let pos = i;
                     i += 1;
                     self.scrolling();
+                    // Looked up once: this runs for every made view.
                     let c = &self.nodes[child as usize];
                     if c.layout.is_none() || c.is_layout_root() {
                         if full_walk && c.created && c.stack_rank() == (0, false) {
@@ -839,14 +881,13 @@ impl<M: TextEngine> Core<M> {
                     // Where its transforms may take it: without a bound, it
                     // shows wherever it is.
                     let (ox, oy) = self
-                        .reach_of(child)
+                        .reach_of_node(c)
                         .unwrap_or((f32::INFINITY, f32::INFINITY));
                     let (rx, ry) = (ex + ox, ey + oy);
                     // Its rectangle widened by them (left, top, right, bottom).
                     let r = (cx - rx, cy - ry, cx + cw + rx, cy + ch + ry);
                     let meets =
                         |w: (f32, f32, f32, f32)| r.0 < w.2 && r.1 < w.3 && r.2 > w.0 && r.3 > w.1;
-                    let c = &self.nodes[child as usize];
                     if let Some(owner) = settle_owner
                         && (ox != 0.0 || oy != 0.0 || c.escapes)
                     {
@@ -859,19 +900,19 @@ impl<M: TextEngine> Core<M> {
                             self.cull_settled.remove(&child);
                         }
                         if away && self.culls_content {
-                            if self.reclaimable_fast(child, &holder_ancestors, &holders) {
+                            let held = holder_ancestors
+                                .get_or_insert_with(|| self.holder_ancestors(&holders));
+                            if self.reclaimable_fast(child, held, &holders) {
                                 self.reclaim(child);
                                 continue;
                             }
                             if self.cull_settled.contains(&child) {
-                                let c = &self.nodes[child as usize];
                                 if full_walk && c.stack_rank() == (0, false) {
                                     last_created_rank0 = pos as u32 + 1;
                                 }
                                 continue;
                             }
                         }
-                        let c = &self.nodes[child as usize];
                         if full_walk && c.stack_rank() == (0, false) {
                             last_created_rank0 = pos as u32 + 1;
                         }
@@ -1115,7 +1156,7 @@ impl<M: TextEngine> Core<M> {
             (prev_start, prev_end) = (s, s + len);
             starts.push(s);
             ends.push(s + len);
-            if c.created {
+            if c.created && !self.tab_beside.is_far(parent, child) {
                 made = (made.0.min(i), i + 1);
             }
         }
@@ -1163,7 +1204,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 let children = &self.nodes[parent as usize].children;
                 for (i, &child) in children.iter().enumerate() {
-                    if self.nodes[child as usize].created && !self.cull_settled.contains(&child) {
+                    if self.nodes[child as usize].created
+                        && !self.cull_settled.contains(&child)
+                        && !self.tab_beside.is_far(parent, child)
+                    {
                         debug_assert!(
                             cam.0 <= i && i < cam.1,
                             "cached column active_made {cam:?} missed active created child {i} for parent {parent}"
@@ -1173,6 +1217,11 @@ impl<M: TextEngine> Core<M> {
             }
             _ => panic!("cached column variant diverged for parent {parent}"),
         }
+    }
+
+    /// Whether culling knows `parent`'s children as a column.
+    pub(super) fn in_column(&self, parent: Key) -> bool {
+        matches!(self.columns.get(&parent), Some(Column::Stacked { .. }))
     }
 
     /// Updates `made` and `active_made` for a [`Column::Stacked`] parent after
@@ -1211,6 +1260,9 @@ impl<M: TextEngine> Core<M> {
             } else if range_made.0 < range_made.1 {
                 *made = (made.0.min(range_made.0), made.1.max(range_made.1));
             }
+        }
+        if self.tab_beside.has_far(parent) {
+            self.far_reached(parent, first, last);
         }
     }
 
@@ -1389,7 +1441,7 @@ impl<M: TextEngine> Core<M> {
 
     /// The nodes whose views must outlive scrolling away: the focus, the
     /// hosts of open overlays and the ends of a text selection.
-    fn view_holders(&self) -> Vec<Key> {
+    pub(super) fn view_holders(&self) -> Vec<Key> {
         let mut holders: Vec<Key> = self
             .selection_kept
             .iter()
@@ -1398,6 +1450,12 @@ impl<M: TextEngine> Core<M> {
         if let Some((key, _)) = self.focus {
             holders.push(key);
         }
+        // Inputs stay made anyway.
+        holders.extend(
+            (self.tab_beside.kept.iter())
+                .filter_map(|&id| self.key(id).ok())
+                .filter(|&key| self.nodes[key as usize].kind != Kind::Input),
+        );
         // A reveal is resolved after layout; its target must survive the
         // culling pass until that command has its text attachment's position.
         holders.extend(self.commands.iter().filter_map(|(id, command)| {
@@ -1489,8 +1547,12 @@ impl<M: TextEngine> Core<M> {
 
     /// Every ancestor of `holders` (not crossing uncreated overlays): any node
     /// in this set holds a dynamic view-keeper and cannot be reclaimed.
-    fn holder_ancestors(&self, holders: &[Key]) -> rustc_hash::FxHashSet<Key> {
-        let mut set = rustc_hash::FxHashSet::default();
+    pub(super) fn holder_ancestors(&self, holders: &[Key]) -> rustc_hash::FxHashSet<Key> {
+        if holders.is_empty() {
+            return Default::default();
+        }
+        // Room for the focus and the stops beside it, in one allocation.
+        let mut set = rustc_hash::FxHashSet::with_capacity_and_hasher(28, Default::default());
         for &h in holders {
             let mut k = h;
             while k != NO_KEY {
@@ -1508,7 +1570,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// O(1) check whether made `key`'s views may be reclaimed.
-    fn reclaimable_fast(
+    pub(super) fn reclaimable_fast(
         &self,
         key: Key,
         holder_ancestors: &rustc_hash::FxHashSet<Key>,
@@ -1563,32 +1625,42 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Gives up the views of made `key`'s subtree: it is culled again, its
-    /// layout and measurements kept, and made again as it comes near.
-    fn reclaim(&mut self, key: Key) {
+    /// layout and measurements kept, and made again as it comes near. In a
+    /// call, for the walk that looks at every child near the viewport.
+    #[inline(never)]
+    pub(super) fn reclaim(&mut self, key: Key) {
         self.parent_loses_view(key);
         let id = self.nodes[key as usize].id;
         self.mount.push(MountItem::Remove { id });
         // Children first, each from the view it is in.
         let mut order = std::mem::take(&mut self.cull_reclaim_order);
-        let mut stack = std::mem::take(&mut self.cull_reclaim_stack);
         order.clear();
-        stack.clear();
-        stack.push(key);
-        while let Some(k) = stack.pop() {
+        order.push(key);
+        let (mut at, mut stops) = (0, false);
+        while let Some(&k) = order.get(at) {
+            at += 1;
             let node = &self.nodes[k as usize];
-            if !node.created {
+            // Asked of a span too, which has no view: a link in its text.
+            stops |= node.is_stop_but_input();
+            if node.children.is_empty() {
                 continue;
             }
-            order.push(k);
-            stack.extend(node.children.iter().copied());
+            if node.created {
+                order.extend_from_slice(&node.children);
+            } else if node.layout.is_none() {
+                stops |= self.span_holds_stop(k);
+            }
         }
         // The overlays in it go out of the view, shown or not.
         self.queue_overlays_in(key, true);
         for &k in order.iter().rev() {
+            let node = &mut self.nodes[k as usize];
+            if !node.created {
+                continue;
+            }
             if !self.columns.is_empty() {
                 self.columns.remove(&k);
             }
-            let node = &mut self.nodes[k as usize];
             node.created = false;
             node.culled = true;
             node.emitted = None;
@@ -1603,8 +1675,10 @@ impl<M: TextEngine> Core<M> {
                 cx.laid_out = None;
             }
         }
+        if stops {
+            self.gave_up_stops();
+        }
         self.cull_reclaim_order = order;
-        self.cull_reclaim_stack = stack;
         if !self.cull_walking {
             self.invalidate_parent_column(key);
         }

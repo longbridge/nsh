@@ -30,6 +30,7 @@ pub(crate) use dom::css_declarations;
 pub use dom::{ClearMark, DomElement, DomNode, GetAttrs, ParseRule, RuleInput, Whitespace};
 pub use fragment::Fragment;
 pub use mark::{Mark, marks_kept_on_split};
+pub(crate) use node::replace as replace_resolved;
 pub use node::{ChildInfo, Node, NodeVisitor, ReplaceError};
 pub use resolved::{NodeRange, PosError, ResolvedPos};
 pub use schema::{

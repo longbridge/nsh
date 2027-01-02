@@ -1194,7 +1194,7 @@ pub(crate) fn request(hwnd: HWND, request: &WindowRequest) -> bool {
                 } else if !IsWindowVisible(hwnd).as_bool() {
                     crate::window::show(hwnd);
                 }
-                if crate::window::shell(hwnd).is_none_or(|s| s.attrs().focusable) {
+                if crate::window::takes_keyboard(hwnd) {
                     crate::window::set_foreground(hwnd);
                 }
             }

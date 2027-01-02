@@ -3197,7 +3197,7 @@ fn default_wrappers_around_nested_boxes_do_not_multiply_layouts() {
     }
 }
 
-/// Normalizing `known_dimensions_are_definite.height` in `View::keyed` must
+/// Normalizing `known_dimensions_are_definite.height` in `View::keyed_measure` must
 /// still distinguish definite vs indefinite heights whenever a subtree can
 /// observe them (such as percentage-height children or wrapping columns).
 #[test]

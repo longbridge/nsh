@@ -21,6 +21,10 @@ function isExternal(url) {
 
 export function remarkDocLinks({ base = '/', repo = 'https://github.com/longbridge/nsh' } = {}) {
   const prefix = base.replace(/\/+$/, '');
+  const withBase = (url) => {
+    const path = url.split(/[?#]/, 1)[0];
+    return path === prefix || path.startsWith(`${prefix}/`) ? url : `${prefix}${url}`;
+  };
 
   return (tree, file) => {
     const from = file?.path ?? file?.history?.[0];
@@ -33,7 +37,7 @@ export function remarkDocLinks({ base = '/', repo = 'https://github.com/longbrid
       // Site routes that are no Markdown file (`/playground`, `/llms.txt`):
       // below the base, like the rest.
       if (url.startsWith('/')) {
-        if (prefix && !url.startsWith(`${prefix}/`)) node.url = `${prefix}${url}`;
+        node.url = withBase(url);
         return;
       }
 
@@ -59,7 +63,9 @@ export function remarkDocLinks({ base = '/', repo = 'https://github.com/longbrid
     // Raw HTML (the light / dark diagram pairs) names site files from the
     // root, `src="/diagrams/x.svg"`; put them below the base.
     const rewriteHtml = (node) => {
-      if (prefix) node.value = node.value.replace(/\b(src|href)="\/(?!\/)/g, `$1="${prefix}/`);
+      if (!prefix) return;
+      node.value = node.value.replace(/\b(src|href)=(["'])(\/(?!\/).*?)\2/g,
+        (_, attr, quote, url) => `${attr}=${quote}${withBase(url)}${quote}`);
     };
 
     const walk = (node) => {
