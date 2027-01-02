@@ -340,7 +340,8 @@ struct Program {
 
 #[derive(Debug, Clone)]
 struct ProgramSlot {
-    program: Option<Program>,
+    /// Boxed: each step takes it out and puts it back.
+    program: Option<Box<Program>>,
     prev: u32,
     next: u32,
 }
@@ -415,7 +416,7 @@ impl ProgramTable {
         for &node in &program.nodes {
             self.by_node.entry(node).or_default().push(idx);
         }
-        self.slots[idx as usize].program = Some(program);
+        self.slots[idx as usize].program = Some(Box::new(program));
         self.len += 1;
         idx
     }
@@ -433,11 +434,11 @@ impl ProgramTable {
             .map(|p| p.seq)
     }
 
-    fn take_program(&mut self, idx: u32) -> Option<Program> {
+    fn take_program(&mut self, idx: u32) -> Option<Box<Program>> {
         self.slots.get_mut(idx as usize)?.program.take()
     }
 
-    fn put_program(&mut self, idx: u32, program: Program) {
+    fn put_program(&mut self, idx: u32, program: Box<Program>) {
         self.slots[idx as usize].program = Some(program);
     }
 
@@ -742,19 +743,13 @@ impl Step {
                                 }
                             }
                             **current = Step::new(template);
-                            let period = end - at;
-                            at = end;
-                            // Whole runs went by without a frame (a hidden
-                            // window draws none): on to the run `now` falls
-                            // in, or the last one, which ends the loop.
-                            if period > 0.0 && now - end >= period && lasts_the_same(template) {
-                                let mut missed = ((now - end) / period).floor();
-                                if let Some(n) = iterations {
-                                    missed = missed.min(f64::from(*n - *runs - 1));
-                                    *runs += missed as u32;
-                                }
-                                at += missed * period;
-                            }
+                            let missed = now - end >= end - at && end > at;
+                            let skipped = if missed {
+                                missed_runs(template, now - end, end - at, runs, *iterations)
+                            } else {
+                                0.0
+                            };
+                            at = end + skipped;
                             *start = Some(at);
                         }
                     }
@@ -1272,6 +1267,30 @@ fn composite_targets_node(spec: &Composite, target: NodeId) -> bool {
     }
 }
 
+/// How long the whole runs of a loop of `template` take that went by without
+/// a frame (a hidden window draws none), counted in `runs`: the loop goes on
+/// in the run due `late` after the last one's end, or in its last, which ends
+/// it. Out of line: frames within a run do not pay for it.
+#[cold]
+#[inline(never)]
+fn missed_runs(
+    template: &Composite,
+    late: f64,
+    period: f64,
+    runs: &mut u32,
+    iterations: Option<u32>,
+) -> f64 {
+    if !lasts_the_same(template) {
+        return 0.0;
+    }
+    let mut missed = (late / period).floor();
+    if let Some(n) = iterations {
+        missed = missed.min(f64::from(n - *runs - 1));
+        *runs += missed as u32;
+    }
+    missed * period
+}
+
 /// Whether every run of `spec` takes the same time. One with a spring or a
 /// decay does not: those end at the frame that finds them at rest.
 fn lasts_the_same(spec: &Composite) -> bool {
@@ -1388,10 +1407,10 @@ impl Graph {
                             stop_together: *stop_together,
                             at: *at,
                         },
-                        ..*p
+                        ..**p
                     }
                 }
-                _ => p.clone(),
+                _ => (**p).clone(),
             });
         }
         // What was read stays read: a clamp read again rounds again.
