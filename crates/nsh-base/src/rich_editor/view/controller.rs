@@ -5849,6 +5849,7 @@ impl Rv {
     fn schedule_scroll(&self, fresh_request: bool) {
         let mut wait = self.scroll_wait.get();
         let target = if fresh_request {
+            self.session.forget_first_rendered();
             wait.views = self.session.views_rendered();
             wait.epoch = wait.epoch.wrapping_add(1).max(1);
             wait.epoch
@@ -5871,10 +5872,10 @@ impl Rv {
                 if wait.epoch != target {
                     return;
                 }
-                // An app's node view is rendered after the commit that places
-                // it, and moves what is below it as it is laid out.
+                // An app's view is rendered after the commit that places it,
+                // and moves what is around and below it as it is laid out.
                 let views = rv.session.views_rendered();
-                if wait.views != views {
+                if wait.views != views && rv.session.first_rendered() < rv.scroll_target_end() {
                     wait.views = views;
                     rv.scroll_wait.set(wait);
                     rv.schedule_scroll(false);
@@ -5883,6 +5884,19 @@ impl Rv {
                 }
             });
         });
+    }
+
+    /// Where what cannot move the pending scroll's target starts: the blocks
+    /// after the one that has the cursor.
+    fn scroll_target_end(&self) -> usize {
+        match self.scroll_wait.get().target {
+            Some(ScrollTarget::Selection) => {
+                let state = self.st.borrow();
+                state.selection().resolved_head().after(1)
+            }
+            // How far it scrolls can depend on all that follows.
+            _ => usize::MAX,
+        }
     }
 
     /// Marks an editable node-view slot origin measurement as in flight until

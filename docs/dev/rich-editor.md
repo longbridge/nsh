@@ -280,7 +280,8 @@ place once the text is laid out; after a second without a layout the request is 
 Selection reveal uses the preceding block's end, where a node selection's head can fall.
 An app's node view is rendered in the commit after the one that places its node. The session counts the views the app
 was given to render (`EditorSession::views_rendered`). A request that finds more of them than when it was made (an image
-and a paragraph inserted, then `scrollIntoView`) waits for the layout of that commit.
+and a paragraph inserted, then `scrollIntoView`) waits for the layout of that commit. A reveal of the cursor does not
+wait for views in the blocks below the cursor's, which cannot move it (`first_rendered`).
 
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only
