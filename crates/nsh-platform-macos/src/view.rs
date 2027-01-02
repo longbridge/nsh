@@ -4832,15 +4832,21 @@ impl NshView {
             self.adjust_waiting(1, true);
             tiles::watch(self);
         }
-        let mut extra = self.ivars().extra_layers.borrow_mut();
-        let extra = extra.get_or_insert_with(Box::default);
-        extra.tiles.get_or_insert_with(Tiles::default).show(
-            layer,
-            ProtocolObject::from_ref(&**drawer),
-            density,
-            sight,
-            changed,
-        );
+        let made = (self.ivars().extra_layers.borrow_mut())
+            .get_or_insert_with(Box::default)
+            .tiles
+            .get_or_insert_with(Tiles::default)
+            .show(
+                layer,
+                ProtocolObject::from_ref(&**drawer),
+                density,
+                sight,
+                changed,
+            );
+        if made {
+            // A picture taken before lacks what the tile shows.
+            crate::shader::ui_changed(self);
+        }
         true
     }
 

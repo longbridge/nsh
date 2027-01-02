@@ -3146,17 +3146,17 @@ mod tests {
         };
         let long = |h| MountItem::Frame {
             id: 12,
-            frame: at(0.0, 0.0, 200.0, h),
+            frame: at(0.0, 0.0, 4_000.0, h),
         };
         let mut items = Vec::new();
         let list = at(0.0, 0.0, 300.0, 100.0);
         items.extend(mount(10, ViewKind::Scroll, nsh_core::ROOT_ID, list));
-        let page = at(0.0, 0.0, 300.0, 20_000.0);
+        let page = at(0.0, 0.0, 4_000.0, 20_000.0);
         items.extend(mount(11, ViewKind::View, 10, page));
-        items.extend(mount(12, ViewKind::Text, 11, at(0.0, 0.0, 200.0, 20_000.0)));
+        items.extend(mount(12, ViewKind::Text, 11, page));
         items.push(MountItem::ScrollContent {
             id: 10,
-            size: nsh_core::Size::new(Points(300.0), Points(20_000.0)),
+            size: nsh_core::Size::new(Points(4_000.0), Points(20_000.0)),
         });
         items.push(written(12, "Line\n".repeat(1000).trim_end()));
         settle(&surface, items);
@@ -3176,10 +3176,11 @@ mod tests {
         // It changes: only what shows is drawn again.
         settle(&surface, vec![scroll(-560.0), written(12, "Another text")]);
         assert_eq!(tiles(&surface, 12), [17_920.0]);
-        // Too short for tiles, and long again.
-        settle(&surface, vec![long(4_096.0), scroll(-18_000.0)]);
+        // Too short for tiles, and just long enough: 4,000 × 16,384 points
+        // at 2x are 1,000 MiB.
+        settle(&surface, vec![long(16_383.0), scroll(-18_000.0)]);
         assert!(tiles(&surface, 12).is_empty());
-        settle(&surface, vec![long(4_097.0)]);
+        settle(&surface, vec![long(16_384.0)]);
         assert_eq!(tiles(&surface, 12), [0.0]);
     }
 

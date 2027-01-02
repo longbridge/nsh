@@ -3,14 +3,15 @@
 //! Core Animation makes no backing store of 1 GiB or more: it never asks
 //! the delegate of such a layer to draw, logs nothing, and the layer stays
 //! empty. On a 2x screen a text 900 points wide gets there at 74,500
-//! points, some 4,000 lines of a command's output. Well below that, a
-//! picture of the whole text takes hundreds of megabytes to show a screen
-//! of it.
+//! points, some 4,000 lines of a command's output.
 //!
-//! So the content layer of a text longer than [`LONG_PX`] only says where
-//! the text is, and holds a layer for each part of it that shows. A part
-//! that comes into sight ([`revisit`]) is drawn in the frame that shows it,
-//! and goes once it is more than a tile's height out of sight.
+//! So the content layer of such a text ([`long`]) only says where the text
+//! is, and holds a layer for each part of it that shows. A part that comes
+//! into sight ([`revisit`]) is drawn in the frame that shows it, and goes
+//! once it is more than a tile's height out of sight.
+//!
+//! Any other text stays in one layer, which a scroll only moves: a tile
+//! that comes into sight has its glyphs to draw.
 
 use std::cell::RefCell;
 
@@ -28,9 +29,10 @@ use crate::{
     view::{NshView, ViewObj},
 };
 
-/// The longest side, in device pixels, a text draws in one layer. Above
-/// `raster`'s and a zoomed layer's 4,096, which then always are one layer.
-const LONG_PX: CGFloat = 8192.0;
+/// The bytes of a layer's picture from which on a text is drawn in tiles: a
+/// little under the 1 GiB Core Animation refuses, counted as it does, 4 a
+/// pixel whatever format the picture gets.
+const LONG_BYTES: CGFloat = (1000 << 20) as CGFloat;
 
 /// A tile's size in device pixels: as wide as most texts, so that a line is
 /// drawn once, and a fraction of a window high.
@@ -51,7 +53,7 @@ pub(crate) const ALL: CGRect = CGRect {
 /// Whether a text whose content layer has `size` at `scale` pixels per
 /// point is drawn in tiles.
 pub(crate) fn long(size: CGSize, scale: CGFloat) -> bool {
-    size.width.max(size.height) * scale > LONG_PX
+    size.width * scale * size.height * scale * 4.0 >= LONG_BYTES
 }
 
 /// The tiles of a long text, sublayers of its content layer.
@@ -66,7 +68,7 @@ pub(crate) struct Tiles {
 impl Tiles {
     /// Shows what `sight` admits of the text in its content layer
     /// `content`, which `drawer` draws, and draws `changed` again (y down,
-    /// in the text's space).
+    /// in the text's space). Whether it made a tile.
     pub(crate) fn show(
         &mut self,
         content: &CALayer,
@@ -74,7 +76,7 @@ impl Tiles {
         density: CGFloat,
         sight: Sight,
         changed: Option<CGRect>,
-    ) {
+    ) -> bool {
         if self.density != density {
             self.clear();
             self.density = density;
@@ -115,7 +117,7 @@ impl Tiles {
             stays
         });
         let Some(seen) = seen else {
-            return;
+            return false;
         };
         let range = |from: CGFloat, length: CGFloat, tile: CGFloat| {
             (from / tile) as u32..((from + length) / tile).ceil() as u32
@@ -124,6 +126,7 @@ impl Tiles {
             seen.origin.x - whole.origin.x,
             seen.origin.y - whole.origin.y,
         );
+        let mut made = false;
         for y in range(top, seen.size.height, height) {
             for x in range(left, seen.size.width, width) {
                 let Some(area) = area(&(x, y)) else {
@@ -134,6 +137,7 @@ impl Tiles {
                     layer.setDelegate(Some(drawer));
                     layer.setContentsScale(density);
                     content.addSublayer(&layer);
+                    made = true;
                     layer
                 });
                 if layer.frame() != area {
@@ -144,6 +148,7 @@ impl Tiles {
                 }
             }
         }
+        made
     }
 
     /// Lets go of every tile.
@@ -161,7 +166,16 @@ thread_local! {
 
 /// Has [`revisit`] look at `view`, whose text is drawn in tiles from now on.
 pub(crate) fn watch(view: &NshView) {
-    LONG.with_borrow_mut(|long| long.push(view.weak()));
+    LONG.with_borrow_mut(|long| {
+        // One that got short and long again since the last look is there.
+        let listed = long.iter().filter_map(Weak::load);
+        if !listed
+            .filter_map(|v| NshView::from_ns(&v))
+            .any(|v| v == *view)
+        {
+            long.push(view.weak());
+        }
+    });
 }
 
 /// Draws the parts of long texts that show since something moved

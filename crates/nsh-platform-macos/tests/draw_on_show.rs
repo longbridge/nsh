@@ -708,16 +708,16 @@ mod macos {
             momentum_stop_window(mtm);
         }
         if runs("long") {
-            long_text_window(mtm);
+            long_text_window(mtm, Root::of::<LongText>(), false);
+            long_text_window(mtm, Root::of::<LongTextInEffect>(), true);
+            println!("draw_on_show: long: ok");
         }
     }
 
-    /// Where the test scrolls [`LongText`] to.
+    /// Where the test scrolls [`long_scroll`] to.
     static SCROLL_TO: AtomicI32 = AtomicI32::new(0);
 
-    /// The output of a command, 36,000 points of it in a box 8,000 wide.
-    #[component]
-    fn LongText() -> impl IntoElement {
+    fn long_scroll(content: impl IntoElement) -> impl IntoElement {
         let area = element_ref();
         set_interval(Duration::from_millis(20), move || {
             let y = SCROLL_TO.swap(0, Ordering::SeqCst);
@@ -725,44 +725,67 @@ mod macos {
                 area.scroll_to(point(px(0.0), px(y as f32)), false);
             }
         });
-        let lines: String = (1..=2_000).map(|n| format!("line {n}\n")).collect();
         scroll()
             .element_ref(&area)
             .test_id("scroll")
             .scrollbar(nsh_core::ScrollbarSetting::Hidden)
             .size_full()
-            .child(
-                text(lines)
-                    .text_size(px(12.0))
-                    .line_height(px(18.0))
-                    .w(px(8_000.0)),
-            )
+            .child(content)
+    }
+
+    /// The output of a command, 36,000 points of it in a box 8,000 wide.
+    fn long_content() -> impl IntoElement {
+        let lines: String = (1..=2_000).map(|n| format!("line {n}\n")).collect();
+        text(lines)
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .w(px(8_000.0))
+    }
+
+    #[component]
+    fn LongText() -> impl IntoElement {
+        long_scroll(long_content())
+    }
+
+    #[component]
+    fn LongTextInEffect() -> impl IntoElement {
+        let as_it_is = "fn shade(uv: vec2f) -> vec4f { return sample_content(uv); }";
+        let as_it_is = nsh_core::shader::Shader::compile(as_it_is).expect("a shader");
+        long_scroll(shader_effect().source(as_it_is).child(long_content()))
     }
 
     /// A text that would take Core Animation more than the largest backing
-    /// store it makes (1 GiB) shows, wherever it is scrolled to.
-    fn long_text_window(mtm: MainThreadMarker) {
+    /// store it makes (1 GiB) shows, wherever it is scrolled to, also in an
+    /// `effect`, which shows a picture of it.
+    fn long_text_window(mtm: MainThreadMarker, content: Root, effect: bool) {
         let window = window(mtm);
         let app = app_view(mtm);
         let root = app.view();
         window.setContentView(Some(&root));
         crate::test_window::show_invisible(&window);
-        app.load(Root::of::<LongText>().into());
+        app.load(content.into());
         until("the first mount", || find(&root, "scroll").is_some());
         let scroll = find(&root, "scroll").expect("the scroll view");
         until("the text's drawing", || drawn(&scroll));
+        if effect {
+            // The text shows as it is until the GPU has drawn its picture.
+            spin(0.7);
+        }
         for y in [18_000, 35_700] {
             SCROLL_TO.store(y, Ordering::SeqCst);
             until("the scroll", || {
                 (scroll_offset_y(&scroll) - f64::from(y)).abs() < 1.0
             });
-            // In the commit that scrolls, with no frame after it.
-            CATransaction::flush();
-            assert!(drawn(&scroll), "nothing shows at {y}");
+            if effect {
+                until("the text's new picture", || drawn(&scroll));
+            } else {
+                // In the commit that scrolls, with no frame after it.
+                CATransaction::flush();
+                assert!(drawn(&scroll), "nothing shows at {y}");
+            }
         }
         app.stop();
         window.close();
-        println!("draw_on_show: long: ok");
     }
 
     /// A scroll list with offscreen deferred rows and a hosted input below it.
