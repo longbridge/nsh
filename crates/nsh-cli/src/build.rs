@@ -558,11 +558,16 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
     for (name, bytes) in files {
         crate::output_dir::write(out, &out.join(name), bytes)?;
     }
-    // The app's id, which names where it keeps its data, and the links it
-    // claims (`Bundle::read`).
+    // The app's id, which names where it keeps its data, and the links and
+    // files it opens (`Bundle::read`): the app's own for another module of
+    // it (`src/other.tsx`) too, as its bundle has them (`app_dir_of`). The
+    // window and lifecycle come from `read_config`, as in the bundler.
     let app = out.join("app.json");
-    let id = crate::package::app_id(entry)?;
-    let config = crate::package::read_config(&dunce::canonicalize(entry)?)?;
+    let entry_path = dunce::canonicalize(entry)?;
+    let own = crate::package::read_config(&entry_path)?;
+    let manifest = nsh_bundler::app_dir::app_dir_of(&entry_path).join("nsh.json");
+    let config = crate::package::read_config(&manifest)?;
+    let (_, id) = crate::package::name_and_id(&manifest, &config);
     let links = config.app_links();
     crate::output_dir::write(
         out,
@@ -572,13 +577,13 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
                 let mut info = serde_json::json!({ "id": id });
                 config.add_file_types_to_app_json(&mut info);
                 config.add_data_dir_to_app_json(&mut info);
-                if let Some(application) = &config.application {
+                if let Some(application) = &own.application {
                     info["application"] = application.clone();
                 }
                 info
             },
             &links,
-            config.window.as_ref(),
+            own.window.as_ref(),
         ),
     )?;
     let declared = out.join("capabilities.json");
@@ -760,6 +765,47 @@ mod tests {
             built.code
         );
         assert!(!built.code.contains(id), "{}", built.code);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `nsh build` of another module of an app than the one the `nsh.json`
+    /// above names writes the app's id and links, as its bundle has them,
+    /// and not the app's window (#9874).
+    #[test]
+    fn another_entry_is_built_with_the_apps_id_and_links() {
+        let dir = std::env::temp_dir().join(format!("nsh-cli-other-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "id": "org.sample.reader", "entry": "src/app.tsx", "schemes": ["reader"], "dataDir": "${homeDir}/.reader", "window": { "title": "Reader" } }"#,
+        )
+        .unwrap();
+        let build = |name: &str| -> (serde_json::Value, String) {
+            let entry = dir.join("src").join(name);
+            std::fs::write(
+                &entry,
+                "import { appInfo } from 'nsh'; console.log(appInfo().id);",
+            )
+            .unwrap();
+            let out = dir.join(name);
+            super::build(&entry, &out, true, false).unwrap();
+            let read = |file| std::fs::read_to_string(out.join(file)).unwrap();
+            (
+                serde_json::from_str(&read("app.json")).unwrap(),
+                read("bundle.js"),
+            )
+        };
+        let (app, app_code) = build("app.tsx");
+        assert_eq!(app["window"]["title"], "Reader", "{app}");
+        let (other, other_code) = build("other.tsx");
+        assert_eq!(app_code, other_code);
+        assert!(other_code.contains("org.sample.reader"), "{other_code}");
+        for key in ["id", "schemes", "dataDir"] {
+            assert!(!app[key].is_null(), "{key}: {app}");
+            assert_eq!(app[key], other[key], "{key}");
+        }
+        assert!(other["window"].is_null(), "{other}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

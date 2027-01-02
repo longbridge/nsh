@@ -269,6 +269,7 @@ It writes:
 | `bundle.js.map` | Its source map (stack traces are mapped back to your sources) |
 | `bundle.nshc` | The bundle as compiled bytecode: what apps load |
 | `<Chunk>.js`, `<Chunk>.js.map`, `<Chunk>.nshc` | With `--split`: each chunk, its source map and its bytecode (`Screen.js` for `import("./Screen")`) |
+| `app.json` | What the host reads of `nsh.json`: the app's `id`, which names where its data is kept, the links and files it opens, and its window |
 | `capabilities.json` | The `capabilities` of `nsh.json`, if declared (removed otherwise) |
 | `assets/` | Every imported image and font, at its path relative to the app root |
 
