@@ -1589,10 +1589,10 @@ fn nested_wrappers_pass_the_outer_position() {
     );
 }
 
-/// The accessibility state's new members and `accessibilityLevel`, from
-/// their JS shapes.
+/// The accessibility state's new members, `accessibilityLevel` and
+/// `accessibilityOrientation`, from their JS shapes.
 #[test]
-fn pressed_current_and_level_decode_from_js() {
+fn pressed_current_level_and_orientation_decode_from_js() {
     use crate::{
         AccessibilityCurrent, AccessibilityProp, Checked,
         js::host::{HostCx, HostProps},
@@ -1638,6 +1638,15 @@ fn pressed_current_and_level_decode_from_js() {
             decode("accessibilityLevel", v.clone()),
             AccessibilityProp::Level(level),
             "{v}"
+        );
+    }
+    for (v, axis) in [
+        ("horizontal", crate::geometry::Axis::Horizontal),
+        ("vertical", crate::geometry::Axis::Vertical),
+    ] {
+        assert_eq!(
+            decode("accessibilityOrientation", serde_json::json!(v)),
+            AccessibilityProp::Orientation(Some(axis)),
         );
     }
     let role = |name: &str| match decode("role", serde_json::json!(name)) {

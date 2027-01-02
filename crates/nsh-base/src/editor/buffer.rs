@@ -98,6 +98,8 @@ pub(crate) struct Buffer {
     /// Whether the next edit may merge into the last undo step.
     open: bool,
     last_span: Option<LineSpan>,
+    /// Whether the last change list added or took a line break.
+    last_breaks: bool,
     /// The chars ropey counts as line breaks besides `\n` in the text (only
     /// counted when ropey counts them).
     other_breaks: usize,
@@ -137,6 +139,7 @@ impl Buffer {
             redo: Vec::new(),
             open: false,
             last_span: None,
+            last_breaks: false,
             other_breaks: self.other_breaks,
             line_starts: self.line_starts.clone(),
             always_index: self.always_index,
@@ -151,6 +154,7 @@ impl Buffer {
             redo: Vec::new(),
             open: false,
             last_span: None,
+            last_breaks: false,
             other_breaks: 0,
             line_starts: None,
             always_index: false,
@@ -551,9 +555,16 @@ impl Buffer {
         self.last_span
     }
 
+    /// Whether that change list added or took a line break: if not, every
+    /// line is where it was.
+    pub(crate) fn last_breaks(&self) -> bool {
+        self.last_breaks
+    }
+
     /// The text replaced by `text`, its line breaks normalized.
     fn load(&mut self, text: &str) {
         let text = normalize(text);
+        self.last_breaks = true;
         self.rope = Rope::from_str(&text);
         self.other_breaks = if ropey_counts_other_breaks() {
             count_other_breaks(&text)
@@ -586,6 +597,8 @@ impl Buffer {
         let first = self.line_of(start);
         let old_count = 1 + newlines(old);
         let new_count = 1 + newlines(new);
+        let breaks = old_count > 1 || new_count > 1;
+        self.last_breaks = breaks || (span.is_some() && self.last_breaks);
         *span = Some(match *span {
             None => LineSpan {
                 first,

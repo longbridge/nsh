@@ -4634,6 +4634,27 @@ pub(crate) fn file_drop_target_in(root: &NshView, x: f32, y: f32) -> Option<NshV
     }
 }
 
+/// The closest listener to dropped text ([`EventKind::TextDrop`]) under `x`,
+/// `y` in `root`, within its modal root. A text input or a web page before
+/// it keeps the drag.
+pub(crate) fn text_drop_target_in(root: &NshView, x: f32, y: f32) -> Option<NshView> {
+    let mut view = pick(root, x, y)?.view;
+    loop {
+        if view.state().events.contains(EventKind::TextDrop) {
+            return Some(view);
+        }
+        if matches!(
+            view.kind(),
+            ViewKind::Modal | ViewKind::Input | ViewKind::WebView
+        ) || view.id() == root.id()
+            || view.id() == ROOT_ID
+        {
+            return None;
+        }
+        view = view.parent_view()?;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

@@ -133,9 +133,11 @@ fn touches_and_pan_responder() {
         matches!(
             commands.as_slice(),
             [
+                // (A move took the touches: the presses in the view end.)
+                (ended, Command::EndPresses),
                 (i, Command::SetJsResponder { block: true }),
                 (1, Command::ClearJsResponder)
-            ] if *i == inner
+            ] if *ended == inner && *i == inner
         ),
         "{commands:?}"
     );

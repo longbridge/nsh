@@ -37,7 +37,7 @@ pub struct Resource<T: 'static, E: 'static> {
     /// Written by [`Resource::refetch`], read by the load's effect.
     trigger: Signal<u64>,
     refetching: Stored<bool>,
-    runs: Stored<Runs>,
+    runs: Stored<(Runs, FirstLoad)>,
 }
 
 impl<T, E> Clone for Resource<T, E> {
@@ -98,11 +98,14 @@ impl<T: 'static, E: 'static> Resource<T, E> {
     /// Sets the value here, with no load (an optimistic update), clearing
     /// the last error: a load running still replaces it when it ends.
     pub fn mutate(&self, value: T) {
-        let state = self.runs.with(Runs::mutate);
+        let (state, first) = self
+            .runs
+            .with(|(runs, first)| (runs.mutate(), first.clone()));
         batch(|| {
             self.value.set(Some(value));
             self.error.set(None);
             self.state.set(state);
+            first.ends();
         });
     }
 }
@@ -186,6 +189,37 @@ pub(crate) struct LoadingScope {
     pub(crate) pending: Signal<u32>,
 }
 
+/// A resource's first load in the nearest loading boundary, where it counts
+/// until it ends (or the resource goes). A resource made with a value, or
+/// outside a boundary, has no `scope`.
+///
+/// The owner's cleanup, the load's task and [`Resource::mutate`] share it.
+/// The boundary's count is still there for all of them: it was made before
+/// the boundary's content, and what an owner made goes last made first.
+#[derive(Clone)]
+struct FirstLoad {
+    scope: Option<LoadingScope>,
+    counted: Rc<Cell<bool>>,
+}
+
+impl FirstLoad {
+    fn starts(&self) {
+        if let Some(scope) = self.scope
+            && !self.counted.replace(true)
+        {
+            scope.pending.update(|n| *n += 1);
+        }
+    }
+
+    fn ends(&self) {
+        if let Some(scope) = self.scope
+            && self.counted.replace(false)
+        {
+            scope.pending.update(|n| *n = n.saturating_sub(1));
+        }
+    }
+}
+
 fn make<S, T, E, F, Fut>(
     initial: Option<T>,
     source: impl Fn() -> Option<S> + 'static,
@@ -198,43 +232,33 @@ where
     F: Fn(S, ResourceInfo) -> Fut + 'static,
     Fut: Future<Output = Result<T, E>> + 'static,
 {
-    let runs = stored(if initial.is_some() {
+    let runs = if initial.is_some() {
         Runs::with_value()
     } else {
         Runs::default()
-    });
+    };
+    let state = runs.state();
+    let first = FirstLoad {
+        scope: initial
+            .is_none()
+            .then(use_context::<LoadingScope>)
+            .flatten(),
+        counted: Rc::default(),
+    };
     let resource = Resource {
         value: signal_with(initial, SignalEquals::Never),
         error: signal_with(None, SignalEquals::Never),
-        state: signal(runs.with(|r| r.state())),
+        state: signal(state),
         trigger: signal(0),
         refetching: stored(false),
-        runs,
+        runs: stored((runs, first.clone())),
     };
     let task = stored(None::<Spawned<()>>);
     let fetcher = Rc::new(fetcher);
-    // A first load counts in the nearest loading boundary until it ends
-    // (or the resource goes); a resource made with a value has none.
-    let scope = resource
-        .value
-        .with_untracked(Option::is_none)
-        .then(use_context::<LoadingScope>)
-        .flatten();
-    // Shared by the owner's cleanup and the load's task. The boundary's
-    // count is still there for both: it was made before the boundary's
-    // content, and what an owner made goes last made first.
-    let counted = Rc::new(Cell::new(false));
-    let uncount = {
-        let counted = counted.clone();
-        move || {
-            if counted.replace(false)
-                && let Some(scope) = scope
-            {
-                scope.pending.update(|n| *n = n.saturating_sub(1));
-            }
-        }
-    };
-    cleanup(uncount.clone());
+    cleanup({
+        let first = first.clone();
+        move || first.ends()
+    });
     // Before the bindings: what a load starts with is there when they run.
     render_effect(move || {
         resource.trigger.with(|_| ());
@@ -249,37 +273,36 @@ where
                     if resource.error.with(Option::is_some) {
                         resource.error.set(None);
                     }
-                    resource.state.set(resource.runs.with(Runs::skip));
+                    resource
+                        .state
+                        .set(resource.runs.with(|(runs, _)| runs.skip()));
+                    first.ends();
                 });
                 return;
             };
-            let (run, state) = resource.runs.with(Runs::start);
+            let (run, state) = resource.runs.with(|(runs, _)| runs.start());
             resource.state.set(state);
-            if let Some(scope) = scope
-                && state.loading()
-                && resource.value.with(Option::is_none)
-                && !counted.replace(true)
-            {
-                scope.pending.update(|n| *n += 1);
+            if state.loading() && resource.value.with(Option::is_none) {
+                first.starts();
             }
             let load = fetcher(source, ResourceInfo { refetching });
-            let uncount = uncount.clone();
+            let first = first.clone();
             task.replace(Some(spawn(async move {
                 let loaded = load.await;
                 batch(|| match loaded {
                     Ok(value) => {
-                        if let Some(state) = resource.runs.with(|r| r.resolve(run)) {
+                        if let Some(state) = resource.runs.with(|(r, _)| r.resolve(run)) {
                             resource.value.set(Some(value));
                             resource.error.set(None);
                             resource.state.set(state);
-                            uncount();
+                            first.ends();
                         }
                     }
                     Err(error) => {
-                        if let Some(state) = resource.runs.with(|r| r.reject(run)) {
+                        if let Some(state) = resource.runs.with(|(r, _)| r.reject(run)) {
                             resource.error.set(Some(error));
                             resource.state.set(state);
-                            uncount();
+                            first.ends();
                         }
                     }
                 });

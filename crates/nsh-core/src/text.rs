@@ -1651,9 +1651,11 @@ impl AttributedText {
     /// layout metrics match when `merge_paint_spans` is `true`
     /// ([`TextEngine::shapes_across_paint_spans`]).
     pub(crate) fn layout_eq_for(&self, other: &Self, merge_paint_spans: bool) -> bool {
-        let spans_eq = if merge_paint_spans {
-            spans_layout_eq(&self.spans, &other.spans)
-        } else {
+        // Compared last: a typed text differs in its string already.
+        let spans_eq = || {
+            if merge_paint_spans {
+                return spans_layout_eq(&self.spans, &other.spans);
+            }
             self.spans.len() == other.spans.len()
                 && self.spans.iter().zip(&other.spans).all(|(a, b)| {
                     a.start == b.start && a.end == b.end && a.style.layout_eq(&b.style)
@@ -1669,7 +1671,7 @@ impl AttributedText {
             && self.no_wrap == other.no_wrap
             && self.text == other.text
             && self.attachments == other.attachments
-            && spans_eq
+            && spans_eq()
     }
 
     /// A 64-bit hash of everything [`AttributedText::layout_eq`] compares.
@@ -5013,6 +5015,13 @@ impl TextGeometry {
             }
         }
         t
+    }
+
+    /// The characters laid out, which [`Self::lines`] finds the lines of;
+    /// `None` with placeholders of padding among them, which those leave out.
+    #[doc(hidden)]
+    pub fn text(&self) -> Option<&str> {
+        self.spacers.is_empty().then_some(self.text.text.as_str())
     }
 
     /// Its lines, in order, with their characters.

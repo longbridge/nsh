@@ -1148,7 +1148,7 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
     let Some(target) = nearest_view(focus) else {
         return;
     };
-    reveal_in(surface, &target, |view| target.compute_bounds(view));
+    reveal_in(surface, &target, |view| target.bounds_in(view));
 }
 
 /// Scrolls the scroll views around `target` (animated) so that `rect`, in
@@ -1522,6 +1522,114 @@ mod tests {
                 assert!(scrolled, "multiline={multiline}: at {:?}", offset());
                 window.destroy();
             }
+        });
+    }
+
+    /// A list jumped to a row with an `autoFocus` field reveals it from the
+    /// batch's frames, not GTK's place from before the jump (#9882).
+    #[test]
+    fn an_auto_focus_field_reveals_from_the_batchs_frames() {
+        use nsh_core::{Command, InputConfig, MountItem, ROOT_ID, geometry::size};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let batch = |items: &[MountItem]| {
+                apply(&surface, items);
+                surface.mounter.borrow_mut().end_batch(&surface);
+            };
+            batch(&[
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: frame(0.0, 0.0, 200.0, 200.0),
+                },
+                MountItem::ScrollContent {
+                    id: 2,
+                    size: size(Points(200.0), Points(2000.0)),
+                },
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo {
+                        x: Points(0.0),
+                        y: Points(300.0),
+                        animated: false,
+                    },
+                },
+            ]);
+            let window = show(&surface);
+            let page = view(&surface, 2);
+            let offset = || page.state().scroll.as_ref().unwrap().y;
+            assert!(wait_until(|| offset() == Points(300.0)));
+
+            // The jump settles, then the row the list renders there arrives
+            // with an `autoFocus` field. GTK has not placed that row yet.
+            batch(&[MountItem::Command {
+                id: 2,
+                command: Command::ScrollTo {
+                    x: Points(0.0),
+                    y: Points(500.0),
+                    animated: false,
+                },
+            }]);
+            assert!(wait_until(|| offset() == Points(500.0)));
+            batch(&[
+                MountItem::Create {
+                    id: 3,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 3,
+                    frame: frame(0.0, 600.0, 200.0, 40.0),
+                },
+                MountItem::Create {
+                    id: 4,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 4,
+                    frame: frame(0.0, 0.0, 200.0, 40.0),
+                },
+                MountItem::Input {
+                    id: 4,
+                    config: Box::new(InputConfig {
+                        auto_focus: true,
+                        ..Default::default()
+                    }),
+                },
+            ]);
+            let field = view(&surface, 4);
+            let field_frame = || field.bounds_in(&page).map(|r| (r.y(), r.height()));
+            assert!(wait_until(|| field.is_mapped()));
+            let frame = field_frame().expect("the field's frame");
+            assert!(
+                frame.0 > 0.0 && frame.0 + frame.1 <= 200.0,
+                "the field is in view: {frame:?}"
+            );
+            let start = std::time::Instant::now();
+            // Longer than the scroll into view takes.
+            wait_until(|| start.elapsed().as_millis() > 600);
+            assert_eq!(offset(), Points(500.0));
+            window.destroy();
         });
     }
 

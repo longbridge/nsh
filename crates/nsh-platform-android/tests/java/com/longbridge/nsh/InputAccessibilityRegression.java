@@ -240,6 +240,15 @@ public final class InputAccessibilityRegression extends Instrumentation {
         });
         SystemClock.sleep(500);
         check("[text [71]]", said.toString(), "what a value typed says");
+        said.clear();
+        // The app empties it (a message sent): nobody deleted the text.
+        onMain(() -> {
+            android.text.Editable held = input[0].edit.getText();
+            input[0].setValue("", input[0].count);
+            check("", held.toString(), "the text emptied in place");
+        });
+        SystemClock.sleep(500);
+        check("[]", said.toString(), "what a field the app empties says");
         onMain(() -> {
             input[0].edit.setText("");
             last[0] = value(host, input[0], "Apple, Pear", last[0]);
