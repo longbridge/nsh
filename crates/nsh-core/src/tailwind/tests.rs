@@ -3763,7 +3763,7 @@ fn merged_class_lists_keep_their_union_of_dependencies() {
 }
 
 /// What a merged list knows of its rules is what the list of both strings
-/// does.
+/// does, but for which of the two each is from.
 #[test]
 fn merged_class_lists_are_the_list_of_both() {
     let theme = themed();
@@ -3783,11 +3783,11 @@ fn merged_class_lists_are_the_list_of_both() {
         ),
     ] {
         let both = parse(&theme, &format!("{base} {over}"));
-        assert_eq!(
-            parse(&theme, base).merged(&parse(&theme, over)),
-            both,
-            "{base} + {over}"
-        );
+        let mut merged = parse(&theme, base).merged(&parse(&theme, over));
+        for rule in &mut merged.rules {
+            rule.layer = 0;
+        }
+        assert_eq!(merged, both, "{base} + {over}");
     }
 }
 
@@ -3852,6 +3852,16 @@ fn a_text_size_brings_its_line_height_over_a_components() {
     assert_eq!(lines(&inner.merged(&over), false).1, lines(&over, false).1);
     let over = parse(&theme, "text-sm");
     assert_eq!(lines(&inner.merged(&over), false), lines(&over, false));
+    // Also where the outer two are put together first.
+    let [own, outer] = ["leading-6", "dark:text-[30px]"].map(|classes| parse(&theme, classes));
+    let dark = lines(&own.merged(&outer), true);
+    for merged in [
+        own.merged(&outer).merged(&over),
+        own.merged(&outer.merged(&over)),
+    ] {
+        assert_eq!(lines(&merged, true), dark);
+        assert_eq!(lines(&merged, false), lines(&over, false));
+    }
 }
 
 #[test]

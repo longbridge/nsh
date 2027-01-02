@@ -411,7 +411,7 @@ pub(crate) struct Rule {
     /// Names theme tokens ([`deps::THEME`]).
     theme: bool,
     /// Which of the lists put over each other it is from, the innermost
-    /// first, where that tells ([`rule_flags::SIZE_OVER_LINE_HEIGHT`]).
+    /// first.
     layer: u8,
 }
 
@@ -712,8 +712,8 @@ mod rule_flags {
     pub(super) const PSEUDO: u8 = 1 << 1;
     pub(super) const PARTS: u8 = 1 << 2;
     pub(super) const INTERACTIVE_BG: u8 = 1 << 3;
-    /// A text size went over the line height of another list: the rules
-    /// know their list ([`ClassList::line_height`](super::ClassList::line_height)).
+    /// A text size went over the line height of another list
+    /// ([`ClassList::line_height`](super::ClassList::line_height)).
     pub(super) const SIZE_OVER_LINE_HEIGHT: u8 = 1 << 4;
 }
 
@@ -1178,15 +1178,13 @@ impl ClassList {
         {
             list.flags |= rule_flags::SIZE_OVER_LINE_HEIGHT;
         }
-        list.rules
-            .extend(self.rules.iter().chain(&over.rules).cloned());
-        if list.flags & rule_flags::SIZE_OVER_LINE_HEIGHT != 0 {
-            let top = self.rules.iter().map(|rule| rule.layer).max();
-            let layers = top.map_or(0, |top| top.saturating_add(1));
-            for rule in &mut list.rules[self.rules.len()..] {
-                rule.layer = rule.layer.saturating_add(layers);
-            }
-        }
+        let top = self.rules.iter().map(|rule| rule.layer).max();
+        let layers = top.map_or(0, |top| top.saturating_add(1));
+        list.rules.extend(self.rules.iter().cloned());
+        list.rules.extend(over.rules.iter().map(|rule| Rule {
+            layer: rule.layer.saturating_add(layers),
+            ..rule.clone()
+        }));
         list.groups.extend(over.groups.iter().cloned());
         for read in &over.group_reads {
             list.read_group(&read.name, read.states, read.data);
