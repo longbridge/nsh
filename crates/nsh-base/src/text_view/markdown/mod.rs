@@ -242,44 +242,10 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     if !inserted.is_empty() {
         offsets::restore(&mut root, &source, &inserted, strip);
     }
-    if parser.options.html && closes_above_other_html(text) {
+    if parser.options.html && text.contains('<') {
         split_closing_tags(parser, text, &mut root);
     }
     Tree { source: text, root }
-}
-
-/// Whether `text` has an opening tag, and a line that starts with a closing
-/// one with more right after it, on the line or the next one: what
-/// [`split_closing_tags`] splits. Most texts have none, and their tree is not
-/// walked for it.
-fn closes_above_other_html(text: &str) -> bool {
-    // The markers of a quote or an item may come before the tag.
-    let marker =
-        |c: char| c.is_ascii_digit() || matches!(c, ' ' | '\t' | '>' | '-' | '*' | '+' | '.' | ')');
-    let closes = |at: usize| {
-        let before = text[..at].trim_end_matches(marker);
-        if !before.is_empty() && !before.ends_with('\n') {
-            return false;
-        }
-        let mut lines = text[at..].split('\n');
-        let line = lines.next().unwrap_or_default();
-        // A quote's blank line has its marker.
-        let blank = |line: &str| line.trim_matches([' ', '\t', '\r', '>']).is_empty();
-        line.split_once('>').is_some_and(|(_, rest)| {
-            !rest.trim().is_empty() || lines.next().is_some_and(|below| !blank(below))
-        })
-    };
-    let Some(first) = text.find('<') else {
-        return false;
-    };
-    let bytes = text.as_bytes();
-    let closing = |at: usize| bytes[at] == b'<' && bytes.get(at + 1) == Some(&b'/');
-    if !(first..bytes.len()).any(|at| closing(at) && closes(at)) {
-        return false;
-    }
-    // Counted to the end: that takes many bytes at a time, a search does not.
-    let pairs = bytes[first..].iter().zip(&bytes[first + 1..]);
-    pairs.filter(|&(&a, &b)| a == b'<' && b != b'/').count() > 0
 }
 
 /// Splits each block of HTML under `root` that starts with closing tags into
@@ -289,10 +255,6 @@ fn closes_above_other_html(text: &str) -> bool {
 fn split_closing_tags(parser: &Parser, source: &str, root: &mut Node) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        // In text every tag is a node of its own.
-        if matches!(node, Node::Paragraph(_) | Node::Heading(_) | Node::Table(_)) {
-            continue;
-        }
         let Some(children) = node.children_mut() else {
             continue;
         };
@@ -303,8 +265,7 @@ fn split_closing_tags(parser: &Parser, source: &str, root: &mut Node) {
             let Node::Html(html) = child else {
                 return false;
             };
-            let mut pairs = html.value.as_bytes().windows(2);
-            opened = opened || pairs.any(|p| p[0] == b'<' && p[1] != b'/');
+            opened = opened || has_opening_tag(&html.value);
             opened && closes_above_more(&html.value)
         });
         if let Some(first) = first {
@@ -319,8 +280,26 @@ fn split_closing_tags(parser: &Parser, source: &str, root: &mut Node) {
                 }
             }
         }
-        stack.extend(children.iter_mut());
+        // In text every tag is a node of its own.
+        stack.extend(children.iter_mut().filter(|child| {
+            !matches!(
+                child,
+                Node::Paragraph(_)
+                    | Node::Heading(_)
+                    | Node::Table(_)
+                    | Node::Code(_)
+                    | Node::Html(_)
+            )
+        }));
     }
+}
+
+/// Whether `html` has a `<` that starts no closing tag. They are counted:
+/// that takes many bytes at a time, a search for the first does not.
+fn has_opening_tag(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let pairs = bytes.iter().zip(bytes.iter().skip(1));
+    pairs.filter(|&(&a, &b)| a == b'<' && b != b'/').count() > 0
 }
 
 /// Whether block of HTML `html` starts with a closing tag and goes on.

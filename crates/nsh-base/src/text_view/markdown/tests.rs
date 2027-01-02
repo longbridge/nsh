@@ -2243,22 +2243,33 @@ fn a_text_the_parser_fails_on_is_shown_as_its_source() {
 
 #[test]
 fn only_closing_tags_with_more_below_are_split() {
-    for (text, splits) in [
-        ("Hello <b>there</b> you", false),
-        ("<details>\n\na\n\n</details>\n\n<details>", false),
-        ("<div>\n</div>", false),
-        ("</details>\n", false),
-        ("</details>\r\n\r\nb", false),
-        ("> </details>\n>\n> b", false),
-        ("</details>\n<details>", true),
-        ("</details>\r\n<details>", true),
-        ("</details></div>\n</div>", false),
-        ("<div>\n\n  </details></div>", true),
-        ("> </details>\n> <details>", true),
-        ("1. </details>\n   <details>", true),
-        ("</details", false),
+    fn tags(node: &mdast::Node) -> usize {
+        let within = node
+            .children()
+            .into_iter()
+            .flatten()
+            .map(tags)
+            .sum::<usize>();
+        within + usize::from(matches!(node, mdast::Node::Html(_)))
+    }
+    // The nodes of HTML each text has.
+    for (text, nodes) in [
+        ("Hello <b>there</b> you", 2),
+        ("<details>\n\na\n\n</details>\n\n<details>", 3),
+        ("<div>\n</div>", 1),
+        ("</details>\n", 1),
+        ("<div>\n\n</details>\r\n\r\nb", 2),
+        ("> <div>\n>\n> </details>\n>\n> b", 2),
+        ("</details>\n<details>", 2),
+        ("</details>\r\n<details>", 2),
+        ("</details></div>\n</div>", 1),
+        ("<div>\n\n  </details></div>", 3),
+        ("> </details>\n> <details>", 2),
+        ("1. </details>\n   <details>", 2),
+        ("<div>\n\n</details", 2),
     ] {
-        assert_eq!(super::closes_above_other_html(text), splits, "{text:?}");
+        let tree = super::tree(&Parser::new(), text, true);
+        assert_eq!(tags(&tree.root), nodes, "{text:?}");
     }
 }
 
