@@ -220,6 +220,8 @@ pub(crate) fn release_thread_resources() {
     crate::text_input::clear_thread_cache();
     crate::native::clear_thread_cache();
     crate::backdrop::clear_thread_cache();
+    // Waited for, so that the process never ends while the driver loads.
+    drop(take_prepared());
     let _ = GFX.try_with(|g| g.borrow_mut().take());
     let _ = GENERATION.try_with(|g| g.set(g.get() + 1));
     let _ = TRIMMED.try_with(|t| t.set(false));
@@ -241,12 +243,63 @@ pub(crate) fn is_cached() -> bool {
     GFX.with(|g| g.borrow().is_some())
 }
 
+thread_local! {
+    /// The device [`prepare`] is making for this thread, until it is taken.
+    static PREPARED: RefCell<Option<std::thread::JoinHandle<Result<ID3D11Device>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Starts making this thread's Direct3D device on a thread of its own: loading
+/// the driver takes most of the time of the first frame. [`Gfx::new`] takes it,
+/// waiting for the rest; [`release_thread_resources`] releases one that nothing
+/// drew with.
+pub(crate) fn prepare() {
+    if GFX.with(|g| g.borrow().is_some()) || PREPARED.with(|p| p.borrow().is_some()) {
+        return;
+    }
+    let worker = std::thread::Builder::new()
+        .name("nsh-d3d".into())
+        .spawn(make_d3d);
+    match worker {
+        Ok(worker) => PREPARED.with(|p| *p.borrow_mut() = Some(worker)),
+        Err(err) => log::debug!("no thread to make the graphics device early: {err}"),
+    }
+}
+
+/// The device [`prepare`] made, once: `None` when none was asked for, or the
+/// thread failed (the caller then makes its own, as without it).
+pub(crate) fn take_prepared() -> Option<ID3D11Device> {
+    let worker = PREPARED.try_with(|p| p.borrow_mut().take()).ok()??;
+    match worker.join() {
+        Ok(Ok(device)) => Some(device),
+        Ok(Err(err)) => {
+            log::debug!("the graphics device was not made early: {err}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// A Direct3D device: hardware, else WARP.
+fn make_d3d() -> Result<ID3D11Device> {
+    create_d3d(D3D_DRIVER_TYPE_HARDWARE).or_else(|err| {
+        log::warn!("no hardware Direct3D device ({err}); drawing with WARP");
+        create_d3d(D3D_DRIVER_TYPE_WARP)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn is_prepared() -> bool {
+    PREPARED.with(|p| p.borrow().is_some())
+}
+
 impl Gfx {
     fn new() -> Result<Gfx> {
-        let d3d = create_d3d(D3D_DRIVER_TYPE_HARDWARE).or_else(|err| {
-            log::warn!("no hardware Direct3D device ({err}); drawing with WARP");
-            create_d3d(D3D_DRIVER_TYPE_WARP)
-        })?;
+        crate::startup::drawing();
+        let d3d = match take_prepared() {
+            Some(device) => device,
+            None => make_d3d()?,
+        };
         let options = D2D1_FACTORY_OPTIONS {
             debugLevel: D2D1_DEBUG_LEVEL_NONE,
         };
@@ -279,7 +332,7 @@ impl Gfx {
 
 fn create_d3d(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     let mut device = None;
-    // NSH draws with a device from the thread that made it (video decoding,
+    // NSH draws with a device from one thread, its window's (video decoding,
     // which also uses it, takes Direct3D's multithread lock). The worker
     // threads drivers otherwise start for each device (about 28 on NVIDIA,
     // 15 on AMD) take that submission off the drawing thread, but here they
@@ -905,6 +958,68 @@ mod tests {
         })
         .join()
         .expect("isolated gfx trim budget test thread panicked");
+    }
+
+    /// The device of `prepare`, or what a worker that failed gives, in the slot.
+    fn set_prepared(make: impl FnOnce() -> Result<ID3D11Device> + Send + 'static) {
+        PREPARED.with(|p| *p.borrow_mut() = Some(std::thread::spawn(make)));
+    }
+
+    #[test]
+    fn a_prepared_device_is_the_one_drawn_with() {
+        std::thread::spawn(|| {
+            let (tell, told) = std::sync::mpsc::channel();
+            set_prepared(move || {
+                let device = make_d3d()?;
+                let _ = tell.send(device.as_raw() as usize);
+                Ok(device)
+            });
+            let gfx = get().expect("initialize thread gfx");
+            assert_eq!(gfx.d3d.as_raw() as usize, told.recv().unwrap());
+            assert!(!is_prepared(), "no second reference is kept");
+            // The thread has its device: nothing is made again.
+            prepare();
+            assert!(!is_prepared());
+            // A lost device is replaced by one made on this thread.
+            drop(gfx);
+            lost();
+            get().expect("make the device again");
+            release_thread_resources();
+        })
+        .join()
+        .expect("isolated prepared device test thread panicked");
+    }
+
+    #[test]
+    fn a_failed_worker_leaves_the_device_to_the_thread() {
+        std::thread::spawn(|| {
+            set_prepared(|| {
+                Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_FAIL,
+                ))
+            });
+            get().expect("make the device here after an error");
+            release_thread_resources();
+            set_prepared(|| panic!("a worker that panics (expected by this test)"));
+            get().expect("make the device here after a panic");
+            release_thread_resources();
+        })
+        .join()
+        .expect("isolated failed worker test thread panicked");
+    }
+
+    #[test]
+    fn a_prepared_device_nothing_drew_with_is_released() {
+        std::thread::spawn(|| {
+            prepare();
+            assert!(is_prepared());
+            assert!(!is_cached());
+            release_thread_resources();
+            assert!(!is_prepared());
+            assert!(!is_cached());
+        })
+        .join()
+        .expect("isolated unused device test thread panicked");
     }
 
     #[test]
