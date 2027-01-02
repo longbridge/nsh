@@ -1058,7 +1058,7 @@ impl<M: TextEngine> Core<M> {
                             || self.waits_for_region(id) && self.ends_in_each(nested))
                 })
             }
-            Placement::None | Placement::Each { .. } => None,
+            Placement::None | Placement::Each { .. } | Placement::InFill(..) => None,
         }
     }
 
@@ -1180,7 +1180,9 @@ impl<M: TextEngine> Core<M> {
                     }
                     anchor = match inst.children_at {
                         Placement::At(_, after) | Placement::Nested(_, after) => after,
-                        Placement::None | Placement::Each { .. } => return None,
+                        Placement::None | Placement::Each { .. } | Placement::InFill(..) => {
+                            return None;
+                        }
                     };
                 }
                 // (Apart, so that the others cost what they did.)
@@ -1223,7 +1225,10 @@ impl<M: TextEngine> Core<M> {
                     if let Some(first) = self.first_filled(fill) {
                         return Ok(first);
                     }
-                    if let Placement::At(_, after) | Placement::Nested(_, after) = fill.at {
+                    if let Placement::At(_, after)
+                    | Placement::Nested(_, after)
+                    | Placement::InFill(_, after) = fill.at
+                    {
                         return Err(after);
                     }
                 }
@@ -1694,7 +1699,13 @@ impl<M: TextEngine> Core<M> {
         };
         // What it holds resolves past its end to what follows it: its
         // regions, the JS children, what fills a slot.
-        self.place_filled(&mut out, host, &mut inst, state.anchor, place);
+        self.place_filled(&mut out, host, &mut inst, state.anchor, |after| {
+            if state.fill.is_some() {
+                Placement::InFill(parent, after)
+            } else {
+                place(after)
+            }
+        });
         self.set_region_anchors(&out, host, &mut inst, state.anchor, stay);
         // (Or a row that stays is the children.)
         let placeholder = match placeholder {
@@ -2006,7 +2017,13 @@ impl<M: TextEngine> Core<M> {
                     Placement::At(parent, after)
                 }
             };
-            self.place_filled(&mut out, host, &mut inst, tail_anchor, place);
+            self.place_filled(&mut out, host, &mut inst, tail_anchor, |after| {
+                if fill.is_some() {
+                    Placement::InFill(parent, after)
+                } else {
+                    place(after)
+                }
+            });
             self.set_region_anchors(&out, host, &mut inst, tail_anchor, 0);
             if let Some(at) = placeholder_at {
                 let at_place = place(self.anchor_after(&out[at + 1..], host, &inst, tail_anchor));
@@ -2136,7 +2153,9 @@ impl<M: TextEngine> Core<M> {
                     for fill in &mut inst.fills {
                         if fill.name == name {
                             match &mut fill.at {
-                                Placement::At(_, a) | Placement::Nested(_, a)
+                                Placement::At(_, a)
+                                | Placement::Nested(_, a)
+                                | Placement::InFill(_, a)
                                     if *a == Anchor::Node(old_id) =>
                                 {
                                     *a = new_anchor;
@@ -2242,7 +2261,7 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         match inst.children_at {
-            Placement::None => {}
+            Placement::None | Placement::InFill(..) => {}
             Placement::Nested(nested, _) => self.put_back_in(nested, children),
             Placement::At(parent, anchor) => {
                 let kids = inst.js_children.to_vec();

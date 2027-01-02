@@ -373,6 +373,77 @@ fn a_slot_passed_on_leaves_and_comes_back() {
     wrong.finish();
 }
 
+/// The slot, then the children.
+#[component]
+fn SlotAndChildren(props: PanelProps) -> impl IntoElement {
+    let label = props.label;
+    view()
+        .test_id("row")
+        .child(when(|| true, move || label.place(|s| s)))
+        .child(view().test_id("next"))
+        .child(props.children)
+}
+
+/// Passes its slot on to a [`SlotAndChildren`]: as its slot while [`PASSES`],
+/// and as its child while [`GATE`] is open, which then has it.
+#[component]
+fn PassesSlotTwice(props: LabeledProps) -> impl IntoElement {
+    let label = props.label;
+    let passes = signal(true);
+    PASSES.with(|s| s.set(Some(passes)));
+    let gate = signal(false);
+    GATE.with(|s| s.set(Some(gate)));
+    view().child(
+        SlotAndChildren::element(PanelProps::default())
+            .fill(
+                "label",
+                when(move || passes.get(), move || label.place(|s| s)),
+            )
+            .child(when(move || gate.get(), move || label.place(|s| s))),
+    )
+}
+
+#[component]
+fn FillsSlotPassedTwice() -> impl IntoElement {
+    view().child(PassesSlotTwice::element(LabeledProps::default()).fill("label", kids()))
+}
+
+/// Passed on to one component as its slot and as its child, what fills a slot
+/// joins the children again each time it is a child again.
+#[test]
+fn a_slot_passed_on_as_a_child_too_comes_back() {
+    let mut wrong = Wrong::default();
+    for passed in [Passed::Dynamic, Passed::Each] {
+        PASSED.with(|s| s.set(passed));
+        let mut c = core();
+        c.mount_root(&Root::of::<FillsSlotPassedTwice>());
+        let _ = c.commit();
+        let gate = |on: bool| GATE.with(Cell::get).unwrap().set(on);
+        let pass = |on: bool| PASSES.with(Cell::get).unwrap().set(on);
+        let mut check = |c: &Core<FakeEngine>, step: &str, expected: &str| {
+            wrong.check(c, format!("{passed:?}: {step}"), expected);
+        };
+        check(&c, "its slot", "kid-0 next");
+        for round in 0..3 {
+            write(&mut c, || gate(true));
+            check(&c, &format!("a child, {round}"), "next kid-0");
+            write(&mut c, || gate(false));
+        }
+        write(&mut c, || pass(false));
+        write(&mut c, || gate(true));
+        check(&c, "a child alone", "next kid-0");
+        write(&mut c, || set_kids(&[0, 1]));
+        check(&c, "one more", "next kid-0 kid-1");
+        write(&mut c, || gate(false));
+        check(&c, "nowhere", "next");
+        write(&mut c, || pass(true));
+        check(&c, "its slot again", "kid-0 kid-1 next");
+        write(&mut c, || set_kids(&[1]));
+        check(&c, "one out", "kid-1 next");
+    }
+    wrong.finish();
+}
+
 /// Fills the slot of a [`LabeledPager`] with a region it makes while [`PASSES`].
 #[component]
 fn FillsLater() -> impl IntoElement {
