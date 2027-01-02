@@ -4,11 +4,12 @@
 //! The library holds the nshm and its own copy of `nsh-core`, whatever
 //! release that is, so nothing of Rust crosses between it and the app: each
 //! gives the other a table of C functions ([`Library`], [`App`]). A call
-//! reads its arguments from the app as its conversions ask for them, so they
-//! read what they read in an app built from source; its result crosses as
-//! bytes ([`Node`]). A later release of nsh reads the libraries of the
-//! earlier ones: a change to the tables or the encoding takes a new [`ABI`],
-//! and the old ones stay readable.
+//! reads its arguments and makes its result in the app's JS engine, by asking
+//! the app ([`LibraryHost`]): each conversion does what it does in an app
+//! built from source, and nothing is copied between the two that is not
+//! copied there. A later release of nsh reads the libraries of the earlier
+//! ones: a change to the tables or the encoding takes a new [`ABI`], and the
+//! old ones stay readable.
 //!
 //! What works is a function that takes and returns data. The library's
 //! `nsh-core` has no running app, so components, classes, signals, callbacks
@@ -22,7 +23,7 @@
 
 use std::{
     backtrace::{Backtrace, BacktraceStatus},
-    cell::{Cell, RefCell},
+    cell::Cell,
     ffi::c_void,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -36,9 +37,12 @@ use std::{
 
 use super::{
     CallbackHandle, ClassInstance, Constant, ConstantValue, EngineContext, ErrorClass, ErrorFields,
-    FunctionCall, FunctionKind, FunctionSpec, JsHost, JsKind, JsOwned, JsRaw, ModuleFuture,
-    ModuleSpec, PropError, Registry, SetCrate, TaskStart, Thrown, ToJs, panic_message,
+    FunctionCall, FunctionKind, FunctionSpec, JsClass, JsHost, JsKind, JsOwned, JsRaw,
+    ModuleFuture, ModuleSpec, PropError, Registry, SetCrate, TaskStart, Thrown, ToJs,
+    panic_message,
 };
+use serde_json::json;
+
 use crate::{JsonValue, NodeId, app_dirs::AppDirs, time::Instant};
 
 /// The version of the table and the encoding this nsh-core makes, and the
@@ -48,7 +52,8 @@ pub const ABI: u32 = 1;
 /// The first version this nsh-core still reads.
 pub const OLDEST: u32 = 1;
 
-/// Results nested deeper than this are not read.
+/// Encoded data nested deeper than this is not read: more than a host gives
+/// as JSON.
 const MAX_DEPTH: usize = 256;
 
 // --- The table ------------------------------------------------------------------
@@ -89,11 +94,13 @@ impl Buffer {
     }
 }
 
-/// What a call or a poll answers: [`VALUE`] and [`ERROR`] with a buffer,
-/// [`TASK`] with a task, [`PENDING`] with neither.
+/// What a call, a poll or a task's `give` answers: [`VALUE`] with one of the
+/// host's (a poll: with none, as the task keeps it until `give`), [`ERROR`]
+/// with a buffer, [`TASK`] with a task, [`PENDING`] with none of them.
 #[repr(C)]
 pub struct Answer {
     kind: u32,
+    value: JsRaw,
     buffer: Buffer,
     task: *mut c_void,
 }
@@ -110,19 +117,24 @@ const PENDING: u32 = 3;
 impl Answer {
     const PENDING: Answer = Answer {
         kind: PENDING,
+        value: JsRaw([0; 2]),
         buffer: Buffer::EMPTY,
         task: std::ptr::null_mut(),
     };
 
-    fn of(result: Result<Rc<Node>, Thrown>) -> Answer {
-        let (kind, node) = match result {
-            Ok(node) => (VALUE, node),
-            Err(thrown) => (ERROR, thrown_node(&thrown)),
-        };
+    fn value(value: JsRaw) -> Answer {
         Answer {
-            kind,
-            buffer: Buffer::of(encode(&node)),
-            task: std::ptr::null_mut(),
+            kind: VALUE,
+            value,
+            ..Answer::PENDING
+        }
+    }
+
+    fn thrown(thrown: &Thrown) -> Answer {
+        Answer {
+            kind: ERROR,
+            buffer: Buffer::of(encode(&json_of_thrown(thrown))),
+            ..Answer::PENDING
         }
     }
 }
@@ -149,8 +161,12 @@ enum Question {
     Kind,
     Bool,
     Number,
+    /// Given to the [`Taking`] `with` points at, as the next two: the library
+    /// copies it where it belongs, and the app may lend what it has.
     String,
     Bytes,
+    /// The bytes of any buffer.
+    Buffer,
     Date,
     /// The length of an array.
     Len,
@@ -164,27 +180,53 @@ enum Question {
     Json,
     /// The text errors show for it.
     Describe,
+    /// Its place in [`CLASSES`], or nothing; of a view also the name.
+    Class,
+    /// Whether it is the value `with`.
+    Same,
+    /// What it yields, owned: a [`list`] of values.
+    Iterate,
+    /// What its method named by the text returns, owned, called with the
+    /// values `with` points at: a value.
+    Invoke,
     /// Lets an owned value go.
     Free,
+    /// Each makes a value, owned.
+    Undefined,
+    Null,
+    /// Of `len`.
+    NewBool,
+    /// Of the bits in `with`, as the next.
+    NewNumber,
+    NewDate,
+    /// Of the text.
+    NewString,
+    NewBytes,
+    /// Of the values `with` points at, which it takes.
+    NewArray,
+    NewObject,
+    /// Sets the value's field named by the text to `with`, which it takes.
+    SetField,
     /// The app's directories as [`AppDirs`] has them, and its log file:
     /// paths, or nothing. Of the calling thread's engine, and no value's.
     DataDir,
     CacheDir,
     LogFile,
     /// The nanoseconds a manual clock of the calling thread's engine moved (a
-    /// test's), and its milliseconds since the Unix epoch; nothing on the
-    /// system's.
+    /// test's), as the integer `value` starts with, and its milliseconds since
+    /// the Unix epoch; nothing on the system's.
     ClockElapsed,
     ClockUnix,
 }
 
-const QUESTIONS: [Question; 19] = [
+const QUESTIONS: [Question; 34] = [
     Question::Arg,
     Question::Kind,
     Question::Bool,
     Question::Number,
     Question::String,
     Question::Bytes,
+    Question::Buffer,
     Question::Date,
     Question::Len,
     Question::Index,
@@ -192,13 +234,35 @@ const QUESTIONS: [Question; 19] = [
     Question::Keys,
     Question::Json,
     Question::Describe,
+    Question::Class,
+    Question::Same,
+    Question::Iterate,
+    Question::Invoke,
     Question::Free,
+    Question::Undefined,
+    Question::Null,
+    Question::NewBool,
+    Question::NewNumber,
+    Question::NewDate,
+    Question::NewString,
+    Question::NewBytes,
+    Question::NewArray,
+    Question::NewObject,
+    Question::SetField,
     Question::DataDir,
     Question::CacheDir,
     Question::LogFile,
     Question::ClockElapsed,
     Question::ClockUnix,
 ];
+
+/// Takes the bytes of a string (UTF-8) or a buffer, which the app lends for
+/// this call of `take`.
+#[repr(C)]
+struct Taking {
+    take: extern "C" fn(taking: *mut Taking, ptr: *const u8, len: usize),
+    taken: Vec<u8>,
+}
 
 /// How [`Question::Kind`] says a kind: one a library does not know is
 /// [`JsKind::Other`] to it.
@@ -214,14 +278,56 @@ const KINDS: [JsKind; 9] = [
     JsKind::Other,
 ];
 
-/// The app's answer to a [`Question`]: [`VALUE`] with what the question says
-/// (a boolean is a number, a text or a path the bytes), [`NOTHING`], or
-/// [`ERROR`] with its text.
+/// Places in [`KINDS`].
+const BOOL: u32 = 2;
+const NUMBER: u32 = 3;
+const STRING: u32 = 4;
+
+/// Whether this app's host holds a value of no reference (a number, `null`)
+/// that it gave, and so wants it back: the browser's does.
+const HOLDS_ALL: bool = cfg!(target_arch = "wasm32");
+
+fn place_of(kind: JsKind) -> u32 {
+    let other = KINDS.len() - 1;
+    KINDS.iter().position(|k| *k == kind).unwrap_or(other) as u32
+}
+
+/// How [`Question::Class`] says a class, as [`KINDS`]: one a library does not
+/// know is an object to it.
+const CLASSES: [JsClass; 9] = [
+    JsClass::Object,
+    JsClass::Array,
+    JsClass::Function,
+    JsClass::Date,
+    JsClass::RegExp,
+    JsClass::Map,
+    JsClass::Set,
+    JsClass::Error,
+    JsClass::ArrayBuffer,
+];
+
+/// How [`Question::Class`] says a view, whose name the buffer has.
+const VIEW: u32 = u32::MAX;
+
+/// Where a question or an answer has no value.
+const NO_VALUE: JsRaw = JsRaw([0; 2]);
+
+/// What the app writes for a [`Question`] it answers with [`VALUE`]: what the
+/// question says (a boolean is a number, a text or a path the bytes), and the
+/// rest as it was. For [`ERROR`] the buffer is its text, for [`NOTHING`] there
+/// is none of it. It never grows: the library has the room for it, of an
+/// earlier release's size. What is new to tell comes with a new question.
 #[repr(C)]
 pub struct Told {
-    kind: u32,
-    number: f64,
     value: JsRaw,
+    /// What a number is, and a boolean.
+    number: f64,
+    /// Of a value that was read: its place in [`KINDS`]. `number` is set too
+    /// then, so that reading a number takes one question.
+    what: u32,
+    /// Of a value that was read: 1 when there is nothing to free, so that
+    /// letting it go takes no question.
+    light: u32,
     buffer: Buffer,
 }
 
@@ -229,34 +335,29 @@ pub struct Told {
 const NOTHING: u32 = 4;
 
 impl Told {
-    const NOTHING: Told = Told {
-        kind: NOTHING,
+    const EMPTY: Told = Told {
+        value: NO_VALUE,
         number: 0.0,
-        value: JsRaw([0; 2]),
+        what: 0,
+        light: 0,
         buffer: Buffer::EMPTY,
     };
 
-    fn number(number: f64) -> Told {
-        Told {
-            kind: VALUE,
-            number,
-            ..Told::NOTHING
+    /// A value that was read, with what it is. Of the many a large argument
+    /// has most are numbers, which the first question tells.
+    #[inline]
+    fn read(&mut self, host: &dyn JsHost, value: JsRaw) {
+        self.value = value;
+        if let Some(number) = host.number(value) {
+            (self.what, self.number) = (NUMBER, number);
+            self.light = u32::from(!HOLDS_ALL);
+            return;
         }
-    }
-
-    fn value(value: JsRaw) -> Told {
-        Told {
-            kind: VALUE,
-            value,
-            ..Told::NOTHING
-        }
-    }
-
-    fn bytes(bytes: Vec<u8>) -> Told {
-        Told {
-            kind: VALUE,
-            buffer: Buffer::of(bytes),
-            ..Told::NOTHING
+        let kind = host.kind(value);
+        self.what = place_of(kind);
+        self.light = u32::from(self.what < STRING && !HOLDS_ALL);
+        if kind == JsKind::Bool {
+            self.number = f64::from(host.bool(value).unwrap_or_default());
         }
     }
 }
@@ -270,16 +371,18 @@ pub struct App {
     abi: u32,
     /// The size of the table, in bytes.
     size: u32,
-    /// Answers [`Question`] `question` about `value` of `host`, the one of
-    /// the call that asks (null for a question about the app). `text` and
-    /// `len` are the question's.
+    /// Answers [`Question`] `question` in `told`, and says how: about `value`
+    /// of `host`, the one of the call that asks (null for a question about the
+    /// app). `with`, `text` and `len` are the question's.
     ask: extern "C" fn(
         host: *const c_void,
         question: u32,
         value: JsRaw,
+        with: JsRaw,
         text: *const u8,
         len: usize,
-    ) -> Told,
+        told: *mut Told,
+    ) -> u32,
     /// Frees the buffer of an answer.
     free: extern "C" fn(buffer: Buffer),
     /// Logs a line at `level` (1 an error, 5 a trace), from any thread. At 0
@@ -307,11 +410,14 @@ pub struct Library {
     /// The nshm: its module's specifier, crate and functions, encoded.
     describe: extern "C" fn() -> Buffer,
     /// Calls function `function` (its place in the description), which asks
-    /// `host` for its arguments until it returns. `log` is the most detailed
-    /// level the app logs (0: none).
+    /// `host` for its arguments and its result until it returns. `log` is the
+    /// most detailed level the app logs (0: none).
     call: extern "C" fn(function: u32, host: *const c_void, log: u32) -> Answer,
     /// Polls a task; one that answered is dropped all the same.
     poll: extern "C" fn(task: *mut c_void, waking: Waking, log: u32) -> Answer,
+    /// Makes the value of a task whose poll answered with one, in `host`:
+    /// once, when JS receives it.
+    give: extern "C" fn(task: *mut c_void, host: *const c_void, log: u32) -> Answer,
     /// Drops a task, finished or not.
     drop_task: extern "C" fn(task: *mut c_void),
     /// Frees a buffer of an answer or the description.
@@ -321,115 +427,13 @@ pub struct Library {
 /// The C function a library exports.
 pub type Entry = unsafe extern "C" fn(app: *const App) -> *const Library;
 
-// --- Values ---------------------------------------------------------------------
+// --- Data ------------------------------------------------------------------------
 
-/// A value as it crosses to the app: what JS data is, apart from its VM.
-///
-/// Encoded as a tag byte, then: a number or a date as 8 bytes, a string or
-/// bytes as their length (4 bytes) and themselves, an array as its length
-/// and its items, an object as its length and its keys, each before its
-/// value. All little-endian.
-#[derive(Clone, Debug, PartialEq)]
-enum Node {
-    Undefined,
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    /// A `Uint8Array`.
-    Bytes(Vec<u8>),
-    /// A `Date`, in milliseconds since the Unix epoch.
-    Date(f64),
-    Array(Vec<Rc<Node>>),
-    Object(Vec<(String, Rc<Node>)>),
-}
-
-impl Node {
-    fn text(text: &str) -> Rc<Node> {
-        Rc::new(Node::String(text.to_owned()))
-    }
-
-    fn field(&self, key: &str) -> Option<&Rc<Node>> {
-        match self {
-            Node::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    fn str(&self, key: &str) -> Option<&str> {
-        match &**self.field(key)? {
-            Node::String(text) => Some(text),
-            _ => None,
-        }
-    }
-
-    fn flag(&self, key: &str) -> bool {
-        self.field(key)
-            .is_some_and(|node| **node == Node::Bool(true))
-    }
-
-    fn items(&self, key: &str) -> &[Rc<Node>] {
-        match self.field(key).map(|node| &**node) {
-            Some(Node::Array(items)) => items,
-            _ => &[],
-        }
-    }
-
-    fn to_json(&self) -> JsonValue {
-        match self {
-            Node::Undefined | Node::Null => JsonValue::Null,
-            Node::Bool(b) => JsonValue::Bool(*b),
-            // As the app's host reads one.
-            Node::Number(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => JsonValue::from(*n as i64),
-            Node::Number(n) => {
-                serde_json::Number::from_f64(*n).map_or(JsonValue::Null, JsonValue::Number)
-            }
-            Node::String(s) => JsonValue::String(s.clone()),
-            Node::Bytes(bytes) => JsonValue::Object(
-                bytes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| (i.to_string(), JsonValue::from(*b)))
-                    .collect(),
-            ),
-            Node::Date(_) => JsonValue::Object(Default::default()),
-            Node::Array(items) => {
-                JsonValue::Array(items.iter().map(|item| item.to_json()).collect())
-            }
-            Node::Object(fields) => JsonValue::Object(
-                fields
-                    .iter()
-                    .filter(|(_, value)| **value != Node::Undefined)
-                    .map(|(key, value)| (key.clone(), value.to_json()))
-                    .collect(),
-            ),
-        }
-    }
-}
-
-fn node_of_json(json: &JsonValue) -> Rc<Node> {
-    Rc::new(match json {
-        JsonValue::Null => Node::Null,
-        JsonValue::Bool(b) => Node::Bool(*b),
-        JsonValue::Number(n) => Node::Number(n.as_f64().unwrap_or(f64::NAN)),
-        JsonValue::String(s) => Node::String(s.clone()),
-        JsonValue::Array(items) => Node::Array(items.iter().map(node_of_json).collect()),
-        JsonValue::Object(fields) => Node::Object(
-            fields
-                .iter()
-                .map(|(key, value)| (key.clone(), node_of_json(value)))
-                .collect(),
-        ),
-    })
-}
-
-fn object<const N: usize>(fields: [(&str, Rc<Node>); N]) -> Rc<Node> {
-    Rc::new(Node::Object(
-        fields.map(|(key, value)| (key.to_owned(), value)).into(),
-    ))
-}
-
-/// The bytes of a value.
+/// JSON as it crosses between the two: what an argument is as JSON, the
+/// description, an error. Encoded as a tag byte, then: a number as 8 bytes, a
+/// string as its length (4 bytes) and itself, an array as its length and its
+/// items, an object as its length and its keys, each before its value. All
+/// little-endian.
 #[derive(Default)]
 struct Writer(Vec<u8>);
 
@@ -440,57 +444,46 @@ impl Writer {
         self.0.extend_from_slice(&len.to_le_bytes());
     }
 
-    fn bytes(&mut self, tag: u8, bytes: &[u8]) {
-        self.0.push(tag);
-        self.len(bytes.len());
-        self.0.extend_from_slice(bytes);
+    fn text(&mut self, text: &str) {
+        self.len(text.len());
+        self.0.extend_from_slice(text.as_bytes());
     }
 
-    fn number(&mut self, tag: u8, n: f64) {
-        self.0.push(tag);
-        self.0.extend_from_slice(&n.to_le_bytes());
-    }
-
-    fn list(&mut self, tag: u8, len: usize) {
-        self.0.push(tag);
-        self.len(len);
-    }
-
-    fn key(&mut self, key: &str) {
-        self.len(key.len());
-        self.0.extend_from_slice(key.as_bytes());
-    }
-
-    fn node(&mut self, node: &Node) {
-        match node {
-            Node::Undefined => self.0.push(0),
-            Node::Null => self.0.push(1),
-            Node::Bool(false) => self.0.push(2),
-            Node::Bool(true) => self.0.push(3),
-            Node::Number(n) => self.number(4, *n),
-            Node::String(s) => self.bytes(5, s.as_bytes()),
-            Node::Bytes(bytes) => self.bytes(6, bytes),
-            Node::Date(millis) => self.number(7, *millis),
-            Node::Array(items) => {
-                self.list(8, items.len());
+    fn json(&mut self, json: &JsonValue) {
+        match json {
+            JsonValue::Null => self.0.push(0),
+            JsonValue::Bool(b) => self.0.push(1 + u8::from(*b)),
+            JsonValue::Number(n) => {
+                self.0.push(3);
+                let n = n.as_f64().unwrap_or(f64::NAN);
+                self.0.extend_from_slice(&n.to_le_bytes());
+            }
+            JsonValue::String(s) => {
+                self.0.push(4);
+                self.text(s);
+            }
+            JsonValue::Array(items) => {
+                self.0.push(5);
+                self.len(items.len());
                 for item in items {
-                    self.node(item);
+                    self.json(item);
                 }
             }
-            Node::Object(fields) => {
-                self.list(9, fields.len());
+            JsonValue::Object(fields) => {
+                self.0.push(6);
+                self.len(fields.len());
                 for (key, value) in fields {
-                    self.key(key);
-                    self.node(value);
+                    self.text(key);
+                    self.json(value);
                 }
             }
         }
     }
 }
 
-fn encode(node: &Node) -> Vec<u8> {
+fn encode(json: &JsonValue) -> Vec<u8> {
     let mut out = Writer::default();
-    out.node(node);
+    out.json(json);
     out.0
 }
 
@@ -509,27 +502,15 @@ impl<'a> Reader<'a> {
         Ok(taken)
     }
 
-    fn tag(&mut self) -> Result<u8, PropError> {
-        Ok(self.take(1)?[0])
-    }
-
     fn len(&mut self) -> Result<usize, PropError> {
         let bytes = self.take(4)?.try_into().map_err(|_| malformed())?;
         Ok(u32::from_le_bytes(bytes) as usize)
     }
 
-    fn number(&mut self) -> Result<f64, PropError> {
-        let bytes = self.take(8)?.try_into().map_err(|_| malformed())?;
-        Ok(f64::from_le_bytes(bytes))
-    }
-
-    fn bytes(&mut self) -> Result<&'a [u8], PropError> {
+    fn text(&mut self) -> Result<String, PropError> {
         let len = self.len()?;
-        self.take(len)
-    }
-
-    fn str(&mut self) -> Result<&'a str, PropError> {
-        std::str::from_utf8(self.bytes()?).map_err(|_| malformed())
+        let text = std::str::from_utf8(self.take(len)?).map_err(|_| malformed())?;
+        Ok(text.to_owned())
     }
 
     /// How many items follow: each takes a byte at least, so a length past
@@ -542,124 +523,84 @@ impl<'a> Reader<'a> {
         Ok(len)
     }
 
-    fn node(&mut self, depth: usize) -> Result<Rc<Node>, PropError> {
+    fn json(&mut self, depth: usize) -> Result<JsonValue, PropError> {
         if depth > MAX_DEPTH {
-            return Err(PropError(format!(
-                "a prebuilt nshm gives no value nested more than {MAX_DEPTH} levels deep"
-            )));
+            return Err(malformed());
         }
-        Ok(Rc::new(match self.tag()? {
-            0 => Node::Undefined,
-            1 => Node::Null,
-            2 => Node::Bool(false),
-            3 => Node::Bool(true),
-            4 => Node::Number(self.number()?),
-            5 => Node::String(self.str()?.to_owned()),
-            6 => Node::Bytes(self.bytes()?.to_owned()),
-            7 => Node::Date(self.number()?),
-            8 => {
-                let len = self.count()?;
-                let items = (0..len).map(|_| self.node(depth + 1));
-                Node::Array(items.collect::<Result<_, _>>()?)
-            }
-            9 => {
-                let len = self.count()?;
-                let fields = (0..len).map(|_| Ok((self.str()?.to_owned(), self.node(depth + 1)?)));
-                Node::Object(fields.collect::<Result<_, PropError>>()?)
-            }
-            _ => return Err(malformed()),
-        }))
-    }
-
-    /// The value as one of `host`'s, made as it is read.
-    fn value<'h>(&mut self, host: &'h dyn JsHost, depth: usize) -> Result<JsOwned<'h>, PropError> {
-        if depth > MAX_DEPTH {
-            return Err(PropError(format!(
-                "a prebuilt nshm gives no value nested more than {MAX_DEPTH} levels deep"
-            )));
-        }
-        let raw = match self.tag()? {
-            0 => host.undefined(),
-            1 => host.null(),
-            2 => host.new_bool(false),
-            3 => host.new_bool(true),
-            4 => host.new_number(self.number()?),
-            5 => host.new_string(self.str()?)?,
-            6 => host.new_bytes(self.bytes()?)?,
-            7 => host.new_date(self.number()?)?,
-            8 => {
-                let len = self.count()?;
-                let items = (0..len)
-                    .map(|_| self.value(host, depth + 1))
-                    .collect::<Result<Vec<_>, _>>()?;
-                host.new_array(items.into_iter().map(JsOwned::into_raw).collect())?
-            }
-            9 => {
-                let len = self.count()?;
-                let object = JsOwned::new(host, host.new_object()?);
-                for _ in 0..len {
-                    let key = self.str()?;
-                    let value = self.value(host, depth + 1)?;
-                    host.set_field(object.get().raw(), key, value.into_raw())?;
+        Ok(match self.take(1)?[0] {
+            0 => JsonValue::Null,
+            1 => JsonValue::Bool(false),
+            2 => JsonValue::Bool(true),
+            3 => {
+                let bytes = self.take(8)?.try_into().map_err(|_| malformed())?;
+                // As the app's host reads one.
+                match f64::from_le_bytes(bytes) {
+                    n if n.fract() == 0.0 && n.abs() < 9.0e15 => JsonValue::from(n as i64),
+                    n => serde_json::Number::from_f64(n).map_or(JsonValue::Null, JsonValue::Number),
                 }
-                return Ok(object);
+            }
+            4 => JsonValue::String(self.text()?),
+            5 => {
+                let len = self.count()?;
+                let items = (0..len).map(|_| self.json(depth + 1));
+                JsonValue::Array(items.collect::<Result<_, _>>()?)
+            }
+            6 => {
+                let len = self.count()?;
+                // One by one: collecting them sorts them first.
+                let mut fields = serde_json::Map::new();
+                for _ in 0..len {
+                    fields.insert(self.text()?, self.json(depth + 1)?);
+                }
+                JsonValue::Object(fields)
             }
             _ => return Err(malformed()),
-        };
-        Ok(JsOwned::new(host, raw))
+        })
     }
 }
 
-fn decode(bytes: &[u8]) -> Result<Rc<Node>, PropError> {
+fn decode(bytes: &[u8]) -> Result<JsonValue, PropError> {
     let mut reader = Reader(bytes);
-    let node = reader.node(0)?;
-    reader.0.is_empty().then_some(node).ok_or_else(malformed)
+    let json = reader.json(0)?;
+    reader.0.is_empty().then_some(json).ok_or_else(malformed)
 }
 
-/// What a call throws, as a value.
-fn thrown_node(thrown: &Thrown) -> Rc<Node> {
+/// What a call throws, as it crosses.
+fn json_of_thrown(thrown: &Thrown) -> JsonValue {
     let (class, fields): (_, &[_]) = match thrown {
-        Thrown::Type(_) => ("TypeError", &[]),
-        Thrown::Range(_) => ("RangeError", &[]),
-        Thrown::Error(_) => ("Error", &[]),
-        Thrown::Fields(error) => (
-            match error.class {
-                ErrorClass::Type => "TypeError",
-                ErrorClass::Range => "RangeError",
-                ErrorClass::Error => "Error",
-            },
-            &error.fields,
-        ),
+        Thrown::Type(_) => (ErrorClass::Type, &[]),
+        Thrown::Range(_) => (ErrorClass::Range, &[]),
+        Thrown::Error(_) => (ErrorClass::Error, &[]),
+        Thrown::Fields(error) => (error.class, &error.fields),
     };
-    object([
-        ("class", Node::text(class)),
-        ("message", Node::text(thrown.message())),
-        (
-            "fields",
-            Rc::new(Node::Object(
-                fields
-                    .iter()
-                    .map(|(key, value)| ((*key).to_owned(), node_of_json(value)))
-                    .collect(),
-            )),
-        ),
-    ])
+    let class = match class {
+        ErrorClass::Type => "TypeError",
+        ErrorClass::Range => "RangeError",
+        ErrorClass::Error => "Error",
+    };
+    let fields = fields.iter();
+    let fields = fields.map(|(key, value)| ((*key).to_owned(), value.clone()));
+    json!({
+        "class": class,
+        "message": thrown.message(),
+        "fields": JsonValue::Object(fields.collect()),
+    })
 }
 
-fn thrown_of(node: &Node) -> Thrown {
-    let message = node.str("message").unwrap_or_default().to_owned();
-    let class = match node.str("class") {
-        Some("TypeError") => ErrorClass::Type,
-        Some("RangeError") => ErrorClass::Range,
+fn thrown_of(json: &JsonValue) -> Thrown {
+    let message = str_of(json, "message").to_owned();
+    let class = match str_of(json, "class") {
+        "TypeError" => ErrorClass::Type,
+        "RangeError" => ErrorClass::Range,
         _ => ErrorClass::Error,
     };
-    match node.field("fields").map(|fields| &**fields) {
-        Some(Node::Object(fields)) if !fields.is_empty() => Thrown::Fields(Box::new(ErrorFields {
+    match &json["fields"] {
+        JsonValue::Object(fields) if !fields.is_empty() => Thrown::Fields(Box::new(ErrorFields {
             class,
             message,
             fields: fields
                 .iter()
-                .map(|(key, value)| (name(key), value.to_json()))
+                .map(|(key, value)| (name(key), value.clone()))
                 .collect(),
         })),
         _ => match class {
@@ -668,6 +609,10 @@ fn thrown_of(node: &Node) -> Thrown {
             ErrorClass::Error => Thrown::Error(message),
         },
     }
+}
+
+fn str_of<'a>(json: &'a JsonValue, key: &str) -> &'a str {
+    json[key].as_str().unwrap_or_default()
 }
 
 /// `text` for as long as the process runs, kept once: the names a library
@@ -735,35 +680,49 @@ pub(crate) fn of_app<T>(found: Option<T>) -> Option<T> {
 static APP: OnceLock<&App> = OnceLock::new();
 
 /// An answer of the app, whose buffer goes back with it.
-struct Reply(&'static App, Told);
+struct Reply {
+    app: &'static App,
+    /// How it answered.
+    how: u32,
+    told: Told,
+}
 
 impl Reply {
+    #[inline]
     fn to(
         app: &'static App,
         host: *const c_void,
         question: Question,
         value: JsRaw,
-        text: &str,
+        with: JsRaw,
+        text: &[u8],
         len: usize,
     ) -> Reply {
-        Reply(
+        let mut reply = Reply {
             app,
-            (app.ask)(host, question as u32, value, text.as_ptr(), len),
-        )
+            how: NOTHING,
+            told: Told::EMPTY,
+        };
+        let (text, told) = (text.as_ptr(), &raw mut reply.told);
+        reply.how = (app.ask)(host, question as u32, value, with, text, len, told);
+        reply
     }
 
     fn bytes(&self) -> &[u8] {
         // SAFETY: the app's buffer, which lives until `free`.
-        unsafe { self.1.buffer.as_slice() }
+        unsafe { self.told.buffer.as_slice() }
     }
 
     fn text(&self) -> String {
-        String::from_utf8_lossy(self.bytes()).into_owned()
+        match std::str::from_utf8(self.bytes()) {
+            Ok(text) => text.to_owned(),
+            Err(_) => String::from_utf8_lossy(self.bytes()).into_owned(),
+        }
     }
 
     /// Itself, or the error it is.
     fn checked(self) -> Result<Reply, PropError> {
-        match self.1.kind {
+        match self.how {
             ERROR => Err(PropError(self.text())),
             _ => Ok(self),
         }
@@ -772,7 +731,7 @@ impl Reply {
     /// Itself, unless it is nothing. An error that the caller cannot pass on
     /// is no "nothing": the call throws it.
     fn some(self) -> Option<Reply> {
-        match self.1.kind {
+        match self.how {
             VALUE => Some(self),
             NOTHING => None,
             _ => panic!("{}", self.text()),
@@ -782,9 +741,9 @@ impl Reply {
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        let buffer = std::mem::replace(&mut self.1.buffer, Buffer::EMPTY);
+        let buffer = std::mem::replace(&mut self.told.buffer, Buffer::EMPTY);
         if !buffer.ptr.is_null() {
-            (self.0.free)(buffer);
+            (self.app.free)(buffer);
         }
     }
 }
@@ -793,7 +752,7 @@ impl Drop for Reply {
 /// library.
 fn of_this_app(question: Question) -> Option<Reply> {
     let app = APP.get()?;
-    Reply::to(app, std::ptr::null(), question, JsRaw([0; 2]), "", 0).some()
+    Reply::to(app, std::ptr::null(), question, NO_VALUE, NO_VALUE, &[], 0).some()
 }
 
 fn path_of_app(question: Question) -> Option<PathBuf> {
@@ -805,7 +764,7 @@ fn path_of_app(question: Question) -> Option<PathBuf> {
 pub(crate) fn clock_elapsed() -> Option<Duration> {
     let called = CALLED.with(Cell::get);
     let reply = called.then(|| of_this_app(Question::ClockElapsed))??;
-    Some(Duration::from_nanos(reply.1.number as u64))
+    Some(Duration::from_nanos(reply.told.value.0[0]))
 }
 
 /// [`crate::time::now`] without a clock of this thread's own. A manual one's
@@ -823,7 +782,7 @@ pub(crate) fn now() -> Instant {
 pub(crate) fn unix_ms() -> Option<f64> {
     let called = CALLED.with(Cell::get);
     let reply = called.then(|| of_this_app(Question::ClockUnix))??;
-    Some(reply.1.number)
+    Some(reply.told.number)
 }
 
 #[cfg(unix)]
@@ -932,7 +891,7 @@ fn is_this(app: &'static App) -> bool {
 }
 
 fn set_log_level(level: u32) {
-    if APP.get().is_none_or(|app| is_this(app)) {
+    if log::max_level() as u32 == level || APP.get().is_none_or(|app| is_this(app)) {
         return;
     }
     let level = log::LevelFilter::iter().nth(level as usize);
@@ -980,6 +939,7 @@ pub unsafe fn library(app: *const App, make: fn() -> Registry) -> *const Library
         describe,
         call,
         poll,
+        give,
         drop_task,
         free,
     };
@@ -1011,53 +971,51 @@ fn serve(set: &Registry) -> Served {
     let modules = modules
         .iter()
         .map(|module| describe_module(module, &mut functions));
-    let modules = Rc::new(Node::Array(modules.collect()));
+    let modules: Vec<_> = modules.collect();
     let (krate, version) = set
         .defining_crate()
         .map_or(("", ""), |c| (c.name, c.version));
-    let description = object([
-        ("specifier", Node::text(set.specifier().unwrap_or_default())),
-        ("crate", Node::text(krate)),
-        ("version", Node::text(version)),
-        ("nsh", Node::text(super::description::VERSION)),
-        ("modules", modules),
-    ]);
+    let description = json!({
+        "specifier": set.specifier().unwrap_or_default(),
+        "crate": krate,
+        "version": version,
+        "nsh": super::description::VERSION,
+        "modules": modules,
+    });
     Served {
         functions,
         description: encode(&description),
     }
 }
 
-fn describe_module(module: &ModuleSpec, functions: &mut Vec<FunctionCall>) -> Rc<Node> {
-    let flag = |b: bool| Rc::new(Node::Bool(b));
+fn describe_module(module: &ModuleSpec, functions: &mut Vec<FunctionCall>) -> JsonValue {
     let described = module.functions.iter().map(|f| {
         functions.push(f.call);
-        object([
-            ("name", Node::text(f.name)),
-            ("params", Rc::new(Node::Number(f.params.len() as f64))),
-            ("async", flag(f.kind == FunctionKind::Async)),
-            ("returns", flag(f.returns.is_some())),
-            ("getter", flag(f.getter)),
-            ("setter", flag(f.setter)),
-        ])
+        json!({
+            "name": f.name,
+            "params": f.params.len(),
+            "async": f.kind == FunctionKind::Async,
+            "returns": f.returns.is_some(),
+            "getter": f.getter,
+            "setter": f.setter,
+        })
     });
-    let described = Rc::new(Node::Array(described.collect()));
-    let constants = module.constants.iter().map(|c| {
-        let value = Rc::new(match c.value {
-            ConstantValue::Undefined => Node::Undefined,
-            ConstantValue::String(s) => Node::String(s.to_owned()),
-            ConstantValue::Number(n) => Node::Number(n),
-            ConstantValue::Bool(b) => Node::Bool(b),
-        });
-        object([("name", Node::text(c.name)), ("value", value)])
+    let described: Vec<_> = described.collect();
+    let constants = module.constants.iter().map(|c| match c.value {
+        ConstantValue::Undefined => json!({ "name": c.name }),
+        ConstantValue::String(s) => json!({ "name": c.name, "value": s }),
+        ConstantValue::Bool(b) => json!({ "name": c.name, "value": b }),
+        // Its bits: JSON has no `NaN` and no `Infinity`.
+        ConstantValue::Number(n) => json!({ "name": c.name, "bits": n.to_bits().to_string() }),
     });
-    object([
-        ("name", Node::text(module.name)),
-        ("flat", flag(module.flat)),
-        ("default", flag(module.default)),
-        ("functions", described),
-        ("constants", Rc::new(Node::Array(constants.collect()))),
-    ])
+    let constants: Vec<_> = constants.collect();
+    json!({
+        "name": module.name,
+        "flat": module.flat,
+        "default": module.default,
+        "functions": described,
+        "constants": constants,
+    })
 }
 
 extern "C" fn describe() -> Buffer {
@@ -1081,6 +1039,8 @@ extern "C" fn free(buffer: Buffer) {
 enum Running {
     Start(TaskStart),
     Future(ModuleFuture),
+    /// What it gives, until the app takes it.
+    Ready(Box<dyn ToJs>),
     Done,
 }
 
@@ -1088,22 +1048,19 @@ extern "C" fn call(function: u32, host: *const c_void, log: u32) -> Answer {
     set_log_level(log);
     let _called = Called::enter();
     let called = catch_unwind(AssertUnwindSafe(|| {
-        let host = LibraryHost {
-            app: APP.get().map(|app| (*app, host)),
-            ..LibraryHost::default()
-        };
+        let host = LibraryHost::of(host);
         let function = SERVED
             .get()
             .and_then(|s| s.functions.get(function as usize))
             .ok_or("the prebuilt nshm has no such function")?;
         match function {
-            FunctionCall::Sync(f) => Ok(Answer::of(Ok(host.node_of(f(&host)?)))),
+            FunctionCall::Sync(f) => Ok(Answer::value(f(&host)?)),
             FunctionCall::Async(start) | FunctionCall::Start(start) => {
                 let task = Box::new(Running::Start(start(&host)?));
                 Ok(Answer {
                     kind: TASK,
-                    buffer: Buffer::EMPTY,
                     task: Box::into_raw(task).cast(),
+                    ..Answer::PENDING
                 })
             }
             FunctionCall::Op(_) | FunctionCall::Library(_) => {
@@ -1113,7 +1070,7 @@ extern "C" fn call(function: u32, host: *const c_void, log: u32) -> Answer {
     }));
     called
         .unwrap_or_else(|payload| Err(panic_message(payload).into()))
-        .unwrap_or_else(|thrown| Answer::of(Err(thrown)))
+        .unwrap_or_else(|thrown| Answer::thrown(&thrown))
 }
 
 /// The app's waker as one of this library's.
@@ -1156,17 +1113,38 @@ extern "C" fn poll(task: *mut c_void, waking: Waking, log: u32) -> Answer {
             *task = Running::Future(start());
         }
         let Running::Future(future) = task else {
-            return Answer::of(Err("the task ended already".into()));
+            return Answer::thrown(&"the task ended already".into());
         };
         let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&waker)) else {
             return Answer::PENDING;
         };
         *task = Running::Done;
-        let host = LibraryHost::default();
-        let value = |value: Box<dyn ToJs>| Ok(host.node_of(value.to_js_value(&host)?.into_raw()));
-        Answer::of(result.and_then(value))
+        match result {
+            Ok(value) => {
+                *task = Running::Ready(value);
+                Answer::value(JsRaw([0; 2]))
+            }
+            Err(thrown) => Answer::thrown(&thrown),
+        }
     }));
-    polled.unwrap_or_else(|payload| Answer::of(Err(panic_message(payload).into())))
+    polled.unwrap_or_else(|payload| Answer::thrown(&panic_message(payload).into()))
+}
+
+extern "C" fn give(task: *mut c_void, host: *const c_void, log: u32) -> Answer {
+    set_log_level(log);
+    let _called = Called::enter();
+    // SAFETY: as in `poll`.
+    let task = unsafe { &mut *task.cast::<Running>() };
+    let given = catch_unwind(AssertUnwindSafe(|| {
+        let Running::Ready(value) = std::mem::replace(task, Running::Done) else {
+            return Err("the task has no value".into());
+        };
+        let host = LibraryHost::of(host);
+        Ok(Answer::value(value.to_js_value(&host)?.into_raw()))
+    }));
+    given
+        .unwrap_or_else(|payload| Err(panic_message(payload).into()))
+        .unwrap_or_else(|thrown: Thrown| Answer::thrown(&thrown))
 }
 
 extern "C" fn drop_task(task: *mut c_void) {
@@ -1177,243 +1155,242 @@ extern "C" fn drop_task(task: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| drop(task)));
 }
 
-/// The JS host the library's functions convert with: the values of the app's
-/// it reads, by asking the app, and those it makes, as [`Node`]s. Both live as
-/// long as the call.
-#[derive(Default)]
-struct LibraryHost {
-    values: RefCell<Vec<Held>>,
-    /// The app and its host of the call; none to convert a task's result.
-    app: Option<(&'static App, *const c_void)>,
-    /// How many of `values` are arguments: of a call without an app.
-    #[cfg(test)]
-    args: usize,
+/// What the app told of the value it gave last: its place in [`KINDS`], and
+/// what a boolean or a number is.
+#[derive(Clone, Copy)]
+struct Known {
+    value: JsRaw,
+    what: u32,
+    light: bool,
+    number: f64,
 }
 
-#[derive(Clone)]
-enum Held {
-    Made(Rc<Node>),
-    App(JsRaw),
+/// The JS host the library's functions convert with: the app's of the call,
+/// asked. Its values are the app's, and go to it as they are.
+struct LibraryHost {
+    app: &'static App,
+    host: *const c_void,
+    /// The value read last, which a conversion looks at next: it is asked
+    /// for once.
+    last: Cell<Option<Known>>,
 }
 
 fn cannot(what: &str) -> PropError {
     PropError(format!("{what} cannot cross from a prebuilt nshm"))
 }
 
-impl LibraryHost {
-    fn hold(&self, value: Held) -> JsRaw {
-        let mut values = self.values.borrow_mut();
-        values.push(value);
-        JsRaw([(values.len() - 1) as u64, 0])
-    }
-
-    fn put(&self, node: Rc<Node>) -> JsRaw {
-        self.hold(Held::Made(node))
-    }
-
-    fn held(&self, v: JsRaw) -> Held {
-        self.values.borrow()[v.0[0] as usize].clone()
-    }
-
-    fn node_of(&self, v: JsRaw) -> Rc<Node> {
-        made(self.held(v))
-    }
-
-    /// The node of a value given away: taken out, so that what is made of
-    /// it holds the only reference and changes in place.
-    fn taken(&self, v: JsRaw) -> Rc<Node> {
-        let gone = Held::Made(Rc::new(Node::Undefined));
-        let taken = std::mem::replace(&mut self.values.borrow_mut()[v.0[0] as usize], gone);
-        made(taken)
-    }
-
-    fn ask(&self, question: Question, v: JsRaw, text: &str, len: usize) -> Reply {
-        let (app, host) = self.app.expect("a value of the app's in its call");
-        Reply::to(app, host, question, v, text, len)
-    }
-
-    /// What `v` is as `question` asks: `own` of a value made here.
-    fn read<T>(
-        &self,
-        v: JsRaw,
-        question: Question,
-        own: impl FnOnce(&Node) -> Option<T>,
-        of: impl FnOnce(&Reply) -> T,
-    ) -> Option<T> {
-        match self.held(v) {
-            Held::Made(node) => own(&node),
-            Held::App(v) => self.ask(question, v, "", 0).some().map(|reply| of(&reply)),
-        }
-    }
+/// `values` as a question points at them.
+fn pointer_to(values: &[JsRaw]) -> JsRaw {
+    JsRaw([values.as_ptr() as u64, values.len() as u64])
 }
 
-fn made(held: Held) -> Rc<Node> {
-    match held {
-        Held::Made(node) => node,
-        Held::App(_) => panic!("an argument cannot be given back from a prebuilt nshm as it is"),
+impl LibraryHost {
+    fn of(host: *const c_void) -> LibraryHost {
+        LibraryHost {
+            app: APP.get().expect("the app gives its table before it calls"),
+            host,
+            last: Cell::new(None),
+        }
+    }
+
+    /// Asks for what each value of a large one takes, whose answer has no
+    /// buffer: it is not moved about.
+    #[inline]
+    fn value(
+        &self,
+        question: Question,
+        v: JsRaw,
+        with: JsRaw,
+        text: &[u8],
+        len: usize,
+    ) -> Result<Told, PropError> {
+        let mut told = Told::EMPTY;
+        let (text, out) = (text.as_ptr(), &raw mut told);
+        let how = (self.app.ask)(self.host, question as u32, v, with, text, len, out);
+        if how == VALUE {
+            return Ok(told);
+        }
+        Err(self.refused(how, told))
+    }
+
+    #[cold]
+    fn refused(&self, how: u32, told: Told) -> PropError {
+        let reply = Reply {
+            app: self.app,
+            how,
+            told,
+        };
+        reply.checked().err().unwrap_or_else(malformed)
+    }
+
+    fn about(&self, question: Question, v: JsRaw) -> Reply {
+        self.ask(question, v, NO_VALUE, &[], 0)
+    }
+
+    fn ask(&self, question: Question, v: JsRaw, with: JsRaw, text: &[u8], len: usize) -> Reply {
+        Reply::to(self.app, self.host, question, v, with, text, len)
+    }
+
+    fn known(&self, v: JsRaw) -> Option<Known> {
+        self.last.get().filter(|known| known.value.0 == v.0)
+    }
+
+    /// The value a question reads, kept as the last.
+    #[inline]
+    fn read(&self, question: Question, v: JsRaw, key: &str, at: usize) -> Result<JsRaw, PropError> {
+        let told = self.value(question, v, NO_VALUE, key.as_bytes(), at)?;
+        self.last.set(Some(Known {
+            value: told.value,
+            what: told.what,
+            light: told.light != 0,
+            number: told.number,
+        }));
+        Ok(told.value)
+    }
+
+    /// The bytes of `v`, copied from the app's at once.
+    fn taken(&self, question: Question, v: JsRaw) -> Option<Vec<u8>> {
+        extern "C" fn take(taking: *mut Taking, ptr: *const u8, len: usize) {
+            // SAFETY: `taken`'s, which waits for the answer, and bytes the
+            // app lends.
+            unsafe { (*taking).taken = std::slice::from_raw_parts(ptr, len).to_owned() };
+        }
+        let mut taking = Taking {
+            take,
+            taken: Vec::new(),
+        };
+        let with = JsRaw([(&raw mut taking) as u64, 0]);
+        self.ask(question, v, with, &[], 0).some()?;
+        Some(taking.taken)
+    }
+
+    /// Has the app make a value, or change one.
+    fn make(
+        &self,
+        question: Question,
+        v: JsRaw,
+        with: JsRaw,
+        text: &[u8],
+        len: usize,
+    ) -> Result<JsRaw, PropError> {
+        // What is taken may go, and a new one be where it was.
+        self.last.set(None);
+        Ok(self.value(question, v, with, text, len)?.value)
+    }
+
+    /// [`LibraryHost::make`] of what cannot fail.
+    fn made(&self, question: Question, with: JsRaw, len: usize) -> JsRaw {
+        self.make(question, NO_VALUE, with, &[], len)
+            .unwrap_or_else(|e| panic!("{}", e.0))
     }
 }
 
 impl JsHost for LibraryHost {
     fn kind(&self, v: JsRaw) -> JsKind {
-        let own = |node: &Node| {
-            Some(match node {
-                Node::Undefined => JsKind::Undefined,
-                Node::Null => JsKind::Null,
-                Node::Bool(_) => JsKind::Bool,
-                Node::Number(_) => JsKind::Number,
-                Node::String(_) => JsKind::String,
-                Node::Array(_) => JsKind::Array,
-                Node::Object(_) | Node::Bytes(_) | Node::Date(_) => JsKind::Object,
-            })
+        let what = match self.known(v) {
+            Some(known) => known.what,
+            None => match self.about(Question::Kind, v).some() {
+                Some(reply) => reply.told.number as u32,
+                None => return JsKind::Other,
+            },
         };
-        let of = |reply: &Reply| {
-            let kind = KINDS.get(reply.1.number as usize);
-            kind.copied().unwrap_or(JsKind::Other)
-        };
-        self.read(v, Question::Kind, own, of)
-            .unwrap_or(JsKind::Other)
+        KINDS.get(what as usize).copied().unwrap_or(JsKind::Other)
     }
 
     fn bool(&self, v: JsRaw) -> Option<bool> {
-        let own = |node: &Node| match node {
-            Node::Bool(b) => Some(*b),
-            _ => None,
-        };
-        self.read(v, Question::Bool, own, |reply| reply.1.number != 0.0)
+        if let Some(known) = self.known(v) {
+            return (known.what == BOOL).then_some(known.number != 0.0);
+        }
+        let reply = self.about(Question::Bool, v).some()?;
+        Some(reply.told.number != 0.0)
     }
 
     fn number(&self, v: JsRaw) -> Option<f64> {
-        let own = |node: &Node| match node {
-            Node::Number(n) => Some(*n),
-            _ => None,
-        };
-        self.read(v, Question::Number, own, |reply| reply.1.number)
+        if let Some(known) = self.known(v) {
+            return (known.what == NUMBER).then_some(known.number);
+        }
+        Some(self.about(Question::Number, v).some()?.told.number)
     }
 
     fn string(&self, v: JsRaw) -> Option<String> {
-        let own = |node: &Node| match node {
-            Node::String(s) => Some(s.clone()),
-            _ => None,
-        };
-        self.read(v, Question::String, own, Reply::text)
+        if self.known(v).is_some_and(|known| known.what != STRING) {
+            return None;
+        }
+        let taken = self.taken(Question::String, v)?;
+        // SAFETY: the app lent a `str`.
+        Some(unsafe { String::from_utf8_unchecked(taken) })
     }
 
     fn bytes(&self, v: JsRaw) -> Option<Vec<u8>> {
-        let own = |node: &Node| match node {
-            Node::Bytes(bytes) => Some(bytes.clone()),
-            _ => None,
-        };
-        self.read(v, Question::Bytes, own, |reply| reply.bytes().to_owned())
+        self.taken(Question::Bytes, v)
+    }
+
+    fn buffer(&self, v: JsRaw) -> Option<Vec<u8>> {
+        self.taken(Question::Buffer, v)
     }
 
     fn date(&self, v: JsRaw) -> Option<f64> {
-        let own = |node: &Node| match node {
-            Node::Date(millis) => Some(*millis),
-            _ => None,
-        };
-        self.read(v, Question::Date, own, |reply| reply.1.number)
+        Some(self.about(Question::Date, v).some()?.told.number)
+    }
+
+    fn class(&self, v: JsRaw) -> Option<JsClass> {
+        let reply = self.about(Question::Class, v).some()?;
+        Some(match reply.told.number as u32 {
+            VIEW => JsClass::View(name(&reply.text())),
+            place => CLASSES
+                .get(place as usize)
+                .copied()
+                .unwrap_or(JsClass::Object),
+        })
+    }
+
+    fn same_value(&self, a: JsRaw, b: JsRaw) -> bool {
+        let reply = self.ask(Question::Same, a, b, &[], 0).some();
+        reply.is_some_and(|reply| reply.told.number != 0.0)
     }
 
     fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError> {
-        match self.held(v) {
-            Held::Made(node) => Ok(match &*node {
-                Node::Array(items) => Some(items.len()),
-                _ => None,
-            }),
-            Held::App(v) => {
-                let reply = self.ask(Question::Len, v, "", 0).checked()?;
-                Ok(reply.some().map(|reply| reply.1.number as usize))
-            }
-        }
+        let reply = self.about(Question::Len, v).checked()?;
+        Ok(reply.some().map(|reply| reply.told.number as usize))
     }
 
     fn index(&self, v: JsRaw, i: usize) -> Result<JsRaw, PropError> {
-        match self.held(v) {
-            Held::Made(node) => {
-                let item = match &*node {
-                    Node::Array(items) => items.get(i).cloned(),
-                    _ => None,
-                };
-                Ok(item.map_or_else(|| self.undefined(), |item| self.put(item)))
-            }
-            Held::App(v) => {
-                let reply = self.ask(Question::Index, v, "", i).checked()?;
-                Ok(self.hold(Held::App(reply.1.value)))
-            }
-        }
+        self.read(Question::Index, v, "", i)
     }
 
     fn field(&self, v: JsRaw, key: &str) -> Result<JsRaw, PropError> {
-        match self.held(v) {
-            Held::Made(node) => {
-                let field = match &*node {
-                    // The last, as JS has it: `set_field` may have set one
-                    // twice.
-                    Node::Object(fields) => fields.iter().rfind(|(k, _)| k == key),
-                    _ => None,
-                };
-                Ok(field.map_or_else(|| self.undefined(), |(_, field)| self.put(field.clone())))
-            }
-            Held::App(v) => {
-                let reply = self.ask(Question::Field, v, key, key.len()).checked()?;
-                Ok(self.hold(Held::App(reply.1.value)))
-            }
-        }
+        self.read(Question::Field, v, key, key.len())
     }
 
     fn keys(&self, v: JsRaw) -> Result<Vec<String>, PropError> {
-        match self.held(v) {
-            Held::Made(node) => Ok(match &*node {
-                Node::Object(fields) => fields.iter().map(|(key, _)| key.clone()).collect(),
-                _ => Vec::new(),
-            }),
-            Held::App(v) => {
-                let reply = self.ask(Question::Keys, v, "", 0).checked()?;
-                let mut reader = Reader(reply.bytes());
-                if reader.tag()? != 8 {
-                    return Err(malformed());
-                }
-                let len = reader.count()?;
-                let key = |_| match reader.tag()? {
-                    5 => Ok(reader.str()?.to_owned()),
-                    _ => Err(malformed()),
-                };
-                (0..len).map(key).collect()
-            }
-        }
+        let reply = self.about(Question::Keys, v).checked()?;
+        let mut reader = Reader(reply.bytes());
+        (0..reader.count()?).map(|_| reader.text()).collect()
+    }
+
+    fn iterate(&self, v: JsRaw) -> Result<Option<Vec<JsRaw>>, PropError> {
+        let Some(reply) = self.about(Question::Iterate, v).checked()?.some() else {
+            return Ok(None);
+        };
+        let (values, _) = reply.bytes().as_chunks::<16>();
+        let word = |bytes: &[u8]| u64::from_ne_bytes(bytes.try_into().expect("8 bytes"));
+        let values = values.iter().map(|v| JsRaw([word(&v[..8]), word(&v[8..])]));
+        Ok(Some(values.collect()))
+    }
+
+    fn invoke(&self, v: JsRaw, name: &str, args: &[JsRaw]) -> Result<JsRaw, PropError> {
+        let (args, text) = (pointer_to(args), name.as_bytes());
+        self.make(Question::Invoke, v, args, text, name.len())
     }
 
     fn to_json(&self, v: JsRaw) -> Result<JsonValue, PropError> {
-        match self.held(v) {
-            Held::Made(node) => Ok(node.to_json()),
-            Held::App(v) => {
-                let reply = self.ask(Question::Json, v, "", 0).checked()?;
-                Ok(decode(reply.bytes())?.to_json())
-            }
-        }
+        decode(self.about(Question::Json, v).checked()?.bytes())
     }
 
     /// As the app's host shows it.
     fn describe(&self, v: JsRaw) -> String {
-        let own = |node: &Node| {
-            Some(match node {
-                Node::Undefined => "undefined".to_owned(),
-                Node::Null => "null".to_owned(),
-                Node::Bool(b) => b.to_string(),
-                Node::Number(n) if *n == f64::INFINITY => "Infinity".to_owned(),
-                Node::Number(n) if *n == f64::NEG_INFINITY => "-Infinity".to_owned(),
-                Node::Number(n) => n.to_string(),
-                Node::String(s) => match s.char_indices().nth(40) {
-                    Some((end, _)) => format!("{:?}", format!("{}…", &s[..end])),
-                    None => format!("{s:?}"),
-                },
-                Node::Array(_) => "an array".to_owned(),
-                Node::Object(_) | Node::Bytes(_) | Node::Date(_) => "an object".to_owned(),
-            })
-        };
-        self.read(v, Question::Describe, own, Reply::text)
-            .unwrap_or_default()
+        let reply = self.about(Question::Describe, v).some();
+        reply.map(|reply| reply.text()).unwrap_or_default()
     }
 
     fn style(&self, _v: JsRaw) -> Result<crate::StylePatch, PropError> {
@@ -1436,76 +1413,86 @@ impl JsHost for LibraryHost {
         None
     }
 
+    /// "No host keeps it" would be read as "there is no value".
+    fn retain(&self, _v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
+        panic!("{NO_APP}");
+    }
+
     fn free(&self, v: JsRaw) {
-        let held = {
-            let mut values = self.values.borrow_mut();
-            let at = v.0[0] as usize;
-            // Conversions free what they read last first: nothing grows with
-            // what an argument holds.
-            if at + 1 == values.len() {
-                values.pop()
-            } else {
-                let gone = Held::Made(Rc::new(Node::Undefined));
-                Some(std::mem::replace(&mut values[at], gone))
+        if let Some(known) = self.known(v) {
+            self.last.set(None);
+            if known.light {
+                return;
             }
-        };
-        if let Some(Held::App(v)) = held {
-            self.ask(Question::Free, v, "", 0);
         }
+        let _ = self.value(Question::Free, v, NO_VALUE, &[], 0);
     }
 
     fn undefined(&self) -> JsRaw {
-        self.put(Rc::new(Node::Undefined))
+        self.made(Question::Undefined, NO_VALUE, 0)
     }
 
     fn null(&self) -> JsRaw {
-        self.put(Rc::new(Node::Null))
+        self.made(Question::Null, NO_VALUE, 0)
     }
 
     fn new_bool(&self, b: bool) -> JsRaw {
-        self.put(Rc::new(Node::Bool(b)))
+        self.made(Question::NewBool, NO_VALUE, usize::from(b))
     }
 
     fn new_number(&self, n: f64) -> JsRaw {
-        self.put(Rc::new(Node::Number(n)))
-    }
-
-    fn new_string(&self, s: &str) -> Result<JsRaw, PropError> {
-        Ok(self.put(Node::text(s)))
-    }
-
-    fn new_bytes(&self, bytes: &[u8]) -> Result<JsRaw, PropError> {
-        Ok(self.put(Rc::new(Node::Bytes(bytes.to_owned()))))
+        self.made(Question::NewNumber, JsRaw([n.to_bits(), 0]), 0)
     }
 
     fn new_date(&self, millis: f64) -> Result<JsRaw, PropError> {
-        Ok(self.put(Rc::new(Node::Date(millis))))
+        let bits = JsRaw([millis.to_bits(), 0]);
+        self.make(Question::NewDate, NO_VALUE, bits, &[], 0)
+    }
+
+    fn new_string(&self, s: &str) -> Result<JsRaw, PropError> {
+        let text = s.as_bytes();
+        self.make(Question::NewString, NO_VALUE, NO_VALUE, text, text.len())
+    }
+
+    fn new_bytes(&self, bytes: &[u8]) -> Result<JsRaw, PropError> {
+        self.make(Question::NewBytes, NO_VALUE, NO_VALUE, bytes, bytes.len())
     }
 
     fn new_array(&self, items: Vec<JsRaw>) -> Result<JsRaw, PropError> {
-        let items = items.into_iter().map(|item| self.taken(item)).collect();
-        Ok(self.put(Rc::new(Node::Array(items))))
+        self.make(Question::NewArray, NO_VALUE, pointer_to(&items), &[], 0)
     }
 
     fn new_object(&self) -> Result<JsRaw, PropError> {
-        Ok(self.put(Rc::new(Node::Object(Vec::new()))))
+        self.make(Question::NewObject, NO_VALUE, NO_VALUE, &[], 0)
     }
 
     fn set_field(&self, obj: JsRaw, key: &str, value: JsRaw) -> Result<(), PropError> {
-        let value = self.taken(value);
-        let mut values = self.values.borrow_mut();
-        if let Held::Made(object) = &mut values[obj.0[0] as usize]
-            && let Node::Object(fields) = Rc::make_mut(object)
-        {
-            // One set again is there twice, and the app sets it twice too:
-            // looking for it would read a large map over for each key.
-            fields.push((key.to_owned(), value));
-        }
+        self.make(Question::SetField, obj, value, key.as_bytes(), key.len())?;
         Ok(())
     }
 
+    /// Made value by value: there is no second copy of it.
     fn json(&self, v: &JsonValue) -> Result<JsRaw, PropError> {
-        Ok(self.put(node_of_json(v)))
+        Ok(match v {
+            JsonValue::Null => self.null(),
+            JsonValue::Bool(b) => self.new_bool(*b),
+            JsonValue::Number(n) => self.new_number(n.as_f64().unwrap_or(f64::NAN)),
+            JsonValue::String(s) => self.new_string(s)?,
+            JsonValue::Array(items) => {
+                let items = items
+                    .iter()
+                    .map(|item| Ok(JsOwned::new(self, self.json(item)?)))
+                    .collect::<Result<Vec<_>, PropError>>()?;
+                self.new_array(items.into_iter().map(JsOwned::into_raw).collect())?
+            }
+            JsonValue::Object(fields) => {
+                let object = JsOwned::new(self, self.new_object()?);
+                for (key, value) in fields {
+                    self.set_field(object.get().raw(), key, self.json(value)?)?;
+                }
+                object.into_raw()
+            }
+        })
     }
 
     fn wrap(&self, _instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
@@ -1513,17 +1500,8 @@ impl JsHost for LibraryHost {
     }
 
     fn arg(&self, i: usize) -> JsRaw {
-        #[cfg(test)]
-        if i < self.args {
-            return JsRaw([i as u64, 0]);
-        }
-        if self.app.is_none() {
-            return self.undefined();
-        }
-        match self.ask(Question::Arg, JsRaw([0; 2]), "", i).some() {
-            Some(reply) => self.hold(Held::App(reply.1.value)),
-            None => self.undefined(),
-        }
+        self.read(Question::Arg, NO_VALUE, "", i)
+            .unwrap_or_else(|e| panic!("{}", e.0))
     }
 
     fn this(&self) -> JsRaw {
@@ -1534,6 +1512,12 @@ impl JsHost for LibraryHost {
     // what a host without an app answers would grant everything, or drop the
     // work without a word.
     fn system(&self) -> super::System {
+        panic!("{NO_APP}");
+    }
+
+    /// An image of the app's `URL.createObjectURL`: with none, a parameter
+    /// that takes one would get its URL as the address of a file.
+    fn image_blob(&self, _url: &str) -> Option<(Arc<str>, crate::ImageData)> {
         panic!("{NO_APP}");
     }
 
@@ -1565,96 +1549,164 @@ extern "C" fn ask(
     host: *const c_void,
     question: u32,
     value: JsRaw,
+    with: JsRaw,
     text: *const u8,
     len: usize,
-) -> Told {
+    told: *mut Told,
+) -> u32 {
+    // SAFETY: the library's, for this answer.
+    let told = unsafe { &mut *told };
     let answered = catch_unwind(AssertUnwindSafe(|| {
         let question = QUESTIONS.get(question as usize).copied();
         let question = question.ok_or_else(|| {
             PropError("a prebuilt nshm asks what this nsh does not know".to_owned())
         })?;
-        if let Some(told) = about_app(question) {
-            return Ok(told.unwrap_or(Told::NOTHING));
+        if let Question::DataDir
+        | Question::CacheDir
+        | Question::LogFile
+        | Question::ClockElapsed
+        | Question::ClockUnix = question
+        {
+            return Ok(about_app(question, told));
         }
         // SAFETY: the host `call_library` passed, in whose call the library
         // asks.
         let host = unsafe { *host.cast::<&dyn JsHost>() };
-        // SAFETY: the name of a field, which lives until this returns.
-        let key = || unsafe { std::slice::from_raw_parts(text, len) };
-        about_value(host, question, value, key, len)
+        // SAFETY: asked of a question with a text, which lives until this
+        // returns.
+        let text = || unsafe { std::slice::from_raw_parts(text, len) };
+        let key = || std::str::from_utf8(text()).map_err(|_| malformed());
+        // What each value of a large argument or result takes, apart from the
+        // rest and its larger frame.
+        match question {
+            Question::Index => told.read(host, host.index(value, len)?),
+            Question::Field => told.read(host, host.field(value, key()?)?),
+            Question::Free => host.free(value),
+            Question::NewNumber => told.value = host.new_number(f64::from_bits(with.0[0])),
+            Question::NewObject => told.value = host.new_object()?,
+            Question::SetField => host.set_field(value, key()?, with)?,
+            _ => return about_value(host, question, value, with, text, len, told),
+        }
+        Ok(Some(()))
     }));
-    let error = |text: String| Told {
-        kind: ERROR,
-        ..Told::bytes(text.into_bytes())
+    let error = match answered {
+        Ok(Ok(Some(()))) => return VALUE,
+        Ok(Ok(None)) => return NOTHING,
+        Ok(Err(refused)) => refused.0,
+        Err(payload) => panic_message(payload),
     };
-    match answered {
-        Ok(Ok(told)) => told,
-        Ok(Err(refused)) => error(refused.0),
-        Err(payload) => error(panic_message(payload)),
-    }
+    told.buffer = Buffer::of(error.into_bytes());
+    ERROR
 }
 
-/// The answer to a question about the app, which may be nothing; `None` for
-/// one about a value.
-fn about_app(question: Question) -> Option<Option<Told>> {
+/// The answer to a question about the app.
+fn about_app(question: Question, told: &mut Told) -> Option<()> {
     let dirs = super::engine_context::entered::<AppDirs>;
-    let path = |path: Option<PathBuf>| path.map(|path| Told::bytes(bytes_of(path)));
     let clock = crate::time::entered_manual;
-    Some(match question {
-        Question::DataDir => path(dirs().and_then(|dirs| dirs.data_dir.clone())),
-        Question::CacheDir => path(dirs().and_then(|dirs| dirs.cache_dir.clone())),
-        Question::LogFile => path(crate::log_file::path().map(Into::into)),
-        Question::ClockElapsed => clock().map(|(moved, _)| Told::number(moved.as_nanos() as f64)),
-        Question::ClockUnix => clock().map(|(_, unix_ms)| Told::number(unix_ms)),
+    let path = match question {
+        Question::DataDir => dirs()?.data_dir.clone()?,
+        Question::CacheDir => dirs()?.cache_dir.clone()?,
+        Question::LogFile => crate::log_file::path()?.into(),
+        Question::ClockElapsed => {
+            told.value.0[0] = clock()?.0.as_nanos() as u64;
+            return Some(());
+        }
+        Question::ClockUnix => {
+            told.number = clock()?.1;
+            return Some(());
+        }
         _ => return None,
-    })
+    };
+    told.buffer = Buffer::of(bytes_of(path));
+    Some(())
 }
 
+/// The answer to one about a value of `host`, or to make one, of those `ask`
+/// does not answer itself. `len` is the question's number where it has no
+/// text.
 fn about_value<'a>(
     host: &dyn JsHost,
     question: Question,
     v: JsRaw,
-    key: impl FnOnce() -> &'a [u8],
-    at: usize,
-) -> Result<Told, PropError> {
-    let text = |text: String| Told::bytes(text.into_bytes());
-    let told = match question {
-        Question::Arg => Some(Told::value(host.arg(at))),
-        Question::Kind => {
-            let kind = host.kind(v);
-            let at = KINDS.iter().position(|k| *k == kind);
-            at.map(|at| Told::number(at as f64))
-        }
-        Question::Bool => host.bool(v).map(|b| Told::number(f64::from(b))),
-        Question::Number => host.number(v).map(Told::number),
-        Question::String => host.string(v).map(text),
-        Question::Bytes => host.bytes(v).map(Told::bytes),
-        Question::Date => host.date(v).map(Told::number),
-        Question::Len => host.len(v)?.map(|len| Told::number(len as f64)),
-        Question::Index => Some(Told::value(host.index(v, at)?)),
-        Question::Field => {
-            let key = std::str::from_utf8(key()).map_err(|_| malformed())?;
-            Some(Told::value(host.field(v, key)?))
-        }
+    with: JsRaw,
+    text: impl Fn() -> &'a [u8],
+    len: usize,
+    told: &mut Told,
+) -> Result<Option<()>, PropError> {
+    let str = || std::str::from_utf8(text()).map_err(|_| malformed());
+    // SAFETY: asked of a question whose `with` points at values, which live
+    // until this returns.
+    let values =
+        || unsafe { std::slice::from_raw_parts(with.0[0] as *const JsRaw, with.0[1] as usize) };
+    let give = |bytes: &[u8]| {
+        let taking = with.0[0] as *mut Taking;
+        // SAFETY: asked of a question whose `with` points at one.
+        unsafe { ((*taking).take)(taking, bytes.as_ptr(), bytes.len()) };
+    };
+    // Sets one part of the answer; a question that finds nothing leaves.
+    macro_rules! tell {
+        ($part:ident: $what:expr) => {
+            match $what {
+                Some(what) => told.$part = what,
+                None => return Ok(None),
+            }
+        };
+    }
+    match question {
+        Question::Arg => told.read(host, host.arg(len)),
+        Question::Kind => told.number = f64::from(place_of(host.kind(v))),
+        Question::Bool => tell!(number: host.bool(v).map(f64::from)),
+        Question::Number => tell!(number: host.number(v)),
+        Question::String => return Ok(host.string(v).map(|s| give(s.as_bytes()))),
+        Question::Bytes => return Ok(host.bytes(v).map(|b| give(&b))),
+        Question::Buffer => return Ok(host.buffer(v).map(|b| give(&b))),
+        Question::Date => tell!(number: host.date(v)),
+        Question::Len => tell!(number: host.len(v)?.map(|len| len as f64)),
         Question::Keys => {
             let keys = host.keys(v)?;
             let mut out = Writer::default();
-            out.list(8, keys.len());
+            out.len(keys.len());
             for key in keys {
-                out.bytes(5, key.as_bytes());
+                out.text(&key);
             }
-            Some(Told::bytes(out.0))
+            told.buffer = Buffer::of(out.0);
         }
-        Question::Json => Some(Told::bytes(encode(&node_of_json(&host.to_json(v)?)))),
-        Question::Describe => Some(text(host.describe(v))),
-        Question::Free => {
-            host.free(v);
-            None
+        Question::Json => told.buffer = Buffer::of(encode(&host.to_json(v)?)),
+        Question::Describe => told.buffer = Buffer::of(host.describe(v).into_bytes()),
+        Question::Class => {
+            let Some(class) = host.class(v) else {
+                return Ok(None);
+            };
+            told.number = f64::from(match class {
+                JsClass::View(name) => {
+                    told.buffer = Buffer::of(name.into());
+                    VIEW
+                }
+                // One that is not in the list yet says nothing a library
+                // would know.
+                _ => CLASSES.iter().position(|c| *c == class).unwrap_or(0) as u32,
+            });
         }
-        // About no value: `about_app`'s.
-        _ => None,
-    };
-    Ok(told.unwrap_or(Told::NOTHING))
+        Question::Same => told.number = f64::from(host.same_value(v, with)),
+        Question::Iterate => {
+            let Some(values) = host.iterate(v)? else {
+                return Ok(None);
+            };
+            let words = values.iter().flat_map(|value| value.0);
+            told.buffer = Buffer::of(words.flat_map(u64::to_ne_bytes).collect());
+        }
+        Question::Invoke => told.value = host.invoke(v, str()?, values())?,
+        Question::Undefined => told.value = host.undefined(),
+        Question::Null => told.value = host.null(),
+        Question::NewBool => told.value = host.new_bool(len != 0),
+        Question::NewDate => told.value = host.new_date(f64::from_bits(with.0[0]))?,
+        Question::NewString => told.value = host.new_string(str()?)?,
+        Question::NewBytes => told.value = host.new_bytes(text())?,
+        Question::NewArray => told.value = host.new_array(values().to_vec())?,
+        // `ask` and `about_app` answer the others.
+        _ => return Ok(None),
+    }
+    Ok(Some(()))
 }
 
 extern "C" fn log_line(
@@ -1734,33 +1786,29 @@ fn call_library(f: &LibraryFunction, host: &dyn JsHost) -> Result<LibraryAnswer,
         };
         return Ok(LibraryAnswer::Task(Box::new(move || Box::pin(task))));
     }
-    let answered = Bytes::of(f.library, answer)?;
-    let mut reader = Reader(answered.as_slice());
-    Ok(LibraryAnswer::Value(reader.value(host, 0)?.into_raw()))
+    Ok(LibraryAnswer::Value(value_of(f.library, answer)?))
 }
 
-/// The value of an answer: the library's bytes, given back when dropped.
+/// The value of an answer, or what it throws.
+fn value_of(library: &'static Library, answer: Answer) -> Result<JsRaw, Thrown> {
+    match answer.kind {
+        VALUE => Ok(answer.value),
+        ERROR => {
+            let buffer = answer.buffer;
+            let bytes = Bytes { library, buffer };
+            Err(thrown_of(&decode(bytes.as_slice())?))
+        }
+        _ => Err(malformed().into()),
+    }
+}
+
+/// The library's bytes, given back when dropped.
 struct Bytes {
     library: &'static Library,
     buffer: Buffer,
 }
 
 impl Bytes {
-    fn of(library: &'static Library, answer: Answer) -> Result<Bytes, Thrown> {
-        let bytes = Bytes {
-            library,
-            buffer: answer.buffer,
-        };
-        match answer.kind {
-            VALUE => Ok(bytes),
-            ERROR => Err(match decode(bytes.as_slice()) {
-                Ok(node) => thrown_of(&node),
-                Err(malformed) => malformed.into(),
-            }),
-            _ => Err(malformed().into()),
-        }
-    }
-
     fn as_slice(&self) -> &[u8] {
         // SAFETY: the library's buffer, which lives until `free`.
         unsafe { self.buffer.as_slice() }
@@ -1774,17 +1822,24 @@ impl Drop for Bytes {
     }
 }
 
-/// Converted when JS receives it.
-impl ToJs for Bytes {
-    fn to_js_value<'a>(self: Box<Self>, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
-        Reader(self.as_slice()).value(host, 0)
-    }
-}
-
 /// A library's task, polled by the app's executor.
 struct LibraryTask {
     library: &'static Library,
+    /// Null once what it gives took it over.
     task: *mut c_void,
+}
+
+/// What a task gives: made when JS receives it, as from source.
+struct Given(LibraryTask);
+
+impl ToJs for Given {
+    fn to_js_value<'a>(self: Box<Self>, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let LibraryTask { library, task } = self.0;
+        let host_of_call = std::ptr::from_ref(&host).cast();
+        let answer = (library.give)(task, host_of_call, log::max_level() as u32);
+        let value = value_of(library, answer).map_err(|e| PropError(e.message().to_owned()))?;
+        Ok(JsOwned::new(host, value))
+    }
 }
 
 extern "C" fn wake(waker: *const c_void) {
@@ -1801,7 +1856,8 @@ extern "C" fn drop_waker(waker: *const c_void) {
 impl Future for LibraryTask {
     type Output = super::JsResult;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        assert!(!self.task.is_null(), "the task ended already");
         let waking = Waking {
             data: Box::into_raw(Box::new(cx.waker().clone()))
                 .cast_const()
@@ -1813,13 +1869,19 @@ impl Future for LibraryTask {
         if answer.kind == PENDING {
             return Poll::Pending;
         }
-        Poll::Ready(Bytes::of(self.library, answer).map(|bytes| Box::new(bytes) as Box<dyn ToJs>))
+        let library = self.library;
+        Poll::Ready(value_of(library, answer).map(|_| {
+            let task = std::mem::replace(&mut self.task, std::ptr::null_mut());
+            Box::new(Given(LibraryTask { library, task })) as Box<dyn ToJs>
+        }))
     }
 }
 
 impl Drop for LibraryTask {
     fn drop(&mut self) {
-        (self.library.drop_task)(self.task);
+        if !self.task.is_null() {
+            (self.library.drop_task)(self.task);
+        }
     }
 }
 
@@ -1852,36 +1914,38 @@ pub unsafe fn registry(entry: Entry) -> Result<Registry, String> {
         buffer: (library.describe)(),
     };
     let described = decode(bytes.as_slice()).map_err(|malformed| malformed.0)?;
-    let mut set = Registry::ui_set(name(described.str("specifier").unwrap_or_default()));
-    if let (Some(krate), Some(version)) = (described.str("crate"), described.str("version")) {
-        set.defined_by(SetCrate::new(name(krate), name(version)));
-    }
+    let mut set = Registry::ui_set(name(str_of(&described, "specifier")));
+    set.defined_by(SetCrate::new(
+        name(str_of(&described, "crate")),
+        name(str_of(&described, "version")),
+    ));
     let mut index = 0;
-    for module in described.items("modules") {
+    for module in items_of(&described, "modules") {
         set.library_module(module_of(library, module, &mut index));
     }
     Ok(set)
 }
 
-fn module_of(library: &'static Library, module: &Node, index: &mut u32) -> ModuleSpec {
+fn items_of<'a>(json: &'a JsonValue, key: &str) -> &'a [JsonValue] {
+    json[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn module_of(library: &'static Library, module: &JsonValue, index: &mut u32) -> ModuleSpec {
     let mut spec = ModuleSpec {
-        name: name(module.str("name").unwrap_or_default()),
-        flat: module.flag("flat"),
-        default: module.flag("default"),
+        name: name(str_of(module, "name")),
+        flat: module["flat"] == true,
+        default: module["default"] == true,
         ..ModuleSpec::default()
     };
-    for f in module.items("functions") {
-        let params = match f.field("params").map(|n| &**n) {
-            Some(Node::Number(n)) => *n as usize,
-            _ => 0,
-        };
-        let is_async = f.flag("async");
+    for f in items_of(module, "functions") {
+        let params = f["params"].as_u64().unwrap_or_default() as usize;
+        let is_async = f["async"] == true;
         spec.functions.push(FunctionSpec {
-            name: name(f.str("name").unwrap_or_default()),
+            name: name(str_of(f, "name")),
             doc: "",
             // The toolchain declares them from the nshm's description.
             params: vec![("", String::new(), false); params],
-            returns: f.flag("returns").then(String::new),
+            returns: (f["returns"] == true).then(String::new),
             kind: if is_async {
                 FunctionKind::Async
             } else {
@@ -1893,20 +1957,21 @@ fn module_of(library: &'static Library, module: &Node, index: &mut u32) -> Modul
                 is_async,
                 call: call_library,
             }))),
-            getter: f.flag("getter"),
-            setter: f.flag("setter"),
+            getter: f["getter"] == true,
+            setter: f["setter"] == true,
             overloads: Vec::new(),
         });
         *index += 1;
     }
-    for c in module.items("constants") {
-        let value = match c.field("value").map(|value| &**value) {
-            Some(Node::String(s)) => ConstantValue::String(name(s)),
-            Some(Node::Number(n)) => ConstantValue::Number(*n),
-            Some(Node::Bool(b)) => ConstantValue::Bool(*b),
+    for c in items_of(module, "constants") {
+        let bits = c["bits"].as_str().and_then(|bits| bits.parse().ok());
+        let value = match (&c["value"], bits) {
+            (JsonValue::String(s), _) => ConstantValue::String(name(s)),
+            (JsonValue::Bool(b), _) => ConstantValue::Bool(*b),
+            (_, Some(bits)) => ConstantValue::Number(f64::from_bits(bits)),
             _ => ConstantValue::Undefined,
         };
-        let constant = name(c.str("name").unwrap_or_default());
+        let constant = name(str_of(c, "name"));
         spec.constants.push(Constant::new(constant, "", value));
     }
     spec

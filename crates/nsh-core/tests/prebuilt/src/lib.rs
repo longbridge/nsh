@@ -4,10 +4,14 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
+    time::{Duration, SystemTime},
 };
 
 use nsh_core::{
-    element::{access, background, blocking, log_file},
+    JsonValue,
+    element::{
+        JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes, access, background, blocking, log_file,
+    },
     prelude::*,
 };
 
@@ -40,6 +44,18 @@ impl Abi {
     /// Each byte plus one.
     pub fn next(bytes: Vec<u8>) -> Vec<u8> {
         bytes.iter().map(|b| b.wrapping_add(1)).collect()
+    }
+    /// A day later.
+    pub fn day(date: SystemTime) -> SystemTime {
+        date + Duration::from_secs(86_400)
+    }
+    /// The same value.
+    pub fn echo(value: JsonValue) -> JsonValue {
+        value
+    }
+    /// What it is, by every question a value answers.
+    pub fn look(given: Look) -> Look {
+        given
     }
     /// Fails.
     pub fn refuse(path: String) -> Result<(), JsError> {
@@ -86,6 +102,36 @@ impl Abi {
     }
 }
 
+/// What a conversion of the nshm's own reads of a value.
+pub struct Look(Vec<String>);
+
+impl JsValue for Look {
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        let mut found = vec![
+            format!("{:?} {:?}", value.kind(), value.class()),
+            format!("{:?} {:?}", value.as_bytes(), value.as_buffer()),
+            format!("{} {}", value.same_value(value), value.describe()),
+        ];
+        let called = value.invoke("call", &[value])?;
+        let args = called.get().field("call")?;
+        for arg in args.get().iterate()?.unwrap_or_default() {
+            found.push(format!("{}", arg.get().same_value(value)));
+        }
+        if let Err(e) = value.field("thrower") {
+            found.push(e.0);
+        }
+        Ok(Look(found))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        self.0.to_js(host)
+    }
+
+    fn ts_type(_: &mut TsTypes) -> String {
+        "unknown".to_owned()
+    }
+}
+
 struct Thread(Arc<Mutex<(bool, Option<Waker>)>>);
 
 impl Thread {
@@ -93,7 +139,7 @@ impl Thread {
         let state = Arc::new(Mutex::new((text.is_empty(), None::<Waker>)));
         let there = state.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
             let mut state = there.lock().unwrap();
             state.0 = true;
             if let Some(waker) = state.1.take() {

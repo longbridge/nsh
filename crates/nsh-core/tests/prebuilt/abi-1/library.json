@@ -13,7 +13,7 @@
           "name": "acme-abi",
           "version": "1.0.0"
         },
-        "declarations": "/** An entry. */\nexport interface Entry {\n  /** Its name. */\n  name: string;\n  /** Its size, if known. */\n  size?: number | null;\n}\n\n/** One function of each kind. */\nexport interface AbiModule {\n  /** Twice the sizes. */\n  double(entries: (Entry)[]): (Entry)[];\n  /** Each byte plus one. */\n  next(bytes: Uint8Array): Uint8Array;\n  /** Fails. */\n  refuse(path: string): void;\n  /** Panics. */\n  boom(): void;\n  /** Asks the app what it may do: refused. */\n  allowed(): boolean;\n  /** Where the app keeps its files: read in the call, then on another thread. */\n  directories(): Promise<(string | null)[]>;\n  /** Logs a line. */\n  log(line: string): void;\n  /** The time, in milliseconds since the Unix epoch. */\n  time(): number;\n  /** Waits for work on the runtime's threads. */\n  works(): Promise<number>;\n  /** Waits for another thread. */\n  later(text: string): Promise<string>;\n  /** The most. */\n  readonly MOST: number;\n}\n\n/** One function of each kind. */\nexport declare const Abi: AbiModule;\n\n",
+        "declarations": "/** An entry. */\nexport interface Entry {\n  /** Its name. */\n  name: string;\n  /** Its size, if known. */\n  size?: number | null;\n}\n\n/** One function of each kind. */\nexport interface AbiModule {\n  /** Twice the sizes. */\n  double(entries: (Entry)[]): (Entry)[];\n  /** Each byte plus one. */\n  next(bytes: Uint8Array): Uint8Array;\n  /** A day later. */\n  day(date: Date): Date;\n  /** The same value. */\n  echo(value: unknown): unknown;\n  /** What it is, by every question a value answers. */\n  look(given: unknown): unknown;\n  /** Fails. */\n  refuse(path: string): void;\n  /** Panics. */\n  boom(): void;\n  /** Asks the app what it may do: refused. */\n  allowed(): boolean;\n  /** Where the app keeps its files: read in the call, then on another thread. */\n  directories(): Promise<(string | null)[]>;\n  /** Logs a line. */\n  log(line: string): void;\n  /** The time, in milliseconds since the Unix epoch. */\n  time(): number;\n  /** Waits for work on the runtime's threads. */\n  works(): Promise<number>;\n  /** Waits for another thread. */\n  later(text: string): Promise<string>;\n  /** The most. */\n  readonly MOST: number;\n}\n\n/** One function of each kind. */\nexport declare const Abi: AbiModule;\n\n",
         "exports": [
           {
             "kind": "module",
@@ -131,7 +131,7 @@
     "bitflags 1.3.2",
     "bitflags 2.13.4",
     "block-buffer 0.12.3",
-    "brotli-decompressor 6.4.2",
+    "brotli-decompressor 6.4.3",
     "bstr 1.14.0",
     "bytemuck 1.25.2",
     "bytemuck_derive 1.12.1",

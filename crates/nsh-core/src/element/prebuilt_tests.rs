@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, SystemTime},
@@ -9,6 +10,297 @@ use crate::element::{
     CallCx, JsError, JsObject, ParentElement as _, System, component, module, text, view,
 };
 
+/// A value of the app's engine in these tests.
+#[derive(Clone, Debug, PartialEq)]
+enum Node {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Bytes(Vec<u8>),
+    Date(f64),
+    Array(Vec<Rc<Node>>),
+    Object(Vec<(String, Rc<Node>)>),
+}
+
+/// The app's host in these tests: its values are [`Node`]s, which live as
+/// long as it does. It counts the ones to be freed, as an engine would.
+#[derive(Default)]
+struct NodeHost {
+    values: RefCell<Vec<Rc<Node>>>,
+    args: usize,
+    owned: Cell<isize>,
+}
+
+impl NodeHost {
+    /// The host of a call of `args`.
+    fn with_args(args: Vec<Node>) -> NodeHost {
+        NodeHost {
+            args: args.len(),
+            values: RefCell::new(args.into_iter().map(Rc::new).collect()),
+            owned: Cell::new(0),
+        }
+    }
+
+    fn put(&self, node: Node) -> JsRaw {
+        self.hold(Rc::new(node))
+    }
+
+    fn hold(&self, node: Rc<Node>) -> JsRaw {
+        self.count(&node, 1);
+        let mut values = self.values.borrow_mut();
+        values.push(node);
+        JsRaw([values.len() as u64 - 1, 7])
+    }
+
+    fn count(&self, node: &Node, by: isize) {
+        if !matches!(
+            node,
+            Node::Undefined | Node::Null | Node::Bool(_) | Node::Number(_)
+        ) {
+            self.owned.set(self.owned.get() + by);
+        }
+    }
+
+    fn at(&self, v: JsRaw) -> Rc<Node> {
+        assert_eq!(v.0[1], 7, "a value of this host");
+        self.values.borrow()[v.0[0] as usize].clone()
+    }
+
+    fn taken(&self, v: JsRaw) -> Rc<Node> {
+        let node = self.at(v);
+        self.count(&node, -1);
+        node
+    }
+}
+
+impl JsHost for NodeHost {
+    fn kind(&self, v: JsRaw) -> JsKind {
+        match &*self.at(v) {
+            Node::Undefined => JsKind::Undefined,
+            Node::Null => JsKind::Null,
+            Node::Bool(_) => JsKind::Bool,
+            Node::Number(_) => JsKind::Number,
+            Node::String(_) => JsKind::String,
+            Node::Array(_) => JsKind::Array,
+            Node::Object(_) | Node::Bytes(_) | Node::Date(_) => JsKind::Object,
+        }
+    }
+
+    fn bool(&self, v: JsRaw) -> Option<bool> {
+        match &*self.at(v) {
+            Node::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn number(&self, v: JsRaw) -> Option<f64> {
+        match &*self.at(v) {
+            Node::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn string(&self, v: JsRaw) -> Option<String> {
+        match &*self.at(v) {
+            Node::String(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    fn bytes(&self, v: JsRaw) -> Option<Vec<u8>> {
+        match &*self.at(v) {
+            Node::Bytes(bytes) => Some(bytes.clone()),
+            _ => None,
+        }
+    }
+
+    /// Of a date too, unlike its bytes.
+    fn buffer(&self, v: JsRaw) -> Option<Vec<u8>> {
+        match &*self.at(v) {
+            Node::Date(millis) => Some(millis.to_le_bytes().to_vec()),
+            _ => self.bytes(v),
+        }
+    }
+
+    fn date(&self, v: JsRaw) -> Option<f64> {
+        match &*self.at(v) {
+            Node::Date(millis) => Some(*millis),
+            _ => None,
+        }
+    }
+
+    fn class(&self, v: JsRaw) -> Option<JsClass> {
+        match &*self.at(v) {
+            Node::Object(fields) if fields.is_empty() => Some(JsClass::ArrayBuffer),
+            Node::Object(_) => Some(JsClass::Map),
+            Node::Bytes(_) => Some(JsClass::View("Uint8Array")),
+            _ => None,
+        }
+    }
+
+    fn same_value(&self, a: JsRaw, b: JsRaw) -> bool {
+        Rc::ptr_eq(&self.at(a), &self.at(b))
+    }
+
+    fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError> {
+        Ok(match &*self.at(v) {
+            Node::Array(items) => Some(items.len()),
+            _ => None,
+        })
+    }
+
+    fn index(&self, v: JsRaw, i: usize) -> Result<JsRaw, PropError> {
+        Ok(match &*self.at(v) {
+            Node::Array(items) if i < items.len() => self.hold(items[i].clone()),
+            _ => self.undefined(),
+        })
+    }
+
+    fn field(&self, v: JsRaw, key: &str) -> Result<JsRaw, PropError> {
+        if key == "thrower" {
+            return Err(PropError("the getter threw".to_owned()));
+        }
+        Ok(match &*self.at(v) {
+            Node::Object(fields) => match fields.iter().find(|(k, _)| k == key) {
+                Some((_, value)) => self.hold(value.clone()),
+                None => self.undefined(),
+            },
+            _ => self.undefined(),
+        })
+    }
+
+    fn keys(&self, v: JsRaw) -> Result<Vec<String>, PropError> {
+        Ok(match &*self.at(v) {
+            Node::Object(fields) => fields.iter().map(|(key, _)| key.clone()).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    /// Calls of anything give its arguments.
+    fn invoke(&self, _: JsRaw, name: &str, args: &[JsRaw]) -> Result<JsRaw, PropError> {
+        let args = args.iter().map(|arg| self.at(*arg)).collect();
+        let called = vec![(name.to_owned(), Rc::new(Node::Array(args)))];
+        Ok(self.put(Node::Object(called)))
+    }
+
+    fn to_json(&self, v: JsRaw) -> Result<JsonValue, PropError> {
+        fn json(node: &Node) -> JsonValue {
+            match node {
+                Node::Bool(b) => JsonValue::from(*b),
+                Node::Number(n) if n.fract() == 0.0 => JsonValue::from(*n as i64),
+                Node::Number(n) => JsonValue::from(*n),
+                Node::String(s) => JsonValue::from(s.clone()),
+                Node::Array(items) => items.iter().map(|item| json(item)).collect(),
+                Node::Object(fields) => {
+                    let fields = fields.iter().map(|(key, value)| (key.clone(), json(value)));
+                    JsonValue::Object(fields.collect())
+                }
+                _ => JsonValue::Null,
+            }
+        }
+        Ok(json(&self.at(v)))
+    }
+
+    fn describe(&self, v: JsRaw) -> String {
+        format!("{:?}", self.at(v))
+    }
+
+    fn style(&self, _: JsRaw) -> Result<crate::StylePatch, PropError> {
+        unreachable!("no style crosses")
+    }
+
+    fn node(&self, _: JsRaw) -> Option<NodeId> {
+        None
+    }
+
+    fn node_value(&self, _: NodeId) -> JsRaw {
+        self.null()
+    }
+
+    fn instance(&self, _: JsRaw) -> Option<Rc<dyn ClassInstance>> {
+        None
+    }
+
+    fn callback(&self, _: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
+        None
+    }
+
+    fn free(&self, v: JsRaw) {
+        self.taken(v);
+    }
+
+    fn undefined(&self) -> JsRaw {
+        self.put(Node::Undefined)
+    }
+
+    fn null(&self) -> JsRaw {
+        self.put(Node::Null)
+    }
+
+    fn new_bool(&self, b: bool) -> JsRaw {
+        self.put(Node::Bool(b))
+    }
+
+    fn new_number(&self, n: f64) -> JsRaw {
+        self.put(Node::Number(n))
+    }
+
+    fn new_string(&self, s: &str) -> Result<JsRaw, PropError> {
+        Ok(self.put(string(s)))
+    }
+
+    fn new_bytes(&self, bytes: &[u8]) -> Result<JsRaw, PropError> {
+        Ok(self.put(Node::Bytes(bytes.to_owned())))
+    }
+
+    fn new_date(&self, millis: f64) -> Result<JsRaw, PropError> {
+        Ok(self.put(Node::Date(millis)))
+    }
+
+    fn new_array(&self, items: Vec<JsRaw>) -> Result<JsRaw, PropError> {
+        let items = items.into_iter().map(|item| self.taken(item)).collect();
+        Ok(self.put(Node::Array(items)))
+    }
+
+    fn new_object(&self) -> Result<JsRaw, PropError> {
+        Ok(self.put(Node::Object(Vec::new())))
+    }
+
+    fn set_field(&self, obj: JsRaw, key: &str, value: JsRaw) -> Result<(), PropError> {
+        let value = self.taken(value);
+        if let Node::Object(fields) = Rc::make_mut(&mut self.values.borrow_mut()[obj.0[0] as usize])
+        {
+            fields.push((key.to_owned(), value));
+        }
+        Ok(())
+    }
+
+    fn json(&self, _: &JsonValue) -> Result<JsRaw, PropError> {
+        unreachable!("a library makes JSON value by value")
+    }
+
+    fn wrap(&self, _: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
+        unreachable!("no instance crosses")
+    }
+
+    fn arg(&self, i: usize) -> JsRaw {
+        if i < self.args {
+            return JsRaw([i as u64, 7]);
+        }
+        self.undefined()
+    }
+
+    fn this(&self) -> JsRaw {
+        self.undefined()
+    }
+
+    fn construct(&self, _: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
+        unreachable!("no instance crosses")
+    }
+}
+
 /// A row.
 #[derive(Clone, Debug, PartialEq, JsObject)]
 struct Row {
@@ -16,6 +308,36 @@ struct Row {
     name: String,
     /// How many.
     count: Option<u32>,
+}
+
+/// What a conversion of the nshm's own reads of a value.
+struct Look(Vec<String>);
+
+impl crate::element::JsValue for Look {
+    fn from_js(value: crate::element::JsIn<'_>) -> Result<Self, PropError> {
+        let mut found = vec![
+            format!("{:?} {:?}", value.kind(), value.class()),
+            format!("{:?} {:?}", value.as_bytes(), value.as_buffer()),
+            format!("{} {}", value.same_value(value), value.describe()),
+        ];
+        let called = value.invoke("call", &[value])?;
+        let args = called.get().field("call")?;
+        for arg in args.get().iterate()?.unwrap_or_default() {
+            found.push(format!("{}", arg.get().same_value(value)));
+        }
+        if let Err(e) = value.field("thrower") {
+            found.push(e.0);
+        }
+        Ok(Look(found))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        self.0.to_js(host)
+    }
+
+    fn ts_type(_: &mut crate::element::TsTypes) -> String {
+        "unknown".to_owned()
+    }
 }
 
 /// Text helpers.
@@ -172,6 +494,21 @@ impl Format {
         there.await.unwrap()
     }
 
+    /// What it is, by every question a value answers.
+    pub(crate) fn looks(given: Look) -> Look {
+        given
+    }
+
+    /// The same value.
+    pub(crate) async fn given_later(value: JsonValue) -> JsonValue {
+        value
+    }
+
+    /// Nested deeper than anything that is encoded.
+    pub(crate) fn nested() -> JsonValue {
+        (0..2 * MAX_DEPTH).fold(JsonValue::Null, |inner, _| JsonValue::Array(vec![inner]))
+    }
+
     /// How many.
     pub(crate) fn count(rows: Vec<Row>) -> usize {
         rows.len()
@@ -235,31 +572,21 @@ fn called(name: &str, args: Vec<Node>) -> Result<Node, Thrown> {
     called_in(&loaded(), name, args)
 }
 
-/// The host of a call of `args`, which are its own values.
-fn with_args(args: Vec<Node>) -> LibraryHost {
-    LibraryHost {
-        args: args.len(),
-        values: RefCell::new(
-            args.into_iter()
-                .map(|arg| Held::Made(Rc::new(arg)))
-                .collect(),
-        ),
-        app: None,
-    }
-}
-
 fn called_in(set: &Registry, name: &str, args: Vec<Node>) -> Result<Node, Thrown> {
-    // The app's side reads values the same way through any host.
-    let host = with_args(args);
-    let raw = match function(set, name).call(&host)? {
-        LibraryAnswer::Value(raw) => raw,
-        LibraryAnswer::Task(start) => {
-            let runtime = tokio::runtime::Builder::new_current_thread().build();
-            let value = runtime.unwrap().block_on(start())?;
-            value.to_js_value(&host)?.into_raw()
-        }
-    };
-    Ok(Rc::unwrap_or_clone(host.node_of(raw)))
+    let host = NodeHost::with_args(args);
+    let called = (|| {
+        let raw = match function(set, name).call(&host)? {
+            LibraryAnswer::Value(raw) => raw,
+            LibraryAnswer::Task(start) => {
+                let runtime = tokio::runtime::Builder::new_current_thread().build();
+                let value = runtime.unwrap().block_on(start())?;
+                value.to_js_value(&host)?.into_raw()
+            }
+        };
+        Ok(Node::clone(&host.taken(raw)))
+    })();
+    assert_eq!(host.owned.get(), 0, "`{name}` frees what it reads");
+    called
 }
 
 fn string(text: &str) -> Node {
@@ -311,7 +638,7 @@ fn values_cross_both_ways() {
     let rows = |items: Vec<Node>| Node::Array(items.into_iter().map(Rc::new).collect());
     let given = rows(vec![row("a", Node::Number(1.0)), row("é", Node::Undefined)]);
     let own = {
-        let host = LibraryHost::default();
+        let host = NodeHost::default();
         let made = vec![
             Row {
                 name: "a".to_owned(),
@@ -324,7 +651,7 @@ fn values_cross_both_ways() {
         ];
         use crate::element::JsValue;
         let raw = made.to_js(&host).unwrap().into_raw();
-        Rc::unwrap_or_clone(host.node_of(raw))
+        Node::clone(&host.taken(raw))
     };
     assert_eq!(called("more", vec![given]), Ok(own));
     assert_eq!(
@@ -345,7 +672,7 @@ fn values_cross_both_ways() {
 fn a_call_throws_as_the_nshms_own_code_does() {
     // What the function throws when the app links its source.
     let own = |name: &str, args: Vec<Node>| {
-        let host = with_args(args);
+        let host = NodeHost::with_args(args);
         let modules = set().module_specs();
         let f = modules[0].functions.iter().find(|f| f.name == name);
         let FunctionCall::Sync(f) = f.unwrap().call else {
@@ -426,11 +753,11 @@ fn a_function_reads_the_apps_clock() {
     use crate::time::{self, Clock};
     let clock = Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(5));
     let _entered = clock.enter();
-    let asked = |question| of_this_app(question).map(|reply| reply.1.number);
+    let asked = |question| of_this_app(question).unwrap();
     loaded();
     clock.advance_to(clock.now() + Duration::from_millis(250));
-    assert_eq!(asked(Question::ClockElapsed), Some(250e6));
-    assert_eq!(asked(Question::ClockUnix), Some(5250.0));
+    assert_eq!(asked(Question::ClockElapsed).told.value.0[0], 250_000_000);
+    assert_eq!(asked(Question::ClockUnix).told.number, 5250.0);
     let now = {
         let _called = Called::enter();
         assert_eq!(super::unix_ms(), Some(5250.0));
@@ -447,8 +774,10 @@ fn a_function_reads_the_apps_clock() {
 /// What this nsh does not know is no "nothing".
 #[test]
 fn an_unknown_question_is_an_error() {
-    let told = ask(std::ptr::null(), 1000, JsRaw([0; 2]), std::ptr::null(), 0);
-    let reply = Reply(&THIS_APP, told);
+    let (host, none, mut told) = (std::ptr::null(), std::ptr::null(), Told::EMPTY);
+    let how = ask(host, 1000, NO_VALUE, NO_VALUE, none, 0, &raw mut told);
+    let app = &THIS_APP;
+    let reply = Reply { app, how, told };
     assert!(
         reply
             .checked()
@@ -495,6 +824,49 @@ fn an_argument_is_read_as_it_is_asked_for() {
     assert_eq!(called("count", vec![rows]), Ok(Node::Number(50.0)));
 }
 
+/// A conversion written by hand asks as it does from source.
+#[test]
+fn a_value_answers_every_question() {
+    for given in [
+        fields(vec![("a", Node::Null)]),
+        fields(vec![]),
+        Node::Bytes(vec![1, 2]),
+        Node::Date(1.0),
+        Node::Bool(true),
+        string("a"),
+    ] {
+        assert_eq!(called("looks", vec![given.clone()]), Ok(looked(given)));
+    }
+}
+
+/// A result is made in the app's engine, as deep and as late as from source.
+#[test]
+fn a_result_is_the_apps_value() {
+    let mut nested = called("nested", vec![]).unwrap();
+    for _ in 0..2 * MAX_DEPTH {
+        let Node::Array(items) = nested else {
+            panic!("not as deep")
+        };
+        nested = Node::clone(&items[0]);
+    }
+    assert_eq!(nested, Node::Null);
+    let value = fields(vec![("a", Node::Array(vec![Rc::new(Node::Bool(true))]))]);
+    assert_eq!(called("givenLater", vec![value.clone()]), Ok(value));
+    // One nobody takes goes with its task.
+    let host = NodeHost::with_args(vec![string("a")]);
+    let Ok(LibraryAnswer::Task(start)) = function(&loaded(), "givenLater").call(&host) else {
+        panic!("no task")
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut task = start();
+    assert!(matches!(task.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    // The library is not asked again about a task it gave away.
+    let again = catch_unwind(AssertUnwindSafe(|| {
+        drop(task.as_mut().poll(&mut cx));
+    }));
+    assert!(again.is_err());
+}
+
 #[test]
 fn a_task_waits_and_wakes_the_app() {
     assert_eq!(called("later", vec![string("hi")]), Ok(string("later hi")));
@@ -515,7 +887,7 @@ fn a_task_waits_and_wakes_the_app() {
 
 #[test]
 fn a_task_the_app_ends_drops_what_it_holds() {
-    let host = LibraryHost::default();
+    let host = NodeHost::default();
     let Ok(LibraryAnswer::Task(start)) = function(&loaded(), "never").call(&host) else {
         panic!("no task")
     };
@@ -532,18 +904,19 @@ fn bytes_of_another_build_are_refused() {
     for bytes in [
         &[][..],
         &[99],
+        &[9],
         // A string longer than what follows.
-        &[5, 255, 255, 255, 255, b'a'],
+        &[4, 255, 255, 255, 255, b'a'],
         // Text that is no UTF-8.
-        &[5, 1, 0, 0, 0, 0xff],
+        &[4, 1, 0, 0, 0, 0xff],
         // An array of more items than there are bytes.
-        &[8, 255, 255, 255, 255],
+        &[5, 255, 255, 255, 255],
         // More after the value.
         &[0, 0],
     ] {
         assert!(decode(bytes).is_err(), "{bytes:?}");
     }
-    let deep: Vec<u8> = [8, 1, 0, 0, 0].repeat(MAX_DEPTH + 2);
+    let deep: Vec<u8> = [5, 1, 0, 0, 0].repeat(MAX_DEPTH + 2);
     assert!(decode(&deep).is_err());
 }
 
@@ -600,6 +973,14 @@ fn kept(abi: u32) -> Registry {
     unsafe { registry(entry) }.expect("this nsh reads it")
 }
 
+/// What a conversion written by hand finds in `given`, from source.
+fn looked(given: Node) -> Node {
+    use crate::element::{JsIn, JsValue};
+    let host = NodeHost::with_args(vec![given]);
+    let own = Look::from_js(JsIn::new(&host, host.arg(0))).unwrap();
+    Node::Array(own.0.iter().map(|text| Rc::new(string(text))).collect())
+}
+
 /// An app uses the libraries its nshm were published with, whatever nsh it
 /// updates to.
 #[test]
@@ -623,6 +1004,12 @@ fn libraries_of_earlier_releases_still_run() {
             called("next", Node::Bytes(vec![1, 255])),
             Ok(Node::Bytes(vec![2, 0]))
         );
+        assert_eq!(called("day", Node::Date(1.0)), Ok(Node::Date(86_400_001.0)));
+        let json = fields(vec![("a", list(Node::Bool(true))), ("b", Node::Null)]);
+        assert_eq!(called("echo", json.clone()), Ok(json.clone()));
+        for given in [json, Node::Bytes(vec![1]), Node::Date(1.0), string("a")] {
+            assert_eq!(called("look", given.clone()), Ok(looked(given)));
+        }
         assert_eq!(called("later", string("a")), Ok(string("later")));
         assert_eq!(called("works", Node::Undefined), Ok(Node::Number(42.0)));
         {
@@ -686,6 +1073,11 @@ impl Needs {
     pub(crate) fn node(at: crate::element::NodeRef) {
         let _ = at;
     }
+
+    /// An image, whose URL may be one of the app's own.
+    pub(crate) fn image(src: crate::element::ImageSrc) {
+        drop(src);
+    }
 }
 
 /// A component.
@@ -709,6 +1101,7 @@ fn what_needs_the_source_is_named() {
             "`Needs.context`: it takes a `ModuleCx`",
             "`Needs.callback`: a function is no plain data",
             "`Needs.node`: `ViewRef` is no plain data",
+            "`Needs.image`: `ImageAsset` is no plain data",
             "a setup (`Registry::setup`)",
         ]
     );
