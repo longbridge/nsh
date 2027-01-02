@@ -267,6 +267,24 @@ struct WindowResize {
     settle: Option<Spawned<()>>,
 }
 
+/// The first visible block kept at its viewport position across above-viewport
+/// layout changes.
+#[derive(Clone, Copy)]
+struct ReadingAnchor {
+    id: u64,
+    screen_y: Points,
+}
+
+/// Bookkeeping for above-viewport reading stability on the editor's scroll view.
+#[derive(Clone, Copy, Default)]
+struct AnchorState {
+    anchor: Option<ReadingAnchor>,
+    pending: bool,
+    skip: bool,
+    resizing_until: Option<Instant>,
+    last_metrics: (Size<Points>, Size<Points>),
+}
+
 /// What the native input that takes typed text holds.
 #[derive(Debug, Default)]
 struct Sink {
@@ -709,6 +727,31 @@ fn same_selection(a: &EditorState, b: &EditorState) -> bool {
         && a.affinity() == b.affinity()
 }
 
+/// Whether two document trees share at least one unchanged block by pointer
+/// identity, distinguishing incremental edits from a whole-document
+/// replacement.
+fn shares_any_block(a: &Node, b: &Node) -> bool {
+    shares_any_block_depth(a, b, 0)
+}
+
+fn shares_any_block_depth(a: &Node, b: &Node, depth: usize) -> bool {
+    let a_len = a.child_count();
+    let b_len = b.child_count();
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    // Fast path for edits that leave either end of the block list unchanged.
+    if a.child(0).ptr_eq(b.child(0)) || a.child(a_len - 1).ptr_eq(b.child(b_len - 1)) {
+        return true;
+    }
+    if a_len == 1 && b_len == 1 {
+        let (ac, bc) = (a.child(0), b.child(0));
+        return depth < 4 && ac.ty() == bc.ty() && shares_any_block_depth(ac, bc, depth + 1);
+    }
+    let old_ptrs: FxHashSet<usize> = (0..a_len).map(|i| a.child(i).as_ptr()).collect();
+    (0..b_len).any(|i| old_ptrs.contains(&b.child(i).as_ptr()))
+}
+
 /// Whether the sink holds the text before the caret ([`Rv::sink_context`])
 /// rather than nothing: UIKit's keyboard repeats a held Delete (and speeds
 /// up to words) only over text it sees before the input's caret; in an
@@ -973,6 +1016,8 @@ pub(crate) struct Rv {
     /// The fold of each `details` block, by block id: its spec's `open` is
     /// the state it is first drawn in, and the view's from then on.
     details: Rc<RefCell<rustc_hash::FxHashMap<u64, Signal<bool>>>>,
+    /// Keeps the first visible block in place when layout above the viewport changes.
+    reading_anchor: Rc<Cell<AnchorState>>,
 }
 
 impl Rv {
@@ -1083,6 +1128,7 @@ impl Rv {
             selected_cells,
             node_sel_pos: signal(None),
             details: Rc::default(),
+            reading_anchor: Rc::default(),
         };
         rv.sync_tree(&state);
         rv.sync_decorations(&state);
@@ -1361,7 +1407,21 @@ impl Rv {
         let old = std::mem::replace(&mut *self.st.borrow_mut(), state.clone());
         let doc_changed = !old.doc().ptr_eq(state.doc());
         if doc_changed {
+            let replaced_whole =
+                old.doc().content().child_count() > 0 && !shares_any_block(old.doc(), state.doc());
             self.sync_tree(&state);
+            let mut anchor_state = self.reading_anchor.get();
+            if replaced_whole {
+                anchor_state.anchor = None;
+                anchor_state.skip = true;
+                self.reading_anchor.set(anchor_state);
+            } else if anchor_state
+                .anchor
+                .is_some_and(|a| self.mounted_origin_y(a.id).is_none())
+            {
+                anchor_state.anchor = self.pick_reading_anchor(self.scrolled.get());
+                self.reading_anchor.set(anchor_state);
+            }
             self.doc_rev.update(|r| *r += 1);
         }
         if self.sync_decorations(&state) {
@@ -5818,7 +5878,52 @@ impl Rv {
 
     /// Takes the scroll view's actual metrics, including geometry-only changes.
     pub(super) fn scroll_reported(&self, event: &ScrollEvent) {
+        let prev_top = self.scrolled.get();
         let top = event.offset.y;
+        let mut anchor_state = self.reading_anchor.get();
+        let (last_vp, last_content) = anchor_state.last_metrics;
+        let vp_changed =
+            last_vp != Size::default() && event.size != Size::default() && event.size != last_vp;
+        if vp_changed {
+            anchor_state.resizing_until = Some(Instant::now() + RESIZE_SETTLE);
+        }
+        let in_resize = vp_changed
+            || anchor_state
+                .resizing_until
+                .is_some_and(|until| Instant::now() < until)
+            || self.window_resize.borrow().resizing;
+        let core_resize_moved = in_resize
+            && (vp_changed
+                || (last_content != Size::default() && event.content_size != last_content));
+        let vp_h = if event.size.height > Points::ZERO {
+            event.size.height
+        } else {
+            self.viewport.get_untracked().height
+        };
+        let mut check_after_layout = false;
+        if core_resize_moved {
+            check_after_layout = anchor_state.anchor.is_some();
+        } else if (top - prev_top).abs() > px(0.01) {
+            anchor_state.resizing_until = None;
+            anchor_state.anchor = if self.has_active_programmatic_scroll() {
+                None
+            } else {
+                self.pick_reading_anchor_in(top, vp_h)
+            };
+        } else if anchor_state.anchor.is_none()
+            && top > SCROLL_TOLERANCE
+            && !anchor_state.skip
+            && !self.has_active_programmatic_scroll()
+        {
+            anchor_state.anchor = self.pick_reading_anchor_in(top, vp_h);
+        }
+        if event.size != Size::default() {
+            anchor_state.last_metrics = (event.size, event.content_size);
+        }
+        self.reading_anchor.set(anchor_state);
+        if check_after_layout {
+            self.schedule_anchor_check();
+        }
         self.scrolled.set(top);
         // A report can come without a move (the content's size changed).
         if self.scroll_y.get_untracked() != top {
@@ -5838,6 +5943,192 @@ impl Rv {
                 event.size,
             ));
         }
+    }
+
+    fn has_active_programmatic_scroll(&self) -> bool {
+        let wait = self.scroll_wait.get();
+        wait.target.is_some()
+            || wait.position_scroll.is_some()
+            || self.autoscroll.borrow().task.is_some()
+    }
+
+    /// Block `target_id`'s vertical origin in the content box, only while it
+    /// is currently mounted and shown (neither outside `mounted_window` nor
+    /// inside a closed `details` block's content).
+    fn mounted_origin_y(&self, target_id: u64) -> Option<Points> {
+        let tree = self.tree.borrow();
+        let geo = self.geo.borrow();
+        let details = self.details.borrow();
+        let (_, frame) = geo.frames.get(&target_id)?;
+        if frame.size.height <= Points::ZERO {
+            return None;
+        }
+        let mut current = target_id;
+        for _ in 0..256 {
+            let &(parent, _) = geo.frames.get(&current)?;
+            let Some(p) = parent else {
+                break;
+            };
+            if p == DOC {
+                let top = tree.children.get(&DOC)?;
+                if top.len() > WINDOWED_BLOCKS {
+                    let (start, end) = self.mounted_window.get();
+                    let slice = &top[start.min(top.len())..end.min(top.len())];
+                    if !slice.iter().any(|b| b.id == current) {
+                        return None;
+                    }
+                } else if !top.iter().any(|b| b.id == current) {
+                    return None;
+                }
+                break;
+            }
+            if details.get(&p).is_some_and(|open| !open.get_untracked()) {
+                let is_summary = tree.children.get(&p).is_some_and(|children| {
+                    children.iter().any(|b| {
+                        b.id == current
+                            && b.node.ty().name() == crate::rich_editor::details::SUMMARY
+                    })
+                });
+                if !is_summary {
+                    return None;
+                }
+            }
+            current = p;
+        }
+        geo.origin(target_id).map(|p| p.y)
+    }
+
+    fn pick_reading_anchor(&self, top: Points) -> Option<ReadingAnchor> {
+        self.pick_reading_anchor_in(top, self.viewport.get_untracked().height)
+    }
+
+    /// Picks the first mounted, visible block at vertical scroll offset `top`,
+    /// descending into vertical containers cut by `top` just as
+    /// `Core::first_shown` does.
+    fn pick_reading_anchor_in(&self, top: Points, viewport_h: Points) -> Option<ReadingAnchor> {
+        if top <= SCROLL_TOLERANCE || viewport_h <= Points::ZERO {
+            return None;
+        }
+        let bottom = top + viewport_h;
+        let tree = self.tree.borrow();
+        let geo = self.geo.borrow();
+        let details = self.details.borrow();
+        let (start, end) = self.mounted_window.get();
+        let mut parent = DOC;
+        let mut found = None;
+        for _ in 0..64 {
+            let Some(children) = tree.children.get(&parent) else {
+                return found;
+            };
+            let slice = if parent == DOC && children.len() > WINDOWED_BLOCKS {
+                &children[start.min(children.len())..end.min(children.len())]
+            } else {
+                children.as_slice()
+            };
+            let closed_details = parent != DOC
+                && details
+                    .get(&parent)
+                    .is_some_and(|open| !open.get_untracked());
+            let next = slice.iter().find_map(|item| {
+                if closed_details && item.node.ty().name() != crate::rich_editor::details::SUMMARY {
+                    return None;
+                }
+                let (_, frame) = geo.frames.get(&item.id)?;
+                if frame.size.height <= Points::ZERO {
+                    return None;
+                }
+                let origin = geo.origin(item.id)?;
+                (origin.y + frame.size.height > top && origin.y < bottom)
+                    .then_some((item, origin.y))
+            });
+            let Some((item, origin_y)) = next else {
+                return found;
+            };
+            found = Some(ReadingAnchor {
+                id: item.id,
+                screen_y: origin_y - top,
+            });
+            if origin_y >= top || is_table(&item.node) || !tree.children.contains_key(&item.id) {
+                return found;
+            }
+            parent = item.id;
+        }
+        found
+    }
+
+    /// Schedules a post-layout check to keep the anchored visible block in
+    /// place when blocks or virtual spacers above the viewport change height.
+    pub(super) fn schedule_anchor_check(&self) {
+        let mut st = self.reading_anchor.get();
+        if st.pending {
+            return;
+        }
+        st.pending = true;
+        self.reading_anchor.set(st);
+        let rv = self.clone();
+        self.scroll_owner.run(|| {
+            after_answer(move || rv.check_reading_anchor());
+        });
+    }
+
+    fn check_reading_anchor(&self) {
+        let mut st = self.reading_anchor.get();
+        st.pending = false;
+        let current = self.scrolled.get();
+        if st.skip {
+            st.skip = false;
+            st.anchor = if self.has_active_programmatic_scroll() {
+                None
+            } else {
+                self.pick_reading_anchor(current)
+            };
+            self.reading_anchor.set(st);
+            return;
+        }
+        if self.has_active_programmatic_scroll() || current <= SCROLL_TOLERANCE {
+            st.anchor = None;
+            self.reading_anchor.set(st);
+            return;
+        }
+        let Some(anchor) = st.anchor else {
+            st.anchor = self.pick_reading_anchor(current);
+            self.reading_anchor.set(st);
+            return;
+        };
+        let Some(origin_y) = self.mounted_origin_y(anchor.id) else {
+            st.anchor = self.pick_reading_anchor(current);
+            self.reading_anchor.set(st);
+            return;
+        };
+        let moved = (origin_y - current) - anchor.screen_y;
+        // Ignore single-pixel device rounding so long documents come to rest.
+        let threshold = (1.5 / nsh_core::element::pixel_ratio().max(1.0)).max(0.5);
+        if moved.0.abs() <= threshold {
+            self.reading_anchor.set(st);
+            return;
+        }
+        let max = (self.content_height.get_untracked() - self.viewport.get_untracked().height)
+            .max(Points::ZERO);
+        let to = (current + moved).clamp(Points::ZERO, max);
+        let delta = to - current;
+        if delta.0.abs() > threshold {
+            self.scrolled.set(to);
+            self.scroll_y.set(to);
+            self.scroll.scroll_by(Point::new(Points::ZERO, delta));
+            let new_screen_y = origin_y - to;
+            let viewport_h = self.viewport.get_untracked().height;
+            st.anchor = if new_screen_y < viewport_h {
+                Some(ReadingAnchor {
+                    id: anchor.id,
+                    screen_y: new_screen_y,
+                })
+            } else {
+                self.pick_reading_anchor(to)
+            };
+        } else {
+            st.anchor = self.pick_reading_anchor(current);
+        }
+        self.reading_anchor.set(st);
     }
 
     /// The scroll view came to rest at `top`. What was laid out after the
@@ -5893,6 +6184,9 @@ impl Rv {
     }
 
     fn request_scroll(&self, target: ScrollTarget) {
+        let mut st = self.reading_anchor.get();
+        st.anchor = None;
+        self.reading_anchor.set(st);
         let mut wait = self.scroll_wait.get();
         wait.target = Some(target);
         wait.estimated_jumps = 0;

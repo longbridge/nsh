@@ -115,9 +115,15 @@ fn start(text: impl Fn(usize) -> String, pixel_ratio: f32, line_height: f32) -> 
     open(paragraphs(&texts), pixel_ratio, look, restyled)
 }
 
-/// Opens `doc` the way apps run, at `pixel_ratio`: the scroll view culls its
-/// content, which test drivers do not do otherwise.
-fn open(doc: Value, pixel_ratio: f32, look: Look, restyled: Look) -> Headless {
+/// Opens `doc` the way apps run, at `pixel_ratio`, returning the driver and
+/// its session: the scroll view culls its content, which test drivers do not
+/// do otherwise.
+fn open_with_session(
+    doc: Value,
+    pixel_ratio: f32,
+    look: Look,
+    restyled: Look,
+) -> (Headless, EditorSession) {
     let captured = Arc::new(std::sync::Mutex::new(None));
     let capture = captured.clone();
     let mut config = EngineConfig {
@@ -152,7 +158,13 @@ fn open(doc: Value, pixel_ratio: f32, look: Look, restyled: Look) -> Headless {
     tr.set_selection(start);
     session.dispatch(tr).unwrap();
     app.type_text("id:editor", "").unwrap();
-    app
+    (app, session)
+}
+
+/// Opens `doc` the way apps run, at `pixel_ratio`: the scroll view culls its
+/// content, which test drivers do not do otherwise.
+fn open(doc: Value, pixel_ratio: f32, look: Look, restyled: Look) -> Headless {
+    open_with_session(doc, pixel_ratio, look, restyled).0
 }
 
 /// 400 one-line blocks, every fifth a heading with a space above it.
@@ -421,5 +433,137 @@ fn continuous_viewport_resizes_defer_window_settlement_until_resize_stops() {
     assert!(
         mounted_rows(&app) > initial_mounted,
         "window should expand after resize settles"
+    );
+}
+
+/// External insertions, deletions, and style/gap restyles above the viewport
+/// keep the first visible block at the same screen y, while replacing the
+/// whole document resets the anchor cleanly without oscillating.
+#[test]
+fn layout_changes_above_the_viewport_keep_visible_blocks_in_place() {
+    let texts: Vec<String> = (0..80).map(|i| format!("row{i:03}")).collect();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let look = Look {
+        line_height: 20.0,
+        gap: 0.0,
+    };
+    let restyled = Look {
+        line_height: 20.0,
+        gap: 9.0,
+    };
+    let (mut app, editor) = open_with_session(paragraphs(&refs), 1.0, look, restyled);
+    app.scroll("id:editor", px(500.0)).unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    let (anchor_row, anchor_top) = rows(&app)[0].clone();
+
+    // 1. External insertion above the viewport (no scroll_into_view).
+    {
+        let state = editor.state();
+        let inserted = state
+            .schema()
+            .node_from_json(&paragraphs(&["add0", "add1", "add2", "add3", "add4"]))
+            .unwrap();
+        let mut tr = state.tr();
+        tr.insert(0, inserted.content().clone()).unwrap();
+        editor.dispatch(tr).unwrap();
+    }
+    app.wait(Duration::from_millis(100)).unwrap();
+    let after_insert = rows(&app)
+        .into_iter()
+        .find(|(t, _)| t == &anchor_row)
+        .expect("anchor row stays in view after insertion")
+        .1;
+    assert!(
+        (after_insert - anchor_top).abs() < 1.5,
+        "insertion shifted {anchor_row} from {anchor_top} to {after_insert}"
+    );
+
+    // 2. External deletion above the viewport (no scroll_into_view).
+    {
+        let state = editor.state();
+        let delete_to: usize = (0..3).map(|i| state.doc().child(i).node_size()).sum();
+        let mut tr = state.tr();
+        tr.delete(0, delete_to).unwrap();
+        editor.dispatch(tr).unwrap();
+    }
+    app.wait(Duration::from_millis(100)).unwrap();
+    let after_delete = rows(&app)
+        .into_iter()
+        .find(|(t, _)| t == &anchor_row)
+        .expect("anchor row stays in view after deletion")
+        .1;
+    assert!(
+        (after_delete - anchor_top).abs() < 1.5,
+        "deletion shifted {anchor_row} from {anchor_top} to {after_delete}"
+    );
+
+    // 3. Restyling row gap increases every block above the viewport at once.
+    app.press("id:restyle").unwrap();
+    app.wait(Duration::from_millis(200)).unwrap();
+    let after_restyle = rows(&app)
+        .into_iter()
+        .find(|(t, _)| t == &anchor_row)
+        .expect("anchor row stays in view after restyle")
+        .1;
+    assert!(
+        (after_restyle - anchor_top).abs() < 1.5,
+        "restyle shifted {anchor_row} from {anchor_top} to {after_restyle}"
+    );
+
+    // 4. Whole-document replacement clears the anchor and settles cleanly.
+    {
+        let replacement: Vec<String> = (0..80).map(|i| format!("new{i:03}")).collect();
+        let refs: Vec<&str> = replacement.iter().map(String::as_str).collect();
+        let state = editor.state();
+        let new_doc = state.schema().node_from_json(&paragraphs(&refs)).unwrap();
+        let mut tr = state.tr();
+        tr.replace_with(0, state.doc().content().size(), new_doc.content().clone())
+            .unwrap();
+        editor.dispatch(tr).unwrap();
+    }
+    let layouts = layouts_at_rest(&mut app);
+    assert_eq!(layouts, 0, "whole-doc replacement settles cleanly");
+}
+
+/// Jumping into the lower half of a 400-block document whose upper 200 blocks
+/// are tall multi-line paragraphs and scrolling upward across virtual window
+/// refills keeps the visible row from jumping as unmeasured tall blocks mount
+/// above the viewport, and comes to rest with zero extra layouts.
+#[test]
+fn scrolling_up_into_unmeasured_tall_blocks_keeps_visible_text_in_place() {
+    let filler =
+        "Tall paragraph words that wrap across several lines inside the editor. ".repeat(5);
+    let texts: Vec<String> = (0..400)
+        .map(|i| {
+            if i < 200 {
+                format!("row{i:03} {filler}")
+            } else {
+                format!("row{i:03}")
+            }
+        })
+        .collect();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let look = Look {
+        line_height: 20.0,
+        gap: 0.0,
+    };
+    let mut app = open(paragraphs(&refs), 1.0, look, look);
+    app.scroll("id:editor", px(1.0e6)).unwrap();
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert!(
+        rows(&app).iter().all(|(text, _)| &text[..6] > "row300"),
+        "jumped into the lower half"
+    );
+    for step in 0..45 {
+        let shift = shift_of_scroll(&mut app, -100.0);
+        assert!(
+            shift.abs() < 2.0,
+            "step {step} scrolling up into tall blocks shifted text by {shift}"
+        );
+    }
+    let layouts = layouts_at_rest(&mut app);
+    assert_eq!(
+        layouts, 0,
+        "long document comes to rest after upward scroll"
     );
 }

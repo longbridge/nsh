@@ -273,6 +273,10 @@ Rust uses `RichEditor::on_content_size_change`, whose listener receives
 Scrolling uses the core's `watch_scroll` on the editor's vertical scroll view. `onScroll` reports its offset,
 scrollable content size, and viewport once laid out and whenever they change. The scrollable size includes the
 content box's padding and minimum viewport height.
+When scrolled past its start without an active programmatic scroll request, the view keeps the first visible
+block in place with a relative `scroll_by` when blocks or virtual spacers above the viewport change height
+(such as folding a `details` block, external edits, restyling, or mounting unmeasured blocks while scrolling up),
+skipping whole-document replacements and deferring to the core's resize anchor during viewport resizes.
 Selection reveal also reveals the target box in the scroll views around the editor: a hidden box the reveal
 places at the `scroll_target_rect` it reveals (`reveal_target`, next to the caret) is passed to the core's `Reveal` with nearest alignment
 and no animation, so an auto-height editor inside a scroll view keeps the caret in view as it grows; the editor's
