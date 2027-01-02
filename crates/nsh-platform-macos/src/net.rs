@@ -13,7 +13,7 @@ use std::{
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::{Sender, channel},
+        mpsc::{Receiver, Sender, channel},
     },
     time::Duration,
 };
@@ -82,6 +82,9 @@ struct Reporting {
     head: Option<HeadDeadline>,
     /// The body when it is still in a file: a task may ask for it again.
     pieces: Option<Pieces>,
+    /// Tells the thread that writes the body that the task reads it. Dropped
+    /// before, it tells that the task never will.
+    reads: Option<Sender<()>>,
 }
 
 type Tasks = Mutex<FxHashMap<TaskKey, Reporting>>;
@@ -128,6 +131,20 @@ fn report_of(key: TaskKey, event: FetchEvent) {
 fn moved(key: TaskKey) {
     let mut tasks = tasks().lock().expect("tasks");
     if let Some(head) = tasks.get_mut(&key).and_then(|task| task.head.as_mut()) {
+        head.moved();
+    }
+}
+
+/// Task `key` sent a part of its body, and moved by that.
+fn sent(key: TaskKey) {
+    let mut tasks = tasks().lock().expect("tasks");
+    let Some(task) = tasks.get_mut(&key) else {
+        return;
+    };
+    if let Some(reads) = task.reads.take() {
+        let _ = reads.send(());
+    }
+    if let Some(head) = &mut task.head {
         head.moved();
     }
 }
@@ -365,12 +382,15 @@ impl UrlSessionNetwork {
         let key = (session.number, task.taskIdentifier());
         let store = request.cache != HttpCache::NoStore;
         let keep = (sessions.memory_only).keep(&request.method, &request.headers, store, cookies);
+        let mut reads = None;
         // The thread that writes a streamed body reports, too.
         let writer = writer.map(|output| {
+            let (sender, receiver) = channel();
+            reads = Some(sender);
             let shared = Arc::new(Mutex::new(std::mem::replace(&mut events, Box::new(|_| {}))));
             let reported = shared.clone();
             events = Box::new(move |e| (reported.lock().expect("events"))(e));
-            (output, shared)
+            (output, receiver, shared)
         });
         let head = Some(HeadDeadline::new(
             Retained::into_super(task.clone()),
@@ -384,14 +404,15 @@ impl UrlSessionNetwork {
                 keep,
                 head,
                 pieces,
+                reads,
             },
         );
-        let body = writer.map(|(output, events)| {
+        let body = writer.map(|(output, reads, events)| {
             let (tx, rx) = channel::<Option<Vec<u8>>>();
             let output = Output(output);
             std::thread::Builder::new()
                 .name("nsh-net-body".into())
-                .spawn(move || write_body(&output, &rx, &events))
+                .spawn(move || write_body(&output, reads, &rx, &events))
                 .expect("body thread");
             tx
         });
@@ -411,13 +432,16 @@ struct Output(Retained<NSOutputStream>);
 unsafe impl Send for Output {}
 
 /// Writes the chunks of a streamed body as JS hands them over, asking for
-/// each; closes the stream at the end (or when the request is gone).
+/// each; closes the stream at the end (or when the request is gone). `reads`
+/// is as [`body_stream`]'s.
 fn write_body(
     output: &Output,
-    chunks: &std::sync::mpsc::Receiver<Option<Vec<u8>>>,
+    reads: Receiver<()>,
+    chunks: &Receiver<Option<Vec<u8>>>,
     events: &Mutex<FetchEvents>,
 ) {
     let stream = &output.0;
+    let mut reads = Some(reads);
     stream.open();
     'chunks: loop {
         (events.lock().expect("events"))(FetchEvent::BodyWanted);
@@ -427,6 +451,15 @@ fn write_body(
         let mut at = 0;
         while at < chunk.len() {
             let rest = &chunk[at..];
+            // As in `body_stream`: nobody may ever read the other end.
+            if let Some(word) = &reads
+                && !stream.hasSpaceAvailable()
+            {
+                if word.recv().is_err() {
+                    break 'chunks;
+                }
+                reads = None;
+            }
             // SAFETY: a valid buffer of `rest.len()` bytes. An unscheduled
             // stream blocks until the task has read enough of the pair.
             let n = unsafe { stream.write_maxLength(NonNull::from(rest).cast::<u8>(), rest.len()) };
@@ -534,7 +567,7 @@ define_class!(
             _total: i64,
             _expected: i64,
         ) {
-            moved((self.ivars().session, task.taskIdentifier()));
+            sent((self.ivars().session, task.taskIdentifier()));
         }
 
         #[unsafe(method(URLSession:task:needNewBodyStream:))]
@@ -545,10 +578,14 @@ define_class!(
             completion: &block2::DynBlock<dyn Fn(*mut NSInputStream)>,
         ) {
             let key = (self.ivars().session, task.taskIdentifier());
-            let pieces = (tasks().lock().expect("tasks").get(&key)).and_then(|t| t.pieces.clone());
+            let (sender, reads) = channel();
+            let pieces = (tasks().lock().expect("tasks").get_mut(&key)).and_then(|t| {
+                t.reads = Some(sender);
+                t.pieces.clone()
+            });
             let stream = pieces.and_then(|pieces| {
                 let failed = move |why| report_of(key, FetchEvent::Failed(why));
-                body_stream(task.retain(), pieces, failed)
+                body_stream(task.retain(), pieces, reads, failed)
             });
             // Another streamed body cannot be sent again (after an
             // authentication challenge or a 307 / 308): the task fails.
@@ -668,11 +705,11 @@ mod tests {
         io::{BufRead, BufReader, Write},
         net::TcpListener,
         path::Path,
-        sync::{atomic::AtomicUsize, mpsc::Receiver},
+        sync::atomic::AtomicUsize,
         time::Instant,
     };
 
-    use nsh_core::image::loader::Get;
+    use nsh_core::{image::loader::Get, pieces::SourceFile};
     use nsh_engine::{CacheLocation, CacheOptions};
 
     use super::*;
@@ -1300,7 +1337,6 @@ mod tests {
     fn pieces_are_sent_at_their_length() {
         use std::io::Read;
 
-        use nsh_core::pieces::SourceFile;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let (tx, received) = channel();
@@ -1387,5 +1423,77 @@ mod tests {
             _ => panic!("a changed file was sent"),
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file of 300 KB.
+    fn big_file(name: &str) -> Arc<SourceFile> {
+        let path = std::env::temp_dir().join(format!("nsh-mac-{name}-{}", std::process::id()));
+        std::fs::write(&path, vec![0; 300_000]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        Arc::new(SourceFile::new(file, name.into(), Default::default()).unwrap())
+    }
+
+    /// Uploads 300 KB, from `file` or as a stream. What sends them holds
+    /// `file` until it is through.
+    fn upload(url: &str, file: &Arc<SourceFile>, streamed: bool) -> Box<dyn FetchTask> {
+        let (mut request, held) = (HttpRequest::new("PUT", url), file.clone());
+        if !streamed {
+            request.body = HttpBody::Pieces(Pieces::file(held, 0..300_000));
+            return network().fetch(request, Box::new(|_| {}));
+        }
+        request.body = HttpBody::Stream;
+        // The thread that writes the body reports, too.
+        let mut task = network().fetch(request, Box::new(move |_| _ = &held));
+        task.send(vec![0; 300_000]);
+        task
+    }
+
+    /// Waits until no upload of `file` is under way.
+    fn let_go(file: &Arc<SourceFile>, what: &str) {
+        let start = Instant::now();
+        while Arc::strong_count(file) > 1 {
+            assert!(start.elapsed() < Duration::from_secs(10), "kept: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A request that fails or is canceled before it is connected never opens
+    /// the stream its body comes from. The body is let go of all the same.
+    #[test]
+    fn a_body_that_is_never_asked_for_is_let_go() {
+        // Nobody listens there any more.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", closed.local_addr().unwrap());
+        drop(closed);
+        for (streamed, canceled) in [(false, false), (false, true), (true, false), (true, true)] {
+            let file = big_file("unsent");
+            let mut task = Some(upload(&url, &file, streamed));
+            if canceled {
+                task.take().unwrap().cancel();
+            }
+            let_go(&file, &format!("streamed {streamed}, canceled {canceled}"));
+        }
+    }
+
+    /// A task that is canceled as it connects may set its stream up after it
+    /// has completed. CFNetwork ends the process if the stream was opened.
+    #[test]
+    fn an_upload_is_canceled_as_it_connects() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || std::io::copy(&mut stream, &mut std::io::sink()));
+            }
+        });
+        let file = big_file("canceled");
+        for i in 0..200 {
+            let task = upload(&url, &file, i % 2 == 0);
+            std::thread::sleep(Duration::from_micros(i % 20 * 20));
+            task.cancel();
+        }
+        let_go(&file, "canceled");
     }
 }
