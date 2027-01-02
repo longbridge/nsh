@@ -1290,6 +1290,23 @@ that will be delivered into other apps lists exactly what it uses, and handles a
 failed one: a host app may grant less than the app declares. A refused call fails with `code` `"ERR_ACCESS_DENIED"`,
 its `permission` naming the capability and its `resource` what was asked for.
 
+### Ship a Windows installer
+
+Package the Windows installer with [NSH Setup](./packaging.md#nsh-setup). Install it on the Windows machine that packages
+the app, then run `nsh package`. On GitHub Actions, `native-shell/setup-nsh@v1` installs it for you.
+
+```powershell
+irm https://huacnlee.github.io/nsh-setup/install.ps1 | iex
+nsh package --target windows    # .nsh\out\<Name>-setup.exe
+```
+
+- Do not write an `.iss` script or an installer of your own. `nsh package` writes the script from `nsh.json`, and
+  overwrites it each time it runs. Change the app's name, icon, publisher, file types and URL schemes in `nsh.json`.
+- Keep `id` unchanged between releases. An installer upgrades the installed app that has the same `id`.
+- Run NSH Setup's `Test-Setup.ps1` on the installer before you publish it. It installs the app for real.
+- Sign the executable, compile the installer again, then sign the installer
+  ([Sign and distribute](./packaging.md#sign-and-distribute)).
+
 ## File and naming conventions
 
 - Name pages and components after product concepts: `ProjectList`, `ProjectEditor`, `SettingsPage`.

@@ -200,9 +200,10 @@ Use [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh) to insta
 | `version` | `stable` | `stable`, `nightly`, partial (`0.10`), or exact tag (`v0.10.0`); `native-shell/setup-nsh@nightly` selects `nightly` without setting `version` |
 | `components` | empty | Comma- or space-separated [components](#components) to preinstall |
 | `cache` | `true` | Cache the distribution and components via `RUNNER_TOOL_CACHE` and `actions/cache` |
+| `nsh-setup` | `auto` | [NSH Setup](./packaging.md#nsh-setup), which makes Windows installers: `latest`, an exact version (`0.1.1`) or `false`. `auto` is the latest on Windows runners and none on others |
 | `token` | `github.token` | Token used to resolve partial versions |
 
-Outputs: `version`, `nsh-version`, `tag`, `channel`, `cachekey`, and `cache-hit`.
+Outputs: `version`, `nsh-version`, `tag`, `channel`, `cachekey`, `cache-hit`, and `nsh-setup-version`.
 
 ## Building from source
 

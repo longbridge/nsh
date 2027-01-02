@@ -2753,6 +2753,14 @@ static PANGO_GET_METRICS: OnceLock<Option<GetMetrics>> = OnceLock::new();
 /// some kept a width of 0, and those characters had no room and no
 /// background. [`get_metrics`] adds the width that is missing.
 ///
+/// It also keeps that width from Pango's line breaking, which measures a
+/// break again within three times it of the edge, and then counts a space
+/// kerned to the next letter ("AV AV") as if it were not. By the same flag
+/// the width was 0 or not by what had been laid out before, so a text broke
+/// at one of two places. At 0 a line takes each word whose ink fits, as
+/// [`Reflow`] and [`Prepared::same_breaks`] compute. (Only ink exactly as
+/// wide as the line still does not fit for Pango before a kerned space.)
+///
 /// PangoFT2's fonts, which only the engines use, take the method from
 /// `PangoFcFont`; pangocairo's, the main thread's, have their own.
 fn keep_missing_glyphs_wide() {
@@ -2781,21 +2789,48 @@ unsafe extern "C" fn get_metrics(
     };
     // SAFETY: the arguments are the caller's.
     let metrics = unsafe { pango(font, language) };
-    // Without a language: asked for a missing glyph's width.
-    if language.is_null() {
-        // SAFETY: the metrics are the ones the font keeps, and an engine's
-        // fonts are used on its thread alone. No reference to them is held
-        // while the width is measured, which reads them again.
-        unsafe {
-            if !metrics.is_null()
-                && (*metrics).approximate_char_width == 0
-                && let Some(width) = average_char_width(&glib::translate::from_glib_none(font))
-            {
-                (*metrics).approximate_char_width = width;
+    if metrics.is_null() {
+        return metrics;
+    }
+    // SAFETY: the metrics are the ones the font keeps, and an engine's
+    // fonts are used on its thread alone. Pango reads what it asked for
+    // before it asks again.
+    unsafe {
+        if language.is_null() {
+            if (*metrics).approximate_char_width == 0 {
+                add_missing_width(font, metrics);
             }
+        } else if (*metrics).approximate_char_width != 0 {
+            (*metrics).approximate_digit_width = (*metrics).approximate_char_width;
+            (*metrics).approximate_char_width = 0;
         }
     }
     metrics
+}
+
+/// Gives `metrics`, `font`'s own, the width of a missing glyph, which was
+/// asked for without a language. While it is 0 for line breaking, they keep
+/// it as the width of a digit, which no engine reads (0: not measured yet).
+///
+/// # Safety
+///
+/// Both are valid, and used on this thread alone.
+#[cold]
+unsafe fn add_missing_width(
+    font: *mut pango::ffi::PangoFont,
+    metrics: *mut pango::ffi::PangoFontMetrics,
+) {
+    // SAFETY: the caller's. No reference to the metrics is held while the
+    // width is measured, which reads them again.
+    unsafe {
+        let width = match (*metrics).approximate_digit_width {
+            0 => average_char_width(&glib::translate::from_glib_none(font)),
+            kept => Some(kept),
+        };
+        if let Some(width) = width {
+            (*metrics).approximate_char_width = width;
+        }
+    }
 }
 
 /// The average character width of `font` as `pango_fc_font_get_metrics`
@@ -5331,6 +5366,64 @@ mod tests {
                 }
                 t.push("end", style);
                 assert_kept_breaks_as_fresh(&engine, &t, Some(120.0..390.0));
+            }
+        }
+    }
+
+    /// Words that start with a letter the space before them is kerned to
+    /// ("AV AV") break at the same widths afresh and from the glyphs a kept
+    /// text was shaped to. With a locale of its own a text's font has an
+    /// average character width, which Pango's line breaking must not read
+    /// ([`keep_missing_glyphs_wide`]).
+    #[test]
+    fn kerned_spaces_break_as_fresh() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let ends = |p: &Prepared, w: f32| {
+            let size = Size::new(Points(w), engine.measure(p, Some(Points(w))).height);
+            let layout = engine.layout(p, size);
+            let layout = layout.downcast::<LinuxLayout>().unwrap();
+            let lines = layout.lines.iter();
+            lines.map(|l| l.info.end).collect::<Vec<_>>()
+        };
+        for (size, height, locale) in [
+            (14.0, 0.0, None),
+            (18.0, 24.0, None),
+            (14.0, 0.0, Some("en")),
+            (14.0, 22.0, Some("el")),
+            (18.0, 24.0, Some("en")),
+        ] {
+            let style = ResolvedTextStyle {
+                font_size: Points(size),
+                line_height: Points(height),
+                ..Default::default()
+            };
+            let mut t = AttributedText {
+                locale: locale.and_then(nsh_core::platform::Locale::parse),
+                ..Default::default()
+            };
+            for i in 0..40 {
+                let words = ["AV ", "To ", "We ", "Ty ", "AV ", "a ", "Yes "];
+                t.push(words[i % words.len()], style);
+            }
+            let mut inline = t.clone();
+            inline.attachments.push(nsh_core::TextAttachment {
+                index: t.text.encode_utf16().count() as u32,
+                width: Points(6.0),
+                height: Points(0.0),
+            });
+            inline.push("\u{fffc} AV To", style);
+            for t in [t, inline] {
+                let kept = engine.prepare(&t);
+                for i in 0..1000 {
+                    let w = 400.0 - i as f32 * 0.36;
+                    let lines = ends(&kept, w);
+                    // A hair wider, for a line exactly as wide as its ink.
+                    let same = [w, w + 0.004]
+                        .iter()
+                        .any(|&w| ends(&engine.prepare(&t), w) == lines);
+                    assert!(same, "{:?} {size} {height} {locale:?} at {w}", t.text);
+                }
+                assert!(kept.reflowed.borrow().is_some(), "{:?}", t.text);
             }
         }
     }

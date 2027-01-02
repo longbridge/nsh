@@ -6634,3 +6634,249 @@ fn a_cut_texts_hint_goes_with_what_it_showed() {
         None
     );
 }
+
+#[test]
+fn relations_dirty_gate_skips_unrelated_commits_and_syncs_all_kinds() {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 6, Tag::Text, 4, &[]);
+    add(&mut c, 8, Tag::Scroll, ROOT_ID, &[]);
+    add(&mut c, 10, Tag::View, ROOT_ID, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::CreateText {
+                id: 7,
+                text: "Helpful".into(),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 7,
+                before: None,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Accessibility(AccessibilityProp::ActiveDescendant(Some(
+                    crate::element::ElementTarget::of_node(4),
+                ))),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Accessibility(AccessibilityProp::Controls(vec![
+                    crate::element::ElementTarget::of_node(4),
+                ])),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Accessibility(AccessibilityProp::DescribedBy(Some(
+                    crate::element::ElementTarget::of_node(4),
+                ))),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ScrollEdgeElement(Some(crate::element::ScrollEdgeTarget {
+                    scroll_view: crate::element::ElementTarget::of_node(8),
+                    edge: crate::ScrollEdge::Top,
+                })),
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let k2 = c.key(2).unwrap();
+    assert_eq!(
+        c.nodes[k2 as usize]
+            .props
+            .as_ref()
+            .unwrap()
+            .accessibility
+            .description
+            .as_deref(),
+        Some("Helpful")
+    );
+    assert!(!c.relations_dirty);
+
+    // Unrelated style mutation leaves `relations_dirty` false.
+    apply(
+        &mut c,
+        vec![style_op(10, &[("opacity", StyleValue::Number(0.5))])],
+    );
+    assert!(!c.relations_dirty);
+    c.commit().unwrap();
+    assert!(!c.relations_dirty);
+
+    // Mutating the describing text marks relations dirty and updates description.
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: 7,
+            text: "Updated".into(),
+        }],
+    );
+    assert!(c.relations_dirty);
+    c.commit().unwrap();
+    assert_eq!(
+        c.nodes[k2 as usize]
+            .props
+            .as_ref()
+            .unwrap()
+            .accessibility
+            .description
+            .as_deref(),
+        Some("Updated")
+    );
+
+    // An unmounted tooltip supplies its owner's label.
+    add(&mut c, 12, Tag::View, ROOT_ID, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 14,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 15,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: 14,
+                child: 15,
+                before: None,
+            },
+            Op::Create {
+                id: 16,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 14,
+                child: 16,
+                before: None,
+            },
+            Op::CreateText {
+                id: 17,
+                text: "Tip".into(),
+            },
+            Op::Insert {
+                parent: 15,
+                child: 17,
+                before: None,
+            },
+            Op::SetProp {
+                id: 12,
+                prop: Prop::Tooltip(crate::overlay::TooltipContent::Node(14)),
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let k12 = c.key(12).unwrap();
+    assert_eq!(
+        c.nodes[k12 as usize]
+            .props
+            .as_ref()
+            .and_then(|p| p.accessibility.label.as_deref()),
+        Some("Tip")
+    );
+    assert!(!c.relations_dirty);
+
+    // Retagging an uncreated view inside tooltip content to an image
+    // invalidates `plain_text` and clears the owner's fallback tooltip label.
+    assert!(c.retag(16, Tag::Image));
+    assert!(c.relations_dirty);
+    c.commit().unwrap();
+    assert_eq!(
+        c.nodes[k12 as usize]
+            .props
+            .as_ref()
+            .and_then(|p| p.accessibility.label.as_deref()),
+        None
+    );
+}
+
+/// `cargo test --release -p nsh-core --lib bench_relations_dirty_gate -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn bench_relations_dirty_gate() {
+    use std::time::Instant;
+
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    for i in 0..400u32 {
+        let src = 10 + i * 2;
+        let dst = src + 1;
+        add(&mut c, src, Tag::View, 2, &[]);
+        add(&mut c, dst, Tag::View, 2, &[]);
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: src,
+                prop: Prop::Accessibility(AccessibilityProp::DescribedBy(Some(
+                    crate::element::ElementTarget::of_node(dst),
+                ))),
+            }],
+        );
+    }
+    let unrelated = 900;
+    add(&mut c, unrelated, Tag::View, 2, &[]);
+    c.commit().unwrap();
+    let t0 = Instant::now();
+    for i in 0..500u32 {
+        apply(
+            &mut c,
+            vec![style_op(
+                unrelated,
+                &[("opacity", StyleValue::Number(0.2 + (i % 5) as f32 * 0.1))],
+            )],
+        );
+        c.commit().unwrap();
+    }
+    let us = t0.elapsed().as_secs_f64() * 1e6;
+    println!("relations: 500 unrelated commits w/ 400 relators {us:.1} us");
+}
+
+#[test]
+fn a_tooltip_label_also_updates_the_description_read_through_its_parent() {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::View, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 6,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 7,
+                text: "Help".into(),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 7,
+                before: None,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Tooltip(crate::overlay::TooltipContent::Node(6)),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Accessibility(AccessibilityProp::DescribedBy(Some(
+                    crate::element::ElementTarget::of_node(2),
+                ))),
+            },
+        ],
+    );
+    let check = |batch: MountBatch, text: &str| {
+        let a = a11y_in(&batch, 4).unwrap();
+        assert_eq!(a.label.as_deref(), Some(text));
+        assert_eq!(a.description.as_deref(), Some(text));
+    };
+    check(c.commit().unwrap(), "Help");
+    c.apply(Op::SetText {
+        id: 7,
+        text: "More help".into(),
+    })
+    .unwrap();
+    check(c.commit().unwrap(), "More help");
+}

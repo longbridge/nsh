@@ -11,7 +11,8 @@ when it was written; NSH now ships capabilities and no styled components, and th
   `#[component(methods = StepperApi)]`; Rust calls them with `ComponentRef::api::<StepperApi>()`.
 - **Bindings queue patches, not ops.** A binding's run queues a `Patch` with the part's new value (`core/views.rs`),
   which the core applies against what it applied last with the field diffs it has for host props, styles and list
-  layouts, so the kind-by-kind prop diff, style lowering and class merging stay in one place. `Expanded`,
+  layouts, so the kind-by-kind prop diff, style lowering and class merging stay in one place. A bound style that runs again
+  before the core took its patch replaces it, so one that is back where it was sends the platform nothing. `Expanded`,
   `reconcile_children` and `reconcile_node` stay too: they mount a view and reconcile a region's elements by key.
 - **Rows read a `Position`.** A list cell's content, and the wrapper of an app's row, is made once and reads its row
   through a `Position` (signals of its index and the row count): a memo of the list's count and keys moves the

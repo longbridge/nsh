@@ -4,31 +4,40 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
-`TextView` tables with a grid per row (`nsh-base` `text_view/view.rs`, 2027-01-01, against `04b94662e`). Each row
-became a grid of its own, for its element in the accessibility tree, in place of the view that drew its background.
-Three things pay for the rows' grids: their row track is `min-content` (`auto` lays each cell out twice), a cell is
-placed by grid lines only where it is not its row's next one, and the cells of a table being written share one `Cx`
-(5,848 bytes, which each cell had a copy of). Tables of 3 or 4 columns, text measured by `ApproxTextEngine`, Linux
-x86-64, release without LTO, 16 codegen units, one pinned CPU, medians of five runs of each build by turns; the
-instructions are callgrind's, for 300 rows (200 while written):
+Watch lookups and accessibility relations (`nsh-core`, 2027-01-02, Linux x86-64). Watch removal checks both
+ends of the id-ordered list before searching the middle. Order watches reuse sibling paths, try adjacent
+positions and scan from the start on a miss. Repeated scans of a wide parent can trigger a child index.
+Measure watches track runs by id. The core resolves relations again when a target, tree or relevant property
+changes, including labels read through an ancestor.
 
-| Case | Time, ms | Instructions, millions | Peak allocated, MB |
+Medians of 30 alternating pairs on one pinned CPU, against `3cdce3c6d` with the `old_parent` build fix
+from #9855 applied to both builds. Release without LTO, 16 codegen units, `bench_watch_lookups` and
+`bench_relations_dirty_gate`. Brackets give zero-based child positions in watch order.
+
+| Case | Before | After | Speedup |
 |---|---:|---:|---:|
-| Open, 1,000 rows | 208.0 → 165.4 | 251.8 → 225.7 | 63.5 → 49.7 |
-| Open, 1,000 rows of HTML | 170.1 → 134.8 | 190.1 → 163.1 | 57.4 → 43.7 |
-| 60 widths, 1,000 rows | 756.9 → 560.0 | 1,528 → 1,157 | 54.4 → 36.6 |
-| 60 widths, 300 rows of HTML, each cell's width changes | 462.9 → 397.6 | 3,186 → 2,838 | 16.7 → 10.5 |
-| Written 24 bytes at a time, 400 rows, the columns change | 459.2 → 408.3 | 915 → 707 | 23.2 → 16.8 |
-| The same, the columns stay | 268.2 → 228.5 | 527 → 397 | 21.4 → 14.9 |
-| The same, with a caret | 282.3 → 235.1 | 562 → 416 | 21.6 → 15.0 |
+| `tree_paths` (1 of 4) | 0.0303 µs | 0.0209 µs | 1.45× |
+| `tree_paths` (3 of 3) | 0.0549 µs | 0.0495 µs | 1.11× |
+| `tree_paths` (8 of 8) | 0.1193 µs | 0.1149 µs | 1.04× |
+| `tree_paths` (16 of 16) | 0.2453 µs | 0.2209 µs | 1.11× |
+| `tree_paths` (100 of 100) | 3.46 µs | 2.22 µs | 1.56× |
+| `tree_paths` (1 of 2,000, first) | 0.0301 µs | 0.0211 µs | 1.43× |
+| `tree_paths` (3 of 2,000, last) | 1.22 µs | 0.81 µs | 1.51× |
+| `tree_paths` ([2, 0, 1] of 2,000) | 0.0548 µs | 0.0491 µs | 1.12× |
+| `tree_paths` ([4, 2, 0] of 2,000) | 0.0543 µs | 0.0510 µs | 1.07× |
+| `tree_paths` ([0, 4, 2] of 2,000) | 0.0546 µs | 0.0502 µs | 1.09× |
+| `tree_paths` ([6, 4, 2, 0] of 2,000) | 0.0669 µs | 0.0670 µs | 1.00× |
+| `tree_paths` (12 rows × 1, depth 6) | 0.3468 µs | 0.3499 µs | 0.99× |
+| `tree_paths` (100 rows × 4, depth 6) | 12.01 µs | 11.62 µs | 1.03× |
+| `tree_paths` (2,000 in order) | 452.4 µs | 47.9 µs | 9.45× |
+| `tree_paths` (2,000 reverse) | 441.3 µs | 52.3 µs | 8.43× |
+| `tree_paths` (2,000 shuffled) | 443.0 µs | 68.8 µs | 6.44× |
+| `measure_watches(400)` | 545.4 µs | 456.4 µs | 1.20× |
+| `remove_measure(400, FIFO)` | 55.52 µs | 55.58 µs | 1.00× |
+| `relations: 500 unrelated commits w/ 400 relators` | 32170.3 µs | 512.2 µs | 62.80× |
 
-These are with the roles of rows and cells, run as Android. The roles are props, so a row sends one more mount item than
-before for itself and one for each cell (36,063 → 41,069 for the first case). iOS, which reads none of them, gets none:
-36,062 → 36,063 items, 63.5 → 45.1 MB and 252.1 → 221.0 million instructions there. In a window on macOS (arm64,
-release, CPU time of the process, medians of nine runs by turns), opening 1,000 rows took 670 → 211 ms and 134.4 →
-124.4 MB at its peak; 40 window widths with 300 rows 385 → 389 ms (HTML 481 → 481 ms); writing 400 rows 2,202 → 2,158
-ms and 67.0 → 59.3 MB. Where the app styles `tableRow`, a row keeps a view behind its cells, one more than before: 674
-→ 234 ms to open 1,000 rows, 2,179 → 2,201 ms and 67.3 → 62.5 MB to write 400.
+Debug `nsh test examples/counter/App.tsx --trace` (30 alternating pairs). The median commit took 720.5 → 716.5 µs
+and the first frame 4745 → 4764.5 µs. Both builds sent 50 ops and 50 mount items for 15 nodes.
 
 HTML copy sweep and sticky lookups (`nsh-core` `text.rs`, `core/{list,sticky}.rs`, 2027-01-02, Linux x86-64,
 release without LTO, `codegen-units = 16`, one pinned CPU, against `d18c2aca7`): `copied_html` compares up to

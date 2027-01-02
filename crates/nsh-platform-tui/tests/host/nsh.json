@@ -1,0 +1,5 @@
+{
+  "name": "TUI Host Input",
+  "id": "com.example.tui-host-input",
+  "entry": "DragHold.tsx"
+}

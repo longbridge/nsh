@@ -37,6 +37,8 @@ mod component_focus;
 #[cfg(target_os = "macos")]
 mod cut_text;
 #[cfg(target_os = "macos")]
+mod deleted_correction;
+#[cfg(target_os = "macos")]
 mod deleted_scroll;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod deleted_tracking;
@@ -164,6 +166,8 @@ mod overlay_above_dock;
 mod overlay_menu_bar;
 #[cfg(target_os = "macos")]
 mod overlay_open_focus;
+#[cfg(target_os = "macos")]
+mod overlay_window_order;
 #[cfg(target_os = "macos")]
 mod pan_input;
 #[cfg(all(target_os = "macos", feature = "shader"))]
@@ -581,6 +585,8 @@ fn main() {
                 overlay_menu_bar::run();
             } else if std::env::var_os("NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY").is_some() {
                 overlay_open_focus::run();
+            } else if std::env::var_os("NSH_OVERLAY_WINDOW_ORDER_CHECK_ONLY").is_some() {
+                overlay_window_order::run();
             } else if std::env::var_os("NSH_ZOOM_CHECK_ONLY").is_some()
                 || std::env::var_os("NSH_ZOOM_PINCH_CHECK_ONLY").is_some()
             {
@@ -603,6 +609,8 @@ fn main() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_WHEEL_MOMENTUM_CHECK_ONLY").is_some() {
                 wheel_momentum::run();
+            } else if std::env::var_os("NSH_DELETED_CORRECTION_CHECK_ONLY").is_some() {
+                deleted_correction::run();
             } else if std::env::var_os("NSH_SCROLL_TO_HELD_CHECK_ONLY").is_some() {
                 scroll_to_held::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
@@ -852,7 +860,9 @@ fn main() {
                 overlay_above_dock::run();
                 overlay_menu_bar::run();
                 overlay_open_focus::run();
+                overlay_window_order::run();
                 zoom::run();
+                deleted_correction::run();
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]
                 deleted_tracking::run();
