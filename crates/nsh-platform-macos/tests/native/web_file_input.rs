@@ -20,7 +20,12 @@ use std::{
 use nsh_core::prelude::*;
 use nsh_platform_macos as platform;
 use platform::{
-    objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained},
+    objc2::{
+        MainThreadMarker, MainThreadOnly, msg_send,
+        rc::Retained,
+        runtime::{AnyClass, AnyObject, Imp, Method, Sel},
+        sel,
+    },
     objc2_app_kit::{NSApplication, NSBackingStoreType, NSWindow, NSWindowStyleMask},
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -158,6 +163,64 @@ fn check(mtm: MainThreadMarker, what: &str, end: impl FnOnce(&platform::AppView,
     window.close();
 }
 
+extern "C-unwind" fn nil_open_panel(_: &AnyClass, _: Sel) -> *mut AnyObject {
+    std::ptr::null_mut()
+}
+
+/// Replaces `+[NSOpenPanel openPanel]` with a function returning `nil` until
+/// dropped.
+struct NilOpenPanel(&'static Method, Imp);
+
+impl NilOpenPanel {
+    fn install() -> Self {
+        let open = AnyClass::get(c"NSOpenPanel")
+            .expect("NSOpenPanel")
+            .class_method(sel!(openPanel))
+            .expect("+[NSOpenPanel openPanel]");
+        // SAFETY: `nil_open_panel` matches the class factory signature, and
+        // the main thread is the only thread invoking AppKit panels.
+        unsafe {
+            let imp: Imp = std::mem::transmute(
+                nil_open_panel as extern "C-unwind" fn(&AnyClass, Sel) -> *mut AnyObject,
+            );
+            Self(open, open.set_implementation(imp))
+        }
+    }
+}
+
+impl Drop for NilOpenPanel {
+    fn drop(&mut self) {
+        // SAFETY: Restores the method's original implementation.
+        unsafe { self.0.set_implementation(self.1) };
+    }
+}
+
+fn check_nil_panel(mtm: MainThreadMarker) {
+    assert!(
+        open_panels(mtm).is_empty(),
+        "a panel is up before nil openPanel check"
+    );
+    HEARD.lock().unwrap().clear();
+    let _nil = NilOpenPanel::install();
+    let window = new_window(mtm);
+    let surface = platform::AppView::new(mtm, platform::AppOptions::default());
+    window.setContentView(Some(&surface.view()));
+    window.makeKeyAndOrderFront(None);
+    surface.load(platform::App::Rust(platform::Root::of::<Page>()));
+    until("the page", || heard("ready"));
+    until("the page's cancel event for nil openPanel", || {
+        heard("cancel")
+    });
+    assert!(
+        open_panels(mtm).is_empty(),
+        "no open panel should exist when openPanel returns nil"
+    );
+    // WebKit drops the completion handler soon after: it raises if unanswered.
+    pump(0.5);
+    drop(surface);
+    window.close();
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().unwrap();
     // Cancelled by the user: the page hears its `cancel` event.
@@ -182,7 +245,9 @@ pub(super) fn run() {
         until("the page's cancel event", || heard("cancel"));
     });
     MODAL.store(false, Ordering::SeqCst);
+    // AppKit returns nil from `+[NSOpenPanel openPanel]`: WebKit gets nil once.
+    check_nil_panel(mtm);
     println!(
-        "web file input: the open panel shows (in a modal dialog too), answers the page, closes with the app"
+        "web file input: the open panel shows (in a modal dialog too), answers the page, closes with the app, and handles nil"
     );
 }
