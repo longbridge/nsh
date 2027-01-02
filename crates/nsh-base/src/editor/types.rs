@@ -92,10 +92,20 @@ impl Selection {
 /// The selections of an editor: at least one, sorted by start, none
 /// overlapping another (overlapping or equal ones merge as they are set).
 /// `primary` is the one the view follows (the newest).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Selections {
     all: Vec<Selection>,
     primary: usize,
+    /// The occurrence commands selected these from a caret's word: the next
+    /// one finds whole words only. Any other change ends it.
+    words: bool,
+}
+
+/// By what is selected, not by what selected it.
+impl PartialEq for Selections {
+    fn eq(&self, other: &Self) -> bool {
+        self.primary == other.primary && self.all == other.all
+    }
 }
 
 impl Default for Selections {
@@ -110,15 +120,51 @@ impl Selections {
         Selections {
             all: vec![selection],
             primary: 0,
+            words: false,
         }
     }
 
     /// `all` (at least one) with `primary` the index of the one the view
     /// follows, sorted and merged.
     pub(crate) fn new(all: Vec<Selection>, primary: usize) -> Selections {
-        let mut selections = Selections { all, primary };
+        let mut selections = Selections {
+            all,
+            primary,
+            words: false,
+        };
         selections.normalize();
         selections
+    }
+
+    /// [`Self::new`] of `all` already sorted by start, none overlapping
+    /// another or equal to it.
+    pub(crate) fn in_order(all: Vec<Selection>, primary: usize) -> Selections {
+        debug_assert!(
+            primary < all.len() && all.windows(2).all(|w| w[0].end() <= w[1].start()),
+            "selections out of order"
+        );
+        Selections {
+            all,
+            primary,
+            words: false,
+        }
+    }
+
+    /// These, selected from a caret's word when `words`.
+    pub(crate) fn with_words(self, words: bool) -> Selections {
+        Selections { words, ..self }
+    }
+
+    /// Whether the occurrence commands selected these from a caret's word.
+    pub(crate) fn are_words(&self) -> bool {
+        self.words
+    }
+
+    /// Ends the run of vertical movements of each selection.
+    pub(crate) fn clear_goals(&mut self) {
+        for selection in &mut self.all {
+            selection.goal = None;
+        }
     }
 
     /// Every selection, sorted by start.
@@ -145,6 +191,7 @@ impl Selections {
     pub(crate) fn push(&mut self, selection: Selection) {
         self.all.push(selection);
         self.primary = self.all.len() - 1;
+        self.words = false;
         self.normalize();
     }
 
@@ -154,6 +201,7 @@ impl Selections {
         for selection in &mut self.all {
             *selection = f(*selection);
         }
+        self.words = false;
         self.normalize();
     }
 

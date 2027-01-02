@@ -246,7 +246,6 @@ mod tests {
             options: &options,
             layout: &NoLayout,
             page_rows: 1,
-            word_occurrences: &mut None,
         }
         .sort_lines(descending);
         (buffer.text(), selections.primary(), outcome)

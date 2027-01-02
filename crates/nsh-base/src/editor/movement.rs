@@ -240,34 +240,165 @@ pub(crate) fn word_range(buffer: &Buffer, offset: usize, word_chars: &str) -> Ra
     run_start(buffer, offset, class, word_chars)..run_end(buffer, offset, class, word_chars)
 }
 
-/// Whether `range` of `text` (`buffer`'s), which holds the text of a run
-/// [`word_range`] gave, is a whole run too: what is around it on its line is
-/// of another class.
-pub(crate) fn is_whole_run(
-    buffer: &Buffer,
-    text: &str,
-    range: Range<usize>,
-    word_chars: &str,
-) -> bool {
-    let Some(class) = text[range.clone()]
-        .chars()
-        .next()
-        .map(|c| class_of(c, word_chars))
-    else {
-        return false;
-    };
-    // A command asks this of every match in the text. ASCII beside one is a
-    // grapheme of its own; finding any other takes longer.
-    let bytes = text.as_bytes();
-    let before = range.start.checked_sub(1).map_or(b'\n', |at| bytes[at]);
-    let after = bytes.get(range.end).copied().unwrap_or(b'\n');
-    if before.is_ascii() && after.is_ascii() {
-        return [before, after]
-            .iter()
-            .all(|&b| b == b'\n' || class_of(char::from(b), word_chars) != class);
+/// Tells where the text of a run ([`word_range`]) is a whole run again: what
+/// is around it on its line is of another class. A command asks it of every
+/// match in the text, so what each ASCII character counts as is found once.
+pub(crate) struct WholeRun<'a> {
+    class: Class,
+    word_chars: &'a str,
+    /// Whether U+FF00 to U+FF0F are all punctuation: the language may have
+    /// one among its `word_chars`.
+    wide_punct: bool,
+    /// What a byte beside a match says.
+    beside: [u8; 256],
+}
+
+impl<'a> WholeRun<'a> {
+    /// The run ends there.
+    const APART: u8 = 0;
+    /// It goes on.
+    const JOINED: u8 = 1;
+    /// A byte of a longer character says nothing yet.
+    const PART: u8 = 2;
+
+    /// For `run`, the text of one.
+    pub(crate) fn new(run: &str, word_chars: &'a str) -> WholeRun<'a> {
+        /// What a byte beside a run of each class says where the language
+        /// has no `word_chars`.
+        const BESIDE: [[u8; 256]; 4] = [
+            WholeRun::beside(Class::Space),
+            WholeRun::beside(Class::Word),
+            WholeRun::beside(Class::Ideograph),
+            WholeRun::beside(Class::Punct),
+        ];
+        let class = run
+            .chars()
+            .next()
+            .map_or(Class::Space, |c| class_of(c, word_chars));
+        let mut beside = BESIDE[class as usize];
+        for c in word_chars.chars().filter(|c| c.is_ascii() && *c != '\n') {
+            beside[c as usize] = match class_of(c, word_chars) == class {
+                true => Self::JOINED,
+                false => Self::APART,
+            };
+        }
+        WholeRun {
+            class,
+            word_chars,
+            wide_punct: word_chars.is_ascii(),
+            beside,
+        }
     }
-    class_before(buffer, range.start, word_chars).is_none_or(|(before, _)| before != class)
-        && run_end(buffer, range.start, class, word_chars) == range.end
+
+    const fn beside(run: Class) -> [u8; 256] {
+        let mut beside = [Self::PART; 256];
+        let mut b = 0;
+        while b < 256 {
+            let class = match b as u8 {
+                b'\t'..=b'\r' | b' ' => Class::Space,
+                b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' => Class::Word,
+                0..=0x7f => Class::Punct,
+                // What starts with one of these is an ideograph, whatever
+                // follows.
+                0xe5..=0xe9 | 0xeb | 0xec => Class::Ideograph,
+                _ => {
+                    b += 1;
+                    continue;
+                }
+            };
+            beside[b] = match class as u8 == run as u8 && b != b'\n' as usize {
+                true => Self::JOINED,
+                false => Self::APART,
+            };
+            b += 1;
+        }
+        beside
+    }
+
+    /// Whether the match `range` of `text`, the whole text, is a whole run.
+    #[inline(always)]
+    pub(crate) fn is_at(&self, text: &str, range: Range<usize>) -> bool {
+        let says = |at: usize| match text.as_bytes().get(at) {
+            Some(&b) => self.beside[usize::from(b)],
+            None => Self::APART,
+        };
+        // Before the start of the text is past its end, too.
+        let (before, after) = (says(range.start.wrapping_sub(1)), says(range.end));
+        match before | after {
+            Self::APART => true,
+            Self::PART => {
+                (before == Self::APART || self.is_apart_before(text, range.start))
+                    && (after == Self::APART || self.is_apart_after(text, range.end))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the character that ends at `at`, not an ASCII one, is of
+    /// another class.
+    #[inline(always)]
+    fn is_apart_before(&self, text: &str, at: usize) -> bool {
+        let bytes = text.as_bytes();
+        // A lead byte three back is this character's.
+        match bytes.get(at.wrapping_sub(3)) {
+            Some(&lead @ 0xe5..=0xec) if self.beside[usize::from(lead)] != Self::PART => {
+                self.beside[usize::from(lead)] == Self::APART
+            }
+            Some(0xef) if self.is_wide_punct(&bytes[at - 3..]) => self.class != Class::Punct,
+            _ => match text[..at].chars().next_back().and_then(usual_class) {
+                Some(class) => class != self.class,
+                None => self.is_grapheme_apart(text, at, true),
+            },
+        }
+    }
+
+    /// As [`Self::is_apart_before`], of the character that starts at `at`.
+    #[inline(always)]
+    fn is_apart_after(&self, text: &str, at: usize) -> bool {
+        if self.is_wide_punct(&text.as_bytes()[at..]) {
+            return self.class != Class::Punct;
+        }
+        match text[at..].chars().next().and_then(usual_class) {
+            Some(class) => class != self.class,
+            None => self.is_grapheme_apart(text, at, false),
+        }
+    }
+
+    /// Whether `bytes` start with one of U+FF00 to U+FF0F, the full-width
+    /// comma and parentheses among them.
+    #[inline(always)]
+    fn is_wide_punct(&self, bytes: &[u8]) -> bool {
+        self.wide_punct && matches!(bytes, [0xef, 0xbc, 0x80..=0x8f, ..])
+    }
+
+    /// Whether the grapheme that ends at `at` (`before`), or starts there,
+    /// is of another class.
+    #[cold]
+    fn is_grapheme_apart(&self, text: &str, at: usize, before: bool) -> bool {
+        let mut cursor = GraphemeCursor::new(at, text.len(), true);
+        let from = match before {
+            true => cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(0),
+            // A mark goes with the match's last character.
+            false if !cursor.is_boundary(text, 0).unwrap_or(true) => return false,
+            false => at,
+        };
+        let first = text[from..].chars().next();
+        first.is_none_or(|c| c == '\n' || class_of(c, self.word_chars) != self.class)
+    }
+}
+
+/// [`class_of`] of the characters most often beside a word that are not ASCII,
+/// whatever a language's `word_chars`: each is a grapheme alone, or the first
+/// of one. None for any other.
+#[inline(always)]
+fn usual_class(c: char) -> Option<Class> {
+    match c {
+        '\u{4e00}'..='\u{9fff}' => Some(Class::Ideograph),
+        // Latin and Cyrillic letters.
+        '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{24f}' => Some(Class::Word),
+        '\u{400}'..='\u{481}' => Some(Class::Word),
+        _ => None,
+    }
 }
 
 /// The first non-whitespace offset of the line offset is on (its end when the line is blank).
@@ -582,6 +713,74 @@ mod tests {
     use super::*;
 
     const W: &str = "";
+
+    #[test]
+    fn a_whole_run_ends_where_word_range_ends_it() {
+        let beside = [
+            "",
+            " ",
+            "\n",
+            "a",
+            "1",
+            "_",
+            "-",
+            "(",
+            "\u{e9}",
+            "e\u{301}",
+            "\u{d7}",
+            "\u{44f}",
+            "\u{540d}",
+            "\u{30ab}",
+            "\u{30ab}\u{3099}",
+            "\u{d55c}",
+            "\u{ff0c}",
+            "\u{ff11}",
+            "\u{600}",
+            "\u{1f44d}",
+        ];
+        // Marks go on with the character before them.
+        let after = beside.iter().chain(&["\u{301}", "\u{3099}", "\u{200d}"]);
+        for word_chars in ["", "-", "\u{ff0c}"] {
+            for run in ["ab", "i", "\u{540d}", "-", "  ", "\u{e9}t"] {
+                let word = WholeRun::new(run, word_chars);
+                for (before, after) in beside
+                    .iter()
+                    .flat_map(|b| after.clone().map(move |a| (b, a)))
+                {
+                    let text = format!("x {before}{run}{after} x");
+                    let start = 2 + before.len();
+                    let range = start..start + run.len();
+                    let buffer = Buffer::new(&text);
+                    let whole = class_before(&buffer, start, word_chars)
+                        .is_none_or(|(class, _)| class != word.class)
+                        && run_end(&buffer, start, word.class, word_chars) == range.end;
+                    assert_eq!(
+                        word.is_at(&text, range),
+                        whole,
+                        "{run:?} in {text:?}, {word_chars:?}"
+                    );
+                }
+            }
+        }
+        for c in ('\0'..=char::MAX).filter(|&c| !c.is_ascii()) {
+            assert!(
+                usual_class(c).is_none_or(|class| class == class_of(c, W)),
+                "{c:?}"
+            );
+        }
+        // What the bytes of a character beside a match say is what its
+        // grapheme does.
+        for run in ["ab", "\u{540d}", "("] {
+            let word = WholeRun::new(run, "");
+            for c in '\u{80}'..='\u{ffff}' {
+                let text = format!("{c}{run}{c}");
+                let (start, end) = (c.len_utf8(), c.len_utf8() + run.len());
+                let apart = word.is_grapheme_apart(&text, start, true)
+                    && word.is_grapheme_apart(&text, end, false);
+                assert_eq!(word.is_at(&text, start..end), apart, "{run:?} in {c:?}");
+            }
+        }
+    }
 
     /// Rows of at most `wrap` chars (one row per line without), each char
     /// 10 points wide.

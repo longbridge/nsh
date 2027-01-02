@@ -64,8 +64,6 @@ pub(crate) struct Editing<'a> {
     /// How tall a page is, in rows of a line's height (the layout moves
     /// by that height).
     pub(crate) page_rows: usize,
-    /// What the occurrence commands last selected from a caret's word.
-    pub(crate) word_occurrences: &'a mut Option<Selections>,
 }
 
 /// A command a key binding runs.
@@ -468,7 +466,7 @@ impl Editing<'_> {
                 | AddCaretBelow
         );
         if !vertical && self.selections.all().iter().any(|s| s.goal.is_some()) {
-            self.selections.map(|s| Selection { goal: None, ..s });
+            self.selections.clear_goals();
         }
         outcome
     }
@@ -708,6 +706,8 @@ impl Editing<'_> {
 
     fn replace_selections(&mut self, selections: Selections) -> Outcome {
         if selections == *self.selections {
+            // Whether they are a caret's words may differ.
+            *self.selections = selections;
             Outcome::Nothing
         } else {
             *self.selections = selections;
@@ -838,27 +838,24 @@ impl Editing<'_> {
         else {
             return Outcome::Nothing;
         };
-        let needle = self.buffer.slice(target.range());
         let text = self.buffer.text();
-        let words = self.finds_words(&text);
-        let all: Vec<Selection> = text
-            .match_indices(&needle)
-            .map(|(i, _)| Selection::new(i, i + needle.len()))
-            .filter(|s| {
-                !words
-                    || movement::is_whole_run(
-                        self.buffer,
-                        &text,
-                        s.range(),
-                        self.language.word_chars,
-                    )
-            })
-            .collect();
+        // A text is found inside words too, a caret's word only whole.
+        let words = primary.is_empty() || self.selections.are_words();
+        let all = if words {
+            self.whole_words(&text, target.range())
+        } else {
+            let needle = &text[target.range()];
+            text.match_indices(needle)
+                .map(|(i, _)| Selection::new(i, i + needle.len()))
+                .collect()
+        };
+        if all.is_empty() {
+            return Outcome::Nothing;
+        }
         let primary = all
-            .iter()
-            .position(|s| s.start() == target.start())
+            .binary_search_by_key(&target.start(), Selection::start)
             .unwrap_or(0);
-        self.set_occurrences(Selections::new(all, primary), words)
+        self.replace_selections(Selections::in_order(all, primary).with_words(words))
     }
 
     fn add_caret(&mut self, rows: isize) -> Outcome {
@@ -1606,7 +1603,6 @@ mod tests {
         selections: Selections,
         language: &'static LanguageConfig,
         options: EditOptions,
-        word_occurrences: Option<Selections>,
     }
 
     impl Test {
@@ -1639,7 +1635,6 @@ mod tests {
                     tab_size: 4,
                     ..EditOptions::default()
                 },
-                word_occurrences: None,
             }
         }
 
@@ -1652,7 +1647,6 @@ mod tests {
                 options: &self.options,
                 layout: &rows,
                 page_rows: 3,
-                word_occurrences: &mut self.word_occurrences,
             };
             f(&mut cx)
         }
@@ -2080,6 +2074,41 @@ mod tests {
         let mut t = Test::plain("a(ˇ) b(())");
         t.run(Command::SelectAllOccurrences);
         t.assert("a«()» b(())");
+    }
+
+    #[test]
+    fn whole_word_occurrences_end_with_another_selection() {
+        // The caret elsewhere, then the same word selected by itself.
+        let mut t = Test::plain("iˇd width id");
+        t.run(Command::SelectNextOccurrence);
+        t.run(Command::DocumentEnd { select: false });
+        t.selections = Selections::single(Selection::new(0, 2));
+        t.run(Command::SelectNextOccurrence);
+        t.assert("«id» w«id»th id");
+
+        // An edit ends them too.
+        let mut t = Test::plain("iˇd width id");
+        t.run(Command::SelectNextOccurrence);
+        t.edit(|cx| cx.replace(vec![(3..3, "a ".into())]));
+        t.run(Command::SelectNextOccurrence);
+        t.assert("«id» a w«id»th id");
+
+        // A caret's word that goes into a selection over it is no word.
+        let mut t = Test::plain("foo bar xfoo bar");
+        t.selections = Selections::new(vec![Selection::new(0, 5), Selection::caret(6)], 1);
+        t.run(Command::SelectNextOccurrence);
+        t.run(Command::SelectNextOccurrence);
+        t.assert("«foo bar» x«foo bar»");
+
+        // The caret's own word always counts, also where the mark before it
+        // makes one grapheme with its first letter.
+        let mut t = Test::plain("x \u{600}1abcˇ 1abc");
+        t.run(Command::SelectAllOccurrences);
+        assert!(
+            t.selections.primary().range().contains(&7),
+            "{:?}",
+            t.selections
+        );
     }
 
     #[test]
