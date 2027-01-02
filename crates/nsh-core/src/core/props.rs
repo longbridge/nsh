@@ -2364,7 +2364,7 @@ impl<M: TextEngine> Core<M> {
                 if props.focusable != value {
                     props.focusable = value;
                     flags |= dirty::VIEW_PROPS;
-                    self.tab_beside.stale = true;
+                    self.tab_beside.goes_stale();
                     self.note_tab_stop(key);
                 }
             }
@@ -2961,7 +2961,10 @@ impl<M: TextEngine> Core<M> {
                         false
                     }
                     Prop::Readonly(on) => {
-                        c.editable = !on;
+                        if c.editable == on {
+                            c.editable = !on;
+                            self.tab_beside.goes_stale();
+                        }
                         false
                     }
                     Prop::SubmitBehavior(behavior) => {

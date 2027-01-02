@@ -34,6 +34,9 @@ const ROWS_ASKED: u8 = 4;
 /// The most stops noted before they are looked at.
 const NEW_MAX: usize = 64;
 
+/// How many views of a part that is put elsewhere are asked whether one is a stop.
+const PUT_MAX: u32 = 64;
+
 /// What [`Core`] keeps to have the stops beside the focus made.
 #[derive(Debug, Default)]
 pub(super) struct TabBeside {
@@ -45,7 +48,10 @@ pub(super) struct TabBeside {
     /// Another stop may have no view.
     others: bool,
     /// What was found beside the focus may have changed.
-    pub(super) stale: bool,
+    stale: bool,
+    /// The focus, a stop that came or [`Self::stale`] changed since the last
+    /// look: what a commit asks before anything else.
+    pub(super) due: bool,
     /// The focus [`Self::kept`] is beside.
     focus: Option<NodeId>,
     /// The stops beside the focus: scrolling away leaves them made, and one
@@ -82,6 +88,19 @@ impl TabBeside {
         !self.far.is_empty() && self.find_far(parent, None)
     }
 
+    /// Whether stops were looked for beside a focus: another focus looks for
+    /// its own, whatever moved.
+    #[inline]
+    pub(super) fn has_focus(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    /// The next commit with a focus looks for the stops beside it again.
+    #[inline]
+    pub(super) fn goes_stale(&mut self) {
+        (self.stale, self.due) = (true, true);
+    }
+
     /// Node `id` is released: another may take its key.
     #[inline]
     pub(super) fn released(&mut self, key: Key, id: NodeId) {
@@ -94,13 +113,9 @@ impl TabBeside {
     #[inline(never)]
     fn forget(&mut self, key: Key, id: NodeId) {
         self.far.retain(|f| f.child != key && f.parent != key);
-        self.stale |= self.kept.contains(&id);
-    }
-
-    /// Whether nothing changed since the stops beside `focus` were found.
-    #[inline]
-    pub(super) fn stands(&self, focus: Option<(Key, NodeId)>) -> bool {
-        self.focus == focus.map(|(_, id)| id) && !self.stale && self.new.is_empty()
+        if self.kept.contains(&id) {
+            self.goes_stale();
+        }
     }
 
     /// Mostly there is none: out of line for the loops that ask.
@@ -174,7 +189,7 @@ impl<M: TextEngine> Core<M> {
         let stop = (key, node.id);
         if node.kind != Kind::Input && self.tab_beside.others && self.focus.is_none() {
             // The next focus looks for its stops, whatever came.
-            self.tab_beside.stale = true;
+            self.tab_beside.goes_stale();
             return;
         }
         if node.kind == Kind::Input {
@@ -192,6 +207,64 @@ impl<M: TextEngine> Core<M> {
             self.look_at_new_stops();
         }
         self.tab_beside.new.push(stop);
+        self.tab_beside.due = true;
+    }
+
+    /// `key` is taken out: the focus or a stop beside it may go with it.
+    #[inline(never)]
+    pub(super) fn tab_beside_left(&mut self, key: Key) {
+        let held = |id: NodeId| {
+            let mut k = self.key(id).unwrap_or(NO_KEY);
+            while k != NO_KEY && k != key {
+                k = self.nodes[k as usize].parent;
+            }
+            k == key
+        };
+        let beside = &self.tab_beside;
+        // For a link, the text it is in was kept.
+        let span = self.nodes[key as usize].layout.is_none();
+        if !beside.stale && (span || beside.focus.iter().chain(&beside.kept).any(|&id| held(id))) {
+            self.tab_beside.goes_stale();
+        }
+    }
+
+    /// `key` is put in a view (`moved`: from another place): the focus or a
+    /// stop beside it may be in it, or a stop that is beside the focus now.
+    /// Nobody asks again once that one is given up there.
+    #[inline(never)]
+    pub(super) fn tab_beside_put(&mut self, key: Key, moved: bool) {
+        let node = &self.nodes[key as usize];
+        // What is new says so itself (`note_tab_stop`), but may hold what was
+        // elsewhere. A span has no view that tells.
+        let was = moved
+            || node.created
+            || node.culled
+            || node.layout.is_none()
+            || !node.children.is_empty();
+        // A large part is not gone through: it likely holds one.
+        if was && !self.tab_beside.stale && self.may_hold_stop(node, key, &mut { PUT_MAX }) {
+            self.tab_beside.goes_stale();
+        }
+    }
+
+    /// Whether `node`, at `key`, is or holds a stop or the focus, as far as
+    /// `left` more views tell.
+    fn may_hold_stop(&self, node: &super::Node, key: Key, left: &mut u32) -> bool {
+        if *left == 0
+            || node.placeholder
+            || node.input.is_some()
+            || node.kind == Kind::WebView
+            || node.states & (state::FOCUSED | state::FOCUS_WITHIN) != 0
+            || node.is_stop_but_input()
+        {
+            return true;
+        }
+        *left -= 1;
+        // One taken out just now may still be listed, or its key be gone.
+        (node.children.iter()).any(|&child| {
+            (self.nodes.get(child as usize))
+                .is_some_and(|n| n.parent == key && self.may_hold_stop(n, child, left))
+        })
     }
 
     /// Whether the stops that came since the last look have views.
@@ -222,14 +295,15 @@ impl<M: TextEngine> Core<M> {
         self.tab_beside.others = true;
         // While all had views, nobody noted which are beside the focus, which
         // may also come back to the view that had it.
-        self.tab_beside.stale = true;
+        self.tab_beside.goes_stale();
         self.cull_made |= self.focus.is_some();
     }
 
-    /// Makes the stops of Tab on either side of the focus. Asked for unless
-    /// what it found stands ([`TabBeside::stands`]).
+    /// Makes the stops of Tab on either side of the focus. Asked for
+    /// when that may have changed ([`TabBeside::due`]).
     #[inline(never)]
     pub(super) fn sync_tab_beside(&mut self) {
+        self.tab_beside.due = false;
         let focus = self
             .focus
             .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id));
@@ -450,6 +524,10 @@ impl<M: TextEngine> Core<M> {
         anchors: impl Fn(&super::Node) -> bool,
     ) -> Option<(usize, NodeId)> {
         let children = &self.nodes[parent as usize].children;
+        if after.is_some_and(|after| after + 1 >= children.len()) {
+            // Put at the end: nothing to search for.
+            return None;
+        }
         (self.tab_beside.far.iter())
             .filter(|f| f.parent == parent)
             .filter_map(|f| {

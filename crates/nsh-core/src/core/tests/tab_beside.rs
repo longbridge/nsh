@@ -47,14 +47,19 @@ impl Built {
     }
 
     fn press(&mut self, id: NodeId) {
+        self.press_any(id);
+        let at = self.order.iter().position(|(i, _)| *i == id).unwrap();
+        self.order[at].1 = Some(false);
+    }
+
+    /// [`Self::press`] for a view that is not in [`Self::order`].
+    fn press_any(&mut self, id: NodeId) {
         let op = Op::Listen {
             id,
             event: EventKind::Press,
             enabled: true,
         };
         apply(&mut self.core, vec![op]);
-        let at = self.order.iter().position(|(i, _)| *i == id).unwrap();
-        self.order[at].1 = Some(false);
     }
 
     fn settle(&mut self) {
@@ -532,4 +537,294 @@ fn is_last(c: &Core<FakeEngine>, id: NodeId) -> bool {
         key = parent;
     }
     true
+}
+
+impl Built {
+    /// A form with fields 3,000 pt from each other.
+    fn far_fields<const N: usize>(&mut self) -> (NodeId, [NodeId; N]) {
+        let form = self.add(ROOT_ID, Tag::Scroll, Some(100.0));
+        let fields = std::array::from_fn(|_| {
+            let field = self.field(form);
+            self.add(form, Tag::View, Some(3000.0));
+            field
+        });
+        self.settle();
+        (form, fields)
+    }
+
+    fn put(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
+        let op = Op::Insert {
+            parent,
+            child,
+            before,
+        };
+        apply(&mut self.core, vec![op]);
+        self.settle();
+    }
+}
+
+#[test]
+fn a_focus_that_moves_has_the_fields_beside_its_new_place_made() {
+    let mut b = Built::new();
+    let (form, [first, _, third, fourth, _]) = b.far_fields();
+    b.focus(first);
+    assert!(!b.made(third) && !b.made(fourth));
+    b.put(form, first, Some(fourth));
+    assert!(b.made(third) && b.made(fourth));
+}
+
+#[test]
+fn a_field_beside_the_focus_that_moves_away_makes_way_for_the_next() {
+    // Alone, and in a section around it.
+    for around in [false, true] {
+        let mut b = Built::new();
+        let (form, [first, second, third, _]) = b.far_fields();
+        let mut moved = second;
+        if around {
+            moved = b.add(form, Tag::View, None);
+            b.put(form, moved, Some(third));
+            b.put(moved, second, None);
+        }
+        b.focus(first);
+        assert!(b.made(second) && !b.made(third));
+        b.put(form, moved, None);
+        assert!(b.made(third), "around: {around}");
+    }
+}
+
+#[test]
+fn a_field_beside_the_focus_that_turns_read_only_makes_way_for_the_next() {
+    let mut b = Built::new();
+    let (_, [first, second, third, _]) = b.far_fields();
+    b.focus(first);
+    assert!(!b.made(third));
+    let op = Op::SetProp {
+        id: second,
+        prop: Prop::Readonly(true),
+    };
+    apply(&mut b.core, vec![op]);
+    b.settle();
+    assert!(b.made(third));
+}
+
+#[test]
+fn a_pressable_put_beside_the_focus_stays_while_the_user_scrolls_away() {
+    // From near the focus or far from it; moved at once, taken out first, or
+    // put in a new view.
+    for (far, out, wrap) in [
+        (false, false, false),
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let mut b = Built::new();
+        let page = b.add(ROOT_ID, Tag::Scroll, Some(100.0));
+        let button = |b: &mut Built| {
+            let row = b.add(page, Tag::View, None);
+            let id = b.add(row, Tag::View, Some(20.0));
+            b.press(id);
+            (row, id)
+        };
+        let (_, first) = button(&mut b);
+        let (next, _) = button(&mut b);
+        let near = button(&mut b);
+        b.add(page, Tag::View, Some(9000.0));
+        let away = button(&mut b);
+        b.add(page, Tag::View, Some(9000.0));
+        button(&mut b);
+        b.settle();
+        b.focus(first);
+        let (row, id) = if far { away } else { near };
+        assert_eq!(b.made(id), !far);
+        if out {
+            let op = Op::Remove {
+                parent: page,
+                child: row,
+            };
+            apply(&mut b.core, vec![op]);
+            b.settle();
+        }
+        let op = |parent, child, before| Op::Insert {
+            parent,
+            child,
+            before,
+        };
+        let ops = if wrap {
+            let around = b.next;
+            b.next += 2;
+            vec![
+                Op::Create {
+                    id: around,
+                    tag: Tag::View,
+                },
+                op(around, row, None),
+                op(page, around, Some(next)),
+            ]
+        } else {
+            vec![op(page, row, Some(next))]
+        };
+        apply(&mut b.core, ops);
+        b.settle();
+        b.scroll(page, 9000.0);
+        assert!(b.made(id), "far: {far}, out: {out}, wrap: {wrap}");
+    }
+}
+
+#[test]
+fn a_pressable_that_comes_beside_the_focus_stays_while_the_user_scrolls_away() {
+    let mut b = Built::new();
+    let page = b.add(ROOT_ID, Tag::Scroll, Some(100.0));
+    let first = b.add(page, Tag::View, Some(40.0));
+    b.press(first);
+    let old = b.add(page, Tag::View, Some(40.0));
+    b.press(old);
+    b.add(page, Tag::View, Some(9000.0));
+    b.settle();
+    b.focus(first);
+    let id = b.next;
+    b.next += 2;
+    let mut ops = child_view(id, page, 40.0, &[]);
+    if let Some(Op::Insert { before, .. }) = ops.last_mut() {
+        *before = Some(old);
+    }
+    apply(&mut b.core, ops);
+    b.press_any(id);
+    b.settle();
+    b.scroll(page, 8000.0);
+    assert!(b.made(id));
+}
+
+#[test]
+fn a_part_moved_while_what_left_it_is_still_listed_is_gone_through() {
+    let mut b = Built::new();
+    let page = b.add(ROOT_ID, Tag::Scroll, Some(100.0));
+    let first = b.add(page, Tag::View, Some(40.0));
+    b.press(first);
+    let part = b.add(page, Tag::View, None);
+    let rows: Vec<_> = (0..40).map(|_| b.add(part, Tag::View, Some(1.0))).collect();
+    b.settle();
+    b.focus(first);
+    // All in one commit: the part forgets its rows only after the move.
+    let mut ops = Vec::new();
+    for &child in &rows[..39] {
+        ops.push(Op::Remove {
+            parent: part,
+            child,
+        });
+        ops.push(Op::Release { id: child });
+    }
+    ops.push(Op::Insert {
+        parent: page,
+        child: part,
+        before: Some(first),
+    });
+    apply(&mut b.core, ops);
+    b.settle();
+    assert!(b.made(rows[39]));
+}
+
+#[test]
+fn a_field_put_back_in_a_section_far_away_is_made() {
+    let mut b = Built::new();
+    let form = b.add(ROOT_ID, Tag::Scroll, Some(100.0));
+    let first = b.field(form);
+    b.add(form, Tag::View, Some(3000.0));
+    let section = b.add(form, Tag::View, None);
+    b.add(section, Tag::View, Some(3000.0));
+    let third = b.field(form);
+    b.add(form, Tag::View, Some(3000.0));
+    let second = b.field(form);
+    b.add(form, Tag::View, Some(3000.0));
+    b.field(form);
+    b.settle();
+    b.focus(first);
+    assert!(b.made(third) && !b.made(second));
+    let op = Op::Remove {
+        parent: form,
+        child: second,
+    };
+    apply(&mut b.core, vec![op]);
+    b.settle();
+    b.put(section, second, None);
+    assert!(b.made(second));
+}
+
+#[test]
+fn a_link_beside_the_focus_that_is_taken_out_makes_way_for_the_next_stop() {
+    let mut b = Built::new();
+    let page = b.add(ROOT_ID, Tag::Scroll, Some(100.0));
+    let first = b.add(page, Tag::View, Some(40.0));
+    b.press(first);
+    b.add(page, Tag::View, Some(3000.0));
+    let text = b.add(page, Tag::Text, Some(40.0));
+    let link = b.add(text, Tag::Text, None);
+    b.press(link);
+    b.add(page, Tag::View, Some(3000.0));
+    let next = b.add(page, Tag::View, Some(40.0));
+    b.press(next);
+    b.add(page, Tag::View, Some(3000.0));
+    b.settle();
+    b.focus(first);
+    assert!(b.made(text) && !b.made(next));
+    let op = Op::Remove {
+        parent: text,
+        child: link,
+    };
+    apply(&mut b.core, vec![op]);
+    b.settle();
+    assert!(b.made(next));
+}
+
+#[test]
+fn a_field_that_moves_while_the_focus_is_away_makes_way_for_the_next() {
+    let mut b = Built::new();
+    let (form, [first, second, third, _]) = b.far_fields();
+    b.focus(first);
+    assert!(!b.made(third));
+    // It leaves and comes back before the next commit.
+    b.core.set_states(first, 0);
+    let op = Op::Insert {
+        parent: form,
+        child: second,
+        before: None,
+    };
+    apply(&mut b.core, vec![op]);
+    b.focus(first);
+    assert!(b.made(third));
+}
+
+#[test]
+fn a_pressable_that_comes_back_in_a_new_view_stays_while_the_user_scrolls_away() {
+    let mut b = Built::new();
+    let page = b.add(ROOT_ID, Tag::Scroll, Some(100.0));
+    let [first, next, moved] = std::array::from_fn(|_| {
+        let id = b.add(page, Tag::View, Some(20.0));
+        b.press(id);
+        id
+    });
+    b.add(page, Tag::View, Some(9000.0));
+    let last = b.add(page, Tag::View, Some(20.0));
+    b.press(last);
+    b.settle();
+    b.focus(first);
+    let op = Op::Remove {
+        parent: page,
+        child: moved,
+    };
+    apply(&mut b.core, vec![op]);
+    b.settle();
+    // The view around it is out of the tree for a commit.
+    let around = b.next;
+    b.next += 2;
+    let op = Op::Create {
+        id: around,
+        tag: Tag::View,
+    };
+    apply(&mut b.core, vec![op]);
+    b.put(around, moved, None);
+    b.put(page, around, Some(next));
+    b.scroll(page, 8900.0);
+    assert!(b.made(moved));
 }

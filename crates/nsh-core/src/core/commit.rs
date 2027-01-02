@@ -349,16 +349,15 @@ impl<M: TextEngine> Core<M> {
         }
         // The rows holding the focus, an open overlay or a drag's source
         // stay rendered, before the lists update their windows.
-        if self.focus.is_some()
-            || !self.overlay_state.shown_overlays.is_empty()
-            || self.drag.source().is_some()
-            || !self.kept_lists.is_empty()
+        if !self.kept_lists.is_empty()
+            || (!self.lists.is_empty()
+                && (self.focus.is_some()
+                    || !self.overlay_state.shown_overlays.is_empty()
+                    || self.drag.source().is_some()))
         {
             self.sync_kept();
         }
-        if (self.focus.is_some() || !self.tab_beside.kept.is_empty())
-            && !self.tab_beside.stands(self.focus)
-        {
+        if self.tab_beside.due && (self.focus.is_some() || !self.tab_beside.kept.is_empty()) {
             self.sync_tab_beside();
         }
         self.sync_back();

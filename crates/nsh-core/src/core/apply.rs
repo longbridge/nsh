@@ -372,7 +372,7 @@ impl<M: TextEngine> Core<M> {
                     if enabled {
                         self.note_tab_stop(key);
                     } else {
-                        self.tab_beside.stale = true;
+                        self.tab_beside.goes_stale();
                     }
                 }
                 if event == EventKind::Layout && enabled && !before.contains(event) {

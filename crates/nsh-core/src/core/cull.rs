@@ -269,7 +269,12 @@ impl<M: TextEngine> Core<M> {
     /// for each view it looks at.
     #[inline]
     pub(super) fn reach_of(&self, key: Key) -> Option<(f32, f32)> {
-        let node = &self.nodes[key as usize];
+        self.reach_of_node(&self.nodes[key as usize])
+    }
+
+    /// [`Core::reach_of`] for a view at hand.
+    #[inline]
+    fn reach_of_node(&self, node: &Node) -> Option<(f32, f32)> {
         if node.rare.as_ref().is_some_and(|r| r.sticky.is_some()) {
             return None;
         }
@@ -492,7 +497,6 @@ impl<M: TextEngine> Core<M> {
     #[cold]
     #[inline(never)]
     pub(super) fn culled_moved(&mut self, key: Key) {
-        self.tab_beside.stale = true;
         let parent = self.nodes[key as usize].parent;
         // Among siblings that are looked at already, or wait as it does: a
         // row moved in its column.
@@ -651,6 +655,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.culls_content = enabled;
+        self.tab_beside.goes_stale();
         self.columns.clear();
         // Off: what is culled is made. On again: what went far away while
         // it was off is given up (the scroll views stay in `culling`).
@@ -827,6 +832,7 @@ impl<M: TextEngine> Core<M> {
                     let pos = i;
                     i += 1;
                     self.scrolling();
+                    // Looked up once: this runs for every made view.
                     let c = &self.nodes[child as usize];
                     if c.layout.is_none() || c.is_layout_root() {
                         if full_walk && c.created && c.stack_rank() == (0, false) {
@@ -840,14 +846,13 @@ impl<M: TextEngine> Core<M> {
                     // Where its transforms may take it: without a bound, it
                     // shows wherever it is.
                     let (ox, oy) = self
-                        .reach_of(child)
+                        .reach_of_node(c)
                         .unwrap_or((f32::INFINITY, f32::INFINITY));
                     let (rx, ry) = (ex + ox, ey + oy);
                     // Its rectangle widened by them (left, top, right, bottom).
                     let r = (cx - rx, cy - ry, cx + cw + rx, cy + ch + ry);
                     let meets =
                         |w: (f32, f32, f32, f32)| r.0 < w.2 && r.1 < w.3 && r.2 > w.0 && r.3 > w.1;
-                    let c = &self.nodes[child as usize];
                     if let Some(owner) = settle_owner
                         && (ox != 0.0 || oy != 0.0 || c.escapes)
                     {
@@ -865,14 +870,12 @@ impl<M: TextEngine> Core<M> {
                                 continue;
                             }
                             if self.cull_settled.contains(&child) {
-                                let c = &self.nodes[child as usize];
                                 if full_walk && c.stack_rank() == (0, false) {
                                     last_created_rank0 = pos as u32 + 1;
                                 }
                                 continue;
                             }
                         }
-                        let c = &self.nodes[child as usize];
                         if full_walk && c.stack_rank() == (0, false) {
                             last_created_rank0 = pos as u32 + 1;
                         }
