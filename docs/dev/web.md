@@ -375,6 +375,12 @@ Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the sam
 pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime
 links `imagesize`.
 
+The code highlighter (syntect, `nsh_feature_syntaxes`) is always a side module, which the page downloads beside the
+syntaxes the first time code shows in a language (`loadData("syntaxes")`), as it does `nsh_feature_math` beside the
+fonts for the first formula.
+It is published for an app that links `TextView`, `Editor`, `DiffView` or `RichEditor`, or a UI set of its own, whose
+Rust code may make them (`GatePlan::lazy`).
+
 A shared runtime (`nsh package --shared-runtime`; not for a Rust app or one with wasm-bindgen glue, which fails) splits whatever the app uses: its main module
 keeps every export but the gates and every gate is lazy (`web::shared_split`), so the main module and the side
 modules are the same bytes, and names, for every app on one runtime. The gates the entry needs (`GatePlan::main`)

@@ -5036,6 +5036,44 @@ test("the runtime's data comes from the URL the page names and reaches the engin
   assert.deepEqual(handed, [["syntaxes", [1, 2, 3], 1]]);
 });
 
+test("the runtime's data downloads beside the side module that reads it, and reaches the engine after it", async () => {
+  const gate = "nsh_feature_syntaxes";
+  const { player } = fakePlayer({ data: { syntaxes: "https://example.test/s.bin" }, sides: { [gate]: { url: "s.wasm", gate, needs: [], onDemand: true } } });
+  const handed = dataSink(player);
+  let loaded, failed;
+  player.loadSide = () => new Promise((resolve, reject) => ([loaded, failed] = [resolve, reject]));
+  const settled = () => new Promise((r) => setTimeout(r, 0));
+  const answer = () => ({ ok: true, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer });
+  let asked = 0;
+  await withFetch(() => (asked++, answer()), async () => {
+    const load = player.loadData("syntaxes");
+    await settled();
+    assert.equal(asked, 1, "asked for while the side module downloads");
+    assert.deepEqual(handed, [], "the code that reads it is not there yet");
+    loaded({});
+    await load;
+  });
+  assert.deepEqual(handed, [["syntaxes", [1, 2, 3], 1]]);
+
+  // Both fail: none for the engine, one warning, and no unhandled rejection
+  // (which fails the test).
+  const warnings = [];
+  const warn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(" "));
+  try {
+    await withFetch(() => { throw new TypeError("Failed to fetch"); }, async () => {
+      const load = player.loadData("syntaxes");
+      await settled();
+      failed(new Error("s.wasm: HTTP 503"));
+      await load;
+    });
+  } finally {
+    console.warn = warn;
+  }
+  assert.deepEqual(handed.at(-1), ["syntaxes", [], 0]);
+  assert.equal(warnings.length, 1, warnings.join("\n"));
+});
+
 test("relative URLs are the page's as the player started", () => {
   const { player } = fakePlayer({ assets: { "logo.png": "https://cdn.test/logo.0123456789.png" } });
   // The address has moved to another directory since (`history.pushState`).

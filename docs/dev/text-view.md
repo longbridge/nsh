@@ -237,6 +237,8 @@ millisecond more. So the engine thread parses only what is cheap:
   `nsh package --target web` publishes it as `nsh-syntaxes.<digest>.bin` and names it in the page's `data`). The
   first block with a language asks for it (`syntax::load_async`, `nsh_core::runtime_data`), the page fetches it once
   and every block waiting is highlighted when it arrives. A page that cannot serve it keeps code plain (one warning).
+  syntect comes with it: what reads the syntaxes and parses code is behind the gate `nsh_feature_syntaxes`
+  (`syntax.rs`, `gated`, as where a link kit may leave it out), which a published app has in a side module.
 - In a streaming view a top-level code block whose tokens the built-in highlighter has at once keeps its frame
   (actions, scroll view) while its code arrives (`Cx::streaming_code`), as a streaming table keeps its grid. Its code
   is still one text, whose spans are three runs made again on their own (`highlight::CodeParts`): its lines in whole
@@ -448,10 +450,10 @@ role `checkbox` with their checked state, a disclosure's summary role `button` w
 The typesetter (`text_view/math.rs`: RaTeX and the glyph outlines) and the KaTeX fonts are about 0.5 MB of Brotli that
 pages without formulas should not pay for. `nsh package` keeps the code in a side module with the gate
 `nsh_feature_math` (`onDemand`, so neither `prefetchSides` nor `preloadSides` touches it) and publishes the fonts as
-`nsh-math.bin`. The first formula a `TextView` makes calls `runtime_data::load("math")`: `loadData` loads the side
-module, runs its gate, then hands over the fonts. Until then the formula shows as its TeX; the rows that have one are
-made again afterwards (`text_view/formula.rs`). A page without a `sides` table (the dev host) runs the gate from the
-module, which has everything.
+`nsh-math.bin`. The first formula a `TextView` makes calls `runtime_data::load("math")`: `loadData` downloads the side
+module and the fonts at the same time, runs the gate, then hands over the fonts. Until then the formula shows as its
+TeX; the rows that have one are made again afterwards (`text_view/formula.rs`). A page without a `sides` table (the dev
+host) runs the gate from the module, which has everything.
 
 ## Performance
 

@@ -33,8 +33,7 @@ nsh_core::pooled_thread_local! {
 
 #[cfg(all(
     feature = "highlight",
-    feature = "link-gates",
-    not(target_arch = "wasm32")
+    any(target_arch = "wasm32", feature = "link-gates")
 ))]
 pub(crate) use self::syntect_syntaxes::install;
 #[cfg(all(feature = "highlight", target_arch = "wasm32"))]
@@ -303,7 +302,7 @@ mod syntect_syntaxes {
 
     /// What `line` does to the scopes open, by where in it; `None` for a
     /// line syntect cannot parse.
-    #[cfg(not(all(feature = "link-gates", not(target_arch = "wasm32"))))]
+    #[cfg(not(any(target_arch = "wasm32", feature = "link-gates")))]
     pub(crate) fn parse_line(
         state: &mut ParseState,
         line: &str,
@@ -313,35 +312,61 @@ mod syntect_syntaxes {
     }
 
     #[cfg(all(feature = "link-gates", not(target_arch = "wasm32")))]
-    pub(crate) use self::gated::{install, parse_line, syntaxes};
+    pub(crate) use self::gated::syntaxes;
+    #[cfg(any(target_arch = "wasm32", feature = "link-gates"))]
+    pub(crate) use self::gated::{install, parse_line};
 
-    /// The syntaxes' data and the parser with its regexes (Oniguruma), nearly
-    /// all of the feature's size, reached only once [`install`] ran: a runner
-    /// linked without it has neither, and every language is plain.
-    #[cfg(all(feature = "link-gates", not(target_arch = "wasm32")))]
+    /// The reader of the syntaxes (natively with their data) and the parser
+    /// with its regexes, nearly all of the feature's size, reached only once
+    /// [`install`] ran: a runner linked without it has neither, and every
+    /// language is plain; a page downloads them with the syntaxes.
+    #[cfg(any(target_arch = "wasm32", feature = "link-gates"))]
     mod gated {
-        use super::{OnceLock, Operations, ParseState, SYNTAXES, SyntaxSet};
+        use super::{OnceLock, Operations, ParseState, SyntaxSet};
 
         struct Syntect {
+            #[cfg(not(target_arch = "wasm32"))]
             load: fn() -> SyntaxSet,
+            #[cfg(target_arch = "wasm32")]
+            read: fn(&[u8]) -> Option<SyntaxSet>,
             parse_line: fn(&mut ParseState, &str, &SyntaxSet) -> Option<Operations>,
         }
 
         static SYNTECT: OnceLock<Syntect> = OnceLock::new();
 
-        /// The gate's work (`crate::gates::enable_highlight`).
+        /// The gate's work (`crate::gates::enable_highlight`, and
+        /// `nsh_feature_syntaxes` on the web).
         pub(crate) fn install() {
             // `black_box`: the optimizer would call the only functions ever
             // stored here directly, and the linker could not drop them.
             let _ = SYNTECT.set(std::hint::black_box(Syntect {
+                #[cfg(not(target_arch = "wasm32"))]
                 load: two_face::syntax::extra_newlines,
+                #[cfg(target_arch = "wasm32")]
+                read: |dump| {
+                    syntect::dumps::from_uncompressed_data(dump)
+                        .inspect_err(|err| {
+                            log::warn!("the syntaxes the page has cannot be read: {err}");
+                        })
+                        .ok()
+                },
                 parse_line: |state, line, set| state.parse_line(line, set).ok(),
             }));
         }
 
+        /// The syntaxes in the page's `dump`; `None` when this syntect does
+        /// not read it, or before the gate ran.
+        #[cfg(target_arch = "wasm32")]
+        pub(super) fn read(dump: &[u8]) -> Option<SyntaxSet> {
+            (SYNTECT.get()?.read)(dump)
+        }
+
         /// bat's syntaxes, loaded on the first call; none in a runner
         /// linked without them.
+        #[cfg(not(target_arch = "wasm32"))]
         pub(crate) fn syntaxes() -> &'static SyntaxSet {
+            use super::SYNTAXES;
+
             SYNTAXES.get_or_init(|| match SYNTECT.get() {
                 Some(syntect) => (syntect.load)(),
                 None => {
@@ -393,16 +418,12 @@ mod syntect_syntaxes {
             return false;
         };
         if !loaded() {
-            match syntect::dumps::from_uncompressed_data::<SyntaxSet>(&bytes) {
-                Ok(set) => {
-                    let _ = SYNTAXES.set(set);
-                }
-                Err(err) => {
-                    FAILED.store(true, Ordering::Relaxed);
-                    log::warn!("the syntaxes the page has cannot be read: {err}");
-                    return false;
-                }
-            }
+            // The page ran the gate before it handed over the bytes.
+            let Some(set) = gated::read(&bytes) else {
+                FAILED.store(true, Ordering::Relaxed);
+                return false;
+            };
+            let _ = SYNTAXES.set(set);
         }
         true
     }
