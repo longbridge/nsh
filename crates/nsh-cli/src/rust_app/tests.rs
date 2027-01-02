@@ -1080,6 +1080,31 @@ fn a_release_runner_builds_with_the_chosen_features() {
     *super::RUNNER_FEATURES.lock().unwrap() = None;
 }
 
+/// `nsh package --nshs`: what the app uses, and without a choice everything
+/// `nsh.json` does not leave out; never QuickJS or its modules.
+#[test]
+fn a_release_runner_on_nshs_builds_with_the_chosen_features() {
+    let of = |platform: &str, chosen: Option<&[&str]>, app: &str| {
+        let chosen = chosen.map(|c| c.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>());
+        let app = serde_json::from_str(app).unwrap();
+        let has = super::runner_features(platform).iter().copied();
+        super::nshs_runner_features(has, chosen.as_deref(), &app).join(",")
+    };
+    let chosen: &[&str] = &["js", "zlib", "crypto", "net", "svg", "plot"];
+    assert_eq!(
+        of("nsh-platform-linux", Some(chosen), "[]"),
+        "nshs,plot,svg,net"
+    );
+    assert_eq!(
+        of("nsh-platform-macos", Some(chosen), "[]"),
+        "nshs,plot,svg"
+    );
+    assert_eq!(
+        of("nsh-platform-macos", None, r#"{ "math": false }"#),
+        "nshs,shader,editor,emoji-picker,highlight,plot,rich-editor,term,websocket,updater,svg"
+    );
+}
+
 #[test]
 fn a_rust_runner_turns_web_views_on_like_its_package() {
     use crate::runtime::Platform;

@@ -545,7 +545,7 @@ incremental = false
                 self.bin("compile-nshs"),
                 self.nsh.dep("nsh-core", ""),
                 self.nsh.dep("nsh-nshs", ""),
-                // Every part, as a runner on nshs has.
+                // Every part: what the app uses is known later.
                 self.nsh.dep("nsh-base", ALL_BASE_FEATURES),
                 self.dependencies(),
             ),

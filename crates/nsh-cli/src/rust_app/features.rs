@@ -209,36 +209,48 @@ pub(super) fn runner_features(platform: &str) -> &'static [&'static str] {
 /// (`net` is not macOS's, `sound` only Linux's, `media` only Windows',
 /// `webp` only Linux's and Windows').
 pub(super) fn runner_feature_args(platform: &str) -> Vec<String> {
-    // nshs in place of QuickJS, with every part.
-    if crate::nshs::packages_apps() {
-        let app = rust_app_features();
-        let parts = (runner_features(platform).iter().copied())
-            .filter(|f| !matches!(*f, "js" | "zlib" | "crypto") && !app.leaves_out(f));
-        let features: Vec<&str> = std::iter::once("nshs").chain(parts).collect();
-        return vec![
-            "--no-default-features".into(),
-            "--features".into(),
-            features.join(","),
-        ];
-    }
-    let Some(chosen) = RUNNER_FEATURES
+    let chosen = RUNNER_FEATURES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    else {
-        return Vec::new();
+        .clone();
+    let has = runner_features(platform).iter().copied();
+    let kept: Vec<&str> = if crate::nshs::packages_apps() {
+        nshs_runner_features(has, chosen.as_deref(), &rust_app_features())
+    } else {
+        let Some(chosen) = chosen.as_deref() else {
+            return Vec::new();
+        };
+        has.filter(|f| chosen.iter().any(|c| c == f)).collect()
     };
-    let has = runner_features(platform);
-    let kept: Vec<&str> = has
-        .iter()
-        .copied()
-        .filter(|f| chosen.iter().any(|c| c == f))
-        .collect();
     vec![
         "--no-default-features".into(),
         "--features".into(),
         kept.join(","),
     ]
+}
+
+/// The features of a release runner that has nshs in place of QuickJS: of
+/// those its crate `has`, the `chosen` ones, or without a choice all that
+/// `app` does not leave out. (`zlib` and `crypto` are QuickJS's modules; nshs
+/// has its own.)
+pub(super) fn nshs_runner_features(
+    has: impl Iterator<Item = &'static str>,
+    chosen: Option<&[String]>,
+    app: &AppFeatures,
+) -> Vec<&'static str> {
+    let parts = has
+        .filter(|f| !matches!(*f, "js" | "zlib" | "crypto"))
+        .filter(|f| match chosen {
+            Some(chosen) => chosen.iter().any(|c| c == f),
+            None => !app.leaves_out(f),
+        });
+    std::iter::once("nshs").chain(parts).collect()
+}
+
+/// The features of the release runner of `platform` on nshs with every part.
+pub(crate) fn every_nshs_feature(platform: &str) -> String {
+    let has = runner_features(platform).iter().copied();
+    nshs_runner_features(has, None, &AppFeatures::default()).join(",")
 }
 
 /// Makes `app` the app of this command ([`current`]).

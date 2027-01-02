@@ -70,7 +70,7 @@ function specOf(name: string): Spec {
   let spec = specs.get(name);
   if (spec === undefined) {
     const text = componentSpec(name);
-    if (text === "") throw new Error(`no component ${name}`);
+    if (text === "") throw new Error(`no component ${name} in this app: no UI set has it, or \`nsh package\` left it out as nothing imports it`);
     spec = JSON.parse<Spec>(text);
     specs.set(name, spec);
   }

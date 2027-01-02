@@ -61,6 +61,9 @@ type UnrenderListener = TsFunc<(f64, String), ()>;
 /// children to: `(node, placed)`.
 type ChildrenListener = TsFunc<(f64, bool), ()>;
 
+/// Why the app calls what no set of its runner has.
+const LEFT_OUT: &str = "no UI set has it, or `nsh package` left it out as nothing imports it";
+
 /// See [`Shared::calls`].
 #[derive(Default)]
 pub(crate) struct Calls {
@@ -354,7 +357,7 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
                 .copied();
             run(&s, cx, args, AnyValue::UNDEFINED, wait, |host| {
                 let call = call.ok_or_else(|| {
-                    Thrown::Type(format!("{module}.{name} is not a function of the UI sets"))
+                    Thrown::Type(format!("{module}.{name} is not in this app: {LEFT_OUT}"))
                 })?;
                 Ok(match call {
                     FunctionCall::Sync(f) => Called::Value(f(host)?),
@@ -401,9 +404,9 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
             run(&s, cx, args, this, wait, |host| {
                 let member = member.ok_or_else(|| {
                     let class = class.rsplit(':').next().unwrap_or_default();
-                    Thrown::Type(format!(
-                        "{class}.{name} is not a member of the UI sets' classes"
-                    ))
+                    // (A constructor has no name.)
+                    let dot = if name.is_empty() { "" } else { "." };
+                    Thrown::Type(format!("{class}{dot}{name} is not in this app: {LEFT_OUT}"))
                 })?;
                 Ok(match member.call {
                     MemberCall::Sync(f) => Called::Value(f(host)?),

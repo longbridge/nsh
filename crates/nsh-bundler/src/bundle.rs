@@ -729,7 +729,16 @@ fn warn_ignored(section: &str, ignored: &[String]) {
 
 /// Bundles an app, blocking the current thread.
 pub fn bundle(options: &BundleOptions) -> Result<Bundle, BundleError> {
-    bundle_blocking(options, None)
+    bundle_blocking(options, None, false)
+}
+
+/// Bundles an app that nshs runs from its sources: [`Bundle::native_use`]
+/// then has what nshs runs, which drops nothing the sources say. So
+/// `process.env.NODE_ENV` stays what the app reads as it runs, and neither
+/// `"sideEffects": false` of a package nor `/* @__PURE__ */` leaves code out.
+#[doc(hidden)]
+pub fn bundle_for_nshs(options: &BundleOptions) -> Result<Bundle, BundleError> {
+    bundle_blocking(options, None, true)
 }
 
 /// Instruments sources below the canonical `root` for `nsh test`.
@@ -738,17 +747,38 @@ pub fn bundle_with_coverage(
     options: &BundleOptions,
     root: &std::path::Path,
 ) -> Result<Bundle, BundleError> {
-    bundle_blocking(options, Some(root))
+    bundle_blocking(options, Some(root), false)
 }
 
 fn bundle_blocking(
     options: &BundleOptions,
     coverage_root: Option<&std::path::Path>,
+    for_nshs: bool,
 ) -> Result<Bundle, BundleError> {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(BundleError::other)?
-        .block_on(bundle_impl(options, coverage_root))
+        .block_on(bundle_impl(options, coverage_root, for_nshs))
+}
+
+/// Has the bundler keep all that runs in the sources ([`bundle_for_nshs`]).
+fn keep_what_runs(options: &mut BundlerOptions) {
+    // (Any value that is no constant; without one rolldown sets its own.)
+    options.define.get_or_insert_default().insert(
+        "process.env.NODE_ENV".to_owned(),
+        "globalThis.process.env.NODE_ENV".to_owned(),
+    );
+    options.treeshake = rolldown_common::TreeshakeOptions::Option(rolldown_common::InnerOptions {
+        module_side_effects: rolldown_common::ModuleSideEffects::Rules(vec![
+            rolldown_common::ModuleSideEffectsRule {
+                test: None,
+                external: Some(false),
+                side_effects: true,
+            },
+        ]),
+        annotations: Some(false),
+        ..Default::default()
+    });
 }
 
 /// Path spelling passed into Rolldown / `oxc_resolver` (`InputItem.import`,
@@ -802,12 +832,13 @@ fn ordinary_unc_candidate(path: &std::path::Path) -> Option<PathBuf> {
 
 /// Bundles an app.
 pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError> {
-    bundle_impl(options, None).await
+    bundle_impl(options, None, false).await
 }
 
 async fn bundle_impl(
     options: &BundleOptions,
     coverage_root: Option<&std::path::Path>,
+    for_nshs: bool,
 ) -> Result<Bundle, BundleError> {
     let start = Instant::now();
     if options.extension.is_some() && options.split {
@@ -919,6 +950,9 @@ async fn bundle_impl(
         ..Default::default()
     };
     resolve.apply(&mut bundler_options, options.minify);
+    if for_nshs {
+        keep_what_runs(&mut bundler_options);
+    }
     let mut bundler = Bundler::with_plugins(
         bundler_options,
         vec![Pluginable::new_shared(plugin::NshPlugin {
@@ -5109,6 +5143,59 @@ mod tests {
             assert!(uses.static_imports.contains("nsh"), "{}", bundle.code);
             assert!(!uses.static_imports.contains("zlib"), "{}", bundle.code);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// nshs runs the sources: what the bundler leaves out of its own output
+    /// still counts as used, and what nothing calls does not.
+    #[test]
+    fn a_bundle_for_nshs_uses_what_its_sources_run() {
+        let dir = single(
+            "for-nshs",
+            "import { mount, Text } from \"nsh\";\n\
+             import { Button, Editor, Menu, Toast } from \"nsh/base\";\n\
+             import { shown } from \"lib\";\n\
+             if (process.env.NODE_ENV !== \"production\") Toast.show(\"dev\");\n\
+             const unused = /* @__PURE__ */ Menu.toString();\n\
+             export const Never = () => <Editor />;\n\
+             mount(() => <Button><Text>{shown}</Text></Button>);\n",
+        );
+        let lib = dir.join("node_modules/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        for (file, text) in [
+            (
+                "package.json",
+                r#"{ "name": "lib", "version": "1.0.0", "main": "index.ts", "sideEffects": false }"#,
+            ),
+            (
+                "index.ts",
+                "export { shown } from \"./shown\";\nexport { other } from \"./other\";\n",
+            ),
+            ("shown.ts", "export const shown = \"s\";\n"),
+            (
+                "other.ts",
+                "import { Select } from \"nsh/base\";\nSelect.toString();\nexport const other = 1;\n",
+            ),
+        ] {
+            std::fs::write(lib.join(file), text).unwrap();
+        }
+        let options = BundleOptions {
+            entry: dir.join("App.tsx"),
+            minify: true,
+            ..Default::default()
+        };
+        let used = |bundle: Bundle| {
+            let base = bundle.native_use.imports["nsh/base"].clone();
+            ["Button", "Toast", "Menu", "Select", "Editor"].map(|name| base.has(name))
+        };
+        assert_eq!(
+            used(bundle(&options).unwrap()),
+            [true, false, false, false, false]
+        );
+        assert_eq!(
+            used(super::bundle_for_nshs(&options).unwrap()),
+            [true, true, true, true, false]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -775,8 +775,12 @@ pub(crate) fn locate(
         // Web views need WebKitGTK 6.0 to build: without it, the host shows
         // a placeholder instead (#2377).
         let web_views = !matches!(platform, Platform::Linux) || runner || linux_web_views();
+        // (With every part: apps share the checkout's runner.)
+        let nshs_features = crate::rust_app::every_nshs_feature(
+            &name.replace("nsh-", "nsh-platform-").replace("-app", ""),
+        );
         if nshs {
-            args.extend(["--no-default-features", "--features", "nshs"]);
+            args.extend(["--no-default-features", "--features", &nshs_features]);
         } else if !web_views {
             args.extend(["--no-default-features", "--features", "js,nshs"]);
         }

@@ -395,7 +395,7 @@ fn compile_with(
     let start = Instant::now();
     let translations_apart =
         skip_bytecode && crate::web::translations_apart(entry).map_err(BuildError::other)?;
-    let mut bundle = nsh_bundler::bundle(&BundleOptions {
+    let options = BundleOptions {
         entry: entry.to_path_buf(),
         minify: release,
         development: !release,
@@ -407,7 +407,13 @@ fn compile_with(
         translations_apart,
         extension: None,
         checker: crate::nshs::checker(),
-    })?;
+    };
+    // (An app on nshs ships nshs's code: this build tells what that uses.)
+    let mut bundle = if crate::nshs::packages_apps() {
+        nsh_bundler::bundle_for_nshs(&options)?
+    } else {
+        nsh_bundler::bundle(&options)?
+    };
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
     // Web packages execute JS source natively in the browser and never ship QuickJS bytecode.
     let (bytecode, chunks) = if skip_bytecode {

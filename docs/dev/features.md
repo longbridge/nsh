@@ -77,6 +77,15 @@ runner also keeps `text_view` when the bundle may call `promptForUpdate`, or the
 `prompt_for_update` (`rust_app.rs` `rust_code_use`): that part's setup installs the prompt's window (`nsh-base`'s
 `updater_prompt.rs`, which shows the notes in a `TextView`), and without it the core asks in the system's alert.
 
+`nsh package --nshs` chooses the same features and parts for an app with Rust crates (any other has the checkout's
+runner, which apps share, with everything). nshs runs the sources, not the bundle, so what they use is read from a
+bundle that drops none of what runs (`nsh_bundler::bundle_for_nshs`: `NODE_ENV`, `"sideEffects": false`, `/* @__PURE__
+*/`). The app is compiled against every part and finds a component or function by its name when it first uses it, so
+the runner may have fewer; using one it lacks throws, naming it and `nsh package`
+(`crates/nsh-nshs/tests/left_out.rs`). An app that imports `nativeModule`, or has `"extensions"` or `"updater": {
+"packages" }`, keeps everything on nshs (`package.rs` `keeps_every_part`): `nativeModule` takes a set by name, and the
+device may compile its sources, and checks the imports the bundler drops as unused too.
+
 What only the app's Rust code or a dynamic access needs, it keeps in `nsh.json`: `"features": ["plot"]`. As an
 object it also leaves features out: `{ "plot": true, "math": false }` (`native_features.rs` `AppFeatures`). Only `highlight` and `math` can be
 left out, as an app without any other part it uses fails; `nsh run` and web packages keep both. A crate that turns one on

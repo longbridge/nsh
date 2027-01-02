@@ -2497,6 +2497,25 @@ fn needs_source_trimmed_runner(options: &PackageOptions<'_>) -> bool {
         && options.arch.is_some_and(|arch| arch != Arch::native())
 }
 
+/// Whether the app's runner keeps the parts of NSH its bundle does not use:
+/// an app on nshs that the device may compile, with an extension or from the
+/// sources of an update made for another version of nshs. The compiler there
+/// checks every import of the sources against the runner's own parts, also
+/// the imports the bundler drops as unused. So does one that may ask for
+/// `nsh/base` by name (`nativeModule`), which no import tells about.
+fn keeps_every_part(config: &AppConfig, uses: Option<&nsh_bundler::NativeUse>) -> bool {
+    let by_name = || {
+        (uses.and_then(|uses| uses.imports.get("nsh"))).is_some_and(|nsh| nsh.has("nativeModule"))
+    };
+    crate::nshs::packages_apps() && (compiles_on_device(config) || by_name())
+}
+
+/// Whether the app takes extensions or updates of its code ([`keeps_every_part`]).
+fn compiles_on_device(config: &AppConfig) -> bool {
+    config.extensions.is_some()
+        || (config.updater.as_ref()).is_some_and(|updater| updater.packages.is_some())
+}
+
 /// Whether the TSX app at `entry` builds its own release runner for
 /// `target` (`rust_app::runner_only`): this machine's desktop, with cargo
 /// here and no prebuilt runtime asked for (`NSH_RUNTIME`). It is then the
@@ -3014,10 +3033,9 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // code makes `nsh/base`'s components by type (`by_name` too, off the
     // web), which links them where used, not by the set. What that code
     // calls by name counts as well (`prompt_for_update`'s window).
-    if !crate::rust_app::is_root(&entry)
-        && !crate::nshs::packages_apps()
-        && let Some(uses) = built.native_use.as_ref()
-    {
+    let trims =
+        !crate::rust_app::is_root(&entry) && !keeps_every_part(config, built.native_use.as_ref());
+    if trims && let Some(uses) = built.native_use.as_ref() {
         crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
             Some(uses),
             &config.features,
@@ -3035,10 +3053,11 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     }
     let mut own_runner = false;
     if options.target != PackageTarget::Web
-        && !crate::rust_app::is_root(&entry)
-        && !crate::nshs::packages_apps()
+        && trims
         && (has_crates
-            || (needs_source_trimmed_runner(&options) && trimmed_runner(&entry, options.target)))
+            || (!crate::nshs::packages_apps()
+                && needs_source_trimmed_runner(&options)
+                && trimmed_runner(&entry, options.target)))
     {
         own_runner = !has_crates;
         let choices = crate::native_features::choose(
@@ -9777,5 +9796,20 @@ pub(crate) mod tests {
             PackageTarget::Macos,
             Some(other),
         )));
+    }
+
+    /// An app the device may compile needs every import of its sources in the
+    /// runner, not only those its bundle kept.
+    #[test]
+    fn an_app_with_extensions_or_code_updates_compiles_on_the_device() {
+        let of = |json: &str| {
+            super::compiles_on_device(&serde_json::from_str::<super::AppConfig>(json).unwrap())
+        };
+        assert!(of(r#"{ "extensions": { "api": "1.0", "roots": [] } }"#));
+        assert!(of(r#"{ "updater": { "packages": { "roots": [] } } }"#));
+        assert!(!of(
+            r#"{ "updater": { "url": "https://example.com/latest.json" } }"#
+        ));
+        assert!(!of("{}"));
     }
 }
