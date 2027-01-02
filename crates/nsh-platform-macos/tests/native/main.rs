@@ -37,6 +37,8 @@ mod component_focus;
 #[cfg(target_os = "macos")]
 mod cut_text;
 #[cfg(target_os = "macos")]
+mod deleted_correction;
+#[cfg(target_os = "macos")]
 mod deleted_scroll;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod deleted_tracking;
@@ -596,6 +598,8 @@ fn main() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_WHEEL_MOMENTUM_CHECK_ONLY").is_some() {
                 wheel_momentum::run();
+            } else if std::env::var_os("NSH_DELETED_CORRECTION_CHECK_ONLY").is_some() {
+                deleted_correction::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
                 deleted_scroll::run();
             } else if std::env::var_os("NSH_DELETED_TRACKING_CHECK_ONLY").is_some() {
@@ -842,6 +846,7 @@ fn main() {
                 overlay_menu_bar::run();
                 overlay_open_focus::run();
                 zoom::run();
+                deleted_correction::run();
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]
                 deleted_tracking::run();
