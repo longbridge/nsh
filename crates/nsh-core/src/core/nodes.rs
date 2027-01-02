@@ -511,7 +511,8 @@ impl<M: TextEngine> Core<M> {
         {
             self.positional_parents.remove(&parent);
         }
-        if self.nodes[key as usize].fixed_view {
+        if !in_place && self.nodes[key as usize].fixed_view {
+            self.nodes[key as usize].created = false;
             self.unfix_view(key);
         }
         self.invalidate_parent_column(key);
