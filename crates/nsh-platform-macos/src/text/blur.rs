@@ -148,7 +148,16 @@ unsafe fn ink(
             *column |= end.iter().fold(0, |a, px| a | u32::from_ne_bytes(*px));
         }
     }
-    let left = columns.iter().position(|c| *c != 0)? * 16;
+    // To the pixel: the shadow's density halves from there, so it is the same
+    // wherever its text is in a picture.
+    let chunk = columns.iter().position(|c| *c != 0)? * 16;
+    let first = |y| {
+        line(y)[chunk..]
+            .iter()
+            .take(16)
+            .position(|px| *px != [0; 4])
+    };
+    let left = chunk + (top..=bottom).filter_map(first).min()?;
     let right = (columns.iter().rposition(|c| *c != 0)? * 16 + 16).min(w);
     Some((left, top, right - left, bottom + 1 - top))
 }

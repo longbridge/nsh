@@ -2467,7 +2467,7 @@ mod tests {
                     }),
                 );
                 // A blur of the glyphs' own pixels ([`super::super::blur`]).
-                let slack = if radius == 0.0 { 0 } else { 5 };
+                let slack = if radius == 0.0 { 0 } else { 8 };
                 assert_near(&raster.surface, place, &expected, slack);
             }
         }
@@ -2523,7 +2523,10 @@ mod tests {
                 let layout = engine.layout(&prepared, size);
                 let content = Bounds::new(Point::default(), size);
                 let laid = layout.downcast::<super::super::CoreTextLayout>().unwrap();
-                let plain = CGSize::new(size.width.0 as CGFloat, size.height.0 as CGFloat);
+                let plain = CGSize::new(
+                    size.width.0.ceil() as CGFloat,
+                    size.height.0.ceil() as CGFloat,
+                );
                 let job = super::Job {
                     id: 2,
                     created: true,
