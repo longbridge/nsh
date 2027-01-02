@@ -4193,6 +4193,120 @@ fn resources_go_with_their_owners_and_give_back_their_loading_boundary() {
 }
 
 thread_local! {
+    static CANCELLED_LOADING_SOURCE: Cell<Option<Signal<Option<u32>>>> = const { Cell::new(None) };
+}
+
+/// A resource inside a loading boundary whose source can be cleared while the
+/// initial load is still pending, then set again to a quick load.
+#[component]
+fn CancelledLoadingResource() -> impl IntoElement {
+    let id = signal(Some(1u32));
+    CANCELLED_LOADING_SOURCE.with(|s| s.set(Some(id)));
+    crate::element::loading(
+        move || {
+            let item = resource(
+                move || id.get(),
+                |n, _| async move {
+                    if n == 1 {
+                        std::future::pending::<Result<u32, ()>>().await
+                    } else {
+                        Ok::<u32, ()>(n)
+                    }
+                },
+            );
+            view()
+                .child(text("content"))
+                .child(text(move || format!("item {:?}", item.get())))
+        },
+        || text("wait"),
+    )
+}
+
+#[test]
+fn unsetting_source_during_initial_load_releases_loading_boundary() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<CancelledLoadingResource>(
+        || (),
+    ));
+    c.commit();
+    c.run_component_tasks();
+    c.commit();
+    // Initial slow load holds the loading boundary.
+    assert!(texts_shown(&c).contains(&"wait"));
+
+    // Clearing the source cancels the initial load and must release the
+    // boundary so content becomes visible instead of staying stuck on "wait".
+    let id = CANCELLED_LOADING_SOURCE.with(Cell::get).unwrap();
+    {
+        let _entered = c.components.runtime.enter();
+        id.set(None);
+    }
+    c.commit();
+    let shown = texts_shown(&c);
+    assert!(!shown.contains(&"wait"), "{shown:?}");
+    assert!(shown.contains(&"content"), "{shown:?}");
+    assert_eq!(c.components.executor.task_count(), 0);
+
+    // Once revealed, a subsequent load keeps the content visible instead of
+    // flashing back to the fallback, and resolves cleanly.
+    {
+        let _entered = c.components.runtime.enter();
+        id.set(Some(2));
+    }
+    c.commit();
+    assert!(!texts_shown(&c).contains(&"wait"));
+    c.run_component_tasks();
+    c.commit();
+    let shown = texts_shown(&c);
+    assert!(!shown.contains(&"wait"), "{shown:?}");
+    assert!(shown.contains(&"item Some(2)"), "{shown:?}");
+}
+
+thread_local! {
+    static MUTATED_LOADING_RESOURCE: Cell<Option<Resource<u32, ()>>> = const { Cell::new(None) };
+}
+
+/// A resource inside a loading boundary whose initial load stays pending so a
+/// test can release the boundary via `Resource::mutate`.
+#[component]
+fn MutatedLoadingResource() -> impl IntoElement {
+    crate::element::loading(
+        move || {
+            let item = resource(
+                || Some(1u32),
+                |_, _| std::future::pending::<Result<u32, ()>>(),
+            );
+            MUTATED_LOADING_RESOURCE.with(|r| r.set(Some(item)));
+            view()
+                .child(text("content"))
+                .child(text(move || format!("item {:?}", item.get())))
+        },
+        || text("wait"),
+    )
+}
+
+#[test]
+fn mutating_resource_during_initial_load_releases_loading_boundary() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<MutatedLoadingResource>(|| ()));
+    c.commit();
+    c.run_component_tasks();
+    c.commit();
+    assert!(texts_shown(&c).contains(&"wait"));
+
+    let item = MUTATED_LOADING_RESOURCE.with(Cell::get).unwrap();
+    {
+        let _entered = c.components.runtime.enter();
+        item.mutate(42);
+    }
+    c.commit();
+    let shown = texts_shown(&c);
+    assert!(!shown.contains(&"wait"), "{shown:?}");
+    assert!(shown.contains(&"content"), "{shown:?}");
+    assert!(shown.contains(&"item Some(42)"), "{shown:?}");
+}
+
+thread_local! {
     static FAILING_SOURCE: Cell<Option<Signal<Option<u32>>>> = const { Cell::new(None) };
 }
 

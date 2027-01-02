@@ -137,6 +137,20 @@ fn only_the_apps_own_modules_are_counted() {
     }
 }
 
+/// On Windows the app's directory has a prefix modules are named without when
+/// its path is long or on a network share.
+#[test]
+fn modules_below_a_verbatim_directory_are_counted() {
+    for (root, path) in [
+        (r"\\?\C:\app", "C:/app/src/a.ts"),
+        ("//?/UNC/host/share/app", "//host/share/app/src/a.ts"),
+    ] {
+        let (out, covered) = run(Some(root), path, "console.log(1);\n");
+        let paths: Vec<&str> = covered.iter().map(|(path, ..)| path.as_str()).collect();
+        assert_eq!((out.as_str(), &paths[..]), ("1\n", &["src/a.ts"][..]));
+    }
+}
+
 /// Counting changes nothing of what programs do: those of nshs's own tests
 /// (its `tests/run`, which its crate leaves out) of statements, functions and
 /// classes.

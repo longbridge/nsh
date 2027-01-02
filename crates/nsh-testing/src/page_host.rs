@@ -119,6 +119,8 @@ struct Target(Mutex<TargetState>);
 struct TargetState {
     control: Option<EngineControl>,
     pending: Vec<(EventKind, EventPayload)>,
+    #[cfg(test)]
+    parked: Option<Sender<()>>,
 }
 
 impl Target {
@@ -176,7 +178,7 @@ const GLUE: &str = r#"
   const print = (level) => (...args) => __nshLog(level, args.map(String).join(" "));
   globalThis.console = { log: print("info"), info: print("info"), warn: print("warn"), error: print("error") };
 
-  // Runs the timers that are due; when the next one is (ms since the start), or -1.
+  // Runs the timers that are due.
   globalThis.__nshTimers = (now) => {
     for (const [id, t] of [...timers]) {
       if (t.due > now || !timers.has(id)) continue;
@@ -188,6 +190,9 @@ const GLUE: &str = r#"
         console.error(`web.host timer: ${e?.message ?? e}`);
       }
     }
+  };
+  // When the next timer is due (ms since the start), or -1.
+  globalThis.__nshNextTimer = () => {
     let next = -1;
     for (const t of timers.values()) if (next < 0 || t.due < next) next = t.due;
     return next;
@@ -275,28 +280,44 @@ fn run(
             return;
         }
     };
+    const MAX_TIMER_TURNS: usize = 64;
     // The clock's alarms wake the thread when the next timer is due.
     let (wake, woken) = crossbeam_channel::unbounded::<()>();
     let mut alarm: Option<f64> = None;
     loop {
-        let next = context
-            .with(|cx| {
+        if woken.try_recv().is_ok() {
+            while woken.try_recv().is_ok() {}
+            alarm = None;
+        }
+        let mut next = -1.0;
+        for _ in 0..MAX_TIMER_TURNS {
+            let _ = context.with(|cx| {
                 let f: Function = cx.globals().get("__nshTimers")?;
-                f.call::<_, f64>((ms(&clock, origin),))
-            })
-            .unwrap_or(-1.0);
-        drain(&runtime);
+                f.call::<_, ()>((ms(&clock, origin),))
+            });
+            drain(&runtime);
+            next = context
+                .with(|cx| eval(&cx, "__nshNextTimer()"))
+                .unwrap_or(-1.0);
+            if next < 0.0 || next > ms(&clock, origin) {
+                break;
+            }
+        }
         if next >= 0.0 && alarm.is_none_or(|at| next < at) {
-            alarm = Some(next);
-            let wake = wake.clone();
             let at = Duration::try_from_secs_f64(next / 1000.0)
                 .ok()
                 .and_then(|after| origin.checked_add(after));
             if let Some(at) = at {
+                alarm = Some(next);
+                let wake = wake.clone();
                 clock.at(at, move || {
                     let _ = wake.send(());
                 });
             }
+        }
+        #[cfg(test)]
+        if let Some(tx) = &target.0.lock().unwrap_or_else(|e| e.into_inner()).parked {
+            let _ = tx.send(());
         }
         crossbeam_channel::select! {
             recv(calls) -> call => {
@@ -427,4 +448,108 @@ fn drain(runtime: &rquickjs::Runtime) {
 /// Milliseconds of `clock` since `origin`.
 fn ms(clock: &Clock, origin: Instant) -> f64 {
     clock.now().duration_since(origin).as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{thread::JoinHandle, time::SystemTime};
+
+    use super::*;
+
+    struct Harness(PageHost, Clock, Instant, Receiver<()>, JoinHandle<()>);
+
+    impl Harness {
+        fn start(source: &str) -> Self {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let origin = clock.now();
+            let (tx, parked) = crossbeam_channel::unbounded();
+            let target = Arc::new(Target(Mutex::new(TargetState {
+                parked: Some(tx),
+                ..Default::default()
+            })));
+            let (calls, rx) = crossbeam_channel::unbounded();
+            let (loaded, load) = crossbeam_channel::bounded(1);
+            let (t, c, src) = (target.clone(), clock.clone(), source.to_owned());
+            let thread = std::thread::spawn(move || run("test.js", src, c, t, rx, loaded));
+            load.recv().expect("host stopped").expect("host load");
+            parked.recv_timeout(WAIT).expect("host did not park");
+            Self(PageHost { calls, target }, clock, origin, parked, thread)
+        }
+        fn at(&self, ms: u64) -> Instant {
+            self.2 + Duration::from_millis(ms)
+        }
+        fn call(&self, id: u64, name: &str) {
+            self.0.call(id, name, &JsonValue::Null);
+            self.3.recv_timeout(WAIT).expect("host did not park");
+        }
+        fn advance(&self, ms: u64) {
+            self.1.advance_to(self.at(ms));
+            self.3.recv_timeout(WAIT).expect("host did not park");
+        }
+        fn reply(&self, id: u64) -> Option<JsonValue> {
+            for (k, p) in &self.0.target.0.lock().unwrap().pending {
+                if let EventPayload::Json(v) = p
+                    && *k == EventKind::Host
+                    && v["id"] == id
+                {
+                    assert_eq!(v["ok"], true, "unexpected reply: {v}");
+                    return Some(v["value"].clone());
+                }
+            }
+            None
+        }
+        fn finish(self) {
+            drop(self.0);
+            self.4.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn sequential_awaited_timers_complete_on_manual_clock() {
+        let h = Harness::start(
+            "const s = ms => new Promise(r => setTimeout(r, ms)); export const createHost = () => ({ async call() { await s(10); await s(10); return 'ok'; } });",
+        );
+        h.call(1, "go");
+        assert_eq!(h.1.next_alarm(), Some(h.at(10)));
+        h.advance(10);
+        assert_eq!(h.1.next_alarm(), Some(h.at(20)));
+        h.advance(20);
+        assert_eq!(h.reply(1), Some(JsonValue::from("ok")));
+        h.finish();
+    }
+
+    #[test]
+    fn zero_delay_timer_queued_by_microtask_runs_without_extra_advance() {
+        let h = Harness::start(
+            "export const createHost = () => ({ call: () => new Promise(r => setTimeout(() => Promise.resolve().then(() => setTimeout(() => r('zero'), 0)), 0)) });",
+        );
+        h.call(2, "go");
+        assert_eq!(h.reply(2), Some(JsonValue::from("zero")));
+        h.finish();
+    }
+
+    #[test]
+    fn microtask_earlier_timer_arms_ahead_of_existing_later_timer() {
+        let h = Harness::start(
+            "export const createHost = () => { setTimeout(() => {}, 5000); return { call: () => new Promise(r => setTimeout(() => Promise.resolve().then(() => setTimeout(() => r('early'), 20)), 0)) }; };",
+        );
+        assert_eq!(h.1.next_alarm(), Some(h.at(5000)));
+        h.call(3, "go");
+        assert_eq!(h.1.next_alarm(), Some(h.at(20)));
+        h.advance(20);
+        assert_eq!(h.reply(3), Some(JsonValue::from("early")));
+        h.finish();
+    }
+
+    #[test]
+    fn unbounded_zero_delay_timer_yields_to_incoming_calls() {
+        let h = Harness::start(
+            "export const createHost = () => { const spin = () => setTimeout(spin, 0); spin(); return { call: n => n }; };",
+        );
+        assert_eq!(h.1.next_alarm(), Some(h.2));
+        h.call(4, "ping");
+        assert_eq!(h.reply(4), Some(JsonValue::from("ping")));
+        assert_eq!(h.1.next_alarm(), Some(h.2));
+        h.finish();
+    }
 }

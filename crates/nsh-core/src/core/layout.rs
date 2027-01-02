@@ -1323,7 +1323,7 @@ impl<M: TextEngine> Core<M> {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
                 continue;
             };
-            cx.content_box = content;
+            let last_height = std::mem::replace(&mut cx.content_box, content).size.height;
             // The width its text was last laid out at. Out of the layout
             // (`display: none`, below) it was laid out at none: shown again,
             // it takes a width, which continues no burst of widths.
@@ -1370,6 +1370,7 @@ impl<M: TextEngine> Core<M> {
                         engine.layout(&engine.prepare(&AttributedText::default()), content.size);
                     cx.laid_out = Some(LaidText {
                         content,
+                        fitted_height: Points(f32::NAN),
                         width: content.size.width,
                         layout: layout.clone(),
                         text: cx.text.clone(),
@@ -1391,13 +1392,32 @@ impl<M: TextEngine> Core<M> {
                         .width
                         .max(measure_text(engine, cache, cx, None).width);
                 }
-                if align_vertical > Percentage(0.0) {
-                    // Text shorter than its box: moved down within it.
-                    let height =
-                        measure_text(engine, cache, cx, Some(typeset(content.size.width).0)).height;
-                    if height < content.size.height {
-                        content.origin.y += align_vertical.of(content.size.height - height);
-                        content.size.height = height;
+                let full = content;
+                let aligned = |height: Points| {
+                    let mut placed = full;
+                    if height < full.size.height {
+                        placed.origin.y += align_vertical.of(full.size.height - height);
+                        placed.size.height = height;
+                    }
+                    placed
+                };
+                let align = align_vertical > Percentage(0.0);
+                if align {
+                    if fit.is_none() {
+                        let width = typeset(content.size.width);
+                        content = aligned(measure_text(engine, cache, cx, Some(width.0)).height);
+                    } else if let Some(laid) = &cx.laid_out {
+                        // Placed as last time in the same room, whose width can be the
+                        // line's own (`no_wrap`, above). A layout made at the top has the
+                        // full box as its content but no height to place it by.
+                        if laid.content.size.width == full.size.width
+                            && last_height == full.size.height
+                            && !laid.fitted_height.is_nan()
+                        {
+                            content = aligned(laid.fitted_height);
+                        } else {
+                            cx.laid_out = None;
+                        }
                     }
                 }
                 let mut narrowed = false;
@@ -1443,10 +1463,16 @@ impl<M: TextEngine> Core<M> {
                         } else {
                             snap_to_pixel(size.width, ratio)
                         },
-                        size.height,
+                        full.size.height,
                     );
                     let (text, prepared) = fitted(engine, cache, cx, fit_size, min);
-                    let text_layout = engine.layout(&prepared, fit_size);
+                    let fitted_height =
+                        align.then(|| engine.measure(&prepared, Some(fit_size.width)).height);
+                    if let Some(height) = fitted_height {
+                        content = aligned(height);
+                    }
+                    let text_layout =
+                        engine.layout(&prepared, Size::new(fit_size.width, content.size.height));
                     commit_text(
                         engine,
                         &self.geometry_engine,
@@ -1466,6 +1492,9 @@ impl<M: TextEngine> Core<M> {
                         report_lines,
                         None,
                     );
+                    if let (Some(height), Some(laid)) = (fitted_height, &mut cx.laid_out) {
+                        laid.fitted_height = height;
+                    }
                     break 'text;
                 }
                 // Whether its lines are taller than the box is asked of the box

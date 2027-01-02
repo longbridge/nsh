@@ -550,11 +550,11 @@ views that report it:
   display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
   Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
-  (Linux with default timing; macOS, Windows, iOS and Android with custom timing too). `DragOptions.hold` is total
+  (Linux with default timing; macOS, Windows, TUI, iOS and Android with custom timing too). `DragOptions.hold` is total
   milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
   `nsh_testing::DragOptions` (`hold: Option<Duration>`) to `Headless::drag` / `drag_and_hold` and `Native::drag` /
-  `drag_and_hold`. Headless, macOS, Windows, iOS and Android honour custom timing; other agents refuse custom timing
+  `drag_and_hold`. Headless, macOS, Windows, TUI, iOS and Android honour custom timing; other agents refuse custom timing
   (`agent::refuse_custom_drag`) before putting a new pointer down, and targets without `dragAndHold` reject with
   `ERR_NSH_TEST_UNSUPPORTED` (`Native::drop_at`'s default uses the same code). The headless hold advances display
   frames and dispatches the
@@ -1610,7 +1610,10 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   or `NSH_RUSTC_CACHE=0`. It caches non-primary library and proc-macro `rustc` outputs (`.rlib`, `.rmeta`, `.d`,
   proc-macro dylibs) keyed by `rustc -vV`, normalized flags (including normalized `-C incremental` and deterministic
   `.rmeta` extern hashes), source/dep-info file SHA-256s (normalizing `OUT_DIR`-included generated files), and
-  `# env-dep:` variables, restoring blobs via `fs::copy` (APFS copy-on-write on macOS). New projects and sibling
+  `# env-dep:` variables, restoring blobs via `fs::copy` (APFS copy-on-write on macOS). What it restores gets the
+  current time: a copy on macOS and Windows keeps the blob's, and Cargo (1.101) builds a crate again whose outputs are
+  older than what it depends on (its build script's run), with all that use it, in every build. Its hash goes to
+  `stamps/` with it, so that the crates that use it do not read it again. New projects and sibling
   workspaces (`.nsh/rust` vs `.nsh/rust-describe`) reuse `nsh-core`, `nsh-base`, `nsh-platform-*`, and all 250+
   dependencies without recompiling them while preserving `<app>/target`. Every version of NSH and every edit of a
   library crate adds outputs. After a build, `rustc_cache::trim` checks their size, unless none was stored since the

@@ -83,14 +83,26 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     });
     // The touch responder (`runtime/rt.ts`'s, nsh-js's `touch.rs`): node
     // `id` takes the gesture's touches (`block`: native scroll views and
-    // pans around it may not take them over), or none does.
+    // pans around it may not take them over; `moved`: taken by a move,
+    // which ends the presses in it), or none does.
     let s = shared.clone();
-    let module = module.func("setJsResponder", move |id: f64, block: bool| {
-        s.borrow_mut().ops.push(Op::Command {
-            id: id as NodeId,
-            command: nsh_core::Command::SetJsResponder { block },
-        });
-    });
+    let module = module.func(
+        "setJsResponder",
+        move |id: f64, block: bool, moved: bool| {
+            let id = id as NodeId;
+            let ops = &mut s.borrow_mut().ops;
+            if moved {
+                ops.push(Op::Command {
+                    id,
+                    command: nsh_core::Command::EndPresses,
+                });
+            }
+            ops.push(Op::Command {
+                id,
+                command: nsh_core::Command::SetJsResponder { block },
+            });
+        },
+    );
     // The event being dispatched has a handler: the app may read the files
     // the user pasted or dropped with it. The handles of those it brings
     // whole (`NativeBlob`).

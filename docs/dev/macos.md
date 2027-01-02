@@ -77,6 +77,8 @@ NSH_SHRUNK_SCROLL_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native --
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A tray set again while its menu is open updates the open menu, whose clicks run once (tests/native/tray_menu_update.rs):
 NSH_TRAY_MENU_UPDATE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# `sample_backdrop` in a popover reads the popover's own views, alone and side by side (tests/native/popover_backdrop.rs):
+NSH_POPOVER_BACKDROP_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Inputs draw their text and placeholders in the inherited fontSmoothing (tests/native/input_smoothing.rs):
 NSH_INPUT_SMOOTHING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Compare NSH and TextKit draw times for the same paragraph in a multiline input.
@@ -489,6 +491,11 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   look again. Painting, whole or in part, goes through the lines within the clip and four more on each side
   (`reached_lines`): a glyph that reaches farther from its line is cut at the tile's edge. Tiles are drawn at the zoom's
   own density, not bound to 4,096 pixels a side as a zoomed content layer is.
+- **A blurred text shadow is cast from the painted glyphs** (`text/blur.rs`): off the main thread the glyphs are drawn without
+  a shadow, what they cover is blurred once for the whole text, and it goes under them (span backgrounds go under it in
+  turn). Core Graphics would blur each run again, at twice the radius on a 2x display. The kernel is Core Graphics' own (a
+  Gaussian of half the radius, cut at the radius), so a text Core Animation draws again keeps its shadow; from 6 pixels on
+  it is blurred at a half, a quarter… of the density.
 - **Frames**: native animations, JS frame requests, scroll glides and transitions run on one display link per surface
   (`NSView::displayLinkWithTarget_selector`) while something animates, which drives every window of the surface, the
   app's own (`Window.open`) too. AppKit fires a view's link only while some of the view's window shows on a screen
@@ -1414,6 +1421,9 @@ taken only when what they show changed:
 - a backdrop reader pictures what draws under it, only its box and `overflow` and only the layers that draw there,
   after a view under it changed where it reads (a scroll view under it pictures every frame it moves; an animation
   over it or elsewhere, none), and gives the shader only pixels that differ from the last;
+- a backdrop reader in an overlay's panel (a popover, `popup.rs`) pictures that panel, whose layers are not in the
+  window's tree; a change in the window below takes no backdrop of it (`shader::behind`, `mount::changed_panels`), nor
+  one in the panel a picture of the window;
 - backdrop readers due in the same frame near each other (a tab bar of glass buttons, a row of glass cards) share one
   picture of their union when the layers only the others leave out draw nothing where each reads
   (`shader::share_backdrops`, [shaders.md](shaders.md) "Shared backdrops"): one `renderInContext:` for the group, each
