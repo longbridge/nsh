@@ -188,7 +188,7 @@ The extended area takes touches even where it reaches outside the parent and the
 
 ## Children outside their parent
 
-A child placed outside its parent's bounds (absolutely positioned with `overflow` left visible, such as a dropdown under its field) takes touches where it is drawn, like any other view: NSH hit-tests the descendants that reach outside a view natively. A parent that clips its overflow clips them, and then they neither show nor take touches there. The area is computed from the layout, so a child moved out of its parent by a transform only takes touches inside the parent's bounds.
+A child placed outside its parent's bounds (absolutely positioned with `overflow` left visible, such as a dropdown under its field) takes touches where it is drawn, like any other view: NSH hit-tests the descendants that reach outside a view natively. A parent that clips its overflow clips them, and then they neither show nor take touches there. A translation counts, also one that a signal changes: a badge centered on a card's corner with `-translate-x-1/2 -translate-y-1/2` takes touches all over. A child that a scale, a rotation or an animation moves out of its parent only takes touches inside the parent's bounds.
 
 Mind the drawing order: a dropdown is drawn over the siblings of its field only if the field comes after them or has a higher `z-index`, and touches go to what is drawn on top.
 

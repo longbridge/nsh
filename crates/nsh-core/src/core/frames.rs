@@ -207,12 +207,13 @@ impl<M: TextEngine> Core<M> {
         if node.is_overlay() {
             let anchor = self.resolved_anchor(key);
             frame.origin = self.overlay_origin(key, frame, anchor, true);
+            node = &self.nodes[key as usize];
         }
+        let rare = node.rare();
         // A multiline input's bar: over it, laid out on its own.
-        let beside = self.nodes[key as usize].rare().beside;
-        if beside != NO_KEY {
-            frame.origin = self.nodes[beside as usize].frame.origin;
-        } else if self.nodes[key as usize].decoration {
+        if rare.beside != NO_KEY {
+            frame.origin = self.nodes[rare.beside as usize].frame.origin;
+        } else if node.decoration {
             // A scroll view's bar is laid out on its own, at no location:
             // `origin` is where it sits in the viewport (its
             // `scrollbar_inset`, [`Core::layout_scrollbars`]).
@@ -226,7 +227,7 @@ impl<M: TextEngine> Core<M> {
                 frame.origin.y.0 += border.top.0;
             }
         }
-        if self.nodes[key as usize].rare().follow.is_some() {
+        if rare.follow.is_some() {
             // Its frame along the main axis is the element's it follows,
             // laid out by now or not: placed once every frame is out.
             let column = self.layout.parent(layout).is_some_and(|p| {
@@ -514,12 +515,10 @@ impl<M: TextEngine> Core<M> {
         if moved {
             self.selected_texts_changed(key);
         }
-        if resized
-            && self.nodes[key as usize]
-                .view_style
-                .transform
-                .has_fractions()
-        {
+        // Translations by a fraction of the size follow it.
+        let node = &self.nodes[key as usize];
+        let shifted = resized && node.has_transform() && node.view_style.transform.has_fractions();
+        if shifted {
             self.sync_reclaim_self(key);
         }
         self.cull_epoch += 1;
@@ -546,12 +545,9 @@ impl<M: TextEngine> Core<M> {
         {
             self.tree_order_changed = true;
         }
-        // Translations by a fraction of the size follow it, and so does
-        // the perspective of its parent, seen from the parent's center.
-        if node.created
-            && !node.view_style.transform.ops().is_empty()
-            && (node.view_style.transform.has_fractions() || self.perspective_steps(key) > 0)
-        {
+        // And so does the perspective of its parent, seen from the parent's
+        // center.
+        if node.created && node.has_transform() && (shifted || self.perspective_steps(key) > 0) {
             let style = self.mounted_view_style(key);
             self.mount.push(MountItem::ViewStyle { id, style });
         }

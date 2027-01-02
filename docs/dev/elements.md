@@ -521,17 +521,21 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   pressable view responds. Children placed outside their parent (`position: "absolute"`, `overflow` visible: a
   dropdown under its field) can be touched where they are drawn: UIKit and Android only look for a touch's target
   inside a view's bounds, so the core mounts, for each view whose descendants reach outside it, the area they cover
-  (`MountItem::Overflow`, in the view's coordinates, from the layout frames and the descendants' `hitSlop`, only
-  when it changes; clipping views, scroll views, lists and stacks have none). When a view is made after layout
-  (a paced list row, culled content or a command for it) or reclaimed, the same batch updates the hit areas of its
-  ancestors, as it does when hit slop changes without layout, or a relayout boundary laid out on its own covers another
-  area (`Core::flush_overflow`). A child's slop reaching out of its parent
+  (`MountItem::Overflow`, in the view's coordinates, from the layout frames, translations and the descendants'
+  `hitSlop`, only when it changes; clipping views, scroll views, lists and stacks have none). When a view is made after
+  layout (a paced list row, culled content or a command for it) or reclaimed, the same batch updates the hit areas of
+  its ancestors, as it does when hit slop changes without layout, or a relayout boundary laid out on
+  its own covers another area (`Core::flush_overflow`). A translation that changes without layout only widens them,
+  until the next one (`Core::transform_changed`), and by more than it needs: a view that is dragged costs no look at
+  those beside it, and out of its parent the views around it get another area once in many steps.
+  A child's slop reaching out of its parent
   so takes touches through every view around it that does not clip; siblings keep their order (the topmost first). `NshView`'s `hitTest` looks in its subviews when the point is outside its
   bounds (and hit slop) but in that area, and never returns the view itself there; Android's `Box` delivers the touch
   (and the rest of the gesture) to the child whose area holds it, which passes it on to its children only, and the touch
   tracker's hit test (`TouchTracker.deepest`) descends the same way. `pointerEvents` keeps its meaning (`box-only` and
-  `none` views are not entered). Views whose children stay inside pay nothing; transforms that move a child out are
-  not covered. What must show above everything whatever clips it (a popover, a menu) is an `<Overlay>` (below). Nested `<Text>` spans with press handlers
+  `none` views are not entered). Views whose children stay inside pay nothing; a scale, a rotation or an animation that
+  moves a child out is not covered. What must show above everything whatever clips it (a popover, a menu) is an
+  `<Overlay>` (below). Nested `<Text>` spans with press handlers
   are links: the core lists them in `AttributedText::links` (UTF-16 ranges) and the block's press recognizer routes a press to
   the span under the finger (CoreText `CTLineGetStringIndexForPosition` / `Layout.getOffsetForHorizontal`). The web
   wraps a link's characters in a span inside their run (`link_parts`, `nsh.js` `fillRun`), which keeps the run's shaping

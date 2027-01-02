@@ -1089,8 +1089,10 @@ pub enum MountItem {
     /// view's bounds: platforms look in the descendants of views with an
     /// area too, so children placed outside their parent (a dropdown under
     /// its field) and the slop reaching out of it can be touched. Sent only
-    /// when it changes; from layout frames and hit slop (transforms are not
-    /// included).
+    /// when it changes; from layout frames, translations and hit slop (other
+    /// transforms and animations are not included). A translation that
+    /// changes without a layout only widens it, by more than it needs, until
+    /// the next layout.
     Overflow {
         /// View.
         id: NodeId,

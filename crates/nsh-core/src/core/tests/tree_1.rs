@@ -3618,6 +3618,85 @@ fn hit_slop_outside_the_parent_reaches_the_child() {
     assert!(!hit_area(at, row_size, none, None, true, true).children);
 }
 
+/// A thumb (4) higher than its track (2), centered on the track's start by
+/// its translation, in a card (5): the areas around it hold it where it
+/// shows, also once its translation changes without a layout. They only grow
+/// then, and the next layout works them out anew.
+#[test]
+fn a_translated_child_is_in_the_areas_around_where_it_shows() {
+    let mut c = core();
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let thumb = |transform| {
+        style_op(
+            4,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("top", StyleValue::Str("50%")),
+                ("width", StyleValue::Number(40.0)),
+                ("height", StyleValue::Number(40.0)),
+                ("transform", StyleValue::Str(transform)),
+            ],
+        )
+    };
+    apply(
+        &mut c,
+        vec![
+            create(5),
+            create(2),
+            create(4),
+            style_op(5, &[("paddingTop", StyleValue::Number(50.0))]),
+            style_op(2, &[("height", StyleValue::Number(60.0))]),
+            thumb("translate(-50%, -50%)"),
+            insert(2, 4),
+            insert(5, 2),
+            insert(ROOT_ID, 5),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    // Laid out it ends 10 points below the track.
+    let left = rect(-20.0, 0.0, 340.0, 70.0);
+    assert_eq!(overflow(&batch, 2), Some(Some(left)));
+    let left = rect(-20.0, 0.0, 340.0, 120.0);
+    assert_eq!(overflow(&batch, 5), Some(Some(left)));
+    let mut moved = |transform| {
+        c.apply(thumb(transform)).unwrap();
+        let batch = c.commit().unwrap();
+        assert_eq!(frame_of(&batch, 4), None, "{transform}");
+        [overflow(&batch, 2), overflow(&batch, 5)]
+    };
+    // 10 points above the track, and 256 more for the next steps; farther up
+    // in that room; 270 above the track, and as much more; inside the track.
+    let up = |y, h| Some(Some(rect(-20.0, y, 340.0, h)));
+    assert_eq!(
+        moved("translateY(-100%)"),
+        [up(-266.0, 336.0), up(-216.0, 336.0)]
+    );
+    assert_eq!(moved("translateY(-290px)"), [None, None]);
+    assert_eq!(
+        moved("translateY(-300px)"),
+        [up(-540.0, 610.0), up(-490.0, 610.0)]
+    );
+    assert_eq!(moved("translate(10px, -50%)"), [None, None]);
+    // The next layout works the areas out anew.
+    c.apply(style_op(2, &[("height", StyleValue::Number(70.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    let areas = [rect(0.0, 0.0, 320.0, 75.0), rect(0.0, 0.0, 320.0, 125.0)];
+    assert_eq!(
+        [2, 5].map(|id| overflow(&batch, id)),
+        areas.map(|area| Some(Some(area)))
+    );
+    // A scale is not followed.
+    c.apply(thumb("scale(2)")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!([2, 5].map(|id| overflow(&batch, id)), [None; 2]);
+}
+
 /// A view that loses its only, absolutely placed child lays out again:
 /// taffy keeps the children it hoisted out of flow while the view has no
 /// children to lay out, so the freed child must not stay listed there.
