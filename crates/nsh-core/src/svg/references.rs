@@ -279,12 +279,7 @@ impl<'a> ClassKinds<'_, 'a> {
         let last = value.as_bytes().last().copied().unwrap_or_default();
         let place = (value.len() + usize::from(last)) % self.latest.len();
         let (latest, bits) = self.latest[place].get();
-        // Most are too short for a call.
-        let is_same = match value.len() {
-            0..8 => value.bytes().eq(latest.bytes()),
-            _ => value == latest,
-        };
-        if is_same {
+        if is_same(value, latest) {
             bits
         } else {
             self.look_up(value, place)
@@ -636,12 +631,17 @@ pub(super) struct Seen {
 struct Holder {
     /// The [`kind_bit`]s of what it names itself.
     linked: u8,
-    /// The place of its class in [`References::classes`], if it has one.
-    class: Option<u32>,
-    /// What was read before it, and with all that is in it. `None` if that is not known, as it
-    /// may have been read at another time.
-    seen: Option<(Seen, Seen)>,
+    /// Whether `before` and `all` are known. What is in it may have been read at another time.
+    is_seen: bool,
+    /// The place of its class in [`References::classes`], or [`NO_CLASS`].
+    class: u32,
+    /// What was read before it, and with all that is in it.
+    before: Seen,
+    all: Seen,
 }
+
+/// No place in [`References::classes`]: a document has fewer bytes.
+const NO_CLASS: u32 = u32::MAX;
 
 pub(super) struct References<'a, 'input> {
     doc: &'a Document<'input>,
@@ -1212,14 +1212,13 @@ impl<'a, 'input> References<'a, 'input> {
         // read is around those before, or after them.
         let mut without = [None; 1 + (PATTERN | MARKER) as usize];
         for holder in self.holders.iter().rev() {
-            let has = holder.linked | holder.class.map_or(0, |place| kinds[place as usize]);
+            let by_class = kinds.get(holder.class as usize).copied();
+            let has = holder.linked | by_class.unwrap_or_default();
             if has == 0 {
                 continue;
             }
-            let Some((before, all)) = holder.seen else {
-                return false;
-            };
-            if has == PATTERN | MARKER || before.copied != all.copied {
+            let (before, all) = (holder.before, holder.all);
+            if !holder.is_seen || has == PATTERN | MARKER || before.copied != all.copied {
                 return false;
             }
             let other = has ^ (PATTERN | MARKER);
@@ -1233,10 +1232,14 @@ impl<'a, 'input> References<'a, 'input> {
             if links.any(|link| self.kind_bit_of(link) & other != 0) {
                 return false;
             }
-            // The first of them may have the class of the one before.
-            let mut first = before.classes as usize;
-            let next = self.classes.get(first).map_or(all.classed, |next| next.2);
-            first -= usize::from(before.classed < next.min(all.classed));
+            // Its own class is the first of them, and does not name the other. Without one, the
+            // first may have the class of the one before.
+            let mut first = holder.class as usize;
+            if holder.class == NO_CLASS {
+                first = before.classes as usize;
+                let next = self.classes.get(first).map_or(all.classed, |next| next.2);
+                first -= usize::from(before.classed < next.min(all.classed));
+            }
             if kinds[first..all.classes as usize]
                 .iter()
                 .any(|has| has & other != 0)
@@ -2730,14 +2733,16 @@ impl<'a, 'input> References<'a, 'input> {
         if has_class {
             let classes = node.attributes().filter(|it| it.name() == "class");
             self.passes_paint |= classes.count() > 1;
-            let class = Some(self.classes.len() as u32 - 1);
+            let class = self.classes.len() as u32 - 1;
             // It may be drawn many times and be the last that was read each time.
-            let is_last = |last: &Holder| last.class == class && last.seen.is_none();
+            let is_last = |last: &Holder| last.class == class && !last.is_seen;
             if !self.holders.last().is_some_and(is_last) {
                 self.holders.push(Holder {
                     linked: 0,
+                    is_seen: false,
                     class,
-                    seen: None,
+                    before: Seen::default(),
+                    all: Seen::default(),
                 });
             }
         }
@@ -2755,7 +2760,8 @@ impl<'a, 'input> References<'a, 'input> {
     }
 
     /// Keeps what `node`, read as `element`, says of [`Self::may_pattern_be_around`], after
-    /// all that is in it was read too. `before` is what was [`seen`](Self::seen) before it.
+    /// all that is in it was read too. `before` is what was [`seen`](Self::seen) before it, and
+    /// `own` after its own attributes.
     /// `repeats` is as for [`Self::element`]: what is in it may have been read before then.
     #[inline(always)]
     pub(super) fn add_holder(
@@ -2763,6 +2769,7 @@ impl<'a, 'input> References<'a, 'input> {
         node: Node<'_, '_>,
         element: Element,
         before: Seen,
+        own: Seen,
         repeats: bool,
     ) {
         let values = element.values.range().len() as u32;
@@ -2774,26 +2781,34 @@ impl<'a, 'input> References<'a, 'input> {
             || self.value_links.len() as u32 != before.values + values
             || self.copied.len() as u32 != before.copied
         {
-            self.add_read(node, element, before, repeats);
+            self.add_read(node, element, before, own, repeats);
         }
     }
 
     /// As [`Self::add_holder`].
     #[inline(never)]
-    fn add_read(&mut self, node: Node<'_, '_>, element: Element, before: Seen, repeats: bool) {
+    fn add_read(
+        &mut self,
+        node: Node<'_, '_>,
+        element: Element,
+        before: Seen,
+        own: Seen,
+        repeats: bool,
+    ) {
         let all = self.seen();
-        let mut after = before;
-        // Its class was the first to be read. With one in another namespace too, it is not
-        // known which of them counts.
-        let class = self.next_class(&mut after, node.id());
-        if class.is_some() && self.next_class(&mut after, node.id()).is_some() {
-            self.passes_paint = true;
-        }
+        // With a class in another namespace too, it is not known which of them counts. One that
+        // is around it may be read for an `inherit`, and then none of this is asked for.
+        let class = match own.classes + own.classed - before.classes - before.classed {
+            0 => NO_CLASS,
+            count => {
+                self.passes_paint |= count > 1;
+                own.classes - 1
+            }
+        };
         let values = element.values.range().len();
-        after.values += values as u32;
         let is_alone = match repeats {
             true => !node.children().any(|it| it.is_element()),
-            false => after == all,
+            false => own == all,
         };
         if is_alone {
             // It is as one with nothing in it.
@@ -2806,7 +2821,7 @@ impl<'a, 'input> References<'a, 'input> {
             0 => 0,
             _ => self.linked_kinds(element),
         };
-        if class.is_none() && linked == 0 {
+        if class == NO_CLASS && linked == 0 {
             return;
         }
         // If it only has a class, it is not added each time that it is drawn.
@@ -2816,24 +2831,11 @@ impl<'a, 'input> References<'a, 'input> {
         }
         self.holders.push(Holder {
             linked,
+            is_seen: !repeats,
             class,
-            seen: (!repeats).then_some((before, all)),
+            before,
+            all,
         });
-    }
-
-    /// The place in `classes` of the next class that was read after `seen`, which goes past
-    /// it, if that is one of `node`.
-    fn next_class(&self, seen: &mut Seen, node: NodeId) -> Option<u32> {
-        let next = self.classes.get(seen.classes as usize);
-        let end = next.map_or(self.classed.len() as u32, |next| next.2);
-        if seen.classed < end {
-            let is_own = self.classed[seen.classed as usize] == node;
-            seen.classed += u32::from(is_own);
-            return is_own.then(|| seen.classes - 1);
-        }
-        let is_own = next.is_some_and(|next| next.1 == node);
-        seen.classes += u32::from(is_own);
-        is_own.then(|| seen.classes - 1)
     }
 
     fn link(&mut self, id: &str, property: Property) {
@@ -2909,6 +2911,27 @@ impl Seen {
             && self.classes <= other.classes
             && self.classed <= other.classed
     }
+}
+
+/// Whether two classes are the same. Most are too short for a call.
+#[inline(always)]
+fn is_same(one: &str, other: &str) -> bool {
+    let (one, other) = (one.as_bytes(), other.as_bytes());
+    // Both ends, which meet in the middle.
+    one.len() == other.len()
+        && match one.len() {
+            0 => true,
+            1 => one[0] == other[0],
+            2..4 => {
+                one.first_chunk::<2>() == other.first_chunk()
+                    && one.last_chunk::<2>() == other.last_chunk()
+            }
+            4..=8 => {
+                one.first_chunk::<4>() == other.first_chunk()
+                    && one.last_chunk::<4>() == other.last_chunk()
+            }
+            _ => one == other,
+        }
 }
 
 /// For a set of kinds.

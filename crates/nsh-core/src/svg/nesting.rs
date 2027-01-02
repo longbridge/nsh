@@ -570,8 +570,13 @@ impl<'a> Graph<'a> {
                 Some(())
             };
             for attribute in node.attributes() {
-                let value = attribute.value();
-                match attribute.name() {
+                let (name, value) = (attribute.name(), attribute.value());
+                // A number, or a color: a `url(#a)`, an `inherit` and a paint of what is
+                // around are all longer. Most are, so this is asked first.
+                if value.len() < "url(#)".len() && !matches!(name, "id" | "href") {
+                    continue;
+                }
+                match name {
                     // Of any namespace: which one usvg takes depends on their order.
                     "id" => {
                         if self.ids.last() != Some(&node.id()) {
@@ -581,13 +586,9 @@ impl<'a> Graph<'a> {
                     }
                     // A list of numbers that may be long. A class refers to nothing.
                     "d" | "points" | "class" => continue,
-                    "href" => {}
-                    // A number, or a color: a `url(#a)`, an `inherit` and a paint of what is
-                    // around are all longer.
-                    _ if value.len() < "url(#)".len() => continue,
                     _ => {}
                 }
-                if attribute.name() == "style" {
+                if name == "style" {
                     self.context |= is_context(value);
                     if has_url(value) || has_word(value, "inherit") {
                         // Read as usvg does, with the same crate.
@@ -597,9 +598,9 @@ impl<'a> Graph<'a> {
                     }
                 } else {
                     self.context |= !value.starts_with('#')
-                        && matches!(attribute.name(), "fill" | "stroke")
+                        && matches!(name, "fill" | "stroke")
                         && is_context(value);
-                    refer(self, attribute.name(), value)?;
+                    refer(self, name, value)?;
                 }
             }
             if classes.is_empty() {
@@ -646,12 +647,16 @@ impl<'a> Graph<'a> {
         }
         // By XML node: its level, and the vertex of the element it is in. A document has
         // fewer bytes than a `u32` counts, and up to one of these for each of its nodes.
-        let mut nodes: Vec<(u32, u32)> = Vec::with_capacity(doc.descendants().len());
+        let mut nodes = vec![(0u32, 0u32); doc.descendants().len()];
         self.edges
             .reserve(self.references.len() + 2 * self.vertices.len());
-        let mut with_id = std::mem::take(&mut self.ids).into_iter().peekable();
+        // The next element with an id, or 0, which is the document.
+        let ids = std::mem::take(&mut self.ids);
+        let mut with_id = ids.iter().map(|id| id.get_usize());
+        let mut next = with_id.next().unwrap_or_default();
         // Parents come before what is in them.
         for node in doc.descendants() {
+            let at = node.id().get_usize();
             let (level, parent) = match node.parent() {
                 Some(parent) => {
                     let (level, vertex) = nodes[parent.id().get_usize()];
@@ -661,9 +666,11 @@ impl<'a> Graph<'a> {
             };
             let mut vertex = parent;
             // Most nodes have no id.
-            if with_id.next_if_eq(&node.id()).is_some()
-                && !(self.keys.is_empty() && self.copied.is_empty())
-            {
+            let has_id = at == next && at > 0;
+            if has_id {
+                next = with_id.next().unwrap_or_default();
+            }
+            if has_id && !(self.keys.is_empty() && self.copied.is_empty()) {
                 let ids = node.attributes().filter(|a| a.name() == "id");
                 let mut keys = ids
                     .enumerate()
@@ -701,7 +708,7 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
-            nodes.push((level as u32, vertex as u32));
+            nodes[at] = (level as u32, vertex as u32);
         }
         for (node, mut edge) in std::mem::take(&mut self.references) {
             let (level, vertex) = nodes[node.get_usize()];

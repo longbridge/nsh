@@ -2262,15 +2262,16 @@ impl<'a, 'input> TextScan<'a, 'input> {
     ) -> Result<Expansion, Error> {
         let before = CONTEXT.then(|| self.references.seen());
         let element = self.element(node, tag);
+        let own = before.map(|_| self.references.seen());
         let mut out = Expansion::of(element.vertices);
         if in_text {
             self.add_text(&mut out, node, depth + 1)?;
         } else {
             self.add_children(&mut out, node, false, false, depth)?;
         }
-        if let Some(before) = before {
+        if let (Some(before), Some(own)) = (before, own) {
             let repeats = !self.visiting.is_empty();
-            (self.references).add_holder(node, element, before, repeats);
+            (self.references).add_holder(node, element, before, own, repeats);
         }
         let mut target = None;
         // Only an `<feImage>` has a target here.
