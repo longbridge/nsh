@@ -45,6 +45,9 @@ pub struct OpReader<'a, L> {
     list: &'a L,
     pos: usize,
     end: usize,
+    /// The sum of the numbers read: not finite once one of them is not
+    /// ([`OpReader::finite`]).
+    sum: f32,
 }
 
 impl<'a, L: HostList<Item: HostInput>> OpReader<'a, L> {
@@ -54,6 +57,7 @@ impl<'a, L: HostList<Item: HostInput>> OpReader<'a, L> {
             list,
             pos: start,
             end,
+            sum: 0.0,
         }
     }
 
@@ -86,6 +90,45 @@ impl<'a, L: HostList<Item: HostInput>> OpReader<'a, L> {
             return None;
         }
         self.list.item(self.pos)
+    }
+
+    /// `n`, read as an argument: one that is not finite drops the operation
+    /// ([`OpReader::finite`]).
+    #[inline(always)]
+    pub(crate) fn number(&mut self, n: f64) -> f32 {
+        let n = n as f32;
+        self.sum += n;
+        n
+    }
+
+    /// Passes over the item [`OpReader::peek`] gave.
+    #[inline]
+    pub(crate) fn skip(&mut self) {
+        self.pos += 1;
+    }
+
+    /// Where the next item is.
+    #[inline]
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Whether the numbers of the operation just read, whose arguments start
+    /// at `start`, are finite: one addition for each number, and one test for
+    /// an operation.
+    #[inline]
+    pub(crate) fn finite(&mut self, start: usize) -> bool {
+        self.sum.is_finite() || self.each_finite(start)
+    }
+
+    /// [`OpReader::finite`] once the sum is not finite, which large numbers
+    /// reach too.
+    #[cold]
+    fn each_finite(&mut self, start: usize) -> bool {
+        self.sum = 0.0;
+        (start..self.pos)
+            .filter_map(|i| self.list.item(i)?.as_number())
+            .all(|n| (n as f32).is_finite())
     }
 
     /// The next item as an operation's code.
@@ -173,13 +216,14 @@ pub trait JsOps: Sized {
     fn properties(types: &mut TsTypes, out: &mut Vec<OpProperty>);
 }
 
-/// Values of another type are 0.
+/// Values of another type are 0. The reader notes a number that is not finite
+/// ([`OpReader::finite`]), which drops a canvas's operation.
 impl<Cx> OpArg<Cx> for f32 {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
         _: &mut Cx,
     ) -> Result<Option<Self>, OpsError> {
-        Ok(Some(r.arg()?.as_number().map_or(0.0, |n| n as f32)))
+        Ok(Some(r.arg()?.as_number().map_or(0.0, |n| r.number(n))))
     }
 
     fn ts(_: &mut TsTypes) -> String {
@@ -187,13 +231,13 @@ impl<Cx> OpArg<Cx> for f32 {
     }
 }
 
-/// A number, or nothing (`maxWidth`).
+/// A number, or nothing (`maxWidth`); one that is not finite is noted too.
 impl<Cx> OpArg<Cx> for Option<f32> {
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
         _: &mut Cx,
     ) -> Result<Option<Self>, OpsError> {
-        Ok(Some(r.arg()?.as_number().map(|n| n as f32)))
+        Ok(Some(r.arg()?.as_number().map(|n| r.number(n))))
     }
 
     fn ts(_: &mut TsTypes) -> String {
@@ -233,6 +277,7 @@ impl<Cx> OpArg<Cx> for Arc<str> {
 impl<Cx, T: OpArg<Cx> + Copy + Default, const N: usize> OpArg<Cx> for [T; N] {
     const ARITY: usize = N * T::ARITY;
 
+    #[inline(always)]
     fn read<L: HostList<Item: HostInput>>(
         r: &mut OpReader<'_, L>,
         cx: &mut Cx,

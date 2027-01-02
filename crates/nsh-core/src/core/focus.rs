@@ -110,6 +110,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(root) = self.nodes[key as usize].root.as_mut() {
                 root.held = !shown;
             }
+            self.mark_relations_dirty();
             self.dirty_overlay_watch();
             self.queue_overlays_in(key, true);
             self.note_restructured(parent);
@@ -131,6 +132,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(root) = self.nodes[key as usize].root.as_mut() {
             root.held = true;
         }
+        self.mark_relations_dirty();
         true
     }
 

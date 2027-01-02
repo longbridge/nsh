@@ -132,7 +132,7 @@ first, then the section for the change (`grep -n '^## ' references/coding-guides
 | Layout, measurement, and scrolling            | Flex defaults, `onLayout`, scroll owners, insets              |
 | Lists, tables, and large data                 | `List`, why cells keep no state, `gpuView` for large scenes   |
 | Public API design                             | Anything other code imports                                   |
-| Platform and capability boundaries            | `ios={{}}`, `nsh/mobile`, `nsh/desktop`, `capabilities`       |
+| Platform and capability boundaries            | `ios={{}}`, `nsh/mobile`, `nsh/desktop`, `capabilities`, Windows installer |
 | File and naming conventions                   | Names of components, props, events, states                    |
 | Testing strategy                              | `nsh test`, selectors, what to cover                          |
 | Performance rules                             | Before adding a cache; `nsh test --trace`                     |

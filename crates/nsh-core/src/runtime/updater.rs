@@ -3172,7 +3172,7 @@ mod native {
     async fn prepare_install(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError> {
         enum Outcome {
             Installed(PathBuf),
-            Deferred(nsh_updater::install::Staged, PathBuf),
+            Deferred(Box<nsh_updater::install::Staged>, PathBuf),
         }
 
         let found = sys.locals.get::<Found>();
@@ -3205,7 +3205,7 @@ mod native {
                         log::info!(
                             "deferring update to version {version} until the app closes its open files: {err}"
                         );
-                        Ok(Outcome::Deferred(staged, archive))
+                        Ok(Outcome::Deferred(Box::new(staged), archive))
                     }
                     Err(err) => Err(err.to_string()),
                 }
@@ -3218,7 +3218,7 @@ mod native {
                 crate::restart::set_program(program);
             }
             Outcome::Deferred(staged, archive) => {
-                register_exit_install(staged, version, archive);
+                register_exit_install(*staged, version, archive);
             }
         }
         Ok(())
