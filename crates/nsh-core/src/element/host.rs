@@ -1460,6 +1460,13 @@ impl Overlay {
         )
     }
 
+    /// Internal (components): it goes by the part of its anchor in view, and
+    /// hides as that goes out of view ([`OverlayProp::AnchorInView`]).
+    #[doc(hidden)]
+    pub fn anchor_in_view(self, in_view: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(in_view, |v| Prop::Overlay(OverlayProp::AnchorInView(v)))
+    }
+
     /// Places it beside the element carrying `anchor`, outside the edges
     /// of the one carrying `edges` (the menu around it), as a submenu
     /// beside its row ([`OverlayAnchor::Beside`]).

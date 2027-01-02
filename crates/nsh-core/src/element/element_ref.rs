@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     Command, EditAction, EventKind, EventPayload, JsonValue, LayoutAnimation, LayoutTransition,
-    ListScrollPosition, Measurement, MouseEvent, NodeId, WheelEvent,
+    ListScrollPosition, Measurement, MouseEvent, NodeId, OverlayProp, WheelEvent,
     geometry::{Bounds, Percentage, Point, Points},
     ops::Prop,
 };
@@ -682,6 +682,16 @@ impl ElementRef {
     #[doc(hidden)]
     pub fn __correct_on_press(&self, on: bool) {
         let prop = Prop::CorrectOnPress(on);
+        self.reach(|node, executor| executor.act(Action::SetProp(node, prop)));
+    }
+
+    /// For an overlay that goes by the part of its anchor in view
+    /// ([`crate::OverlayProp::AnchorInView`]): the anchor moves to something
+    /// else with this commit. Not a prop to bind either: an editor's menu
+    /// would be sent all its props again at every selection.
+    #[doc(hidden)]
+    pub fn __anchor_moves_on(&self) {
+        let prop = Prop::Overlay(OverlayProp::AnchorInView(true));
         self.reach(|node, executor| executor.act(Action::SetProp(node, prop)));
     }
 

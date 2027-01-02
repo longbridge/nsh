@@ -913,6 +913,8 @@ pub(crate) struct Rv {
     /// what the core reveals in the editor's scroll view and the scroll
     /// views around it (`Rv::scroll_into_view`).
     pub(crate) reveal_target: ElementRef,
+    /// The bubble menu's overlay.
+    pub(crate) bubble_menu: ElementRef,
     /// Where `reveal_target` stands: the rect the last selection reveal
     /// brought into view. Set by the reveal itself, not derived from the
     /// layout: an edit renders the changed block anew before its text is
@@ -1056,6 +1058,7 @@ impl Rv {
             scroll: element_ref(),
             content: element_ref(),
             reveal_target: element_ref(),
+            bubble_menu: element_ref(),
             reveal_rect: signal(Bounds::default()),
             scroll_y: signal(px(0.0)),
             scrolling: Scrolling::new(Owner::current()),
@@ -1388,6 +1391,9 @@ impl Rv {
             if !own {
                 self.resync_sink();
             }
+        }
+        if state.selections() != old.selections() {
+            self.bubble_menu.__anchor_moves_on();
         }
         // The press that ends a composition shows the caret where it lands, not
         // where the commit leaves it.

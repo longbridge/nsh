@@ -53,6 +53,18 @@ fn aligned(
     }
 }
 
+/// Cuts `side` of a box to `from..to`; whether any of it was inside. One
+/// without a length, as a caret's, is inside at the very edge too, give or
+/// take the rounding of positions.
+fn keep_inside(side: &mut (Points, Points), from: Points, to: Points) -> bool {
+    let (start, end) = *side;
+    *side = (start.max(from).min(to), end.max(from).min(to));
+    match start < end {
+        true => side.0 < side.1,
+        false => (side.0 - start).0.abs() < 0.5,
+    }
+}
+
 /// Whether `node` was laid out: its frame is a place in its parent.
 #[inline]
 fn has_frame(node: &super::Node) -> bool {
@@ -600,7 +612,7 @@ impl<M: TextEngine> Core<M> {
         if node.layout.is_none()
             || !valid(&node.frame)
             || node.view_style.hidden
-            || node.hidden_in_text
+            || node.kept_hidden
         {
             return None;
         }
@@ -1496,6 +1508,46 @@ impl<M: TextEngine> Core<M> {
     /// laid out at). What is placed against the view goes by this.
     pub(super) fn shown_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         self.shown(self.key(id).ok()?).map(|(bounds, _)| bounds)
+    }
+
+    /// What the scroll views and the clipping views around `key` show of
+    /// `bounds`, its box in its root view, and whether that is any of it: of
+    /// one out of view, the edge it is behind. `pins` may hold `key` in place,
+    /// innermost first ([`Self::anchor_path`]).
+    pub(super) fn part_in_view(
+        &self,
+        mut key: Key,
+        bounds: Bounds<Points>,
+        mut pins: &[Pin],
+    ) -> (Bounds<Points>, bool) {
+        let mut shows = true;
+        let mut x = (bounds.origin.x, bounds.right());
+        let mut y = (bounds.origin.y, bounds.bottom());
+        let mut node = &self.nodes[key as usize];
+        while !node.is_overlay() && !self.is_own_root_view(node) {
+            // It holds what is in it, not what is around it.
+            if let Some((_, around)) = pins.split_first().filter(|(pin, _)| pin.key == key) {
+                pins = around;
+            }
+            key = node.parent;
+            if key == NO_KEY {
+                break;
+            }
+            node = &self.nodes[key as usize];
+            if node.clips_hits()
+                && let Some((mut view, ..)) = self.shown_in(key, node)
+            {
+                view.origin += self.pinned_shift(pins).unwrap_or_default();
+                shows &= keep_inside(&mut x, view.origin.x, view.right())
+                    & keep_inside(&mut y, view.origin.y, view.bottom());
+            }
+        }
+        let size = Size {
+            width: x.1 - x.0,
+            height: y.1 - y.0,
+        };
+        let origin = point(x.0, y.0);
+        (Bounds { origin, size }, shows)
     }
 
     /// Calls `f` with `key` and the views around it up to its root view, and

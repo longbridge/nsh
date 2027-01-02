@@ -499,9 +499,14 @@ fn content_layer(rv: Rv) -> impl IntoElement {
 }
 
 /// The app's bubble menu: an overlay against an empty box over the
-/// selection, which scrolls with the text, so the menu follows it.
+/// selection, which scrolls with the text, so the menu follows it. It stays
+/// beside the part of the selection that shows, and hides once that is
+/// scrolled out of view; a selection made there has it at the edge. The
+/// blocks far away are not laid out: no box, no menu. A caret past the side
+/// of the content box is drawn at that side ([`cursor_start`]), and the box is
+/// there too.
 fn bubble_menu(rv: Rv) -> impl IntoElement {
-    let props = rv.props;
+    let (props, menu) = (rv.props, rv.bubble_menu);
     when(
         move || props.bubble_menu.get().is_some(),
         move || {
@@ -511,7 +516,21 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
                 rv.sel_rev.get();
                 rv.layout_rev.get();
                 rv.doc_rev.get();
-                bounds_style(rv.selection_box().unwrap_or_default())
+                match rv.selection_box() {
+                    Some(at) => {
+                        let room = rv.viewport.get().width;
+                        let inside = |x: Points| x.min(room).max(px(0.0));
+                        let (left, right) = (inside(at.left()), inside(at.right()));
+                        bounds_style(Bounds::new(
+                            Point::new(left, at.origin.y),
+                            Size::new(right - left, at.size.height),
+                        ))
+                    }
+                    None => Style::from_decls([StyleDecl::Set(
+                        StyleKey::Visibility,
+                        PropertyValue::Bool(true),
+                    )]),
+                }
             };
             let box_ = view()
                 .element_ref(&anchor)
@@ -519,7 +538,9 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
                 .pointer_events(PointerEvents::None)
                 .inline_style(place);
             let menu = overlay()
+                .element_ref(&menu)
                 .anchor_content(&anchor)
+                .anchor_in_view(true)
                 .placement(props.bubble_menu_placement)
                 .align(Align::Center)
                 .offset(props.bubble_menu_offset)

@@ -2673,6 +2673,12 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::AnchorInView(in_view)) => {
+                if let Some(state) = self.overlay_mut(key) {
+                    state.set_anchor_in_view(in_view);
+                }
+                return Ok(());
+            }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
                 // A hint makes an overlay a tooltip's, which counts among no
@@ -2701,6 +2707,7 @@ impl<M: TextEngine> Core<M> {
                     | OverlayProp::PassSecondaryPress(_)
                     | OverlayProp::Closing(_)
                     | OverlayProp::EscapeOnly(_)
+                    | OverlayProp::AnchorInView(_)
                     | OverlayProp::DragPreview(_) => {
                         unreachable!()
                     }

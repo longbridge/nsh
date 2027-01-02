@@ -232,6 +232,20 @@ impl Held {
     }
 }
 
+/// What came last for an overlay that goes by the part of its anchor in view
+/// ([`crate::OverlayProp::AnchorInView`]), since the anchor stands for what it
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Sight {
+    /// The anchor was not in view yet.
+    #[default]
+    None,
+    /// Some of the anchor was in view: the overlay hides once none is.
+    Seen,
+    /// Something in the overlay took the focus: it stays.
+    Used,
+}
+
 /// What may hold an overlay's anchor: `None` for most, which have nothing.
 #[derive(Default)]
 struct AnchorHeld(Cell<Option<Box<Held>>>);
@@ -288,11 +302,21 @@ pub(super) struct OverlayState {
     looked_up: Cell<([NodeId; 2], u64)>,
     /// What may hold those in place.
     anchor_held: AnchorHeld,
+    /// Internal (`OverlayProp::AnchorInView`): it goes by the part of its
+    /// anchor in view.
+    anchor_in_view: bool,
+    /// What says whether it hides with that.
+    sight: Cell<Sight>,
+    /// It is to hide as its anchor does.
+    anchor_out: Cell<bool>,
     /// What it was last placed for.
     placed_for: PlacedFor,
     /// `placed` is its place while `placed_for` and its anchor stay the same:
     /// nothing else has a say in it.
     keeps_place: bool,
+    /// The [`Core::drag_geometry_epoch`] it was last placed in, and against
+    /// what: it stays while nothing moves.
+    placed_in: Cell<Option<(u64, OverlayAnchor)>>,
     /// A layout node the size of the root view, holding the overlay's as
     /// an absolutely placed child: what its insets and percentages are
     /// against.
@@ -397,6 +421,15 @@ impl OverlayState {
     fn is_active_hint(&self) -> bool {
         self.config.hint.is_some()
             && (self.hinted || self.waiting.is_some() || self.focus_on || self.focus_shown)
+    }
+
+    /// `OverlayProp::AnchorInView`. Set again, what came before is another
+    /// anchor's.
+    pub(super) fn set_anchor_in_view(&mut self, in_view: bool) {
+        self.anchor_in_view = in_view;
+        self.sight.set(Sight::None);
+        self.anchor_out.set(false);
+        self.placed_in.set(None);
     }
 }
 
@@ -516,6 +549,7 @@ impl<M: TextEngine> Core<M> {
                 anchor_held: Default::default(),
                 placed_for: Default::default(),
                 keeps_place: false,
+                placed_in: Cell::new(None),
                 wrapper,
                 host: None,
                 in_view: false,
@@ -528,6 +562,9 @@ impl<M: TextEngine> Core<M> {
                 pass_secondary_press: false,
                 closing: false,
                 escape_only: false,
+                anchor_in_view: false,
+                sight: Cell::new(Sight::None),
+                anchor_out: Cell::new(false),
                 margin_set: false,
                 hinted: false,
                 waiting: None,
@@ -3408,6 +3445,26 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// What overlay `key`, shown in `host`, is placed for; `None` when it has
+    /// no room there.
+    fn placed_for(
+        &self,
+        key: Key,
+        host: NodeId,
+        anchor: OverlayAnchor,
+        placement: Placement,
+    ) -> Option<PlacedFor> {
+        Some(PlacedFor {
+            area: self.overlay_area(key, host)?,
+            ratio: self.pixel_ratio(),
+            rows: match (anchor, self.layout.grid()) {
+                (OverlayAnchor::Beside { .. }, None) => self.rows_beside(key, placement),
+                _ => (0.0, 0.0),
+            },
+            rtl: self.nodes[key as usize].rtl,
+        })
+    }
+
     /// Where overlay `key` of `frame` (as laid out in its root view) goes:
     /// against `resolved_anchor` ([`Self::resolved_anchor`]) when it can find
     /// it. Reports a new placement to `onPosition`.
@@ -3424,6 +3481,21 @@ impl<M: TextEngine> Core<M> {
         let (config, Some(host)) = (state.config, state.host) else {
             return frame.origin;
         };
+        let node = &self.nodes[key as usize];
+        let stays = state.placed.is_some() && node.created && node.frame.size == frame.size;
+        // Nothing moved since it was placed.
+        if stays
+            && state.placed_in.get() == Some((self.drag_geometry_epoch(), resolved_anchor))
+            && self.overlay_bounds.is_empty()
+            && self.placed_for(key, host, resolved_anchor, config.placement)
+                == Some(state.placed_for)
+        {
+            return node.frame.origin;
+        }
+        // What shows of the anchor is found once the whole layout is placed.
+        if stays && during_layout && state.anchor_in_view {
+            return node.frame.origin;
+        }
         let (closing, told) = (state.closing, state.told.is_some());
         let locked_side = closing
             .then(|| state.placed.map(|(placed, _)| placed.placement))
@@ -3513,6 +3585,28 @@ impl<M: TextEngine> Core<M> {
         } else if state.anchor_held.0.take().is_some() {
             state.looked_up.take();
         }
+        if state.anchor_in_view
+            && let Some(bounds) = &mut anchor
+            && let Ok(anchor) = self.key(around[0])
+        {
+            let (part, shows) = state.anchor_held.with(|held| {
+                let pins = held.map_or(&[][..], |held| held.pins().0);
+                self.part_in_view(anchor, *bounds, pins)
+            });
+            *bounds = part;
+            // Once all of it is placed.
+            if !during_layout {
+                let hidden = self.nodes[anchor as usize].view_style.hidden;
+                if shows && !hidden {
+                    state.sight.set(Sight::Seen);
+                }
+                state.anchor_out.set(match state.sight.get() {
+                    Sight::None => hidden,
+                    Sight::Seen => hidden || !shows,
+                    Sight::Used => false,
+                });
+            }
+        }
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
             _ => anchor.or(last_anchor),
@@ -3533,13 +3627,10 @@ impl<M: TextEngine> Core<M> {
             self.set_native_overlay_anchor(key, own);
             return origin;
         };
-        let Some(area) = self.overlay_area(key, host) else {
+        let Some(placed_for) = self.placed_for(key, host, resolved_anchor, config.placement) else {
             return frame.origin;
         };
-        let rows = match (resolved_anchor, self.layout.grid()) {
-            (OverlayAnchor::Beside { .. }, None) => self.rows_beside(key, config.placement),
-            _ => (0.0, 0.0),
-        };
+        let PlacedFor { area, rows, .. } = placed_for;
         let anchor_node = match resolved_anchor {
             OverlayAnchor::Node(id) => Some(id),
             _ => None,
@@ -3548,12 +3639,6 @@ impl<M: TextEngine> Core<M> {
         // placed again: one a sticky view holds, and most at the end of a
         // commit that laid it out. What it was placed for is not kept as an
         // anchor moves, which the next step mostly moves again.
-        let placed_for = PlacedFor {
-            area,
-            ratio: self.pixel_ratio(),
-            rows,
-            rtl: self.nodes[key as usize].rtl,
-        };
         let mut keeps_place = false;
         if !closing
             && self.overlay_bounds.is_empty()
@@ -4291,6 +4376,25 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
+    /// Whether overlay `key`, just placed, hides with its anchor
+    /// (`OverlayProp::AnchorInView`): not once a field in it has the keyboard,
+    /// which it would lose, or something in it is to take the focus, which a
+    /// hidden view cannot; nor while an overlay in it shows, which would be
+    /// left without what it stands beside.
+    fn hides_with_anchor(&self, key: Key) -> bool {
+        let Some(state) = self.overlay(key).filter(|state| state.anchor_out.get()) else {
+            return false;
+        };
+        let inside = |view| self.is_within(view, key);
+        let used = self.focused_input().is_some_and(inside) || self.gives_focus(inside);
+        if used {
+            state.sight.set(Sight::Used);
+            state.anchor_out.set(false);
+        }
+        let mut shown = self.overlay_state.shown_overlays.iter();
+        !used && !shown.any(|&other| other != key && inside(other))
+    }
+
     /// Places the shown overlays with an anchor again, at the end of the
     /// commit: their anchors may have moved (the layout, the lists,
     /// scrolling).
@@ -4301,20 +4405,26 @@ impl<M: TextEngine> Core<M> {
         for i in 0..self.overlay_state.shown_overlays.len() {
             let key = self.overlay_state.shown_overlays[i];
             let anchor = self.resolved_anchor(key);
-            let anchored = anchor != OverlayAnchor::None
-                && self.overlay(key).is_some_and(|s| s.host.is_some());
-            let frame = self.nodes[key as usize].frame;
+            let (hosted, in_view) = (self.overlay(key))
+                .map_or((false, false), |s| (s.host.is_some(), s.anchor_in_view));
+            let anchored = anchor != OverlayAnchor::None && hosted;
+            let node = &self.nodes[key as usize];
+            let (frame, created, kept_hidden) = (node.frame, node.created, node.kept_hidden);
             // In a terminal an unanchored one is its own anchor
             // (`overlay_origin`), which its layout set.
             if !anchored && self.layout.grid().is_none() {
                 self.set_native_overlay_anchor(key, None);
             }
-            if !anchored || !self.nodes[key as usize].created || frame.size.width.0.is_nan() {
+            if !anchored || !created || frame.size.width.0.is_nan() {
                 continue;
             }
             let origin = self.overlay_origin(key, frame, anchor, false);
             #[cfg(all(test, debug_assertions))]
             self.check_anchor_pins(key);
+            let hidden = in_view && self.hides_with_anchor(key);
+            if hidden != kept_hidden {
+                self.set_kept_hidden(key, hidden);
+            }
             if origin != frame.origin {
                 self.set_frame(
                     key,
@@ -4323,6 +4433,9 @@ impl<M: TextEngine> Core<M> {
                         size: frame.size,
                     },
                 );
+            }
+            if let Some(state) = self.overlay(key) {
+                (state.placed_in).set(Some((self.drag_geometry_epoch(), anchor)));
             }
         }
     }

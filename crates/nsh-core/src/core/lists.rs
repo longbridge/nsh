@@ -292,20 +292,22 @@ impl<M: TextEngine> Core<M> {
                     let hidden = hidden || child.view_style.hidden;
                     self.hide_attachments(c, hidden);
                 }
-                _ if child.layout.is_some() => self.set_hidden_in_text(c, hidden),
+                _ if child.layout.is_some() => self.set_kept_hidden(c, hidden),
                 _ => {}
             }
         }
     }
 
-    /// Hides attachment `key` with the hidden span it is in, or shows it
-    /// again; sent at once, as [`Core::set_spare`].
-    pub(super) fn set_hidden_in_text(&mut self, key: Key, hidden: bool) {
-        let node = &mut self.nodes[key as usize];
-        if node.hidden_in_text == hidden {
+    /// Hides `key`, an attachment with the hidden span it is in or an
+    /// overlay with its anchor, or shows it again; sent at once, as
+    /// [`Core::set_spare`].
+    pub(super) fn set_kept_hidden(&mut self, key: Key, hidden: bool) {
+        // Looked at without a mutable borrow, which forgets where the views
+        // are: an overlay comes here each time it is placed.
+        if self.nodes[key as usize].kept_hidden == hidden {
             return;
         }
-        node.hidden_in_text = hidden;
+        self.nodes[key as usize].kept_hidden = hidden;
         self.selected_texts_changed(key);
         let node = &self.nodes[key as usize];
         if !node.created {

@@ -440,6 +440,20 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether this commit gives the keyboard focus to a view `to` picks.
+    pub(super) fn gives_focus(&self, to: impl Fn(Key) -> bool) -> bool {
+        let commanded = self.commands.iter().any(|(id, command)| {
+            matches!(command, Command::Focus | Command::FocusInPlace)
+                && self.key(*id).is_ok_and(&to)
+        });
+        commanded
+            || self.mount.iter().enumerate().any(|(at, item)| {
+                self.focused_by(item)
+                    .or_else(|| self.auto_focused_by(item, &self.mount[..at]))
+                    .is_some_and(&to)
+            })
+    }
+
     /// Blurs the input with the keyboard focus when it, or a view around
     /// it, is disabled: a disabled input takes no text (#7828). AppKit,
     /// UIKit and Android leave the native field focused and editing,

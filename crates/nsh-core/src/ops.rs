@@ -3097,6 +3097,19 @@ pub enum OverlayProp {
     /// (`nsh-base`'s `Select`: the selected item over the trigger).
     #[prop(reset = OverlayProp::Cover(None))]
     Cover(Option<NodeId>),
+    /// Internal (components): it goes by the part of its anchor that the
+    /// scroll views and the clipping views around the anchor show. It hides
+    /// once that goes out of view, and while the anchor is hidden
+    /// (`visibility`), as with CSS's `position-visibility: anchor-visible`;
+    /// not once something in it is given the focus, until the anchor was in
+    /// view again. An anchor that was out of view since this was set has the
+    /// overlay at the edge it is behind, for whoever put it there to see: set
+    /// again, the anchor stands for something else
+    /// ([`crate::element::ElementRef::__anchor_moves_on`]; `nsh-base`'s
+    /// `RichEditor`: its bubble menu, by its selections).
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::AnchorInView(false))]
+    AnchorInView(bool),
     /// Internal (components): replaces the placement anchor as the view
     /// excluded from `onPressOutside` (`Some(Some(id))` excludes `id`,
     /// `Some(None)` excludes no external view, `None` falls back to the

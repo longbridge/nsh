@@ -1010,7 +1010,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   where `Core::measure` places it, as large as the zoom of the scroll views around it shows it (scroll offsets and zoom
   applied, transforms not), so the overlay follows it as it scrolls, zooms and moves:
   `place_overlays` places anchored overlays again at the end of every commit (after the lists and the scroll offsets
-  the platform reported). `onPosition` reports where it went (`placement`, the frame as `bounds`, `available`:
+  the platform reported), unless nothing moved since it last did (`OverlayState::placed_in`).
+  `onPosition` reports where it went (`placement`, the frame as `bounds`, `available`:
   the room on that side, what a menu may grow to). An overlay whose max size along its side is the `available` it was
   told (a select's or a date picker's popup, held to the room and scrolling past it) chooses its side at its natural
   size, not the size that room gave it (`Core::natural_extent`, `nsh_core::overlay::place_fitted`): one that grew
@@ -1023,6 +1024,15 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   to stay inside the safe area less `margin`. The view's frame in the overlay is kept while the overlay keeps its size
   and the view its place in its parent (`Core::covering`, `OverlayState::covered`), so the overlay stays put while
   its rows scroll; without the view (not rendered, nothing selected) the overlay is placed on its side as usual.
+- **Keeping to what shows of the anchor** (`OverlayProp::AnchorInView`; no JS prop; `RichEditor`'s bubble menu): the
+  overlay is placed by the part of its anchor that the scroll views and the clipping views around the anchor show
+  (`Core::part_in_view`), as Android's floating toolbar is. Once the anchor goes out of view, or while it is hidden, the
+  overlay is hidden (CSS's `position-visibility: anchor-visible`; `Core::set_kept_hidden`) and stays mounted, so it is
+  back with the anchor. Where the anchor is out of view from the start, it stands at the edge that is behind, as what put
+  it there (a button, a command) may not have scrolled. `ElementRef::__anchor_moves_on` says that the anchor stands for
+  something else now, which is such a start. So it does once something in it is given the focus (a field that a button
+  outside opens in it), until the anchor was in view again: Android focuses a field only when it shows. It also stays
+  there while an overlay that opened from it shows, which would be left alone beside nothing.
 - **Dismissal is reported, never decided**: `onPressOutside` (a finger or button went down outside the overlay, its
   anchor and the overlays inside it, skipping overlays on their way out (`OverlayProp::Closing`, which `nsh-base`'s
   popups set through `PopupPresence::part`): while an open overlay listens, the shown overlays, its anchor and root

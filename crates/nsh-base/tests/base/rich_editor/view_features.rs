@@ -7,7 +7,7 @@
 
 use nsh_base::rich_editor::{
     model::{AttrSpec, NodeSpec},
-    state::Decoration,
+    state::{Decoration, TextSelection},
 };
 
 use super::*;
@@ -1013,18 +1013,27 @@ struct SelectedBlockProps {
 }
 
 /// An editor with a bubble menu, a press that selects the block
-/// `picture` (a node selection) and scrolls it into view, and a press
-/// that shows whether the session's selection box is the picture's box.
+/// `picture` (a node selection) and scrolls it into view, one that puts
+/// the caret before it without scrolling, one that adds a letter at the
+/// end, and a press that shows whether the session's selection box is the
+/// picture's box.
 #[component]
 fn SelectedBlock(props: SelectedBlockProps) -> impl IntoElement {
     let session = props.session.clone().expect("a session");
     let shown = signal(String::new());
-    let (select, asked) = (session.clone(), session.clone());
+    let (select, before, append, asked) = (
+        session.clone(),
+        session.clone(),
+        session.clone(),
+        session.clone(),
+    );
     let at = props.at;
     view()
         .child(
             view()
                 .test_id("editor")
+                // Room for the bubble menu above it.
+                .mt(px(40.0))
                 .w(px(600.0))
                 .h(px(props.height))
                 .child(
@@ -1043,6 +1052,24 @@ fn SelectedBlock(props: SelectedBlockProps) -> impl IntoElement {
                     select.dispatch(tr).unwrap();
                 })
                 .child(text("Select")),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    let mut tr = before.state().tr();
+                    tr.set_selection(TextSelection::create(tr.doc(), at - 1, None));
+                    before.dispatch(tr).unwrap();
+                })
+                .child(text("Before")),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    let mut tr = append.state().tr();
+                    tr.insert_text("b", Some(tr.doc().content().size() - 1), None);
+                    append.dispatch(tr).unwrap();
+                })
+                .child(text("Append")),
         )
         .child(
             view()
@@ -1075,16 +1102,17 @@ fn bounds_of(app: &Headless, id: &str) -> Bounds<Points> {
 /// menu, the native input taking the keys) goes by the node's box, as
 /// Tiptap's bubble menu goes by the node's DOM, not to the content's top
 /// left corner.
-/// An app of `SelectedBlock` over `paragraphs` one-letter paragraphs, a
-/// 600 by 40 `picture` and a paragraph.
+/// An app of `SelectedBlock` over a 600 by 40 `picture` with `paragraphs`
+/// one-letter paragraphs before it and as many after it.
 fn selected_block_app(paragraphs: usize, height: f32) -> Headless {
     let schema = feature_schema();
     let plugins = starter::plugins(&schema);
-    let mut content: Vec<Value> = (0..paragraphs)
-        .map(|_| json!({"type": "paragraph", "content": [{"type": "text", "text": "a"}]}))
-        .collect();
-    content.push(json!({"type": "picture", "attrs": {"width": 200, "height": 40}}));
-    content.push(json!({"type": "paragraph", "content": [{"type": "text", "text": "d"}]}));
+    let text = json!({"type": "paragraph", "content": [{"type": "text", "text": "a"}]});
+    let mut content = vec![text; paragraphs * 2];
+    content.insert(
+        paragraphs,
+        json!({"type": "picture", "attrs": {"width": 200, "height": 40}}),
+    );
     let doc = schema
         .node_from_json(&json!({"type": "doc", "content": content}))
         .unwrap();
@@ -1183,6 +1211,74 @@ fn a_selected_block_atom_out_of_view_is_scrolled_into_view() {
             && picture.origin.y + picture.size.height <= editor.origin.y + editor.size.height,
         "the picture at {picture:?}, the editor at {editor:?}"
     );
+}
+
+/// The bubble menu is beside the part of the selection that shows, and
+/// hidden while none of it does, also where the selected block is so far away
+/// that it is not laid out. It is back with the selection.
+#[test]
+fn the_bubble_menu_goes_by_the_part_of_the_selection_in_view() {
+    let bubble = |app: &Headless| {
+        let nodes = app.screen().layout_nodes();
+        let menu = nodes
+            .iter()
+            .find(|n| n.test_id.as_deref() == Some("bubble"));
+        let menu = menu.expect("the menu stays open");
+        (!menu.hidden).then(|| menu.bounds.bottom() + px(8.0))
+    };
+    let mut app = selected_block_app(30, 120.0);
+    app.press("text:Select").unwrap();
+    app.wait(Duration::from_millis(200)).unwrap();
+    let editor = bounds_of(&app, "editor");
+    let picture = picture_bounds(&app);
+    assert_eq!(bubble(&app), Some(picture.top()));
+
+    // Half of the picture is past the editor's top edge, then all of it.
+    let half = picture.top() - editor.top() + px(20.0);
+    app.scroll("id:editor", half).unwrap();
+    assert_eq!(picture_bounds(&app).top(), editor.top() - px(20.0));
+    assert_eq!(bubble(&app), Some(editor.top()));
+    app.scroll("id:editor", px(20.0)).unwrap();
+    assert_eq!(bubble(&app), None);
+
+    // Only the blocks near the view are laid out.
+    app.scroll("id:editor", px(400.0)).unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(bubble(&app), None);
+    app.scroll("id:editor", px(-420.0)).unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(bubble(&app), Some(editor.top()));
+
+    // A selection made out of view has it at the edge, until that has been in
+    // view.
+    app.press("text:Before").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(bubble(&app), Some(editor.top()));
+    app.scroll("id:editor", px(-60.0)).unwrap();
+    assert!(bubble(&app) > Some(editor.top()));
+    app.scroll("id:editor", px(60.0)).unwrap();
+    assert_eq!(bubble(&app), None);
+
+    // An edit elsewhere leaves the selection the same one.
+    app.press("text:Append").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(bubble(&app), None);
+}
+
+/// Spaces typed at the end of a full line hang past it, and the caret after
+/// them is drawn at the editor's edge: the bubble menu is beside it there.
+#[test]
+fn the_bubble_menu_is_beside_a_caret_past_the_editors_edge() {
+    let mut app = selected_block_app(2, 120.0);
+    app.type_text("id:editor", &" ".repeat(100)).unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    let nodes = app.screen().layout_nodes();
+    let menu = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("bubble"))
+        .expect("the menu is open");
+    assert!(!menu.hidden, "{:?}", menu.bounds);
+    assert_eq!(menu.bounds.center().x, bounds_of(&app, "editor").right());
 }
 
 #[test]
