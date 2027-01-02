@@ -122,6 +122,7 @@ fn workspace() -> impl IntoElement {
 |---|---|---|---|---|
 | `axis` | `h_resizable()`、`v_resizable()`、`.axis(..)` | `"horizontal" \| "vertical"` | `"horizontal"` | 并排（手柄左右拖动）或上下排列（上下拖动）。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 不能拖动：手柄保持不动。 |
+| `handleInset` | `.handle_inset(..)` | `number` | 0 | 水平组中手柄顶部或垂直组中手柄左侧留出的点数。例如，使用 `handleInset={32}` 为标题栏保留 32 点的拖动区域。负值按零处理。 |
 | `handleClass`、`handleStyle` | `.handle_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 每个手柄的指示器，位于手柄条带中的边界上：除非另有指定（`w-[3px]`、`h-[3px]`），它横跨方向 1 点粗、与边界等长；`group-hover:` 和 `group-active:` 跟随条带。 |
 | `handleThumbClass`、`handleThumbStyle` | `.handle_thumb_class(..)`、`.handle_thumb_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 每个手柄的握把：居中在线上，按竖线的方向竖着绘制，在横线上转四分之一圈，所以一个类在两个方向上都适用。手柄悬停、按下和拖动时它始终是同一个视图，所以 `group-hover:` 和 `group-active:` 类会以过渡动画改变它（`h-11 w-[3px] rounded-full bg-muted-foreground opacity-0 scale-y-0 transition group-hover:opacity-40 group-hover:scale-y-[0.45] group-active:opacity-90 group-active:scale-y-100`）。 |
 | `renderHandle` | `.render_handle(\|handle\| ..)` | `(handle: ResizeHandleContext) => JSX.Element` | 无 | 每个指示器里的内容，手柄的 `state` 变化时重新绘制。 |
