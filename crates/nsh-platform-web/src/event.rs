@@ -192,7 +192,7 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         EventKind::ChangeText | EventKind::SubmitEditing => EventPayload::Text {
             text: text("text"),
             // Whole: an `f32` keeps 24 bits, no edit above a value's number
-            // (`nsh_core::input_count`).
+            // (`EventPayload::Text`).
             count: value.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         },
         // `{ bounds: { origin, size } }`, as handlers get it.

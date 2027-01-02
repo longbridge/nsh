@@ -615,9 +615,9 @@ impl Ctl {
             drag.undecided = false;
             self.set_dragging(Some(drag.thumb));
         }
-        drag.moved = true;
         let next = drag.value.with(drag.thumb, v);
         let changed = next != drag.value;
+        drag.moved |= changed;
         drag.value = next;
         self.drag.replace(Some(drag));
         if changed {

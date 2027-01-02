@@ -25,6 +25,10 @@ use nsh_core::{
 
 use crate::selector::{Matcher, Selector, TextMatch};
 
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
+
 /// The surface's root view: every app view hangs below it.
 const ROOT: NodeId = 1;
 
@@ -633,6 +637,10 @@ pub struct AccessibilityNode {
     pub current: Option<nsh_core::AccessibilityCurrent>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
+    /// The control requires input or a selection.
+    pub required: bool,
+    /// The control's value failed validation.
+    pub invalid: bool,
     /// Its `accessibilityValue.text`.
     pub value: Option<String>,
     /// It is a multi-line text field (an input's `multiline`); `false` for
@@ -1155,7 +1163,7 @@ impl Screen {
             MountItem::InputValue { id, text, count } => {
                 // A value based on fewer edits than the user made is stale.
                 if let Some(input) = self.input_mut(*id)
-                    && !nsh_core::input_count::is_stale(*count, input.count)
+                    && *count & EDITS >= input.count & EDITS
                 {
                     input.count = *count;
                     // A new value puts the caret at its end.
@@ -1770,6 +1778,8 @@ impl Screen {
                 pressed: v.accessibility_state.pressed,
                 current: v.accessibility_state.current,
                 busy: v.accessibility_state.busy,
+                required: v.accessibility_state.required,
+                invalid: v.accessibility_state.invalid,
                 value: v.value_text.as_deref().map(str::to_owned),
                 multiline: v.input.as_ref().is_some_and(|i| i.config.multiline),
                 level: v.level,
@@ -5496,6 +5506,8 @@ pub(crate) fn protocol_accessibility(n: AccessibilityNode) -> nsh_dev::protocol:
         .to_owned()
     });
     out.busy = n.busy;
+    out.required = n.required;
+    out.invalid = n.invalid;
     out.value = n.value;
     out.level = n.level;
     out.description = n.description;

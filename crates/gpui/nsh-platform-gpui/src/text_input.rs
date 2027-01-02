@@ -69,7 +69,7 @@ use std::{
 use gpui::{Font, FontFeatures, FontStyle, FontWeight, SharedString, TextSystem, px};
 use nsh_core::{
     AutoCapitalize, Color, EventKind, EventPayload, InputConfig, NodeId, PayloadValue, Points,
-    ReturnKeyType, SubmitBehavior, TextAlign, input_count,
+    ReturnKeyType, SubmitBehavior, TextAlign,
     tailwind::state,
     text_edit::{self as model, Composition, Model, Unit, key_of, pasted, utf16_to_byte},
 };
@@ -86,6 +86,10 @@ use crate::{
     surface::Surface,
     view::{Hosted, ItemPointer, NshView},
 };
+
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
 
 /// The caret's width (points).
 const CARET_WIDTH: f32 = 1.0;
@@ -1841,7 +1845,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
         input.pending.replace(Some((text.to_owned(), count)));
         return false;
     }
-    let stale = input_count::is_stale(count, input.count.get());
+    let stale = count & EDITS < input.count.get() & EDITS;
     set_value(view, &input, text, count);
     stale
 }
@@ -1856,7 +1860,7 @@ pub(crate) fn pending_value(view: &NshView) -> Option<String> {
 
 /// Applies JS's `text` unless the user edited since JS saw `count`.
 fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
-    if input_count::is_stale(count, input.count.get()) {
+    if count & EDITS < input.count.get() & EDITS {
         return;
     }
     input.count.set(count);

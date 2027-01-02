@@ -1566,9 +1566,9 @@ pub enum EventPayload {
     Text {
         /// The whole text.
         text: String,
-        /// Number of edits the input has reported so far, with the serial of
-        /// the last value it took ([`crate::input_count`]). A value set by JS
-        /// based on an older edit is stale and must not overwrite newer
+        /// Number of edits the input has reported so far, in the
+        /// low 24 bits; the rest are those of the last value it took
+        /// ([`crate::MountItem::InputValue`]). A value set by JS based on an older edit is stale and must not overwrite newer
         /// typing.
         count: u32,
     },

@@ -86,7 +86,6 @@ use nsh_core::{
     Bounds, Color, EventKind, EventPayload, InputConfig, NodeId, PayloadValue, Points,
     SubmitBehavior, TextAlign,
     geometry::{Point, Size},
-    input_count,
     platform::Os,
     tailwind::state,
     text_edit::{clip_chars, key_of, pasted},
@@ -168,6 +167,10 @@ use crate::{
     surface::Surface,
     view::{Hosted, ItemPointer, NshView, WeakView},
 };
+
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
 
 /// `EM_SETSEL`.
 const EM_SETSEL: u32 = 0x00B1;
@@ -4901,7 +4904,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
         input.pending.replace(Some((text.to_owned(), count)));
         return false;
     }
-    let stale = input_count::is_stale(count, input.count.get());
+    let stale = count & EDITS < input.count.get() & EDITS;
     set_value(view, &input, text, count);
     stale
 }
@@ -4909,7 +4912,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
 /// Applies JS's `text` unless the user edited since JS saw `count`. The
 /// caret goes to the end of the new text.
 fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
-    if input_count::is_stale(count, input.count.get()) {
+    if count & EDITS < input.count.get() & EDITS {
         return;
     }
     input.count.set(count);

@@ -49,12 +49,15 @@ use nsh_core::{
     AutoCapitalize, Bounds, EventKind, EventPayload, InputConfig, KeyboardType, PayloadValue,
     Points, ResolvedTextStyle, SubmitBehavior, TextAlign,
     geometry::{Point, Size, point, px, size},
-    input_count,
     tailwind::state,
     text_edit::clip_chars,
 };
 
 use crate::{surface::Surface, view::NshView};
+
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
 
 /// The widget that edits.
 #[derive(Clone)]
@@ -2441,7 +2444,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = view.state().input.clone() else {
         return false;
     };
-    if input_count::is_stale(count, input.count.get()) {
+    if count & EDITS < input.count.get() & EDITS {
         return true;
     }
     if input.app_text() == text {
@@ -2855,14 +2858,14 @@ pub(crate) fn commit_composition(view: &NshView) {
             }
             let replaced = held
                 .as_ref()
-                .is_some_and(|(_, count)| !input_count::is_stale(*count, input.count.get()));
+                .is_some_and(|(_, count)| *count & EDITS >= input.count.get() & EDITS);
             if let Some(composed) = composed.filter(|_| !replaced && editor.text() == text) {
                 insert_text(view, &composed);
             }
         }
     }
     if let Some((text, count)) = held
-        && !input_count::is_stale(count, input.count.get())
+        && count & EDITS >= input.count.get() & EDITS
     {
         input.count.set(count);
         input.replace_text(&text);

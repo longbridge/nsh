@@ -76,7 +76,6 @@ use nsh_core::{
     Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, NodeId,
     PayloadValue, Points, SubmitBehavior, TabAfter, TextAlign, ViewKind,
     geometry::{Point, Size, px},
-    input_count,
     platform::Os,
     tailwind::state,
     text_edit::{char_len, clip_chars},
@@ -118,6 +117,10 @@ use crate::{
     surface::Surface,
     view::{NshView, ns_rect},
 };
+
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
 
 /// The first configuration determines whether AppKit needs a field,
 /// a secure field or a text view. A command that needs the editor first
@@ -4825,7 +4828,7 @@ impl InputState {
 
     /// JS's text, unless the user typed since JS saw `count`.
     fn apply_value(&self, text: &str, count: u32) {
-        if input_count::is_stale(count, self.count.get()) {
+        if count & EDITS < self.count.get() & EDITS {
             return;
         }
         self.count.set(count);
@@ -4958,7 +4961,7 @@ impl InputState {
         let untouched = newly_focused
             && self.focused.get()
             && !self.pressing.get()
-            && input_count::same_edits(self.count.get(), 0)
+            && self.count.get() & EDITS == 0
             && matches!(&*self.editor.borrow(), Editor::Line { field, secure: false }
                 if field.currentEditor().is_some_and(|editor| editor.string().length() == 0))
             && self.composition.borrow().is_none()
@@ -7284,7 +7287,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
         return false;
     }
     *input.pending_value.borrow_mut() = None;
-    let stale = input_count::is_stale(count, input.count.get());
+    let stale = count & EDITS < input.count.get() & EDITS;
     input.apply_value(text, count);
     stale
 }
@@ -7327,7 +7330,7 @@ pub(crate) fn reveal_after_edit(view: &NshView, count: u32) {
         return;
     };
     let editor = input.editor.borrow();
-    if input_count::same_edits(input.count.get(), count)
+    if input.count.get() & EDITS == count & EDITS
         && let Editor::Area { scroller, view, .. } = &*editor
         && view.frame().size.height > scroller.contentSize().height
         && editor.focused()

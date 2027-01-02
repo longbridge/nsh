@@ -8118,7 +8118,7 @@ fn handle_in_app_points<M: TextEngine>(
             state.core.queue_main_thread_task(ready);
             return running;
         }
-        Message::Event(mut id, event, mut payload, _lifetime) => {
+        Message::Event(id, event, mut payload, _lifetime) => {
             state.events_handled += 1;
             // The OS asked the app to show itself: the app root's listeners
             // hear it (the app decides which window to open or focus).
@@ -8191,29 +8191,8 @@ fn handle_in_app_points<M: TextEngine>(
             };
             // The core tracks input text for layout and to recognize stale
             // values (from JS and from Rust components alike).
-            // An edit of a text the app replaced meanwhile goes on as one of
-            // the app's text.
-            if let EventPayload::Text { text, count } = &mut payload {
-                // Typed in an input the app has replaced, before its view went.
-                let replaced = (event == EventKind::ChangeText)
-                    .then(|| state.core.replaced_input_changed(id, text, *count))
-                    .flatten();
-                let moved = match event {
-                    _ if replaced.is_some() => None,
-                    EventKind::ChangeText => state.core.input_changed(id, text, *count),
-                    EventKind::SubmitEditing => state.core.input_submitted(id, text, *count),
-                    _ => None,
-                };
-                if let Some(moved) = moved {
-                    *text = moved;
-                }
-                if let Some(new) = replaced {
-                    (id, *text, *count) = new;
-                }
-            }
-            if event == EventKind::CompositionChange {
-                let composing = composes(&payload);
-                state.core.input_composition_told(id, composing);
+            if let (EventKind::ChangeText, EventPayload::Text { text, count }) = (event, &payload) {
+                state.core.input_changed(id, text, *count);
             }
             // The platform knows the caret in the input, the core where
             // the input is.
