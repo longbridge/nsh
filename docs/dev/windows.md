@@ -384,8 +384,9 @@ presses, `ViewProps::focus_stop`) takes the keyboard focus with Tab / Shift+Tab 
 the newest dialog of the window the input is in — a click (the view or its nearest focusable ancestor), `ref.focus()`
 / `blur()`, or UI Automation's `SetFocus`. A click on no stop (blank space, a plain text, a disabled control)
 leaves the focus on the view or link that has it, as a dialog's background and a static text do, and ends the editing of
-a field; one on a text to select takes it from a view, as a read-only edit control does, but not from a field. While it has it, every
-`WM_KEYDOWN` / `WM_KEYUP` becomes a
+a field; one on a text to select takes it from a view, as a read-only edit control does, but not from a field. In a
+window that is not `focusable` (an overlay, a submenu) all of these only set the focus of that window: the keyboard
+stays in the window that has it. While a view has it, every `WM_KEYDOWN` / `WM_KEYUP` becomes a
 `nsh_core::KeyEvent` (`KeyDown` / `KeyUp`) dispatched at that view, which the engine bubbles to enabled listening
 ancestors within the same window:
 
