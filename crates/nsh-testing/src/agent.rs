@@ -2083,7 +2083,7 @@ pub trait Native: Send + Sync {
         let _ = (from, to, options);
         Err(crate::failure::unsupported_here(
             "dragAndHold",
-            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+            "it runs headless, on Linux, macOS, Windows, iOS, Android and the web for now",
         ))
     }
     /// Drops local files (`file:` URLs) at `at`, as a file manager's drag
@@ -2097,7 +2097,7 @@ pub trait Native: Send + Sync {
         let _ = at;
         Err(crate::failure::unsupported_here(
             "drop",
-            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+            "it runs headless, on Linux, macOS, Windows, iOS, Android and the web for now",
         ))
     }
     /// Holds modifier keys down (`down`) or lets go of them: the presses,

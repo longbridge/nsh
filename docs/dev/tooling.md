@@ -550,11 +550,11 @@ views that report it:
   display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
   Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
-  (Linux with default timing; macOS, Windows, iOS and Android with custom timing too). `DragOptions.hold` is total
+  (Linux with default timing; macOS, Windows, iOS, Android and the web with custom timing too). `DragOptions.hold` is total
   milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
   `nsh_testing::DragOptions` (`hold: Option<Duration>`) to `Headless::drag` / `drag_and_hold` and `Native::drag` /
-  `drag_and_hold`. Headless, macOS, Windows, iOS and Android honour custom timing; other agents refuse custom timing
+  `drag_and_hold`. Headless, macOS, Windows, iOS, Android and the web honour custom timing; other agents refuse custom timing
   (`agent::refuse_custom_drag`) before putting a new pointer down, and targets without `dragAndHold` reject with
   `ERR_NSH_TEST_UNSUPPORTED` (`Native::drop_at`'s default uses the same code). The headless hold advances display
   frames and dispatches the
