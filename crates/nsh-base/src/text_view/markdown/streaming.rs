@@ -2,12 +2,12 @@
 //! token), repaired so syntax it leaves open shows as it will once closed:
 //! `**bold` as bold, `` `code `` as code, `[text](htt` as its text, a
 //! table's header as a table, instead of the markers as text until the
-//! rest arrives. Only the last block is touched: the blocks before it are
-//! complete. A last line whose meaning the next characters decide (a list
-//! marker or an item's task box alone, a heading's `#` markers alone, a `-`
-//! or `=` line that may underline a heading, a fence being opened or closed)
-//! is held back until what follows settles it or its line ends; a finished
-//! document is parsed as written.
+//! rest arrives. Only the last block is touched (of a list its last item, of
+//! a table its last cell): what is before it is complete. A last line whose
+//! meaning the next characters decide (a list marker or an item's task box
+//! alone, a heading's `#` markers alone, a `-` or `=` line that may underline
+//! a heading, a fence being opened or closed) is held back until what follows
+//! settles it or its line ends; a finished document is parsed as written.
 
 use std::borrow::Cow;
 
@@ -69,11 +69,15 @@ fn repair<'s>(source: &'s str, tail: bool, blank: &mut dyn FnMut(usize)) -> Opti
                 Some(at) => inline(tail[..at].trim_end()),
                 None => {
                     let text = inline(tail);
-                    // Checked again after the repair, which may leave the
-                    // last line's marker alone (`- **` without its `**`),
-                    // but not on a line before it that had ended.
-                    let lines = tail.matches('\n').count();
-                    match held_line(&text).filter(|&at| text[..at].matches('\n').count() == lines) {
+                    // Checked again after a repair that removed marks, which
+                    // may leave the last line's marker alone (`- **` without
+                    // its `**`), but not on a line before it that had ended.
+                    let lines = |text: &str| text.matches('\n').count();
+                    let held = (matches!(text, Cow::Owned(_)) && text.len() <= tail.len())
+                        .then(|| held_line(&text))
+                        .flatten()
+                        .filter(|&at| lines(&text[..at]) == lines(tail));
+                    match held {
                         Some(at) => Cow::Owned(inline(text[..at].trim_end()).into_owned()),
                         None => text,
                     }
@@ -138,6 +142,8 @@ fn last_block(source: &str, blank: &mut dyn FnMut(usize)) -> Last {
                 math = false;
                 tail = next;
             }
+        } else if is_text(line) {
+            // No fence and not blank: most lines.
         } else if let Some(open) = fence_opens(line) {
             if open_end {
                 // The info string is still arriving (```` ```pyth ````):
@@ -165,6 +171,15 @@ fn last_block(source: &str, blank: &mut dyn FnMut(usize)) -> Last {
     }
 }
 
+/// Whether `line` starts with what starts neither a fence nor a formula.
+fn is_text(line: &str) -> bool {
+    match line.as_bytes() {
+        [b'`', next, ..] => *next != b'`',
+        [b'`' | b'~' | b'$'] | [b'~' | b'$', ..] | [] => false,
+        [first, ..] => first.is_ascii_graphic(),
+    }
+}
+
 /// Whether `line` is the start of a closing fence of `len` characters
 /// `ch`, fewer of them so far.
 fn closer_typed(line: &str, ch: u8, len: usize) -> bool {
@@ -183,8 +198,16 @@ fn held_line(tail: &str) -> Option<usize> {
     if tail.ends_with('\n') {
         return None;
     }
-    let start = tail.rfind('\n').map_or(0, |i| i + 1);
+    let start = after_last(tail, '\n');
     let line = &tail[start..];
+    // All of these are without letters, but for a task box's `x`, and most
+    // lines have one near their start. From 0xE4
+    // on a byte starts a character above U+3FFF, where no whitespace is.
+    let letter =
+        |b| b >= 0xE4 || matches!(b, b'a'..=b'w' | b'y' | b'z' | b'A'..=b'W' | b'Y' | b'Z');
+    if line.bytes().take(32).any(letter) {
+        return None;
+    }
     let content = strip_containers(line);
     let trimmed = content.trim_end();
     // Digits start an item only where the line's content starts (`2.`),
@@ -201,16 +224,8 @@ fn held_line(tail: &str) -> Option<usize> {
     let underline = trimmed.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t'))
         || trimmed.bytes().all(|b| b == b'=');
     // A heading's markers start within 3 columns: more is indented code.
-    let indent = line
-        .bytes()
-        .take_while(|b| matches!(b, b' ' | b'\t'))
-        .fold(0, |column, b| {
-            if b == b'\t' {
-                column / 4 * 4 + 4
-            } else {
-                column + 1
-            }
-        });
+    let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let indent = columns_of(&line[..indent]);
     let opener = content.trim_end_matches([' ', '\t']);
     let heading =
         indent < 4 && (1..=6).contains(&opener.len()) && opener.bytes().all(|b| b == b'#');
@@ -218,11 +233,25 @@ fn held_line(tail: &str) -> Option<usize> {
     (!line.trim().is_empty() && (marker || task_box || underline || heading)).then_some(start)
 }
 
+/// How many columns `start`, the start of a line, takes: a tab runs to the
+/// next multiple of 4.
+fn columns_of(start: &str) -> usize {
+    start.bytes().fold(0, |column, b| match b {
+        b'\t' => column / 4 * 4 + 4,
+        _ => column + 1,
+    })
+}
+
 /// A table's header followed by its delimiter row being typed (`| a | b |`
 /// then `| --`): the delimiter row completed to the header's width, so the
 /// header shows as a table (and not, for a lone `-`, as a heading).
 fn table(tail: &str) -> Option<String> {
     let body = tail.trim_end_matches('\n');
+    // Most blocks end in text, which no delimiter row does.
+    let text = |b: u8| b.is_ascii_graphic() && !matches!(b, b'|' | b'-' | b':');
+    if body.bytes().next_back().is_some_and(text) {
+        return None;
+    }
     let (header, delimiter) = body.split_once('\n')?;
     if delimiter.contains('\n') || !header.contains('|') {
         return None;
@@ -239,7 +268,7 @@ fn table(tail: &str) -> Option<String> {
         // Nothing a column could be made of yet: the header alone.
         return Some(header.to_owned());
     }
-    let columns = cells(header).len().max(1);
+    let columns = columns(header).max(1);
     let typed = cells(delimiter);
     let mut row = String::from("|");
     for i in 0..columns {
@@ -287,27 +316,554 @@ fn cells(row: &str) -> Vec<&str> {
     out
 }
 
-/// The inline syntax the last block leaves open, closed.
-fn inline(tail: &str) -> Cow<'_, str> {
-    let mut text = Cow::Borrowed(tail);
-    if let Some(next) = tex(&text) {
-        text = Cow::Owned(next);
+/// How many [`cells`] a table row has.
+fn columns(row: &str) -> usize {
+    let row = row.trim();
+    let mut bars = 0;
+    let mut escaped = false;
+    let mut last = false;
+    for b in row.bytes() {
+        last = b == b'|' && !escaped;
+        bars += usize::from(last);
+        escaped = b == b'\\' && !escaped;
     }
-    if let Some(next) = links(&text) {
-        text = Cow::Owned(next);
-    }
-    if let Some(next) = tag(&text) {
-        text = Cow::Owned(next);
-    }
-    if let Some(next) = close(&text) {
-        text = Cow::Owned(next);
-    }
-    if let Cow::Owned(owned) = &mut text
-        && owned.as_str() != tail
+    bars + 1 - usize::from(row.starts_with('|')) - usize::from(last && row.len() > 1)
+}
+
+/// The inline syntax the end of `block` leaves open, closed.
+fn inline(block: &str) -> Cow<'_, str> {
+    // With no mark before the last line, or the last `|` in it, what follows
+    // is repaired alone: nothing before it is open.
+    let lines = block.strip_suffix('\n').unwrap_or(block);
+    let line = after_last(lines, '\n');
+    let cut = line + after_last(&lines[line..], '|');
+    let (before, last) = (Marks::of(&block[..cut]), Marks::of(&block[cut..]));
+    let at = if !before.any(Marks::ALL) {
+        cut
+    } else if !before.any(Marks::BACKSLASH)
+        && let Some(item) = last_item(lines, line)
     {
-        owned.truncate(owned.trim_end().len());
+        item
+    } else if let Some(cell) = last_table_cell(lines, line) {
+        cell
+    } else {
+        // A formula with nothing in it is removed, and then a `<` or a `]` of
+        // the lines before may be last.
+        let settled =
+            match before.any(Marks::LESS_THAN | Marks::BRACKET) && last.any(Marks::BACKSLASH) {
+                true => 0,
+                false => settled_lines(block, line, cut),
+            };
+        if settled == cut {
+            cut
+        } else if has_runs(block, settled) {
+            last_run(block).max(settled)
+        } else {
+            settled
+        }
+    };
+    let marks = match at < cut {
+        true => Marks(before.0 | last.0),
+        false => last,
+    };
+    if !marks.any(Marks::ALL) {
+        return Cow::Borrowed(block);
     }
-    text
+    let (before, tail) = block.split_at(at);
+    let mut text = Cow::Borrowed(tail);
+    // The code of `text`, read once while the steps leave it as it is.
+    let mut code = None;
+    if marks.any(Marks::BACKSLASH)
+        && let Some(next) = tex(&text)
+    {
+        text = Cow::Owned(next);
+    }
+    if marks.any(Marks::BRACKET)
+        && let Some(next) = links(&text, code.insert(Code::of(&text, marks)))
+    {
+        text = Cow::Owned(next);
+        code = None;
+    }
+    if marks.any(Marks::LESS_THAN)
+        && let Some(next) = tag(&text, marks)
+    {
+        text = Cow::Owned(next);
+        code = None;
+    }
+    if marks.any(Marks::BACKTICK | Marks::EMPHASIS)
+        && let Some(next) = close(&text, code.unwrap_or_else(|| Code::of(&text, marks)))
+    {
+        text = Cow::Owned(next);
+    }
+    match text {
+        Cow::Owned(run) if run != tail => {
+            let mut out = [before, &run].concat();
+            out.truncate(out.trim_end().len());
+            Cow::Owned(out)
+        }
+        _ => Cow::Borrowed(block),
+    }
+}
+
+/// The marks a text may have, a bit for each kind the repair reads.
+#[derive(Clone, Copy)]
+struct Marks(u8);
+
+impl Marks {
+    const BACKSLASH: u8 = 1;
+    const BACKTICK: u8 = 2;
+    const BRACKET: u8 = 4;
+    const LESS_THAN: u8 = 8;
+    /// `*`, `_`, `~` and `$`.
+    const EMPHASIS: u8 = 16;
+    const ALL: u8 = 31;
+
+    /// The marks of `text`. Every byte is read, with no branch: so the
+    /// compiler reads many at once.
+    fn of(text: &str) -> Self {
+        Self(text.bytes().fold(0, |found, b| {
+            let emphasis = (b == b'*') | (b == b'_') | (b == b'~') | (b == b'$');
+            found
+                | (u8::from(b == b'\\') * Self::BACKSLASH)
+                | (u8::from(b == b'`') * Self::BACKTICK)
+                | (u8::from(b == b'[') * Self::BRACKET)
+                | (u8::from(b == b'<') * Self::LESS_THAN)
+                | (u8::from(emphasis) * Self::EMPHASIS)
+        }))
+    }
+
+    /// Whether it may have one of `kinds`.
+    fn any(self, kinds: u8) -> bool {
+        self.0 & kinds != 0
+    }
+}
+
+/// What follows the last `mark` in `text`, or its start.
+fn after_last(text: &str, mark: char) -> usize {
+    // A search of many bytes at once pays from some length on.
+    let at = match text.len() < 64 {
+        true => text.bytes().rposition(|b| b == mark as u8),
+        false => text.rfind(mark),
+    };
+    at.map_or(0, |i| i + 1)
+}
+
+/// Where the first line of `block` starts that leaves something open before
+/// `cut`, in the line that starts at `last`, or `cut` when none does: what is
+/// before it needs no repair, whichever lines are a run with it.
+fn settled_lines(block: &str, last: usize, cut: usize) -> usize {
+    let bytes = &block.as_bytes()[..cut];
+    // A mark next to the last `|` reads the `|` only when that ends no cell,
+    // and so does a tag.
+    let mut line = 0;
+    if cut > last
+        && (bytes[last..].contains(&b'<')
+            || bytes.ends_with(b"\\|")
+            || matches!(
+                block.as_bytes().get(cut),
+                Some(b'*' | b'_' | b'~' | b'$' | b'`')
+            ))
+    {
+        return line;
+    }
+    const IS_READ: [bool; 256] = {
+        let mut read = [false; 256];
+        let marks = b"\n`[]*_~$\\";
+        let mut i = 0;
+        while i < marks.len() {
+            read[marks[i] as usize] = true;
+            i += 1;
+        }
+        read
+    };
+    // The markers of the line that are open, a bit for each.
+    let mut open = 0u8;
+    let mut brackets = 0usize;
+    let mut i = 0;
+    while let Some(text) = bytes[i..].iter().position(|&b| IS_READ[usize::from(b)]) {
+        i += text;
+        let b = bytes[i];
+        match b {
+            b'\n' if open != 0 || brackets != 0 => return line,
+            b'\n' => line = i + 1,
+            b'\\' => {
+                // A formula closed in its line, or an escaped character.
+                let closer = match bytes.get(i + 1) {
+                    None | Some(b'\n') => return line,
+                    Some(b'(') => b')',
+                    Some(b'[') => b']',
+                    Some(_) => {
+                        i += 2;
+                        continue;
+                    }
+                };
+                i += 2;
+                loop {
+                    match bytes.get(i) {
+                        None | Some(b'\n' | b'`') => return line,
+                        Some(b'\\') if bytes.get(i + 1) == Some(&closer) => break,
+                        Some(_) => i += 1,
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            b'`' => {
+                let len = run(bytes, i, b'`');
+                i += len;
+                loop {
+                    match bytes.get(i) {
+                        None | Some(b'\n') => return line,
+                        Some(b'`') => {
+                            let closer = run(bytes, i, b'`');
+                            i += closer;
+                            if closer == len {
+                                break;
+                            }
+                        }
+                        Some(_) => i += 1,
+                    }
+                }
+                continue;
+            }
+            b'[' => brackets += 1,
+            b']' if brackets > 0 => {
+                brackets -= 1;
+                // Only as far as the next parenthesis: many links in a line
+                // are read once.
+                if bytes.get(i + 1) == Some(&b'(') {
+                    let end = bytes[i + 2..]
+                        .iter()
+                        .find(|b| matches!(b, b'(' | b')' | b'\\' | b'\n'));
+                    if end != Some(&b')') {
+                        return line;
+                    }
+                }
+            }
+            b'*' | b'_' | b'~' | b'$' => {
+                let len = run(bytes, i, b);
+                let (can_open, can_close) = sides(block, i, len);
+                let tokens = match (b, len) {
+                    (b'*', 1) => 1,
+                    (b'*', 2) => 2,
+                    (b'*', 3) => 3,
+                    (b'_', 1) => 4,
+                    (b'_', 2) => 8,
+                    (b'_', 3) => 12,
+                    (b'~', 2) => 16,
+                    (b'$', 1) => 32,
+                    (b'$', 2) => 64,
+                    _ => 0,
+                };
+                let closed = match can_close {
+                    true => open & tokens,
+                    false => 0,
+                };
+                let opened = match can_open {
+                    true => tokens & !closed,
+                    false => 0,
+                };
+                // One that is open twice, or one that ends the line and does
+                // nothing, which goes with a last line of markers alone.
+                if opened & open != 0 || (closed | opened == 0 && ends_line(&block[i + len..cut])) {
+                    return line;
+                }
+                open = open & !closed | opened;
+                i += len;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    match open == 0 && brackets == 0 {
+        true => cut,
+        false => line,
+    }
+}
+
+/// Whether `rest` has nothing more in its line.
+fn ends_line(rest: &str) -> bool {
+    let end = rest.chars().find(|&c| c == '\n' || !c.is_whitespace());
+    matches!(end, None | Some('\n'))
+}
+
+/// Whether the run of `len` markers at `at` in `text` can open and can close.
+#[inline]
+fn sides(text: &str, at: usize, len: usize) -> (bool, bool) {
+    let b = text.as_bytes()[at];
+    let prev = text[..at].chars().next_back();
+    let next = text[at + len..].chars().next();
+    // A lone `*` inside a word (`a*b`, `2*3`) is as often text as
+    // emphasis: left for the rest to decide, never closed.
+    let in_word =
+        b == b'*' && len == 1 && prev.is_some_and(word_char) && next.is_some_and(word_char);
+    let can_open = next.is_some_and(|c| !c.is_whitespace())
+        && !in_word
+        && (b != b'_' || !prev.is_some_and(char::is_alphanumeric))
+        && (b != b'$' || !next.is_some_and(|c| c.is_ascii_digit()));
+    let can_close = prev.is_some_and(|c| !c.is_whitespace())
+        && (b != b'_' || !next.is_some_and(char::is_alphanumeric));
+    (can_open, can_close)
+}
+
+/// Whether a line of `block` after the one that starts at `from` may start a
+/// run of its own ([`last_run`]), by what the lines start with: the lines of a
+/// paragraph are not read further.
+fn has_runs(block: &str, from: usize) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Starts {
+        Text,
+        /// An item or a row, when an item or a table is above it.
+        Maybe,
+        Run,
+    }
+    let starts = |rest: &[u8]| {
+        let indents = |b: u8| matches!(b, b'>' | b' ' | b'\t');
+        let Some(at) = rest.iter().position(|&b| !indents(b)) else {
+            return Starts::Text;
+        };
+        let rest = &rest[at..];
+        match rest[0] {
+            b'-' | b'+' | b'=' | b'#' => Starts::Run,
+            // The row under a table's header has no text.
+            b'|' | b':' => {
+                let row = |b: &&u8| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t');
+                match rest.iter().find(|b| !row(b)) {
+                    None | Some(b'\n') => Starts::Run,
+                    Some(_) => Starts::Maybe,
+                }
+            }
+            // An item, not a number in the text. One that is not 1 starts
+            // one only after an item.
+            b'0'..=b'9' => {
+                let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+                match rest.get(digits) {
+                    Some(b'.' | b')') if digits == 1 && rest[0] == b'1' => Starts::Run,
+                    Some(b'.' | b')') => Starts::Maybe,
+                    _ => Starts::Text,
+                }
+            }
+            // An item or a rule, not emphasis at the start of the line.
+            b @ (b'*' | b'_') => match rest.iter().find(|&&next| next != b) {
+                None | Some(b' ' | b'\t' | b'\n') => Starts::Run,
+                _ => Starts::Text,
+            },
+            _ => Starts::Text,
+        }
+    };
+    let bytes = block.as_bytes();
+    let lines = |bytes: &[u8]| {
+        // All lines at once, as in `Marks::of`: a letter starts most of them.
+        let after = bytes.get(1..).unwrap_or_default();
+        let some = bytes.iter().zip(after).fold(0, |found, (&b, &next)| {
+            let text = (next | 0x20).wrapping_sub(b'a') < 26 || next == b'\\' || next >= 0x80;
+            found | (u8::from(b == b'\n') & u8::from(!text))
+        });
+        let mut found = Starts::Text;
+        if some != 0 {
+            for (_, next) in bytes.iter().zip(1..).filter(|&(&b, _)| b == b'\n') {
+                match starts(&bytes[next..]) {
+                    Starts::Run => return Starts::Run,
+                    Starts::Maybe => found = Starts::Maybe,
+                    Starts::Text => {}
+                }
+            }
+        }
+        found
+    };
+    let below = lines(&bytes[from..]);
+    if below == Starts::Run {
+        return true;
+    }
+    // The line at `from` may be a heading or a rule.
+    let at = starts(&bytes[from..]);
+    if at == Starts::Run {
+        let line = block[from..].split('\n').next().unwrap_or_default();
+        if is_heading(strip_containers(line)) || is_rule(line.trim_start_matches(['>', ' ', '\t']))
+        {
+            return true;
+        }
+    }
+    // Under a table each line is a row, with a `|` or without.
+    if from == 0 {
+        return below == Starts::Maybe && at != Starts::Text;
+    }
+    (below == Starts::Maybe || at != Starts::Text || bytes.contains(&b'|'))
+        && (at != Starts::Text
+            || starts(bytes) != Starts::Text
+            || lines(&bytes[..from]) != Starts::Text)
+}
+
+/// `last`, where the last line of `block` starts, when the block has no formula
+/// and the line is an item by its own marker and those right above it: what [`last_run`] finds,
+/// without reading the block from its start.
+fn last_item(block: &str, last: usize) -> Option<usize> {
+    let bytes = block.as_bytes();
+    let gap = |b: Option<&u8>| matches!(b, Some(b' ' | b'\t'));
+    let bullet = |line: &[u8]| matches!(line, [b'-' | b'+' | b'*', ..]) && gap(line.get(1));
+    let marker = bytes[last..]
+        .iter()
+        .position(|b| !matches!(b, b'>' | b' '))?;
+    let (quotes, mut line) = bytes[last..].split_at(marker);
+    if bullet(line) {
+        // Within 3 columns it starts an item whatever is above it.
+        let nested = quotes.ends_with(b"    ");
+        return (!nested && !is_rule(&block[last + marker..])).then_some(last);
+    }
+    // A number other than 1 starts one only after an item or nothing.
+    let mut at = last;
+    line = &bytes[last..];
+    loop {
+        let digits = line.iter().take(10).take_while(|b| b.is_ascii_digit());
+        let digits = digits.count();
+        let numbered = (1..10).contains(&digits)
+            && matches!(line.get(digits), Some(b'.' | b')'))
+            && gap(line.get(digits + 1));
+        if !numbered {
+            return (at != last && bullet(line) && !is_rule(block[at..].lines().next()?))
+                .then_some(last);
+        }
+        if at == 0 || (digits == 1 && line[0] == b'1') {
+            return Some(last);
+        }
+        let above = after_last(&block[..at - 1], '\n');
+        line = &bytes[above..at - 1];
+        at = above;
+    }
+}
+
+/// Where the last cell of `block` starts when it is a table whose lines all
+/// start with a `|`, as [`last_run`] finds it.
+fn last_table_cell(block: &str, last: usize) -> Option<usize> {
+    if !block.starts_with('|') {
+        return None;
+    }
+    let (header, rows) = block.split_once('\n')?;
+    let (delimiter, _) = rows.split_once('\n')?;
+    let bytes = block.as_bytes();
+    let row = |(&b, &next): (&u8, &u8)| b != b'\n' || next == b'|';
+    if !is_delimiter(header, delimiter) || !bytes.iter().zip(&bytes[1..]).all(row) {
+        return None;
+    }
+    Some(last + last_cell(&block[last..]))
+}
+
+/// Where the last run of inline content of `block` starts. Lines with no
+/// blank line between them can be several blocks (the items of a list, the
+/// rows of a table, a heading and its text), and emphasis, code, formulas
+/// and links end with the one they are in.
+fn last_run(block: &str) -> usize {
+    let mut start = 0;
+    let mut at = 0;
+    // Where the content of the last item starts in its line.
+    let mut item = 0;
+    // The content of the line before, and whether its block ended with it.
+    let mut before = "";
+    let mut ended = true;
+    // How many quotes the run's first line is in, and its deepest: a line of
+    // another number goes on with its text.
+    let (mut first, mut deepest) = (0, 0);
+    // The column an item the block is a later paragraph of starts at.
+    let mut outer = None;
+    let mut table = false;
+    let mut formula = false;
+    for line in block.split('\n') {
+        let content = strip_containers(line);
+        let marked = line.trim_start_matches(['>', ' ', '\t']);
+        let quotes = &line[..line.len() - marked.len()];
+        let containers = &line[..line.len() - content.len()];
+        let indent = columns_of(quotes);
+        if formula {
+            // A line of a display formula may look like an item (`+ x`).
+            formula = !content.contains("\\]");
+        } else if !is_blank_line(content) {
+            // Four columns past an item's content a line goes on with the
+            // text above; an item numbered other than 1 interrupts no text.
+            let quoted = quotes
+                .rfind('>')
+                .map_or(0, |i| columns_of(&quotes[..=i]) + 1);
+            let outer = outer.get_or_insert(if indent < quoted + 4 { 0 } else { indent });
+            let starts = ended || indent < item.max(quoted).max(*outer) + 4;
+            let quotes = containers.bytes().filter(|&b| b == b'>').count();
+            // A line of `=` underlines a paragraph of its own item and quote.
+            let underlines = !ended
+                && !table
+                && indent.max(quoted) >= item
+                && (quotes == first || quotes == deepest);
+            let rule = starts && is_rule(marked) && (underlines || !marked.starts_with('='));
+            let starts_item = starts
+                && !rule
+                && content.len() < marked.len()
+                && (ended
+                    || indent < item
+                    || !marked.starts_with(|c: char| c.is_ascii_digit())
+                    || marked.starts_with("1.")
+                    || marked.starts_with("1)"));
+            let heading = starts && is_heading(content);
+            let delimiter = !ended && is_delimiter(before, content);
+            if starts_item {
+                item = columns_of(containers);
+                *outer = 0;
+            } else if heading || rule || ended {
+                item = item.min(indent);
+                *outer = indent.min(*outer);
+            }
+            if ended || starts_item || heading || table || delimiter {
+                start = at;
+                (first, deepest) = (quotes, quotes);
+            }
+            deepest = quotes.max(deepest);
+            table = delimiter || table && !(starts_item || heading || rule);
+            ended = heading || rule;
+            formula = content.starts_with("\\[") && !content.contains("\\]");
+            before = content;
+        }
+        at += line.len() + 1;
+    }
+    if table {
+        start += last_cell(&block[start..]);
+    }
+    start
+}
+
+/// Whether `line` is a rule or a heading's underline.
+fn is_rule(line: &str) -> bool {
+    let Some(mark) = line.bytes().next() else {
+        return false;
+    };
+    matches!(mark, b'-' | b'=' | b'*' | b'_')
+        && line.bytes().all(|b| b == mark || matches!(b, b' ' | b'\t'))
+        && (matches!(mark, b'-' | b'=') || line.bytes().filter(|&b| b == mark).count() >= 3)
+}
+
+/// Whether `line` is a heading with its `#` markers.
+fn is_heading(line: &str) -> bool {
+    let level = line.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&level) && matches!(line.as_bytes().get(level), None | Some(b' ' | b'\t'))
+}
+
+/// Whether `line` is the delimiter row of a table whose header is `header`.
+fn is_delimiter(header: &str, line: &str) -> bool {
+    line.bytes()
+        .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+        && line.bytes().any(|b| b == b'-')
+        && header.bytes().any(|b| b == b'|')
+        && columns(header) == columns(line)
+}
+
+/// Where the last cell of the table row `row` starts: after its last
+/// unescaped `|`.
+fn last_cell(row: &str) -> usize {
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, b) in row.bytes().enumerate() {
+        if b == b'|' && !escaped {
+            start = i + 1;
+        }
+        escaped = b == b'\\' && !escaped;
+    }
+    start
 }
 
 /// First occurrence of a fixed pattern at or after a non-decreasing offset.
@@ -366,10 +922,16 @@ struct Code {
 }
 
 impl Code {
-    /// The code of `text`: its inline code, with `tex` its TeX formulas
-    /// (`\\(…\\)`, `\\[…\\]`) too.
-    fn of(text: &str, tex: bool) -> Self {
-        let (spans, open) = spans(text, tex);
+    /// The code of `text`, which has no marks but `marks`: its inline code
+    /// and its TeX formulas (`\\(…\\)`, `\\[…\\]`).
+    fn of(text: &str, marks: Marks) -> Self {
+        Self::new(match marks.any(Marks::BACKTICK | Marks::BACKSLASH) {
+            true => spans(text, true),
+            false => (Vec::new(), None),
+        })
+    }
+
+    fn new((spans, open): (Vec<Span>, Option<Span>)) -> Self {
         Self {
             spans,
             open,
@@ -407,12 +969,17 @@ impl Code {
 pub(super) fn spans(text: &str, tex: bool) -> (Vec<Span>, Option<Span>) {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
-    // Most text has neither, and every step of the repair asks for its code.
+    // Most text has neither.
     let Some(mut i) = bytes.iter().position(|b| matches!(b, b'`' | b'\\')) else {
         return (spans, None);
     };
     let mut ends = TexEnd::default();
+    let is_code = |b| matches!(b, b'`' | b'\\');
     while i < bytes.len() {
+        if !is_code(bytes[i]) {
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'\\' {
             if tex && let Some(end) = ends.end(text, i) {
                 spans.push((i, end));
@@ -420,10 +987,6 @@ pub(super) fn spans(text: &str, tex: bool) -> (Vec<Span>, Option<Span>) {
                 continue;
             }
             i += 2;
-            continue;
-        }
-        if bytes[i] != b'`' {
-            i += 1;
             continue;
         }
         let len = run(bytes, i, b'`');
@@ -455,12 +1018,14 @@ pub(super) fn spans(text: &str, tex: bool) -> (Vec<Span>, Option<Span>) {
 /// The end (after its closer) of the TeX formula `\\(` or `\\[` opens at
 /// `at`, if closed.
 fn tex_end(text: &str, at: usize) -> Option<usize> {
-    let closer = match text.as_bytes().get(at + 1)? {
-        b'(' => "\\)",
-        b'[' => "\\]",
+    let bytes = text.as_bytes();
+    let closer = match bytes.get(at + 1)? {
+        b'(' => b"\\)",
+        b'[' => b"\\]",
         _ => return None,
     };
-    text[at + 2..].find(closer).map(|i| at + 2 + i + 2)
+    let end = bytes[at + 2..].windows(2).position(|pair| pair == closer);
+    end.map(|i| at + 2 + i + 2)
 }
 
 fn run(bytes: &[u8], at: usize, b: u8) -> usize {
@@ -470,18 +1035,15 @@ fn run(bytes: &[u8], at: usize, b: u8) -> usize {
 /// A TeX formula left open (`\\(x`, `\\[` and lines of it) closed, or
 /// removed while nothing follows its opener.
 fn tex(text: &str) -> Option<String> {
-    if !text.contains("\\(") && !text.contains("\\[") {
+    let bytes = text.as_bytes();
+    let opens = |pair: &[u8]| matches!(pair, b"\\(" | b"\\[");
+    let mut i = bytes.iter().position(|&b| b == b'\\')?;
+    if !bytes[i..].windows(2).any(opens) {
         return None;
     }
-    let mut code = Code::of(text, false);
-    let bytes = text.as_bytes();
-    let mut i = 0;
+    let mut code = Code::new(spans(text, false));
     while i < bytes.len() {
-        if !code.outside(i) {
-            i += 1;
-            continue;
-        }
-        if bytes[i] != b'\\' {
+        if bytes[i] != b'\\' || !code.outside(i) {
             i += 1;
             continue;
         }
@@ -524,11 +1086,7 @@ fn tex(text: &str) -> Option<String> {
 /// Links and images not finished: `[text`, `[text]` at the end and
 /// `[text](partial` as their text, `![alt`, `![alt]` and `![alt](partial`
 /// removed.
-fn links(text: &str) -> Option<String> {
-    if !text.contains('[') {
-        return None;
-    }
-    let mut code = Code::of(text, true);
+fn links(text: &str, code: &mut Code) -> Option<String> {
     let bytes = text.as_bytes();
     // Ranges removed, and for a link whose destination is unfinished the
     // ranges of its syntax.
@@ -536,7 +1094,7 @@ fn links(text: &str) -> Option<String> {
     let mut brackets: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if !code.outside(i) {
+        if !matches!(bytes[i], b'\\' | b'[' | b']') || !code.outside(i) {
             i += 1;
             continue;
         }
@@ -627,13 +1185,13 @@ fn destination_end(bytes: &[u8], from: usize) -> Option<usize> {
 
 /// An HTML tag (or autolink) being typed at the end, removed: `<`, `<di`,
 /// `<a href="x`, `</`. A less-than sign (`a<b, else`) and its text stay.
-fn tag(text: &str) -> Option<String> {
+fn tag(text: &str, marks: Marks) -> Option<String> {
     let lt = text.rfind('<')?;
     if text[lt..].contains('>') || (lt > 0 && text.as_bytes()[lt - 1] == b'\\') {
         return None;
     }
     let after = &text[lt + 1..];
-    if !tag_typed(after) || after.contains('\n') || !Code::of(text, true).outside(lt) {
+    if !tag_typed(after) || after.contains('\n') || !Code::of(text, marks).outside(lt) {
         return None;
     }
     Some(text[..lt].trim_end_matches([' ', '\t']).to_owned())
@@ -726,14 +1284,8 @@ fn attributes_typed(mut rest: &str) -> bool {
 /// Inline code and emphasis (`**`, `*`, `__`, `_`, `~~`) and formulas
 /// (`$$`, `$`) left open, closed in the reverse order they opened; a marker
 /// with nothing after it yet is removed instead.
-fn close(orig: &str) -> Option<String> {
-    if !orig
-        .bytes()
-        .any(|b| matches!(b, b'*' | b'_' | b'~' | b'$' | b'`'))
-    {
-        return None;
-    }
-    let mut code = Code::of(orig, true);
+fn close(orig: &str, mut code: Code) -> Option<String> {
+    code.next = 0;
     let open_code = code.open;
     // A run of markers at the end after a space opens nothing yet (`a **`):
     // removed, and so is each run then at the end. A loop, not a call per
@@ -763,7 +1315,14 @@ fn close(orig: &str) -> Option<String> {
     // closed anything: its start, length and marker.
     let mut idle_end = None;
     let mut i = 0;
+    // Code starts with a backtick or a backslash: the rest is text.
+    let is_mark = |b| matches!(b, b'*' | b'_' | b'~' | b'$' | b'`' | b'\\');
     while i < scan_end {
+        if !is_mark(bytes[i]) {
+            let rest = bytes[i..scan_end].iter();
+            i += rest.take_while(|&&b| !is_mark(b)).count();
+            continue;
+        }
         if let Some((start, end)) = code.span_at(i)
             && start == i
         {
@@ -780,18 +1339,7 @@ fn close(orig: &str) -> Option<String> {
             continue;
         }
         let len = run(bytes, i, b).min(scan_end - i);
-        let prev = text[..i].chars().next_back();
-        let next = text[i + len..].chars().next();
-        // A lone `*` inside a word (`a*b`, `2*3`) is as often text as
-        // emphasis: left for the rest to decide, never closed.
-        let in_word =
-            b == b'*' && len == 1 && prev.is_some_and(word_char) && next.is_some_and(word_char);
-        let can_open = next.is_some_and(|c| !c.is_whitespace())
-            && !in_word
-            && (b != b'_' || !prev.is_some_and(char::is_alphanumeric))
-            && (b != b'$' || !next.is_some_and(|c| c.is_ascii_digit()));
-        let can_close = prev.is_some_and(|c| !c.is_whitespace())
-            && (b != b'_' || !next.is_some_and(char::is_alphanumeric));
+        let (can_open, can_close) = sides(text, i, len);
         let tokens: &[&'static str] = match (b, len) {
             (b'*', 1) => &["*"],
             (b'*', 2) => &["**"],
@@ -804,21 +1352,21 @@ fn close(orig: &str) -> Option<String> {
             (b'$', 2) => &["$$"],
             _ => &[],
         };
-        let mut opened: Vec<&'static str> = Vec::new();
+        // Opening `***`: the strong outside, the emphasis inside.
+        let mut opened = [None; 2];
         let mut closed = false;
         for &token in tokens {
             if can_close && let Some(at) = stack.iter().rposition(|&(t, _)| t == token) {
                 stack.remove(at);
                 closed = true;
             } else if can_open {
-                opened.push(token);
+                opened = [Some(token), opened[0]];
             }
         }
-        if i + len == bytes.len() && !closed && opened.is_empty() {
+        if i + len == bytes.len() && !closed && opened[0].is_none() {
             idle_end = Some((i, len, b));
         }
-        // Opening `***`: the strong outside, the emphasis inside.
-        for token in opened.into_iter().rev() {
+        for token in opened.into_iter().flatten() {
             stack.push((token, i));
         }
         i += len;
@@ -947,6 +1495,142 @@ mod tests {
         // Earlier blocks are complete.
         check("**a\n\nb", "**a\n\nb");
         check("```\n**x\n```\n**y", "```\n**x\n```\n**y**");
+    }
+
+    /// Emphasis, code and links end with their item, cell or heading: a
+    /// mark a finished one leaves open is text, and closes nothing after it.
+    #[test]
+    fn marks_stay_in_their_own_block() {
+        for text in [
+            "- _id: the document id\n- name: a str",
+            "- Use *args here\n- Then **kwargs\n- last ite",
+            "- Press the ` key\n- Then ru",
+            "- The range [0, 1) is half open\n- Then the nex",
+            "1. **a\n   - b\n2. c",
+            "> 1. _a\n> 2. b",
+            "## Notes on *args\nThe text go",
+            "Notes on *args\n---\nThe text go",
+            "| Key | Type |\n|---|---|\n| _id | ObjectId |\n| name | Str",
+            "- Keys:\n  | Key | Type |\n  |---|:-:|\n  | _id | Str",
+        ] {
+            check(text, text);
+        }
+        check("- Use *args\n- a **bold", "- Use *args\n- a **bold**");
+        check("## *args\n[text](htt", "## *args\ntext");
+        check(
+            "| a |\n|---|\n| *b |\n| x\\|**c",
+            "| a |\n|---|\n| *b |\n| x\\|**c**",
+        );
+        // Lines that go on with the text above.
+        check("- **one\n  two", "- **one\n  two**");
+        check("- **one\ntwo", "- **one\ntwo**");
+        check("> **one\n> two", "> **one\n> two**");
+        check("**In May\n2026. And", "**In May\n2026. And**");
+        check("- **one\n  2. two", "- **one\n  2. two**");
+        check("**one\n    - two", "**one\n    - two**");
+        check("**one\n| two", "**one\n| two**");
+        // A tab runs to the next multiple of 4.
+        check("text **y\n\t- tab", "text **y\n\t- tab**");
+        check("- _a\n\t- **b", "- _a\n\t- **b**");
+        // A line of `=` with no paragraph of its item or quote above it.
+        check("- **one\n===\ntwo", "- **one\n===\ntwo**");
+        check("> **one\n===\ntwo", "> **one\n===\ntwo**");
+        check(
+            "Notes on *args\n===\nThe text go",
+            "Notes on *args\n===\nThe text go",
+        );
+        check("- > **a\n  > ===\n  > two", "- > **a\n  > ===\n  > two");
+        check("> **a\nb\n> ===\n> two", "> **a\nb\n> ===\n> two");
+        check("- a\n  # h\nx **y\n===\ntwo", "- a\n  # h\nx **y\n===\ntwo");
+        check("**a\n    > b\n===\nc", "**a\n    > b\n===\nc");
+        check("Intro\n> **a\n> ===\n> two", "Intro\n> **a\n> ===\n> two");
+        check("- > **a\n  >===\n  > two", "- > **a\n  >===\n  > two");
+        // Columns count from the quote's or the outer item's content.
+        check("> **a\n>\t- b", "> **a\n>\t- b");
+        check("> **a\n>   - b", "> **a\n>   - b");
+        check("> **a\n>     - b", "> **a\n>     - b**");
+        check("- a\n\n\t**b\n\t- c", "- a\n\n\t**b\n\t- c");
+        check(
+            "- a\n\n    b\n- **c\n      - d",
+            "- a\n\n    b\n- **c\n      - d**",
+        );
+        // Items and tables found from their last lines.
+        check("1. **a\n2. b\n3. c", "1. **a\n2. b\n3. c");
+        check("- **a\n2. b", "- **a\n2. b");
+        check("**a\n2. b\n3. c", "**a\n2. b\n3. c**");
+        check("> - **a\n> - b", "> - **a\n> - b");
+        check("- **a\n- b\n", "- **a\n- b\n");
+        check("**a\n    - b\n3. c", "**a\n    - b\n3. c**");
+        check("| *a |\n|---|\n- b\n| c", "| *a |\n|---|\n- b\n| c");
+        // A mark alone after a `|`, as at the start of a line.
+        check("a | b |**", "a | b |");
+        // Lines of a formula, whatever they look like.
+        check("\\[\na\n- b^*c\n\\] is **d", "\\[\na\n- b^*c\n\\] is **d**");
+        check("\\[\na\n\\] is _b\n- c", "\\[\na\n\\] is _b\n- c");
+    }
+
+    /// Lines above the last one that close their own marks leave it to be
+    /// repaired alone; one that leaves a mark open does not.
+    #[test]
+    fn lines_that_close_their_own_marks() {
+        check("- Use `a_b` here\n*em", "- Use `a_b` here\n*em*");
+        check("2. Second `cmd` step\n**bo", "2. Second `cmd` step\n**bo**");
+        check(
+            "> with **bold** in it\nA line\n| x | **y",
+            "> with **bold** in it\nA line\n| x | **y**",
+        );
+        check(
+            "## Head\nIt is $x^2$ here\n   and [a](b_c)\na `co",
+            "## Head\nIt is $x^2$ here\n   and [a](b_c)\na `co`",
+        );
+        // Open above the last line.
+        check("An **open\nline `a` b", "An **open\nline `a` b**");
+        check("A `code\nspan` and **b", "A `code\nspan` and **b**");
+        check("A [link\ntext](http://a", "A link\ntext");
+        check("**a** and **b\nc**", "**a** and **b\nc**");
+        // The last line has nothing but a mark, or an empty formula.
+        check("a **b** c\n**", "a **b** c");
+        check("a **\n**", "a");
+        check("a **\u{3000}\n**", "a");
+        check("**a** <\n\\[", "**a**");
+        check("See [b]\n\\(", "See b");
+        // Open before the last `|` of a line, or going on over it.
+        check("`a` **x | y", "`a` **x | y**");
+        check("`a` [x | y", "`a` x | y");
+        check("**a** x |**", "**a** x |**");
+        check("**a** <a x=\"| b", "**a**");
+        // A destination without an end, one that has parentheses, and a
+        // mark open twice.
+        check("[a](b\n**x", "a");
+        check("[a](b(c)\n**x", "a");
+        check("[a](b(c))\n**x", "[a](b(c))\n**x**");
+        check("**a **b** c\n*d", "**a **b** c\n*d***");
+        // Each line is counted alone.
+        check("- **a\n- b**c\n*d", "- **a\n- b**c\n*d***");
+        check("- a `b\n- c` d\n**e", "- a `b\n- c` d\n**e`");
+        check("*a\\* b\n_c", "*a\\* b\n_c_*");
+        // An escape, and a formula closed in its line.
+        check("a\\_b\n- **c", "a\\_b\n- **c**");
+        check("\\(a*b\\) c\n**d", "\\(a*b\\) c\n**d**");
+        check("\\(a*b\n**d", "\\(a*b\n**d\\)");
+        // What is above the line with the open mark is not read again. A
+        // number that is not 1 starts an item only after another.
+        check(
+            "2. `a` b\n> **c** d\nAn **open\ndone **e**",
+            "2. `a` b\n> **c** d\nAn **open\ndone **e****",
+        );
+        check("An **open\n2. ## a", "An **open\n2. ## a**");
+        check("1. An **open\n2. ## a", "1. An **open\n2. ## a");
+    }
+
+    /// The links of a line above are read once: each looked for the line's
+    /// end, which took time by the square of their number.
+    #[test]
+    fn many_links_above_the_last_line() {
+        let links = "[a](b) ".repeat(40_000);
+        let started = std::time::Instant::now();
+        check(&format!("{links}\n**x"), &format!("{links}\n**x**"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -1089,6 +1773,20 @@ mod tests {
             );
         }
         assert_eq!(super::cells(r"\|"), [r"\|"]);
+        for row in [
+            "",
+            "|",
+            "||",
+            "a",
+            "| a",
+            "a |",
+            "| a | b |",
+            r"| a \| b",
+            r"a \\| b |",
+            r"|\|",
+        ] {
+            assert_eq!(super::columns(row), super::cells(row).len(), "{row:?}");
+        }
         assert_eq!(
             streaming.markdown("\\|\n| --"),
             complete.markdown("\\|\n| --- |")
@@ -1353,7 +2051,7 @@ mod tests {
             for tex in [false, true] {
                 let (spans, open) = super::spans(&text, tex);
                 for stride in 1..=3 {
-                    let mut code = super::Code::of(&text, tex);
+                    let mut code = super::Code::new(super::spans(&text, tex));
                     for i in (0..text.len()).step_by(stride) {
                         let holding = spans.iter().copied().find(|&(s, e)| (s..e).contains(&i));
                         let outside = holding.is_none() && open.is_none_or(|(s, _)| i < s);

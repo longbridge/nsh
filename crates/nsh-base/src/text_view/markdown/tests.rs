@@ -1762,6 +1762,25 @@ fn streamed_stars_inside_words_stay_text() {
 }
 
 #[test]
+fn streamed_items_and_cells_keep_to_their_own_marks() {
+    // A mark a finished item, cell or heading leaves open is text: no prefix
+    // shows its closer at the end of what is written after it.
+    for source in [
+        "- _id: the document id\n- name: a string",
+        "1. Use *args here\n2. Then **kwargs\n3. Last item",
+        "## Notes on *args\nThe text goes on",
+        "| Key | Type |\n|---|---|\n| _id | ObjectId |\n| name | String |",
+    ] {
+        for (prefix, doc) in streamed_prefixes(source) {
+            let text = doc.plain_text();
+            assert!(!text.ends_with(['_', '*']), "{prefix:?}: {text:?}");
+        }
+        let (_, streamed) = streamed_prefixes(source).last().expect("a prefix");
+        assert_eq!(streamed.blocks, blocks(source), "{source:?}");
+    }
+}
+
+#[test]
 fn empty_paragraphs_are_dropped() {
     assert_eq!(
         blocks("<!-- comment -->\n\na <!-- c --> b"),

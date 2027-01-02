@@ -279,8 +279,9 @@ build without syntect. Without the feature, code blocks the app does not highlig
 
 ## Streaming
 
-With `options.streaming`, `markdown/streaming.rs` repairs the last block of the text before parsing (the blocks before
-it are complete; a text ending inside a fenced code or `$$` block needs nothing): emphasis, strong, strikethrough (`**`,
+With `options.streaming`, `markdown/streaming.rs` repairs the last block of the text before parsing, and of a tight list
+its last item, of a table its last cell, of a heading and its text the text (`last_run`; what is before it is complete;
+a text ending inside a fenced code or `$$` block needs nothing): emphasis, strong, strikethrough (`**`,
 `*`, `__`, `_`, `~~`), inline code and formulas left open are closed in the reverse order they opened, a marker with
 nothing after it yet is removed (so is half a formula closer, `\[1\` reads as `\[1\]`, which escaped brackets around a
 reference number keep as text), and a closer typed in part (`**bold*`, `~~del~`, `` ``a`b` ``) is completed rather than
