@@ -116,7 +116,81 @@ async function loadSettings(): Promise<string> {
 
 失败时的错误带有 Node 的错误属性：`code`（`ENOENT`、`EEXIST`、`ENOTDIR`、`EISDIR`、`ENOTEMPTY`、`ELOOP`、`EACCES`、`EPERM` 等；文本不是 UTF-8 时为 `EILSEQ`，超出读取上限时为 `ERR_FS_FILE_TOO_LARGE`）、`syscall` 和 `path`，因此可以用 `error.code === "ENOENT"` 判断文件不存在。授权范围之外的路径以 `ERR_ACCESS_DENIED` 拒绝，在不提供 OPFS 的浏览器中，调用以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝，参数错误（未知的编码或选项）以 `TypeError` 拒绝。
 
-`readFile` 返回 `Uint8Array`，指定 `"utf8"` 时返回字符串，可读取最大 64 MiB 的文件。`writeFile` 写入最多 64 MiB 的字符串或 `Uint8Array`（文本按 UTF-8 字节数计算），创建或替换一个普通文件。`readdir` 最多列出 10 000 个按名称排序的条目名（名称合计最多 1 MiB；更大的目录以 `code` 为 `ERR_OUT_OF_RANGE` 的 `RangeError` 拒绝），传入 `{ withFileTypes: true }` 时返回 `Dirent`（`name`、`isDirectory()`）。`stat` 和 `lstat` 返回 `Stats`，包含 `size`、`mode`、`mtimeMs` / `atimeMs` / `birthtimeMs`、`Date` 类型的 `mtime` / `atime` / `birthtime`，以及 `isFile()`、`isDirectory()` 和 `isSymbolicLink()`。`rmdir` 删除一个空目录。每个 VM 同时最多进行 1024 个操作，进行中的文件数据最多 64 MiB（交给 `writeFile` 直到写完的数据，以及读取后直到 Promise 完成的数据）；超出这些限制的调用以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝，超过 64 MiB 的 `writeFile` 以 `RangeError`（`code` 为 `ERR_OUT_OF_RANGE`）拒绝。读和写共用这 64 MiB，因此请先等待大的 `writeFile` 完成，再开始其他读写。
+`readFile` 返回 `Uint8Array`，指定 `"utf8"` 时返回字符串，文本最大可读 64 MiB，字节最大可读 2 GiB 减 1 字节（见[大文件](#大文件)）。`writeFile` 写入最多 64 MiB 的字符串或 `Uint8Array`（文本按 UTF-8 字节数计算），创建或替换一个普通文件。与 Node 相同，它也接受由字符串或 `Uint8Array` 组成的异步可迭代对象，例如 `fetch` 响应的 `body`，每到一块就写入一块，因此任意大小的下载都可以直接写入磁盘，不必放进内存（[见下文](#large-downloads)）。`readdir` 最多列出 10 000 个按名称排序的条目名（名称合计最多 1 MiB；更大的目录以 `code` 为 `ERR_OUT_OF_RANGE` 的 `RangeError` 拒绝），传入 `{ withFileTypes: true }` 时返回 `Dirent`（`name`、`isDirectory()`）。`stat` 和 `lstat` 返回 `Stats`，包含 `size`、`mode`、`mtimeMs` / `atimeMs` / `birthtimeMs`、`Date` 类型的 `mtime` / `atime` / `birthtime`，以及 `isFile()`、`isDirectory()` 和 `isSymbolicLink()`。`rmdir` 删除一个空目录。每个 VM 同时最多进行 1024 个操作，进行中的文件数据最多 64 MiB（交给 `writeFile` 直到写完的数据，以及读取后直到 Promise 完成的数据）；超出这些限制的调用以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝，超过 64 MiB 的 `writeFile` 以 `RangeError`（`code` 为 `ERR_OUT_OF_RANGE`）拒绝。读和写共用这 64 MiB，因此请先等待大的 `writeFile` 完成，再开始其他读写。可迭代对象的各块另行计算，上限也是 64 MiB。
+
+### 下载大文件 {#large-downloads}
+
+```tsx
+import { rename, writeFile } from "fs/promises";
+
+async function download(url: string, path: string) {
+  const response = await fetch(url);
+  if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+  await writeFile(`${path}.part`, response.body);
+  await rename(`${path}.part`, path);
+}
+```
+
+上一块写完之后才会读取下一块。任何异步可迭代对象都可以使用，因此可以用 `async function*` 报告进度，或在连接中断后用 `Range` 请求继续下载。下面的写法适用于服务器原样发送的文件（没有 `Content-Encoding`）；文件中途有更新时，`If-Range` 会让它报错，而不会把两个版本拼在一起：
+
+```tsx
+async function* resumable(url: string, onProgress: (bytes: number) => void) {
+  let at = 0;
+  let etag = "";
+  for (let tries = 0; ; tries++) {
+    try {
+      const response = await fetch(url, { headers: at > 0 ? { Range: `bytes=${at}-`, "If-Range": etag } : {} });
+      if (response.status !== (at > 0 ? 206 : 200) || !response.body) {
+        await response.body?.cancel();
+        tries = 5; // 服务器已经答复，重试没有意义。
+        throw new Error(`HTTP ${response.status}`);
+      }
+      etag = response.headers.get("etag") ?? "";
+      for await (const chunk of response.body) {
+        yield chunk;
+        onProgress((at += chunk.length));
+      }
+      return;
+    } catch (error) {
+      if (tries === 5 || (at > 0 && !etag)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** tries));
+    }
+  }
+}
+
+await writeFile(path, resumable(url, setProgress));
+```
+
+可迭代对象出错时，`writeFile` 以它的错误（消息、`name` 和 `code`）拒绝，文件中保留已经写入的部分。写入出错时，会结束该可迭代对象，下载随之停止。文件打不开时，不会使用该可迭代对象：可以把它交给另一次调用，或对响应的 `body` 调用 `cancel()`。每一块最多 64 MiB，[大文件](#大文件)的一段除外，它没有大小限制。读取第一块之前文件就会被清空，因此要用文件自身的内容改写它时，请写入另一个文件，再用 `rename` 替换。在浏览器中，各块先汇集，最后一次存储，所有这类写入合计最多 64 MiB，因此出错时文件为空。
+
+### 大文件
+
+超过 64 MiB 的文件不会读进内存。`readFile` 让文件保持打开，用到哪些字节才读哪些，因此上传时可以用 `subarray` 切分：
+
+```tsx
+import { readFile } from "fs/promises";
+
+const PART = 64 * 1024 * 1024;
+
+async function upload(path: string, put: (part: Uint8Array, index: number) => Promise<void>) {
+  const bytes = await readFile(path);
+  for (let at = 0; at < bytes.length; at += PART) await put(bytes.subarray(at, at + PART), at / PART);
+}
+```
+
+把一段交给 `fetch`、`Request`、`Response`、`Blob`、`FormData` 或 `writeFile` 时，无论多长，都会从文件一点一点送到目的地：不占用应用线程，请求带有 `Content-Length`。`writeFile` 写入这样的一段没有大小限制。如果把一段作为自己的 `ReadableStream` 的分块，并把这个流用作请求或响应的正文，它会在应用线程上整段读入（`type: "bytes"` 的流不接受），因此请直接交给 `fetch`。
+
+这些字节的用法与普通 `Uint8Array` 相同，区别如下：
+
+- `bytes[i]`、循环、`indexOf`、`TextDecoder` 和 `slice` 会在应用线程上读文件，每次读 256 KiB。适合读文件头或索引，不要用来处理整个文件。
+- **复制一段要用 `slice()`，不要用 `new Uint8Array(part)`**，后者会逐个字节处理。`for of`、`[...part]`、`Uint8Array.from(part)` 和 `new Uint8Array(part)` 最多接受 4 MiB 的一段，更长时抛出 `TypeError`；按下标循环没有这个限制。
+- `Buffer`、`crypto` 和 `zlib` 只接受 `slice()` 的结果：`createHash("sha256").update(part.slice())`。
+- `slice(start, end)` 返回内存中的 `Uint8Array`。只有它才有 `buffer`，`ArrayBuffer.isView` 才为真，也才有需要全部字节的方法（`sort`、`reverse`、`map`、`filter` 等）；直接在文件的字节上使用这些会抛出 `TypeError`。需要 `DataView` 时：`new DataView(bytes.slice(0, 64).buffer)`。
+- 改写这些字节不会改动文件。改写的内容保存在内存中，一个 VM 的所有文件合计最多 64 MiB。
+- **使用期间文件不能改动。** 文件改动之后，读取这些字节会抛出错误，使用其中一段的请求、`Blob` 或 `writeFile` 会失败，`code` 为 `ERR_NSH_FILE_CHANGED`（`fetch` 与其他失败的请求一样，以 `TypeError` 拒绝）。请重新读取文件。重命名或删除文件没有影响。
+- **Windows 上，文件不在本地 NTFS 驱动器时**（FAT32、exFAT、ReFS 或网络驱动器），在这些字节使用期间，其他程序和应用自身都不能以写入方式打开它：打开会因共享冲突而失败，`writeFile` 的 `code` 为 `EBUSY`。这些字节及其所有部分被垃圾回收后，文件才会释放。如果已有程序打开它准备写入，`readFile` 会以 `EBUSY` 拒绝。
+
+一个 VM 最多同时使用 64 个这样的文件，超出的读取以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝。更大的文件，以及超过 64 MiB 而按文本读取、在浏览器中读取或由以 [`--nshs`](../docs/nshs.md) 运行的应用读取的文件，以 `ERR_FS_FILE_TOO_LARGE` 拒绝。在文件时间只精确到整秒的驱动器上（FAT32、HFS+），读取刚刚写入的文件最多会多等 2 秒，这样之后的改动才能被发现。
 
 浏览器存储按页面来源和应用命名空间隔离，文件授权与大小限制同样由 Rust 检查。OPFS 需要 HTTPS 或 localhost 等安全上下文。文件修改时间来自浏览器元数据；未知的访问时间、创建时间和权限模式为零。`rename` 使用浏览器句柄的原子移动操作，浏览器未提供该操作时返回 `ENOTSUP`。浏览器条目为普通文件或目录，`readlink` 返回 `EINVAL`。
 
@@ -135,7 +209,7 @@ async function loadSettings(): Promise<string> {
 
 应用运行自己发布的程序（[附带程序和其他文件](../docs/packaging.md#附带程序和其他文件)）不需要授权：`process.run("asset:/worker/worker")`。其他命令须与 `process.execute` 完全一致：`git` 和 `/usr/bin/git` 是两项不同的授权。裸命令通过宿主 `PATH` 中的绝对目录解析；在 Windows 上，裸命令还会在其中匹配 `<name>.com` 和 `<name>.exe`。批处理文件（`.cmd`、`.bat`）通过 `cmd.exe` 运行：授权它的绝对路径（`C:\Windows\System32\cmd.exe`），并把 `/d`、`/c` 和脚本作为参数传入。子进程的环境是宿主的 `PATH`、`HOME`、`USERPROFILE`、`SystemRoot`、`TEMP`、`TMP`、`TMPDIR`、`LANG`、`LC_*`、`APPDATA`、`LOCALAPPDATA`、`PATHEXT`、`ComSpec` 和 `ProgramFiles`（后五项仅 Windows 上存在），加上 `process.env` 授权的变量名（按名称精确匹配，仅在环境变量不区分大小写的 Windows 上忽略大小写）。子进程在应用的数据目录（不存在时创建）中运行，或在 `cwd` 中运行；`cwd` 须是 `fs.write` 根目录内已存在的目录，因为子进程可以在其运行目录中写入。嵌入应用可以进一步缩小授权。
 
-写成 `asset:/<path>` 的命令或参数是应用发布的文件，程序得到的是它的实际路径：`process.run("node", ["asset:/daemon/main.mjs"])` 运行应用自带的脚本。随 [OTA 更新](../docs/ota-updates.md)或扩展下载的程序，以及嵌入的应用要运行的程序，需要授权对应的 URL。应用没有发布的文件以 `ENOENT` 失败；`nsh run` 通过 HTTP 提供应用的文件，也以 `ENOENT` 失败，请运行打包后的应用。
+写成 `asset:/<path>` 的命令或参数是应用发布的文件，程序得到的是它的实际路径：`process.run("node", ["asset:/daemon/main.mjs"])` 运行应用自带的脚本。随 [OTA 更新](../docs/ota-updates.md)或扩展下载的程序，以及嵌入的应用要运行的程序，需要授权对应的 URL。更新或扩展的文件在磁盘上被改动后，其中的文件都不能运行，以 `EACCES` 失败，应用下次启动时会恢复它们。应用没有发布的文件以 `ENOENT` 失败；`nsh run` 通过 HTTP 提供应用的文件，也以 `ENOENT` 失败，请运行打包后的应用。
 
 ```tsx tabs
 import process from "process";
@@ -183,6 +257,31 @@ spawn(async move {
 | 每个 VM 进行中的输出 | 8 MiB；读取端等待 JS 取走 |
 | 每个子进程待写入的 stdin | 1 MiB；超出时 `write` 抛出 `ERR_NSH_QUOTA_EXCEEDED` |
 | 监听器 | 每个子进程每个事件 64 个 |
+
+要向子进程发送超过 1 MiB 的数据，请分段写入，放不下的那一段稍后重试。`write` 抛出 `ERR_NSH_QUOTA_EXCEEDED` 时，这一段完全没有进入队列，所以重新写入同一段既不会丢数据，也不会重复：
+
+```tsx
+import process from "process";
+
+const rows = Array.from({ length: 20_000 }, (_, i) => `${i} ${"x".repeat(1000)}`);
+const child = process.spawn("wc", ["-l"], { stdin: "pipe" });
+child.on("stdout", (text) => console.log(text));
+
+for (const row of rows) {
+  for (;;) {
+    try {
+      child.write(`${row}\n`);
+      break;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ERR_NSH_QUOTA_EXCEEDED") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 4));
+    }
+  }
+}
+child.end();
+```
+
+每段的 UTF-8 大小不要超过 1 MiB，否则永远放不下。其他错误表示子进程不再接收输入，例如它已经退出，请像示例那样继续抛出。
 
 `process.exit(code?)` 请求宿主关闭当前应用界面。在 `capabilities.process` 中设置 `"exit": true` 后，引擎通过平台的应用退出命令转发请求。授权未覆盖的调用抛出 `ERR_ACCESS_DENIED`（`permission` 为 `"process"`，`resource` 为 `"exit"`）。宿主通过其安装的退出处理函数接收退出请求；在其他宿主上，该调用抛出 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`。在 macOS 上，该请求关闭当前界面所在的窗口。在浏览器中，它停止应用并清空其界面，宿主页面保持打开。嵌入宿主决定如何处理其界面的退出请求。Gallery 禁用此权限，让 **Request host exit** 操作展示权限拦截结果，并保持演示界面打开。
 

@@ -113,17 +113,22 @@ impl AssetBase {
         }
     }
 
+    /// The directories a file is looked for in, in order. None over HTTP.
+    pub(crate) fn directories(&self) -> &[PathBuf] {
+        match self {
+            AssetBase::Http(_) => &[],
+            AssetBase::Directory(dir) => std::slice::from_ref(dir),
+            AssetBase::Directories(dirs) => dirs,
+        }
+    }
+
     /// Whether `path` is one of its bundled files (by its text, `..`
     /// resolved): those are the app's own, read whatever `fs.read` roots
     /// it declares.
     fn holds(&self, path: &std::path::Path) -> bool {
         let path = crate::access::lexical(path);
-        let dirs = match self {
-            AssetBase::Http(_) => return false,
-            AssetBase::Directory(dir) => std::slice::from_ref(dir),
-            AssetBase::Directories(dirs) => dirs.as_slice(),
-        };
-        dirs.iter()
+        self.directories()
+            .iter()
             .any(|dir| path.starts_with(crate::access::lexical(dir)))
     }
 
@@ -133,15 +138,11 @@ impl AssetBase {
     /// reached through a link still holds its own). `false` over HTTP, and
     /// for what cannot be resolved.
     pub(crate) fn confines(&self, file: &std::path::Path) -> bool {
-        let dirs = match self {
-            AssetBase::Http(_) => return false,
-            AssetBase::Directory(dir) => std::slice::from_ref(dir),
-            AssetBase::Directories(dirs) => dirs.as_slice(),
-        };
         let Ok(file) = crate::access::canonicalize(file) else {
             return false;
         };
-        dirs.iter()
+        self.directories()
+            .iter()
             .any(|dir| crate::access::canonicalize(dir).is_ok_and(|dir| file.starts_with(dir)))
     }
 
@@ -644,13 +645,14 @@ impl ReadJob {
 }
 
 /// A decode waiting for a thread.
-type Decode = Box<dyn FnOnce() + Send>;
+pub(super) type Decode = Box<dyn FnOnce() + Send>;
+pub(super) type DecodeKey = (Priority, Reverse<u64>);
 
 /// The decodes waiting and the threads that run them: a thread starts only
 /// when the waiting outnumber the idle threads, up to [`decoders`].
 #[derive(Default)]
 struct Decodes {
-    queue: BTreeMap<(Priority, Reverse<u64>), Decode>,
+    queue: BTreeMap<DecodeKey, Decode>,
     /// Decode threads started (they stay).
     threads: usize,
     /// Of them, those not running a decode.
@@ -1109,17 +1111,13 @@ impl Loader {
         }
     }
 
-    /// Runs `job` on a decode thread, highest priority first, unless the
-    /// ticket is dropped before it starts.
-    pub fn decode(
-        &'static self,
-        priority: Priority,
-        job: impl FnOnce() + Send + 'static,
-    ) -> Ticket {
+    /// Queues `job` on a decode thread, highest priority first, returning its
+    /// queue key until a worker takes it ([`Self::take_queued_decode`]).
+    pub(super) fn enqueue_decode(&'static self, priority: Priority, job: Decode) -> DecodeKey {
         let key = (priority, Reverse(self.seq.fetch_add(1, Ordering::Relaxed)));
         let spawn = {
             let mut decodes = lock(&self.decodes);
-            decodes.queue.insert(key, Box::new(job));
+            decodes.queue.insert(key, job);
             let spawn = decodes.queue.len() > decodes.idle && decodes.threads < decoders();
             if spawn {
                 decodes.threads += 1;
@@ -1140,9 +1138,26 @@ impl Loader {
             }
             None => self.decode_ready.notify_one(),
         }
+        key
+    }
+
+    /// Removes a queued decode that no worker has taken yet. `None` once a
+    /// worker popped it and is running it to its end.
+    pub(super) fn take_queued_decode(&self, key: DecodeKey) -> Option<Decode> {
+        lock(&self.decodes).queue.remove(&key)
+    }
+
+    /// Runs `job` on a decode thread, highest priority first, unless the
+    /// ticket is dropped before it starts.
+    pub fn decode(
+        &'static self,
+        priority: Priority,
+        job: impl FnOnce() + Send + 'static,
+    ) -> Ticket {
+        let key = self.enqueue_decode(priority, Box::new(job));
         Ticket::new(
             move || {
-                let job = lock(&self.decodes).queue.remove(&key);
+                let job = self.take_queued_decode(key);
                 // Captured values may drop other tickets; never drop them under
                 // the queue lock. A job already taken by a worker runs to its end.
                 drop(job);

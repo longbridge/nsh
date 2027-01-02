@@ -15,13 +15,17 @@ pub(crate) fn read(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// Writes `text` to `path` in `dir` whole: a reader sees the old entry or
+/// Writes `contents` to `path` in `dir` whole: a reader sees the old file or
 /// the new one, never a part.
-pub(crate) fn write_atomically(dir: &Path, path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_atomically(
+    dir: &Path,
+    path: &Path,
+    contents: impl AsRef<[u8]>,
+) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let temporary = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&temporary, text)
+    std::fs::write(&temporary, contents)
         .and_then(|()| std::fs::rename(&temporary, path))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&temporary);

@@ -50,6 +50,10 @@ pub(crate) struct Shared {
     /// Whether the app may answer an input's edit by writing the text the
     /// input had, which queues no op ([`Host::take_ops`] looks for it).
     pub(crate) watches_texts: Cell<bool>,
+    /// Whether a `Command::LayoutAnimation` was queued since the last
+    /// [`Host::take_ops`]; render-slot recycling falls back to fresh nodes
+    /// for that turn so frame animations never run across different items.
+    pub(crate) has_layout_animation: Cell<bool>,
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
@@ -1082,6 +1086,7 @@ impl Host {
             out.append(&mut ops);
         }
         drop(ops);
+        self.shared.has_layout_animation.set(false);
         let mut releases = self.shared.releases.borrow_mut();
         out.extend(releases.drain(..).map(|id| Op::Release { id }));
         drop(releases);
@@ -1951,8 +1956,8 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                 Some(button) => obj.set("pressedButton", button.name())?,
                 None => obj.set("pressedButton", Value::new_null(cx.clone()))?,
             }
-            // The button that changed here (`onMouseUp`'s), or `null` on a
-            // move.
+            // The button that changed here (`onMouseDown`'s, `onMouseUp`'s), or
+            // `null` on a move.
             match e.button {
                 Some(button) => obj.set("button", button.name())?,
                 None => obj.set("button", Value::new_null(cx.clone()))?,
@@ -4103,7 +4108,7 @@ const report = (v) => text(String(v));
     fn formats_lists() {
         let host = Host::new().unwrap();
         let mut languages = serde_json::Map::new();
-        for lang in ["de", "ja", "tr"] {
+        for lang in ["de", "es", "ja", "tr"] {
             let data = nsh_i18n::language_data(lang).unwrap();
             languages.insert(lang.into(), serde_json::from_str(data).unwrap());
         }
@@ -4130,6 +4135,8 @@ const report = (v) => text(String(v));
             report(new Intl.ListFormat("tr").format(["Ali", "Ayşe", "Mehmet"]));
             report(new Intl.ListFormat("de").format(["Ali", "Ayşe", "Mehmet"]));
             report(new Intl.ListFormat("ja").format(["Ali", "Ayşe", "Mehmet"]));
+            report(new Intl.ListFormat("es").format(["Ana", "Iñaki"]));
+            report(new Intl.ListFormat("es", {{ type: "disjunction" }}).format(["6", "7", "8"]));
             report(JSON.stringify(new Intl.ListFormat("en", {{ type: "disjunction" }}).formatToParts(["tea", "coffee"])));
             report(JSON.stringify(new Intl.ListFormat("en", {{ type: "unit", style: "narrow" }}).formatToParts(["10", "m", "s"])));
             try {{ en().format(["a", 1]); }} catch (e) {{ report(e.name); }}
@@ -4151,6 +4158,8 @@ const report = (v) => text(String(v));
                 "Ali, Ayşe ve Mehmet",
                 "Ali, Ayşe und Mehmet",
                 "Ali、Ayşe、Mehmet",
+                "Ana e Iñaki",
+                "6, 7 u 8",
                 r#"[{"type":"element","value":"tea"},{"type":"literal","value":" or "},{"type":"element","value":"coffee"}]"#,
                 r#"[{"type":"element","value":"10"},{"type":"literal","value":" "},{"type":"element","value":"m"},{"type":"literal","value":" "},{"type":"element","value":"s"}]"#,
                 "TypeError",

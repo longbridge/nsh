@@ -16,8 +16,9 @@
   `token()`; a theme that does not parse gives the default's names, and the build reports it). Each file declares its own names; the `import type` lines between them are worked out
   from the names each uses. Next to them nsh writes `.nsh/tsconfig.json` (`nsh_bundler::TSCONFIG_BASE`): the
   compiler options mapping `nsh` and `nsh/*` there (`jsxImportSource: "nsh"`, `allowImportingTsExtensions`, no DOM library, `ESNext.Disposable`)
-  and the globals, assets and tokens files; the `tsconfig.json` `nsh init` writes (`nsh_bundler::TSCONFIG`) only extends it
-  and includes the app's sources, so editors type-check apps without `node_modules` and a change of nsh's settings
+  and the globals, assets and tokens files. It includes the app's sources too: TypeScript includes every file by default
+  only when there are no `files`, and a `tsconfig.json` that only extends this one inherits them. The `tsconfig.json`
+  `nsh init` writes (`nsh_bundler::TSCONFIG`) extends it and includes the app's sources, so editors type-check apps without `node_modules` and a change of nsh's settings
   (a new `lib`, a path) reaches existing apps with the next build, without an edit of theirs. An app's
   `tsconfig.json` that an earlier `nsh init` wrote and the app never changed (`templates/tsconfig/*.json`, compared
   byte for byte) is replaced by the new one, with a note saying so; one the app changed is never rewritten, and
@@ -240,13 +241,17 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   else the entry's when it holds an `App.tsx`, else the nearest one up with an `nsh.json`, else the nearest one up with
   an `App.tsx`, else the entry's; the CLI derives `.nsh/`, `read_config` and the Rust crates from it too), for every
   entry of the app: `tests/SubApp.tsx` and `.nsh/test/<path>.run.js` name
-  `assets/dot.png` as `App.tsx` does. An import from outside it fails the build (`NshPlugin::ship`), as a package holds
-  only the app's directory; so does a file that is inside by name but links out (checked on its real path), a
+  `assets/dot.png` as `App.tsx` does. A file the TSX of an nshm outside the app's directory imports (installed, or a
+  `"path"` beside the app) is `asset:/@<package>/<path in the nshm>`, as a Rust nshm's `assets!()` are; it must be in
+  that nshm once real, and a name the app or the nshm's crate has a file of its own at fails the build. An import from
+  anywhere else fails the build (`NshPlugin::ship`), as a package holds
+  only those directories; so does a file that is inside by name but links out (checked on its real path), a
   pixel-density variant found beside an image too, while a link to elsewhere in the app keeps the name it has
   (`logo@2x.png`). The entry made for a test file may be written outside the app (`TestRun::work_dir` is any
   directory): `nsh_testing::compiler` builds it with `BundleOptions::asset_root_from`, the test file, so what the
   test file imports is named from the test file's app (`nsh test` writes it in the app's `.nsh/test`, which roots it
-  alike). What reads assets joins their names to that root: the CLI's `build::Built::asset_root`
+  alike). What reads assets joins their names to that root, an nshm's to its directory in `nsh.lock`
+  (`nsh_bundler::internal::asset_sources`, `DirectoryAssets`; `nsh-nshs` makes the same names in `assets.rs`): the CLI's `build::Built::asset_root`
   (its `assets`' sources), the dev server's media files (`DevServer::set_assets_root`, set by every build of `nsh run`;
   `test_host::serve` starts there), headless runs' `DirectoryAssets` (`nsh_testing::Built::Js`'s `asset_root`, the
   runner protocol's `Reply::Js` `asset_root`), and `examples/embed-gpui`'s build script.
@@ -574,7 +579,8 @@ views that report it:
   every key. Any other key goes on: on a desktop, the application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`)
   chooses its item with that shortcut
   (`MenuItem::find_shortcut`, keeping `MenuAction::fires_while_editing` while an input has the focus) and the root
-  hears `Menu`, as the platforms' menus do after the keymap; else, on the desktops (macOS, Windows, Linux), the web and in a
+  hears `Menu`, as the platforms' menus do after the keymap; else, on Windows and Linux, Alt+F4 closes the focused
+  window (`Windows::press_close`); else, on the desktops (macOS, Windows, Linux), the web and in a
   terminal, Tab / Shift+Tab move the keyboard focus between the stops
   (`Screen::tab_stops`: editable inputs and the views `ViewProps::focus_stop` takes, pressables not
   `focusable={false}` and `focusable={true}` views that take no presses, in tree order, around; only the newest
@@ -803,7 +809,7 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   `waitUntil` waits for), so a request made in a
   step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The
   step itself runs on meanwhile, and an answer held longer is owed (`RouteServer::owed`) and passed on in a later step;
-  `nsh/host` and module fakes are answered the same way. A function that throws fails the request and the step it throws
+  `host` and module fakes are answered the same way. A function that throws fails the request and the step it throws
   in. With
   `TestRun::trace` every app observes its batches and prints them under their step (`print_batch`).
 - `expect` checks values as Jest does, in Rust over the VM's values (`values.rs`), never through JSON: the value it was

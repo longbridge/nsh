@@ -9,6 +9,7 @@ function App() {
   const aux = signal("none");
   const outerAux = signal("none");
   const order = signal("");
+  const buttons = signal("");
   const rightAux = signal("none");
   const rightMenu = signal(0);
   const showRemovable = signal(true);
@@ -45,6 +46,13 @@ function App() {
       >
         <Text>Tab</Text>
       </View>
+      <View
+        testID="buttons"
+        onMouseDown={(e) => buttons.set(`down:${e.button}:${e.pressedButton}:${e.position.x}`)}
+        onContextMenu={() => buttons.update((s) => `${s} menu`)}
+        onMouseUp={(e) => buttons.update((s) => `${s} up:${e.button}:${e.pressedButton}`)}
+        style={{ width: 60, height: 20 }}
+      />
       <View
         testID="toggle-back"
         onPress={() => {
@@ -83,6 +91,7 @@ function App() {
       <Text>{`RightAux: ${rightAux()}`}</Text>
       <Text>{`RightMenu: ${rightMenu()}`}</Text>
       <Text>{`Pressed: ${pressed()}`}</Text>
+      <Text>{`Buttons: ${buttons()}`}</Text>
       <Text>{`Backs: ${backs()}`}</Text>
     </View>
   );

@@ -4,6 +4,64 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+In-place `each` placeholder replacement (`nsh-core` `core/{classes,style,tree}.rs`, 2027-01-01, Linux x86-64,
+release without LTO, 16 codegen units, one pinned CPU). Medians of 12 runs per build, rotating the order
+of `799e35712`, `7d57ad1ee` and the revision sharing the row's restyle. Replacing 40 of 200 settled rows
+with `odd:` and `space-y-2` takes `position_work` from 8,000 to 0. In `bench_each_placeholder_replace`,
+replacing ten of 50 rows with `odd:`, `rtl:`, `group-data-open:` and `@xs:` takes 59.96 → 62.99 → 43.61 µs
+per commit (842,335 → 816,682 → 638,230 user-space instructions). The last two builds resolve the row's
+classes four times and once respectively after creation. For ten of 2,000 rows with `odd:` and spacing,
+the times are 430 → 387 → 389 µs, or 481 → 398 → 393 µs with a container query. One plain row among
+2,000 takes 300 → 301 → 302 µs. One `odd:` row on an even place needs the restyle the baseline skipped,
+about 4,900 additional instructions (2.03% at 50 rows, 0.06% at 2,000). A row whose place changes nothing
+its classes read (`odd:` on an odd place, `last:` at the end) is not restyled and costs no more than the
+baseline. Debug counter trace, one run each on `7d57ad1ee` and this revision, 872 → 701 µs per commit,
+both 50 ops, 50 mount items and 15 nodes.
+
+Terminal layout (`nsh-core` `terminal_layout.rs`, Linux x86-64, release without LTO, 16 codegen units,
+against `433395111`). Nine alternating pairs on one CPU. The terminal now walks icon layers and label groups
+once per query and asks each parent once for both edges (since #9406 a parent hands them down). Grid placement
+reuses the track sizes for cumulative ends. With 2,000 items, `compute` took 492.6 → 446.8 µs for 20 columns and
+560.7 → 440.9 µs for 200 columns.
+At depth 16 the icon case took 1,971 → 1.87 µs and the band reach case took 39,176 → 7.20 µs.
+
+Median `Core::commit` times on an 8×16 pt cell grid, resizing between 320 and 640 pt. Allocation counts
+(including reallocations) stayed the same on both builds.
+
+| Terminal screen | Mount, µs | Resize, µs | Allocations, mount / resize |
+| --- | ---: | ---: | ---: |
+| Four icon buttons and a text button | 37.79 → 34.27 | 8.66 → 6.93 | 101 / 16 |
+| Five fields and a submit button | 72.46 → 66.88 | 17.70 → 15.25 | 297 / 38 |
+| 3×2 cards | 63.27 → 60.28 | 18.81 → 17.05 | 294 / 54 |
+| Eight menu items | 99.08 → 83.89 | 32.17 → 25.69 | 451 / 92 |
+| Eight nested boxes | 89.75 → 61.21 | 29.65 → 19.33 | 188 / 46 |
+
+The debug counter trace (`nsh test examples/counter/App.tsx --trace`) took 622 → 605 µs per commit
+in one run per build, both with 50 ops, 50 mount items and 15 nodes. It uses the regular layout path.
+
+Reuse plain views in render props and `DataTable` custom cells (`nsh-js` `{animated,components,dom,host,reactive,touch}.rs`,
+2026-12-31, Mac mini arm64, a real window, release build, against `1800740c2`). A cell that returns a string writes into the
+text node it has (`dom::update_lone_text`). Slots of up to 64 plain views (`MAX_SLOT_NODES`) are tracked from their second
+render and reused from the third (`dom::RecyclePool`); all others stay on the untracked path. A table of 400 rows and 8
+columns, millions of instructions, main thread + engine thread, 5 processes of each build (`main` against itself differs by
+0.7% at most in these steps, 1.4% for the main thread of the slow scrolls):
+
+| Cell | Step | Before | After |
+|---|---|---:|---:|
+| a string | update | 0.0 + 13.3 | 0.0 + 11.6 |
+| a string | scroll | 25.1 + 78.5 | 25.0 + 73.6 |
+| `<Text>` | update | 52.3 + 30.7 | 52.1 + 29.1 |
+| `<Text>` | scroll | 234.0 + 125.9 | 134.6 + 100.0 |
+| `<Text>` | slow scroll, 10 points a step | 167.9 + 242.6 | 120.8 + 226.1 |
+| a view, a dot and a text | scroll | 411.0 + 173.8 | 170.9 + 135.3 |
+| a view, a dot and a text | slow scroll, 10 points a step | 249.8 + 266.6 | 136.6 + 243.2 |
+| a view, a dot and a text | close after the scrolls | 65.1 + 17.2 | 66.5 + 16.9 |
+| `onPress` (not reused) | scroll | 633.8 + 146.7 | 634.1 + 141.8 |
+| about 1,000 views (not reused) | open | 583.0 + 290.2 | 581.6 + 290.1 |
+
+Closing such a table takes about 1.4 M more on the main thread, once, if it was scrolled away and back (0.5% or less after
+the data changed).
+
 DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
 table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.

@@ -124,6 +124,34 @@ impl Format {
     pub(crate) fn pads_minute(&self, dates: &Dates) -> bool {
         self.hour.is_some() || (self.second.is_some() && !dates.short_minute)
     }
+
+    /// Whether a date of a day and a month has the language's zeros, with
+    /// the year asked for or without one.
+    fn pads_date(&self, dates: &Dates) -> bool {
+        match self.year {
+            None => !dates.short_day_month,
+            Some(Num::TwoDigit) => !dates.no_pad_year_2digit || self.weekday.is_some(),
+            Some(Num::Numeric) => true,
+        }
+    }
+
+    /// Whether a day asked for as `"numeric"` has two digits: in a numeric
+    /// date, where the language pads it there (`05/03/2026`). Beside a
+    /// `"2-digit"` month it is written as asked for.
+    pub(crate) fn pads_day(&self, dates: &Dates) -> bool {
+        dates.pad_day && self.month == Some(Month::Num(Num::Numeric)) && self.pads_date(dates)
+    }
+
+    /// Whether a month asked for as `"numeric"` has two digits: as
+    /// [`Self::pads_day`], and beside a year alone (`03/2026`).
+    pub(crate) fn pads_month(&self, dates: &Dates) -> bool {
+        dates.pad_month
+            && match self.day {
+                None => self.year.is_some(),
+                Some(Num::Numeric) => self.pads_date(dates),
+                Some(Num::TwoDigit) => false,
+            }
+    }
 }
 
 /// A day of the proleptic Gregorian calendar and a time of day.
@@ -166,15 +194,25 @@ fn civil(ms: f64) -> Civil {
     }
 }
 
-fn pad2(n: impl Into<i64>) -> String {
-    format!("{:02}", n.into())
+fn pad2(n: u32) -> String {
+    num(n, Num::TwoDigit)
 }
 
+#[inline(never)]
 fn num(n: impl Into<i64>, style: Num) -> String {
-    match style {
-        Num::Numeric => n.into().to_string(),
-        Num::TwoDigit => pad2(n.into().rem_euclid(100)),
+    let n = n.into();
+    let n = match style {
+        Num::Numeric if !(0..100).contains(&n) => return n.to_string(),
+        Num::Numeric => n,
+        Num::TwoDigit => n.rem_euclid(100),
+    } as u8;
+    // A date is up to six of these: without the formatter.
+    let mut text = String::with_capacity(2);
+    if n >= 10 || style == Num::TwoDigit {
+        text.push(char::from(b'0' + n / 10));
     }
+    text.push(char::from(b'0' + n % 10));
+    text
 }
 
 /// A zone's offset as browsers write it: `GMT+8` / `GMT-5:30`, and with
@@ -240,7 +278,11 @@ pub fn format(
     let mut parts = date_parts(&c, f, calendar, dates, numbers);
     let time = time_parts(&c, f, locale, zone, offset, abbr, long);
     if !parts.is_empty() && !time.is_empty() {
-        literal(&mut parts, &dates.date_time_sep);
+        let sep = match (f.month, &dates.date_time_at) {
+            (Some(Month::Text(Text::Long)), Some(at)) => at,
+            _ => &dates.date_time_sep,
+        };
+        literal(&mut parts, sep);
     }
     parts.extend(time);
     parts
@@ -382,13 +424,24 @@ fn date_parts(
                         Some(narrow) => narrow[c.month as usize - 1].clone(),
                         None => narrow(&names.months_short[c.month as usize - 1]).to_uppercase(),
                     },
-                    Some(Month::Num(style)) => numbers.in_digits(num(c.month, style)),
+                    Some(Month::Num(style)) => {
+                        let style = if f.pads_month(dates) {
+                            Num::TwoDigit
+                        } else {
+                            style
+                        };
+                        numbers.in_digits(num(c.month, style))
+                    }
                     None => String::new(),
                 };
                 field(&mut parts, "month", value);
             }
             Field::Day => {
-                let style = f.day.unwrap_or(Num::Numeric);
+                let style = if f.pads_day(dates) {
+                    Num::TwoDigit
+                } else {
+                    f.day.unwrap_or(Num::Numeric)
+                };
                 field(&mut parts, "day", numbers.in_digits(num(c.day, style)));
             }
         }
@@ -552,7 +605,7 @@ fn time_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::locale::resolve;
+    use crate::locale::{all_languages, resolve};
 
     /// 2026-10-16 (a Friday) 15:04:05.678 UTC.
     const T: f64 = 1_792_163_045_678.0;
@@ -615,6 +668,15 @@ mod tests {
     }
 
     #[test]
+    fn numbers_with_and_without_zeros() {
+        for n in (-101..=101).chain([2026, 275_760, -271_821]) {
+            assert_eq!(num(n, Num::Numeric), n.to_string());
+            let last = i64::from(n).rem_euclid(100);
+            assert_eq!(num(n, Num::TwoDigit), format!("{last:02}"));
+        }
+    }
+
+    #[test]
     fn numeric_dates_in_the_locales_order() {
         assert_eq!(fmt("en-US", DATE), "10/16/2026");
         assert_eq!(fmt("en-GB", DATE), "16/10/2026");
@@ -631,6 +693,122 @@ mod tests {
             ..DATE
         };
         assert_eq!(fmt("en-US", two), "10/16/26");
+    }
+
+    /// CLDR's `yMd`, `Md` and `yM` patterns: French `dd/MM/y`, Polish
+    /// `d.MM.y`, German `d.M.y`.
+    #[test]
+    fn numeric_dates_have_the_languages_zeros() {
+        // 2026-03-05 09:04:05 UTC.
+        const T: f64 = 1_772_701_445_000.0;
+        let mut languages = all_languages();
+        let mut write = |tag: &str, f: Format| -> String {
+            let locale = languages.resolve(&[tag.to_owned()], "en-US");
+            format(T, 0, Zone::Utc, None, None, &f, &locale)
+                .into_iter()
+                .map(|p| p.value)
+                .collect()
+        };
+        let day_month = Format { year: None, ..DATE };
+        let month_year = Format { day: None, ..DATE };
+        for (tag, date, day, month) in [
+            ("fr-FR", "05/03/2026", "05/03", "03/2026"),
+            ("en-GB", "05/03/2026", "05/03", "03/2026"),
+            ("it-IT", "05/03/2026", "05/03", "03/2026"),
+            ("pt-BR", "05/03/2026", "05/03", "03/2026"),
+            ("ru-RU", "05.03.2026", "05.03", "03.2026"),
+            ("en-CA", "2026-03-05", "03-05", "2026-03"),
+            ("fr-CA", "2026-03-05", "03-05", "2026-03"),
+            ("pl-PL", "5.03.2026", "5.03", "03.2026"),
+            // These write none.
+            ("en-US", "3/5/2026", "3/5", "3/2026"),
+            ("es-ES", "5/3/2026", "5/3", "3/2026"),
+            ("nl-NL", "5-3-2026", "5-3", "3-2026"),
+            ("ja-JP", "2026/3/5", "3/5", "2026/3"),
+        ] {
+            assert_eq!(write(tag, DATE), date, "{tag}");
+            assert_eq!(write(tag, day_month), day, "{tag}");
+            assert_eq!(write(tag, month_year), month, "{tag}");
+        }
+        // English has none where CLDR writes it as the United States do, nor
+        // where it has no English (Mexico, China, Brazil, Korea). The order
+        // is not CLDR's `3/5/2026`.
+        for tag in [
+            "en-AS", "en-BI", "en-CN", "en-GU", "en-MH", "en-MP", "en-MX", "en-PR", "en-UM",
+            "en-VI", "en-BR", "en-KR",
+        ] {
+            assert_eq!(write(tag, DATE), "5/3/2026", "{tag}");
+            assert_eq!(write(tag, month_year), "3/2026", "{tag}");
+        }
+        // Without a year these have none; `sv-SE` is `5/3` in CLDR.
+        for (tag, date, day, month) in [
+            ("en-AU", "05/03/2026", "5/3", "03/2026"),
+            ("en-NZ", "5/03/2026", "5/3", "03/2026"),
+            ("sv-SE", "2026-03-05", "3-5", "2026-03"),
+        ] {
+            assert_eq!(write(tag, DATE), date, "{tag}");
+            assert_eq!(write(tag, day_month), day, "{tag}");
+            assert_eq!(write(tag, month_year), month, "{tag}");
+        }
+        // With a two-digit year and no weekday these have none.
+        let short_year = Format {
+            year: Some(Num::TwoDigit),
+            ..DATE
+        };
+        for (tag, date, month) in [
+            ("en-AU", "5/3/26", "03/26"),
+            ("en-SG", "5/3/26", "03/26"),
+            ("fr-BE", "5/3/26", "03/26"),
+            ("en-GB", "05/03/26", "03/26"),
+            ("en-NZ", "5/03/26", "03/26"),
+            ("fr-FR", "05/03/26", "03/26"),
+        ] {
+            assert_eq!(write(tag, short_year), date, "{tag}");
+            let short_month = Format {
+                day: None,
+                ..short_year
+            };
+            assert_eq!(write(tag, short_month), month, "{tag}");
+        }
+        let weekday = Format {
+            weekday: Some(Text::Short),
+            ..short_year
+        };
+        assert_eq!(write("en-SG", weekday), "Thu, 05/03/26");
+        assert_eq!(write("en-SG", DATE), "05/03/2026");
+        assert_eq!(write("fr-BE", DATE), "05/03/2026");
+        // One field asked for as `"2-digit"` leaves the other as asked for.
+        let two_digit_month = Format {
+            month: Some(Month::Num(Num::TwoDigit)),
+            ..DATE
+        };
+        let two_digit_day = Format {
+            day: Some(Num::TwoDigit),
+            ..DATE
+        };
+        assert_eq!(write("fr-FR", two_digit_month), "5/03/2026");
+        assert_eq!(write("fr-FR", two_digit_day), "05/3/2026");
+        assert_eq!(write("de-DE", DATE), "5.3.2026");
+        assert_eq!(write("en-IE", DATE), "5/3/2026");
+        assert_eq!(write("en-IN", DATE), "5/3/2026");
+        // A field alone, and a day beside a month's name, have none.
+        let month = Format {
+            year: None,
+            day: None,
+            ..DATE
+        };
+        let day = Format {
+            year: None,
+            month: None,
+            ..DATE
+        };
+        let named = Format {
+            month: Some(Month::Text(Text::Long)),
+            ..DATE
+        };
+        assert_eq!(write("fr-FR", month), "3");
+        assert_eq!(write("fr-FR", day), "5");
+        assert_eq!(write("fr-FR", named), "5 mars 2026");
     }
 
     #[test]
@@ -1017,7 +1195,7 @@ mod tests {
             ..DATE
         };
         assert_eq!(fmt("fa-IR", both), "۱۶ اکتبر ۲۰۲۶، ۱۵:۰۴:۰۵");
-        // After a long month a browser writes `ساعت` in place of the comma.
+        // After a long month `ساعت` stands in place of the comma.
         assert_eq!(
             fmt(
                 "fa-IR",
@@ -1026,7 +1204,7 @@ mod tests {
                     ..both
                 }
             ),
-            "۱۶ اکتبر ۲۰۲۶، ۱۵:۰۴:۰۵"
+            "۱۶ اکتبر ۲۰۲۶ ساعت ۱۵:۰۴:۰۵"
         );
         let hour = Format {
             minute: None,
@@ -1204,6 +1382,45 @@ mod tests {
         assert_eq!(fmt("en-US", both), "10/16/2026, 3:04:05 PM");
         assert_eq!(fmt("ja-JP", both), "2026/10/16 15:04:05");
         assert_eq!(fmt("ko-KR", both), "2026. 10. 16. 오후 3:04:05");
+    }
+
+    /// CLDR's `atTime` patterns: a date with its month's full name goes on
+    /// to the time with a word.
+    #[test]
+    fn long_dates_and_times() {
+        let long = Format {
+            month: Some(Month::Text(Text::Long)),
+            hour: Some(Num::Numeric),
+            minute: Some(Num::Numeric),
+            ..DATE
+        };
+        for (tag, text) in [
+            ("en-US", "October 16, 2026 at 3:04 PM"),
+            ("en-GB", "16 October 2026 at 15:04"),
+            ("de-DE", "16. Oktober 2026 um 15:04"),
+            ("fr-FR", "16 octobre 2026 à 15:04"),
+            ("it-IT", "16 ottobre 2026 alle ore 15:04"),
+            ("nl-NL", "16 oktober 2026 om 15:04"),
+            ("pl-PL", "16 października 2026 15:04"),
+            ("pt-BR", "16 de outubro de 2026 às 15:04"),
+            ("sv-SE", "16 oktober 2026 kl. 15:04"),
+            ("tr-TR", "16 Ekim 2026 15:04"),
+            ("ja-JP", "2026年10月16日 15:04"),
+        ] {
+            assert_eq!(fmt(tag, long), text);
+        }
+        let weekday = Format {
+            weekday: Some(Text::Long),
+            ..long
+        };
+        assert_eq!(fmt("en-US", weekday), "Friday, October 16, 2026 at 3:04 PM");
+        // A shorter name keeps the comma.
+        let short = Format {
+            month: Some(Month::Text(Text::Short)),
+            ..long
+        };
+        assert_eq!(fmt("en-US", short), "Oct 16, 2026, 3:04 PM");
+        assert_eq!(fmt("de-DE", short), "16. Okt. 2026, 15:04");
     }
 
     #[test]

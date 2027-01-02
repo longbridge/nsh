@@ -1279,7 +1279,7 @@ pub fn application_menu() -> Vec<desktop::MenuItem> {
     }
     super::menus::app_menu(&super::view_menus())
         .get()
-        .bar(false)
+        .bar(super::os(), super::idiom() == Idiom::Terminal)
 }
 
 /// The item of the application menu whose shortcut is `keystroke`, for a
@@ -1310,7 +1310,7 @@ pub(crate) fn application_menu_shortcut(
     super::menus::app_menu(&super::view_menus()).with_untracked(|menu| match os {
         // A terminal and iPadOS add nothing to the app's menu.
         _ if terminal || os == Os::Ios => find(menu.items.as_deref()?),
-        Os::MacOs | Os::Windows | Os::Linux => find(&menu.bar(os == Os::MacOs)),
+        Os::MacOs | Os::Windows | Os::Linux => find(&menu.bar(os, false)),
         _ => None,
     })
 }
@@ -1381,7 +1381,7 @@ where
 /// Runs `f` each time the user asks to quit the app (TS:
 /// `Application.on("quitRequest", …)`), as AppKit's
 /// `applicationShouldTerminate:`: while one is registered, the app's Quit
-/// item and the platform's quit key (Command-Q, Ctrl+Q) no longer quit, and
+/// item and the platform's quit key (Command-Q, Ctrl+Q on Linux) no longer quit, and
 /// the app decides: it asks the user, saves, or waits for work to finish,
 /// then calls [`quit`]. Without one they quit as before. The system ending
 /// the app (logging out, shutting down) runs [`on_app_quit`] without asking
@@ -1487,6 +1487,20 @@ pub(crate) fn add_quit_listener(
 /// macOS does not relaunch the app while it is logging out or shutting down.
 pub fn restart() {
     super::desktop_command(DesktopCommand::Restart);
+}
+
+/// [`restart`] for the updater, once an update is installed or a package is
+/// downloaded: needs no `application` capability, as the updater needs none.
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+pub(crate) fn restart_for_updater() {
+    super::ambient::act(super::task::Action::UpdaterRestart);
 }
 
 /// The first launch of this desktop app (TS: `Application.launch()`), in

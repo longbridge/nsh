@@ -191,7 +191,7 @@ pub(crate) fn root() -> PathBuf {
 /// Builds `libnsh.so` for `abis` (unless `dex_only`, for an app that
 /// builds its own library) and `classes.dex` into
 /// `target/android/<profile>[-dev][-nshs]` (`nshs`: with nshs in place of
-/// QuickJS; the development runtime has both), returning that directory. With `runtime`, `libnsh.so` is that crate's library, and the directory is in
+/// QuickJS; the development runtime has both, see [`dev_features`]), returning that directory. With `runtime`, `libnsh.so` is that crate's library, and the directory is in
 /// its target directory: `nsh/android/<profile>[-dev]`.
 ///
 /// Release libraries go into `lib/<abi>` without their symbol tables and
@@ -226,6 +226,10 @@ pub(crate) fn build(
         profile.to_owned()
     };
     let nshs = nshs && !dev;
+    ensure!(
+        !nshs || dex_only || !abis.iter().any(|abi| abi == "armeabi-v7a"),
+        "nshs has no 32-bit ARM support: leave armeabi-v7a out with --abi"
+    );
     if nshs {
         variant.push_str("-nshs");
     }
@@ -495,17 +499,29 @@ fn ndk_cargo(sdk: &Sdk, triple: &str, subcommand: &str) -> Command {
     cmd
 }
 
+/// The features of the development library for `abi`: it runs apps on nshs
+/// too (`nsh run --nshs`), which is made for 64-bit processors only.
+fn dev_features(abi: &str) -> &'static str {
+    match abi {
+        "armeabi-v7a" => "dev",
+        _ => "nshs,dev",
+    }
+}
+
 /// The features of `nsh-extra` that the Android checks compile.
 const EXTRA_FEATURES: &str =
     "nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/share,nsh-extra/speech";
 
 /// Clippy on the Android crate (it is empty on other targets): with every
-/// feature, and as a Rust app's library (no JS); its tests too, which build
-/// for Android only. Then `nsh-extra`'s modules, whose Android parts build
-/// for Android only too. Last, [`check_armv7`].
+/// feature, as a Rust app's library (no JS) and as an nshs app's (no
+/// QuickJS); its tests too, which build for Android only. Then `nsh-extra`'s
+/// modules, whose Android parts build for Android only too. Last,
+/// [`check_armv7`].
 pub(crate) fn clippy() -> anyhow::Result<()> {
     let sdk = Sdk::find()?;
-    for features in ["--all-features", "--no-default-features"] {
+    let all: &[&str] = &["--all-features"];
+    let nshs = &["--no-default-features", "--features", "nshs,parts"];
+    for features in [all, &["--no-default-features"], nshs] {
         let status = ndk_cargo(&sdk, "aarch64-linux-android", "clippy")
             .args([
                 "-p",
@@ -513,14 +529,12 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
                 "--target",
                 "aarch64-linux-android",
                 "--all-targets",
-                features,
-                "--",
-                "-D",
-                "warnings",
             ])
+            .args(features)
+            .args(["--", "-D", "warnings"])
             .status()?;
         if !status.success() {
-            bail!("clippy found problems ({features})");
+            bail!("clippy found problems ({})", features.join(" "));
         }
     }
     let status = ndk_cargo(&sdk, "aarch64-linux-android", "clippy")
@@ -548,12 +562,17 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
 /// code that compiles for arm64 may not. One pass with what the release and
 /// the dev runtime have, and no lints: arm64's clippy reports those.
 fn check_armv7(sdk: &Sdk) -> anyhow::Result<()> {
-    let triple = triple("armeabi-v7a")?;
+    let abi = "armeabi-v7a";
+    let triple = triple(abi)?;
+    let dev: String = dev_features(abi)
+        .split(',')
+        .map(|feature| format!("nsh-platform-android/{feature},"))
+        .collect();
     let status = ndk_cargo(sdk, triple, "check")
         .args(["-p", "nsh-platform-android", "-p", "nsh-extra", "--lib"])
         .args(["--target", triple, "--features"])
         .arg(format!(
-            "nsh-platform-android/dev,nsh-platform-android/link-gates,{EXTRA_FEATURES}"
+            "{dev}nsh-platform-android/link-gates,{EXTRA_FEATURES}"
         ))
         .status()?;
     ensure!(status.success(), "the ARMv7 check failed ({triple})");
@@ -600,7 +619,7 @@ fn cargo_lib(
         cmd.arg("--release");
     }
     match (nshs, dev) {
-        (_, true) => cmd.args(["--features", "nshs,dev"]),
+        (_, true) => cmd.args(["--features", dev_features(abi)]),
         (true, false) => cmd.args(["--no-default-features", "--features", "nshs,parts"]),
         (false, false) => &mut cmd,
     };

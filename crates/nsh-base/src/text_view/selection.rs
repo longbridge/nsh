@@ -21,8 +21,10 @@ use std::fmt::Write as _;
 use nsh_core::prelude::*;
 
 use super::document::{
-    Alert, Block, ColumnAlign, Document, Image, ImageLength, Inline, ListItem, Table, TableCell,
+    Alert, Block, ColumnAlign, CustomNode, Document, Image, ImageLength, Inline, ListItem, Table,
+    TableCell,
 };
+use crate::mdast_parse::starts_character_reference;
 
 /// The form [`TextViewApi::selected_text`](super::TextViewApi::selected_text)
 /// gives the selection in.
@@ -77,14 +79,22 @@ pub(crate) fn selected(
     source: &Source,
     reported: &Reported,
     format: TextSelectionFormat,
+    custom_as_content: bool,
 ) -> String {
     let text = reported.text.as_str();
     if text.is_empty() || format == TextSelectionFormat::Plain {
         return text.to_owned();
     }
-    let plain = doc.plain_text();
-    let (masked, atoms) = atom_spans(doc, &plain);
-    debug_assert_eq!(masked.len(), plain.len());
+    let (plain, atoms) = atom_spans(doc);
+    let masked = if atoms.is_empty() {
+        std::borrow::Cow::Borrowed(plain.as_str())
+    } else {
+        let mut bytes = plain.as_bytes().to_vec();
+        for (_, range) in &atoms {
+            bytes[range.clone()].fill(ATOM as u8);
+        }
+        std::borrow::Cow::Owned(String::from_utf8(bytes).expect("ATOM is ASCII"))
+    };
     // A copy has the list items' markers, which the document's text has not.
     let unmarked = without_list_markers(text);
     let has_inline = atoms.iter().any(|(kind, _)| *kind == Atom::InlineMath);
@@ -185,7 +195,11 @@ pub(crate) fn selected(
         | (TextSelectionFormat::Html, Source::Html(s), true) => return s.clone(),
         _ => {}
     }
-    let part = if all { doc.clone() } else { cut(doc, from, to) };
+    let part = if all {
+        doc.clone()
+    } else {
+        cut(doc, from, to, custom_as_content)
+    };
     match format {
         TextSelectionFormat::Html => to_html(&part),
         _ => to_markdown(&part),
@@ -217,7 +231,7 @@ fn without_list_markers(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(lines.join("\n"))
 }
 
-/// What [`atom_spans`] writes in place of each byte of an atom's text in
+/// What [`selected`] writes in place of each byte of an atom's text in
 /// `masked`.
 const ATOM: char = '\u{1}';
 
@@ -233,14 +247,11 @@ enum Atom {
     Image,
 }
 
-/// Returns `(masked, spans)`: `masked` is `plain` with every atom's bytes
-/// replaced by [`ATOM`], and `spans` lists each atom's kind and exact byte
-/// range in `plain` (including empty atoms). Walks `doc` in the exact order
-/// of [`Document::plain_text`], so empty atoms and control characters in
-/// text never shift offsets.
-fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Range<usize>)>) {
+/// Writes [`Document::plain_text`] and records each atom's exact byte
+/// range (including empty atoms) in the same walk.
+fn atom_spans(doc: &Document) -> (String, Vec<(Atom, std::ops::Range<usize>)>) {
     fn walk_custom(
-        node: &super::document::CustomNode,
+        node: &CustomNode,
         out: &mut String,
         spans: &mut Vec<(Atom, std::ops::Range<usize>)>,
     ) {
@@ -356,7 +367,7 @@ fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Rang
         }
     }
 
-    let mut out = String::with_capacity(plain.len());
+    let mut out = String::new();
     let mut spans = Vec::new();
     let notes = doc.footnotes.iter().flat_map(|f| f.children.iter());
     for block in doc.blocks.iter().chain(notes) {
@@ -365,14 +376,8 @@ fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Rang
         }
         walk_block(block, &mut out, &mut spans);
     }
-    debug_assert_eq!(out, plain);
-
-    let mut masked_bytes = out.into_bytes();
-    for (_, range) in &spans {
-        masked_bytes[range.clone()].fill(ATOM as u8);
-    }
-    let masked = String::from_utf8(masked_bytes).expect("ATOM is ASCII");
-    (masked, spans)
+    debug_assert_eq!(out, doc.plain_text());
+    (out, spans)
 }
 
 /// A character of `plain` as a copy may give it, with the byte range it
@@ -719,6 +724,7 @@ struct Cut {
     pos: usize,
     from: usize,
     to: usize,
+    custom_as_content: bool,
 }
 
 impl Cut {
@@ -751,6 +757,21 @@ impl Cut {
         start < self.to && start + len > self.from
     }
 
+    /// Follow `CustomNode::write_text` when the view shows the node's own
+    /// content. An app's renderer may show something else entirely.
+    fn custom(&mut self, node: &CustomNode) -> Option<CustomNode> {
+        let part = || CustomNode::new(&node.name);
+        if !node.content.is_empty() {
+            let content = self.inlines(&node.content);
+            (!content.is_empty()).then(|| part().with_content(content))
+        } else if !node.children.is_empty() {
+            let children = self.blocks(&node.children, "\n\n");
+            (!children.is_empty()).then(|| part().with_children(children))
+        } else {
+            self.take(&node.text).map(|text| part().with_text(text))
+        }
+    }
+
     fn inlines(&mut self, inlines: &[Inline]) -> Vec<Inline> {
         let mut out = Vec::new();
         for inline in inlines {
@@ -758,6 +779,9 @@ impl Cut {
                 Inline::Text { text } => self.take(text).map(Inline::text),
                 Inline::Keyboard { text } => self.take(text).map(|text| Inline::Keyboard { text }),
                 Inline::Code { code } => self.take(code).map(|code| Inline::Code { code }),
+                Inline::Custom(node) if self.custom_as_content => {
+                    self.custom(node).map(Inline::Custom)
+                }
                 Inline::Strong { content }
                 | Inline::Emphasis { content }
                 | Inline::Strikethrough { content }
@@ -800,6 +824,14 @@ impl Cut {
 
     fn block(&mut self, block: &Block) -> Option<Block> {
         match block {
+            Block::Custom(node) if self.custom_as_content => {
+                let part = self.custom(node)?;
+                Some(if part.content.is_empty() {
+                    Block::Custom(part)
+                } else {
+                    Block::paragraph(part.content)
+                })
+            }
             Block::Paragraph { content, align } => {
                 let content = self.inlines(content);
                 (!content.is_empty()).then_some(Block::Paragraph {
@@ -975,11 +1007,19 @@ fn ceil(s: &str, mut i: usize) -> usize {
 }
 
 /// The part of `doc` in bytes `from..to` of its plain text.
-fn cut(doc: &Document, from: usize, to: usize) -> Document {
-    let mut cut = Cut { pos: 0, from, to };
+fn cut(doc: &Document, from: usize, to: usize, custom_as_content: bool) -> Document {
+    let mut cut = Cut {
+        pos: 0,
+        from,
+        to,
+        custom_as_content,
+    };
     let mut blocks = Vec::new();
     let notes = doc.footnotes.iter().flat_map(|f| f.children.iter());
     for block in doc.blocks.iter().chain(notes) {
+        if cut.pos >= cut.to {
+            break;
+        }
         // Match `Document::plain_text` (`!out.is_empty()`): only separate once
         // prior blocks emitted text, so leading empty-text blocks do not shift
         // offsets.
@@ -1489,11 +1529,12 @@ fn escape_line_start(out: &mut String, from: usize) {
 
 fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    for (i, c) in text.char_indices() {
         if matches!(
             c,
             '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '~' | '|' | '$'
-        ) {
+        ) || (c == '&' && starts_character_reference(&text[i + 1..]))
+        {
             out.push('\\');
         }
         out.push(c);
@@ -1800,7 +1841,17 @@ fn escape(text: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text_view::Parser;
+    use crate::text_view::{MarkdownExtension, Parser};
+
+    /// [`super::selected`] for a view that shows custom nodes as their content.
+    fn selected(
+        doc: &Document,
+        source: &Source,
+        reported: &Reported,
+        format: TextSelectionFormat,
+    ) -> String {
+        super::selected(doc, source, reported, format, true)
+    }
 
     fn doc(md: &str) -> Document {
         Parser::new().markdown(md)
@@ -1852,6 +1903,60 @@ mod tests {
             sel(md, "is pa", TextSelectionFormat::Html),
             "<p><strong>is</strong> pa</p>"
         );
+    }
+
+    #[test]
+    fn a_selection_in_custom_nodes_keeps_only_the_selected_content() {
+        let html = concat!(
+            "<aside><p>omitted 🦀</p><p>the <strong>needle</strong></p></aside>",
+            "<p>See <badge>the <em>guide</em></badge> by @amy.</p>",
+        );
+        let doc = Parser::new()
+            .extension(MarkdownExtension::tag("aside", "aside"))
+            .extension(MarkdownExtension::tag("badge", "badge"))
+            .extension(MarkdownExtension::pattern("mention", "@[a-z]+"))
+            .html(html);
+        let source = Source::Html(html.into());
+        for (text, markdown, html) in [
+            ("needle", "**needle**", "<p><strong>needle</strong></p>"),
+            ("guide", "*guide*", "<p><em>guide</em></p>"),
+            ("am", "am", "<p>am</p>"),
+            (
+                "dle\nSee the gu",
+                "**dle**\n\nSee the *gu*",
+                "<p><strong>dle</strong></p>\n<p>See the <em>gu</em></p>",
+            ),
+        ] {
+            let reported = Reported {
+                text: text.into(),
+                start: None,
+            };
+            let copy = |format| selected(&doc, &source, &reported, format);
+            assert_eq!(copy(TextSelectionFormat::Markdown), markdown);
+            assert_eq!(copy(TextSelectionFormat::Html), html);
+        }
+    }
+
+    #[test]
+    fn a_selection_can_end_in_a_custom_node_at_a_footnote_boundary() {
+        let doc = Parser::new()
+            .extension(MarkdownExtension::pattern("mention", "@[a-z]+"))
+            .markdown("Body[^a][^b]\n\n---\n\n[^a]: @amy\n\n[^b]: @bob");
+        for (text, markdown) in [("my", "my"), ("my\n@b", "my\n\n@b")] {
+            let reported = Reported {
+                text: text.into(),
+                start: None,
+            };
+            assert_eq!(
+                selected(
+                    &doc,
+                    &Source::None,
+                    &reported,
+                    TextSelectionFormat::Markdown
+                ),
+                markdown
+            );
+        }
     }
 
     #[test]
@@ -2064,6 +2169,21 @@ mod tests {
         // A cell of a table row is no marker.
         assert_eq!(without_list_markers("1\t2"), "1\t2");
         assert_eq!(without_list_markers("1.5\tx"), "1.5\tx");
+    }
+
+    #[test]
+    fn copied_character_references_stay_text() {
+        let md = "Write \\&nbsp; or &amp;lt; at AT&T & Co;";
+        assert_eq!(
+            sel(
+                md,
+                "rite &nbsp; or &lt; at AT&T & Co;",
+                TextSelectionFormat::Markdown
+            ),
+            "rite \\&nbsp; or \\&lt; at AT&T & Co;"
+        );
+        let source = Parser::new().html("<p>&amp;lt;b&amp;gt;</p>");
+        assert_eq!(doc(&to_markdown(&source)).plain_text(), "&lt;b&gt;");
     }
 
     #[test]
@@ -2476,8 +2596,7 @@ mod tests {
     #[test]
     fn sourced_closing_math_delimiter_stays_on_utf8_boundary() {
         let locate_doc = |d: &Document, needle: &str, start: Option<u32>| {
-            let plain = d.plain_text();
-            let (_, atoms) = atom_spans(d, &plain);
+            let (plain, atoms) = atom_spans(d);
             let hay = hay_for(&plain, &atoms, Some(1), Some(2), false);
             locate(&plain, &hay, needle, start)
         };
@@ -2811,7 +2930,7 @@ mod tests {
             ),
             "$$\nx^2\n$$"
         );
-        let (_, atoms) = atom_spans(&d, &plain_before);
+        let (_, atoms) = atom_spans(&d);
         let hay = hay_for(&plain_before, &atoms, Some(1), Some(2), false);
         let found_second = locate(&plain_before, &hay, "$$\nx^2\n$$", Some(near_second)).unwrap();
         assert!(second_start > 0);
@@ -2871,8 +2990,7 @@ mod tests {
     fn single_dollar_inline_query_never_matches_display_block() {
         let md = "$$\nx\n$$\n\n$$\ny\n$$\n\nInline $x$ end";
         let d = doc(md);
-        let plain = d.plain_text();
-        let (_, atoms) = atom_spans(&d, &plain);
+        let (plain, atoms) = atom_spans(&d);
         let hay = hay_for(&plain, &atoms, Some(1), Some(2), false);
         let inline_pos = plain.rfind('x').unwrap();
         // Even with reported.start pointing at the start (closer to `$$x$$`),
@@ -3058,8 +3176,7 @@ mod tests {
             let _ = write!(half, "$z_{{{i}}} + 1$ ");
         }
         half.push_str("absent_marker");
-        let plain8 = d8.plain_text();
-        let (_, atoms8) = atom_spans(&d8, &plain8);
+        let (plain8, atoms8) = atom_spans(&d8);
         for run in 1..=2 {
             let start = std::time::Instant::now();
             let hay8 = hay_for_typeset(&plain8, &atoms8, &half).unwrap();

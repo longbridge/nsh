@@ -560,7 +560,10 @@ impl nsh_core::element::CallbackArgs for FakeArgs {
 impl JsValue for ModuleFakes {
     fn ts_type(_types: &mut TsTypes) -> String {
         // Not `unknown | …`, which is `unknown` and leaves the arrows untyped.
-        "Record<string, Record<string, {} | null | ((...args: any[]) => unknown)>>".into()
+        // (`{}` takes strings, numbers and booleans too, on nshs only
+        // where it knows which one.)
+        "Record<string, Record<string, {} | string | number | boolean | null | ((...args: any[]) => unknown)>>"
+            .into()
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
@@ -1882,6 +1885,10 @@ pub struct AccessibilityNode {
     pub current: Option<String>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
+    /// Its `accessibilityState.required`: it needs input or a selection.
+    pub required: bool,
+    /// Its `accessibilityState.invalid`: its value failed validation.
+    pub invalid: bool,
     /// Its `accessibilityValue.text`.
     #[prop(skip_none)]
     pub value: Option<String>,
@@ -1908,6 +1915,8 @@ impl From<nsh_dev::protocol::AccessibilityNode> for AccessibilityNode {
             pressed: n.pressed,
             current: n.current,
             busy: n.busy,
+            required: n.required,
+            invalid: n.invalid,
             value: n.value,
             level: n.level,
             description: n.description,
@@ -2823,7 +2832,7 @@ impl App {
     /// `id:<key>` or its label: it presses it, or opens its menu.
     /// `options.button` presses with the mouse's middle, back or forward
     /// button instead: the view and those around it listening hear
-    /// `onMouseUp` with that `button`, followed by `onAuxClick` unless back
+    /// `onMouseDown` and `onMouseUp` with that `button`, followed by `onAuxClick` unless back
     /// navigation consumed `"back"`, and no `onPress` (the back button goes
     /// back too, as in browsers). Desktops and the web, headless and on
     /// Windows for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
@@ -2962,8 +2971,8 @@ impl App {
     }
 
     /// The mouse's secondary button over the middle of what `selector`
-    /// names: it, or the nearest view around it listening, hears
-    /// `onContextMenu`, whose handler shows a menu (`Menu.popup`: read it
+    /// names: `onMouseDown` (`"right"`), then it, or the nearest view around
+    /// it listening, hears `onContextMenu`, whose handler shows a menu (`Menu.popup`: read it
     /// with `menu()`), followed by `onMouseUp` (`"right"`) and, when
     /// unconsumed by `onContextMenu`, `onAuxClick`. Desktops and the web
     /// only: a phone has no mouse.
@@ -3227,7 +3236,8 @@ impl App {
 
     /// The accessibility tree as assistive technologies read it: the
     /// views on screen with a role or a label, each with `role`, `label`,
-    /// `disabled`, `selected`, `checked`, `expanded`, `pressed`, `current`, `level`,
+    /// `name`, `disabled`, `selected`, `checked`, `expanded`, `pressed`,
+    /// `current`, `busy`, `required`, `invalid`, `value`, `level`,
     /// `description` and the nodes inside it (`children`). With a
     /// selector, from the view it names (`null` when none is on screen);
     /// without, from a root that has no role.
@@ -3253,10 +3263,11 @@ impl App {
     }
 
     /// Goes back as the user does (a header's back button, swiping a sheet
-    /// down; in a sheet showing a pushed page, its header's back button).
-    /// A menu, popover or other overlay open in front that listens to
-    /// `onCancel` takes it first. Otherwise the innermost stack of the newest
-    /// modal (else of the screen) pops its top screen, or asks it when it
+    /// down; in a sheet showing a pushed page, its header's back button),
+    /// on the desktops in the window with the keyboard focus. A menu,
+    /// popover or other overlay open in front that listens to `onCancel`
+    /// takes it first. Otherwise the innermost stack of the newest modal
+    /// (else of the screen) pops its top screen, or asks it when it
     /// prevents going back; without one, the newest modal asks to close.
     /// Rejects (`ERR_NSH_TEST_NO_BACK`) when there is nothing to go back from.
     pub async fn back(this: Instance<Self>) -> Result<(), JsError> {

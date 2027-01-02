@@ -252,15 +252,40 @@ fn the_other_buttons_are_pressed_once() {
     let clicked = after(&mut app);
     assert_eq!(clicked.matches(&report("1;")).count(), 2, "{clicked}");
 
-    // A drag tells of the press where it began; its release is not a click.
-    let right = Some(MouseButton::Right);
-    mouse(
+    // The middle button is told as it goes down, not at its first move.
+    let (middle, right) = (Some(MouseButton::Middle), Some(MouseButton::Right));
+    let held = mouse(
         &mut app,
-        EventKind::MouseMove,
+        EventKind::MouseDown,
         (1.0, 1.0),
         false,
+        middle,
+        middle,
+    );
+    let new = held.strip_prefix(clicked.trim_end_matches(']')).unwrap();
+    assert!(new.contains(&report("1;2;2M")), "{new}");
+    assert_eq!(new.matches(&report("")).count(), 1, "{new}");
+    // Let go outside the view.
+    let up = mouse(
+        &mut app,
+        EventKind::MouseUp,
+        (999.0, 1.0),
+        false,
         None,
-        None,
+        middle,
+    );
+    let new = up.strip_prefix(held.trim_end_matches(']')).unwrap();
+    assert!(new.contains(&report("1;")) && new.contains(";2m"), "{new}");
+    assert_eq!(new.matches(&report("")).count(), 1, "{new}");
+
+    // A drag tells of the press where it began; its release is not a click.
+    mouse(
+        &mut app,
+        EventKind::MouseDown,
+        (1.0, 1.0),
+        false,
+        right,
+        right,
     );
     mouse(
         &mut app,
@@ -271,7 +296,7 @@ fn the_other_buttons_are_pressed_once() {
         None,
     );
     let dragged = mouse(&mut app, EventKind::MouseUp, (3.0, 1.0), false, None, right);
-    let new = dragged.strip_prefix(clicked.trim_end_matches(']')).unwrap();
+    let new = dragged.strip_prefix(up.trim_end_matches(']')).unwrap();
     let want = [report("2;2;2M"), report("34;4;2M"), report("2;4;2m")];
     let mut from = 0;
     for part in &want {
@@ -281,7 +306,7 @@ fn the_other_buttons_are_pressed_once() {
 
     // Moved too far for a click, but within the cell.
     let (from, to) = ((3.0, 0.6), (3.0, 1.4));
-    mouse(&mut app, EventKind::MouseMove, from, false, None, None);
+    mouse(&mut app, EventKind::MouseDown, from, false, right, right);
     mouse(&mut app, EventKind::MouseMove, to, false, right, None);
     let clicked = mouse(&mut app, EventKind::MouseUp, to, false, None, right);
     let new = clicked.strip_prefix(dragged.trim_end_matches(']')).unwrap();
@@ -304,7 +329,7 @@ fn a_click_the_apps_menu_takes_is_not_the_programs() {
     // Nor one where the hand slipped into the next cell.
     let right = Some(MouseButton::Right);
     let (from, to) = ((2.0, 1.0), (3.0, 1.0));
-    mouse(&mut app, EventKind::MouseMove, from, false, None, None);
+    mouse(&mut app, EventKind::MouseDown, from, false, right, right);
     mouse(&mut app, EventKind::MouseMove, to, false, right, None);
     let slipped = mouse(&mut app, EventKind::MouseUp, to, false, None, right);
     assert_eq!(slipped, "[]");

@@ -284,6 +284,13 @@ fn glass_supports_interactive(class: &AnyClass) -> bool {
     }
 }
 
+/// Whether a backdrop's host cuts off what is drawn past its bounds: the
+/// hairline and the shadow glass draws around itself, and AppKit's own
+/// controls show.
+fn crops(host: &NSView) -> bool {
+    host.layer().is_some_and(|layer| layer.masksToBounds())
+}
+
 struct BackdropParts {
     host: Retained<NSView>,
     glass: Option<Retained<NSView>>,
@@ -487,8 +494,13 @@ pub(super) fn run() {
                     hit_test_at(&host, &pill, NSPoint::new(1.0, 1.0)).is_none(),
                     "static clipped decoration took the hit"
                 );
+                assert!(!crops(&host), "mode 1: the glass's rim is cut off");
             } else {
                 wait_sibling(mode, mode == 0);
+                if mode == 0 {
+                    let host = glass_parts(&pill, glass_class).unwrap().host;
+                    assert!(!crops(&host), "mode 0: the glass's rim is cut off");
+                }
             }
         }
 
@@ -645,7 +657,8 @@ pub(super) fn run() {
                 let (host, glass, content) = wait_hosted(mode, want_interactive);
                 assert!(std::ptr::eq(&*glass, &*clipped_glass));
                 assert!(std::ptr::eq(&*content, &*clipped_content));
-                assert_eq!(host.layer().unwrap().masksToBounds(), !want_interactive);
+                // The glass clips its own content, interactive or at rest.
+                assert!(!crops(&host), "mode {mode}: the glass's rim is cut off");
             }
 
             // Popover interactive glass + dynamic close mid-press.

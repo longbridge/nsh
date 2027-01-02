@@ -30,6 +30,7 @@ impl<M: TextEngine> Core<M> {
         // The hosts the children left have rendered: an entry left (a host
         // that made no element for the child) must not spare a later one.
         self.components.left_each.clear();
+        self.components.child_waits = false;
         if let Some(batch) = &batch {
             self.work.commits += 1;
             self.work.mount_items += batch.items.len() as u64;
@@ -60,7 +61,7 @@ impl<M: TextEngine> Core<M> {
             self.release_parted();
         }
         self.measure_cache.commit_seq += 1;
-        self.attachments_fitted.clear();
+        self.forget_fitted();
         self.flush_detached_all();
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).
@@ -131,6 +132,9 @@ impl<M: TextEngine> Core<M> {
         }
         if commit_anchors.capacity() > 0 {
             resize_anchor::free(commit_anchors);
+        }
+        if !self.resized_roots.is_empty() || !self.resized_anchors.is_empty() {
+            self.forget_resized_roots();
         }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
@@ -399,6 +403,11 @@ impl<M: TextEngine> Core<M> {
             {
                 *commit_anchors = self.resize_anchors();
             }
+            // These are of every scroll view. Otherwise the walks below note
+            // those of resized windows (`Core::anchor_before_frames`).
+            if rescaled || !commit_anchors.is_empty() {
+                self.forget_resized_roots();
+            }
             if self.measure_cache.resizing.is_some() {
                 self.mark_near_screen();
             }
@@ -433,6 +442,9 @@ impl<M: TextEngine> Core<M> {
             }
             if !commit_anchors.is_empty() {
                 self.keep_resize_anchors(commit_anchors);
+            }
+            if !self.resized_anchors.is_empty() {
+                self.keep_resized_roots();
             }
             if !self.edge_pinned.is_empty() {
                 self.keep_edge_pins();
@@ -732,6 +744,7 @@ impl<M: TextEngine> Core<M> {
             // (`Access::media_url`), as an `<Image>` does.
             if let Command::Desktop(desktop) = &mut command {
                 self.check_menu_icons(desktop);
+                self.give_quit_shortcut(desktop);
                 if id == crate::ROOT_ID {
                     self.remember_app_menu(desktop);
                 }
@@ -877,7 +890,10 @@ impl<M: TextEngine> Core<M> {
                 // so that nsh.json's launch attributes reach the main window
                 // while the app's own sets need `application`. Fitting a
                 // window's content and the standard menus' labels in the
-                // app's language are the core's own follow-ups.
+                // app's language are the core's own follow-ups, and the
+                // updater's restart is NSH's, not the app's: the update is
+                // installed or downloaded by then, and the updater needs no
+                // capability.
                 Command::Desktop(desktop)
                     if !self.access.allows_application()
                         && !desktop.is_core_handled()
@@ -890,7 +906,9 @@ impl<M: TextEngine> Core<M> {
                                     crate::desktop::WindowRequest::SetContentSize { .. }
                                 )
                         )
-                        && (id == crate::ROOT_ID || !desktop.is_window_command()) =>
+                        && (id == crate::ROOT_ID || !desktop.is_window_command())
+                        && !(**desktop == crate::desktop::DesktopCommand::Restart
+                            && std::mem::take(&mut self.updater_restart)) =>
                 {
                     self.deny("the application (its main window, menu, tray, global shortcuts, quitting and restarting) is not granted: add `\"application\": true` to capabilities in nsh.json".into());
                     continue;

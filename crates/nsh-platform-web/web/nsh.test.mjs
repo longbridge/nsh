@@ -5276,7 +5276,7 @@ test("one failed GPU load notifies the runtime once and a replacement renderer c
   const { player, compiled, gates } = sidePlayer((url, attempt) => attempt === 0);
   player.options = { sides: { nsh_feature_gpu: { url: "gpu.wasm", gate: "g" } } };
   let failures = 0;
-  player.wasm = { nsh_gpu_load_failed() { failures++; } };
+  player.wasm = { memory: {}, nsh_gpu_load_failed() { failures++; } };
   const canvas = {};
   player.views = new Map([[2, { _gpuCanvas: canvas }], [3, { _gpuCanvas: {} }]]);
   player.op_gpu(["gpu", 2, true]);
@@ -15660,6 +15660,17 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
       [1, "onMediaSession", { action: "pause" }],
     ]);
 
+    player.op_cmd(["cmd", 1, "mediaSessionActions", true, true, true, true, false]);
+    assert.equal(handlers.has("previoustrack"), false);
+    handlers.get("nexttrack")();
+    player.op_cmd(["cmd", 1, "mediaSessionActions", true, true, true, false, true]);
+    assert.equal(handlers.has("nexttrack"), false);
+    handlers.get("previoustrack")();
+    assert.deepEqual(events.slice(2), [
+      [1, "onMediaSession", { action: "nexttrack" }],
+      [1, "onMediaSession", { action: "previoustrack" }],
+    ]);
+
     // Reset clears metadata, playbackState, and installed action handlers, and fences stale callbacks.
     const stalePlay = handlers.get("play");
     session.throwOnStop = false;
@@ -15669,7 +15680,7 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
     assert.equal(handlers.size, 0);
 
     stalePlay();
-    assert.equal(events.length, 2, "stale callback from a replaced app must not fire");
+    assert.equal(events.length, 4, "stale callback from a replaced app must not fire");
 
     // Embedded / disabled player never touches the host page's navigator.mediaSession.
     session.metadata = { title: "Host Audio" };

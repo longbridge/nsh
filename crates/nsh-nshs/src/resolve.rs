@@ -31,6 +31,10 @@ pub(crate) struct Settings {
     /// What stands in for an import, and for those under it (`from/...`): a
     /// file or another module, `None` for none ([`EMPTY`]).
     alias: Vec<(String, Option<String>)>,
+    /// Where the nshm that export TSX are, by package name: what the URLs of
+    /// their files are made of (`assets.rs`). Only where the app is compiled.
+    #[serde(skip)]
+    pub(crate) nshm: Vec<(String, PathBuf)>,
 }
 
 impl Settings {
@@ -55,12 +59,27 @@ impl Settings {
                 Some((from.clone(), to))
             })
             .collect();
-        for (specifier, file) in exports(dir) {
+        let packages = packages(dir);
+        for (specifier, file) in exports(&packages) {
             if !alias.iter().any(|(from, _)| *from == specifier) {
                 alias.push((specifier, Some(name(&file))));
             }
         }
-        Self { conditions, alias }
+        let mut nshm: Vec<_> = packages
+            .iter()
+            .filter(|(package, _)| package["exports"].is_object())
+            .filter_map(|(package, at)| {
+                let at = PathBuf::from(name(at));
+                Some((package["name"].as_str()?.to_owned(), at))
+            })
+            .collect();
+        // One inside another's directory is found first.
+        nshm.sort_by_key(|(_, at)| std::cmp::Reverse(at.components().count()));
+        Self {
+            conditions,
+            alias,
+            nshm,
+        }
     }
 
     /// Without what stands in for `modules`, which are there themselves.
@@ -111,10 +130,10 @@ impl Settings {
     }
 }
 
-/// The files the nshm of the app in `dir` export to TSX, by specifier: what
-/// its `nsh.lock` says, as nsh's bundler reads it (`nsh_bundler::nshm`; the
+/// The nshm of the app in `dir`, each with its directory: what its
+/// `nsh.lock` says, as nsh's bundler reads it (`nsh_bundler::nshm`; the
 /// CLI installs what the lock names before it builds).
-fn exports(dir: &Path) -> Vec<(String, PathBuf)> {
+fn packages(dir: &Path) -> Vec<(Value, PathBuf)> {
     let lock = read_json(&dir.join("nsh.lock")).unwrap_or_default();
     let home = || {
         let of = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty());
@@ -124,11 +143,22 @@ fn exports(dir: &Path) -> Vec<(String, PathBuf)> {
             .or_else(|| Some(PathBuf::from(of(user)?).join(".nsh")))
     };
     let packages = lock["packages"].as_array().into_iter().flatten();
-    let files = packages.filter_map(|package| {
+    let found = packages.filter_map(|package| {
         let at = match package["path"].as_str() {
             Some(path) => dir.join(path),
             None => home()?.join("nshms").join(package["dir"].as_str()?),
         };
+        // As the bundler takes it: a link in the app to an nshm outside it
+        // names the nshm's files, not the app's.
+        let at = dunce::canonicalize(&at).unwrap_or(at);
+        Some((package.clone(), at))
+    });
+    found.collect()
+}
+
+/// The files `packages` export to TSX, by specifier.
+fn exports(packages: &[(Value, PathBuf)]) -> Vec<(String, PathBuf)> {
+    let files = packages.iter().filter_map(|(package, at)| {
         let exports = package["exports"].as_object()?;
         Some(exports.iter().filter_map(move |(specifier, file)| {
             Some((specifier.clone(), at.join(file.as_str()?)))
@@ -336,6 +366,8 @@ mod tests {
     fn paths_and_packages() {
         let dir = std::env::temp_dir().join(format!("nsh-nshs-resolve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dunce::canonicalize(dir).unwrap();
         let write = |path: &str, text: &str| {
             let file = dir.join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();

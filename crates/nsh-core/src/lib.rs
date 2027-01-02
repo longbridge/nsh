@@ -27,6 +27,8 @@ pub mod detach_batch;
 pub mod drag;
 mod effects;
 pub mod element;
+#[doc(hidden)]
+pub mod extracted;
 pub mod fake;
 pub mod file_dialog;
 pub mod file_type;
@@ -56,6 +58,8 @@ pub mod open_url;
 mod ops;
 pub mod overlay;
 pub mod picker;
+#[doc(hidden)]
+pub mod pieces;
 pub mod platform;
 #[doc(hidden)]
 #[cfg(any(target_os = "android", all(test, unix)))]

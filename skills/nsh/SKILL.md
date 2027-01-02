@@ -130,7 +130,7 @@ first, then the section for the change (`grep -n '^## ' references/coding-guides
 | Events, commands, and focus                   | Presses, shortcuts, decisions as props, focus, overlays       |
 | Async work and side effects                   | `resource`, effects, stale results                            |
 | Layout, measurement, and scrolling            | Flex defaults, `onLayout`, scroll owners, insets              |
-| Lists, tables, and large data                 | `List`, why cells keep no state                               |
+| Lists, tables, and large data                 | `List`, why cells keep no state, `gpuView` for large scenes   |
 | Public API design                             | Anything other code imports                                   |
 | Platform and capability boundaries            | `ios={{}}`, `nsh/mobile`, `nsh/desktop`, `capabilities`       |
 | File and naming conventions                   | Names of components, props, events, states                    |

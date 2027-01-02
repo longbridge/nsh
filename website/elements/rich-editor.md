@@ -221,6 +221,10 @@ With `autoCorrect` the keyboard corrects what is typed as it does in an `Input`,
 suggestions; a word it replaces is replaced in the document. `autoCapitalize` takes `"none"`, `"sentences"`, `"words"`
 or `"characters"`; with `"sentences"` a soft keyboard starts each sentence and each new block with a capital. A word
 the keyboard corrects keeps its formatting: a bold word stays bold. Text in a code block is always typed as it is.
+On iOS a touch elsewhere first corrects the word the keyboard has a correction for, as it does beside an `Input`, so a
+Send button or an item of a menu reads the corrected text. While the list of a
+[suggestion](#links-character-counts-and-suggestions) is open the word stays as typed, so a press on a row picks that
+row.
 
 ### Bubble menu
 
@@ -346,6 +350,7 @@ The first line stays bold when you import the Markdown again.
 
 RichEditor keeps blank lines within a paragraph when you export and reimport Markdown.
 For example, `**Plan&#10;&#10;Next**` stays one bold paragraph with a blank line between the words.
+To keep a soft break at the end of a paragraph, RichEditor writes a line feed as `&#10;` and a carriage return as `&#13;`.
 
 Bold, italic and strikethrough keep the punctuation you select. For example, if you make
 `(file)` bold in `open(file)now`, both parentheses stay bold when you export and reimport Markdown.
@@ -377,7 +382,7 @@ For example, `## &#32;# Plan&#9;` preserves the space before `# Plan` and the ta
 Multiline headings stay together when you export and reimport Markdown.
 RichEditor can underline level-one and level-two headings with `===` or `---` to keep hard breaks between lines.
 It uses `&#13;` and `&#10;` where a literal line ending would split the heading or trim spaces.
-A hard break at the end of a heading or anywhere in levels three to six reads back as a newline in the text.
+A hard break at the end of a paragraph or heading, or anywhere in levels three to six, reads back as a newline in the text.
 
 If a list item starts with a heading, quote, code block or nested list, that block stays inside the item
 when you export and reimport Markdown.
@@ -1037,11 +1042,12 @@ While the document can be edited:
 
 - On desktops, the right border of each column and the bottom border of each row resize them: the pointer shows the
   resize cursor and the `tableResizeHandle` line, the table follows the drag, and the release sets `colwidth` or
-  `height` in one step that undo takes back. `resizable: false` turns this off, `lastColumnResizable: false` keeps the
-  last column's width.
+  `height` in one step that undo takes back. The focus and the caret stay where they are. `resizable: false`
+  turns this off, `lastColumnResizable: false` keeps the last column's width.
 - The table the selection is in shows grips (`tableGrip`) on its top border over each column and on its left border
   beside each row. Pressing one selects that column or row; dragging it on desktops shows where it drops
-  (`tableDropIndicator`) and moves it there on release.
+  (`tableDropIndicator`) and moves it there on release. The part is the bar in the grip; `group-hover:` styles it while
+  the pointer is anywhere on the grip.
 - A grip pressed and let go without dragging (a tap on touch screens) calls `onTableMenu` after it selected its
   column or row, with `{ table, row, column, bounds }`: `table` is the position before the table, `row` is set for a
   row's grip and `column` for a column's, and `bounds` is the grip's box in the root view, where the app opens its own
@@ -1063,7 +1069,7 @@ While the document can be edited:
   classes={{
     nodes: { tableHeader: "font-semibold", tableCell: "px-3 py-2" },
     selectedCell: "bg-primary/10",
-    tableGrip: "bg-muted-foreground/60 rounded-full",
+    tableGrip: "bg-muted-foreground/60 group-hover:bg-primary rounded-full",
   }}
 />
 ```

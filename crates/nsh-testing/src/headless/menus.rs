@@ -61,6 +61,7 @@ impl Headless {
                 .context_menu_listener(target)
                 .map(RightClick::Listener)
         };
+        self.mouse_button(target, at, EventKind::MouseDown, MouseButton::Right, false);
         let consumed = to.is_some()
             || (self.environment.idiom != Idiom::Terminal
                 && self.screen.native_context_menu_consumes(target));
@@ -90,19 +91,7 @@ impl Headless {
             }
         }
         // A click releases its button, as the desktop hosts report it.
-        for id in self.screen.mouse_up_targets(target) {
-            let origin = self
-                .screen
-                .bounds_in_root(id)
-                .map_or(Default::default(), |b| b.origin);
-            let event = MouseEvent::released(
-                point(at.x - origin.x, at.y - origin.y),
-                at,
-                self.held,
-                MouseButton::Right,
-            );
-            self.send(id, EventKind::MouseUp, EventPayload::Mouse(event));
-        }
+        self.mouse_button(target, at, EventKind::MouseUp, MouseButton::Right, false);
         if !consumed && self.screen.bounds_in_root(target).is_some() {
             let sequence = nsh_core::input::next_aux_sequence();
             for id in self.screen.aux_click_targets(target) {
@@ -127,7 +116,7 @@ impl Headless {
     /// or forward `button` pressed and released over what `selector` names
     /// (at `at` in it, else its middle), on a desktop or the web. As the
     /// hosts report it, the view and every view around it listening hear
-    /// `onMouseUp` with that `button` followed by `onAuxClick` unless back
+    /// `onMouseDown` and `onMouseUp` with that `button` followed by `onAuxClick` unless back
     /// navigation consumed it, and nothing hears a press; the back button goes
     /// back as well, as browsers do. A terminal reports the middle button
     /// alone.
@@ -194,6 +183,7 @@ impl Headless {
             self.uncovered(control, selector, page)?;
         }
         self.activate_window_of(target);
+        self.mouse_button(target, page, EventKind::MouseDown, button, true);
         // The back button goes back, as browsers do: on the desktops' hosts
         // as it goes down, on the web the page's history when it has one.
         let consumed = if button == MouseButton::Back {
@@ -205,11 +195,7 @@ impl Headless {
         } else {
             false
         };
-        for id in self.screen.mouse_up_targets(target) {
-            let inside = self.screen.local_point(id, page).unwrap_or_default();
-            let event = MouseEvent::released(inside, page, self.held, button);
-            self.send(id, EventKind::MouseUp, EventPayload::Mouse(event));
-        }
+        self.mouse_button(target, page, EventKind::MouseUp, button, true);
         if !consumed
             && self.screen.bounds_in_root(target).is_some()
             && let Some(aux) = nsh_core::AuxClickButton::from_mouse_button(button)
@@ -223,6 +209,34 @@ impl Headless {
             }
         }
         self.done()
+    }
+
+    /// `kind` (`onMouseDown`, `onMouseUp`) of `button` over `target`, for
+    /// it and the views around it that listen. `drawn`: `page` is where the
+    /// target is drawn, its transforms undone in each view.
+    fn mouse_button(
+        &mut self,
+        target: nsh_core::NodeId,
+        page: nsh_core::geometry::Point<nsh_core::geometry::Points>,
+        kind: EventKind,
+        button: MouseButton,
+        drawn: bool,
+    ) {
+        for id in self.screen.mouse_button_targets(target, kind) {
+            let inside = if drawn {
+                self.screen.local_point(id, page).unwrap_or_default()
+            } else {
+                let origin = self.screen.bounds_in_root(id);
+                let origin = origin.map_or(Default::default(), |b| b.origin);
+                point(page.x - origin.x, page.y - origin.y)
+            };
+            let event = if kind == EventKind::MouseDown {
+                MouseEvent::pressed(inside, page, self.held, button)
+            } else {
+                MouseEvent::released(inside, page, self.held, button)
+            };
+            self.send(id, kind, EventPayload::Mouse(event));
+        }
     }
 
     /// Whether a right click goes where macOS, Windows and Linux send it

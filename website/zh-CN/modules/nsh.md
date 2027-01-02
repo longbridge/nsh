@@ -2455,7 +2455,17 @@ Rust 代码使用 `nsh_core::prelude` 的 `media_metadata`、`set_media_metadata
 
 ### MediaSession.setActionHandler
 
-`MediaSession.setActionHandler(action, handler)` 为 `"play"`、`"pause"` 或 `"stop"` 注册或清除（传 `null`）处理函数。对同一动作再次调用会替换之前的处理函数。清除所有处理函数并将 `metadata` 设为 `null`、`playbackState` 设为 `"none"` 后会释放系统媒体会话。
+`MediaSession.setActionHandler(action, handler)` 为 `"play"`、`"pause"`、`"stop"`、`"nexttrack"` 或 `"previoustrack"` 注册或清除（传 `null`）处理函数。对同一动作再次调用会替换之前的处理函数。清除所有处理函数并将 `metadata` 设为 `null`、`playbackState` 设为 `"none"` 后会释放系统媒体会话。
+
+应用决定“上一首”的具体行为，以及何时提供切歌按钮。播放队列或当前曲目变化时，更新这两个处理函数。例如，播放到最后一首时，为下一首传入 `null`。
+
+```tsx
+MediaSession.setActionHandler("nexttrack", hasNext ? playNext : null);
+MediaSession.setActionHandler("previoustrack", hasPrevious ? playPrevious : null);
+```
+
+Rust 使用同一组处理函数，动作分别为 `MediaSessionAction::NextTrack` 和 `MediaSessionAction::PreviousTrack`。
+在 Android 上，三个按钮都可用时，紧凑通知依次显示上一首、播放或暂停、下一首。若还注册了停止动作，展开通知即可看到停止按钮。
 
 ## UrlScheme
 
@@ -2693,7 +2703,7 @@ UrlScheme.on("change", ({ url }) => tab.set(tabOf(url)));
 
 两个原语负责出声，各管一类音频。`Sound` 是短音效（点击、提示、告警）：一次解码进内存，之后可以播放任意多次、彼此叠加，调用后一帧之内开始发声——提前加载，在事件处理里播放。`AudioPlayer` 播放长音频（语音消息、音乐、录音），边播边从源读取，具备播放器的状态：位置、时长、暂停、跳转、速率和循环。macOS 和 iOS 用 AVFoundation 播放（音效用 `AVAudioEngine`，播放器用 `AVPlayer`；iOS 上音频会话为 `ambient`，与其他应用的声音混音并遵循静音开关），Windows 用 XAudio2 和 Media Foundation，Android 用 `SoundPool` 和 `MediaPlayer`，Linux 的音效用 GStreamer、播放器用 GTK 的媒体流（播放器的速率保持为 1），Web 用 Web Audio API 和音频元素（页面上用户第一次操作之后才出声）。在平台可能不出声的地方先检查 `Sound.available()`；那里 `load` 和 `play()` 以 `"unavailable"` 失败。Rust 代码调用 `nsh_core::prelude` 的 `load_sound` 和 `audio_player`；TSX 从 `nsh` 导入 `Sound` 和 `AudioPlayer`。
 
-在 Android 上，拔下耳机或蓝牙耳机断开时播放器会暂停：`state` 变为 `"paused"`，调用 `play()` 继续播放。
+在 Android 上，拔下耳机或蓝牙耳机断开时播放器会暂停：`state` 变为 `"paused"`，调用 `play()` 继续播放。播放器在播放期间持有音频焦点：其他应用暂时拿走焦点时（来电、导航提示）它暂停，焦点回来后继续播放；如果这期间拔下了耳机，则保持暂停。Android 拒绝给予焦点时（例如通话期间），调用 `play()` 后它保持 `"paused"`，返回的 Promise 等到播放器真正播放时才完成。应用在后台时，Android 15 会拒绝所有没有前台服务的应用，这时 `play()` 仍会播放，播放列表可以接着放下一首。
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
@@ -3426,7 +3436,7 @@ iOS 与 macOS 一致（`mod` 是 Command），Android 与 Windows、Linux 一致
 | 平台 | 保留 |
 |---|---|
 | macOS、iOS | Cmd+Q（退出）、Cmd+H（隐藏）、Option+Cmd+H（隐藏其他）、Cmd+M（最小化）、Ctrl+Cmd+F（全屏） |
-| Linux、Windows、Android | Ctrl+Q（退出）、Alt+F4（关闭）、F11（全屏） |
+| Linux、Windows、Android | Ctrl+Q（在 Linux 上退出）、Alt+F4（关闭）、F11（全屏） |
 | Web | 无（浏览器保留它自己的按键） |
 
 ### 输入时
@@ -3815,7 +3825,9 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI 用 `gpu_view().renderer(Spinner::default)`（或 `.renderer_named("app/spinner")`）放置 GPU 视图，用 `.prop(name, value)` 设置属性，用 `.bind_animated_prop(name, &value)` 绑定动画值，用 `.on_native_event(…)` 接收事件。
 
-帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。窗口里不再有 GPU 视图一段时间后，设备占用的内存会归还，之后的视图在 `prepare` 中拿到新的设备：GPU 资源在 `prepare` 中创建，不要沿用之前渲染器的。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS 和 Android 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
+帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。窗口里不再有 GPU 视图一段时间后，设备占用的内存会归还，之后的视图在 `prepare` 中拿到新的设备：GPU 资源在 `prepare` 中创建，不要沿用之前渲染器的。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS、Android 和 Web 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
+
+在 Web 上，发布的应用使用 WebGPU 绘制，在没有 WebGPU 的浏览器中使用 WebGL 2：只有这些浏览器会下载所需的代码。WebGL 2 没有计算通道和存储缓冲区。需要它们的渲染器会触发 `onError`；可以不依赖它们的渲染器在 `prepare` 中读取 `cx.adapter()` 的 `get_info().backend` 和 `cx.device().limits()`。边长超过 `max_texture_dimension_2d` 像素的视图在这里同样会触发 `onError`，变小后恢复绘制。
 
 ## Accessibility
 

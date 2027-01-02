@@ -26,6 +26,7 @@ use tokio::runtime::Handle;
 use crate::{
     AlertDialogRequest, Command, NodeId, ROOT_ID, StatusBarSetting,
     geometry::{DevicePixels, Size},
+    ops::Prop,
     time::Instant,
 };
 
@@ -73,6 +74,21 @@ pub(crate) enum Action {
         takes: bool,
     },
     Command(NodeId, Command),
+    /// A prop a ref sets on its element's node
+    /// ([`super::ElementRef::__correct_on_press`]).
+    SetProp(NodeId, Prop),
+    /// The updater restarts the app into what it installed or downloaded:
+    /// `Application.restart()`'s command, but NSH's own, so it needs no
+    /// `application` capability (`Core::updater_restart`).
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    UpdaterRestart,
     /// A listener a ref adds to its element's node, or takes off it
     /// ([`super::ElementRef::listen_mouse_move`]).
     Listen {

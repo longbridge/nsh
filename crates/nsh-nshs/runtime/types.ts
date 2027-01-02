@@ -207,7 +207,7 @@ export interface OverlayProps extends CommonProps, OverlayHostProps {
  * accessibility, its tooltip, whether it is a stop of Tab, layout events, desktop file drops on it, the mouse over it, a context menu
  * asked for over it, the keyboard focus coming into it and leaving it, the text an input method committed into it and that composition's progress, the actions assistive technologies perform, the platform-only props
  * (`android={{ ripple }}`) and the ref (`ref.command(name, args)`). */
-export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "accessible" | "accessibilityLabel" | "accessibilityHint" | "accessibilityDescription" | "role" | "accessibilityState" | "accessibilityValue" | "accessibilityElementsHidden" | "importantForAccessibility" | "accessibilityLiveRegion" | "accessibilityActions" | "accessibilityLevel" | "accessibilityActiveDescendant" | "accessibilityControls" | "accessibilityDescribedBy" | "tooltip" | "focusable" | "onLayout" | "onFileDragEnter" | "onFileDragOver" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseUp" | "onContextMenu" | "onFocusIn" | "onFocusOut" | "onAccessibilityAction" | "onTextInput" | "onCompositionChange" | "ios" | "android" | "macos" | "windows" | "desktop" | "web" | "ref"]?: ViewProps[K] };
+export type ComponentHostProps = { [K in "class" | "classList" | "style" | "activeStyle" | "hoverStyle" | "focusStyle" | "focusWithinStyle" | "focusVisibleStyle" | "disabledStyle" | "testID" | "accessible" | "accessibilityLabel" | "accessibilityHint" | "accessibilityDescription" | "role" | "accessibilityState" | "accessibilityValue" | "accessibilityElementsHidden" | "importantForAccessibility" | "accessibilityLiveRegion" | "accessibilityActions" | "accessibilityLevel" | "accessibilityActiveDescendant" | "accessibilityControls" | "accessibilityDescribedBy" | "tooltip" | "focusable" | "onLayout" | "onFileDragEnter" | "onFileDragOver" | "onFileDragLeave" | "onFileDrop" | "onMouseEnter" | "onMouseMove" | "onMouseLeave" | "onMouseDown" | "onMouseUp" | "onContextMenu" | "onFocusIn" | "onFocusOut" | "onAccessibilityAction" | "onTextInput" | "onCompositionChange" | "ios" | "android" | "macos" | "windows" | "desktop" | "web" | "ref"]?: ViewProps[K] };
 
 /** An operating system (`platform.os`). */
 export type OS = "ios" | "android" | "macos" | "windows" | "linux" | "web";
@@ -638,7 +638,7 @@ export interface PressEvent {
   clickCount: number;
 }
 
-/** Where the mouse is over a view, or where a button was released over it: the payload of `onMouseEnter`, `onMouseMove`, `onMouseLeave` and `onMouseUp` (GPUI's `MouseMoveEvent`). */
+/** Where the mouse is over a view, or where a button was pressed or released: the payload of `onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseDown` and `onMouseUp` (GPUI's `MouseMoveEvent`). */
 export interface MouseEvent {
   /** Position in the view (its transforms undone). */
   position: Point;
@@ -647,7 +647,7 @@ export interface MouseEvent {
   modifiers: Modifiers;
   /** The button held down (a drag), or `null`. */
   pressedButton: MouseButton | null;
-  /** The button that changed at this event: the released one on `onMouseUp`, `null` on a move. */
+  /** The button that changed at this event: the pressed one on `onMouseDown`, the released one on `onMouseUp`, `null` on a move. */
   button: MouseButton | null;
   /** `"mouse"`, or `"pen"` for a pen over a tablet; `"touch"` for a hover Android reports with a finger. */
   pointerType: PointerType;
@@ -796,7 +796,7 @@ export interface WebViewDownload {
 }
 
 /** What an element is, for assistive technologies (`role`). */
-export type AccessibilityRole = "none" | "button" | "link" | "search" | "textbox" | "image" | "imagebutton" | "keyboardkey" | "text" | "adjustable" | "header" | "summary" | "alert" | "status" | "checkbox" | "combobox" | "menu" | "menubar" | "menuitem" | "progressbar" | "radio" | "radiogroup" | "scrollbar" | "spinbutton" | "switch" | "tab" | "tablist" | "timer" | "toolbar" | "list" | "grid" | "table" | "row" | "cell" | "columnheader" | "rowgroup" | "listbox" | "option" | "group" | "region" | "navigation" | "tree" | "treeitem" | "menuitemcheckbox" | "menuitemradio" | "dialog" | "alertdialog" | "tabpanel";
+export type AccessibilityRole = "none" | "button" | "link" | "search" | "textbox" | "image" | "imagebutton" | "keyboardkey" | "text" | "adjustable" | "header" | "summary" | "alert" | "status" | "checkbox" | "combobox" | "menu" | "menubar" | "menuitem" | "progressbar" | "radio" | "radiogroup" | "scrollbar" | "spinbutton" | "switch" | "tab" | "tablist" | "timer" | "toolbar" | "list" | "grid" | "table" | "row" | "cell" | "columnheader" | "rowgroup" | "listbox" | "option" | "group" | "region" | "navigation" | "tree" | "treeitem" | "menuitemcheckbox" | "menuitemradio" | "dialog" | "alertdialog" | "tabpanel" | "splitter";
 
 /** The state assistive technologies report (`accessibilityState`). */
 export interface AccessibilityState {
@@ -813,6 +813,8 @@ export interface AccessibilityState {
   hasPopup?: boolean;
   /** The content does not pass the app's checks (ARIA's `aria-invalid`): a rejected field. */
   invalid?: boolean;
+  /** User input or selection is required before submission (ARIA's `aria-required`). */
+  required?: boolean;
 }
 
 /** How an overlay lines up with its anchor along the side it is on (`align`), as `gpui-base`'s `Align`: `start` and `end` follow the layout direction above or below the anchor. */
@@ -864,7 +866,7 @@ export type KeyboardAppearance = "default" | "light" | "dark";
 export type KeyboardDismissMode = "none" | "on-drag" | "interactive";
 
 /** Keyboard layout of an input (`keyboardType`). */
-export type KeyboardType = "default" | "number-pad" | "decimal-pad" | "numeric" | "numbers-and-punctuation" | "email-address" | "phone-pad" | "url";
+export type KeyboardType = "default" | "number-pad" | "decimal-pad" | "numeric" | "numbers-and-punctuation" | "ascii-capable" | "email-address" | "phone-pad" | "url";
 
 /** Where a list rests (`alignment`), as GPUI's `ListAlignment`. */
 export type ListAlignment = "top" | "bottom";
@@ -1100,7 +1102,9 @@ export interface HostProps {
   onWheel?: (e: WheelEvent) => void;
   /** A touchpad pinch over the view (or a view inside it); macOS, Linux, the GPUI backend and Safari (Windows and the other browsers report a touchpad pinch as Control + wheel: `onWheel`). The nearest listener hears it; a listener nearer than any view that pinches natively takes it, and nothing zooms natively. A pinch stays on the view its start went to. Fingers pinching a touchscreen are `onPinchStart`'s. */
   onPinch?: (e: PinchEvent) => void;
-  /** A mouse button was released over the view (or a view inside it): which button (`e.button`), where, and with the modifiers. The primary button's release also reports `onPressUp`. Desktops, the terminal and the web; a release outside the view is not reported. */
+  /** A mouse button went down over the view (or a view inside it): which button (`e.button`), where, and with the modifiers; before the `onPressDown` or `onContextMenu` of the same press. The view then hears that button's `onMouseUp` wherever it is released, outside the view and the window too. Desktops, the terminal and the web; fingers report `onPressDown` and `onTouch`. */
+  onMouseDown?: (e: MouseEvent) => void;
+  /** A mouse button was released over the view (or a view inside it): which button (`e.button`), where, and with the modifiers. The primary button's release also reports `onPressUp`. Desktops, the terminal and the web; a release outside the view is reported only to a view whose `onMouseDown` heard the press. */
   onMouseUp?: (e: MouseEvent) => void;
   /** A non-primary mouse button was pressed and released within the press slop without an existing action (such as a context menu or back navigation) taking either transition: which button (`e.button`, with `e.nativeButton` when `"other"`), where, and with the modifiers. Dispatched after `onMouseUp`, bubbling inside out from the nearest live view shared by the press and release hit paths to enabled listening ancestors. Desktops, the terminal and the web. */
   onAuxClick?: (e: AuxClickEvent) => void;
@@ -1235,7 +1239,7 @@ export interface ImageHostProps {
   onProgress?: (e: { loaded: number; total: number }) => void;
   /** The source image's size in pixels (not the decoded, downsampled one). */
   onLoad?: (e: { size: PixelSize }) => void;
-  /** The source failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` for a web view where the platform shows none (`WebView.available()`), and `"ERR_NSH_WEBVIEW_TERMINATED"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source). */
+  /** The source failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities do not grant its URL (`network`). */
   onError?: (e: { message: string; code?: string }) => void;
   /** After `onLoad` or `onError`. */
   onLoadEnd?: () => void;
@@ -1473,6 +1477,8 @@ export interface NavPageHostProps {
   animation?: ScreenAnimation;
   /** What the status bar shows while the page or dialog is up (iOS and Android; ignored on the desktops and the web), as a view controller's `preferredStatusBarStyle` decides it on iOS. The most recently shown page or dialog wins, field by field, over the pages below it and over the app's default (`nsh.json` `statusBar`). Pages and dialogs share it. */
   statusBar?: StatusBar;
+  /** The page or dialog fills the screen (iOS and Android; ignored on the desktops and the web): `true` hides the status bar whatever its `statusBar` says, and with it Android's navigation bar, which a swipe from the edge shows for a moment, and iOS's home indicator, which shows again on a touch. Not set, it is what the page or dialog below says, as the fields of `statusBar`; the bars come back when the page or dialog that hid them goes. */
+  systemBarsHidden?: boolean;
   /** The page started to come in (`closing` false: pushed) or go (`closing` true: popped, or a back gesture began). Followed by `onTransitionEnd`, or `onGestureCancel` when the user lets a back gesture go; a page that changes at once hears both together. */
   onTransitionStart?: (e: { closing: boolean }) => void;
   /** The page finished coming in or going: its motion ended (`onDismiss` says its route is gone). */
@@ -1513,6 +1519,8 @@ export interface DialogHostProps {
   transitionShader?: { source: string; uniforms?: Record<string, ShaderUniform>; duration?: number };
   /** What the status bar shows while the page or dialog is up (iOS and Android; ignored on the desktops and the web), as a view controller's `preferredStatusBarStyle` decides it on iOS. The most recently shown page or dialog wins, field by field, over the pages below it and over the app's default (`nsh.json` `statusBar`). Pages and dialogs share it. */
   statusBar?: StatusBar;
+  /** The page or dialog fills the screen (iOS and Android; ignored on the desktops and the web): `true` hides the status bar whatever its `statusBar` says, and with it Android's navigation bar, which a swipe from the edge shows for a moment, and iOS's home indicator, which shows again on a touch. Not set, it is what the page or dialog below says, as the fields of `statusBar`; the bars come back when the page or dialog that hid them goes. */
+  systemBarsHidden?: boolean;
   /** `"pageSheet"` / `"formSheet"` keep what is behind visible (iOS; ignored on Android, the desktops and the web, where a dialog is a transparent layer over the window and the app's popup and backdrop are all it shows). */
   presentation?: ModalPresentation;
   /** Escape and the Android back button close it natively (default true); either way they call `onCancel`. */
@@ -1577,8 +1585,8 @@ export interface WebViewHostProps {
   zoomable?: boolean;
   onLoadStart?: (e: WebViewNavigation) => void;
   onLoad?: (e: WebViewNavigation) => void;
-  /** The source failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` for a web view where the platform shows none (`WebView.available()`), and `"ERR_NSH_WEBVIEW_TERMINATED"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source). */
-  onError?: (e: { message: string; code?: string }) => void;
+  /** The page failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities (`webview`) or `allowNavigation` do not grant it, `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` where the platform shows no web view (`WebView.available()`), and `"ERR_NSH_WEBVIEW_TERMINATED"` when the page's process ended (it shows no page until `reload()`, `load()` or a new source). `url` is the address of a navigation that was refused; on Android also of a page that failed to load, without a `code`. */
+  onError?: (e: { message: string; code?: string; url?: string }) => void;
   /** The page called `window.nsh.postMessage(data)`. */
   onMessage?: (e: { data: string }) => void;
   onNavigationStateChange?: (e: WebViewNavigation) => void;
@@ -1623,7 +1631,7 @@ export interface VideoHostProps {
   onLoadStart?: () => void;
   onProgress?: (e: { currentTime: number; duration: number }) => void;
   onLoad?: (e: { duration: number; size: PixelSize }) => void;
-  /** The source failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` for a web view where the platform shows none (`WebView.available()`), and `"ERR_NSH_WEBVIEW_TERMINATED"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source). */
+  /** The source failed to load. `code` is `"ERR_ACCESS_DENIED"` when the app's capabilities do not grant its URL (`network`). */
   onError?: (e: { message: string; code?: string }) => void;
   onEnd?: () => void;
   onBuffer?: (e: { isBuffering: boolean }) => void;

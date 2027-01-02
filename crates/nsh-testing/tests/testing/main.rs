@@ -801,7 +801,7 @@ fn a_removed_item_whose_ref_the_app_keeps_leaves_its_group_and_menu() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 11);
+    assert_eq!(results.len(), 12);
 }
 
 #[test]
@@ -1034,7 +1034,7 @@ fn headless_desktops_play_the_platform_s_windows() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 13);
+    assert_eq!(results.len(), 15);
 }
 
 #[test]
@@ -1550,6 +1550,7 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
 
 mod component_order;
 mod controlled_input;
+mod data_table_reuse;
 mod drag;
 mod drag_escape;
 mod list_reclaim;
@@ -1558,6 +1559,7 @@ mod region_twice;
 mod scroll_ownership;
 mod scrollbar;
 mod select_all;
+mod stand_ins;
 
 /// #5306: a child JS moves into a new view inside a `Button` leaves the
 /// button's own children.
@@ -1702,7 +1704,7 @@ fn a_test_presses_with_the_middle_and_side_buttons() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 8);
+    assert_eq!(results.len(), 9);
 }
 
 #[test]
@@ -2550,4 +2552,18 @@ fn wait_until_fails_immediately_on_exit_and_js_error() {
     let (err, elapsed) = trigger_on_second_poll(error_bundle, "after error");
     assert!(err.contains("boom during wait"), "{err}");
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[test]
+fn back_goes_back_in_the_focused_window() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/back-window");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 15);
 }

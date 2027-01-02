@@ -32,6 +32,9 @@
 // by default `nsh-<name>.bin` next to this file), `prepareChunk(id)` (a
 // promise for what chunk `id` needs once it
 // runs, such as fonts for `readAsset`; awaited with the chunk's download),
+// `locales` (the translations of a bundle that has none itself, a file per
+// language: `tables`, those the page fetched already, `load(tag)`, a promise
+// of another one, and `chosen(tag)`, told what `setLocale` set),
 // `prefetched(url)` (a response promise the page already requested for a
 // side module's `url`, taken instead of fetching it again, or undefined),
 // `dark`, `idiom` ("phone", "pad" or "desktop" instead of the one the
@@ -532,6 +535,9 @@ const KEYFRAMES = `
   -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none;
   touch-action: none; }
 .nsh-root * { box-sizing: border-box; }
+/* A style without a transition ends one that runs, as on the native backends: under CSS's initial \`all\` it would go
+   on. */
+.nsh-v, .nsh-border, .nsh-inset { transition-property: none; }
 .nsh-v { position: absolute; margin: 0; padding: 0; min-width: 0; min-height: 0; outline: 0 solid transparent; }
 /* Views drawn as document elements (headings, links, \`web={{ element }}\`) look as a view does: none of
    the browser's margins, fonts, colors, underlines or list markers. */
@@ -3259,7 +3265,7 @@ class Player {
     // (shaders) and an app's own UI sets this runtime has:
     // one linked for an app (`nsh package`) exports only those it uses.
     for (const name of Object.keys(instance.exports)) {
-      if (name === "nsh_feature_gpu") continue;
+      if (name.startsWith("nsh_feature_gpu")) continue;
       if (/^nsh_(part|std|feature|ui_set)_/.test(name)) instance.exports[name]();
     }
     // An app's own runtime (Rust components: nsh.json "rust") registers
@@ -7681,7 +7687,7 @@ class Player {
 
   /**
    * A GPU view (`gpu`): while the app's runtime runs its renderer (`drawn`),
-   * a WebGPU canvas first among its children, inheriting its corners, which
+   * a canvas first among its children, inheriting its corners, which
    * the renderer draws into (`nsh-gpu`, `memory.__nshGpuCanvases`). Its
    * size in device pixels (`devicePixelContentBoxSize` where there is one,
    * times zoom) and whether it is in sight go back to the runtime, which
@@ -7696,13 +7702,8 @@ class Player {
     }
     // A web package defers the backend, not registration or prop updates.
     // A whole module has the gate already and checks WebGPU in Rust.
-    const gate = "nsh_feature_gpu";
-    if (this.options.sides?.[gate]) {
-      if (!navigator.gpu) {
-        if (!this.warnedGpu) this.wasm.nsh_gpu_unavailable();
-        this.warnedGpu = true;
-        return;
-      }
+    const load = (gate) => {
+      if (!this.options.sides?.[gate]) return this.wasm[gate]?.();
       // One shared request, one failure notification for all waiting views.
       const first = !this.sideLoads.has(gate);
       const load = this.loadSide(gate, this.options.sides);
@@ -7710,7 +7711,22 @@ class Player {
         console.warn("[nsh]", err);
         this.wasm.nsh_gpu_load_failed();
       });
-    } else this.wasm[gate]?.();
+    };
+    // Without WebGL 2 either there is nothing to load.
+    if (this.options.sides?.nsh_feature_gpu && !navigator.gpu && !this.webgl2()) {
+      if (!this.warnedGpu) this.wasm.nsh_gpu_unavailable();
+      this.warnedGpu = true;
+      return;
+    }
+    // The runtime asks for it when WebGPU gives no device.
+    this.wasm.memory.__nshGpuWebgl ??= () => {
+      if (!this.webgl2()) return this.wasm.nsh_gpu_unavailable();
+      this.gpuWebgl = true;
+      load("nsh_feature_gpu_webgl");
+    };
+    load("nsh_feature_gpu");
+    // A download of it that failed is tried again for a new renderer.
+    if (this.gpuWebgl) load("nsh_feature_gpu_webgl");
     // A replacement renderer can retry a failed download on the same canvas.
     if (el._gpuCanvas) return;
     const canvas = document.createElement("canvas");
@@ -9311,6 +9327,17 @@ class Player {
       if (t && gl) gl.deleteTexture(t);
       s.textures[input] = null;
     }
+  }
+
+  // Whether this browser draws WebGL 2, asked once and only without WebGPU.
+  webgl2() {
+    if (this._webgl2 === undefined) {
+      const gl = document.createElement("canvas").getContext("webgl2");
+      this._webgl2 = !!gl;
+      // A page has only a few contexts.
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    }
+    return this._webgl2;
   }
 
   /** The shared WebGL 2 context; `null` where there is none (said once). */
@@ -14489,7 +14516,7 @@ class Player {
         break;
       case "mediaSessionMetadata": this.setMediaSessionMetadata(args[0], args[1], args[2]); break;
       case "mediaSessionPlaybackState": this.setMediaSessionPlaybackState(args[0]); break;
-      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2]); break;
+      case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2], args[3], args[4]); break;
       case "audioLoad": this.audioLoad(args[0], () => this.audioBytesFromBase64(args[1]), args[3]); break;
       case "audioLoadUrl": this.audioLoad(args[0], () => this.audioFetch(args[1], args[2]), args[3]); break;
       case "audioPlay": this.audioPlay(args[0], args[1], args[2]); break;
@@ -15156,7 +15183,7 @@ class Player {
   }
 
   // `MediaSession` (`navigator.mediaSession`): metadata, playbackState and
-  // transport action handlers (`play`, `pause`, `stop`).
+  // transport action handlers.
   setMediaSessionMetadata(title, artist, album) {
     if (!this.mediaSession || !navigator?.mediaSession) return;
     this.mediaSessionDirty = true;
@@ -15186,11 +15213,14 @@ class Player {
     }
   }
 
-  setMediaSessionActions(play, pause, stop) {
+  setMediaSessionActions(play, pause, stop, nextTrack, previousTrack) {
     if (!this.mediaSession || !navigator?.mediaSession) return;
     this.mediaSessionDirty = true;
     const app = this.app;
-    for (const [action, enabled] of [["play", play], ["pause", pause], ["stop", stop]]) {
+    for (const [action, enabled] of [
+      ["play", play], ["pause", pause], ["stop", stop],
+      ["nexttrack", nextTrack], ["previoustrack", previousTrack],
+    ]) {
       try {
         navigator.mediaSession.setActionHandler(
           action,
@@ -15208,7 +15238,7 @@ class Player {
     if (typeof navigator === "undefined" || !navigator?.mediaSession) return;
     try { navigator.mediaSession.metadata = null; } catch {}
     try { navigator.mediaSession.playbackState = "none"; } catch {}
-    for (const action of ["play", "pause", "stop"]) {
+    for (const action of ["play", "pause", "stop", "nexttrack", "previoustrack"]) {
       try { navigator.mediaSession.setActionHandler(action, null); } catch {}
     }
   }
@@ -16267,24 +16297,61 @@ class Player {
   }
 
   /**
+   * `onMouseDown` of the views under the mouse and the views they are in
+   * (inside out), with the button pressed. They hear its release wherever
+   * it happens (`mouseUp`).
+   */
+  buttonDown(e) {
+    const button = MOUSE_BUTTON_NAMES[e.button];
+    // Pressed again: the browser kept its last release, and no move told.
+    this.buttonsLost(e, button);
+    const target = button && e.target && this.root.contains(e.target) ? this.viewOf(e.target) : null;
+    if (!target) return;
+    const heard = this.ancestors(target).filter((el) => el._events?.has("onMouseDown"));
+    if (!heard.length) return;
+    (this.buttonsDown ??= new Map()).set(button, heard);
+    for (const el of heard) this.tellButton(el, "onMouseDown", button, e);
+  }
+
+  /**
    * `onMouseUp` of the views under the mouse and the views they are in
-   * (inside out), with the button released. A `pointercancel` releases
-   * nothing.
+   * (inside out), and of those that heard the button go down, with the
+   * button released. A `pointercancel` releases only the latter.
    */
   mouseUp(e) {
     // A `button` this build cannot name is no release to report: the engine
     // drops such a payload too, and a real mouse only reports 0-4.
     const button = MOUSE_BUTTON_NAMES[e.button];
     if (!button) return;
+    const held = this.buttonsDown?.get(button);
+    if (held) this.buttonsDown.delete(button);
     const target = document.elementFromPoint(e.clientX, e.clientY);
-    if (!target || !this.root.contains(target)) return;
-    for (const el of this.ancestors(this.viewOf(target))) {
-      if (!el._events?.has("onMouseUp")) continue;
-      const payload = this.mouseEvent(el, e);
-      if (!payload) continue;
-      payload.button = button;
-      this.event(el._id, "onMouseUp", payload);
+    const over = target && this.root.contains(target) ? this.ancestors(this.viewOf(target)) : [];
+    if (held) for (const el of held) {
+      if (!over.includes(el) && this.isLiveAuxView(el)) this.tellButton(el, "onMouseUp", button, e);
     }
+    for (const el of over) this.tellButton(el, "onMouseUp", button, e);
+  }
+
+  /** The buttons that `e` says are no longer held, and the one it says is
+   * `pressed` anew, go up for the views that heard them go down: all of
+   * them on a `pointercancel`. */
+  buttonsLost(e, pressed) {
+    if (!this.buttonsDown?.size) return;
+    for (const [button, views] of [...this.buttonsDown]) {
+      if (button !== pressed && MOUSE_BUTTONS.some(([bit, name]) => name === button && e.buttons & bit)) continue;
+      this.buttonsDown.delete(button);
+      for (const el of views) if (this.isLiveAuxView(el)) this.tellButton(el, "onMouseUp", button, e);
+    }
+  }
+
+  /** `kind` (`onMouseDown`, `onMouseUp`) of `el`, if it listens. */
+  tellButton(el, kind, button, e) {
+    if (!el._events?.has(kind)) return;
+    const payload = this.mouseEvent(el, e);
+    if (!payload) return;
+    payload.button = button;
+    this.event(el._id, kind, payload);
   }
 
   /** The `onAuxClick` button descriptor for DOM `button`, or null for the
@@ -16570,8 +16637,9 @@ class Player {
         if (!this.isMouseButtonHeld(e)) {
           this.mouseUp(e);
           if (e.button > 0) this.auxUp(e);
-        } else if (e.button > 0) {
-          this.auxDown(e);
+        } else {
+          this.buttonDown(e);
+          if (e.button > 0) this.auxDown(e);
         }
       }
       this.hover = [e.clientX, e.clientY];
@@ -16927,9 +16995,29 @@ class Player {
       if (e.key === "Enter") this.keyPressEnd(true);
       return;
     }
-    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey && (this.overlayTab(e.shiftKey, focus) || this.trapTab(e.shiftKey, focus))) {
-      e.preventDefault();
-      return;
+    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (this.overlayTab(e.shiftKey, focus) || this.trapTab(e.shiftKey, focus)) {
+        e.preventDefault();
+        return;
+      }
+      // Native Shift+Tab from a view's hidden IME proxy (a child of the view)
+      // would land on the view itself, whose focus handler immediately
+      // redirects back to the proxy. Move focus to the owner without firing a
+      // blur/focus pair so the browser steps to the stop before the owner.
+      if (e.shiftKey && focus?._imeOwner && document.activeElement === focus) {
+        const owner = focus._imeOwner;
+        focus._imeDetaching = true;
+        owner._imeRestoring = true;
+        try {
+          owner.focus({ preventScroll: true });
+        } finally {
+          owner._imeRestoring = false;
+          focus._imeDetaching = false;
+        }
+        setTimeout(() => {
+          if (document.activeElement === owner && owner._textInput) this.activateImeProxy(owner);
+        });
+      }
     }
     const dialog = this.dialogs?.[this.dialogs.length - 1];
     if (dialog) {
@@ -16974,10 +17062,12 @@ class Player {
     const stops = [...modal.querySelectorAll(TAB_STOPS)]
       .filter((el) => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length > 0);
     if (!stops.length) return false;
-    const at = stops.indexOf(focus?.closest?.(TAB_STOPS) ?? focus);
-    const inside = at >= 0 && modal.contains(focus);
+    const active = focus?._imeOwner ?? focus;
+    const at = stops.indexOf(active?.closest?.(TAB_STOPS) ?? active);
+    const inside = at >= 0 && modal.contains(active);
     if (inside && (back ? at > 0 : at < stops.length - 1)) return false;
-    stops[back ? stops.length - 1 : 0].focus();
+    const target = stops[back ? stops.length - 1 : 0];
+    if (target !== active) target.focus();
     return true;
   }
 
@@ -17000,13 +17090,14 @@ class Player {
     const overlays = [...tabAfters].filter((el) => scope.contains(el));
     if (!overlays.length && !this.restacked) return false;
     const order = this.tabStops(scope, true);
-    if (!scope.contains(focus)) {
+    const active = focus?._imeOwner ?? focus;
+    if (!scope.contains(active)) {
       // From outside the modal: to the stop at its end the key goes to.
       if (!modal || !order.length) return false;
       order[back ? order.length - 1 : 0].focus();
       return true;
     }
-    const stop = focus?.closest?.(TAB_STOPS) ?? focus;
+    const stop = active?.closest?.(TAB_STOPS) ?? active;
     const at = order.indexOf(stop);
     if (at < 0) return false;
     const dom = this.tabStops(scope, false);
@@ -17050,7 +17141,7 @@ class Player {
       return false;
     }
     if (next === near) return false;
-    next.focus();
+    if (next !== active) next.focus();
     return true;
   }
 
@@ -18940,6 +19031,7 @@ class Player {
     // fires no hover move (`modifiersChanged`).
     if (e.pointerType === "mouse") this.hoverButtons = e.buttons;
     Player.active = this;
+    if (e.pointerType === "mouse") this.buttonDown(e);
     if (e.button > 0) {
       if (e.pointerType === "mouse") this.auxDown(e);
       return;
@@ -19214,6 +19306,10 @@ class Player {
       this.auxMove(e);
       if (e.button > 0 && !this.isMouseButtonHeld(e)) this.cancelAuxButton(e.pointerId, e.button);
     }
+    // One of several buttons released outside the app is a move too, which
+    // the root does not hear; a release the browser kept (its own menu was
+    // open, another window had the mouse) shows in the next move.
+    if (this.buttonsDown?.size && e.pointerType === "mouse") this.buttonsLost(e);
     const p = this.pointers.get(e.pointerId);
     if (!p) return;
     if (p.mode === "bar") {
@@ -19501,6 +19597,7 @@ class Player {
         if (e.button > 0) this.auxUp(e);
       } else {
         this.cancelAuxPointer(e.pointerId);
+        this.buttonsLost(e);
       }
     } else if (cancelled) {
       this.cancelAuxPointer(e.pointerId);

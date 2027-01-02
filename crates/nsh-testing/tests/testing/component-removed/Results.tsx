@@ -1,4 +1,4 @@
-import { type Element, mount, signal, Text, View, type ViewRef } from "nsh";
+import { type JSX, mount, signal, Text, View, type ViewRef } from "nsh";
 import { Window } from "nsh/desktop";
 import { Input, Menu, MenuItem } from "nsh/base";
 
@@ -9,7 +9,7 @@ const shown = signal(true);
 const focused = signal("none");
 const fades = signal(false);
 let toggle: ViewRef | undefined;
-let kept: Element | undefined;
+let kept: JSX.Element;
 
 function item(name: string) {
   return (

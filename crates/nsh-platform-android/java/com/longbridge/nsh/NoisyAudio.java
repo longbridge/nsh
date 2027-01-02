@@ -10,7 +10,8 @@ import android.os.Build;
 /**
  * Tells one player that its sound is about to come out of the speaker, because the headphones were unplugged or a
  * Bluetooth headset went away ({@code AudioManager.ACTION_AUDIO_BECOMING_NOISY}): it pauses, as Android asks of
- * apps and AVFoundation does by itself. Registered only while the player is heard. On the UI thread.
+ * apps and AVFoundation does by itself. Registered only while the player is heard, or paused until another app gives
+ * the audio focus back. On the UI thread.
  */
 final class NoisyAudio {
     private final Context context;
@@ -29,7 +30,7 @@ final class NoisyAudio {
         };
     }
 
-    /** Whether the player is heard now. */
+    /** Whether the player is heard now, or will be by itself once the audio focus is back. */
     void heard(boolean heard) {
         if (heard == registered) return;
         registered = heard;

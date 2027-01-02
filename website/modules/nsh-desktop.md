@@ -200,7 +200,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controls: "app"` hides the system's window buttons in a hidden title bar, for an app that draws its own ([below](#window-buttons-of-your-own)); `"system"` (the default) keeps them. `controlsOffset` (`{ x, y }`) places macOS's traffic lights in a hidden title bar; on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header, and `y` stops where the buttons are 24 points tall; it has no effect on Linux (GTK follows the desktop's button layout). |
 | | `frame` | `"default"`, or `"none"`: no title bar or border, the app draws everything. |
 | Appearance | `colorScheme` | `"light"`, `"dark"`, or `null` (the default): its own color scheme, or the app's. Its title bar and frame, its backdrop, the menus and popovers opened from it, and inside it `colorScheme()`, `dark()`, `dark:` classes and the theme's colors follow it. See [A window's color scheme](#a-windows-color-scheme). |
-| Size | `minSize`, `maxSize` | The least and largest content size the user or `sizeToContent` may give it, `{ width, height }` in points; `null` clears it. |
+| Size | `minSize`, `maxSize` | The least and largest content size the user or `sizeToContent` may give it, `{ width, height }` in points; `null` clears it. On macOS (not yet in GPUI apps) the window also opens within them: its `defaultSize` (the platform's size without one) and the bounds `restoreBounds` kept give way to them. |
 | | `aspectRatio` | The shape the user's resizes keep the content at: width divided by height (`16 / 9`), so a video or a canvas fills the window as the user drags an edge or a corner. `null` clears it. It limits only the user's resizes: `setBounds`, `sizeToContent` and maximizing do not keep it, and the window keeps its current size until the user resizes it. Windows and macOS keep it (in GPUI apps, macOS only); Linux does not yet ([below](#aspect-ratio)). |
 | | `sizeToContent` | `true`, `"width"` or `"height"`: the window follows its content's laid-out size, natively, without JS on the path. |
 | Behavior | `resizable`, `movable`, `minimizable`, `maximizable`, `closable` | What the user may do with it. The app's requests are not limited by them. |
@@ -224,7 +224,7 @@ For screenshot selection, set `level: "screenSaver"` and list `"screenSaver"` in
 (1000). On Windows it uses the same topmost level as `"aboveDock"`. An `"overlay"` defaults to `"aboveDock"` and
 passes clicks through. Set `pointerEvents: "auto"` to receive clicks in the overlay.
 
-An attribute a platform's windows do not have is kept and has no effect there: on Linux under Wayland the compositor places and stacks windows itself, while under X11 positions, levels and `taskbar` are requested through EWMH hints.
+An attribute a platform's windows do not have is kept and has no effect there: on Linux under Wayland the compositor places and stacks windows itself, while under X11 positions, levels and `taskbar` are requested through EWMH hints. So on Wayland `level` does not keep a window above other apps. `focusable: false` has no effect on Linux, under Wayland or X11: a press on the window can take the keyboard focus from the app the user types in.
 
 ### A window's color scheme
 
@@ -586,7 +586,7 @@ before the quit mode acts; JS listeners run in a later commit, after the decisio
 A macOS Dock or Finder reopen, a later launch on Windows and Linux, or a notification press on Linux reaches `Application.on("reopen")` (Rust:
 `on_reopen`): the app opens or focuses the window it wants. NSH never shows a window of its own.
 
-The application menu's `{ role: "quit" }` item and the platform's quit key (Cmd+Q, Ctrl+Q) quit at once while nothing
+The application menu's `{ role: "quit" }` item and the platform's quit key (Cmd+Q on macOS, Ctrl+Q on Linux) quit at once while nothing
 listens to `quitRequest`. An app that asks first (unsaved changes, a running upload) listens to it with
 `Application.on("quitRequest", listener)` (Rust: `on_quit_request`), as AppKit's `applicationShouldTerminate:`: the
 Quit item, the quit key and the Dock's Quit then reach the listener and nothing quits; the app asks, then calls
@@ -1312,7 +1312,7 @@ Roles:
 
 On macOS, the first top-level menu holding a window role is the app's Window menu: macOS adds "Bring All to Front" and the open windows (by title) at its end, and keeps them up to date. The default menu bar's Window menu does the same. Other platforms have no such list.
 
-A role's item has the platform's label and shortcut unless it sets its own (macOS adds the app's name to `about`, `hide` and `quit`).
+A role's item has the platform's label and shortcut unless it sets its own (macOS adds the app's name to `about`, `hide` and `quit`). A `quit` item has Cmd+Q on macOS, Ctrl+Q on Linux (unless another item of the menu has that key) and no shortcut on Windows. On Windows and Linux, Alt+F4 is the system's key: it closes the window it is pressed in, and the app quits when that was the last one ([Quitting](#quitting)).
 
 Menu shortcuts come first, as in native apps: a key an item takes never reaches the focused text field or NSH's own keys. Only a binding of [`keymap`](./nsh.md#keymap) of the same keystroke comes before them, and the keys a focused `Editor`, `RichEditor` or `Terminal` uses itself (`mod+b` for bold). So give the editing shortcuts (`mod+c`, `mod+v`, `mod+x`, `mod+a`, `mod+z`) only to the edit roles, which pass them to the text field, and avoid keys without a modifier (`escape`, the arrows, letters), which would take them from text fields and from back navigation. On the GPUI backend, `when: "auto"` lets an item share a key with text fields: `delete` or `mod+z` choose the item while no field has the focus and edit the text while one has it.
 

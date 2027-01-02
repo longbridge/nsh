@@ -3,6 +3,7 @@
 //! plugins' filters, state updates and appended transactions.
 
 use std::{
+    any::Any,
     collections::HashMap,
     fmt,
     sync::{Arc, Mutex},
@@ -218,6 +219,12 @@ impl EditorState {
     pub fn plugin_state(&self, key: &PluginKey) -> Option<PluginState> {
         let index = *self.0.plugin_index.get(key)?;
         self.0.plugin_states[index].clone()
+    }
+
+    /// Whether some plugin's state is a `T` that `holds`.
+    pub(crate) fn any_plugin_state<T: Any>(&self, holds: impl Fn(&T) -> bool) -> bool {
+        let states = self.0.plugin_states.iter().flatten();
+        states.filter_map(|state| state.downcast_ref()).any(holds)
     }
 
     /// Whether `self` and `other` are the same state instance.
