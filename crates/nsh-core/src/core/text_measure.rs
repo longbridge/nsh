@@ -584,15 +584,23 @@ pub(super) fn text_lines<M: TextEngine>(
 /// come in order, so one walk over the text finds them all, and they are
 /// copied without converting it: a cut line can hold much more than it shows.
 fn fill_line_texts(text: &str, lines: &mut [TextLine]) {
-    let ascii = text.is_ascii();
+    let bytes = text.as_bytes();
     let (mut byte, mut unit) = (0, 0u32);
     // The byte at a UTF-16 offset; `None` inside a surrogate pair.
     let mut byte_at = |offset: u32| {
-        if ascii {
-            return Some((offset as usize).min(text.len()));
-        }
         if offset < unit {
             (byte, unit) = (0, 0);
+        }
+        while let Some(block) = bytes[byte..].first_chunk() {
+            let units = units_starting_in(block);
+            if unit + units > offset {
+                break;
+            }
+            unit += units;
+            byte += block.len();
+            while !text.is_char_boundary(byte) {
+                byte += 1;
+            }
         }
         for c in text[byte..].chars() {
             if unit >= offset {
@@ -616,6 +624,17 @@ fn fill_line_texts(text: &str, lines: &mut [TextLine]) {
             }
         };
     }
+}
+
+/// The UTF-16 units of the characters that start in `block` of a UTF-8 text:
+/// one for each, two for one of four bytes. Compiled to vector instructions.
+fn units_starting_in(block: &[u8; 64]) -> u32 {
+    let mut units = 0u8;
+    for &byte in block {
+        // Not a continuation byte (`0x80..0xc0`).
+        units += u8::from(byte as i8 >= -64) + u8::from(byte >= 0xf0);
+    }
+    units.into()
 }
 
 /// How many equal steps there are from the smallest scale of a fitted text
@@ -2074,7 +2093,9 @@ mod line_text_tests {
     /// UTF-16 gives it, in any order and from offsets inside a pair too.
     #[test]
     fn lines_get_the_characters_of_their_ranges() {
-        for text in ["", "plain words", "请用 é and 😀😀 end", "مرحبا 😀"] {
+        let long = ["plain words ", "请用排版", "é😀", "a😀请"].map(|t| t.repeat(12));
+        let short = ["", "plain words", "请用 é and 😀😀 end", "مرحبا 😀"];
+        for text in short.into_iter().chain(long.iter().map(String::as_str)) {
             let units: Vec<u16> = text.encode_utf16().collect();
             let len = units.len() as u32;
             let mut ranges = Vec::new();

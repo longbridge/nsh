@@ -2147,7 +2147,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             let list = rquickjs::Array::new(cx.clone())?;
             for (i, l) in lines.iter().enumerate() {
                 let line = rquickjs::Object::new(cx.clone())?;
-                line.set("text", l.text.as_str())?;
+                line.set("text", text_value(cx, &l.text)?)?;
                 let bounds = nsh_core::geometry::Bounds {
                     origin: nsh_core::geometry::point(l.x, l.y),
                     size: nsh_core::geometry::Size::new(l.width, l.height),
@@ -2285,6 +2285,62 @@ pub(crate) fn json_to_js(raw: *mut qjs::JSContext, json: &nsh_core::JsonValue) -
         qjs::JS_UNDEFINED
     } else {
         value
+    }
+}
+
+/// `text` as a JS string. QuickJS decodes UTF-8 a character at a time, which
+/// for a long text costs more than laying out the line: one it stores in
+/// 16-bit units is handed to it in those ([`wide_units`]).
+fn text_value<'js>(cx: &Ctx<'js>, text: &str) -> rquickjs::Result<Value<'js>> {
+    // From U+0100 on, a character's first byte is `0xc4` or more.
+    if text.is_ascii() || !text.bytes().any(|b| b >= 0xc4) {
+        return rquickjs::String::from_str(cx.clone(), text).map(rquickjs::String::into_value);
+    }
+    let units = wide_units(text);
+    // SAFETY: the units are read during the call, and the value of this
+    // context it returns moves in.
+    unsafe {
+        let value = qjs::JS_NewStringUTF16(cx.as_raw().as_ptr(), units.as_ptr(), units.len() as _);
+        if qjs::JS_IsException(value) {
+            Err(rquickjs::Error::Exception)
+        } else {
+            Ok(Value::from_raw(cx.clone(), value))
+        }
+    }
+}
+
+/// `text` in UTF-16, the three-byte characters that follow each other
+/// (Chinese, Japanese, Korean) in a loop of their own.
+fn wide_units(text: &str) -> Vec<u16> {
+    let mut units = vec![0u16; text.len()];
+    let (mut len, mut rest) = (0, text);
+    loop {
+        let mut run = 0;
+        for (c, unit) in rest.as_bytes().chunks_exact(3).zip(&mut units[len..]) {
+            if c[0] & 0xf0 != 0xe0 {
+                break;
+            }
+            *unit =
+                u16::from(c[0] & 0x0f) << 12 | u16::from(c[1] & 0x3f) << 6 | u16::from(c[2] & 0x3f);
+            run += 1;
+        }
+        len += run;
+        rest = &rest[run * 3..];
+        let mut chars = rest.chars();
+        loop {
+            let before = chars.as_str();
+            match chars.next() {
+                None => {
+                    units.truncate(len);
+                    return units;
+                }
+                Some('\u{800}'..='\u{ffff}') => {
+                    rest = before;
+                    break;
+                }
+                Some(c) => len += c.encode_utf16(&mut units[len..]).len(),
+            }
+        }
     }
 }
 
@@ -2626,6 +2682,31 @@ mod tests {
     };
 
     use super::*;
+
+    /// A string JS gets in 16-bit units is the one it gets from UTF-8.
+    #[test]
+    fn a_text_reads_the_same_from_wide_units() {
+        let host = Host::new().unwrap();
+        host.cx.with(|cx| {
+            for text in [
+                "",
+                "plain",
+                "caf\u{e9}",
+                "\u{100}",
+                "a请用😀é",
+                "请用这个，\u{7ff}\u{800}\u{ffff}\u{10000}请",
+                "مرحبا 😀",
+                "😀",
+            ] {
+                assert_eq!(wide_units(text), text.encode_utf16().collect::<Vec<_>>());
+                let same: Function = cx
+                    .eval("(a, b) => a === b && ({ [a]: 1 })[b] === 1")
+                    .unwrap();
+                let value = text_value(cx, text).unwrap();
+                assert!(same.call::<_, bool>((value, text)).unwrap(), "{text:?}");
+            }
+        });
+    }
 
     /// Cyclic garbage made in one call into JS crosses QuickJS's own
     /// threshold, and the host counts that collection.
