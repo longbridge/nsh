@@ -745,17 +745,19 @@ final class Mounter {
      * starts short by as much. The list pays the rest as it shrinks ({@code payOwed}), and the row goes with it.
      */
     private void startShort(View v, Box.Frame f, boolean waits) {
-        if (f.led != batch || !(v.getParent() instanceof ScrollBox.Content)) return;
+        if (f.led != batch) return;
         f.led = 0;
-        View list = views.get(((ScrollBox.Content) v.getParent()).nodeId());
-        if (!(list instanceof ScrollBox)) return;
-        int dx = ((ScrollBox) list).missedX, dy = ((ScrollBox) list).missedY;
-        f.left -= dx;
-        f.right -= dx;
-        f.top -= dy;
-        f.bottom -= dy;
-        // The animation places it as it starts, unless that waits for a delay.
-        if (waits) Box.place(v);
+        for (int i = 0; i < missed.size(); i++) {
+            ScrollBox list = missed.get(i);
+            if (list.content != v.getParent()) continue;
+            f.left -= list.missedX;
+            f.right -= list.missedX;
+            f.top -= list.missedY;
+            f.bottom -= list.missedY;
+            // The animation places it as it starts, unless that waits for a delay.
+            if (waits) Box.place(v);
+            return;
+        }
     }
 
     void apply(byte[] bytes, Object[] objects, long seq) {
