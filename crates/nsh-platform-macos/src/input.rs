@@ -5744,20 +5744,19 @@ impl DropTarget {
     }
 }
 
-/// What takes a drag let go at `(x, y)`: the closest listener to file drops
+/// What takes a drag let go at `(x, y)` of `root` ([`event_root`]): the closest listener to file drops
 /// under the pointer, if it has `files` (or links), else the closest one to
 /// text drops, if it has `text` (`None` when it is known to have none),
 /// asked only where a view takes text. Both are within the modal under the
 /// pointer. None takes text on an input, whose text view takes what text it
 /// can itself.
 pub(crate) fn drop_target(
-    surface: &Surface,
-    x: f32,
-    y: f32,
+    root: &NshView,
+    (x, y): (f32, f32),
     files: bool,
     text: Option<impl FnOnce() -> bool>,
 ) -> Option<DropTarget> {
-    let mut view = pick(&event_root(surface), x, y)?.view;
+    let mut view = pick(root, x, y)?.view;
     let text = text.filter(|_| view.kind() != ViewKind::Input);
     let mut takes_text = None;
     loop {

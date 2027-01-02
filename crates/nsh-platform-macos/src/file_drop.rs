@@ -303,9 +303,10 @@ fn operation(sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
     drop_operation(sender.draggingSourceOperationMask())
 }
 
-/// Where `sender`'s drag is, in the coordinates of the root view under it.
-fn location(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> (f32, f32) {
-    let point = input::event_root(surface)
+/// Where `sender`'s drag is, in the coordinates of `root`, the root view
+/// under it.
+fn location(root: &NshView, sender: &ProtocolObject<dyn NSDraggingInfo>) -> (f32, f32) {
+    let point = root
         .ns()
         .convertPoint_fromView(sender.draggingLocation(), None);
     (point.x as f32, point.y as f32)
@@ -314,6 +315,8 @@ fn location(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> (
 /// A drag a drop could be taken of: it offers files, links or text, and an
 /// operation a drop makes.
 struct Offered {
+    /// The root view under it, and where it is in that.
+    root: NshView,
     at: (f32, f32),
     operation: NSDragOperation,
     /// It has files or links.
@@ -333,8 +336,13 @@ fn offered(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Op
         return None;
     }
     let operation = operation(sender);
-    (!operation.is_empty()).then(|| Offered {
-        at: location(surface, sender),
+    if operation.is_empty() {
+        return None;
+    }
+    let root = input::event_root(surface);
+    Some(Offered {
+        at: location(&root, sender),
+        root,
         operation,
         files,
         text,
@@ -353,7 +361,7 @@ fn target(
             .text
             .get_or_init(|| is_text(&sender.draggingPasteboard()))
     });
-    input::drop_target(surface, drag.at.0, drag.at.1, drag.files, text)
+    input::drop_target(&drag.root, drag.at, drag.files, text)
 }
 
 /// `onFileDragOver` of the drag's target, if it listens, with the drag at
@@ -466,7 +474,7 @@ pub(crate) fn perform(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingI
         clear(surface);
         return false;
     }
-    let (x, y) = location(surface, sender);
+    let (x, y) = location(&input::event_root(surface), sender);
     let modifiers = Mouse::now().modifiers;
     perform_board(surface, x, y, modifiers, &sender.draggingPasteboard())
 }
@@ -479,7 +487,12 @@ fn perform_board(
     board: &NSPasteboard,
 ) -> bool {
     let drag = drag_offers(board);
-    let target = input::drop_target(surface, x, y, !drag.is_empty(), Some(|| is_text(board)));
+    let target = input::drop_target(
+        &input::event_root(surface),
+        (x, y),
+        !drag.is_empty(),
+        Some(|| is_text(board)),
+    );
     let destination = match target {
         Some(DropTarget::Files(view)) => view,
         Some(DropTarget::Text(view)) => {
@@ -1241,7 +1254,12 @@ pub(crate) fn drop_test_urls(
     at: Point<Points>,
     uris: Vec<String>,
 ) -> Result<bool, String> {
-    let target = input::drop_target(surface, at.x.0, at.y.0, true, None::<fn() -> bool>);
+    let target = input::drop_target(
+        &input::event_root(surface),
+        (at.x.0, at.y.0),
+        true,
+        None::<fn() -> bool>,
+    );
     let Some(DropTarget::Files(destination)) = target else {
         clear(surface);
         return Ok(false);
