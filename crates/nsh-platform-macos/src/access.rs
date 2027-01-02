@@ -1781,6 +1781,10 @@ pub(crate) fn perform_named(view: &NshView, name: &str) -> bool {
 
 /// Sends `onAccessibilityAction` with `name` for `id`.
 pub(crate) fn send_action(surface: &crate::surface::Surface, id: NodeId, name: &str) {
+    let view = surface.mounter.borrow().views.get(&id).cloned();
+    if let Some(view) = view {
+        crate::popup::note_press(view.ns());
+    }
     surface.event(
         id,
         EventKind::AccessibilityAction,

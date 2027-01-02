@@ -2388,6 +2388,7 @@ impl<M: TextEngine> Core<M> {
                 if props.focusable != value {
                     props.focusable = value;
                     flags |= dirty::VIEW_PROPS;
+                    self.mark_relations_dirty();
                     self.tab_beside.goes_stale();
                     self.note_tab_stop(key);
                 }
@@ -2494,6 +2495,7 @@ impl<M: TextEngine> Core<M> {
                     } else {
                         dirty::VIEW_PROPS
                     };
+                    self.mark_relations_dirty();
                 }
                 if states_changed {
                     if flags != 0 {

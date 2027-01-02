@@ -148,11 +148,14 @@ impl<M: TextEngine> Core<M> {
         self.flush_overflow();
         self.flush_list_content_sizes();
         // Settle relations after late culling, list parking, or overlay unmounts.
-        if !self.relators.is_empty() {
+        if self.take_relations_dirty() {
             self.sync_relations();
             if !self.queue.is_empty() {
                 self.flush_dirty();
             }
+        } else {
+            #[cfg(all(test, debug_assertions))]
+            self.debug_verify_relations_clean();
         }
         // Before the shared elements pair: an old view that fades out on its
         // way from such a cell does so with an animation of its own.
@@ -384,8 +387,11 @@ impl<M: TextEngine> Core<M> {
             self.release_parted();
         }
         self.flush_pointer_events();
-        if !self.relators.is_empty() {
+        if self.take_relations_dirty() {
             self.sync_relations();
+        } else {
+            #[cfg(all(test, debug_assertions))]
+            self.debug_verify_relations_clean();
         }
         if !self.lists_recount.is_empty() {
             self.recount_lists();

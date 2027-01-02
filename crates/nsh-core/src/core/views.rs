@@ -259,8 +259,13 @@ impl Bound {
 /// changes later goes through the patch queue.
 struct Runs<T> {
     first: Rc<RefCell<Option<T>>>,
-    started: std::cell::Cell<bool>,
+    /// Where in the queue the patch of its last run went
+    /// (`run_style`), [`NOT_RUN`] before the first run.
+    at: std::cell::Cell<u32>,
 }
+
+/// See [`Runs::at`].
+const NOT_RUN: u32 = u32::MAX;
 
 impl<T> Runs<T> {
     fn new() -> (Self, Rc<RefCell<Option<T>>>) {
@@ -268,7 +273,7 @@ impl<T> Runs<T> {
         (
             Self {
                 first: first.clone(),
-                started: std::cell::Cell::new(false),
+                at: std::cell::Cell::new(NOT_RUN),
             },
             first,
         )
@@ -276,11 +281,35 @@ impl<T> Runs<T> {
 
     /// The value of a run: kept if it is the first, else `patch`ed.
     fn run(&self, value: T, patch: impl FnOnce(T)) {
-        if self.started.replace(true) {
-            patch(value);
-        } else {
+        if self.at.get() == NOT_RUN {
+            self.at.set(0);
             *self.first.borrow_mut() = Some(value);
+        } else {
+            patch(value);
         }
+    }
+}
+
+impl Runs<StyleRefinement> {
+    /// [`Self::run`] for the bound style of node `id` of `host`'s view. A run
+    /// before the core took the patch of the one before replaces that patch,
+    /// as a region's later run does ([`superseded_region_patches`]): a style
+    /// that is back where it was then sends the platform nothing.
+    fn run_style(&self, style: StyleRefinement, patches: &Patches, host: NodeId, id: NodeId) {
+        self.run(style, |style| {
+            let mut patches = patches.borrow_mut();
+            match patches.get_mut(self.at.get() as usize) {
+                Some(Patch::Style {
+                    host: of,
+                    id: node,
+                    style: queued,
+                }) if (*of, *node) == (host, id) => *queued = style,
+                _ => {
+                    self.at.set(patches.len() as u32);
+                    patches.push(Patch::Style { host, id, style });
+                }
+            }
+        });
     }
 }
 
@@ -343,11 +372,7 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(style) = bound.style {
             let (runs, first) = Runs::new();
-            render_effect(move || {
-                runs.run(style.resolved(), |style| {
-                    patches.borrow_mut().push(Patch::Style { host, id, style });
-                });
-            });
+            render_effect(move || runs.run_style(style.resolved(), &patches, host, id));
             if let Some(style) = first.take() {
                 el.style = style;
             }
@@ -1252,18 +1277,23 @@ impl<M: TextEngine> Core<M> {
     fn after_left(&self, mut anchor: Anchor, host: NodeId) -> Option<Anchor> {
         let inst = self.components.instances.get(&host)?;
         let mut after = None;
-        while match anchor {
+        while self.is_left_slot(anchor, inst) {
+            anchor = self.after_left_slot(anchor, host, inst);
+            after = Some(anchor);
+        }
+        after
+    }
+
+    /// Whether `anchor`, in the view of `inst`, is a slot that left its element.
+    fn is_left_slot(&self, anchor: Anchor, inst: &Instance) -> bool {
+        match anchor {
             Anchor::Slot(version) => self.slot_placed(version, inst).is_none(),
             Anchor::Filled(version) => {
                 let mut fills = inst.fills.iter();
                 !fills.any(|f| f.placement_version == version && f.at != Placement::None)
             }
             _ => false,
-        } {
-            anchor = self.after_left_slot(anchor, host, inst);
-            after = Some(anchor);
         }
-        after
     }
 
     /// Region `region` keeps what its anchor is now ([`Self::after_left`]).
@@ -2115,8 +2145,8 @@ impl<M: TextEngine> Core<M> {
 
     /// Updates any preceding sibling region, `Children` placement, or `Filled`
     /// slot in `children[..slot]` whose anchor pointed to `Anchor::Node(old_id)`
-    /// to `new_anchor`. Stops at the first concrete node or region (O(1) when
-    /// `children[slot - 1]` is a normal row node).
+    /// or to a slot that left to `new_anchor`. Stops at the first concrete node
+    /// or region (O(1) when `children[slot - 1]` is a normal row node).
     fn update_preceding_anchors(
         &mut self,
         children: &[Expanded],
@@ -2126,13 +2156,22 @@ impl<M: TextEngine> Core<M> {
         host: NodeId,
         inst: &mut Instance,
     ) {
-        for e in children[..slot].iter().rev() {
+        for (i, e) in children[..slot].iter().enumerate().rev() {
             match e.part {
                 Part::Region(prev_region) => {
-                    let prev = self.components.regions.get(&prev_region);
-                    if prev.is_some_and(|prev| prev.anchor == Anchor::Node(old_id))
-                        && let Some(region) = self.set_region_anchor(prev_region, new_anchor, inst)
-                    {
+                    let Some(prev) = self.components.regions.get(&prev_region) else {
+                        break;
+                    };
+                    let after = if prev.anchor == Anchor::Node(old_id) {
+                        new_anchor
+                    } else if self.is_left_slot(prev.anchor, inst) {
+                        // (What is last in it may go before the node by now:
+                        // [`Self::keep_region_anchor`].)
+                        self.anchor_after(&children[i + 1..slot], host, inst, new_anchor)
+                    } else {
+                        break;
+                    };
+                    if let Some(region) = self.set_region_anchor(prev_region, after, inst) {
                         self.follow_anchor(region, host, inst);
                     }
                     break;
@@ -2167,6 +2206,7 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 Part::Fill(_) | Part::Tooltip => {}
+                Part::Slot if self.slot_left(e) => {}
                 _ if e.id != 0 => break,
                 _ => {}
             }
