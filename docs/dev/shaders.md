@@ -190,7 +190,9 @@ pass between them.
   size (`shader_surfaces.rs`), tagged sRGB, instead of reading pixels back: `surface()` is the frame to show, which the
   backend sets as its layer's `contents`, and the window server matches its colours to the display on the GPU. A
   surface the window server still uses is not rendered into again (`IOSurfaceIsInUse`); with none free the frame is
-  skipped. A resized view keeps showing its previous size's IOSurface until the new size collects a frame (matching the
+  skipped. With the screen locked and a picture taken of the window (`nsh test` screenshots), the window server kept every
+  frame replaced from then on, and the view stopped after three more. So once it has held all of them for 250 ms with no
+  frame on its way, the oldest is rendered into all the same (not a GPU view's, whose frames may show before the GPU finished them). A resized view keeps showing its previous size's IOSurface until the new size collects a frame (matching the
   Windows shared-texture path and read-back frames), so live resizes do not clear the layer while the new size renders.
   `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts over a
   running one). Where the device is not Metal's, frames are read back.
