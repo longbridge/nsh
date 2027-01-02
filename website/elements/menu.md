@@ -244,7 +244,8 @@ import { ContextMenu, MenuItem } from "nsh/base";
 
 On the desktops the secondary button opens it where the pointer is. On touch screens a finger held on the trigger
 opens it: as a popup where the finger is on a tablet in a regular width, as a sheet elsewhere; the trigger's own presses and the scroll views around it keep working, and moving the finger
-cancels the hold.
+cancels the hold. A view around the trigger that takes presses or long presses itself, such as a card, does not hear the
+finger that opens the menu; a tap on the trigger is still the card's.
 
 Keyboard and screen reader users open it too. In the browser and on Linux, Shift+F10 and the Menu key on the focused trigger open
 it. On macOS, VoiceOver's "show menu" action (VO-Shift-M) opens it, and on Windows, a screen reader's "show context

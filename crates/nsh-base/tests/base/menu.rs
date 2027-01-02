@@ -1977,6 +1977,86 @@ fn a_tap_on_a_context_menus_trigger_still_presses() {
     assert!(!app.app.shows("Rename"), "a tap opens no menu");
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct MenuInCardProps {
+    /// After how many milliseconds the card hears a long press, if it does.
+    long_press: Option<f32>,
+    disabled: bool,
+}
+
+/// A row that opens a context menu, in a card that takes presses and long
+/// presses itself; the text counts them.
+#[component]
+fn MenuInCard(props: MenuInCardProps) -> impl IntoElement {
+    let presses = signal(0);
+    let longs = signal(0);
+    let card = view()
+        .pt(px(100.0))
+        .on_press(move || presses.update(|n| *n += 1))
+        .child(
+            context_menu()
+                .disabled(props.disabled)
+                .trigger(
+                    view()
+                        .test_id("row")
+                        .w(px(200.0))
+                        .h(px(40.0))
+                        .child(text("Row")),
+                )
+                .child(menu_item().child(text("Rename"))),
+        )
+        .child(view().test_id("beside").w(px(200.0)).h(px(40.0)))
+        .child(text(move || format!("p{} l{}", presses.get(), longs.get())));
+    match props.long_press {
+        Some(after) => card
+            .long_press_delay(after)
+            .on_long_press(move || longs.update(|n| *n += 1)),
+        None => card,
+    }
+}
+
+/// [`MenuInCard`] on a phone, with a finger held on `selector` and lifted.
+fn hold_in_card(selector: &str, long_press: Option<f32>, disabled: bool) -> Headless {
+    let props = move || MenuInCardProps {
+        long_press,
+        disabled,
+    };
+    let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<MenuInCard>(props));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Row").unwrap();
+    let held = nsh_testing::DragOptions::default().hold(std::time::Duration::from_millis(600));
+    app.drag(selector, point(px(0.0), px(0.0)), held).unwrap();
+    app
+}
+
+#[test]
+fn a_held_finger_opens_the_menu_and_not_what_is_around_it() {
+    // The card's long press would come before the menu opens, or after it.
+    for long_press in [None, Some(300.0), Some(500.0)] {
+        let mut app = hold_in_card("id:row", long_press, false);
+        app.wait_for("Rename").unwrap();
+        app.press("Rename").unwrap();
+        app.wait_for_gone("Rename", std::time::Duration::from_secs(5))
+            .unwrap();
+        // The next tap is the card's.
+        app.press("id:row").unwrap();
+        app.wait_for("text:p1 l0")
+            .unwrap_or_else(|e| panic!("{long_press:?}: {e}"));
+    }
+}
+
+#[test]
+fn a_hold_that_opens_no_menu_is_for_what_is_around_it() {
+    for (selector, disabled) in [("id:row", true), ("id:beside", false)] {
+        let mut app = hold_in_card(selector, Some(500.0), disabled);
+        app.wait_for("text:p0 l1")
+            .unwrap_or_else(|e| panic!("{selector}: {e}"));
+        assert!(!app.shows("Rename"), "{selector}");
+    }
+}
+
 /// Holds a pointer of `pointer_type` still on the row for longer than a
 /// long press, as a platform reports it: a touch on the root with the row
 /// listening.

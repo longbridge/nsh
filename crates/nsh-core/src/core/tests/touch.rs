@@ -297,6 +297,54 @@ fn a_capturing_claim_takes_the_touches_over_unless_they_are_kept() {
 }
 
 #[test]
+fn a_finger_held_for_a_view_presses_nothing_around_it() {
+    let mut c = core();
+    for id in [2, 4] {
+        view_with_classes(&mut c, id, "bg-white active:bg-zinc-200");
+    }
+    let insert = Op::Insert {
+        parent: 2,
+        child: 3,
+        before: None,
+    };
+    let create = Op::Create {
+        id: 3,
+        tag: Tag::View,
+    };
+    apply(&mut c, vec![create, insert]);
+    let touched = |c: &mut Core<FakeEngine>, phase| {
+        let touch = touch(phase, &[3, 2], 0.0, 0.0);
+        c.component_event(ROOT_ID, EventKind::Touch, &touch);
+    };
+    let drops =
+        |c: &mut Core<FakeEngine>, id, kind| c.component_event(id, kind, &EventPayload::None);
+    touched(&mut c, TouchPhase::Start);
+    c.components.executor.hold.set(Some(3));
+    c.set_states(2, crate::tailwind::state::PRESSED);
+    c.commit().unwrap();
+    assert!(drops(&mut c, 2, EventKind::LongPress));
+    assert!(!drops(&mut c, 3, EventKind::LongPress));
+    let command = Command::CancelPress;
+    apply(&mut c, vec![Op::Command { id: 3, command }]);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        view_style_of(&batch, 2).unwrap().background_color,
+        Color(0xffff_ffff)
+    );
+    // The platform reports the release after the touch's. Another view's
+    // goes on.
+    touched(&mut c, TouchPhase::End);
+    assert!(drops(&mut c, 2, EventKind::PressUp));
+    assert!(!drops(&mut c, 4, EventKind::PressUp));
+    // This one brought no `onPress`: what comes after the next frame is
+    // another press.
+    assert!(c.wants_frame());
+    c.run_frame(crate::time::now());
+    assert!(!c.wants_frame());
+    assert!(!drops(&mut c, 2, EventKind::Press));
+}
+
+#[test]
 fn js_and_component_responders_share_the_native_block() {
     use crate::tailwind::state;
 

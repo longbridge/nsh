@@ -1315,7 +1315,7 @@ impl Cx {
         let el = if use_context::<crate::menu::InContextMenu>().is_some() {
             let me = element_ref();
             el.element_ref(&me).on_touch(move |e: &TouchEvent| {
-                crate::menu::claim_touch_hold(e, me.node());
+                crate::menu::takes_hold(e, me);
             })
         } else {
             el

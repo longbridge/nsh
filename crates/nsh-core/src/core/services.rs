@@ -26,8 +26,10 @@ impl<M: TextEngine> Core<M> {
     /// Whether a component waits for a display frame: ask the platform for
     /// one, then call [`Self::run_frame`] when it begins.
     pub fn wants_frame(&self) -> bool {
-        // A blur held for the frame (`blur_held`) lets go at it.
+        // A blur held for the frame (`blur_held`) lets go at it, and the hold
+        // of a lifted finger is over.
         (self.blur_held && self.focus_moved)
+            || self.components.touch.hold_ends
             // A slot only the core holds is a task that is gone.
             || self.components
             .services
@@ -40,6 +42,9 @@ impl<M: TextEngine> Core<M> {
     /// the next [`Self::run_component_tasks`]).
     pub fn run_frame(&mut self, at: Instant) {
         self.blur_held = false;
+        if std::mem::take(&mut self.components.touch.hold_ends) {
+            self.components.executor.hold.set(None);
+        }
         self.components
             .executor
             .deliver_frame(&mut self.components.services.frames, at);

@@ -73,6 +73,7 @@ use crate::{
 /// (less than the platforms' long press, so it opens while the finger is
 /// still down), and how far it may move meanwhile.
 const HOLD: Duration = Duration::from_millis(400);
+const SLOP: f32 = 10.0;
 /// How wide a popup with a `header` is at least. Its items give it its
 /// width, and a menu of narrow items (a column of icons, two-letter
 /// labels) would wrap a short title over them: a dropdown's list has its
@@ -90,15 +91,6 @@ const SUBMENU_OPEN_DELAY: Duration = Duration::from_millis(120);
 /// between, as AppKit's menus let it, and reaching the submenu keeps it.
 const SUBMENU_CLOSE_DELAY: Duration = Duration::from_millis(300);
 
-nsh_core::pooled_thread_local! {
-    /// The finger (its id) whose hold a context menu's trigger took, and
-    /// that trigger. A touch reaches every trigger around the finger,
-    /// innermost first: the triggers outside the one that took it start no
-    /// hold of their own, so one hold opens one menu, as the secondary
-    /// click does.
-    static HELD: std::cell::Cell<Option<(u32, nsh_core::NodeId)>> = const { std::cell::Cell::new(None) };
-}
-
 /// The surface's open `ContextMenu` that a press outside leaves open
 /// (`closeOnPressOutside` false): who it is, and how to close it. The user
 /// opening another context menu closes it, so one is up at a time.
@@ -112,46 +104,21 @@ struct LeftOpen(Option<LeftClose>);
 /// A context menu left open: who it is, and how to close it.
 type LeftClose = (Rc<()>, Rc<dyn Fn()>);
 
-/// Whether the hold of the finger starting `e` belongs to a context menu
-/// inside the trigger `me` (one before it on the finger's path).
-fn held_inside(e: &TouchEvent, me: Option<nsh_core::NodeId>) -> bool {
-    let (Some(point), Some(me)) = (e.points.first(), me) else {
-        return false;
-    };
-    let Some((finger, by)) = HELD.get() else {
-        return false;
-    };
-    finger == point.id
-        && by != me
-        && point
-            .path
-            .iter()
-            .position(|&n| n == by)
-            .zip(point.path.iter().position(|&n| n == me))
-            .is_some_and(|(inner, outer)| inner < outer)
-}
-
 /// Marker provided by [`ContextMenu`] around its trigger on touch platforms
 /// so `TextView` links only attach touch-hold claiming inside a `ContextMenu`.
 #[derive(Clone, Copy)]
 pub(crate) struct InContextMenu;
 
-/// Claims the starting finger `e` for `me` so an enclosing `ContextMenu`
-/// does not also arm its touch-hold timer on the same finger.
-pub(crate) fn claim_touch_hold(e: &TouchEvent, me: Option<nsh_core::NodeId>) {
-    if e.phase != TouchPhase::Start {
-        return;
-    }
-    let takes = e.points.len() == 1
+/// Whether the finger that goes down in `e` is held for `me`: alone, no
+/// mouse, and not for a trigger or link inside `me`. So one hold opens one
+/// menu, as the secondary click does.
+pub(crate) fn takes_hold(e: &TouchEvent, me: ElementRef) -> bool {
+    e.phase == TouchPhase::Start
+        && e.points.len() == 1
         && e.points[0].pointer_type != PointerType::Mouse
-        && !held_inside(e, me);
-    match (takes, me, e.points.first()) {
-        (true, Some(me), Some(p)) => HELD.set(Some((p.id, me))),
-        _ if HELD.get().is_some_and(|(_, by)| Some(by) == me) => HELD.set(None),
-        _ => {}
-    }
+        && me.take_hold()
 }
-const SLOP: f32 = 10.0;
+
 /// iOS's system menu: how long a `ContextMenu`'s preview stays made after
 /// the finger lifted or was taken over without the menu coming up (a tap,
 /// a scroll); the system asks for it a moment after a takeover.
@@ -3341,21 +3308,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                     if is_system() {
                         preview.touched(e.phase);
                     }
-                    let me = anchor.node();
-                    let takes = e.phase == TouchPhase::Start
-                        && e.points.len() == 1
-                        && e.points[0].pointer_type != PointerType::Mouse
-                        && !disabled.get_untracked()
-                        && !held_inside(e, me);
-                    if e.phase == TouchPhase::Start {
-                        // Claimed for the triggers around this one; a
-                        // trigger that declines lets go of its old claim.
-                        match (takes, me, e.points.first()) {
-                            (true, Some(me), Some(p)) => HELD.set(Some((p.id, me))),
-                            _ if HELD.get().is_some_and(|(_, by)| Some(by) == me) => HELD.set(None),
-                            _ => {}
-                        }
-                    }
+                    let takes = !disabled.get_untracked() && takes_hold(e, anchor);
                     match e.phase {
                         // iOS opens its system menu itself: the hold is
                         // taken, with no timer.
