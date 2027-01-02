@@ -332,6 +332,23 @@ impl Animator {
         &self.sticky
     }
 
+    /// A copy with what moves `views` alone, to run ahead of this one: what
+    /// a test reads of a few views costs nothing for the animations of the
+    /// others.
+    #[doc(hidden)]
+    pub fn part(&self, views: &[u32]) -> Self {
+        let bindings: FxHashMap<_, _> = views
+            .iter()
+            .filter_map(|id| Some((*id, self.bindings.get(id)?.clone())))
+            .collect();
+        let nodes = bindings.values().flatten().map(|&(_, node)| node);
+        Self {
+            graph: self.graph.part(nodes),
+            bindings,
+            ..Self::default()
+        }
+    }
+
     /// The value of node `node` now (a sticky cell's offset; 0 for a node
     /// it does not know).
     pub fn value(&self, node: NodeId) -> f32 {

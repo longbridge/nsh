@@ -1201,29 +1201,16 @@ fn the_pointer_passing_over_the_typed_highlight_leaves_it() {
 /// UTF-16).
 #[component]
 fn NonBmpTitles() -> impl IntoElement {
-    view()
-        .pt(px(100.0))
-        .pl(px(40.0))
-        .child(
-            combobox()
-                .items(vec![
-                    SelectItem::new("launch", "🚀 Launch"),
-                    SelectItem::new("japan", "🇯🇵 Japan"),
-                ])
-                .accessibility_label("Targets")
-                .trigger_button(text("Pick"))
-                .w(px(200.0)),
-        )
-        .child(
-            view()
-                .test_id("elsewhere")
-                .absolute()
-                .top(px(0.0))
-                .right(px(0.0))
-                .w(px(40.0))
-                .h(px(40.0))
-                .on_press(|| {}),
-        )
+    view().pt(px(100.0)).pl(px(40.0)).child(
+        combobox()
+            .items(vec![
+                SelectItem::new("launch", "🚀 Launch"),
+                SelectItem::new("japan", "🇯🇵 Japan"),
+            ])
+            .accessibility_label("Targets")
+            .trigger_button(text("Pick"))
+            .w(px(200.0)),
+    )
 }
 
 #[test]
@@ -1251,7 +1238,7 @@ fn focusing_the_input_selects_the_chosen_title_using_utf16_length() {
 
         // Blur the input, then focus it again so `on_focus` selects the chosen
         // title.
-        app.press("id:elsewhere").unwrap();
+        app.press_key("escape").unwrap();
         app.clear_commands();
         app.press_key("tab").unwrap();
         app.wait_until(

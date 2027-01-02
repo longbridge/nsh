@@ -51,9 +51,10 @@ colored with the theme's tokens; the app restyles each part over it.
   Moving the current match updates the affected spans directly, without marking the notes again. Their
   texts remain available to `revealRange` even far outside the scroll's viewport.
 - **Built on `Text`** (`text.md`): every paragraph, heading, table cell and code block is one native text
-  block, so wrapping, font scale, selection, span backgrounds (inline code), pressable
+  block, so wrapping, font scale, selection, span backgrounds (inline code and keycaps), pressable
   spans (links) and inline attachments (images, inline custom nodes, the caret) are the text element's, with nothing of
   `TextView`'s own; the website page links to the Text page for them rather than describing them again.
+  Search matches in inline code or a keycap split the text inside its span, keeping the `code` or `keyboard` style.
 - **Each block is made with primitives** (`Cx::block`): a paragraph or heading is one `text` whose children are spans
   (`Inline` → nested texts, inline images, slots), lists are rows of a marker text and a column, code blocks a column
   with floating actions and a horizontal `scroll`, tables one grid in a horizontal `scroll` (below), disclosures a
@@ -99,7 +100,8 @@ colored with the theme's tokens; the app restyles each part over it.
 - **Render functions** (`Option<Renderer<T>>` props, `docs/dev/components.md`) put the app's content in place of a part
   (`renderCodeBlock`, `renderMath`, `renderImage`, `renderCustom`) or beside it (`renderCodeBlockAction`, the icon of an
   app's action in `codeBlockActions`, `renderTableActions` above a table). Code block actions are `TextView`'s ghost
-  buttons (24 pt, a background while hovered or pressed); `copy` is built in (the clipboard, then a check that springs
+  buttons (24 pt, a background while hovered or pressed, a ring in the theme's `ring` while the keyboard is on one, which
+  shows the row as a pointer over the block does); `copy` is built in (the clipboard, then a check that springs
   in and fades back after 1.6 s); a press reports `onCodeBlockAction`. Each render has a key of the block's position (`code:3`,
   `math:2.0.1`, ...); content rendered for a key stays while the value is equal, so a streamed reply renders the app's
   code blocks again only while they are being written.
