@@ -1,9 +1,10 @@
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+
+use crate::test_program;
 
 /// A scratch directory, removed when dropped.
 struct Directory(PathBuf);
@@ -184,11 +185,11 @@ fn run_coverage_runner(root: &Path, messages: &str, exit: i32) -> Output {
             undocumented: vec![],
         }],
     };
-    executable(
+    test_program::write(
         &root.join("nsh-app-fixture-describe"),
         &format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", description.to_json()),
     );
-    executable(
+    test_program::write(
         &root.join("nsh-app-fixture-test"),
         &format!(
             r#"#!/bin/sh
@@ -201,7 +202,7 @@ exit {exit}
         ),
     );
     let cargo = root.join("cargo");
-    executable(
+    test_program::write(
         &cargo,
         r#"#!/bin/sh
 set -eu
@@ -434,11 +435,6 @@ fn coverage_rejects_non_headless_and_release_flags_before_resolving_the_app() {
     }
 }
 
-fn executable(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 /// Lays out a checkout of nsh at `root` that is also an app: its CLI is a
 /// copy of this one in the profile directory `bin` (as Cargo lays one out)
 /// beside a stale GPUI host, and a mock `cargo` builds a fresh host into
@@ -458,10 +454,10 @@ fn gpui_checkout(root: &Path, bin: &Path) -> PathBuf {
     fs::write(root.join("crates/nsh-ios-host/Cargo.toml"), "").unwrap();
     fs::write(workspace.join("Cargo.toml"), "").unwrap();
     fs::write(bin.join(".cargo-lock"), "").unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_nsh"), bin.join("nsh")).unwrap();
-    executable(&bin.join("nsh-gpui-host"), "#!/bin/sh\nexit 42\n");
+    test_program::copy(env!("CARGO_BIN_EXE_nsh").as_ref(), &bin.join("nsh"));
+    test_program::write(&bin.join("nsh-gpui-host"), "#!/bin/sh\nexit 42\n");
     let cargo = root.join("cargo");
-    executable(
+    test_program::write(
         &cargo,
         r##"#!/bin/sh
 set -eu
