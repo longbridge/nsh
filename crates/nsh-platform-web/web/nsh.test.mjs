@@ -14398,6 +14398,71 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
   }
 });
 
+test("a release in a CSS-zoomed container scales unscaled boxes on Safari < 27", () => {
+  const saved = {
+    document: Object.getOwnPropertyDescriptor(globalThis, "document"),
+    CSS: Object.getOwnPropertyDescriptor(globalThis, "CSS"),
+    getComputedStyle: Object.getOwnPropertyDescriptor(globalThis, "getComputedStyle"),
+  };
+  const zoom = "0.85";
+  // Old WebKit: getBoundingClientRect() ignores CSS zoom, so a 10px probe is
+  // 10px at zoom 1 and zoom 2, and a zoomed element's box is its layout box.
+  const doc = {
+    body: { append() {} },
+    createElement: () => ({
+      style: {},
+      remove() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }),
+    }),
+  };
+  globalThis.document = doc;
+  globalThis.CSS = { supports: (name, value) => name === "zoom" && value === "0.5" };
+  const host = { parentElement: null };
+  globalThis.getComputedStyle = (node) => ({
+    zoom: node === host ? zoom : "1", transform: "none", width: "100px", height: "40px", direction: "ltr",
+  });
+  try {
+    const { player } = fakePlayer();
+    const root = {
+      nodeType: 1, ownerDocument: doc, parentElement: host,
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 852, bottom: 316, width: 852, height: 316 }),
+    };
+    player.root = root;
+    // Layout box 700..800 x 300..350, viewport box at zoom 0.85: 595..680 x 255..297.5.
+    const button = {
+      nodeType: 1, ownerDocument: doc, parentElement: root, _id: 9, _props: {}, _events: new Set(["onPress"]),
+      getBoundingClientRect: () => ({ left: 700, top: 300, right: 800, bottom: 350, width: 100, height: 50 }),
+      closest: () => null,
+    };
+    // Logical box in the container's points, as on standardized boxes.
+    assert.deepEqual(player.corner(button, null), [700, 300]);
+    player.pointers = new Map([[1, {
+      mode: null, touchPath: [], states: [], layer: null, startX: 0, startY: 0, startT: 0, t: 0, x: 0, y: 0,
+      press: button,
+    }]]);
+    player.canReleasePress = () => true;
+    const outs = [];
+    player.pressOut = (_p, inside) => outs.push(inside);
+    // Released inside the box in viewport pixels (670, 290), inside [595, 680] x [255, 297.5].
+    player.pointerUp({ pointerId: 1, pointerType: "touch", clientX: 670, clientY: 290 }, false);
+    assert.deepEqual(outs, [true], "the release counts as inside the zoomed button");
+    // Released outside it: the raw unscaled box would also call this inside.
+    player.pointers = new Map([[1, {
+      mode: null, touchPath: [], states: [], layer: null, startX: 0, startY: 0, startT: 0, t: 0, x: 0, y: 0,
+      press: button,
+    }]]);
+    player.pointerUp({ pointerId: 1, pointerType: "touch", clientX: 690, clientY: 310 }, false);
+    assert.deepEqual(outs, [true, false], "a release outside the zoomed box is outside");
+  } finally {
+    if (saved.document) Object.defineProperty(globalThis, "document", saved.document);
+    else delete globalThis.document;
+    if (saved.CSS) Object.defineProperty(globalThis, "CSS", saved.CSS);
+    else delete globalThis.CSS;
+    if (saved.getComputedStyle) Object.defineProperty(globalThis, "getComputedStyle", saved.getComputedStyle);
+    else delete globalThis.getComputedStyle;
+  }
+});
+
 test("after a two-finger transform gesture ends, the remaining finger reports its touch moves and end", () => {
   const { player, sent } = fakePlayer();
   player.root = { getBoundingClientRect: () => ({ left: 0, top: 0 }) };
