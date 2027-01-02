@@ -731,7 +731,7 @@ fn open_text(listener: Callback<Payload, Settles>, sys: &System, cx: CallCx<'_>)
     }
     shares.listeners.borrow_mut().push((id, listener));
     if !shares.started.replace(true) {
-        cx.start(deliver_shares(Rc::downgrade(&shares)));
+        cx.listen(deliver_shares(Rc::downgrade(&shares)));
     }
     let shares = Rc::downgrade(&shares);
     Stop::new(move || {
@@ -820,4 +820,146 @@ async fn hold(quits: Weak<Quits>) {
         })
     }));
     std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Core, EventKind, EventPayload, JsonValue, NodeId, Op, PayloadValue, StylePatch,
+        element::{
+            CallbackHandle, ClassInstance, JsCall, JsKind, JsRaw, RustCall, RustOp, TaskStart,
+            json_host::JsonHost,
+        },
+        share_text,
+        text::ApproxTextEngine,
+    };
+
+    #[derive(Default)]
+    struct TaskHost(RefCell<Vec<TaskStart>>);
+
+    macro_rules! stub_host {
+        ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*) => {
+            $(fn $name(&self $(, _: $ty)*) $(-> $ret)? { unreachable!() })*
+        };
+    }
+
+    impl JsHost for TaskHost {
+        fn start_task(&self, task: TaskStart) {
+            self.0.borrow_mut().push(task);
+        }
+
+        stub_host! {
+            fn kind(&self, v: JsRaw) -> JsKind;
+            fn bool(&self, v: JsRaw) -> Option<bool>;
+            fn number(&self, v: JsRaw) -> Option<f64>;
+            fn string(&self, v: JsRaw) -> Option<String>;
+            fn bytes(&self, v: JsRaw) -> Option<Vec<u8>>;
+            fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError>;
+            fn index(&self, v: JsRaw, i: usize) -> Result<JsRaw, PropError>;
+            fn field(&self, v: JsRaw, key: &str) -> Result<JsRaw, PropError>;
+            fn keys(&self, v: JsRaw) -> Result<Vec<String>, PropError>;
+            fn date(&self, v: JsRaw) -> Option<f64>;
+            fn to_json(&self, v: JsRaw) -> Result<JsonValue, PropError>;
+            fn describe(&self, v: JsRaw) -> String;
+            fn style(&self, v: JsRaw) -> Result<StylePatch, PropError>;
+            fn node(&self, v: JsRaw) -> Option<NodeId>;
+            fn node_value(&self, id: NodeId) -> JsRaw;
+            fn instance(&self, v: JsRaw) -> Option<Rc<dyn ClassInstance>>;
+            fn callback(&self, v: JsRaw) -> Option<Rc<dyn CallbackHandle>>;
+            fn free(&self, v: JsRaw);
+            fn undefined(&self) -> JsRaw;
+            fn null(&self) -> JsRaw;
+            fn new_bool(&self, b: bool) -> JsRaw;
+            fn new_number(&self, n: f64) -> JsRaw;
+            fn new_string(&self, s: &str) -> Result<JsRaw, PropError>;
+            fn new_bytes(&self, bytes: &[u8]) -> Result<JsRaw, PropError>;
+            fn new_date(&self, millis: f64) -> Result<JsRaw, PropError>;
+            fn new_array(&self, items: Vec<JsRaw>) -> Result<JsRaw, PropError>;
+            fn new_object(&self) -> Result<JsRaw, PropError>;
+            fn set_field(&self, obj: JsRaw, key: &str, value: JsRaw) -> Result<(), PropError>;
+            fn json(&self, v: &JsonValue) -> Result<JsRaw, PropError>;
+            fn wrap(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError>;
+            fn arg(&self, i: usize) -> JsRaw;
+            fn this(&self) -> JsRaw;
+            fn construct(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError>;
+        }
+    }
+
+    #[derive(Default)]
+    struct Recorded(RefCell<Vec<JsonValue>>);
+
+    impl CallbackHandle for Recorded {
+        fn call_now(&self, _: JsCall) {
+            unreachable!()
+        }
+
+        fn post(&self, mut call: JsCall) {
+            let host = JsonHost::default();
+            let arg = call.args(&host).unwrap().pop().unwrap();
+            self.0.borrow_mut().push(host.read(arg).unwrap());
+        }
+    }
+
+    #[test]
+    fn open_text_listener_leaves_core_idle_and_delivers_shares() {
+        let mut core = Core::new(ApproxTextEngine, Default::default());
+        let host = TaskHost::default();
+        let sys = System::default();
+        let subscribe = |rec: &Rc<Recorded>| {
+            Application::on(
+                ApplicationEvent::OpenText,
+                Callback::from_handle(rec.clone()),
+                sys.clone(),
+                CallCx::new(&host),
+            )
+        };
+        let send = |core: &mut Core<ApproxTextEngine>, text: &str, subject: &str| {
+            let payload = EventPayload::Map(vec![
+                (share_text::TEXT, PayloadValue::Str(text.into())),
+                (share_text::SUBJECT, PayloadValue::Str(subject.into())),
+            ]);
+            assert!(core.component_event(ROOT_ID, EventKind::ShareText, &payload));
+            core.run_component_tasks();
+        };
+
+        let first = Rc::new(Recorded::default());
+        let stop = subscribe(&first);
+        let start = host.0.borrow_mut().pop().unwrap();
+        assert!(host.0.borrow().is_empty());
+        core.apply(Op::Rust(RustOp {
+            call: 0,
+            run: RustCall::Task(start),
+        }))
+        .unwrap();
+        core.run_component_tasks();
+        assert!(!core.async_calls_pending());
+
+        send(&mut core, "hello", "greeting");
+        assert!(!core.async_calls_pending());
+        assert_eq!(
+            *first.0.borrow(),
+            [serde_json::json!({"text": "hello", "subject": "greeting"})]
+        );
+
+        drop(stop);
+        send(&mut core, "after", "");
+        assert!(!core.async_calls_pending());
+        assert_eq!(first.0.borrow().len(), 1);
+
+        let second = Rc::new(Recorded::default());
+        let stop_second = subscribe(&second);
+        assert!(host.0.borrow().is_empty());
+        assert_eq!(
+            *second.0.borrow(),
+            [serde_json::json!({"text": "after", "subject": ""})]
+        );
+        assert!(!core.async_calls_pending());
+
+        drop(stop_second);
+        sys.locals.close_all();
+        send(&mut core, "closed", "");
+        assert!(!core.async_calls_pending());
+        assert_eq!(second.0.borrow().len(), 1);
+    }
 }
