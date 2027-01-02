@@ -980,3 +980,103 @@ fn a_backend_gets_a_data_uri_as_written() {
     assert_eq!(audio.log(), [format!("open {WAV} false")]);
     assert!(!cache.0.join("media").exists());
 }
+
+#[test]
+fn pausing_while_a_data_file_is_written_reports_paused_and_preloads_only() {
+    let cache = Cache::new();
+    let _entered = cache.context().enter();
+    let mut c = speaker();
+    let (id, mut events) = open(&mut c, WAV, None);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    send_together(
+        &mut c,
+        [
+            AudioCommand::Resume { id },
+            AudioCommand::Pause { id },
+            AudioCommand::Pause { id },
+        ],
+    );
+    assert_eq!(
+        events.poll_next(&mut cx),
+        std::task::Poll::Ready(Some(AudioEvent::Paused))
+    );
+    assert_eq!(events.poll_next(&mut cx), std::task::Poll::Pending);
+    let commands = wait_asked(&mut c);
+    let src = opened(&commands).to_str().unwrap().to_owned();
+    assert_eq!(
+        commands,
+        [
+            AudioCommand::Open {
+                id,
+                src,
+                settings: PlayerSettings::default(),
+            },
+            AudioCommand::Preload { id },
+        ]
+    );
+}
+
+#[test]
+fn resuming_again_after_pause_while_writing_plays_once_written() {
+    let cache = Cache::new();
+    let _entered = cache.context().enter();
+    let mut c = speaker();
+    let (id, mut events) = open(&mut c, WAV, None);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    send_together(
+        &mut c,
+        [
+            AudioCommand::Resume { id },
+            AudioCommand::Pause { id },
+            AudioCommand::Resume { id },
+        ],
+    );
+    assert_eq!(
+        events.poll_next(&mut cx),
+        std::task::Poll::Ready(Some(AudioEvent::Paused))
+    );
+    assert_eq!(events.poll_next(&mut cx), std::task::Poll::Pending);
+    let commands = wait_asked(&mut c);
+    let src = opened(&commands).to_str().unwrap().to_owned();
+    assert_eq!(
+        commands,
+        [
+            AudioCommand::Open {
+                id,
+                src,
+                settings: PlayerSettings::default(),
+            },
+            AudioCommand::Preload { id },
+            AudioCommand::Resume { id },
+        ]
+    );
+}
+
+#[test]
+fn pausing_after_a_data_write_failed_does_not_report_paused() {
+    let cache = Cache::new();
+    let _entered = cache.context().enter();
+    let mut c = speaker();
+    let (id, mut events) = open(&mut c, "data:audio/wav;base64,@secret@", None);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    send(&mut c, AudioCommand::Resume { id });
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let event = loop {
+        assert_eq!(asked(&mut c), []);
+        if let std::task::Poll::Ready(event) = events.poll_next(&mut cx) {
+            break event;
+        }
+        assert!(std::time::Instant::now() < end, "no failure");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(matches!(
+        event,
+        Some(AudioEvent::Failed {
+            error: AudioError::NotSupported,
+            ..
+        })
+    ));
+    send(&mut c, AudioCommand::Pause { id });
+    assert_eq!(events.poll_next(&mut cx), std::task::Poll::Pending);
+    assert_eq!(asked(&mut c), []);
+}

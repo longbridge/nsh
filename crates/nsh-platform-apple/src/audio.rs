@@ -1089,15 +1089,19 @@ impl Player {
                 }
             }
             AudioCommand::Pause { .. } => {
-                self.wants_play.set(false);
-                self.held.set(false);
-                if let Some(player) = &*self.player.borrow() {
-                    // SAFETY: AVPlayer's documented API.
-                    let _: () = unsafe { msg_send![player, pause] };
-                }
-                if self.playing.replace(false) {
-                    self.report(AudioEvent::Paused);
-                }
+                apply_pause(
+                    &self.playing,
+                    &self.wants_play,
+                    &self.held,
+                    &self.buffering,
+                    || {
+                        if let Some(player) = &*self.player.borrow() {
+                            // SAFETY: AVPlayer's documented API.
+                            let _: () = unsafe { msg_send![player, pause] };
+                        }
+                    },
+                    |event| self.report(event),
+                );
             }
             AudioCommand::Seek { position, .. } => {
                 let Some(player) = self.player() else { return };
@@ -1220,6 +1224,31 @@ pub(crate) fn av_foundation() -> bool {
 
 fn class(name: &CStr) -> Option<&'static AnyClass> {
     AnyClass::get(name)
+}
+
+/// Applies the state transition and event emission for `AudioCommand::Pause`:
+/// clears `playing`, `wants_play`, `held`, and `buffering` before calling
+/// `pause_native` (so any synchronous OS callback sees paused flags), then
+/// emits `Buffer { buffering: false }` (if buffering) followed by `Paused`
+/// whenever a play was active or waiting to load.
+fn apply_pause(
+    playing: &Cell<bool>,
+    wants_play: &Cell<bool>,
+    held: &Cell<bool>,
+    buffering: &Cell<bool>,
+    pause_native: impl FnOnce(),
+    mut emit: impl FnMut(AudioEvent),
+) {
+    let should_ack = playing.replace(false) | wants_play.replace(false);
+    held.set(false);
+    let was_buffering = buffering.replace(false);
+    pause_native();
+    if was_buffering {
+        emit(AudioEvent::Buffer { buffering: false });
+    }
+    if should_ack {
+        emit(AudioEvent::Paused);
+    }
 }
 
 #[cfg(test)]
@@ -1864,5 +1893,63 @@ mod tests {
         // SAFETY: AVAudioFormat's documented API.
         let back: bool = unsafe { msg_send![format, isEqual: &*stereo] };
         assert!(back);
+    }
+
+    #[test]
+    fn apply_pause_stops_loading_or_playing_and_is_idempotent() {
+        let run = |p, w, h, b| {
+            let playing = Cell::new(p);
+            let wants_play = Cell::new(w);
+            let held = Cell::new(h);
+            let buffering = Cell::new(b);
+            let events = std::cell::RefCell::new(Vec::new());
+            let native_called = Cell::new(false);
+            apply_pause(
+                &playing,
+                &wants_play,
+                &held,
+                &buffering,
+                || {
+                    native_called.set(true);
+                    assert!(!playing.get());
+                    assert!(!wants_play.get());
+                    assert!(!held.get());
+                    assert!(!buffering.get());
+                    assert!(events.borrow().is_empty());
+                },
+                |ev| {
+                    assert!(native_called.get());
+                    events.borrow_mut().push(ev);
+                },
+            );
+            assert!(native_called.get());
+            assert!(!playing.get());
+            assert!(!wants_play.get());
+            assert!(!held.get());
+            assert!(!buffering.get());
+            let mut second = Vec::new();
+            apply_pause(
+                &playing,
+                &wants_play,
+                &held,
+                &buffering,
+                || {},
+                |ev| second.push(ev),
+            );
+            assert!(second.is_empty(), "repeated pause must be idempotent");
+            events.into_inner()
+        };
+        assert_eq!(
+            run(false, true, false, true),
+            vec![AudioEvent::Buffer { buffering: false }, AudioEvent::Paused]
+        );
+        assert_eq!(run(false, true, false, false), vec![AudioEvent::Paused]);
+        assert_eq!(
+            run(true, false, true, true),
+            vec![AudioEvent::Buffer { buffering: false }, AudioEvent::Paused]
+        );
+        assert_eq!(run(true, false, false, false), vec![AudioEvent::Paused]);
+        assert_eq!(run(false, false, true, false), Vec::<AudioEvent>::new());
+        assert_eq!(run(false, false, false, false), Vec::<AudioEvent>::new());
     }
 }

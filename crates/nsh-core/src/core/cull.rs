@@ -406,7 +406,12 @@ impl<M: TextEngine> Core<M> {
                     && !scroll.culls
                 {
                     scroll.culls = true;
-                    self.culling.push(key);
+                    // The entry of a scroll view that went, whose slot this one
+                    // has, stays until the next look: a second would be looked
+                    // at too.
+                    if !self.culling.contains(&key) {
+                        self.culling.push(key);
+                    }
                 }
                 return;
             }
@@ -1653,6 +1658,7 @@ impl<M: TextEngine> Core<M> {
         }
         // The overlays in it go out of the view, shown or not.
         self.queue_overlays_in(key, true);
+        self.mark_relations_dirty();
         for &k in order.iter().rev() {
             let node = &mut self.nodes[k as usize];
             if !node.created {

@@ -11,8 +11,8 @@ try { execFileSync('chromium', ['--version'], { stdio: 'ignore' }); chromium = '
 
 // The page's DOM drag sequence reaches the engine as `nsh_file_drop`: the
 // nearest listening ancestor takes it, its children enter nothing new, a
-// view without a listener keeps the browser's default, text drags are left
-// alone, and the dropped files' bytes arrive as they are.
+// view without a listener keeps the browser's default, text drags go only to
+// views that take text, and the dropped files' bytes arrive as they are.
 test('files dragged in reach the nearest file drop receiver with their bytes', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-file-drop-browser-'));
   try {
@@ -143,6 +143,49 @@ test('files dragged in reach the nearest file drop receiver with their bytes', {
           : s.kind + ' ' + s.info.modifiers?.control;
         check(sent.map(at).join('|') === 'enter undefined|2,30,40,40,false,left|2,30,40,40,true,left|2,35,40,45,true,left|drop true',
           'moves and key changes are told once each, and the drop has its keys');
+
+        // Text: #editor takes it and hears where it is, #field in it is the
+        // browser's, and #target around nothing of it takes files and links.
+        sent.length = 0;
+        const editor = document.createElement('div'), field = document.createElement('textarea');
+        editor._id = 5; field.className = 'nsh-field';
+        editor._events = new Set(['onTextDrop', 'onFileDragOver', 'onFileDragLeave']);
+        editor.append(field); plain.append(editor);
+        const rich = () => { const t = new DataTransfer(); t.setData('text/plain', 'hi'); t.setData('text/html', '<b>hi</b>'); return t; };
+        const linkText = () => { const t = rich(); t.setData('text/uri-list', 'https://example.com/'); return t; };
+        const list = () => sent.map((s) => s.id + ' ' + s.kind).join();
+        check(!fire(plain, 'dragover', rich()) && !fire(target, 'drop', rich()) && !fire(field, 'dragover', rich()) && !sent.length, 'text is left alone where nothing takes it, and in a field');
+        check(!fire(editor, 'dragover', files()) && !fire(editor, 'drop', files()) && !sent.length, 'a view that takes text takes no files');
+        check(fire(editor, 'dragenter', rich()) && fire(editor, 'dragover', rich()) && fire(editor, 'dragover', rich(), { clientX: 41 }), 'the text is taken');
+        check(list() === '5 onFileDragOver,5 onFileDragOver' && sent[1].payload.pagePosition.x === 41, 'moves are told once each');
+        sent.length = 0;
+        check(fire(editor, 'drop', rich()), 'a text drop is taken');
+        check(list() === '5 onFileDragLeave,5 onTextDrop' && JSON.stringify(sent[1].payload) === '{"text":"hi","html":"<b>hi</b>","pagePosition":{"x":40,"y":50}}', 'the text arrives with its HTML');
+        sent.length = 0;
+        fire(editor, 'dragover', rich()); fire(editor, 'dragleave', rich());
+        await new Promise((r) => setTimeout(r, 100));
+        check(list() === '5 onFileDragOver,5 onFileDragLeave', 'leaving is told');
+        sent.length = 0;
+        check(fire(editor, 'drop', linkText()) && list() === '5 onTextDrop', 'a link is text where nothing takes links');
+        sent.length = 0;
+        plain._events = new Set(['onFileDragEnter']);
+        plain.append(editor);
+        check(fire(editor, 'drop', linkText()) && list() === '5 onTextDrop', 'a view that only hears the drag takes no link');
+        sent.length = 0;
+        target.append(editor);
+        check(fire(editor, 'drop', linkText()) && list() === '2 drop', 'a link goes to the view around that takes links');
+        sent.length = 0;
+        // A place that took no text is asked again once the drag enters it.
+        plain._events = new Set(['onPress']);
+        check(!fire(plain, 'dragenter', rich()) && !fire(plain, 'dragover', rich()) && !fire(plain, 'dragover', linkText()), 'no text there');
+        plain._events = new Set(['onTextDrop']);
+        check(fire(plain, 'dragenter', rich()) && fire(plain, 'dragover', rich()) && fire(plain, 'dragover', linkText()), 'the text is taken there now');
+        fire(plain, 'dragleave', rich());
+        plain._events = new Set(['onPress']);
+        sent.length = 0;
+        check(fire(editor, 'drop', files()), 'files go to the view around that takes them');
+        for (let i = 0; i < 500 && !sent.length; i++) await new Promise((r) => setTimeout(r, 20));
+        check(list() === '2 drop', 'files are never text');
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
     </script>`);

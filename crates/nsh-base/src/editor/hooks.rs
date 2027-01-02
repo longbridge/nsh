@@ -728,14 +728,17 @@ impl Ed {
     }
 
     pub(crate) fn go_to_line(&self, line: u32) {
-        {
-            let mut st = self.st.borrow_mut();
-            let offset = st.buffer.line_start(line as usize);
-            st.selections = Selections::single(Selection::caret(offset));
-        }
-        self.after(Outcome::Moved);
-        let head = self.st.borrow().primary_head();
-        self.reveal_offset(head, true);
+        self.after_composition_action(move |ed| {
+            {
+                let mut st = ed.st.borrow_mut();
+                let line = (line as usize).min(st.buffer.line_count().saturating_sub(1));
+                let offset = st.buffer.line_start(line);
+                st.selections = Selections::single(Selection::caret(offset));
+            }
+            ed.after(Outcome::Moved);
+            let head = ed.st.borrow().primary_head();
+            ed.reveal_offset(head, true);
+        });
     }
 }
 

@@ -148,11 +148,14 @@ impl<M: TextEngine> Core<M> {
         self.flush_overflow();
         self.flush_list_content_sizes();
         // Settle relations after late culling, list parking, or overlay unmounts.
-        if !self.relators.is_empty() {
+        if self.take_relations_dirty() {
             self.sync_relations();
             if !self.queue.is_empty() {
                 self.flush_dirty();
             }
+        } else {
+            #[cfg(all(test, debug_assertions))]
+            self.debug_verify_relations_clean();
         }
         // Before the shared elements pair: an old view that fades out on its
         // way from such a cell does so with an animation of its own.
@@ -174,7 +177,11 @@ impl<M: TextEngine> Core<M> {
         }
         self.ready_focused();
         if std::mem::take(&mut self.disabled_focus) {
-            self.blur_disabled_input();
+            if self.focus.is_some() {
+                self.blur_disabled_input();
+            } else if self.replaced_inputs.is_some() {
+                self.pair_replaced_inputs();
+            }
         }
         self.split_scoped_frames();
         self.mark_shader_inputs();
@@ -380,8 +387,11 @@ impl<M: TextEngine> Core<M> {
             self.release_parted();
         }
         self.flush_pointer_events();
-        if !self.relators.is_empty() {
+        if self.take_relations_dirty() {
             self.sync_relations();
+        } else {
+            #[cfg(all(test, debug_assertions))]
+            self.debug_verify_relations_clean();
         }
         if std::mem::take(&mut self.smooth_stale) {
             self.sync_smooth_wheel();

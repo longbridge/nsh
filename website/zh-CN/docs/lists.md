@@ -625,6 +625,7 @@ scroll()
 - `scrollToIndex`、`scrollToEnd` 和 `initialScrollIndex` 会在页面内容范围内把页面滚动到列表的行；列表末尾接近视口时触发 `onLoadMore`，`onViewableItemsChange` 报告页面视口中的行。
 - `stickyHeaderIndices` 和 `stickyHeaderOffset` 让行吸附在页面顶部：分组标题停在顶部，它的行从下面滚过，直到下一个标题把它推出；最后一个标题随列表的末尾一起离开。
 - 页面如何滚动由它的滚动视图决定：把 `onScroll` 等滚动事件、`scrollValue`、`refreshing` / `onRefresh`、分页和吸附、`contentInset`、`scrollbar`、`scrollable` 和 `keyboardDismissMode` 设置在 `Scroll` 上。倒置列表和 `maintainVisibleContentPosition` 属于拥有自己视口的列表（`viewport="own"`，默认值）。
+- 在可以缩放的 `Scroll`（`maximumZoomScale`）中，列表渲染当前缩放比例下可见的行；吸附的行在这里随其他行一起滚动。
 - 视口在列表创建时确定：要切换，请渲染一个新的列表。
 
 ## 加载更多：onLoadMore

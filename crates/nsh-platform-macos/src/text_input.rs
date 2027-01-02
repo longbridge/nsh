@@ -2450,7 +2450,7 @@ macro_rules! define_text_view {
                 #[unsafe(method(draggingEntered:))]
                 fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
                     $surface(self)
-                        .and_then(|surface| crate::file_drop::text_entered(&surface, sender))
+                        .and_then(|surface| crate::file_drop::text_entered(&surface, sender, || is_sink(self)))
                         // SAFETY: NSTextView's own method.
                         .unwrap_or_else(|| unsafe { msg_send![super(self), draggingEntered: sender] })
                 }
@@ -4715,6 +4715,18 @@ impl InputState {
         }
     }
 
+    /// Keeps AppKit from offering a correction for an `editor` that goes
+    /// away. It checks what was typed a moment after the key, even in a view
+    /// that left its window, and the offer, which nobody sees there, takes
+    /// the next arrow key from whatever has the focus.
+    fn end_corrections(&self, editor: &Editor) {
+        if self.count.get() & EDITS != 0
+            && let Editor::Area { view, .. } = editor
+        {
+            view.setAutomaticSpellingCorrectionEnabled(false);
+        }
+    }
+
     fn remember_undo_manager(&self) {
         let editor = self.editor.borrow();
         let Editor::Area { view, .. } = &*editor else {
@@ -5453,6 +5465,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         let old = input.editor.borrow().clone();
         let text = old.text();
         input.clear_undo(&old);
+        input.end_corrections(&old);
         let focused = input.focused.get();
         if focused {
             input.cx.unfocus();
@@ -5610,7 +5623,8 @@ pub(crate) fn multiline(view: &NshView) -> bool {
         .is_some_and(|input| input.config.borrow().multiline)
 }
 
-/// Clears text undo records before a deleted input's editor can be released.
+/// Clears text undo records before a deleted input's editor can be released,
+/// and ends its spelling corrections.
 pub(crate) fn deleted(view: &NshView) {
     let Some(input) = view.state().input.clone() else {
         return;
@@ -5623,6 +5637,7 @@ pub(crate) fn deleted(view: &NshView) {
     if let Some(cell) = input.editor.current.get() {
         let editor = cell.borrow().clone();
         input.clear_undo(&editor);
+        input.end_corrections(&editor);
     }
 }
 
@@ -7759,15 +7774,14 @@ fn edited_in(root: &NshView) -> Option<Retained<NSTextView>> {
 /// composes nothing: what it shows does not depend on AppKit's geometry
 /// being current.
 fn is_idle_sink(text: &NSTextView) -> bool {
-    let Some(area) = text.downcast_ref::<TextArea>() else {
-        return false;
-    };
-    !text.hasMarkedText()
-        && area
-            .ivars()
-            .get()
-            .and_then(|cx| cx.input.upgrade())
-            .is_some_and(|input| input.config.borrow().caret_hidden)
+    is_sink(text) && !text.hasMarkedText()
+}
+
+/// [`is_idle_sink`], whether it composes or not.
+fn is_sink(text: &NSTextView) -> bool {
+    text.downcast_ref::<TextArea>()
+        .and_then(|area| area.ivars().get()?.input.upgrade())
+        .is_some_and(|input| input.config.borrow().caret_hidden)
 }
 
 /// Puts the scroll offsets around `area` into AppKit's geometry before an

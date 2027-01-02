@@ -16,7 +16,6 @@ use crate::{
     geometry::{Bounds, Point, Points, Size, point, rect},
     mount::MountItem,
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
-    platform::Os,
     props::EdgeInsets,
     tailwind::state,
     text::TextEngine,
@@ -1978,11 +1977,7 @@ impl<M: TextEngine> Core<M> {
                     let settle = |to: f32, at: f32, (least, most): (f32, f32)| {
                         if to == at { at } else { to.clamp(least, most) }
                     };
-                    // The browser host keeps no room for the insets.
-                    let clear = match self.components.environment.os {
-                        Os::Web => Default::default(),
-                        _ => inset,
-                    };
+                    let clear = inset;
                     let to = if scroll.horizontal {
                         let (at, align) = (offset.0, options.horizontal);
                         let clear = (clear.left, clear.right);

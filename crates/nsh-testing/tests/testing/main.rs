@@ -685,7 +685,7 @@ fn a_focused_view_is_clear_of_the_content_inset() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 10);
+    assert_eq!(results.len(), 13);
 }
 
 #[test]
@@ -1615,6 +1615,7 @@ mod list_reclaim;
 mod list_scroll_end;
 mod pagination_children;
 mod region_twice;
+mod replaced_input;
 mod scroll_content;
 mod scroll_ownership;
 mod scrollbar;

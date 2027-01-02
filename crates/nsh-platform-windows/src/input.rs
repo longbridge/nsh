@@ -628,6 +628,9 @@ fn with_pen(event: nsh_core::MouseEvent, pen: Option<PenPointer>) -> nsh_core::M
 /// A pointer that is down.
 struct Pointer {
     key: Key,
+    /// Root node of the window where this press started.
+    #[cfg(feature = "dev")]
+    window: NodeId,
     /// Touch identifier for JS.
     id: u32,
     /// The button that started this press ([`PointerEvent::button`]).
@@ -2550,6 +2553,34 @@ pub(crate) fn file_drop_target(
     }
 }
 
+/// The nearest view that takes dropped text ([`EventKind::TextDrop`]), as
+/// [`file_drop_target`] finds one for files. A text input or a web
+/// page before it takes none.
+pub(crate) fn text_drop_target(
+    surface: &Surface,
+    window: NodeId,
+    x: f32,
+    y: f32,
+) -> Option<NshView> {
+    if crate::system::dialog_shown_in(surface, window) {
+        return None;
+    }
+    let mut view = pick(&root_view(surface, window)?, x, y, false)?.view;
+    loop {
+        if view.state().events.contains(EventKind::TextDrop) {
+            return Some(view);
+        }
+        if matches!(
+            view.kind(),
+            ViewKind::Modal | ViewKind::Input | ViewKind::WebView
+        ) || view.id() == ROOT_ID
+        {
+            return None;
+        }
+        view = view.parent_view()?;
+    }
+}
+
 /// Whether a press at `(x, y)` (root coordinates) lands on a view in
 /// `root` that takes it, the root aside, as if it were `box-none`: where a
 /// window whose `pointerEvents` is `"box-none"` takes the pointer.
@@ -2962,6 +2993,8 @@ fn down(
         input.next_id.set(id.wrapping_add(1));
         let mut p = Pointer {
             key,
+            #[cfg(feature = "dev")]
+            window: surface.input_root().id(),
             id,
             button,
             touch,
@@ -3162,6 +3195,8 @@ fn down(
     input.next_id.set(id.wrapping_add(1));
     let mut p = Pointer {
         key,
+        #[cfg(feature = "dev")]
+        window: surface.input_root().id(),
         id,
         button,
         touch,
@@ -4852,6 +4887,79 @@ pub(crate) fn window_closed(surface: &Surface, root: &NshView) {
         Modifiers::default(),
         zero_pressure_pen(surface, root.id()),
     );
+}
+
+/// Topmost ancestor node id of `view`, matching the dialog root of its app
+/// window even after the window has closed or been removed from `surface`.
+#[cfg(feature = "dev")]
+fn top_root_id(view: &NshView) -> NodeId {
+    let mut top = view.clone();
+    while let Some(p) = top.parent_view() {
+        top = p;
+    }
+    top.id()
+}
+
+/// Cancels active pointer sessions owned by `root` when its window closed
+/// before a held drag could post a release event.
+#[cfg(feature = "dev")]
+pub(crate) fn cancel_pointer_in(surface: &Rc<Surface>, root: NodeId) {
+    let input = &surface.input;
+    let mut cancelled = Vec::new();
+    {
+        let mut pointers = input.pointers.borrow_mut();
+        let mut i = 0;
+        while i < pointers.len() {
+            if pointers[i].window == root {
+                cancelled.push(pointers.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let cancelled_mouse = cancelled.iter().any(|p| p.key == Key::Mouse);
+    for p in cancelled {
+        finish(surface, p, true);
+    }
+
+    let raw_keys: Vec<_> = input
+        .raw
+        .borrow()
+        .iter()
+        .filter(|(key, item, _)| *key == Key::Mouse && top_root_id(item.view()) == root)
+        .map(|(key, _, _)| *key)
+        .collect();
+    let had_raw = !raw_keys.is_empty();
+    let at = last_in(surface, root).unwrap_or((0.0, 0.0));
+    for key in raw_keys {
+        let (pointer, touch, pen) = key.meta();
+        raw_pointer(
+            surface,
+            key,
+            &PointerEvent {
+                kind: PointerKind::Cancel,
+                x: at.0,
+                y: at.1,
+                button: 0,
+                buttons: 0,
+                pointer,
+                touch,
+                pen,
+                time: surface.clock(),
+                modifiers: Modifiers::default(),
+                clicks: 0,
+            },
+        );
+    }
+
+    input
+        .mouse_downs
+        .borrow_mut()
+        .cancel_removed(|v| top_root_id(v) == root);
+    input.aux_clicks.borrow_mut().cancel_surface(&root);
+    if cancelled_mouse || had_raw || input.last.get().is_none_or(|(w, _, _)| w == root) {
+        input.mouse_buttons.set(0);
+    }
 }
 
 /// The press of an `onAuxClick` at `(x, y)`.
@@ -6888,6 +6996,8 @@ mod tests {
             &surface,
             Pointer {
                 key: Key::Touch(1),
+                #[cfg(feature = "dev")]
+                window: ROOT_ID,
                 id: 1,
                 button: 0,
                 touch: true,
@@ -7075,6 +7185,8 @@ mod tests {
 
             let make = |key: Key, id: u32, target: NshView| Pointer {
                 key,
+                #[cfg(feature = "dev")]
+                window: ROOT_ID,
                 id,
                 button: 0,
                 touch: true,

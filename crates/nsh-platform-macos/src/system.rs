@@ -2100,15 +2100,9 @@ fn read_clipboard_image(surface: &Rc<Surface>, id: u32, has_only: bool) {
 /// local files' `file:` URLs (a file copied in the Finder is its URL, not
 /// the icon it carries).
 pub(crate) fn pasted(pasteboard: &NSPasteboard) -> nsh_core::PasteEvent {
-    // SAFETY: an immutable AppKit constant.
-    let string = unsafe { NSPasteboardTypeString };
-    let mut paste = nsh_core::PasteEvent::new(
-        pasteboard
-            .stringForType(string)
-            .map(|s| s.to_string())
-            .unwrap_or_default(),
-    );
-    paste.html = pasted_html(pasteboard).unwrap_or_default();
+    let (text, html) = pasted_text(pasteboard);
+    let mut paste = nsh_core::PasteEvent::new(text);
+    paste.html = html;
     for item in pasteboard
         .pasteboardItems()
         .map(|i| i.to_vec())
@@ -2117,6 +2111,18 @@ pub(crate) fn pasted(pasteboard: &NSPasteboard) -> nsh_core::PasteEvent {
         paste_item(&item, &mut paste);
     }
     paste
+}
+
+/// The text `pasteboard` holds, and the same content as HTML
+/// ([`pasted_html`]), each empty when it has none.
+pub(crate) fn pasted_text(pasteboard: &NSPasteboard) -> (String, String) {
+    // SAFETY: an immutable AppKit constant.
+    let string = unsafe { NSPasteboardTypeString };
+    let text = pasteboard
+        .stringForType(string)
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    (text, pasted_html(pasteboard).unwrap_or_default())
 }
 
 fn paste_item(item: &objc2_app_kit::NSPasteboardItem, paste: &mut nsh_core::PasteEvent) {

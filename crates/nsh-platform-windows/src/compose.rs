@@ -488,19 +488,27 @@ impl Composition {
         self.base.borrow().is_some()
     }
 
+    /// Whether this composition can place host backdrops (`windows={{ backdrop }}`):
+    /// a window composition of its own whose blur has not been given up.
+    pub(crate) fn takes_backdrops(&self) -> bool {
+        self.parent.is_none() && !self.backdrops_failed.get()
+    }
+
     /// Shows the system's blur under the backdrop views a frame drew, at
     /// `at` ([`crate::backdrop`]): with the first, the target moves to the
     /// window's upper slot and the blur takes the lower one; after the
     /// last, the target moves back. A window where the blur cannot be made
     /// shows none from then on, its views' own backgrounds as before.
-    pub(crate) fn backdrops_placed(&self, at: &[Placement]) {
+    /// Returns `true` iff this call just gave up host backdrops so the caller
+    /// can schedule a redraw to paint any `backdropFilter` fallback.
+    pub(crate) fn backdrops_placed(&self, at: &[crate::backdrop::BackdropPlacement]) -> bool {
         // A nested tree has no window slots to move between: its backdrop
         // views show no blur, logged once like a blur that cannot be made.
         if self.parent.is_some() {
             if !at.is_empty() && !self.nested_backdrops_logged.replace(true) {
                 log::warn!("compose: no backdrop in a nested composition");
             }
-            return;
+            return false;
         }
         let mut backdrops = self.backdrops.borrow_mut();
         if at.is_empty() {
@@ -509,11 +517,11 @@ impl Composition {
                 *backdrops = None;
                 self.move_down();
             }
-            return;
+            return false;
         }
         if backdrops.is_none() {
             if self.backdrops_failed.get() {
-                return;
+                return false;
             }
             match self
                 .set_topmost(true)
@@ -523,7 +531,7 @@ impl Composition {
                 Err(err) => {
                     drop(backdrops);
                     self.give_up(&err);
-                    return;
+                    return true;
                 }
             }
         }
@@ -533,7 +541,9 @@ impl Composition {
             *backdrops = None;
             drop(backdrops);
             self.give_up(&err);
+            return true;
         }
+        false
     }
 
     /// A blur that could not be made or placed: logged once, not tried
@@ -1016,6 +1026,14 @@ mod tests {
         }
     }
 
+    fn backdrop_card(placement: Placement) -> crate::backdrop::BackdropPlacement {
+        crate::backdrop::BackdropPlacement {
+            placement,
+            clip_path: None,
+            scale: 1.0,
+        }
+    }
+
     /// A device of the test's own, to try the window's slots with.
     fn other_device() -> IDCompositionDesktopDevice {
         // SAFETY: a plain call.
@@ -1033,7 +1051,7 @@ mod tests {
         let (app, c) = see_through();
         let hwnd = app.hwnd();
         assert!(!c.topmost());
-        c.backdrops_placed(&[card()]);
+        c.backdrops_placed(&[backdrop_card(card())]);
         assert!(c.topmost());
         assert!(c.has_backdrops());
         // Change only the curve, then move the same clip and switch back.
@@ -1041,14 +1059,24 @@ mod tests {
             continuous: true,
             ..card()
         };
-        c.backdrops_placed(std::slice::from_ref(&smooth));
+        c.backdrops_placed(&[backdrop_card(smooth)]);
         assert!(c.has_backdrops());
-        c.backdrops_placed(&[Placement {
+        c.backdrops_placed(&[backdrop_card(Placement {
             matrix: Matrix3x2::translation(20.0, 10.0),
             ..smooth
-        }]);
+        })]);
         assert!(c.has_backdrops());
-        c.backdrops_placed(&[card()]);
+        // Apply a clipPath over uniform circular corners, then clear it.
+        let clipped = crate::backdrop::BackdropPlacement {
+            placement: card(),
+            clip_path: Some(nsh_core::ClipPath::Inset(
+                nsh_core::ClipInset::new().inset(nsh_core::Points(6.0)),
+            )),
+            scale: 1.0,
+        };
+        c.backdrops_placed(&[clipped]);
+        assert!(c.has_backdrops());
+        c.backdrops_placed(&[backdrop_card(card())]);
         assert!(c.has_backdrops());
         let other = other_device();
         // SAFETY: plain calls on the test's own device and window.
@@ -1080,13 +1108,16 @@ mod tests {
         let (app, c) = see_through();
         let hwnd = app.hwnd();
         let other = other_device();
+        assert!(c.takes_backdrops());
         // SAFETY: a plain call on the test's own device and window.
         let taken = unsafe { other.CreateTargetForHwnd(hwnd, true) }.unwrap();
-        c.backdrops_placed(&[card()]);
+        assert!(c.backdrops_placed(&[backdrop_card(card())]));
+        assert!(!c.takes_backdrops());
         assert!(!c.topmost());
         assert!(!c.has_backdrops());
         drop(taken);
-        c.backdrops_placed(&[card()]);
+        assert!(!c.backdrops_placed(&[backdrop_card(card())]));
+        assert!(!c.takes_backdrops());
         assert!(!c.topmost());
         assert!(!c.has_backdrops());
         app.stop();
@@ -1102,17 +1133,20 @@ mod tests {
             return;
         }
         let (app, c) = see_through();
-        c.backdrops_placed(&[card()]);
+        assert!(!c.backdrops_placed(&[backdrop_card(card())]));
+        assert!(c.takes_backdrops());
         assert!(c.has_backdrops());
         crate::backdrop::close_compositor();
         let moved = Placement {
             matrix: Matrix3x2::translation(20.0, 10.0),
             ..card()
         };
-        c.backdrops_placed(&[moved]);
+        assert!(c.backdrops_placed(&[backdrop_card(moved)]));
+        assert!(!c.takes_backdrops());
         assert!(!c.has_backdrops());
         assert!(!c.topmost());
-        c.backdrops_placed(&[card()]);
+        assert!(!c.backdrops_placed(&[backdrop_card(card())]));
+        assert!(!c.takes_backdrops());
         assert!(!c.has_backdrops());
         assert!(!c.topmost());
         app.stop();
@@ -1130,7 +1164,7 @@ mod tests {
         std::thread::spawn(|| {
             for _ in 0..2 {
                 let (app, c) = see_through();
-                c.backdrops_placed(&[card()]);
+                c.backdrops_placed(&[backdrop_card(card())]);
                 assert!(c.has_backdrops());
                 assert!(crate::backdrop::is_cached());
                 let hwnd = app.hwnd();
@@ -1190,7 +1224,10 @@ mod tests {
 
         let nested = Composition::new_nested(&c, portal.target()).unwrap();
         assert!(nested.nested());
+        assert!(!nested.takes_backdrops());
+        assert!(!nested.backdrops_placed(&[backdrop_card(card())]));
         assert!(!c.nested());
+        assert!(c.takes_backdrops());
         nested.detach();
         app.stop();
         // SAFETY: the test's own window.

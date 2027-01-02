@@ -27,10 +27,10 @@
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
   extent on both axes is what every platform centers (an image narrower than the viewport).
 - **Offsets** count from the start of the content (UIKit's `contentOffset`), in what a platform reports and in what it
-  is told (`ScrollTo`): a view at its start is at minus the `contentInset` before the content. The desktops and Android
-  keep positions that count from the start of that room, and convert as they report and as they take a command
-  (`ScrollState::reported`, `ScrollBox.offsetX` / `offsetY`). An Android host's `NshScrollHandle` keeps the position of
-  the view it wraps, 0 at the start.
+  is told (`ScrollTo`): a view at its start is at minus the `contentInset` before the content. The desktops, Android
+  and the web keep positions that count from the start of that room, and convert as they report and as they take a
+  command (`ScrollState::reported`, `ScrollBox.offsetX` / `offsetY`, `nsh.js`'s `offsetX` / `offsetY`). An Android
+  host's `NshScrollHandle` keeps the position of the view it wraps, 0 at the start.
 - **Programmatic end scrolls**: `scrollToEnd` resolves in the core to the end of the content's zoomed extent plus
   its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
@@ -300,7 +300,7 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   view in what `contentInset` leaves of the viewport, as the scroll to a view that gets the focus does
   (`scroll::reveal`: a focused view longer than that part moves by the least that fills it, and stays while it does; one
   longer than the whole viewport stays when any of it shows; a mirrored list counts the view from its right, as its
-  offset does); not on the web, whose host keeps no room for it. `start` / `end` are
+  offset does). `start` / `end` are
   physical along `horizontal` (left / right, RTL too). It walks the frames as `measure()` does: transforms and a `zoomTo`
   not reported yet are not taken into account. Lists are passed through (their offsets are their rows', `scrollToIndex`'s); platforms
   never see the command.
@@ -334,14 +334,16 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   else the root view it is in. The window, `onLoadMore`, viewability and pins run unchanged in list coordinates.
   Anchoring is a browser's: the view moves only for rows measured or spliced wholly above its viewport's top while
   the list's start is scrolled past; `scrollToIndex`, `scrollToEnd` and `initialScrollIndex` scroll the view,
-  clamped to its content. The scroll view's props (`onScroll` and the other scroll events, `scrollValue`,
+  clamped to its content as laid out last; a target cut off there stays pinned until the list's measured length is in
+  that layout. The scroll view's props (`onScroll` and the other scroll events, `scrollValue`,
   `refreshing`, `refreshIndicator`, `pullValue`, paging and snapping, `contentInset`, `scrollbar`, `scrollable`,
   `keyboardDismissMode`) and what needs a scroll view of the list's own (`inverted`,
-  `maintainVisibleContentPosition`) are ignored there, each warned of once; a zoomable scroll view around it is not
-  supported. Sticky rows stick to the view's viewport, as CSS `position: sticky` in its container. Its props carry
-  `ViewProps::screen_order` (its axis): the platforms read its cells in the order they are on screen, as they read a
-  scroll view's content, since recycled cells are not in their rows' order in the tree. Lists of their
-  own pay nothing (`crates/nsh-core/src/core/parent_viewport.rs`).
+  `maintainVisibleContentPosition`) are ignored there, each warned of once. Sticky rows stick to the view's viewport,
+  as CSS `position: sticky` in its container, unless the view is zoomable. A zoomed view's offset, viewport and range
+  count in the points of its content, as the list is laid out (`OuterInput`), and what the list asks of it in the
+  points it scrolls by. The list's props carry `ViewProps::screen_order` (its axis): the platforms read its cells in
+  the order they are on screen, as they read a scroll view's content, since recycled cells are not in their rows' order
+  in the tree. Lists of their own pay nothing (`crates/nsh-core/src/core/parent_viewport.rs`).
 - **List internals** (the window, binding cells, recycling): `crates/nsh-core/src/core/list.rs`; its rows under a
   layout animation (they slide though the core scrolls the list, a recycled cell appears in place): `core/list_motion.rs`
   (`docs/dev/animation.md` "Layout animation"). The render window is the viewport and one viewport of overscan on

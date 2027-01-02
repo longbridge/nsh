@@ -1560,9 +1560,12 @@ fn accessibility_relations_name_other_views() {
     // A view named before it is made is named once it is.
     apply(&mut c, vec![active(Some(10))]);
     assert_eq!(c.commit().and_then(|b| relations_in(&b, 2)), None);
-    apply(&mut c, vec![view(10), insert(4, 10)]);
+    // Creation alone makes the id resolvable, before insertion.
+    apply(&mut c, vec![view(10)]);
     let batch = c.commit().unwrap();
     assert_eq!(relations_in(&batch, 2), Some((Some(10), Some(4))));
+    apply(&mut c, vec![insert(4, 10)]);
+    assert_eq!(c.commit().and_then(|b| relations_in(&b, 2)), None);
     // Cleared.
     apply(
         &mut c,
@@ -1577,6 +1580,18 @@ fn accessibility_relations_name_other_views() {
     let batch = c.commit().unwrap();
     assert_eq!(relations_in(&batch, 2), Some((None, None)));
     assert!(c.relators.is_empty());
+}
+
+#[test]
+fn controls_follow_an_alias_while_its_host_stays_mounted() {
+    let mut c = core();
+    views(&mut c, &[(2, ROOT_ID, ""), (4, ROOT_ID, "")]);
+    apply(&mut c, vec![controls_op(2, &[6])]);
+    c.commit();
+    c.alias(6, 4).unwrap();
+    assert_eq!(relations_in(&c.commit().unwrap(), 2), Some((None, Some(4))));
+    c.unalias(6);
+    assert_eq!(relations_in(&c.commit().unwrap(), 2), Some((None, None)));
 }
 
 #[test]
@@ -2596,7 +2611,7 @@ fn disabled_views_take_no_presses() {
 /// A view that takes no presses unmounts its other listeners when it is
 /// disabled too: a secondary click goes on to the listener around it.
 #[test]
-fn disabled_views_hear_no_context_menus_or_file_drops() {
+fn disabled_views_hear_no_context_menus_or_drops() {
     let mut c = core();
     view_with_classes(&mut c, 2, "disabled:opacity-40");
     let disabled = |d| Op::SetProp {
@@ -2609,9 +2624,14 @@ fn disabled_views_hear_no_context_menus_or_file_drops() {
             _ => None,
         })
     };
+    const HEARD: [EventKind; 3] = [
+        EventKind::ContextMenu,
+        EventKind::FileDrop,
+        EventKind::TextDrop,
+    ];
     apply(
         &mut c,
-        [EventKind::ContextMenu, EventKind::FileDrop]
+        HEARD
             .into_iter()
             .map(|event| Op::Listen {
                 id: 2,
@@ -2622,14 +2642,14 @@ fn disabled_views_hear_no_context_menus_or_file_drops() {
     );
     let batch = c.commit().unwrap();
     let events = events_of(&batch).unwrap();
-    assert!(events.contains(EventKind::ContextMenu) && events.contains(EventKind::FileDrop));
+    assert!(HEARD.iter().all(|&kind| events.contains(kind)));
     apply(&mut c, vec![disabled(true)]);
     let batch = c.commit().unwrap();
     assert!(events_of(&batch).unwrap().is_empty());
     apply(&mut c, vec![disabled(false)]);
     let batch = c.commit().unwrap();
     let events = events_of(&batch).unwrap();
-    assert!(events.contains(EventKind::ContextMenu) && events.contains(EventKind::FileDrop));
+    assert!(HEARD.iter().all(|&kind| events.contains(kind)));
 }
 
 #[test]

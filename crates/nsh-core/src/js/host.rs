@@ -883,7 +883,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::FileDragOver,
         on::ALL,
         "(e: MouseEvent) => void",
-        "A drag of local files or web links moved over this destination (a view with `onFileDrop`), or a modifier key changed while it rests there, at most once per frame (macOS, Windows, Linux and the Web). `e` is where the drag is, with the modifier keys held; `onFileDragEnter` told the files. On Wayland the compositor may keep the keys of a drag from another app to itself: `e.modifiers` holds none then.",
+        "A drag of local files or web links moved over this destination (a view with `onFileDrop`), or a modifier key changed while it rests there, at most once per frame (macOS, Windows, Linux, iOS, Android and the Web). `e` is where the drag is, with the modifier keys held; `onFileDragEnter` told the files. On Wayland the compositor may keep the keys of a drag from another app to itself: `e.modifiers` holds none then.",
     ),
     (
         EventKind::FileDragLeave,

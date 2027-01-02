@@ -1139,6 +1139,20 @@ fn fragment(in: Out) -> @location(0) vec4f {
 处理被拒绝的请求：宿主应用授予的权限可能少于应用声明的。被拒绝的调用以 `code` 为 `"ERR_ACCESS_DENIED"` 的错误失败，
 它的 `permission` 是能力名，`resource` 是请求的内容。
 
+### 制作 Windows 安装程序
+
+用 [NSH Setup](./packaging.md#nsh-setup) 制作 Windows 安装程序。在负责打包的 Windows 机器上安装它，再运行 `nsh package`。在 GitHub Actions 上，`native-shell/setup-nsh@v1` 会自动装好它。
+
+```powershell
+irm https://huacnlee.github.io/nsh-setup/install.ps1 | iex
+nsh package --target windows    # .nsh\out\<Name>-setup.exe
+```
+
+- 不要自己写 `.iss` 脚本，也不要另做安装器。`nsh package` 根据 `nsh.json` 写出脚本，每次运行都会覆盖它。应用的名称、图标、发布者、文件类型和 URL scheme 都在 `nsh.json` 里改。
+- 各个版本的 `id` 要保持不变。安装程序会升级 `id` 相同的已安装应用。
+- 发布前用 NSH Setup 的 `Test-Setup.ps1` 检查安装程序。它会真的安装应用。
+- 先签名可执行文件，再重新编译安装程序，最后签名安装程序（[签名与分发](./packaging.md#sign-and-distribute)）。
+
 ## 文件、代码与命名风格
 
 - 页面和组件以产品概念命名：`ProjectList`、`ProjectEditor`、`SettingsPage`；

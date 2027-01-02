@@ -437,7 +437,7 @@ fn installer(
     crate::output_dir::write(out, script_path, script)?;
     let Some(iscc) = find_iscc() else {
         ui::warn(format!(
-            "wrote {} but not the installer: install Inno Setup (https://jrsoftware.org/isinfo.php, or `winget install JRSoftware.InnoSetup.7`) and package again, or run ISCC.exe on it",
+            "wrote {} but not the installer: install NSH Setup (https://nsh.dev/docs/packaging#nsh-setup) or Inno Setup and package again, or run ISCC on it",
             ui::path(script_path)
         ));
         return Ok(());
@@ -454,7 +454,7 @@ fn installer(
         .with_context(|| format!("run {}", iscc.display()))?;
     anyhow::ensure!(
         output.status.success(),
-        "Inno Setup failed on {}:\n{}{}",
+        "ISCC failed on {}:\n{}{}",
         script_path.display(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)

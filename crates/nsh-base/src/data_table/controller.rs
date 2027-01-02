@@ -11,7 +11,7 @@ use std::{
 
 use nsh_core::{
     PressEvent, TextLineBreak, TouchEvent, TouchPhase,
-    element::{ElementRef, Os, class_text_measurer},
+    element::{ElementRef, KeyBindingHandle, Os, class_text_measurer, on_key_with_handle},
     keymap::{Modifiers, When},
     prelude::*,
 };
@@ -150,6 +150,7 @@ pub(crate) type CellMarks = (
     Option<(usize, usize)>,
     Option<usize>,
     Option<(usize, usize)>,
+    bool,
 );
 pub(crate) type RowMarks = (Option<usize>, Option<usize>);
 
@@ -172,6 +173,13 @@ impl std::ops::Deref for Dt {
     }
 }
 
+struct RangeCell {
+    row: usize,
+    def: usize,
+    selected: bool,
+    mark: Signal<bool>,
+}
+
 /// What a [`Dt`] points to.
 pub(crate) struct Table {
     pub(crate) props: DataTableProps,
@@ -186,6 +194,7 @@ pub(crate) struct Table {
     /// Cell/column selection and cell menu target; unchanged on row selection.
     pub(crate) cell_marks: Signal<CellMarks>,
     pub(crate) cell_range: Signal<Option<DataTableCellRange>>,
+    range_cells: RefCell<FxHashMap<u64, RangeCell>>,
     /// Row selection and row menu target; unchanged on cell/column selection.
     pub(crate) row_marks: Signal<RowMarks>,
     // Native scroll reports can arrive several wheel events behind.
@@ -351,7 +360,8 @@ impl Dt {
             layout_rev: signal(0),
             data_rev: signal(0),
             columns_rev: signal(0),
-            cell_marks: signal((None, None, None)),
+            cell_marks: signal((None, None, None, false)),
+            range_cells: RefCell::default(),
             cell_range: signal(None),
             row_marks: signal((None, None)),
             wheel_x: signal(None),
@@ -399,6 +409,7 @@ impl Dt {
         dt.sync_room();
         dt.sync_auto_fit();
         dt.sync_selection();
+        dt.sync_range_cells();
         dt.sync_rows_axis();
         dt.report();
         dt.bind_keys();
@@ -439,15 +450,69 @@ impl Dt {
                 _ => None,
             };
             (
-                (sel_cell, sel_col, active_cell),
+                (sel_cell, sel_col, active_cell, range.is_some()),
                 (sel_row, active_row),
                 range,
             )
         };
+        self.cell_range.set(range);
         self.cell_marks.set(cell_marks);
         self.row_marks.set(row_marks);
-        self.cell_range.set(range);
         self.data_rev.update(|r| *r += 1);
+    }
+
+    /// The cell memo drops its subscription when the slot changes row or
+    /// column, or the selection stops being a range.
+    pub(super) fn range_mark(&self, key: u64, row: usize, def: usize) -> ReadSignal<bool> {
+        let selected = untracked(|| self.range_membership()(row, def));
+        let mark = signal(selected);
+        self.range_cells.borrow_mut().insert(
+            key,
+            RangeCell {
+                row,
+                def,
+                selected,
+                mark,
+            },
+        );
+        let dt = self.clone();
+        cleanup(move || {
+            dt.range_cells.borrow_mut().remove(&key);
+        });
+        mark.read_only()
+    }
+
+    fn range_membership(&self) -> impl Fn(usize, usize) -> bool + '_ {
+        let bounds = self
+            .cell_range
+            .get()
+            .and_then(|range| self.range_columns(range).map(|cols| (range.rows(), cols)));
+        let st = self.st.borrow();
+        move |row, def| {
+            bounds.as_ref().is_some_and(|(rows, cols)| {
+                rows.contains(&(row as u32))
+                    && st
+                        .columns
+                        .display_of(def)
+                        .is_some_and(|col| cols.contains(&col))
+            })
+        }
+    }
+
+    fn sync_range_cells(&self) {
+        let dt = self.clone();
+        effect(move || {
+            let contains = dt.range_membership();
+            untracked(|| {
+                for cell in dt.range_cells.borrow_mut().values_mut() {
+                    let selected = contains(cell.row, cell.def);
+                    if cell.selected != selected {
+                        cell.selected = selected;
+                        cell.mark.set(selected);
+                    }
+                }
+            });
+        });
     }
 
     // Props to state.
@@ -1395,6 +1460,7 @@ impl Dt {
                     KeyOptions {
                         when: When::NotEditing,
                         repeat: false,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| dt.tab_move(forward),
@@ -1409,6 +1475,7 @@ impl Dt {
                     KeyOptions {
                         when: When::NotEditing,
                         repeat,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| move_dt.key_move(movement),
@@ -1420,29 +1487,61 @@ impl Dt {
                         KeyOptions {
                             when: When::NotEditing,
                             repeat,
+                            for_focus: true,
                             ..Default::default()
                         },
                         move |_| dt.key_extend(movement),
                     );
                 }
             }
-            // Escape clears the selection, and with nothing selected gives
-            // up the keyboard and the platform focus, so what follows the
-            // focus (`focus-within:` styles) agrees with what the keys do.
+            // Escape clears the selection; with nothing selected it gives up
+            // the keyboard and platform focus (so `focus-within:` styles
+            // follow) and, outside a terminal, passes the key on so an outer
+            // binding or enclosing dialog can handle it.
             let esc = dt.clone();
-            on_key_with("escape", KeyOptions::default(), move |_| {
-                if esc.st.borrow().selection == Selection::None {
-                    esc.give_up_focus();
-                } else {
-                    esc.set_selection(Selection::None, true);
-                }
-            });
+            let esc_handle = Rc::new(RefCell::new(None::<KeyBindingHandle>));
+            let handle = on_key_with_handle(
+                "escape",
+                KeyOptions {
+                    for_focus: true,
+                    ..Default::default()
+                },
+                {
+                    let esc_handle = esc_handle.clone();
+                    move |_| {
+                        if esc.st.borrow().selection != Selection::None {
+                            esc.set_selection(Selection::None, true);
+                        } else if crate::terminal::is_terminal() {
+                            esc.give_up_focus();
+                        } else {
+                            // Pass on while this binding and `self.hit`'s focus
+                            // are still active: `Core::pass_key` looks both up
+                            // right after this handler returns. Defer blurring
+                            // until the task pass so the table still yields
+                            // focus when nothing closes it.
+                            if let Some(handle) = esc_handle.borrow().as_ref() {
+                                handle.pass_on();
+                            }
+                            let esc = esc.clone();
+                            spawn(async move {
+                                if esc.focused.get_untracked()
+                                    && esc.st.borrow().selection == Selection::None
+                                {
+                                    esc.give_up_focus();
+                                }
+                            });
+                        }
+                    }
+                },
+            );
+            *esc_handle.borrow_mut() = Some(handle);
             let copy = dt.clone();
             on_key_with(
                 "mod+c",
                 KeyOptions {
                     when: When::NotEditing,
                     repeat: false,
+                    for_focus: true,
                     ..Default::default()
                 },
                 move |_| copy.copy_selection(),
