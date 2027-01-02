@@ -2831,7 +2831,13 @@ fn pipe_loop(cx: Ctx, p: Raw) -> R<()> {
                 vec![V::dup(cx, p)],
                 |cx, c, chunk| {
                     let p = c[0].raw();
-                    let writer = pipe(cx, p)?.writer.clone_ref();
+                    let writer = {
+                        let st = pipe(cx, p)?;
+                        if st.shutting_down {
+                            return Ok(());
+                        }
+                        st.writer.clone_ref()
+                    };
                     let w = writable::writer_write(cx, writer.raw(), chunk)?;
                     js::mark_handled(cx, w.raw());
                     pipe(cx, p)?.current_write = w;
@@ -2958,7 +2964,20 @@ fn pipe_after_writes(cx: Ctx, p: Raw, rest: V) -> R<()> {
     if writable::state_of(cx, dest.raw())? == WState::Writable
         && !writable::close_queued_or_in_flight(cx, dest.raw())?
     {
-        let p = js::then(cx, current.raw(), rest.raw(), rest.raw())?;
+        let check = js::closure(
+            cx,
+            vec![V::dup(cx, p), current.clone_ref(), rest],
+            |cx, c, _| {
+                let latest = pipe(cx, c[0].raw())?.current_write.clone_ref();
+                if js::same(latest.raw(), c[1].raw()) {
+                    js::call(cx, c[2].raw(), js::UNDEFINED, &[])?;
+                } else {
+                    pipe_after_writes(cx, c[0].raw(), c[2].clone_ref())?;
+                }
+                Ok(V::undefined())
+            },
+        )?;
+        let p = js::then(cx, current.raw(), check.raw(), check.raw())?;
         js::mark_handled(cx, p.raw());
         Ok(())
     } else {
@@ -3784,3 +3803,113 @@ interface StreamPipeOptions {
   signal?: AbortSignal;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::Op;
+
+    use crate::Host;
+
+    fn run_async(body: &str) -> String {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            "globalThis.done = (async () => {{ {body} }})().then((v) => {{ globalThis.result = JSON.stringify(v); }}, (e) => {{ globalThis.result = `ERR ${{e}} ${{e && e.stack}}`; }});"
+        )).unwrap();
+        for _ in 0..4 {
+            host.run_jobs();
+        }
+        host.eval_source(
+            "import { text as __text } from \"nsh:rt\";\n__text(String(globalThis.result));",
+        )
+        .unwrap();
+        host.take_ops()
+            .ops
+            .into_iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::CreateText { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+            .expect("no output")
+    }
+
+    #[test]
+    fn pipe_to_drops_chunk_arriving_after_abort_starts_shutdown() {
+        let out = run_async(
+            r#"
+            let ctrl;
+            const source = new ReadableStream({ start(c) { ctrl = c; } });
+            const written = [], ac = new AbortController();
+            const dest = new WritableStream({ write(chunk) { written.push(chunk); } });
+            const piped = source.pipeTo(dest, { signal: ac.signal, preventAbort: true, preventCancel: true });
+            await Promise.resolve();
+            ac.abort("stop");
+            ctrl.enqueue("after-abort");
+            const reason = await piped.catch((e) => e);
+            return { written, reason, locked: dest.locked };
+            "#,
+        );
+        assert_eq!(out, r#"{"written":[],"reason":"stop","locked":false}"#);
+    }
+
+    #[test]
+    fn pipe_to_does_not_overwrite_current_write_after_shutdown_starts() {
+        let out = run_async(
+            r#"
+            let ctrl, settled = false, inFlight = 0;
+            const source = new ReadableStream({ start(c) { ctrl = c; } });
+            const written = [], resolvers = [], ac = new AbortController();
+            const dest = new WritableStream({
+                write(chunk) {
+                    written.push(chunk); inFlight += 1;
+                    return new Promise((r) => resolvers.push(() => { inFlight -= 1; r(); }));
+                },
+            }, { highWaterMark: 2 });
+            const piped = source.pipeTo(dest, { signal: ac.signal, preventAbort: true, preventCancel: true });
+            const done = piped.then(() => { settled = true; }, (e) => { settled = true; return e; });
+            await Promise.resolve();
+            ctrl.enqueue("chunk1");
+            await Promise.resolve();
+            ac.abort("stop");
+            ctrl.enqueue("chunk2");
+            for (let i = 0; i < 8; i++) await Promise.resolve();
+            const before = [settled, dest.locked, inFlight];
+            resolvers.shift()();
+            const reason = await done;
+            return { written, before, after: [settled, dest.locked, inFlight, reason] };
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"{"written":["chunk1"],"before":[false,true,1],"after":[true,false,0,"stop"]}"#
+        );
+    }
+
+    #[test]
+    fn pipe_to_waits_for_write_that_aborts_synchronously() {
+        let out = run_async(
+            r#"
+            let resolveWrite, settled = false, inFlight = 0;
+            const ac = new AbortController();
+            const source = new ReadableStream({ start(c) { c.enqueue("chunk1"); } });
+            const dest = new WritableStream({
+                write() {
+                    inFlight += 1; ac.abort("stop");
+                    return new Promise((r) => { resolveWrite = () => { inFlight -= 1; r(); }; });
+                },
+            });
+            const piped = source.pipeTo(dest, { signal: ac.signal, preventAbort: true, preventCancel: true });
+            const done = piped.then(() => { settled = true; }, (e) => { settled = true; return e; });
+            for (let i = 0; i < 8; i++) await Promise.resolve();
+            const before = [settled, dest.locked, inFlight];
+            resolveWrite();
+            const reason = await done;
+            return { before, after: [settled, dest.locked, inFlight, reason] };
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"{"before":[false,true,1],"after":[true,false,0,"stop"]}"#
+        );
+    }
+}
