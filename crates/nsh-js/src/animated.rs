@@ -2618,7 +2618,7 @@ pub(crate) const EXPORTS: &[Item] = &[
         "createAnimatedValue",
         Export::Function(animated_value, 1),
         Ts::function(
-            "Creates an animated value. Bind it (or nodes derived from it) to style\nproperties (`opacity`, `translate` / `rotate` / `scale`, a `transform` list,\n`backgroundColor`, `borderColor`, a text's `color`), to a scroll position (`scrollValue`) or to drags (`pan`).",
+            "Creates an animated value. Bind it (or nodes derived from it) to style\nproperties (`opacity`, `translate` / `rotate` / `scale`, a `transform` list,\n`backgroundColor`, `borderColor`, a text's `color`), to a scroll position (`scrollValue`), to the mouse position (`mouse`) or to drags (`pan`).",
             &["(value?: number): AnimatedValue"],
         ),
     ),

@@ -2,7 +2,10 @@
 # props-gesture-values
 tap id:case-props-gesture-values
 expect Card
-# Drags drive the values on both axes, each told apart by where it starts.
+# Binding the mouse keeps both initial coordinates until it enters.
+animated id:marker transform.0 14
+animated id:marker transform.1 26
+# Drags drive their own values on both axes of the same view.
 prop id:card pan x=11 y=22
 noprop id:card pinch
 noprop id:card rotation

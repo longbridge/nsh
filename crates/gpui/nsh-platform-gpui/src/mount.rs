@@ -587,6 +587,7 @@ impl Mounter {
             // The animator's (`Surface::apply`).
             MountItem::Animation(_)
             | MountItem::AnimationBindings { .. }
+            | MountItem::MouseValues { .. }
             | MountItem::ComponentPropSlots { .. }
             | MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. }

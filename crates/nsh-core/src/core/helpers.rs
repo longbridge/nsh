@@ -568,6 +568,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
     match item {
         M::Events { .. }
         | M::Keymap(_)
+        | M::MouseValues { .. }
         | M::Gestures { .. }
         | M::AccessibilityLabel { .. }
         | M::ShaderInput { .. }

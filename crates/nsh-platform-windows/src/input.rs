@@ -356,7 +356,7 @@ pub(crate) struct Input {
     wheel_window: Cell<Option<NodeId>>,
     /// Views that track `HOVERED`.
     hover_tracked: RefCell<FxHashSet<NodeId>>,
-    /// Views listening to mouse motion; other apps skip the extra hit test.
+    /// Views listening to mouse moves or binding the mouse position.
     mouse_tracked: RefCell<FxHashSet<NodeId>>,
     /// Views marked `windowDrag` (on), `windowControl` or `windowResize`
     /// ([`window_part`]). Without any, asking what part of the frame the
@@ -776,7 +776,7 @@ pub(crate) fn track_states(surface: &Rc<Surface>, view: &NshView, states: u16) {
 
 /// Whether hovering `view` matters: for its `hover:` styles (the
 /// `HOVERED` state) or its `onMouseEnter` / `onMouseLeave` /
-/// `onMouseMove`.
+/// `onMouseMove` or `mouse` binding.
 fn hoverable(view: &NshView) -> bool {
     let s = view.state();
     input::hoverable(s.tracked, s.events)
@@ -789,7 +789,7 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) -> nsh_core::EventMa
         let state = view.state();
         (state.id, state.events)
     };
-    if events.contains(EventKind::MouseMove) {
+    if events.contains(EventKind::MouseMove) || events.mouse_values() {
         surface.input.mouse_tracked.borrow_mut().insert(id);
     } else {
         surface.input.mouse_tracked.borrow_mut().remove(&id);
@@ -1850,12 +1850,21 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         }
         // A captured drag still moves over the views around it.
         if hover_move {
+            remember_pointer(surface, (root_id, event.x, event.y));
             surface.input.aux_clicks.borrow_mut().move_pointer(
                 &root_id,
                 &key,
                 point(Points(event.x), Points(event.y)),
             );
-            mouse_moved(surface, event.x, event.y, event.modifiers, button, pen);
+            mouse_moved(
+                surface,
+                event.x,
+                event.y,
+                event.modifiers,
+                button,
+                pen,
+                !surface.input.rest.is_at_rest(),
+            );
         }
         return;
     }
@@ -1939,7 +1948,15 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 // The move that brings the pointer over a view enters it
                 // first, as in the DOM.
                 hover(surface, key, x, y, event.modifiers, button, pen);
-                mouse_moved(surface, x, y, event.modifiers, button, pen);
+                mouse_moved(
+                    surface,
+                    x,
+                    y,
+                    event.modifiers,
+                    button,
+                    pen,
+                    !surface.input.rest.is_at_rest(),
+                );
             }
             motion(surface, key, x, y, time);
         }
@@ -2768,16 +2785,15 @@ fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
     found.or_else(own)
 }
 
+/// Walk the hit view and its ancestors without allocating on each move.
+fn ancestors(view: &NshView) -> impl Iterator<Item = NshView> {
+    std::iter::successors(Some(view.clone()), NshView::parent_view)
+}
+
 /// `view` and its ancestors, innermost first.
 fn chain(view: &NshView) -> Vec<NshView> {
-    // Every move of the mouse asks: no growing for the first few.
     let mut out = Vec::with_capacity(8);
-    out.push(view.clone());
-    let mut current = view.parent_view();
-    while let Some(v) = current {
-        current = v.parent_view();
-        out.push(v);
-    }
+    out.extend(ancestors(view));
     out
 }
 
@@ -4397,12 +4413,9 @@ fn hover_in(
     let hit = pick(root, x, y, true);
     // Reveal only the scroll thumb under the pointer, including in nested scroll views.
     if real_move && let Some(hit) = &hit {
-        for v in chain(&hit.view)
-            .iter()
-            .filter(|v| v.kind() == ViewKind::Scroll)
-        {
-            let (lx, ly) = local(v, x, y);
-            crate::scroll::hovered(surface, v, lx, ly);
+        for v in ancestors(&hit.view).filter(|v| v.kind() == ViewKind::Scroll) {
+            let (lx, ly) = local(&v, x, y);
+            crate::scroll::hovered(surface, &v, lx, ly);
         }
     }
     if tracking {
@@ -4464,8 +4477,15 @@ fn set_hovered(
             pen,
         );
     }
+    let mut wrote = false;
     for v in entered {
         set_state(surface, v, HOVERED, true);
+        // A repick has no move to follow the enter. Only newly entered
+        // views get a position: writing it again could move the view.
+        if surface.input.rest.is_at_rest() && v.state().events.mouse_values() {
+            let position = mouse_at(v, at, modifiers.core(), button).position;
+            wrote |= surface.anim.borrow_mut().mouse_moved(v.id(), position);
+        }
         hover_event(
             surface,
             v,
@@ -4475,6 +4495,9 @@ fn set_hovered(
             button,
             pen,
         );
+    }
+    if wrote {
+        surface.write_animations();
     }
 }
 
@@ -4585,6 +4608,7 @@ fn mouse_moved(
     modifiers: Modifiers,
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
+    drive: bool,
 ) {
     let input = &surface.input;
     if input.rest.is_first_move() {
@@ -4602,16 +4626,32 @@ fn mouse_moved(
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
         return;
     };
-    for view in chain(&hit.view) {
-        let id = {
+    let mut wrote = false;
+    for view in ancestors(&hit.view) {
+        let (id, events) = {
             let state = view.state();
-            if !state.events.contains(EventKind::MouseMove) {
-                continue;
-            }
-            state.id
+            (state.id, state.events)
         };
-        let payload = mouse_payload(surface, &view, (x, y), modifiers, button, pen);
-        surface.event(id, EventKind::MouseMove, payload);
+        let listens = events.contains(EventKind::MouseMove);
+        let bound = drive && events.mouse_values();
+        if !listens && !bound {
+            continue;
+        }
+        let mut event = mouse_at(&view, (x, y), modifiers.core(), button);
+        event.at_rest = input.rest.is_at_rest();
+        if bound {
+            wrote |= surface.anim.borrow_mut().mouse_moved(id, event.position);
+        }
+        if listens {
+            surface.event(
+                id,
+                EventKind::MouseMove,
+                EventPayload::Mouse(with_pen(event, pen)),
+            );
+        }
+    }
+    if wrote {
+        surface.write_animations();
     }
 }
 
@@ -5096,7 +5136,7 @@ fn modifiers_changed(surface: &Surface, modifiers: Modifiers) {
         return;
     }
     if let Some((x, y)) = last_in(surface, surface.input_root().id()) {
-        mouse_moved(surface, x, y, modifiers, None, input.last_pen.get());
+        mouse_moved(surface, x, y, modifiers, None, input.last_pen.get(), true);
     }
 }
 
@@ -9539,6 +9579,122 @@ mod tests {
         assert_eq!(deadline, at2);
         // An unarmed non-scroll batch schedules immediately on the next turn.
         assert_eq!(repick_deadline(false, 0.0, 2000.0, false), 2000.0);
+    }
+
+    #[test]
+    fn a_mouse_binding_enters_at_rest_and_keeps_the_last_position() {
+        use nsh_core::{EventMask, MountBatch, MountItem, animation::AnimationOp};
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+        let mut events = EventMask::default();
+        events.set_mouse_values(true);
+        let frame = |x| MountItem::Frame {
+            id: 2,
+            frame: rect(x, 0.0, 100.0, 40.0),
+        };
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 7,
+                    value: -1.0,
+                }),
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                frame(200.0),
+                MountItem::Events { id: 2, events },
+                MountItem::MouseValues {
+                    id: 2,
+                    x: Some(7),
+                    y: None,
+                },
+            ],
+        });
+        let x = || surface.anim.borrow().value(7);
+        mouse_move_at(&surface, 50.0, 20.0);
+        assert_eq!(x(), -1.0);
+        let place = |at| {
+            surface.apply_for_test(&MountBatch {
+                items: vec![frame(at)],
+            });
+            pump_messages();
+        };
+        place(10.0);
+        assert_eq!(x(), 40.0);
+        place(20.0);
+        mouse_move_at(&surface, 50.0, 20.0);
+        assert_eq!(x(), 40.0);
+        // A real modifier change reports a fresh position even at rest.
+        modifiers_changed(
+            &surface,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(x(), 30.0);
+        mouse_move_at(&surface, 55.0, 20.0);
+        assert_eq!(x(), 35.0);
+        mouse_move_at(&surface, 150.0, 20.0);
+        assert_eq!(x(), 35.0);
+
+        // A web view captures the drag. Even after content moved, the
+        // pointer's next move still belongs to the view around it.
+        let item: Rc<dyn Hosted> = Rc::new(PointerMetaItem {
+            raw: true,
+            events: Default::default(),
+        });
+        surface
+            .view(2)
+            .unwrap()
+            .set_native(&item, rect(0.0, 0.0, 100.0, 40.0));
+        let down = PointerEvent {
+            kind: PointerKind::Down,
+            x: 50.0,
+            y: 20.0,
+            button: 0,
+            buttons: 1,
+            pointer: 1,
+            touch: false,
+            pen: false,
+            time: 2.0,
+            modifiers: Modifiers::default(),
+            clicks: 1,
+        };
+        pointer(&surface, down);
+        assert!(!surface.input.raw.borrow().is_empty());
+        content_moved(&surface, None);
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Move,
+                x: 60.0,
+                ..down
+            },
+        );
+        assert_eq!(x(), 40.0);
+        pointer(
+            &surface,
+            PointerEvent {
+                kind: PointerKind::Up,
+                buttons: 0,
+                ..down
+            },
+        );
+        assert!(
+            surface
+                .take_events()
+                .iter()
+                .all(|(_, kind, _)| *kind != EventKind::MouseMove)
+        );
     }
 
     #[test]

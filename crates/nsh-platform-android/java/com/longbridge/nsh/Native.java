@@ -441,6 +441,9 @@ final class Native {
     static native void mouse(long handle, int id, int kind, float x, float y, float pageX, float pageY,
             int modifiers, int pointer);
 
+    /** First {@code used} ints of (view id, local x and y in dp as float bits) triples for the UI animator. */
+    static native float[] mouseValues(long handle, int[] points, int used);
+
     /**
      * Which view hears a mouse wheel as {@code onWheel} ({@code nsh_core::input::WheelLatch}): {@code views} from the
      * one under the pointer outwards, {@code kinds} 1 listens, 2 scrolls natively, {@code pan} the

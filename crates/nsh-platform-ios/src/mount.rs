@@ -930,6 +930,8 @@ pub(crate) struct Mounter {
     backdrop_waiting: Option<NodeId>,
     /// Reverse index from animation node id to views that bind it.
     anim_node_views: rustc_hash::FxHashMap<nsh_core::animation::NodeId, Vec<NodeId>>,
+    /// The few views whose local mouse position drives animated values.
+    mouse: rustc_hash::FxHashMap<NodeId, [Option<nsh_core::animation::NodeId>; 2]>,
     /// Views whose animated bindings need evaluation on the next [`Mounter::apply_animations`].
     dirty_animated: rustc_hash::FxHashSet<NodeId>,
     /// Reverse index from sticky offset animation node id to list views pinning it.
@@ -1211,6 +1213,7 @@ impl Mounter {
             animated_backdrop: None,
             backdrop_waiting: None,
             anim_node_views: rustc_hash::FxHashMap::default(),
+            mouse: rustc_hash::FxHashMap::default(),
             dirty_animated: rustc_hash::FxHashSet::default(),
             sticky_node_lists: rustc_hash::FxHashMap::default(),
             dirty_sticky_anim: rustc_hash::FxHashSet::default(),
@@ -1553,6 +1556,7 @@ impl Mounter {
             | MountItem::Keymap(_)
             | MountItem::NavShader { .. }
             | MountItem::Gestures { .. }
+            | MountItem::MouseValues { .. }
             | MountItem::AccessibilityLabel { .. }
             | MountItem::LayoutAnimation(_)
             | MountItem::Animation(_)
@@ -2126,6 +2130,7 @@ impl Mounter {
             }
             MountItem::Delete { id } => {
                 self.forget_preview_anim_view(id);
+                self.mouse.remove(&id);
                 // A focused view removed with its node leaves no first
                 // responder; the root takes the keys back once the removal
                 // is done and no other view took the focus.
@@ -2882,6 +2887,13 @@ impl Mounter {
                     s.values = values;
                     let events = s.events;
                     self.set_events(id, events);
+                }
+            }
+            MountItem::MouseValues { id, x, y } => {
+                if x.is_none() && y.is_none() {
+                    self.mouse.remove(&id);
+                } else {
+                    self.mouse.insert(id, [x, y]);
                 }
             }
             MountItem::ViewProps { id, props } => self.set_view_props(id, *props),
@@ -4820,13 +4832,30 @@ impl Mounter {
             }
             _ => return,
         };
-        if !kinds.iter().any(|&k| events.contains(k)) {
+        let mouse = if !events.mouse_values() {
+            None
+        } else if on {
+            self.mouse.get(&id).copied()
+        } else {
+            self.flush_preview_gesture_nodes();
+            None
+        };
+        let listens = kinds.iter().any(|&k| events.contains(k));
+        if mouse.is_none() && !listens {
             return;
         }
         let Some(view) = self.slot(id).map(|s| s.native.view().retain()) else {
             return;
         };
         let (position, page_position) = self.pointer_positions(&view, in_window);
+        if let Some(axes) = mouse {
+            self.animator.mouse_moved(axes, position);
+            self.apply_animations(AnimSource::Gesture);
+            self.report_finished();
+            if !listens {
+                return;
+            }
+        }
         // A hover recognizer only reports a pointer with no button down.
         let event =
             nsh_core::MouseEvent::new(position, page_position, key_modifiers(modifiers), None);
@@ -12682,11 +12711,7 @@ mod tests {
         drop(engine);
     }
 
-    /// A view that took the touches keeps the pinch, rotation and pan of the
-    /// views around it off, and the pinch of a scroll view that zooms, until
-    /// it lets go (#9192).
-    #[test]
-    fn a_responder_blocks_the_pinches_and_rotations_around_it() {
+    fn gesture_mounter() -> (nsh_engine::Engine, Mounter) {
         use std::cell::RefCell;
 
         use dispatch2::MainThreadBound;
@@ -12719,7 +12744,7 @@ mod tests {
             RefCell::new(None),
             mtm,
         )));
-        let mut mounter = Mounter::new(
+        let mounter = Mounter::new(
             mtm,
             UIView::new(mtm),
             &engine,
@@ -12728,7 +12753,65 @@ mod tests {
             std::sync::Arc::new(nsh_engine::Access::default()),
             crate::component::Components::default(),
         );
+        (engine, mounter)
+    }
 
+    #[test]
+    fn a_mouse_value_installs_hover_and_keeps_the_last_point_on_leave() {
+        use nsh_core::animation::AnimationOp;
+
+        let (_engine, mut mounter) = gesture_mounter();
+        let id = 7;
+        let bind = |y: Option<nsh_core::animation::NodeId>| {
+            let mut events = EventMask::default();
+            events.set_mouse_values(y.is_some());
+            MountBatch {
+                items: vec![
+                    MountItem::Events { id, events },
+                    MountItem::MouseValues { id, x: None, y },
+                ],
+            }
+        };
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                },
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 1,
+                    value: 0.0,
+                }),
+            ],
+        });
+        assert!(mounter.mouse.is_empty());
+        mounter.apply(bind(Some(1)));
+        assert!(mounter.slot(id).unwrap().gestures.hover.is_some());
+        let at = CGPoint::new(4.0, 18.0);
+        mounter.hover(id, UIGestureRecognizerState::Began, at, 0);
+        assert_eq!(mounter.animator.value(1), 18.0);
+        let next = CGPoint::new(8.0, 24.0);
+        mounter.hover(id, UIGestureRecognizerState::Changed, next, 0);
+        assert_eq!(mounter.animator.value(1), 24.0);
+        mounter.hover(id, UIGestureRecognizerState::Ended, CGPoint::ZERO, 0);
+        assert_eq!(mounter.animator.value(1), 24.0);
+
+        mounter.apply(bind(None));
+        assert!(mounter.slot(id).unwrap().gestures.hover.is_none());
+        assert!(mounter.mouse.is_empty());
+        mounter.apply(bind(Some(1)));
+        mounter.apply(MountBatch {
+            items: vec![MountItem::Delete { id }],
+        });
+        assert!(mounter.mouse.is_empty());
+    }
+
+    /// A view that took the touches keeps the pinch, rotation and pan of the
+    /// views around it off, and the pinch of a scroll view that zooms, until
+    /// it lets go (#9192).
+    #[test]
+    fn a_responder_blocks_the_pinches_and_rotations_around_it() {
+        let (_engine, mut mounter) = gesture_mounter();
         let (scroll, outer, inner) = (10, 11, 12);
         let make = |parent, child, kind| {
             [

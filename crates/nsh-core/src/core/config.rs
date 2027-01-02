@@ -99,6 +99,7 @@ impl<M: TextEngine> Core<M> {
             columns: rustc_hash::FxHashMap::default(),
             hit_epoch: 0,
             hit_columns: std::cell::RefCell::new(measure::HitColumns::default()),
+            mouse_values: rustc_hash::FxHashMap::default(),
             pace: pace::Pace::default(),
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),

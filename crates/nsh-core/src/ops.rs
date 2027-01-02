@@ -1366,10 +1366,10 @@ fn image_type(data: &[u8]) -> (&'static str, &'static str) {
     }
 }
 
-// Every kind has a bit of [`EventMask`], whose last one is `first_move`'s.
-const _: () = assert!(EventKind::ALL.len() < 128, "EventMask has 128 bits");
+// The last two bits are for mouse values and first_move.
+const _: () = assert!(EventKind::ALL.len() <= 126, "EventMask has 126 event bits");
 
-/// A set of [`EventKind`]s: one bit per kind, room for 127. Two words, not
+/// A set of [`EventKind`]s: one bit per kind, room for 126. Two words, not
 /// a `u128`: views keep it in Objective-C ivars, which take no 16-byte
 /// alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1407,6 +1407,21 @@ impl EventMask {
         } else {
             self.0[k / 64] &= !(1 << (k % 64));
         }
+    }
+
+    /// Whether mouse moves drive animated values on this view, independently
+    /// of an `onMouseMove` listener.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn mouse_values(self) -> bool {
+        self.0[1] & (1 << 62) != 0
+    }
+
+    /// Sets [`Self::mouse_values`].
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_mouse_values(&mut self, enabled: bool) {
+        self.0[1] = self.0[1] & !(1 << 62) | (enabled as u64) << 62;
     }
 
     /// Whether the view's tooltip waits for the mouse's first move on it once
@@ -4298,6 +4313,12 @@ pub enum Prop {
     /// pull-to-refresh indicator.
     #[prop(js = "pullValue", with = crate::js::host_values::pull_value, reset = Prop::PullValue(None), ts = "AnimatedValue", on = SCROLL | LIST)]
     PullValue(Option<crate::animation::NodeId>),
+    /// `mouse`: write the position `onMouseMove` reports to these values on the UI thread.
+    #[prop(js = "mouse", with = crate::js::host_values::mouse, reset = Prop::MouseValues(None, None), ts = "{ x?: AnimatedValue; y?: AnimatedValue }")]
+    MouseValues(
+        Option<crate::animation::NodeId>,
+        Option<crate::animation::NodeId>,
+    ),
     /// `pan`: drags drive these animated values (points) on the UI thread.
     #[prop(js = "pan", with = crate::js::host_values::pan, reset = Prop::PanValues(None, None), ts = "{ x?: AnimatedValue; y?: AnimatedValue }")]
     PanValues(

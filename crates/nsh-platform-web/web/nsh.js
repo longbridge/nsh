@@ -95,7 +95,6 @@ const FILE_DROP_LIMIT = 100;
 const FILE_DROP_MAX_BYTES = 512 * 1024 * 1024;
 /** The press listeners other than `onLongPress`, which alone leaves the taps to the views around. */
 const TAP_EVENTS = ["onPress", "onPressIn", "onPressOut"];
-const MOUSE_EVENTS = ["onMouseEnter", "onMouseLeave", "onMouseMove"];
 /** The DOM's `buttons` bits, in the order a held button is named by. */
 const MOUSE_BUTTONS = [[1, "left"], [2, "right"], [4, "middle"], [8, "back"], [16, "forward"]];
 /** The DOM's `button` numbers, in the order a released button is named by. */
@@ -6320,7 +6319,8 @@ class Player {
       if (el === this.root && !listened) this.backLetGo = false;
       this.syncHistorySoon();
     }
-    if (el._events.has("onMouseMove")) this.mouseTracked.add(id);
+    const moves = el._events.has("onMouseMove") || el._events.has("mouseValues");
+    if (moves) this.mouseTracked.add(id);
     else this.mouseTracked.delete(id);
     if (el._events.has("onWheel")) this.wheelTracked.add(id);
     else this.wheelTracked.delete(id);
@@ -6334,7 +6334,9 @@ class Player {
     this.updateFocusable(el);
     this.updateTouchAction(el);
     if (el._kind === "scroll" && el._events.has("onRefresh")) this.installPull(el);
-    if (!el._mouseEvents && MOUSE_EVENTS.some((e) => el._events.has(e))) this.installMouse(el);
+    if (!el._mouseEvents && (moves || el._events.has("onMouseEnter") || el._events.has("onMouseLeave"))) {
+      this.installMouse(el);
+    }
   }
 
   /**
@@ -6495,7 +6497,11 @@ class Player {
       if (el._hoverIn && el._enteredAt === e.timeStamp) return;
       el._hoverIn = true;
       el._enteredAt = e.timeStamp;
-      if (!el._events.has("onMouseEnter")) return;
+      if (!el._events.has("onMouseEnter")) {
+        // A move that comes in gives its position itself (`mouseMoved`).
+        if (el._events.has("mouseValues") && this.atRest(e)) this.mouseValues(el._id, this.mousePosition(el, e, true));
+        return;
+      }
       const mouse = this.mouseEvent(el, e, true);
       el._brought = mouse.atRest && el._events.has("firstMove");
       this.brought ||= el._brought;
@@ -6508,20 +6514,27 @@ class Player {
     });
   }
 
+  /** Send just the position to the graph. */
+  mouseValues(id, position) {
+    this.call((w) => w.nsh_mouse_values(id, position[0], position[1]));
+  }
+
   /**
-   * The `MouseEvent` payload of `el` for the mouse at `e`'s `clientX` /
-   * `clientY`, with `e`'s modifiers and held button: the position in `el`
-   * with its transforms undone, null when they leave no area, unless
+   * The position in `el` for the mouse at `e`'s `clientX` / `clientY`
+   * with transforms undone, null when they leave no area, unless
    * `always`, which takes its box's offset then.
    */
+  mousePosition(el, e, always) {
+    const position = this.mousePoint(el, e);
+    if (position || !always) return position;
+    const r = el.getBoundingClientRect();
+    const z = this.cssZoom(el);
+    return [(e.clientX - r.left) / z, (e.clientY - r.top) / z];
+  }
+
   mouseEvent(el, e, always = false) {
-    let position = this.mousePoint(el, e);
-    if (!position) {
-      if (!always) return null;
-      const r = el.getBoundingClientRect();
-      const z = this.cssZoom(el);
-      position = [(e.clientX - r.left) / z, (e.clientY - r.top) / z];
-    }
+    const position = this.mousePosition(el, e, always);
+    if (!position) return null;
     const [pageX, pageY] = this.point(e);
     const held = MOUSE_BUTTONS.find(([bit]) => e.buttons & bit);
     return {
@@ -16311,26 +16324,38 @@ class Player {
     if (e.pointerType !== "mouse" || !(this.mouseTracked.size || this.brought)) return;
     const target = document.elementFromPoint(e.clientX, e.clientY);
     if (!target || !this.root.contains(target)) return;
-    if (this.brought && !this.atRest(e)) this.firstMove(e, target);
-    for (const el of this.ancestors(this.viewOf(target))) {
-      if (!el._events?.has("onMouseMove")) continue;
-      const payload = this.mouseEvent(el, e);
-      if (payload) this.event(el._id, "onMouseMove", payload);
-    }
+    this.sendMouseMoves(target, e, false);
   }
 
-  /**
-   * The mouse's first move, over `target`, since the content brought views
-   * with a tooltip under it (`_brought`; `brought`: there is one): they hear it
-   * also when they do not listen to moves, for the tooltip waits for it
-   * (`MouseRest` on the desktops).
-   */
-  firstMove(e, target) {
-    this.brought = false;
-    for (const el of this.ancestors(this.viewOf(target))) {
-      if (!el._brought) continue;
-      el._brought = false;
-      if (!el._events.has("onMouseMove")) this.event(el._id, "onMouseMove", this.mouseEvent(el, e, true));
+  /** Sample the whole path before calling the engine because a child's
+   * mouse value can move its parent. Collect the id and event or bare position
+   * in place of the usual array of ancestors. */
+  sendMouseMoves(target, e, modifierChange) {
+    const moving = modifierChange || !this.atRest(e);
+    const first = !modifierChange && this.brought && moving;
+    if (first) this.brought = false;
+    const moves = [];
+    for (let el = this.viewOf(target); el && el !== this.root.parentNode; el = el.parentNode) {
+      if (el._id === undefined || (modifierChange && !el._hoverIn)) continue;
+      // A tooltip brought under the mouse by the content waits for its
+      // first move. That move carries any bound position too.
+      const brought = first && el._brought;
+      if (brought) el._brought = false;
+      const listens = el._events?.has("onMouseMove");
+      if (listens || brought) {
+        const payload = this.mouseEvent(el, e, brought && !listens);
+        if (!payload) continue;
+        if (modifierChange && el._events.has("mouseValues")) payload.modifierChange = true;
+        moves.push(el._id, payload);
+      } else if (moving && el._events?.has("mouseValues")) {
+        const position = this.mousePoint(el, e);
+        if (position) moves.push(el._id, position);
+      }
+    }
+    for (let i = 0; i < moves.length; i += 2) {
+      const id = moves[i], sample = moves[i + 1];
+      if (Array.isArray(sample)) this.mouseValues(id, sample);
+      else this.event(id, "onMouseMove", sample);
     }
   }
 
@@ -16831,11 +16856,7 @@ class Player {
     // The mouse where it rests, with the keys as they are now; its target
     // says which root view's coordinates its page position is in.
     const at = { target, clientX: x, clientY: y, buttons: 0, ctrlKey: e.ctrlKey, altKey: e.altKey, shiftKey: e.shiftKey, metaKey: e.metaKey };
-    for (const el of this.ancestors(this.viewOf(target))) {
-      if (!el._hoverIn || !el._events?.has("onMouseMove")) continue;
-      const payload = this.mouseEvent(el, at);
-      if (payload) this.event(el._id, "onMouseMove", payload);
-    }
+    this.sendMouseMoves(target, at, true);
   }
 
   /** Whether `view` or an enabled logical ancestor hears raw keys

@@ -478,25 +478,27 @@ impl Out {
 }
 
 /// `events` as the names of their props: `["onPress", ...]`, and
-/// `"firstMove"` ([`EventMask::first_move`]).
+/// the internal flags the page uses to track the mouse.
 fn push_events(s: &mut String, events: EventMask) {
     s.push('[');
     let mut first = true;
+    let mut push = |name: &str| {
+        if !first {
+            s.push(',');
+        }
+        first = false;
+        push_str(s, name);
+    };
     for kind in EventKind::ALL {
         if events.contains(*kind) {
-            if !first {
-                s.push(',');
-            }
-            first = false;
-            push_str(s, kind.prop_name());
+            push(kind.prop_name());
         }
     }
     if events.first_move() {
-        s.push_str(if first {
-            "\"firstMove\""
-        } else {
-            ",\"firstMove\""
-        });
+        push("firstMove");
+    }
+    if events.mouse_values() {
+        push("mouseValues");
     }
     s.push(']');
 }
@@ -2152,6 +2154,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         | MountItem::ProjectStates { .. }
         | MountItem::Directions(_)
         | MountItem::Overflow { .. }
+        | MountItem::MouseValues { .. }
         | MountItem::AnimationBindings { .. }
         | MountItem::Animation(_) => {}
     }
@@ -2743,6 +2746,20 @@ mod tests {
         );
         style.transition = Some(Transition::default());
         assert!(!view_css(&style).0.contains("spring"));
+    }
+
+    #[test]
+    fn the_mouse_binding_reaches_the_player_without_a_listener() {
+        let mut events = EventMask::default();
+        events.set_mouse_values(true);
+        let mut names = String::new();
+        push_events(&mut names, events);
+        assert_eq!(names, r#"["mouseValues"]"#);
+        events.set(EventKind::MouseMove, true);
+        events.set_first_move(true);
+        names.clear();
+        push_events(&mut names, events);
+        assert_eq!(names, r#"["onMouseMove","firstMove","mouseValues"]"#);
     }
 
     #[test]

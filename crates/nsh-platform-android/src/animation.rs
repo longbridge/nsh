@@ -130,6 +130,8 @@ pub(crate) struct UiAnimation {
     /// bindings replace.
     statics: FxHashMap<u32, Transform>,
     gestures: FxHashMap<u32, Gestures>,
+    /// View id -> the animated values following the mouse in that view.
+    mouse: FxHashMap<u32, [Option<NodeId>; 2]>,
     /// Scroll view id -> (value node, horizontal).
     scrolls: FxHashMap<u32, (NodeId, bool)>,
     /// Scroll view id -> the offset it last reported (points). Java applies
@@ -180,6 +182,7 @@ impl Default for UiAnimation {
             dirty_views: FxHashSet::default(),
             statics: FxHashMap::default(),
             gestures: FxHashMap::default(),
+            mouse: FxHashMap::default(),
             scrolls: FxHashMap::default(),
             offsets: FxHashMap::default(),
             pulls: FxHashMap::default(),
@@ -338,6 +341,13 @@ impl UiAnimation {
                     self.gestures.entry(id).or_default().values = values;
                 }
             }
+            MountItem::MouseValues { id, x, y } => {
+                if x.is_none() && y.is_none() {
+                    self.mouse.remove(&id);
+                } else {
+                    self.mouse.insert(id, [x, y]);
+                }
+            }
             MountItem::ScrollConfig {
                 id,
                 horizontal,
@@ -440,6 +450,7 @@ impl UiAnimation {
                 self.dirty_views.remove(&id);
                 self.statics.remove(&id);
                 self.gestures.remove(&id);
+                self.mouse.remove(&id);
                 self.scrolls.remove(&id);
                 self.offsets.remove(&id);
                 self.pulls.remove(&id);
@@ -551,6 +562,14 @@ impl UiAnimation {
         let distance = self.graph.input_points(nsh_core::Points(distance.max(0.0)));
         self.graph.set(node, distance, &mut self.finished);
         true
+    }
+
+    /// The mouse entered or moved over `id` at `position` in its own points.
+    pub(crate) fn mouse_moved(&mut self, id: u32, position: nsh_core::Point<nsh_core::Points>) {
+        if let Some(&axes) = self.mouse.get(&id) {
+            self.next_tick = None;
+            self.graph.mouse_moved(axes, position, &mut self.finished);
+        }
     }
 
     /// Whether view `id` is dragged by animated values.
@@ -910,6 +929,40 @@ mod tests {
         assert!(anim.should_tick(1.0340));
         anim.tick(1.0340, 1.0340);
         assert!(anim.should_tick(1.0423));
+    }
+
+    #[test]
+    fn mouse_values_follow_the_bound_axes_until_unbound_or_deleted() {
+        use nsh_core::geometry::{point, px};
+
+        let mut anim = UiAnimation::default();
+        for node in [1, 2] {
+            anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+                node,
+                value: 0.0,
+            }));
+        }
+        anim.apply(MountItem::Animation(AnimationOp::SetInputScale {
+            scale: 2.0,
+        }));
+        let bind = |x, y| MountItem::MouseValues { id: 4, x, y };
+        anim.apply(bind(Some(1), Some(2)));
+        anim.mouse_moved(4, point(px(14.0), px(24.0)));
+        assert_eq!(anim.graph.value(1), Some(7.0));
+        assert_eq!(anim.graph.value(2), Some(12.0));
+
+        anim.apply(bind(None, Some(2)));
+        anim.mouse_moved(4, point(px(26.0), px(42.0)));
+        assert_eq!(anim.graph.value(1), Some(7.0));
+        assert_eq!(anim.graph.value(2), Some(21.0));
+
+        anim.apply(bind(None, None));
+        anim.mouse_moved(4, point(px(0.0), px(0.0)));
+        assert_eq!(anim.graph.value(2), Some(21.0));
+        anim.apply(bind(Some(1), None));
+        anim.apply(MountItem::Delete { id: 4 });
+        anim.mouse_moved(4, point(px(0.0), px(0.0)));
+        assert_eq!(anim.graph.value(1), Some(7.0));
     }
 
     fn scroll_config(id: u32, scroll_value: Option<u32>) -> MountItem {

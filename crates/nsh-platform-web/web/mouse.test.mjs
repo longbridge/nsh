@@ -51,6 +51,129 @@ test('mouse motion visits nested listeners inside out, including with buttons do
   delete globalThis.getComputedStyle;
 });
 
+test('a binding reads mouse positions over a child without sending events or taking the drag', () => {
+  const listeners = {};
+  const root = { parentNode: null, contains: (el) => el === child };
+  const outer = {
+    _id: 2, parentNode: root,
+    getBoundingClientRect: () => ({ left: 10, top: 20 }),
+    addEventListener: (type, f) => (listeners[type] = f),
+  };
+  const child = { _id: 3, parentNode: outer };
+  globalThis.document = { elementFromPoint: () => child };
+  globalThis.getComputedStyle = () => ({ transform: 'none', width: '100px', height: '100px' });
+  const values = [], events = [];
+  const player = Object.assign(Object.create(Player.prototype), {
+    root, views: new Map([[2, outer]]), mouseTracked: new Set(), wheelTracked: new Set(),
+    updateFocusable() {}, updateTouchAction() {},
+    point: (e) => [e.clientX, e.clientY],
+    call: (f) => f({ nsh_mouse_values: (...args) => values.push(args) }),
+    event: (...args) => events.push(args),
+  });
+  player.op_e(['e', 2, ['mouseValues']]);
+  // A view coming under a still mouse gets an initial position too.
+  player.hover = [22, 32];
+  const enter = { pointerType: 'mouse', clientX: 22, clientY: 32, buttons: 0, timeStamp: 1 };
+  listeners.pointerenter({ ...enter, pointerType: 'touch' });
+  listeners.pointerenter(enter);
+  listeners.pointerenter(enter); // duplicate over hit slop
+  assert.deepEqual(values, [[2, 12, 12]]);
+  player.mouseMoved({ ...enter, pointerType: 'touch', clientX: 31 });
+  player.mouseMoved({ ...enter, clientX: 42, clientY: 53, buttons: 1 });
+  player.hover = [42, 53];
+  outer.getBoundingClientRect = () => ({ left: 20, top: 25 });
+  player.mouseMoved({ ...enter, clientX: 42, clientY: 53 });
+  assert.deepEqual(values, [[2, 12, 12], [2, 32, 33]]);
+  player.modifiersChanged({ key: 'Shift', shiftKey: true });
+  assert.deepEqual(values[2], [2, 22, 28]);
+  assert.deepEqual(events, []);
+  // A listener carries the same position in its event. No second write.
+  player.op_e(['e', 2, ['mouseValues', 'onMouseMove']]);
+  player.mouseMoved({ ...enter, clientX: 42, clientY: 53 });
+  player.modifiersChanged({ key: 'Shift', shiftKey: false });
+  player.mouseMoved({ ...enter, clientX: 38, clientY: 51 });
+  assert.equal(events.length, 3);
+  assert.ok(events[0][2].atRest && !events[0][2].modifierChange);
+  assert.ok(events[1][2].atRest && events[1][2].modifierChange);
+  assert.deepEqual(events[2][2].position, { x: 18, y: 26 });
+  listeners.pointerleave({ ...enter, clientX: 180 });
+  player.op_e(['e', 2, []]);
+  assert.equal(player.mouseTracked.size, 0);
+  listeners.pointerenter({ ...enter, timeStamp: 2 });
+  assert.equal(values.length, 3);
+  delete globalThis.document;
+  delete globalThis.getComputedStyle;
+});
+
+test('a move that enters a view moved by its own binding takes one position', () => {
+  const listeners = {};
+  let left = 40;
+  const root = { parentNode: null, contains: (el) => el === view };
+  const view = {
+    _id: 2, parentNode: root,
+    getBoundingClientRect: () => ({ left, top: 0 }),
+    addEventListener: (type, f) => (listeners[type] = f),
+  };
+  globalThis.document = { elementFromPoint: () => view };
+  globalThis.getComputedStyle = () => ({ transform: 'none', width: '200px', height: '40px' });
+  const values = [];
+  const player = Object.assign(Object.create(Player.prototype), {
+    root, views: new Map([[2, view]]), mouseTracked: new Set(), wheelTracked: new Set(),
+    updateFocusable() {}, updateTouchAction() {},
+    point: (e) => [e.clientX, e.clientY],
+    // Its x drives its own translateX as soon as WASM returns.
+    call: (f) => f({ nsh_mouse_values: (_, x) => { values.push(x); left = 40 + x; } }),
+  });
+  player.op_e(['e', 2, ['mouseValues']]);
+  player.hover = [5, 5];
+  const at = { pointerType: 'mouse', clientX: 60, clientY: 10, buttons: 0, timeStamp: 1 };
+  listeners.pointerenter(at);
+  player.mouseMoved(at);
+  assert.deepEqual(values, [20]);
+  delete globalThis.document;
+  delete globalThis.getComputedStyle;
+});
+
+test('a child moving its parent cannot change the parent position in the same mouse move', () => {
+  let shift = 0, picks = 0;
+  const root = { parentNode: null, contains: (el) => el === child };
+  const outer = {
+    _id: 2, parentNode: root, _hoverIn: true, _events: new Set(['mouseValues', 'onMouseMove']),
+    getBoundingClientRect: () => ({ left: shift, top: 10 }),
+  };
+  const child = {
+    _id: 3, parentNode: outer, _hoverIn: true, _events: new Set(['mouseValues']),
+    getBoundingClientRect: () => ({ left: shift, top: 20 }),
+  };
+  globalThis.document = { elementFromPoint() { picks++; return child; } };
+  globalThis.getComputedStyle = () => ({ transform: 'none', width: '100px', height: '100px' });
+  const samples = [];
+  const write = (id, x, y) => {
+    samples.push([id, x, y]);
+    // The child's x drives the parent's translateX as soon as WASM returns.
+    if (id === 3) shift = x;
+  };
+  const player = Object.assign(Object.create(Player.prototype), {
+    root, mouseTracked: new Set([2, 3]),
+    point: (e) => [e.clientX, e.clientY],
+    call: (f) => f({ nsh_mouse_values: write }),
+    event: (id, kind, { position }) => write(id, position.x, position.y),
+  });
+  player.mouseMoved({ pointerType: 'mouse', clientX: 40, clientY: 30, buttons: 0 });
+  assert.deepEqual(samples, [[3, 40, 10], [2, 40, 20]]);
+  assert.equal(picks, 1);
+  // The key makes a fresh sample, this time with the listener on the child.
+  samples.length = 0;
+  player.hover = [40, 30];
+  outer._events.delete('onMouseMove');
+  child._events.add('onMouseMove');
+  player.modifiersChanged({ key: 'Shift', shiftKey: true });
+  assert.deepEqual(samples, [[3, 0, 10], [2, 0, 20]]);
+  assert.equal(picks, 2);
+  delete globalThis.document;
+  delete globalThis.getComputedStyle;
+});
+
 test('entering and leaving carry the mouse where it is, and a modifier key moves the mouse where it rests', () => {
   const root = { parentNode: null, contains: () => true };
   const listeners = {};

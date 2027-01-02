@@ -2127,6 +2127,21 @@ impl Graph {
         }
     }
 
+    /// Write the view-local mouse position in the app's points, taking
+    /// over from any animation on either bound axis.
+    pub fn mouse_moved(
+        &mut self,
+        [x, y]: [Option<NodeId>; 2],
+        position: crate::geometry::Point<crate::geometry::Points>,
+        finished: &mut Vec<Finished>,
+    ) {
+        for (node, point) in [(x, position.x), (y, position.y)] {
+            if let Some(node) = node {
+                self.set(node, self.input_points(point), finished);
+            }
+        }
+    }
+
     /// Sets a value directly (gestures, scroll offsets, JS `set`), stopping
     /// its animation.
     pub fn set(&mut self, node: NodeId, new: f32, finished: &mut Vec<Finished>) {

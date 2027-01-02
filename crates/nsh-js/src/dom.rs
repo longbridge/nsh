@@ -4240,6 +4240,7 @@ fn packs(name: &str, tag: Tag) -> bool {
             | "headerLeftItems"
             | "headerRightItems"
             | "panActivation"
+            | "mouse"
             | "pan"
             | "pinch"
             | "rotation"
@@ -4862,6 +4863,7 @@ fn set_prop(
     // alive with the view.
     let mut retained_prop = name == "panActivation";
     if let Some(&key) = [
+        "mouse",
         "pan",
         "pinch",
         "rotation",

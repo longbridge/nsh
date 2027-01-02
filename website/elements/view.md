@@ -95,7 +95,7 @@ set (`flexDirection: "column"`, `flex-col`, `.flex_col()`). A view that sets no 
 `View` has one prop of its own, `selectable` (`.selectable(true)` in Rust): the texts inside the view select together, as one selection ([Text selection](./text-selection.md)). The rest are the [common props](./index.md#common-props): its styles (`style`, `class`,
 `classList`; the `Styled` methods in Rust), `disabled`, the press props (`onPress`, `onLongPress`, `onPressDown`,
 `onPressUp`, `delayLongPress`, `hitSlop`), the state styles (`activeStyle`, `hoverStyle`,
-`focusStyle`, `disabledStyle`, `checkedStyle`), `onMouseEnter` / `onMouseMove` / `onMouseLeave`, `onWheel`, `onPinch`, `onMouseDown` / `onMouseUp`, `onAuxClick`, `onContextMenu`,
+`focusStyle`, `disabledStyle`, `checkedStyle`), `mouse`, `onMouseEnter` / `onMouseMove` / `onMouseLeave`, `onWheel`, `onPinch`, `onMouseDown` / `onMouseUp`, `onAuxClick`, `onContextMenu`,
 `onFileDragEnter` / `onFileDragLeave` / `onFileDrop`, the drag and drop props inside the app (`dragValue`, `dragPreview`, `canDrop` and their events, [Drag and drop](./drag-and-drop.md)), `focusable`, `captureKeys`, `onKeyDown` / `onKeyUp`, `onLayout`, `ref`, `nativeID`, `testID`, the page's
 markup on the web (`web={{ element }}`), the
 gesture props (`pan`, `pinch`, `rotation` and their events), the touch and responder props, the accessibility props

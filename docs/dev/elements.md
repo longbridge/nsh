@@ -224,6 +224,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
 - **`disabled`** on any element applies `disabled:` classes and removes its press, `onAuxClick` and `onContextMenu`
   listeners from what is mounted (no press, no feedback; an auxiliary or secondary click goes on to the nearest enabled
   listener around it).
+- **`mouse`** (`.mouse_values(x, y)`) binds either or both axes of `onMouseMove`'s local position to animated
+  values. `EventMask::mouse_values` follows the same input path without subscribing the engine to moves. On a
+  repick under a resting mouse, only views just entered get a position: writing it to a view still under the
+  mouse could feed its own transform back into the binding.
 - **`onMouseEnter` / `onMouseLeave` / `onMouseMove`** (any element; the DOM's `mouseenter` / `mouseleave` / `mousemove`,
   GPUI's `MouseMoveEvent`) tell JS, after the fact, that the mouse came over a view, left it, or moved over it, with or
   without a button down. All three pass a `MouseEvent` (`EventPayload::Mouse`, JS `{ position, pagePosition, modifiers,

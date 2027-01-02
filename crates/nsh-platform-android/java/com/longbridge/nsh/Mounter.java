@@ -2588,6 +2588,8 @@ final class Mounter {
 
     private static final long MOUSE_EVENTS =
             (1L << Native.MOUSE_ENTER) | (1L << Native.MOUSE_LEAVE) | (1L << Native.MOUSE_MOVE);
+    /** EventMask::mouse_values, in the high word. */
+    private static final long MOUSE_VALUES = 1L << 62;
 
     /**
      * Mice and styluses hovering `v`: its `hover:` state and its mouse events
@@ -2595,7 +2597,8 @@ final class Mounter {
      * button down).
      */
     private void updateHover(int id, View v) {
-        if ((trackedStates.get(id) & STATE_HOVERED) == 0 && (events.get(id) & MOUSE_EVENTS) == 0) {
+        boolean values = (eventsHigh.get(id) & MOUSE_VALUES) != 0;
+        if (!values && (trackedStates.get(id) & STATE_HOVERED) == 0 && (events.get(id) & MOUSE_EVENTS) == 0) {
             v.setOnHoverListener(null);
             return;
         }
@@ -2610,6 +2613,10 @@ final class Mounter {
                 kind = Native.MOUSE_MOVE;
             } else {
                 return false;
+            }
+            // Touch exploration also sends hovers. Only a mouse or a pen drives the values.
+            if (values && kind != Native.MOUSE_LEAVE && TouchTracker.pointerKind(e, 0) != 0) {
+                mouseMoved(id, e.getX() / density, e.getY() / density);
             }
             hovered(id, kind, view, e);
             // The movement that brings the pointer in is a move too, as on
@@ -2670,6 +2677,26 @@ final class Mounter {
     private int hoverDispatch;
     private final java.util.ArrayList<Hover> hovers = new java.util.ArrayList<>();
 
+    /** Local points from one dispatch, applied together before the listeners hear it. */
+    private int[] mousePoints;
+    private int mouseUsed;
+
+    private void mouseMoved(int id, float x, float y) {
+        if (mousePoints == null) mousePoints = new int[6];
+        if (mouseUsed == mousePoints.length) mousePoints = java.util.Arrays.copyOf(mousePoints, mouseUsed * 2);
+        mousePoints[mouseUsed++] = id;
+        mousePoints[mouseUsed++] = Float.floatToRawIntBits(x);
+        mousePoints[mouseUsed++] = Float.floatToRawIntBits(y);
+        if (hoverDispatch == 0) applyMouseValues();
+    }
+
+    private void applyMouseValues() {
+        int used = mouseUsed;
+        mouseUsed = 0;
+        long handle = handle();
+        if (handle != 0) outputs(Native.mouseValues(handle, mousePoints, used));
+    }
+
     /** A box starts dispatching a hover event: its views' calls wait for {@link #hoverEnd}. */
     void hoverBegin() {
         hoverDispatch++;
@@ -2677,7 +2704,9 @@ final class Mounter {
 
     /** A box's hover dispatch ended: the outermost one's sends what it gathered, in order. */
     void hoverEnd() {
-        if (--hoverDispatch > 0 || hovers.isEmpty()) return;
+        if (--hoverDispatch > 0) return;
+        if (mouseUsed != 0) applyMouseValues();
+        if (hovers.isEmpty()) return;
         java.util.ArrayList<Hover> calls = new java.util.ArrayList<>(hovers);
         hovers.clear();
         // Stable: calls of one view keep their order.

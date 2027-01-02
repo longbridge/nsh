@@ -2098,6 +2098,34 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
     }
 }
 
+/// Feeds all the views of a hover dispatch before applying their bound outputs.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_mouseValues(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    points: JIntArray<'_>,
+    used: jint,
+) -> jfloatArray {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let mut ui = host.ui.lock().expect("ui");
+    // Read a few views at once without allocating for each move.
+    let mut batch = [0; 3 * 8];
+    for start in (0..used).step_by(batch.len()) {
+        let count = batch.len().min((used - start) as usize);
+        let samples = &mut batch[..count];
+        if env.get_int_array_region(&points, start, samples).is_err() {
+            return std::ptr::null_mut();
+        }
+        for &[id, x, y] in samples.as_chunks::<3>().0 {
+            let position = point(px(f32::from_bits(x as u32)), px(f32::from_bits(y as u32)));
+            ui.mouse_moved(id as u32, position);
+        }
+    }
+    finish_outputs(&mut env, host, ui)
+}
+
 /// Which view hears a mouse wheel, and whether it takes it (see
 /// `Native.wheelTarget`): the rules every backend follows
 /// ([`nsh_core::input::wheel_listener`], [`nsh_core::input::WheelLatch`]).

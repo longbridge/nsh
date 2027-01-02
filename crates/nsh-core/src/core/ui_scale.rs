@@ -623,6 +623,7 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         | M::ShaderTransition { .. }
         | M::NavShader { .. }
         | M::ShaderInput { .. }
+        | M::MouseValues { .. }
         | M::Gestures { .. }
         | M::AccessibilityLabel { .. }
         | M::LayoutAnimation(_)

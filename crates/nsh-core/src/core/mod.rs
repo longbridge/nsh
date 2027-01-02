@@ -198,7 +198,7 @@ mod dirty {
     pub(super) const REFRESHING: u32 = 1 << 6;
     /// Emit [`crate::MountItem::AnimationBindings`].
     pub(super) const ANIMATION: u32 = 1 << 7;
-    /// Emit [`crate::MountItem::PanValues`].
+    /// Emit [`crate::MountItem::Gestures`].
     pub(super) const PAN: u32 = 1 << 8;
     /// Emit [`crate::MountItem::Input`].
     pub(super) const INPUT: u32 = 1 << 9;
@@ -232,6 +232,8 @@ mod dirty {
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
     /// Tell which way it is laid out ([`crate::MountItem::Directions`]).
     pub(super) const DIRECTION: u32 = 1 << 23;
+    /// Emit [`crate::MountItem::MouseValues`].
+    pub(super) const MOUSE: u32 = 1 << 24;
 }
 
 /// What a node's props say in a bit each (`Node::prop_bits`).
@@ -2525,6 +2527,10 @@ pub struct Core<M: TextEngine> {
     /// transform may move a view culling looks at
     /// (`animation/reach.rs`).
     reach: crate::animation::Reach,
+    /// The animated values the mouse position in a view drives
+    /// ([`Prop::MouseValues`]), of the few views that bind any
+    /// ([`crate::EventMask::mouse_values`]): nodes keep no room for them.
+    mouse_values: rustc_hash::FxHashMap<NodeId, [Option<crate::animation::NodeId>; 2]>,
     /// Views out of sight spread over turns (`pace.rs`).
     pace: pace::Pace,
     /// Lists' rows under this turn's layout animation (`list_motion.rs`).

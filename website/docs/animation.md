@@ -479,7 +479,7 @@ text(move || price.get().to_string()).bind_color(&color)
 // On a new price: flash.set(1.0); flash.timing(0.0, 600.0, Easing::EaseInOut);
 ```
 
-Animated values also drive [canvas drawings](./canvas.md#driving-drawings-with-animated-values), receive scroll offsets ([`scrollValue`](./scrolling.md#scroll-linked-effects-scrollvalue)) and gestures ([`pan`, `pinch`, `rotation`](./touch-and-gestures.md#native-gestures-pan-pinch-and-rotation)).
+Animated values also drive [canvas drawings](./canvas.md#driving-drawings-with-animated-values), receive the mouse position ([`mouse`](./touch-and-gestures.md#following-the-mouse)), scroll offsets ([`scrollValue`](./scrolling.md#scroll-linked-effects-scrollvalue)) and gestures ([`pan`, `pinch`, `rotation`](./touch-and-gestures.md#native-gestures-pan-pinch-and-rotation)).
 
 The value is kept alive by the views bound to it and by the component that made it, so a binding stays connected however your variables come and go. Create animated values in the component that owns them (not at module level when every instance needs its own).
 
@@ -1048,6 +1048,7 @@ Pairs form within one update, so a view on a page pushed onto a `NavStack` does 
 | Transitions, keyframe animations | UI thread | none |
 | Motions, keyframes, `timing` / `spring` / `decay`, composites | UI thread | none; your code hears when they end |
 | `interpolate`, arithmetic, `diffClamp` | UI thread | none |
+| `mouse` | UI thread | none |
 | `scrollValue`, `pan` / `pinch` / `rotation` | UI thread | none; your code hears start and end |
 | Layout animations | UI thread | none |
 | `requestAnimationFrame` loops (`request_animation_frame` in Rust), `onScroll` handlers, `PanResponder` | your code, then an update | every frame |

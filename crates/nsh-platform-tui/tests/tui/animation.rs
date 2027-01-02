@@ -153,6 +153,43 @@ fn bound_colors_override_styles_and_unbinding_restores_them() {
 }
 
 #[test]
+fn mouse_values_move_a_marker_in_the_same_draw_without_listeners() {
+    let (mut view, wake, mut terminal) = load(
+        r#"
+        import { mount, View, Text, createAnimatedValue } from "nsh";
+        mount(() => {
+            const x = createAnimatedValue(4), y = createAnimatedValue(8);
+            return <View>
+                <Text>Above</Text>
+                <View mouse={{x, y}} style={{ width: 160, height: 64 }}>
+                    <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}>
+                        <Text style={{ translate: [x.sub(4), y.sub(8)] }}>+</Text>
+                    </View>
+                </View>
+            </View>;
+        });
+    "#,
+    );
+    render_until(&mut view, &mut terminal, &wake, |buffer, _| {
+        buffer[(0, 1)].symbol() == "+"
+    });
+    // The mouse is at the Cell's center. The marker takes the corner
+    // of that Cell in the enclosing view, one row below the root.
+    for (x, y) in [(3, 2), (7, 3)] {
+        view.handle(mouse(MouseKind::Move, x, y));
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(x, y)].symbol(), "+");
+    }
+    view.handle(mouse(MouseKind::Move, 30, 5));
+    terminal
+        .draw(|frame| view.render(frame, frame.area()))
+        .unwrap();
+    assert_eq!(terminal.backend().buffer()[(7, 3)].symbol(), "+");
+}
+
+#[test]
 fn animated_transforms_move_visible_cells_and_their_press_targets() {
     let (mut view, wake, mut terminal) = load(
         r#"

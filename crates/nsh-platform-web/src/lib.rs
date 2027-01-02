@@ -56,7 +56,8 @@ use std::{
 };
 
 use nsh_core::{
-    Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size,
+    Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Point, Points, ROOT_ID,
+    Size,
     canvas::render::RenderFailure,
     geometry::{DevicePixels, point, px, size},
     keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers, OVERLAY_ESCAPE},
@@ -1987,10 +1988,42 @@ pub unsafe extern "C" fn nsh_event(
     // SAFETY: guaranteed by the caller.
     let json = unsafe { string(ptr, len) };
     let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+    // A move the browser reports as the view moves under a still mouse
+    // must not feed its own transform back into the graph. A modifier
+    // change is a sample even at rest, and so is a view coming under the
+    // mouse: entered by a move, the move that follows gives the position.
+    let modifier_change = kind == EventKind::MouseMove && value.get("modifierChange").is_some();
     let Some(payload) = event::payload(kind, value) else {
         return pump();
     };
-    send(|app| app.control.dispatch_event(id, kind, payload))
+    send(|app| {
+        if let EventPayload::Mouse(mouse) = &payload
+            && match kind {
+                EventKind::MouseEnter => mouse.at_rest,
+                EventKind::MouseMove => !mouse.at_rest || modifier_change,
+                _ => false,
+            }
+        {
+            mouse_moved(app, id, mouse.position);
+        }
+        app.control.dispatch_event(id, kind, payload);
+    })
+}
+
+/// A bound mouse position with no listener. Other enters and moves
+/// carry the position in `nsh_event`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_mouse_values(id: u32, x: f32, y: f32) -> f64 {
+    send(|app| mouse_moved(app, id, point(px(x), px(y))))
+}
+
+fn mouse_moved(app: &mut Running, id: u32, position: Point<Points>) {
+    if app.animation.mouse_moved(id, position) {
+        let mut out = Out::new();
+        app.animation.outputs(&mut out, false);
+        queue_submit(out);
+        finish_animations(app);
+    }
 }
 
 /// `onPaste` of input `id`: what the user pasted, as JSON `{ text, files:

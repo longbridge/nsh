@@ -300,6 +300,7 @@ pub(crate) fn encode(
                 e.int(id as i32);
                 mask(&mut e, events);
             }
+            MountItem::MouseValues { .. } => e.animation.push(item),
             MountItem::Image {
                 id,
                 source,

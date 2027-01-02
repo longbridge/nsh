@@ -76,6 +76,7 @@ pub struct Animator {
     /// backends drop stale values.
     cleared: Vec<u32>,
     gestures: FxHashMap<u32, Gestures>,
+    mouse: FxHashMap<u32, [Option<NodeId>; 2]>,
     /// Scroll view id -> (value node, horizontal).
     scrolls: FxHashMap<u32, (NodeId, bool)>,
     /// Vertical scroll view id -> pull value node.
@@ -111,6 +112,7 @@ impl Default for Animator {
             dirty_component_views: FxHashSet::default(),
             cleared: Vec::new(),
             gestures: FxHashMap::default(),
+            mouse: FxHashMap::default(),
             scrolls: FxHashMap::default(),
             pulls: FxHashMap::default(),
             sticky: Vec::new(),
@@ -246,6 +248,13 @@ impl Animator {
                     }
                 }
             }
+            MountItem::MouseValues { id, x, y } => {
+                if x.is_none() && y.is_none() {
+                    self.mouse.remove(id);
+                } else {
+                    self.mouse.insert(*id, [*x, *y]);
+                }
+            }
             MountItem::Gestures { id, values } => {
                 if values.is_empty() {
                     self.gestures.remove(id);
@@ -300,6 +309,7 @@ impl Animator {
                 self.dirty_component_views.remove(id);
                 self.cleared.retain(|v| v != id);
                 self.gestures.remove(id);
+                self.mouse.remove(id);
                 self.scrolls.remove(id);
                 self.pulls.remove(id);
                 let sticky_len = self.sticky.len();
@@ -439,6 +449,21 @@ impl Animator {
     #[inline]
     pub fn finishing(&self) -> bool {
         kept(&self.finishing_cache, &self.graph, Graph::is_finishing)
+    }
+
+    /// Whether any view binds the mouse position.
+    pub fn has_mouse_values(&self) -> bool {
+        !self.mouse.is_empty()
+    }
+
+    /// Write the view-local position reported by `onMouseMove`. Returns
+    /// false if neither axis is bound.
+    pub fn mouse_moved(&mut self, id: u32, position: Point<Points>) -> bool {
+        let Some(&axes) = self.mouse.get(&id) else {
+            return false;
+        };
+        self.graph.mouse_moved(axes, position, &mut self.finished);
+        true
     }
 
     /// A scroll view moved to `offset`: feeds its scroll value. False if no
@@ -841,6 +866,30 @@ mod tests {
             cells: vec![cell(None)],
         });
         assert!(a.sticky_views().is_empty());
+    }
+
+    #[test]
+    fn mouse_values_use_app_points_and_release_replaced_axes() {
+        let mut a = Animator::default();
+        create_value(&mut a, 1);
+        create_value(&mut a, 2);
+        a.apply(&MountItem::Animation(AnimationOp::SetInputScale {
+            scale: 2.0,
+        }));
+        let bind = |x, y| MountItem::MouseValues { id: 3, x, y };
+        a.apply(&bind(Some(1), Some(2)));
+        assert!(a.mouse_moved(3, point(px(21.0), px(8.0))));
+        assert_eq!((a.value(1), a.value(2)), (10.5, 4.0));
+
+        a.apply(&bind(None, Some(2)));
+        assert!(a.mouse_moved(3, point(px(14.0), px(3.0))));
+        assert_eq!((a.value(1), a.value(2)), (10.5, 1.5));
+        a.apply(&bind(None, None));
+        assert!(!a.has_mouse_values());
+        a.apply(&bind(Some(1), None));
+        a.apply(&MountItem::Delete { id: 3 });
+        assert!(!a.mouse_moved(3, point(px(2.0), px(2.0))));
+        assert_eq!(a.value(1), 10.5);
     }
 
     #[test]

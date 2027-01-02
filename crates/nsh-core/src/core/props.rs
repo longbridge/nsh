@@ -1982,6 +1982,23 @@ impl<M: TextEngine> Core<M> {
                 // A drag's destinations in it show another row now.
                 self.drag_cell_rebound(key);
             }
+            Prop::MouseValues(x, y) => {
+                // A newly bound value may now move a culled view into sight
+                // without another commit.
+                for value in [x, y].into_iter().flatten() {
+                    if self.reach.drive(value) && !self.culling.is_empty() {
+                        self.cull_dirty = true;
+                    }
+                }
+                let bound = x.is_some() || y.is_some();
+                if bound {
+                    self.mouse_values.insert(id, [x, y]);
+                } else {
+                    self.mouse_values.remove(&id);
+                }
+                node.events.set_mouse_values(bound);
+                flags |= dirty::MOUSE | dirty::EVENTS;
+            }
             Prop::PanValues(x, y) => {
                 // A gesture drives them: no bound on where they take a view.
                 for value in [x, y].into_iter().flatten() {

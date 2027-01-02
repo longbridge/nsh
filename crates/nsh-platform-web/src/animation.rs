@@ -6,7 +6,7 @@
 //! bound, restyled, or re-inserted) are emitted ([`UiAnimation::outputs`]).
 
 use nsh_core::{
-    Color, GestureValues, MAX_TRANSFORMS, MountItem, Transform,
+    Color, GestureValues, MAX_TRANSFORMS, MountItem, Point, Points, Transform,
     animation::{
         AnimationOp, AnimationProp, AnimationValue, Finished, Graph, NodeId, ReachScratch,
     },
@@ -80,6 +80,7 @@ pub(crate) struct UiAnimation {
     /// bindings replace.
     statics: FxHashMap<u32, Transform>,
     gestures: FxHashMap<u32, Gestures>,
+    mouse: FxHashMap<u32, [Option<NodeId>; 2]>,
     /// Scroll view id -> (value node, horizontal).
     scrolls: FxHashMap<u32, (NodeId, bool)>,
     /// Vertical scroll view id -> pull value node.
@@ -138,6 +139,7 @@ impl Default for UiAnimation {
             unbound: Vec::new(),
             statics: FxHashMap::default(),
             gestures: FxHashMap::default(),
+            mouse: FxHashMap::default(),
             scrolls: FxHashMap::default(),
             pulls: FxHashMap::default(),
             sticky: FxHashMap::default(),
@@ -340,6 +342,21 @@ impl UiAnimation {
                     self.dirty_views.insert(*child);
                 }
             }
+            MountItem::MouseValues { id, x, y } => {
+                if x.is_none() && y.is_none() {
+                    self.mouse.remove(id);
+                } else {
+                    let axes = [*x, *y];
+                    self.mouse.insert(*id, axes);
+                    // A view may already be on the compositor when a value
+                    // it reads starts following the mouse.
+                    if !self.handed.is_empty() {
+                        for node in axes.into_iter().flatten() {
+                            self.outdate_readers(node);
+                        }
+                    }
+                }
+            }
             MountItem::Gestures { id, values } => {
                 if values.is_empty() {
                     self.gestures.remove(id);
@@ -401,6 +418,7 @@ impl UiAnimation {
                 self.dirty_views.remove(id);
                 self.statics.remove(id);
                 self.gestures.remove(id);
+                self.mouse.remove(id);
                 self.scrolls.remove(id);
                 self.pulls.remove(id);
                 self.detached.remove(id);
@@ -457,6 +475,15 @@ impl UiAnimation {
         if let Some(&(node, _)) = self.scrolls.get(&id) {
             self.graph.settle(node);
         }
+    }
+
+    /// The mouse entered or moved over a view, in its local coordinates.
+    pub(crate) fn mouse_moved(&mut self, id: u32, position: Point<Points>) -> bool {
+        let Some(&axes) = self.mouse.get(&id) else {
+            return false;
+        };
+        self.graph.mouse_moved(axes, position, &mut self.finished);
+        true
     }
 
     /// A scroll view moved: feeds its scroll value.
@@ -676,6 +703,10 @@ impl UiAnimation {
                 return;
             }
         };
+        self.outdate_readers(node);
+    }
+
+    fn outdate_readers(&mut self, node: NodeId) {
         // A value set again in the batch: its views are taken back already.
         if !self.changed.insert(node) {
             return;
@@ -746,7 +777,7 @@ impl UiAnimation {
             return;
         };
         // The views whose opacity or transform reads an animating node,
-        // and no scroll, pull or gesture value (inputs no sample can know).
+        // and no mouse, scroll, pull or gesture value (inputs no sample can know).
         let mut moving = FxHashSet::default();
         let node_views = &self.node_views;
         self.graph.any_animating_reachable(&mut self.reach, |node| {
@@ -759,6 +790,7 @@ impl UiAnimation {
             moving.retain(|view| only.contains(view));
         }
         let mut inputs: Vec<NodeId> = self.scrolls.values().map(|&(n, _)| n).collect();
+        inputs.extend(self.mouse.values().flatten().flatten().copied());
         inputs.extend(self.pulls.values().copied());
         for g in self.gestures.values() {
             let v = &g.values;
@@ -1310,6 +1342,53 @@ mod tests {
             let sent = handoff(&mut a, 1016.0);
             assert!(!sent.contains("[\"w\""), "{name}: {sent}");
         }
+    }
+
+    #[test]
+    fn binding_the_mouse_takes_its_readers_back_from_the_compositor() {
+        for (name, reader) in readers() {
+            let mut a = fade_reading(reader);
+            handoff(&mut a, 1000.0);
+            assert!(handoff(&mut a, 1016.0).contains("[\"w\",7,"), "{name}");
+            a.apply(&MountItem::MouseValues {
+                id: 9,
+                x: None,
+                y: Some(2),
+            });
+            assert!(batch(&mut a).contains("[\"w\",7,0,0,null]"), "{name}");
+            assert!(!handoff(&mut a, 1032.0).contains("[\"w\""), "{name}");
+            assert!(!handoff(&mut a, 1048.0).contains("[\"w\""), "{name}");
+        }
+    }
+
+    #[test]
+    fn mouse_bindings_take_over_a_driver_and_follow_the_view() {
+        let mut a = fade(300.0);
+        let at = Point::new(Points(24.0), Points(32.0));
+        a.apply(&MountItem::MouseValues {
+            id: 9,
+            x: Some(1),
+            y: None,
+        });
+        assert!(a.mouse_moved(9, at));
+        assert_eq!(a.graph.value(1), Some(24.0));
+        assert_eq!(a.finished.len(), 1);
+        assert!(!a.finished[0].finished);
+        a.apply(&MountItem::MouseValues {
+            id: 9,
+            x: None,
+            y: None,
+        });
+        assert!(!a.mouse_moved(9, at));
+        a.apply(&MountItem::MouseValues {
+            id: 9,
+            x: None,
+            y: Some(1),
+        });
+        assert!(a.mouse_moved(9, at));
+        assert_eq!(a.graph.value(1), Some(32.0));
+        a.apply(&MountItem::Delete { id: 9 });
+        assert!(!a.mouse_moved(9, at));
     }
 
     #[test]

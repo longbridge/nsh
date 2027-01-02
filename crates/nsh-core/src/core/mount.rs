@@ -422,6 +422,9 @@ impl<M: TextEngine> Core<M> {
         if rare.shader.as_ref().is_some_and(|s| s.layer.is_some()) {
             flags |= dirty::SHADER;
         }
+        if node.events.mouse_values() {
+            flags |= dirty::MOUSE;
+        }
         if !rare.gestures.is_empty() {
             flags |= dirty::PAN;
         }
@@ -802,6 +805,10 @@ impl<M: TextEngine> Core<M> {
                     id,
                     layer: shader.layer.clone(),
                 });
+            }
+            if flags & dirty::MOUSE != 0 {
+                let [x, y] = self.mouse_values.get(&id).copied().unwrap_or_default();
+                self.mount.push(MountItem::MouseValues { id, x, y });
             }
             if flags & dirty::PAN != 0 {
                 let mut values = node.rare().gestures;

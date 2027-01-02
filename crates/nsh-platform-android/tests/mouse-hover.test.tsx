@@ -10,6 +10,14 @@ test("a mouse entering a view tells it, and moves over it tell it", async () => 
   expect(app.texts()).toContain("b moves none");
 });
 
+test("a view without mouse listeners gets the mouse position in its own points", async () => {
+  const app = await open("./MouseHover.tsx");
+  await app.hover("id:values");
+  // Read off center: a touch must not replace the mouse position.
+  await app.press("id:read");
+  await app.waitFor("text:50,22");
+});
+
 test("a mouse moving to another view tells the one it left, then the one it entered", async () => {
   const app = await open("./MouseHover.tsx");
   await app.hover("id:a");
