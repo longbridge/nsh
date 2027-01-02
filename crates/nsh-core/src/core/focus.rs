@@ -517,6 +517,27 @@ impl<M: TextEngine> Core<M> {
         self.nodes[key as usize].kind == Kind::Input && self.input_disabled(key)
     }
 
+    /// Whether the pointer gives view `key` no focus
+    /// (`Command::FocusInPlace`): it or a view around it is
+    /// `focusable={false}` (an editor's toolbar, whose presses leave the
+    /// editor the focus) or disabled, as the platforms ask of the view a
+    /// press is on. A popup or a dialog is not in the view the app put it in.
+    pub(super) fn refuses_pointer_focus(&self, mut key: Key) -> bool {
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.states & crate::tailwind::state::DISABLED != 0
+                || node.props.as_ref().and_then(|p| p.focusable) == Some(false)
+            {
+                return true;
+            }
+            if node.shows_apart() {
+                break;
+            }
+            key = node.parent;
+        }
+        false
+    }
+
     /// Whether `key` or a view around it is disabled. A popup or a dialog
     /// is not in the view the app put it in, as on the platforms: its
     /// search field keeps the focus while the page under it is disabled.

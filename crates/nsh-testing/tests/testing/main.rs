@@ -1,9 +1,9 @@
 //! `nsh test`'s runner on a test file of a small TSX app
 //! (`todo/App.test.tsx`).
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
-use nsh_testing::{TestResult, TestRun, compiler, run_file};
+use nsh_testing::{Entry, TestResult, TestRun, compiler, run_file};
 
 fn todo() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/todo")
@@ -504,16 +504,49 @@ fn test_fails_and_to_be_close_to_behave_as_expected() {
 
 #[test]
 fn the_time_a_platform_host_takes_to_start_is_not_the_test_s() {
-    use std::time::Duration;
-
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/slow-host");
-    let run = TestRun {
+    slow_open(TestRun {
         host: Some(std::sync::Arc::new(|_, _| {
             std::thread::sleep(Duration::from_millis(400));
             Err("no such device".to_owned())
         })),
         ..test_run(None)
+    });
+}
+
+#[test]
+fn the_time_an_app_takes_to_build_is_not_the_test_s() {
+    let compile = compiler(Vec::new());
+    slow_open(TestRun {
+        compile: std::sync::Arc::new(move |path, entry| match entry {
+            Entry::App => {
+                std::thread::sleep(Duration::from_millis(400));
+                Err("no such device".to_owned())
+            }
+            Entry::TestFile => compile(path, entry),
+        }),
+        ..test_run(None)
+    });
+}
+
+#[test]
+fn a_test_still_runs_out_of_time_after_a_build_panicked() {
+    let compile = compiler(Vec::new());
+    let run = TestRun {
+        compile: std::sync::Arc::new(move |path, entry| match entry {
+            Entry::App => panic!("no such device"),
+            Entry::TestFile => compile(path, entry),
+        }),
+        ..test_run(Some("two at once"))
     };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/slow-open");
+    let results = run_file(&run, &dir.join("App.test.ts"), &mut |_| {}).unwrap();
+    let hung = results[0].failure.as_ref().unwrap();
+    assert_eq!(hung.message, "the test did not end in 200 ms");
+}
+
+/// Runs `slow-open`'s tests, whose apps take 400 ms to fail to open in `run`.
+fn slow_open(run: TestRun) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/slow-open");
     let results = run_file(&run, &dir.join("App.test.ts"), &mut |_| {}).unwrap();
     assert!(results[0].failure.is_none(), "{results:#?}");
     let hung = results[1].failure.as_ref().unwrap();
@@ -1579,6 +1612,7 @@ mod drag;
 mod drag_escape;
 mod input_value;
 mod list_reclaim;
+mod list_scroll_end;
 mod pagination_children;
 mod region_twice;
 mod replaced_input;

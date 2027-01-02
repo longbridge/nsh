@@ -212,7 +212,7 @@ impl<M: TextEngine> Core<M> {
                     self.components.js_child_hosts.remove(&id);
                 }
                 if !self.components.left_each.is_empty() {
-                    self.components.left_each.remove(&id);
+                    self.forget_left(id);
                 }
                 None
             }
