@@ -13,9 +13,10 @@
 //! does not blur again. Filters and `mixBlendMode` draw the view's
 //! subtree offscreen first and composite it through Direct2D effects
 //! ([`layer`]). `mixBlendMode` and `backdropFilter` read
-//! what the window drew behind the view ([`layer::backdrop`]); inside a view
-//! drawn offscreen (filtered or 3D-transformed) the blend is normal and the
-//! backdrop unfiltered.
+//! what the window drew behind the view ([`layer::backdrop`]); a filtered or
+//! blended view still applies its own `backdropFilter` before compositing,
+//! while descendants inside a view drawn offscreen (filtered, blended, or
+//! 3D-transformed) stay normal-blended and unfiltered.
 //!
 //! Continuous fills, clips, rings and shadow masks share the core's
 //! outline. Circular corners keep Direct2D's native rectangles and arcs.
@@ -594,9 +595,16 @@ pub(crate) fn layered(state: &ViewState) -> bool {
 /// its filters and its blend mode.
 pub(crate) fn draw_layered(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
     let text_reference = cx.text_reference;
+    let backdrop = {
+        let state = view.state();
+        capture_backdrop(cx, view, &state)
+    };
     let Some(list) = layer::record(cx, |inner| {
         inner.text_reference = text_reference;
         inner.set_transform(world);
+        if let Some(backdrop) = backdrop {
+            draw_captured_backdrop(inner, backdrop, world);
+        }
         // Filters and blend modes draw the subtree as one image: the view
         // paints all of it.
         crate::render::draw_content(inner, view, world, true);
@@ -674,52 +682,85 @@ pub(crate) fn backdrop_filter_bounds(
     Some((x - o, y - o, bw + 2.0 * o, bh + 2.0 * o))
 }
 
-/// Draws the view's backdrop filter: what the window drew behind it,
-/// filtered, inside its rounded bounds.
-pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, view: &crate::view::NshView, state: &ViewState) {
+/// Raw backdrop pixels copied from the outer pass before applying
+/// `backdropFilter` effects and clipping to the view's rounded box.
+struct CapturedBackdrop {
+    back: ID2D1Image,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radii: CornerRadii,
+    effects: std::sync::Arc<nsh_core::Effects>,
+}
+
+/// Captures the pixels behind `view` from `cx`'s current target when
+/// `cx.backdrop` is enabled and `state` has visible `backdropFilter` effects.
+/// Registers `view` in `cx.filter_readers` when `cx.records` is set.
+fn capture_backdrop(
+    cx: &mut DrawCx<'_>,
+    view: &crate::view::NshView,
+    state: &ViewState,
+) -> Option<CapturedBackdrop> {
+    if !cx.backdrop {
+        return None;
+    }
     #[cfg(test)]
     probe::count(state.id, |counts| counts.backdrops += 1);
-    if !cx.backdrop {
-        return;
-    }
-    let Some(e) = state.style.effects.as_deref() else {
-        return;
-    };
+    let e = state.style.effects.as_ref()?;
     if !layer::filters_visible(&e.backdrop_filters) {
-        return;
+        return None;
     }
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     if w <= 0.0 || h <= 0.0 {
-        return;
+        return None;
     }
     if cx.records && !cx.filter_readers.iter().any(|v| v == view) {
         cx.filter_readers.push(view.clone());
     }
     let world = cx.transform;
+    let (rx, ry, rw, rh) =
+        backdrop_filter_bounds(&world, w, h, layer::filters_outset(&e.backdrop_filters))?;
+    let (back, x, y) = layer::backdrop(cx, rx, ry, rw, rh)?;
+    Some(CapturedBackdrop {
+        back,
+        x,
+        y,
+        w,
+        h,
+        radii: state.radii(),
+        effects: std::sync::Arc::clone(e),
+    })
+}
+
+/// Applies `backdrop`'s `backdropFilter` effects on `cx.dc` and draws the
+/// filtered image inside the view's rounded bounds under `world`.
+fn draw_captured_backdrop(cx: &mut DrawCx<'_>, backdrop: CapturedBackdrop, world: Mat4) {
     let lin = layer::linear(&world);
-    let Some((rx, ry, rw, rh)) =
-        backdrop_filter_bounds(&world, w, h, layer::filters_outset(&e.backdrop_filters))
-    else {
-        return;
-    };
-    let Some((back, bx, by)) = layer::backdrop(cx, rx, ry, rw, rh) else {
-        return;
-    };
-    let image = match layer::apply_filters(cx.dc, back, &e.backdrop_filters, &lin, true) {
+    let image = match layer::apply_filters(
+        cx.dc,
+        backdrop.back,
+        &backdrop.effects.backdrop_filters,
+        &lin,
+        true,
+    ) {
         Ok(image) => image,
         Err(err) => {
             log::debug!("decor: backdrop filter not applied: {err}");
             return;
         }
     };
-    cx.push_clip_rounded_shapes(rect(0.0, 0.0, w, h), state.radii());
+    cx.push_clip_rounded_shapes(rect(0.0, 0.0, backdrop.w, backdrop.h), backdrop.radii);
     // SAFETY: COM calls on the live context; the image is in window
     // coordinates, offset to where it was copied from.
     unsafe {
         cx.dc.SetTransform(&Matrix3x2::identity());
         cx.dc.DrawImage(
             &image,
-            Some(&Vector2 { X: bx, Y: by }),
+            Some(&Vector2 {
+                X: backdrop.x,
+                Y: backdrop.y,
+            }),
             None,
             D2D1_INTERPOLATION_MODE_LINEAR,
             D2D1_COMPOSITE_MODE_SOURCE_OVER,
@@ -727,6 +768,15 @@ pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, view: &crate::view::NshView, st
     }
     cx.set_transform(world);
     cx.pop();
+}
+
+/// Draws the view's backdrop filter: what the window drew behind it,
+/// filtered, inside its rounded bounds.
+pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, view: &crate::view::NshView, state: &ViewState) {
+    let Some(backdrop) = capture_backdrop(cx, view, state) else {
+        return;
+    };
+    draw_captured_backdrop(cx, backdrop, cx.transform);
 }
 
 /// True when `state` has at least one visible outer `boxShadow`.
@@ -2605,5 +2655,249 @@ mod tests {
                 &[degenerate_empty, degenerate_one_stop, linear, radial,],
             )
         );
+    }
+
+    fn rgb_at(pixels: &[u8], width: u32, x: u32, y: u32) -> (u8, u8, u8) {
+        let i = ((y * width + x) * 4) as usize;
+        (pixels[i + 2], pixels[i + 1], pixels[i])
+    }
+
+    fn striped_surface(
+        size: (u32, u32),
+        scale: f32,
+        left: Color,
+        right: Color,
+    ) -> std::rc::Rc<crate::surface::Surface> {
+        let surface = crate::surface::Surface::new(Default::default());
+        surface.resized(size, scale);
+        let w = size.0 as f32 / scale;
+        let h = size.1 as f32 / scale;
+        let half = w * 0.5;
+        for (id, x, color) in [(2, 0.0, left), (3, half, right)] {
+            let stripe = NshView::new(id, nsh_core::ViewKind::View);
+            {
+                let mut s = stripe.state_mut();
+                s.frame = rect(x, 0.0, half, h);
+                s.style.background_color = color;
+            }
+            stripe.insert_before(&surface.root, None);
+        }
+        surface
+    }
+
+    #[test]
+    fn backdrop_filter_composes_with_foreground_filter_and_blocks_descendant_backdrop() {
+        use std::sync::Arc;
+
+        use nsh_core::{Effects, Filter, ViewKind};
+
+        let left = Color::rgba(240, 40, 40, 255);
+        let right = Color::rgba(40, 40, 240, 255);
+
+        for scale in [1.0f32, 1.5] {
+            let size = ((160.0 * scale) as u32, (120.0 * scale) as u32);
+            let Ok(mut harness) = crate::render::TestFrameHarness::new(size, scale) else {
+                return;
+            };
+            let px = |dip: f32| (dip * scale) as u32;
+
+            // (a) View with its own `backdropFilter: blur(12px)` and `filter: brightness(0.75)`.
+            let surface = striped_surface(size, scale, left, right);
+            let card = NshView::new(4, ViewKind::View);
+            {
+                let mut s = card.state_mut();
+                s.frame = rect(20.0, 20.0, 120.0, 80.0);
+                s.style.effects = Some(Arc::new(Effects {
+                    backdrop_filters: vec![Filter::Blur(Points(12.0))],
+                    filters: vec![Filter::Brightness(0.75)],
+                    ..Effects::default()
+                }));
+            }
+            card.insert_before(&surface.root, None);
+
+            probe::reset();
+            harness.draw_whole(&surface).unwrap();
+            let pixels = harness.read_all().unwrap();
+
+            assert_eq!(probe::counts(card.id()).backdrops, 1);
+            assert!(
+                surface
+                    .backdrop_readers
+                    .borrow()
+                    .iter()
+                    .any(|r| r.ptr_eq(&card)),
+                "layered view with backdropFilter must register for partial-damage expansion"
+            );
+
+            // Outside the card stays crisp and undarkened.
+            assert_eq!(rgb_at(&pixels, size.0, px(10.0), px(60.0)), (240, 40, 40));
+            assert_eq!(rgb_at(&pixels, size.0, px(150.0), px(60.0)), (40, 40, 240));
+
+            // Far from the boundary inside the card: `brightness(0.75)` darkens 240 -> ~180.
+            let (fl_r, _, fl_b) = rgb_at(&pixels, size.0, px(32.0), px(60.0));
+            assert!(
+                (165..=195).contains(&fl_r) && fl_b < 45,
+                "scale={scale}: expected darkened red (~180,30,30), got ({fl_r},_,{fl_b})"
+            );
+            let (fr_r, _, fr_b) = rgb_at(&pixels, size.0, px(128.0), px(60.0));
+            assert!(
+                fr_r < 45 && (165..=195).contains(&fr_b),
+                "scale={scale}: expected darkened blue (~30,30,180), got ({fr_r},_,{fr_b})"
+            );
+
+            // Near the stripe boundary inside the card: blurred across x=80 AND darkened by 0.75.
+            let (nl_r, _, nl_b) = rgb_at(&pixels, size.0, px(78.0), px(60.0));
+            let (nr_r, _, nr_b) = rgb_at(&pixels, size.0, px(82.0), px(60.0));
+            assert!(
+                nl_b > 70 && nr_r > 70,
+                "scale={scale}: expected backdrop blur across boundary, got left=({nl_r},_,{nl_b}) right=({nr_r},_,{nr_b})"
+            );
+            let nl_sum = u16::from(nl_r) + u16::from(nl_b);
+            let nr_sum = u16::from(nr_r) + u16::from(nr_b);
+            assert!(
+                (190..=230).contains(&nl_sum) && (190..=230).contains(&nr_sum),
+                "scale={scale}: expected brightness(0.75) on blurred boundary (~210), got sums {nl_sum} and {nr_sum}"
+            );
+
+            // Descendants inside a filtered parent (both plain and layered) must
+            // NOT capture the outer backdrop.
+            let nested = striped_surface(size, scale, left, right);
+            let parent = NshView::new(4, ViewKind::View);
+            {
+                let mut s = parent.state_mut();
+                s.frame = rect(20.0, 20.0, 120.0, 80.0);
+                s.style.effects = Some(Arc::new(Effects {
+                    filters: vec![Filter::Brightness(0.75)],
+                    ..Effects::default()
+                }));
+            }
+            parent.insert_before(&nested.root, None);
+            let plain_child = NshView::new(5, ViewKind::View);
+            {
+                let mut s = plain_child.state_mut();
+                s.frame = rect(30.0, 0.0, 60.0, 40.0);
+                s.style.effects = Some(Arc::new(Effects {
+                    backdrop_filters: vec![Filter::Blur(Points(12.0))],
+                    ..Effects::default()
+                }));
+            }
+            plain_child.insert_before(&parent, None);
+            let layered_child = NshView::new(6, ViewKind::View);
+            {
+                let mut s = layered_child.state_mut();
+                s.frame = rect(30.0, 40.0, 60.0, 40.0);
+                s.style.effects = Some(Arc::new(Effects {
+                    backdrop_filters: vec![Filter::Blur(Points(12.0))],
+                    filters: vec![Filter::Brightness(0.9)],
+                    ..Effects::default()
+                }));
+            }
+            layered_child.insert_before(&parent, None);
+
+            harness.draw_whole(&nested).unwrap();
+            let nested_pixels = harness.read_all().unwrap();
+            assert!(
+                nested.backdrop_readers.borrow().is_empty(),
+                "descendants inside filtered ancestor must not register as backdrop readers"
+            );
+            for y in [40.0, 80.0] {
+                assert_eq!(
+                    rgb_at(&nested_pixels, size.0, px(78.0), px(y)),
+                    (240, 40, 40),
+                    "scale={scale}, y={y}: descendant inside filtered parent must not blur outer backdrop"
+                );
+                assert_eq!(
+                    rgb_at(&nested_pixels, size.0, px(82.0), px(y)),
+                    (40, 40, 240),
+                    "scale={scale}, y={y}: descendant inside filtered parent must not blur outer backdrop"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backdrop_filter_composes_with_mix_blend_mode() {
+        use std::sync::Arc;
+
+        use nsh_core::{BlendMode, Effects, Filter, ViewKind};
+
+        let left = Color::rgba(240, 120, 120, 255);
+        let right = Color::rgba(120, 120, 240, 255);
+
+        for (scale, overflow) in [
+            (1.0f32, None),
+            (1.5, None),
+            (1.0, Some(rect(0.0, 0.0, 130.0, 85.0))),
+        ] {
+            let size = ((160.0 * scale) as u32, (120.0 * scale) as u32);
+            let Ok(mut harness) = crate::render::TestFrameHarness::new(size, scale) else {
+                return;
+            };
+            let px = |dip: f32| (dip * scale) as u32;
+
+            let surface = striped_surface(size, scale, left, right);
+            let card = NshView::new(4, ViewKind::View);
+            {
+                let mut s = card.state_mut();
+                s.frame = rect(20.0, 20.0, 120.0, 80.0);
+                s.overflow = overflow;
+                s.style.blend_mode = BlendMode::Multiply;
+                s.style.effects = Some(Arc::new(Effects {
+                    backdrop_filters: vec![Filter::Blur(Points(12.0))],
+                    ..Effects::default()
+                }));
+            }
+            card.insert_before(&surface.root, None);
+
+            harness.draw_whole(&surface).unwrap();
+            let pixels = harness.read_all().unwrap();
+
+            assert!(
+                surface
+                    .backdrop_readers
+                    .borrow()
+                    .iter()
+                    .any(|r| r.ptr_eq(&card)),
+                "blended view with backdropFilter must register for partial-damage expansion"
+            );
+
+            // Outside the card remains untouched.
+            assert_eq!(rgb_at(&pixels, size.0, px(10.0), px(60.0)), (240, 120, 120));
+            assert_eq!(
+                rgb_at(&pixels, size.0, px(150.0), px(60.0)),
+                (120, 120, 240)
+            );
+
+            // Far interior on left: multiply((240,120,120), (240,120,120)) ≈ (226, 57, 57).
+            let (fl_r, fl_g, fl_b) = rgb_at(&pixels, size.0, px(32.0), px(60.0));
+            assert!(
+                (210..=236).contains(&fl_r)
+                    && (45..=70).contains(&fl_g)
+                    && (45..=70).contains(&fl_b),
+                "scale={scale}, overflow={overflow:?}: expected multiplied left (~226,57,57), got ({fl_r},{fl_g},{fl_b})"
+            );
+            // Far interior on right: multiply((120,120,240), (120,120,240)) ≈ (57, 57, 226).
+            let (fr_r, fr_g, fr_b) = rgb_at(&pixels, size.0, px(128.0), px(60.0));
+            assert!(
+                (45..=70).contains(&fr_r)
+                    && (45..=70).contains(&fr_g)
+                    && (210..=236).contains(&fr_b),
+                "scale={scale}, overflow={overflow:?}: expected multiplied right (~57,57,226), got ({fr_r},{fr_g},{fr_b})"
+            );
+
+            // Near boundary on left: blurred backdrop shifts toward blue before multiply
+            // (~(177, 57, 81)), so R drops and B rises relative to far-left interior while G
+            // stays multiplied (~57, far below unblended 120).
+            let (nl_r, nl_g, nl_b) = rgb_at(&pixels, size.0, px(78.0), px(60.0));
+            let (nr_r, nr_g, nr_b) = rgb_at(&pixels, size.0, px(82.0), px(60.0));
+            assert!(
+                nl_r + 25 < fl_r && nl_b > fl_b + 12 && (45..=70).contains(&nl_g),
+                "scale={scale}: expected blurred+multiplied near-left (~177,57,81), got ({nl_r},{nl_g},{nl_b}) vs far-left ({fl_r},{fl_g},{fl_b})"
+            );
+            assert!(
+                nr_b + 25 < fr_b && nr_r > fr_r + 12 && (45..=70).contains(&nr_g),
+                "scale={scale}: expected blurred+multiplied near-right (~81,57,177), got ({nr_r},{nr_g},{nr_b}) vs far-right ({fr_r},{fr_g},{fr_b})"
+            );
+        }
     }
 }
