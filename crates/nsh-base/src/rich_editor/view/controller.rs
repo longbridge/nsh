@@ -6439,6 +6439,8 @@ fn sync_all_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: 
     geo.frames
         .retain(|id, _| alive.contains(&(id & !(1 << 62))));
     geo.block_rooms.get_mut().retain(|id, _| alive.contains(id));
+    geo.insets.retain(|id, _| *id == DOC || alive.contains(id));
+    geo.holders.retain(|id, _| alive.contains(id));
     geo.texts.retain(|id, _| texts.contains_key(id));
     for (id, start) in texts {
         let g = geo.texts.entry(id).or_default();
@@ -6576,6 +6578,7 @@ fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, d
         geo.frames.remove(&id);
         geo.block_rooms.get_mut().remove(&id);
         geo.frames.remove(&slot_id(id));
+        geo.insets.remove(&id);
         geo.holders.remove(&id);
         geo.texts.remove(&id);
         geo.atoms.remove(&id);
@@ -9184,5 +9187,69 @@ mod tests {
             focused_blocks_in(&doc, &tree, 0, size, mode, &mut all);
             assert_eq!(all, reference(0, size, mode), "all mode={mode:?}");
         }
+    }
+
+    #[test]
+    fn sync_blocks_prunes_removed_insets_and_holders() {
+        use crate::rich_editor::tables::test_util::{doc, p};
+        let (mut tree, mut geo) = (Tree::default(), Geometry::default());
+        let views = NodeViews::default();
+
+        // 1. Incremental sync (`sync_changed_blocks`): keep `DOC` and
+        // unchanged blocks, prune deleted blocks' `insets` and `holders`.
+        let initial = doc(vec![p("keep"), p("remove"), p("tail")]);
+        sync_blocks(&mut tree, &mut geo, &views, &initial);
+        let ids: Vec<u64> = tree.children[&DOC].iter().map(|b| b.id).collect();
+        let (keep_id, remove_id, tail_id) = (ids[0], ids[1], ids[2]);
+
+        geo.insets.insert(DOC, Point::new(px(12.0), px(8.0)));
+        geo.insets.insert(keep_id, Point::new(px(24.0), px(0.0)));
+        geo.insets.insert(remove_id, Point::new(px(24.0), px(0.0)));
+        geo.holders.insert(keep_id, Point::new(px(16.0), px(0.0)));
+        geo.holders.insert(remove_id, Point::new(px(16.0), px(0.0)));
+        geo.frames.insert(
+            remove_id,
+            (
+                Some(DOC),
+                Bounds::new(
+                    Point::new(px(0.0), px(40.0)),
+                    Size::new(px(200.0), px(20.0)),
+                ),
+            ),
+        );
+
+        let edited = doc(vec![
+            initial.content().child(0).clone(),
+            initial.content().child(2).clone(),
+        ]);
+        assert!(sync_changed_blocks(&mut tree, &mut geo, &views, &edited));
+        assert_eq!(geo.insets.get(&DOC), Some(&Point::new(px(12.0), px(8.0))));
+        assert_eq!(
+            geo.insets.get(&keep_id),
+            Some(&Point::new(px(24.0), px(0.0)))
+        );
+        assert!(!geo.insets.contains_key(&remove_id));
+        assert_eq!(
+            geo.holders.get(&keep_id),
+            Some(&Point::new(px(16.0), px(0.0)))
+        );
+        assert!(!geo.holders.contains_key(&remove_id));
+        assert!(!geo.before_holder(Point::new(px(10.0), px(50.0))));
+
+        // 2. Full sync (`sync_all_blocks`): replacing the whole document
+        // prunes removed blocks' `insets` and `holders` while keeping `DOC`.
+        geo.insets.insert(tail_id, Point::new(px(24.0), px(0.0)));
+        geo.holders.insert(tail_id, Point::new(px(16.0), px(0.0)));
+        let replaced = doc(vec![p("brand new")]);
+        sync_all_blocks(&mut tree, &mut geo, &views, &replaced);
+        let new_id = tree.children[&DOC][0].id;
+        assert_eq!(geo.insets.get(&DOC), Some(&Point::new(px(12.0), px(8.0))));
+        // `new_id` reused `keep_id` (same index and node type), so `keep_id`
+        // remains alive while `tail_id` is pruned.
+        assert_eq!(new_id, keep_id);
+        assert!(geo.insets.contains_key(&keep_id));
+        assert!(geo.holders.contains_key(&keep_id));
+        assert!(!geo.insets.contains_key(&tail_id));
+        assert!(!geo.holders.contains_key(&tail_id));
     }
 }

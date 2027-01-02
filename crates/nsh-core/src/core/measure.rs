@@ -2369,7 +2369,7 @@ mod tests {
         use StyleValue::Str;
         let mut c = Core::new(ApproxTextEngine, size_pt(320.0, 480.0));
         const LAST: NodeId = 41;
-        let moved = |id: NodeId| id % 7 == 0;
+        let moved = |id: NodeId| id.is_multiple_of(7);
         for id in 2..=LAST {
             let tag = if id == 20 { Tag::Scroll } else { Tag::View };
             c.apply(Op::Create { id, tag }).unwrap();

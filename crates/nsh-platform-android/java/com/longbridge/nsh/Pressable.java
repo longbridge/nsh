@@ -88,7 +88,7 @@ final class Pressable {
         if (!feedbackOnly) at.track(e);
         // An input's touches are its field's: no view around hears them.
         if (!feedbackOnly && !span && !field) {
-            longOnly.forward(e, mounter.handlesTap(id), wants(Native.LONG_PRESS), mounter);
+            longOnly.forward(e, mounter.handlesTap(id), wants(Native.LONG_PRESS), false, mounter);
         }
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
