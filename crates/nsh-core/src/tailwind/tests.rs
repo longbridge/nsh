@@ -1593,6 +1593,30 @@ fn variants() {
     assert_eq!(s.layout.size.height, taffy::Dimension::length(844.0));
 }
 
+/// A length of the window's (`w-screen`, `h-dvh`) takes its place among the
+/// other sizes: a later class or a variant's replaces it.
+#[test]
+fn a_later_size_replaces_one_of_the_window() {
+    use taffy::{Dimension, LengthPercentageAuto};
+    let layout = |classes, window| {
+        let env = ClassEnvironment::default();
+        styled_with(classes, env, window, 0).0.layout
+    };
+    let (phone, tablet) = ((390.0, 844.0), (800.0, 1000.0));
+    let height = |classes, window| layout(classes, window).size.height;
+    assert_eq!(height("h-screen md:h-64", phone), Dimension::length(844.0));
+    assert_eq!(height("h-screen md:h-64", tablet), Dimension::length(256.0));
+    assert_eq!(height("h-dvh md:h-auto", tablet), Dimension::auto());
+    assert_eq!(
+        layout("min-h-screen sm:min-h-0", tablet).min_size.height,
+        LengthPercentageAuto::length(0.0)
+    );
+    let width = |classes, window| layout(classes, window).size.width;
+    assert_eq!(width("w-screen w-10", phone), Dimension::length(40.0));
+    assert_eq!(width("w-10 w-screen", phone), Dimension::length(390.0));
+    assert_eq!(width("!w-screen w-10", phone), Dimension::length(390.0));
+}
+
 #[test]
 fn pointer_and_terminal_variants_follow_the_device() {
     // Tailwind's `pointer-fine:` / `pointer-coarse:` and NSH's `terminal:`,
@@ -1827,6 +1851,33 @@ fn data_variants() {
     assert_eq!(s.view.background_color, Color(0x0000_00ff));
     let s = styled_data("motion-safe:bg-white data-a:bg-black", &["a"], &[], 0);
     assert_eq!(s.view.background_color, Color(0xffff_ffff));
+}
+
+/// `rounded-*` is CSS's `border-radius`, every corner's: it replaces the
+/// corners set before it, by its place in the string or its variants'.
+#[test]
+fn a_radius_replaces_the_corners_before_it() {
+    let (none, md, xxl) = (px(0.0), px(6.0), px(16.0));
+    // The days of a range, as the calendar's guide rounds them.
+    let day = |own: &[&str]| {
+        let classes = "rounded-md data-range-middle:rounded-none data-range-start:rounded-r-none \
+                       data-range-end:rounded-l-none data-range-start:data-range-end:rounded-md";
+        styled_data(classes, own, &[], 0).view.radii().to_array()
+    };
+    assert_eq!(day(&["range-start"]), [md, none, none, md]);
+    assert_eq!(day(&["range-end"]), [none, md, md, none]);
+    assert_eq!(day(&["range-start", "range-end"]), [md; 4]);
+    let wide = |classes| {
+        let env = ClassEnvironment::default();
+        styled_with(classes, env, (800.0, 844.0), 0).0
+    };
+    let corners = |classes| wide(classes).view.radii().to_array();
+    assert_eq!(corners("rounded-t-2xl md:rounded-none"), [none; 4]);
+    assert_eq!(corners("rounded-t-2xl rounded-md"), [md; 4]);
+    // The corners after it are their own.
+    assert_eq!(corners("rounded-md rounded-t-2xl"), [xxl, xxl, md, md]);
+    // So with those by the direction.
+    assert!(wide("rounded-s-2xl rounded-none").logical.is_empty());
 }
 
 /// `aria-pressed:`, `aria-busy:`, `aria-checked:`, `aria-invalid:` and

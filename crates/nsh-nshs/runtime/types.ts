@@ -1112,7 +1112,7 @@ export interface HostProps {
   onContextMenu?: (e: ContextMenuEvent) => void;
   /** A drag of local files or web links entered this destination (desktops, iOS and Android) with its offered file URLs and each one's MIME type by its name (`""` when the name says none), and its `http:`/`https:` `links` (a link or an image dragged out of a web page); no file is read. GTK waits for its file-list preload; iOS and Android read files only on drop, so they offer no URLs; the Web offers no URLs, only the types the browser shows. */
   onFileDragEnter?: (e: { uris: string[]; mimeTypes: string[]; links: string[] }) => void;
-  /** A drag of local files or web links moved over this destination (a view with `onFileDrop`), or a modifier key changed while it rests there, at most once per frame (macOS, Windows, Linux and the Web). `e` is where the drag is, with the modifier keys held; `onFileDragEnter` told the files. On Wayland the compositor may keep the keys of a drag from another app to itself: `e.modifiers` holds none then. */
+  /** A drag of local files or web links moved over this destination (a view with `onFileDrop`), or a modifier key changed while it rests there, at most once per frame (macOS, Windows, Linux, iOS, Android and the Web). `e` is where the drag is, with the modifier keys held; `onFileDragEnter` told the files. On Wayland the compositor may keep the keys of a drag from another app to itself: `e.modifiers` holds none then. */
   onFileDragOver?: (e: MouseEvent) => void;
   /** A drag of local files or web links left this destination (desktops, iOS, Android and the Web). */
   onFileDragLeave?: () => void;

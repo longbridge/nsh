@@ -1,6 +1,251 @@
 //! Native input text changes and composition.
 
 use super::*;
+use crate::text_edit::{char_len, clip_chars, next_cluster};
+
+/// How many replaced texts an input keeps until its next edit, and the
+/// longest one it keeps (bytes).
+const REPLACED: usize = 4;
+const REPLACED_LEN: usize = 16 * 1024;
+
+/// A text the app's value took the place of.
+#[derive(Debug)]
+struct Replaced {
+    /// Of the value the platform took last while it shows this text.
+    serial: u32,
+    text: String,
+    /// The value in its place is an echo of older typing, or answers a
+    /// composition: dropped when the user typed since.
+    answered: bool,
+}
+
+/// What an input knows of the texts its platform may still show.
+#[derive(Debug, Default)]
+pub(super) struct Typed {
+    /// Texts the app replaced since the last edit, oldest first: the next
+    /// edit may still be one of them ([`Core::input_changed`]).
+    replaced: Vec<Replaced>,
+    /// The text the platform shows, while the app's value in its place waits
+    /// for the commit: the app may set several in a turn, and only the last
+    /// one is sent.
+    shown: Option<String>,
+    /// The platform was not sent the value yet.
+    unsent: bool,
+    /// The app was told of a composition that has not ended
+    /// (`onCompositionChange`).
+    composing: bool,
+    /// The last texts reported, as the platform had them and as the app heard
+    /// of them, by length and last bytes: an app that writes one of them back
+    /// late echoes the user's typing.
+    recent: [u64; 8],
+    next: usize,
+}
+
+impl Typed {
+    fn mark(text: &str) -> u64 {
+        let bytes = text.as_bytes();
+        let end = match bytes.last_chunk::<4>() {
+            Some(end) => u64::from(u32::from_le_bytes(*end)),
+            None => bytes.iter().fold(0, |end, b| end << 8 | u64::from(*b)),
+        };
+        (bytes.len() as u64) << 32 | end
+    }
+
+    /// An empty text is no echo: it is how an app clears its input.
+    fn echoes(&self, text: &str) -> bool {
+        !text.is_empty() && self.recent.contains(&Self::mark(text))
+    }
+
+    fn reported(&mut self, text: &str) {
+        self.recent[self.next] = Self::mark(text);
+        self.next = (self.next + 1) % self.recent.len();
+    }
+
+    fn keep(&mut self, serial: u32, text: String, answered: bool) {
+        if self.replaced.len() == REPLACED {
+            self.replaced.remove(0);
+        }
+        self.replaced.push(Replaced {
+            serial,
+            text,
+            answered,
+        });
+    }
+
+    /// Which replaced text a platform shows that took the value of `serial`;
+    /// none when all that took its place since is dropped.
+    fn held(&self, serial: u32) -> Option<usize> {
+        let at = self.replaced.iter().position(|r| r.serial == serial)?;
+        (self.replaced[at..].iter().any(|r| !r.answered)).then_some(at)
+    }
+
+    /// An edit left `text` in a platform that had taken the value of
+    /// `serial`: the app's `value` with that edit, when it replaced the text
+    /// edited. What was typed keeps to `max` (`maxLength`) there too.
+    fn edit(&mut self, serial: u32, text: &str, value: &str, max: Option<u32>) -> Option<String> {
+        self.unsent = false;
+        self.reported(text);
+        if self.replaced.is_empty() {
+            return None;
+        }
+        let at = self.held(serial);
+        let base = at.map(|at| self.replaced.swap_remove(at).text);
+        self.replaced.clear();
+        let moved = rebase(&base?, text, value, max)?;
+        if moved == text {
+            return None;
+        }
+        self.reported(&moved);
+        self.unsent = true;
+        self.keep(serial, text.to_owned(), false);
+        Some(moved)
+    }
+}
+
+impl InputState {
+    /// The app's `value` takes the text's place, in an input whose view the
+    /// platform has (`shown`). What the platform shows is kept until the value
+    /// is sent ([`Self::value_sent`]); not in a field that hides its caret,
+    /// only a keyboard to a component that draws the text itself
+    /// (`RichEditor`): it reads what the platform holds.
+    pub(super) fn replace_value(&mut self, value: String, shown: bool) {
+        let old = std::mem::replace(&mut self.value, value);
+        if !shown {
+            return;
+        }
+        let c = &self.config;
+        if !c.editable || c.caret_hidden {
+            // Serials come round: none of an older text is left to match.
+            if let Some(typed) = &mut self.typed {
+                typed.shown = None;
+                typed.unsent = true;
+                typed.replaced.clear();
+            }
+            return;
+        }
+        let typed = self.typed.get_or_insert_default();
+        if !typed.unsent {
+            typed.shown = Some(old);
+            typed.unsent = true;
+        }
+    }
+
+    /// The value goes to the platform, or an edit comes before it does: what
+    /// the platform shows is kept, for an edit made before it hears of the
+    /// value.
+    pub(super) fn value_sent(&mut self) {
+        let Some(typed) = &mut self.typed else { return };
+        typed.unsent = false;
+        let Some(old) = typed.shown.take() else {
+            return;
+        };
+        if old.len() > REPLACED_LEN {
+            typed.replaced.clear();
+            return;
+        }
+        // An empty value answers nothing: it is how an app clears its input,
+        // also while a keyboard composes each word typed (Android).
+        let composing = self.composing.is_some() || typed.composing;
+        let answered = composing && !self.value.is_empty() || typed.echoes(&self.value);
+        typed.keep(self.serial, old, answered);
+    }
+
+    /// Puts the app's text in place of the one an edit or a Return reports:
+    /// after an edit always ([`Core::input_changed`] made it on the app's
+    /// text), for a Return when the platform had not taken that text yet.
+    #[inline(never)]
+    fn app_text(&self, typed: &Typed, kind: EventKind, text: &mut String, count: u32) {
+        let held = || {
+            let at = typed.held(crate::input_count::serial(count));
+            at.is_some_and(|at| typed.replaced[at].text == *text)
+                && crate::input_count::same_edits(self.count, count)
+        };
+        if self.value != *text
+            && (kind == EventKind::ChangeText || kind == EventKind::SubmitEditing && held())
+        {
+            text.clone_from(&self.value);
+        }
+    }
+
+    /// The app selects `start..end` of its value. A key would have gone over
+    /// that selection, which the platform drops with a stale value: an edit
+    /// made before is left as typed. A caret at the end is where the edit
+    /// goes anyway.
+    pub(super) fn value_selected(&mut self, start: u32, end: u32) {
+        if let Some(typed) = &mut self.typed
+            && (typed.shown.is_some() || !typed.replaced.is_empty())
+            && (start.min(end) as usize) < self.value.encode_utf16().count()
+        {
+            typed.shown = None;
+            typed.replaced.clear();
+        }
+    }
+}
+
+/// Where `new` differs from `old`: `old[start..old_end]` became
+/// `new[start..new_end]`.
+fn difference(old: &str, new: &str) -> (usize, usize, usize) {
+    let same = |(a, b): &(char, char)| a == b;
+    let start: usize = (old.chars().zip(new.chars()))
+        .take_while(same)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    let end: usize = (old[start..].chars().rev().zip(new[start..].chars().rev()))
+        .take_while(same)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    (start, old.len() - end, new.len() - end)
+}
+
+/// The edit that made `base` into `edited`, made on `value`, which the app
+/// put in the place of `base`. What was typed into the part the app replaced
+/// goes after what replaced it, cut to what `max` characters leave room for.
+///
+/// `None` when the edit may have gone over a selection of the replaced part:
+/// `h` typed over `hello` reads as `ello` deleted. The whole text is then what
+/// the user typed.
+fn rebase(base: &str, edited: &str, value: &str, max: Option<u32>) -> Option<String> {
+    let (start, end, typed_end) = difference(base, edited);
+    // A value the text ends with is what was typed after the part taken out,
+    // also when both begin alike.
+    let (from, to, value_to) = if base.ends_with(value) {
+        (0, base.len() - value.len(), 0)
+    } else {
+        difference(base, value)
+    };
+    let typed_over = if start == end {
+        // The same text typed or pasted over itself.
+        start == typed_end && to == base.len()
+    } else {
+        // A key leaves one cluster, a paste its own text; a deletion leaves
+        // more and puts nothing in.
+        start < to && end > from && (start < typed_end || next_cluster(edited, 0) == edited.len())
+    };
+    if typed_over && from < to && !edited.is_empty() {
+        return None;
+    }
+    let after = |at: usize| at - to + value_to;
+    // What is typed next to what the app put in goes after it; what is
+    // deleted up to it ends before it.
+    let new_start = match start {
+        at if at >= to => after(at),
+        at if at <= from => at,
+        _ => value_to,
+    };
+    let new_end = match end {
+        at if at == start => new_start,
+        at if at <= from => at,
+        at if at >= to => after(at),
+        _ => value_to,
+    };
+    let (head, tail) = (&value[..new_start], &value[new_end..]);
+    let mut typed = &edited[start..typed_end];
+    if let Some(max) = max {
+        let kept = char_len(head) + char_len(tail);
+        typed = clip_chars(typed, (max as usize).saturating_sub(kept));
+    }
+    Some([head, typed, tail].concat())
+}
 
 impl<M: TextEngine> Core<M> {
     /// A paste into input `id` (`onPaste`): its files larger than the
@@ -23,18 +268,75 @@ impl<M: TextEngine> Core<M> {
 
     /// The user edited input `id` (before JS sees the edit): keeps the text
     /// for layout and for stale-value detection.
+    ///
+    /// The app may have replaced the text before it heard of this edit: the
+    /// platform drops that value, as the user typed since. The edit is then
+    /// made on the app's text instead, which is sent again; the app hears of
+    /// that text ([`Self::event_target`]), as if its value had arrived before
+    /// the key.
     pub fn input_changed(&mut self, id: NodeId, text: &str, count: u32) {
         let Ok(key) = self.key(id) else { return };
-        let Some(input) = self.nodes[key as usize].input.as_mut() else {
+        let node = &mut self.nodes[key as usize];
+        let resent = node.dirty & dirty::INPUT_VALUE != 0;
+        let Some(input) = node.input.as_mut() else {
             return;
         };
+        input.value_sent();
         input.count = count;
-        if input.value != text {
+        let serial = crate::input_count::serial(count);
+        input.serial = serial;
+        let typed = input.typed.get_or_insert_default();
+        let moved = typed.edit(serial, text, &input.value, input.config.max_length);
+        if moved.is_none()
+            && resent
+            && text.len() <= REPLACED_LEN
+            && input.config.editable
+            && !input.config.caret_hidden
+        {
+            // The text goes back to the platform as a value: the one after it
+            // is a serial further.
+            typed.keep(serial, text.to_owned(), true);
+        }
+        let now = moved.as_deref().unwrap_or(text);
+        if input.value != now {
             input.value.clear();
-            input.value.push_str(text);
+            input.value.push_str(now);
             self.measure_input(key);
         }
+        if moved.is_some() {
+            self.mark(key, dirty::INPUT_VALUE);
+        }
         self.typed_over(id);
+    }
+
+    /// What the app hears of an input's event `kind`, in place of what its
+    /// platform reports: an edit or a Return of a text the app had replaced is
+    /// one of the app's text.
+    #[inline]
+    pub(super) fn input_event(&mut self, id: NodeId, kind: EventKind, payload: &mut EventPayload) {
+        if kind == EventKind::CompositionChange {
+            return self.composition_event(id, payload);
+        }
+        let EventPayload::Text { text, count } = payload else {
+            return;
+        };
+        let input = (self.key(id).ok()).and_then(|key| self.nodes[key as usize].input.as_ref());
+        // Most often the app has replaced nothing.
+        if let Some(input) = input
+            && let Some(typed) = &input.typed
+            && !typed.replaced.is_empty()
+        {
+            input.app_text(typed, kind, text, *count);
+        }
+    }
+
+    #[inline(never)]
+    fn composition_event(&mut self, id: NodeId, payload: &EventPayload) {
+        if let EventPayload::Map(map) = payload {
+            let composing = (map.iter())
+                .any(|(name, value)| *name == "composing" && *value == PayloadValue::Bool(true));
+            self.composition_told(id, composing);
+        }
     }
 
     /// An input method composes in input `id`: `shown` is what the input
@@ -57,6 +359,25 @@ impl<M: TextEngine> Core<M> {
         self.measure_input(key);
         if settle && self.nodes[key as usize].created {
             self.queue_input_content_size(key);
+        }
+    }
+
+    /// The app hears (`onCompositionChange`) that an input method composes in
+    /// input `id`, or stopped: a value it sets in between answers that. Not
+    /// every platform reports what the input shows ([`Self::input_composing`]).
+    pub(super) fn composition_told(&mut self, id: NodeId, composing: bool) {
+        let Ok(key) = self.key(id) else { return };
+        let node = &mut self.nodes[key as usize];
+        // Its end is told to a listener only: one on its way as the app
+        // stopped listening would last.
+        let composing = composing && node.events.contains(EventKind::CompositionChange);
+        let Some(input) = node.input.as_mut() else {
+            return;
+        };
+        if composing {
+            input.typed.get_or_insert_default().composing = true;
+        } else if let Some(typed) = &mut input.typed {
+            typed.composing = false;
         }
     }
 }

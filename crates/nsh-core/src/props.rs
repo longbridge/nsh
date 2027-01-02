@@ -568,7 +568,8 @@ pub struct ViewProps {
     #[doc(hidden)]
     pub sheet_scroll_handoff: bool,
     /// Internal ([`Prop::ContextMenuTrigger`]): a `ContextMenu`'s trigger,
-    /// which takes the context menu of a link inside it on the web.
+    /// which takes the context menu of a link inside it on the web, and the
+    /// held finger from the link around it on iOS.
     #[doc(hidden)]
     pub context_menu_trigger: bool,
     /// `windowDrag` (desktops): pressing the view drags the window; `None`

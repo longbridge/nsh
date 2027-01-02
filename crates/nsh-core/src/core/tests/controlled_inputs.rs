@@ -94,11 +94,17 @@ impl Field {
                 _ => None,
             })
             .collect();
+        // The platform takes the values its inputs are made with.
+        let count = batch.items.iter().find_map(|i| match i {
+            MountItem::InputValue { id, count, .. } if *id == inputs[0] => Some(*count),
+            _ => None,
+        });
+        let count = count.unwrap_or_default();
         Self {
             core,
             input: inputs[0],
             inputs,
-            count: 0,
+            count,
         }
     }
 
@@ -121,7 +127,10 @@ impl Field {
         let batch = self.core.commit()?;
         batch.items.iter().find_map(|i| match i {
             MountItem::InputValue { id, text, count } => {
-                assert_eq!((*id, *count), (self.input, self.count));
+                let edits = *count & crate::input_count::EDITS;
+                let held = self.count & crate::input_count::EDITS;
+                assert_eq!((*id, edits), (self.input, held));
+                self.count = *count;
                 Some(text.clone())
             }
             _ => None,
@@ -521,4 +530,560 @@ fn an_input_without_a_value_keeps_its_own_text() {
     assert_eq!(field.edit("b").as_deref(), Some(""));
     (field.input, field.count) = (field.inputs[1], 0);
     assert_eq!(field.edit("ab"), None);
+}
+
+/// Keeps an edit whole.
+#[component]
+fn Kept() -> impl IntoElement {
+    let text = source();
+    input()
+        .value(move || text.get())
+        .on_change(move |value: &str| text.set(value.to_owned()))
+}
+
+/// The app and the platform apart: an input of node 2, and what its platform
+/// holds until a value reaches it.
+struct Apart {
+    core: Core<FakeEngine>,
+    count: u32,
+}
+
+/// What the app hears of an input's text event; `None`: what was reported.
+fn told_text(
+    c: &mut Core<FakeEngine>,
+    id: NodeId,
+    kind: EventKind,
+    (text, count): (&str, u32),
+) -> Option<String> {
+    let reported = text.to_owned();
+    let mut payload = EventPayload::Text {
+        text: reported,
+        count,
+    };
+    c.event_target(id, kind, &mut payload);
+    match payload {
+        EventPayload::Text { text: heard, .. } => (heard != text).then_some(heard),
+        _ => unreachable!(),
+    }
+}
+
+/// An edit, as the engine hands it on.
+fn heard(c: &mut Core<FakeEngine>, id: NodeId, text: &str, count: u32) -> Option<String> {
+    c.input_changed(id, text, count);
+    told_text(c, id, EventKind::ChangeText, (text, count))
+}
+
+fn returned(c: &mut Core<FakeEngine>, text: &str, count: u32) -> Option<String> {
+    told_text(c, 2, EventKind::SubmitEditing, (text, count))
+}
+
+/// The app hears that an input method composes, or stopped.
+fn told(c: &mut Core<FakeEngine>, composing: bool) {
+    let map = vec![("composing", PayloadValue::Bool(composing))];
+    c.event_target(2, EventKind::CompositionChange, &mut EventPayload::Map(map));
+}
+
+impl Apart {
+    fn new() -> Self {
+        let mut core = core();
+        let (id, tag) = (2, Tag::Input);
+        let prop = Prop::Value(String::new());
+        let mut ops = vec![Op::Create { id, tag }, Op::SetProp { id, prop }];
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        });
+        apply(&mut core, ops);
+        core.commit();
+        Self { core, count: 0 }
+    }
+
+    fn listen(&mut self, enabled: bool) {
+        let event = EventKind::CompositionChange;
+        let id = 2;
+        self.core.apply(Op::Listen { id, event, enabled }).unwrap();
+    }
+
+    /// An input method composes, and the app listens.
+    fn composes(&mut self) {
+        self.listen(true);
+        told(&mut self.core, true);
+    }
+
+    /// The user's edit leaves `text` in the platform; what the app hears.
+    fn edit(&mut self, text: &str) -> String {
+        self.count += 1;
+        let moved = heard(&mut self.core, 2, text, self.count);
+        moved.unwrap_or_else(|| text.to_owned())
+    }
+
+    /// The app sets `text`; the value sent, if any.
+    fn set(&mut self, text: &str) -> Option<(String, u32)> {
+        let prop = Prop::Value(text.into());
+        self.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+        self.sent()
+    }
+
+    fn sent(&mut self) -> Option<(String, u32)> {
+        let batch = self.core.commit()?;
+        batch.items.iter().find_map(|i| match i {
+            MountItem::InputValue { text, count, .. } => Some((text.clone(), *count)),
+            _ => None,
+        })
+    }
+
+    /// The platform takes the value sent with `count`.
+    fn take(&mut self, count: u32) {
+        assert!(!crate::input_count::is_stale(count, self.count));
+        self.count = count;
+    }
+}
+
+#[test]
+fn a_key_typed_before_the_input_was_emptied_stays_alone() {
+    let mut app = Apart::new();
+    app.edit("one");
+    let (_, stale) = app.set("").unwrap();
+    assert_eq!(app.edit("onet"), "t");
+    assert!(crate::input_count::is_stale(stale, app.count));
+    // Typed on before the text sent again arrived.
+    assert_eq!(app.sent().unwrap().0, "t");
+    assert_eq!(app.edit("onetw"), "tw");
+    let (text, count) = app.sent().unwrap();
+    assert_eq!(text, "tw");
+    app.take(count);
+    assert_eq!(app.edit("two"), "two");
+    assert_eq!(app.sent(), None);
+}
+
+#[test]
+fn a_text_typed_over_the_one_just_sent_is_kept_whole() {
+    // Selected as Return sent it: what is left reads as a deletion, too.
+    for (sent, first, next) in [
+        ("hello", "h", "he"),
+        ("hello", "o", "ok"),
+        ("hello", "w", "wo"),
+        ("hi", "h", "he"),
+        ("a", "a", "ap"),
+        ("hello", "help", "help!"),
+        ("hello", "hello", "hello!"),
+        ("👍🏽 yes", "👍🏽", "👍🏽!"),
+    ] {
+        let mut app = Apart::new();
+        app.edit(sent);
+        app.set("").unwrap();
+        assert_eq!(app.edit(first), first, "over {sent}");
+        assert_eq!(app.edit(next), next, "over {sent}");
+    }
+    // Deletions of the text sent, and of what was typed since.
+    for (edits, left) in [
+        (&["hell"][..], ""),
+        (&["he"], ""),
+        (&["hellot", "hellotw", "hellot"], "t"),
+        (&["hellot", "hello"], ""),
+        (&["hellot", "helloteh", "hellothe "], "the "),
+        // What was typed since begins as the text sent.
+        (&["helloh", "hello"], ""),
+        (&["helloh", "hellohe", "hello喝"], "喝"),
+        (&["helloh", "helloh"], "h"),
+    ] {
+        let mut app = Apart::new();
+        app.edit("hello");
+        app.set("").unwrap();
+        let heard = edits.iter().map(|text| app.edit(text)).last();
+        assert_eq!(heard.as_deref(), Some(left), "{edits:?}");
+    }
+    // Before the part the app replaced.
+    let mut app = Apart::new();
+    app.edit("teh cat :sm");
+    app.set("teh cat 😄").unwrap();
+    assert_eq!(app.edit("the cat :sm"), "the cat 😄");
+}
+
+#[test]
+fn the_text_just_sent_typed_again_is_kept_whole() {
+    let mut app = Apart::new();
+    app.edit("one");
+    let (_, count) = app.set("").unwrap();
+    app.take(count);
+    assert_eq!(app.edit("onet"), "onet", "pasted into the emptied input");
+    assert_eq!(app.sent(), None);
+    // A value the input shows already is taken too.
+    let (_, count) = app.set("").unwrap();
+    app.take(count);
+    assert_eq!(app.set("a").unwrap().0, "a");
+}
+
+#[test]
+fn an_edit_goes_where_it_was_made_in_the_apps_text() {
+    // The app's text, what the user made of "hello", and what comes of both.
+    for (set, edited, both) in [
+        ("hello[ab]", "hellox", "hello[ab]x"),
+        ("hello[ab]", "hexllo", "hexllo[ab]"),
+        ("hello[ab]", "hell", "hell[ab]"),
+        ("hello[ab]", "all new", "all new[ab]"),
+        ("say hello", "hello!", "say hello!"),
+        ("say hello", "ello", "say ello"),
+        ("Dear Ada,", "hellox", "Dear Ada,x"),
+        ("Dear Ada,", "all new", "all new"),
+        ("", "hell", ""),
+        ("", "xhello", "x"),
+        ("\u{1f600}", "hello\u{1f601}", "\u{1f600}\u{1f601}"),
+    ] {
+        let mut app = Apart::new();
+        app.edit("hello");
+        app.set(set).unwrap();
+        assert_eq!(app.edit(edited), both, "{set:?} {edited:?}");
+        assert_eq!(
+            app.sent().map(|s| s.0).as_deref(),
+            (both != edited).then_some(both)
+        );
+    }
+}
+
+#[test]
+fn an_edit_moved_keeps_to_the_max_length() {
+    // The app's text, what the user made of "hi", and what comes of both.
+    for (set, edited, both) in [
+        ("hello", "hix", "hello"),
+        ("hell", "hixyz", "hellx"),
+        ("longer than that", "hix", "longer than that"),
+        ("hello!", "i", "ello!"),
+        ("", "hixyz", "xyz"),
+    ] {
+        let mut app = Apart::new();
+        let prop = Prop::MaxLength(Some(5));
+        app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+        app.edit("hi");
+        app.set(set).unwrap();
+        assert_eq!(app.edit(edited), both, "{set:?} {edited:?}");
+    }
+}
+
+#[test]
+fn a_late_echo_takes_no_key_back() {
+    let mut app = Apart::new();
+    app.edit("a");
+    app.edit("ab");
+    app.set("a").unwrap();
+    assert_eq!(app.edit("abc"), "abc");
+    assert_eq!(app.sent(), None);
+}
+
+#[test]
+fn late_echoes_one_after_another_take_no_key_back() {
+    let mut app = Apart::new();
+    for text in ["a", "ab", "abc"] {
+        app.edit(text);
+    }
+    app.set("a").unwrap();
+    app.set("ab").unwrap();
+    assert_eq!(app.edit("abcd"), "abcd");
+    // Nor do values set one after another as the user composes.
+    let mut app = Apart::new();
+    app.edit("ab");
+    app.core.input_composing(2, Some("abn"));
+    app.set("x").unwrap();
+    app.set("y").unwrap();
+    assert_eq!(app.edit("ab\u{4f60}"), "ab\u{4f60}");
+}
+
+#[test]
+fn a_key_typed_before_a_text_sent_back_and_the_empty_value_goes_alone() {
+    let mut app = Apart::new();
+    app.edit("a");
+    app.edit("ab");
+    // An echo the next key comes before: the text goes back as typed.
+    let prop = Prop::Value("a".into());
+    app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    assert_eq!(app.edit("abc"), "abc");
+    app.sent().unwrap();
+    app.set("").unwrap();
+    assert_eq!(app.edit("abcd"), "d");
+}
+
+#[test]
+fn a_late_echo_of_a_text_the_app_heard_of_takes_no_key_back() {
+    // The app heard "t" for the platform's "onet".
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("").unwrap();
+    assert_eq!(app.edit("onet"), "t");
+    let (_, count) = app.sent().unwrap();
+    app.take(count);
+    assert_eq!(app.edit("tw"), "tw");
+    app.set("t").unwrap();
+    assert_eq!(app.edit("two"), "two");
+    assert_eq!(app.sent(), None);
+}
+
+#[test]
+fn a_late_echo_brings_nothing_sent_back() {
+    // The platform has not taken the moved text when the echo comes.
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("").unwrap();
+    app.edit("onet");
+    app.sent().unwrap();
+    assert_eq!(app.edit("onetw"), "tw");
+    app.sent().unwrap();
+    app.set("t").unwrap();
+    assert!(!app.edit("onetwo").contains("one"));
+}
+
+#[test]
+fn a_key_typed_before_an_echo_and_the_empty_value_goes_alone() {
+    let mut app = Apart::new();
+    app.edit("o");
+    app.edit("one");
+    // Sent as it was: the platform is a value behind when it is emptied.
+    for text in ["o", "one"] {
+        let prop = Prop::Value(text.into());
+        app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    }
+    assert_eq!(app.sent().unwrap().0, "one");
+    app.set("").unwrap();
+    assert_eq!(app.edit("onet"), "t");
+}
+
+#[test]
+fn a_filtered_edit_sent_in_one_turn_goes_too() {
+    // "1x" filtered to "1", an echo, then sent and emptied in one commit.
+    let mut app = Apart::new();
+    app.edit("1");
+    app.edit("1x");
+    for text in ["1", ""] {
+        let prop = Prop::Value(text.into());
+        app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    }
+    assert_eq!(app.sent().unwrap().0, "");
+    assert_eq!(app.edit("1x2"), "2");
+}
+
+#[test]
+fn a_composition_begun_before_the_input_was_emptied_loses_the_old_text() {
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("").unwrap();
+    // As the platforms that keep what is composed in the text report it.
+    app.core.input_composing(2, Some("onen"));
+    assert_eq!(app.edit("onen"), "n");
+    app.core.input_composing(2, Some("oneni"));
+    assert_eq!(app.edit("oneni"), "ni");
+    assert_eq!(app.edit("one\u{4f60}"), "\u{4f60}");
+    app.core.input_composing(2, None);
+    assert_eq!(app.sent().unwrap().0, "\u{4f60}");
+}
+
+#[test]
+fn a_value_that_answers_a_composition_changes_nothing_composed() {
+    let mut app = Apart::new();
+    app.core.input_composing(2, Some("n"));
+    app.edit("n");
+    app.set("N").unwrap();
+    assert_eq!(app.edit("ni"), "ni");
+}
+
+#[test]
+fn a_value_that_answers_a_composition_the_app_was_told_of_is_dropped() {
+    // A platform that keeps what is composed out of the text, and says so to
+    // the app only.
+    let mut app = Apart::new();
+    app.edit("abcd");
+    app.composes();
+    let (_, held) = app.set("held").unwrap();
+    told(&mut app.core, false);
+    app.take(held);
+    app.composes();
+    app.set("stale").unwrap();
+    assert_eq!(app.edit("held\u{597d}"), "held\u{597d}");
+    told(&mut app.core, false);
+    // Set once it ended, a value takes the text's place again.
+    app.set("").unwrap();
+    assert_eq!(app.edit("held\u{597d}t"), "t");
+}
+
+#[test]
+fn a_composition_the_app_was_told_of_after_it_emptied_the_input_loses_the_old_text() {
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("").unwrap();
+    app.composes();
+    assert_eq!(app.edit("one\u{4f60}"), "\u{4f60}");
+}
+
+#[test]
+fn an_input_emptied_while_a_keyboard_composes_loses_the_old_text() {
+    // Android composes each word typed: the app sends "one" before it ends.
+    for told in [true, false] {
+        let mut app = Apart::new();
+        if told {
+            app.composes();
+        } else {
+            app.core.input_composing(2, Some("one"));
+        }
+        app.edit("one");
+        app.set("").unwrap();
+        assert_eq!(app.edit("onet"), "t", "{told}");
+    }
+}
+
+#[test]
+fn a_composition_nobody_is_told_of_any_more_answers_nothing() {
+    // `late`: it was on its way as the app stopped listening.
+    for late in [false, true] {
+        let mut app = Apart::new();
+        app.composes();
+        app.edit("one");
+        app.listen(false);
+        if late {
+            told(&mut app.core, true);
+        }
+        app.set("/").unwrap();
+        assert_eq!(app.edit("onet"), "/t", "{late}");
+    }
+}
+
+#[test]
+fn return_before_the_apps_text_arrived_submits_the_apps_text() {
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("").unwrap();
+    app.edit("onetwo");
+    let submitted = returned(&mut app.core, "onetwo", app.count);
+    assert_eq!(submitted.as_deref(), Some("two"));
+    let (_, count) = app.sent().unwrap();
+    app.take(count);
+    app.edit("two!");
+    assert_eq!(returned(&mut app.core, "two!", app.count), None);
+}
+
+#[test]
+fn a_bound_value_hears_the_edit_on_what_the_app_wrote() {
+    let mut field = Field::of::<Kept>();
+    field.edit("one");
+    field.write("");
+    let held = field.count;
+    assert_eq!(field.told().as_deref(), Some(""));
+    // The key landed first: the platform did not take it.
+    field.count = held + 1;
+    let moved = heard(&mut field.core, field.input, "onet", field.count);
+    let (text, count) = (moved.unwrap(), field.count);
+    let payload = EventPayload::Text { text, count };
+    field
+        .core
+        .component_event(field.input, EventKind::ChangeText, &payload);
+    assert_eq!(field.told().as_deref(), Some("t"));
+}
+
+#[test]
+fn a_draft_typed_and_sent_in_one_turn_goes_too() {
+    // Its binding gives every text of the turn, echoes first, the empty one
+    // last: only that is sent.
+    let mut field = Field::of::<Kept>();
+    for (text, count) in [("o", 1), ("on", 2), ("one", 3)] {
+        assert_eq!(heard(&mut field.core, field.input, text, count), None);
+        let text = text.to_owned();
+        let payload = EventPayload::Text { text, count };
+        field
+            .core
+            .component_event(field.input, EventKind::ChangeText, &payload);
+    }
+    field.count = 3;
+    field.write("");
+    let held = field.count;
+    assert_eq!(field.told().as_deref(), Some(""));
+    // The key landed before that value.
+    let moved = heard(&mut field.core, field.input, "onet", held + 1);
+    assert_eq!(moved.as_deref(), Some("t"));
+}
+
+#[test]
+fn values_set_one_after_another_are_told_apart() {
+    // The input took the first and not the second when the key landed.
+    let mut app = Apart::new();
+    app.edit("one");
+    let (_, first) = app.set("two").unwrap();
+    app.set("three").unwrap();
+    app.take(first);
+    assert_eq!(app.edit("two!"), "three!");
+    assert_eq!(app.sent().unwrap().0, "three!");
+    // Longer ago than is kept: the edit stays as typed.
+    let mut app = Apart::new();
+    app.edit("one");
+    for text in ["1", "2", "3", "4", "5"] {
+        app.set(text).unwrap();
+    }
+    assert_eq!(app.edit("onet"), "onet");
+}
+
+#[test]
+fn a_read_only_input_keeps_no_text_it_showed() {
+    let mut app = Apart::new();
+    let prop = Prop::Readonly(true);
+    app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    app.set("log").unwrap();
+    app.set("log, more").unwrap();
+    let key = app.core.key(2).unwrap();
+    let input = app.core.nodes[key as usize].input.as_ref().unwrap();
+    assert!(input.typed.is_none());
+}
+
+#[test]
+fn a_field_that_hides_its_caret_reports_what_the_platform_holds() {
+    let mut app = Apart::new();
+    let prop = Prop::Caret(false);
+    app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    app.edit("one");
+    app.set("").unwrap();
+    assert_eq!(app.edit("onet"), "onet");
+}
+
+#[test]
+fn a_text_not_kept_leaves_no_older_one_to_match() {
+    let mut app = Apart::new();
+    app.edit("one");
+    app.set("two").unwrap();
+    let long = "x".repeat(20_000);
+    app.set(&long).unwrap();
+    for i in 0..130 {
+        let (_, count) = app.set(&format!("{long}{i}")).unwrap();
+        app.take(count);
+    }
+    let typed = format!("{long}129!");
+    assert_eq!(app.edit(&typed), typed);
+}
+
+#[test]
+fn a_value_set_with_a_selection_leaves_the_edit_as_typed() {
+    // A completion, its end selected: the key would have gone over that.
+    let select = |app: &mut Apart, start, end| {
+        let prop = Prop::Selection(start, end);
+        app.core.apply(Op::SetProp { id: 2, prop }).unwrap();
+    };
+    let mut app = Apart::new();
+    app.edit("he");
+    select(&mut app, 2, 5);
+    app.set("hello").unwrap();
+    assert_eq!(app.edit("hel"), "hel");
+    assert_eq!(app.sent(), None);
+    // A caret at the end is where the key goes.
+    let mut app = Apart::new();
+    app.edit("one");
+    select(&mut app, 3, 3);
+    app.set("").unwrap();
+    assert_eq!(app.edit("onet"), "t");
+}
+
+#[test]
+fn a_second_return_before_a_recalled_draft_is_emptied_sends_nothing() {
+    let mut app = Apart::new();
+    app.edit("o");
+    let (_, count) = app.set("recalled").unwrap();
+    app.take(count);
+    assert_eq!(returned(&mut app.core, "recalled", app.count), None);
+    app.set("").unwrap();
+    let submitted = returned(&mut app.core, "recalled", app.count);
+    assert_eq!(submitted.as_deref(), Some(""));
 }

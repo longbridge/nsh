@@ -3,7 +3,7 @@
 // asks for cells (`bindRows`) and reuses them: a recycled cell gets a new
 // index, which its item follows. Positions, columns, sticky headers and
 // viewability are the core's.
-import { bindCell, listChanged, listDiff, setListHandlers } from "native:nsh";
+import { bindCell, listChanged, listDiff, listTyped, setListHandlers } from "native:nsh";
 import {
   Cell,
   Owner,
@@ -33,6 +33,7 @@ const OWN: Set<string> = new Set<string>([
   "children",
   "ref",
   "keyExtractor",
+  "itemType",
   "initialScrollIndex",
   "initialScrollAtEnd",
   "onViewableItemsChange",
@@ -57,6 +58,10 @@ const KEYED_LIMIT = 4096;
 
 /** The most rows of a snapshot: the core keeps some bytes for each. */
 const MAX_ROWS = 1 << 22;
+
+/** The most kinds of rows a list tells apart (`itemType`): an app that gives
+ * each row one of its own fills no more. */
+const MAX_TYPES = 256;
 
 function isIndex(value: unknown, max: number): boolean {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= max;
@@ -107,6 +112,7 @@ class RowCell {
 interface BoundList {
   bind(binds: number[]): void;
   rowKey(index: number): string;
+  rowType(index: number): number;
 }
 
 const lists: Map<number, BoundList> = new Map<number, BoundList>();
@@ -128,6 +134,10 @@ class VirtualList<T> implements BoundList {
   reported: [number, number] = [-1, -1];
   latest: [number, number] = [-1, -1];
   timer: any = undefined;
+  /** Whether the core asks the rows' kinds: `itemType` is a function. */
+  typed: boolean = false;
+  /** The kinds `itemType` gave, numbered from 1. */
+  types: Map<unknown, number> = new Map<unknown, number>();
 
   constructor(props: ListProps<T>) {
     this.props = props;
@@ -304,6 +314,11 @@ class VirtualList<T> implements BoundList {
         if (takesElement(name)) elements.bind(name, (): any => props[name]);
         else send(name, props[name]);
       }
+      const typed = typeof props.itemType === "function";
+      if (typed !== this.typed) {
+        this.typed = typed;
+        listTyped(this.node.id, typed);
+      }
     });
   }
 
@@ -436,6 +451,23 @@ class VirtualList<T> implements BoundList {
     return typeof key === "string" || typeof key === "number" ? "k" + String(key) : "";
   }
 
+  /** The number of row `index`'s kind (`itemType`): a cell goes to a row of
+   * the kind it showed. 0: none, as of a row past the end. */
+  rowType(index: number): number {
+    const typeOf = this.props.itemType;
+    if (typeof typeOf !== "function") return 0;
+    const rows = this.items();
+    if (index >= this.count) return 0;
+    const type: unknown = typeOf(rowAt<T>(rows, index), index);
+    if (typeof type !== "string" && (typeof type !== "number" || Number.isNaN(type))) return 0;
+    const known = this.types.get(type);
+    if (known !== undefined) return known;
+    if (this.types.size >= MAX_TYPES) return 0;
+    const number = this.types.size + 1;
+    this.types.set(type, number);
+    return number;
+  }
+
   // ----- viewability -----
 
   /** The core's report that rows `first` to `last` are viewable: told once
@@ -499,5 +531,9 @@ setListHandlers(
   (id: number, index: number): string => {
     const list = lists.get(id);
     return list === undefined ? "-" : untracked<string>((): string => list.rowKey(index));
+  },
+  (id: number, index: number): number => {
+    const list = lists.get(id);
+    return list === undefined ? 0 : untracked<number>((): number => list.rowType(index));
   },
 );
