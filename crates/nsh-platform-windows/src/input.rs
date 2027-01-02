@@ -630,7 +630,7 @@ struct Pointer {
     key: Key,
     /// Root node of the window where this press started.
     #[cfg(feature = "dev")]
-    root: NodeId,
+    window: NodeId,
     /// Touch identifier for JS.
     id: u32,
     /// The button that started this press ([`PointerEvent::button`]).
@@ -2960,7 +2960,7 @@ fn down(
         let mut p = Pointer {
             key,
             #[cfg(feature = "dev")]
-            root: surface.input_root().id(),
+            window: surface.input_root().id(),
             id,
             button,
             touch,
@@ -3161,7 +3161,7 @@ fn down(
     let mut p = Pointer {
         key,
         #[cfg(feature = "dev")]
-        root: surface.input_root().id(),
+        window: surface.input_root().id(),
         id,
         button,
         touch,
@@ -4874,7 +4874,7 @@ pub(crate) fn cancel_pointer_in(surface: &Rc<Surface>, root: NodeId) {
         let mut pointers = input.pointers.borrow_mut();
         let mut i = 0;
         while i < pointers.len() {
-            if pointers[i].root == root {
+            if pointers[i].window == root {
                 cancelled.push(pointers.swap_remove(i));
             } else {
                 i += 1;
@@ -6956,7 +6956,7 @@ mod tests {
             Pointer {
                 key: Key::Touch(1),
                 #[cfg(feature = "dev")]
-                root: ROOT_ID,
+                window: ROOT_ID,
                 id: 1,
                 button: 0,
                 touch: true,
@@ -7144,7 +7144,7 @@ mod tests {
             let make = |key: Key, id: u32, target: NshView| Pointer {
                 key,
                 #[cfg(feature = "dev")]
-                root: ROOT_ID,
+                window: ROOT_ID,
                 id,
                 button: 0,
                 touch: true,
