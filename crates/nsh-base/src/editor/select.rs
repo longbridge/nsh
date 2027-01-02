@@ -116,7 +116,8 @@ impl ExpandStack {
         }
         let previous = self.stack.pop()?;
         self.top = Some(previous.clone());
-        Some(previous)
+        // A caret's word no more: another selection came between.
+        Some(previous.with_words(false))
     }
 }
 
@@ -523,6 +524,9 @@ mod tests {
         stack.push(&a, &b);
         assert_eq!(stack.pop(&c), None);
         assert_eq!(stack.pop(&b), None);
+        // A caret's word is none any more.
+        stack.push(&a.clone().with_words(true), &b);
+        assert!(stack.pop(&b).is_some_and(|a| !a.are_words()));
     }
 
     #[test]

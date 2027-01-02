@@ -1,7 +1,16 @@
 //! Commands that only select: another occurrence of the selected text,
 //! and a selection split into its lines.
 
-use super::{super::types::Selection, Editing, Outcome};
+use std::ops::Range;
+
+use super::{
+    super::{
+        matches::each_match,
+        movement::WholeRun,
+        types::{Selection, Selections},
+    },
+    Editing, Outcome,
+};
 
 impl Editing<'_> {
     /// Adds the next or previous occurrence as the primary selection,
@@ -13,11 +22,24 @@ impl Editing<'_> {
                 return Outcome::Nothing;
             };
             let mut all = self.selections.all().to_vec();
-            all[self.selections.primary_index()] = word;
-            return self.set_selections(all, self.selections.primary_index());
+            let index = self.selections.primary_index();
+            all[index] = word;
+            let selections = Selections::new(all, index);
+            // Not when it went into a selection over it.
+            let words = selections.primary().range() == word.range();
+            return self.replace_selections(selections.with_words(words));
         }
         let text = self.buffer.text();
         let needle = &text[primary.range()];
+        // A text is found inside words too, a caret's word only whole.
+        let words = self.selections.are_words();
+        let word = words.then(|| WholeRun::new(needle, self.language.word_chars));
+        let text = &*text;
+        let find = |gap: Range<usize>| match (&word, forward) {
+            (Some(word), _) => word.find(text, gap, needle, forward),
+            (None, true) => text[gap.clone()].find(needle).map(|i| gap.start + i),
+            (None, false) => text[gap.clone()].rfind(needle).map(|i| gap.start + i),
+        };
         let all = self.selections.all();
         let index = self.selections.primary_index();
         // Search the gaps between selections. Filtering overlapping matches
@@ -32,21 +54,37 @@ impl Editing<'_> {
                     .iter()
                     .find(|s| !s.is_empty())
                     .map_or(text.len(), Selection::start);
-                (start, &text[start..end])
+                start..end
             })
-            .filter(|(_, gap)| gap.len() >= needle.len());
+            .filter(|gap| gap.len() >= needle.len());
         let found = if forward {
-            gaps.find_map(|(at, gap)| Some(at + gap.find(needle)?))
+            gaps.find_map(find)
         } else {
-            gaps.rev()
-                .find_map(|(at, gap)| Some(at + gap.rfind(needle)?))
+            gaps.rev().find_map(find)
         };
         let Some(found) = found else {
             return Outcome::Nothing;
         };
-        let mut selections = self.selections.clone();
-        selections.push(Selection::new(found, found + needle.len()));
-        self.replace_selections(selections)
+        let last = all.len();
+        let mut with = Vec::with_capacity(last + 1);
+        with.extend_from_slice(all);
+        with.push(Selection::new(found, found + needle.len()));
+        self.replace_selections(Selections::new(with, last).with_words(words))
+    }
+
+    /// The whole words of `text` that are as the one at `own`, which always
+    /// counts.
+    pub(super) fn whole_words(&self, text: &str, own: Range<usize>) -> Vec<Selection> {
+        let needle = &text[own.clone()];
+        let word = WholeRun::new(needle, self.language.word_chars);
+        let mut all = Vec::new();
+        each_match(text, needle, |start| {
+            let range = start..start + needle.len();
+            if start == own.start || word.is_at(text, range.clone()) {
+                all.push(Selection::new(range.start, range.end));
+            }
+        });
+        all
     }
 
     /// Each selection over several lines becomes one selection per line,

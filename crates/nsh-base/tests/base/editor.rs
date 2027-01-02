@@ -679,6 +679,17 @@ fn mod_d_adds_the_next_occurrence_and_typing_replaces_each() {
 }
 
 #[test]
+fn mod_d_from_a_caret_goes_on_with_whole_words() {
+    let mut app = start(props("id width id"));
+    focus(&mut app);
+    keys(&mut app, &["mod+d"]);
+    see(&mut app, "Sel 0:0-0:2");
+    // Not the `id` in `width`.
+    keys(&mut app, &["mod+d"]);
+    see(&mut app, "Sel 0:0-0:2 0:9-0:11");
+}
+
+#[test]
 fn alt_up_moves_the_caret_s_line_up() {
     let mut app = start(props("a\nb\nc"));
     focus(&mut app);

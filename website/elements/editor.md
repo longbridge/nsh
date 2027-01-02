@@ -165,8 +165,9 @@ fn native(registry: &mut Registry) {
 The editor works as code editors do:
 
 - **Several carets.** Alt-click (Option-click) adds a caret, `mod+d` selects the next occurrence of the selection,
-  `mod+shift+l` all of them, and the add-caret keys add one on the row above or below. Typing, deleting, moving and
-  every command act at each one; Escape goes back to one. `undoSelection` (`cmd+u`, `ctrl+u`) goes back to the
+  `mod+shift+l` all of them, and the add-caret keys add one on the row above or below. From a caret, `mod+d` and
+  `mod+shift+l` select its word where it stands as a whole word (`id`, not the `id` in `width`). Typing, deleting,
+  moving and every command act at each one; Escape goes back to one. `undoSelection` (`cmd+u`, `ctrl+u`) goes back to the
   selections before the last move. The carets blink while the editor has the focus; on Linux they stay shown after
   ten seconds with no edit, caret move or focus change (GTK's default), until the next one.
 - **Selections grow** by units with `expandSelection` (`ctrl+shift+cmd+right`, `shift+alt+right`): the word, a

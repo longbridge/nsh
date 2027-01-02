@@ -33,6 +33,7 @@ pub(crate) mod languages;
 pub(crate) mod layout;
 pub(crate) mod line_break;
 mod line_numbers;
+mod matches;
 mod movement;
 mod parts;
 mod search;
@@ -415,9 +416,10 @@ pub enum EditorCommand {
     /// Selects the word at each caret.
     SelectWord,
     /// Adds a selection at the next occurrence of the selected text (or
-    /// selects the word at the caret).
+    /// selects the word at the caret, and from it whole words).
     SelectNextOccurrence,
-    /// Selects every occurrence of the selected text.
+    /// Selects every occurrence of the selected text (or, from a caret, of
+    /// its word as a whole word).
     SelectAllOccurrences,
     /// Adds a caret on the row above.
     AddCaretAbove,
@@ -486,7 +488,7 @@ pub enum EditorCommand {
     /// Pastes the clipboard's text.
     Paste,
     /// Adds a selection at the previous occurrence of the selected text (or
-    /// selects the word at the caret).
+    /// selects the word at the caret, and from it whole words).
     SelectPreviousOccurrence,
     /// Back to the selections before the last move of the carets.
     UndoSelection,
