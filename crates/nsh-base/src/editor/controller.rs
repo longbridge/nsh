@@ -3,6 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::Rc,
     time::Duration,
 };
@@ -124,6 +125,29 @@ struct Sink {
     ending: bool,
 }
 
+/// Programmatic actions waiting for an active IME composition to commit in
+/// place before running in FIFO order.
+type HeldAction = Box<dyn FnOnce(&Ed)>;
+
+#[derive(Default)]
+struct HeldActions {
+    queue: VecDeque<HeldAction>,
+    /// Generation of the active `COMPOSITION_END_WAIT` fallback timer.
+    wait_gen: u64,
+    /// Whether a fallback timer is currently armed.
+    waiting: bool,
+    /// Currently draining `queue`.
+    draining: bool,
+}
+
+struct DrainGuard<'a>(&'a RefCell<HeldActions>);
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().draining = false;
+    }
+}
+
 /// The editor's controller. Cloned into the closures that need it.
 #[derive(Clone)]
 pub(crate) struct Ed {
@@ -147,8 +171,6 @@ pub(crate) struct Ed {
     pub(crate) composition_rev: Signal<u64>,
     /// What an input method is composing and where it shows (`follow_composition`).
     pub(crate) composing: Signal<Option<Composing>>,
-    /// Whether an input method composition is active on the sink (`Sink::composing`).
-    pub(crate) ime_composing: Signal<bool>,
     /// The vertical scroll view's offset.
     pub(crate) scroll_y: Signal<Points>,
     /// The horizontal scroll view's offset.
@@ -173,6 +195,9 @@ pub(crate) struct Ed {
     sink: Rc<RefCell<Sink>>,
     /// The press that waits for a composition to end.
     held_press: HeldPress<Ed>,
+    /// Programmatic edits, selection moves, and public commands waiting for
+    /// a composition to commit in place.
+    held_actions: Rc<RefCell<HeldActions>>,
     drag: Rc<Cell<Option<Drag>>>,
     /// The last text copied from carets (whole lines), to paste it as
     /// lines again.
@@ -274,7 +299,6 @@ impl Ed {
             current_match_rev: signal(0),
             composition_rev: signal(0),
             composing: signal(None),
-            ime_composing: signal(false),
             scroll_y: signal(px(0.0)),
             scroll_x: signal(px(0.0)),
             scrolling: Scrolling::new(Owner::current()),
@@ -288,6 +312,7 @@ impl Ed {
             sink_value: signal(String::new()),
             sink: Rc::default(),
             held_press: HeldPress::default(),
+            held_actions: Rc::default(),
             drag: Rc::default(),
             line_copy: Rc::default(),
             highlighting: Rc::default(),
@@ -649,7 +674,8 @@ impl Ed {
         self.hide_inline_completion();
         self.end_snippet();
         if ended {
-            self.stop_sink_composition();
+            self.clear_held_actions();
+            self.end_composition_for_app();
         }
         self.empty_sink();
         self.bump_text();
@@ -702,25 +728,15 @@ impl Ed {
 
     // Keys.
 
-    /// The editor's keys, bound while it has the focus and no input method
-    /// composes (they would take arrows and Tab from other inputs or an
-    /// active IME candidate window otherwise).
+    /// The editor's keys, bound while it has the focus (they would take
+    /// arrows and Tab from every other input otherwise). Closures check
+    /// `is_composing` so platforms that still deliver `When::Always` bindings
+    /// during IME composition leave preedit keys to the input method without
+    /// rebuilding the key table on every composed word.
     fn bind_keys(&self) {
-        // Escape collapses several carets or a selection to one caret;
-        // with nothing to collapse it is left to the page (a dialog closes,
-        // the focus can leave the editor), so the editor is no trap.
-        let collapsible = {
-            let ed = self.clone();
-            computed(move || {
-                ed.sel_rev.get();
-                let st = ed.st.borrow();
-                let all = st.selections.all();
-                all.len() > 1 || all.iter().any(|s| !s.is_empty())
-            })
-        };
         let ed = self.clone();
         effect(move || {
-            if !ed.focused.get() || ed.ime_composing.get() {
+            if !ed.focused.get() {
                 return;
             }
             let apple = matches!(os(), Os::Ios | Os::MacOs);
@@ -740,36 +756,58 @@ impl Ed {
                         for_focus: true,
                         ..Default::default()
                     },
-                    move |_| e.run(command),
+                    move |_| {
+                        if !e.is_composing() {
+                            e.run(command);
+                        }
+                    },
                 );
             }
             for binding in keymap::editor_bindings(apple) {
                 let e = ed.clone();
                 let command = binding.command;
                 on_key_with(binding.keys, always(binding.repeat), move |_| {
-                    e.run_public(command)
+                    if !e.is_composing() {
+                        e.run_public(command);
+                    }
                 });
             }
             let e = ed.clone();
-            on_key_with("mod+c", always(false), move |_| e.copy());
-            let e = ed.clone();
-            on_key_with("mod+x", always(false), move |_| e.cut());
-
-            let esc_ed = ed.clone();
-            effect(move || {
-                if !collapsible.get() || esc_ed.completion.has_escape() {
-                    return;
+            on_key_with("mod+c", always(false), move |_| {
+                if !e.is_composing() {
+                    e.copy();
                 }
-                let e = esc_ed.clone();
-                on_key_with("escape", always(false), move |_| {
-                    e.run(Command::SingleSelection)
-                });
             });
-
-            // Completion, snippet, choice, and inline-completion bindings live
-            // under this effect so they suspend during IME composition and
-            // always re-register after the editor's own bindings.
-            ed.bind_completion_keys();
+            let e = ed.clone();
+            on_key_with("mod+x", always(false), move |_| {
+                if !e.is_composing() {
+                    e.cut();
+                }
+            });
+        });
+        // Escape collapses several carets or a selection to one caret;
+        // with nothing to collapse it is left to the page (a dialog closes,
+        // the focus can leave the editor), so the editor is no trap.
+        let collapsible = {
+            let ed = self.clone();
+            computed(move || {
+                ed.sel_rev.get();
+                let st = ed.st.borrow();
+                let all = st.selections.all();
+                all.len() > 1 || all.iter().any(|s| !s.is_empty())
+            })
+        };
+        let ed = self.clone();
+        effect(move || {
+            if !ed.focused.get() || !collapsible.get() {
+                return;
+            }
+            let e = ed.clone();
+            on_key_with("escape", always(false), move |_| {
+                if !e.is_composing() {
+                    e.run(Command::SingleSelection);
+                }
+            });
         });
     }
 
@@ -782,9 +820,6 @@ impl Ed {
 
     /// Runs `command` at the selections.
     pub(crate) fn run(&self, command: Command) {
-        if self.is_composing() {
-            return;
-        }
         let from_history = matches!(command, Command::Undo | Command::Redo);
         let outcome = {
             let mut st = self.st.borrow_mut();
@@ -850,11 +885,13 @@ impl Ed {
         self.restart_blink();
     }
 
-    /// Runs a public command.
+    /// Runs a public command (committing any active composition in place
+    /// first so composed words are preserved).
     pub(crate) fn run_public(&self, command: EditorCommand) {
-        if self.is_composing() {
-            return;
-        }
+        self.after_composition_action(move |ed| ed.run_public_now(command));
+    }
+
+    fn run_public_now(&self, command: EditorCommand) {
         use EditorCommand as E;
         let c = |c: Command| Some(c);
         let command = match command {
@@ -1289,9 +1326,6 @@ impl Ed {
             let held = if composing { None } else { sink.held.take() };
             (started, ended, held)
         };
-        if self.ime_composing.get_untracked() != composing {
-            self.ime_composing.set(composing);
-        }
         if started {
             self.hide_completions();
             self.hide_inline_completion();
@@ -1319,18 +1353,19 @@ impl Ed {
         if started || ended {
             self.cx.emit(EditorEvent::CompositionChange(composing));
         }
+        if !composing && !self.held_actions.borrow().queue.is_empty() {
+            self.drain_held_actions();
+        }
     }
 
-    /// Stops an active composition on the sink side and asks the platform to
-    /// end it, dropping any commit reported before the platform confirms the
-    /// end (`Sink::ending`). Returns whether a composition was active.
-    fn stop_sink_composition(&self) -> bool {
-        let was_composing = {
+    /// The app replaced the text an input method composes in
+    /// (`replace_text`): the composition ends there, as a platform's text
+    /// field ends it when its text is set. What it composed was never in the
+    /// text the app replaced, so it is not typed into the new one: the
+    /// platform is told to end it, and what it commits then is dropped.
+    fn end_composition_for_app(&self) {
+        {
             let mut sink = self.sink.borrow_mut();
-            let was = sink.composing;
-            if !was {
-                return false;
-            }
             sink.composing = false;
             sink.ending = true;
             // What the platform holds, which `empty_sink` replaces.
@@ -1338,34 +1373,155 @@ impl Ed {
                 sink.text = held;
                 sink.caret = None;
             }
-            was
-        };
-        if self.ime_composing.get_untracked() {
-            self.ime_composing.set(false);
         }
         self.input.commit_composition();
+    }
+
+    /// Runs `action` once any active IME composition has committed in place
+    /// (preserving composed text such as Latin words on Android), maintaining
+    /// FIFO order. Unlike [`Self::after_composition`], this does not call
+    /// `focus()` so programmatic mutations do not steal focus back.
+    pub(crate) fn after_composition_action(&self, action: impl FnOnce(&Self) + 'static) {
+        let queue_empty = self.held_actions.borrow().queue.is_empty();
+        if !self.is_composing() && queue_empty {
+            return action(self);
+        }
+        self.held_actions
+            .borrow_mut()
+            .queue
+            .push_back(Box::new(action));
+        if self.is_composing() {
+            self.request_composition_end_for_actions();
+        } else {
+            self.drain_held_actions();
+        }
+    }
+
+    /// Asks the platform to commit the active composition for queued
+    /// programmatic actions and arms a `COMPOSITION_END_WAIT` fallback if no
+    /// wait is already pending.
+    fn request_composition_end_for_actions(&self) {
+        let wait_gen = {
+            let mut held = self.held_actions.borrow_mut();
+            if held.waiting {
+                return;
+            }
+            held.waiting = true;
+            held.wait_gen += 1;
+            held.wait_gen
+        };
+        let ed = self.clone();
+        self.owner.run(|| {
+            drop(set_timeout(COMPOSITION_END_WAIT, move || {
+                ed.finish_composition_timeout(wait_gen);
+            }));
+        });
+        self.input.commit_composition();
+    }
+
+    /// Fallback when a backend does not report `CompositionChange(false)`
+    /// within `COMPOSITION_END_WAIT` after `commit_composition`.
+    fn finish_composition_timeout(&self, wait_gen: u64) {
+        if self.viewport.try_get().is_none() {
+            self.clear_held_actions();
+            return;
+        }
+        {
+            let mut held = self.held_actions.borrow_mut();
+            if !held.waiting || held.wait_gen != wait_gen {
+                return;
+            }
+            held.waiting = false;
+            held.wait_gen += 1;
+        }
+        if self.is_composing() {
+            let ended = self.commit_composition_now(false);
+            if ended {
+                self.cx.emit(EditorEvent::CompositionChange(false));
+            }
+        }
+        self.drain_held_actions();
+    }
+
+    /// Commits any active `sink.held` or `st.composition` synchronously in
+    /// place. When `expect_platform_end` is true (synchronous `replace_all`),
+    /// marks `Sink::ending` and sends `commit_composition()` so a subsequent
+    /// platform commit for the same composition is dropped rather than
+    /// duplicated. Returns whether a live composition was terminated.
+    fn commit_composition_now(&self, expect_platform_end: bool) -> bool {
+        let (was_composing, held, preedit) = {
+            let mut sink = self.sink.borrow_mut();
+            let was = sink.composing;
+            let preedit = self.st.borrow_mut().composition.take();
+            if !was && preedit.is_none() {
+                return false;
+            }
+            sink.composing = false;
+            if expect_platform_end {
+                sink.ending = true;
+            }
+            let held = sink.held.take();
+            (was, held, preedit)
+        };
+        if let Some(held) = held {
+            self.without_completions(|| self.sink_edited(&held));
+        } else if let Some(preedit) = preedit {
+            self.without_completions(|| self.type_text(&preedit));
+        }
+        if expect_platform_end {
+            self.input.commit_composition();
+        }
+        self.empty_sink();
+        self.composition_rev.update(|r| *r += 1);
+        self.bump_selection();
         was_composing
     }
 
-    /// Ends an active input-method composition before a programmatic edit or
-    /// selection change outside the IME sink: clears the preedit, asks the
-    /// platform to end it, drops any stale commit before the platform reports
-    /// the end, and empties the sink. Returns whether a live composition was
-    /// terminated so the caller emits `EditorEvent::CompositionChange(false)`
-    /// last (after its own text/selection reports, since an observer may
-    /// unmount the editor).
-    pub(crate) fn end_composition_for_app(&self) -> bool {
-        let was_composing = self.stop_sink_composition();
-        let had_preedit = self.st.borrow_mut().composition.take().is_some();
-        if !was_composing && !had_preedit {
-            return false;
+    /// Drains queued programmatic actions in FIFO order once no composition
+    /// is active, stopping if the editor is unmounted or a new composition
+    /// starts.
+    fn drain_held_actions(&self) {
+        if self.viewport.try_get().is_none() {
+            self.clear_held_actions();
+            return;
         }
-        self.empty_sink();
-        if had_preedit {
-            self.composition_rev.update(|r| *r += 1);
-            self.bump_selection();
+        {
+            let mut held = self.held_actions.borrow_mut();
+            if held.draining {
+                return;
+            }
+            held.draining = true;
+            held.waiting = false;
+            held.wait_gen += 1;
         }
-        was_composing
+        let _guard = DrainGuard(&self.held_actions);
+        loop {
+            if self.viewport.try_get().is_none() {
+                self.held_actions.borrow_mut().queue.clear();
+                return;
+            }
+            if self.is_composing() {
+                let has_more = !self.held_actions.borrow().queue.is_empty();
+                if has_more {
+                    self.request_composition_end_for_actions();
+                }
+                return;
+            }
+            let next = self.held_actions.borrow_mut().queue.pop_front();
+            let Some(action) = next else {
+                return;
+            };
+            action(self);
+        }
+    }
+
+    /// Discards queued programmatic actions and invalidates any pending
+    /// composition-end timeout (used on unmount or full-document replacement).
+    fn clear_held_actions(&self) {
+        let mut held = self.held_actions.borrow_mut();
+        held.queue.clear();
+        held.waiting = false;
+        held.wait_gen += 1;
     }
 
     /// Makes `press` once what an input method composes, if anything, has
@@ -1404,9 +1560,16 @@ impl Ed {
         if self.st.borrow().options.read_only {
             return;
         }
-        let ended = self.end_composition_for_app();
+        let text = text.to_owned();
+        self.after_composition_action(move |ed| ed.insert_plain_now(&text));
+    }
+
+    fn insert_plain_now(&self, text: &str) {
         let outcome = {
             let mut st = self.st.borrow_mut();
+            if st.options.read_only {
+                return;
+            }
             let ranges: Vec<_> = st
                 .selections
                 .all()
@@ -1416,17 +1579,11 @@ impl Ed {
             st.editing(1, |e| e.replace(ranges))
         };
         self.after(outcome);
-        if ended {
-            self.cx.emit(EditorEvent::CompositionChange(false));
-        }
     }
 
     // The clipboard.
 
     pub(crate) fn copy(&self) {
-        if self.is_composing() {
-            return;
-        }
         let (text, line_wise) = {
             let mut st = self.st.borrow_mut();
             st.editing(1, |e| e.copy())
@@ -1436,9 +1593,6 @@ impl Ed {
     }
 
     pub(crate) fn cut(&self) {
-        if self.is_composing() {
-            return;
-        }
         let (text, line_wise, outcome) = {
             let mut st = self.st.borrow_mut();
             st.editing(1, |e| e.cut())
@@ -1466,16 +1620,20 @@ impl Ed {
         if self.st.borrow().options.read_only {
             return;
         }
-        let ended = self.end_composition_for_app();
+        let text = text.to_owned();
+        self.after_composition_action(move |ed| ed.paste_now(&text));
+    }
+
+    fn paste_now(&self, text: &str) {
+        if self.st.borrow().options.read_only {
+            return;
+        }
         let line_wise = self.line_copy.borrow().as_deref() == Some(text);
         let outcome = {
             let mut st = self.st.borrow_mut();
             st.editing(1, |e| e.paste(text, line_wise))
         };
         self.after(outcome);
-        if ended {
-            self.cx.emit(EditorEvent::CompositionChange(false));
-        }
     }
 
     /// Pastes the clipboard's text (the `paste` command).
@@ -1673,37 +1831,46 @@ impl Ed {
             self.bump_text();
         }
         let mut ended_composition = false;
+        let mut drain_actions = false;
         if focused {
             self.sink.borrow_mut().ending = false;
         } else {
             self.held_press.forget();
             self.drag.set(None);
             self.completion_blurred();
-            let (was_composing, had_preedit) = {
-                let mut sink = self.sink.borrow_mut();
-                let was = sink.composing;
-                sink.composing = false;
-                // Keep `sink.ending` intact: if blur immediately follows
-                // `end_composition_for_app`, a delayed commit from the platform
-                // must still be dropped.
-                if let Some(held) = sink.held.take() {
-                    sink.text = held;
-                    sink.caret = None;
+            let has_actions = !self.held_actions.borrow().queue.is_empty();
+            if has_actions {
+                if self.is_composing() || self.st.borrow().composition.is_some() {
+                    // Mark `sink.ending` so a delayed platform commit after
+                    // blur is dropped; `focus_changed(true)` clears it on
+                    // refocus if the platform never sends an end event.
+                    ended_composition = self.commit_composition_now(true);
                 }
-                drop(sink);
-                let preedit = self.st.borrow_mut().composition.take().is_some();
-                (was, preedit)
-            };
-            if was_composing || had_preedit {
-                if self.ime_composing.get_untracked() {
-                    self.ime_composing.set(false);
+                drain_actions = true;
+            } else {
+                let (was_composing, had_preedit) = {
+                    let mut sink = self.sink.borrow_mut();
+                    let was = sink.composing;
+                    sink.composing = false;
+                    // Keep `sink.ending` intact: if blur immediately follows
+                    // `end_composition_for_app`, a delayed commit from the platform
+                    // must still be dropped.
+                    if let Some(held) = sink.held.take() {
+                        sink.text = held;
+                        sink.caret = None;
+                    }
+                    drop(sink);
+                    let preedit = self.st.borrow_mut().composition.take().is_some();
+                    (was, preedit)
+                };
+                if was_composing || had_preedit {
+                    self.empty_sink();
+                    if had_preedit {
+                        self.composition_rev.update(|r| *r += 1);
+                        self.bump_selection();
+                    }
+                    ended_composition = true;
                 }
-                self.empty_sink();
-                if had_preedit {
-                    self.composition_rev.update(|r| *r += 1);
-                    self.bump_selection();
-                }
-                ended_composition = true;
             }
         }
         self.restart_blink();
@@ -1714,6 +1881,9 @@ impl Ed {
         });
         if ended_composition {
             self.cx.emit(EditorEvent::CompositionChange(false));
+        }
+        if drain_actions {
+            self.drain_held_actions();
         }
     }
 
@@ -1778,12 +1948,11 @@ impl Ed {
         if selections.is_empty() {
             return;
         }
-        let ended = self.end_composition_for_app();
-        self.st.borrow_mut().set_editor_selections(selections);
-        self.after(Outcome::Moved);
-        if ended {
-            self.cx.emit(EditorEvent::CompositionChange(false));
-        }
+        let selections = selections.to_vec();
+        self.after_composition_action(move |ed| {
+            ed.st.borrow_mut().set_editor_selections(&selections);
+            ed.after(Outcome::Moved);
+        });
     }
 
     pub(crate) fn can_undo(&self) -> bool {
@@ -1820,27 +1989,27 @@ impl Ed {
     pub(crate) fn replace_current(&self, with: &str) {
         {
             let st = self.st.borrow();
-            if st.options.read_only || st.search.is_none() || st.matches.is_empty() {
+            if st.options.read_only || st.search.is_none() {
                 return;
             }
         }
-        let ended = self.end_composition_for_app();
+        let with = with.to_owned();
+        self.after_composition_action(move |ed| ed.replace_current_now(&with));
+    }
+
+    fn replace_current_now(&self, with: &str) {
         let outcome = {
             let mut st = self.st.borrow_mut();
+            if st.options.read_only {
+                return;
+            }
             let Some(index) = st.current_match() else {
                 drop(st);
                 self.find(true);
-                if ended {
-                    self.cx.emit(EditorEvent::CompositionChange(false));
-                }
                 return;
             };
             let range = st.matches[index].clone();
             let Some(search) = st.search.clone() else {
-                drop(st);
-                if ended {
-                    self.cx.emit(EditorEvent::CompositionChange(false));
-                }
                 return;
             };
             let st = &mut *st;
@@ -1849,36 +2018,50 @@ impl Ed {
             st.editing(1, |e| e.replace(vec![(range, text)]))
         };
         self.after(outcome);
-        let moved = {
+        {
             let mut st = self.st.borrow_mut();
             // Start at the end of the replacement so a match inside it
             // stays skipped. The selection accounts for no-ops and CRLF
             // normalization, and is a caret after an insertion.
             let from = st.selections.primary().end();
-            if let Some(mut index) = search::next_match(&st.matches, from) {
-                // Like search::scan, skip an empty match exactly where the
-                // last one ended. With `[ ]*$` this visits each line once,
-                // whether or not the line had trailing spaces.
-                if st.matches[index] == (from..from) {
-                    index = (index + 1) % st.matches.len();
-                }
-                let range = st.matches[index].clone();
-                st.selections = Selections::single(Selection::new(range.start, range.end));
-                true
-            } else {
-                false
+            let Some(mut index) = search::next_match(&st.matches, from) else {
+                return;
+            };
+            // Like search::scan, skip an empty match exactly where the
+            // last one ended. With `[ ]*$` this visits each line once,
+            // whether or not the line had trailing spaces.
+            if st.matches[index] == (from..from) {
+                index = (index + 1) % st.matches.len();
             }
-        };
-        if moved {
-            self.after(Outcome::Moved);
+            let range = st.matches[index].clone();
+            st.selections = Selections::single(Selection::new(range.start, range.end));
         }
-        if ended {
-            self.cx.emit(EditorEvent::CompositionChange(false));
-        }
+        self.after(Outcome::Moved);
     }
 
     pub(crate) fn replace_all(&self, with: &str) -> u32 {
-        let ranges = {
+        {
+            let st = self.st.borrow();
+            if st.options.read_only || st.search.is_none() {
+                return 0;
+            }
+        }
+        if self.is_composing() {
+            let ended = self.commit_composition_now(true);
+            if ended {
+                self.cx.emit(EditorEvent::CompositionChange(false));
+            }
+            if self.viewport.try_get().is_none() {
+                return 0;
+            }
+        }
+        if !self.held_actions.borrow().queue.is_empty() {
+            self.drain_held_actions();
+            if self.viewport.try_get().is_none() {
+                return 0;
+            }
+        }
+        let outcome = {
             let mut st = self.st.borrow_mut();
             if st.options.read_only {
                 return 0;
@@ -1892,11 +2075,6 @@ impl Ed {
             if ranges.is_empty() {
                 return 0;
             }
-            ranges
-        };
-        let ended = self.end_composition_for_app();
-        let outcome = {
-            let mut st = self.st.borrow_mut();
             st.editing(1, |e| e.replace(ranges))
         };
         let count = match &outcome {
@@ -1904,9 +2082,6 @@ impl Ed {
             _ => 0,
         };
         self.after(outcome);
-        if ended {
-            self.cx.emit(EditorEvent::CompositionChange(false));
-        }
         count
     }
 

@@ -221,13 +221,14 @@ made once the commit is in the text (`Ed::after_composition`).
 `onCompositionChange` (`EditorEvent::CompositionChange(bool)`) reports a composition's start and end, last in
 `Ed::composition`: after the committed text's `onChange`, with the text, selections and sink settled, since an observer
 can replace the text or remove the editor. A text the app sets (`value`, `setValue`) whose change reaches the line
-composed in ends the composition (`Ed::replace_text`, `stop_sink_composition`), as `RichEditor` does: the sink gets
+composed in ends the composition (`Ed::replace_text`, `end_composition_for_app`), as `RichEditor` does: the sink gets
 `commit_composition`, and what the platform reports before that end is not typed into the new text (`Sink::ending`).
-Programmatic edits and selection moves outside the IME sink (`insert`, `paste`, `edit`, `setSelections`, `replace`,
-`replaceAll`, `goToLine`) likewise end an active composition via `end_composition_for_app` and report
-`CompositionChange(false)` once their changes settle. If the editor loses focus while a composition is still open
-(blur without `CompositionChange(false)`), `focus_changed(false)` clears the preedit and composing state and emits
-`CompositionChange(false)`.
+Incremental programmatic edits, selection moves and `run(command)` (`insert`, `paste`, `edit`, `setSelections`,
+`replace`, `goToLine`, `run`) instead commit any active composition in place first via `after_composition_action`
+(FIFO queue with a `COMPOSITION_END_WAIT` fallback, or a synchronous commit before `replaceAll`), preserving composed
+words such as Latin typing on Android. If the editor loses focus while a composition is still open (blur without
+`CompositionChange(false)`), `focus_changed(false)` clears the preedit and composing state (or commits before draining
+any already-queued programmatic actions) and emits `CompositionChange(false)`.
 A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
 forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
 access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when
@@ -237,10 +238,10 @@ whole lines.
 ### Keys
 
 The bindings of `keymap.rs` are registered with `on_key_with` in an effect that runs while the editor has the focus
-(`focused`) and no input method is composing (`ime_composing`), so arrows, Tab, Enter and Escape reach other inputs
-when unfocused or the active input method during composition rather than mutating the editor or walking snippet stops;
-completion, snippet, choice and inline-completion bindings live under the same effect so they tear down with it and
-always re-register after the editor's own keys, and command entry points defensively return while composing. They are data: `default_bindings(apple)` gives
+(`focused`), so arrows and Tab reach other inputs when it does not. Both the editor's key closures and completion /
+snippet / choice / inline-completion key closures return early while `is_composing()` is true, so platforms that still
+deliver `When::Always` shortcuts during composition leave preedit keys to the input method without rebuilding the key
+table on every composed word. They are data: `default_bindings(apple)` gives
 macOS and iOS their conventions (Option moves by words, Command to line and text ends, Cocoa's Emacs keys) and the
 others theirs (Control by words, Home / End, Control+Home / End), on a common VS Code set. The commands the
 controller runs itself (find next / previous, folding, `findWithSelection`, the selection history, expanding) are bound

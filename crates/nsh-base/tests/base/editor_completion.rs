@@ -264,6 +264,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                     "show",
                     Box::new(|a| a.run(EditorCommand::ShowCompletions)),
                 ))
+                .child(button("show-direct", Box::new(|a| a.show_completions())))
                 .child(button("blur", Box::new(|a| a.blur())))
                 .child(button(
                     "edit",
@@ -2290,40 +2291,33 @@ fn ime_composition_suspends_snippet_and_editor_keys_until_commit() {
         items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
         ..props("x ")
     });
-    let latest_keymap: std::sync::Arc<
-        std::sync::Mutex<Option<std::sync::Arc<nsh_core::keymap::Keymap>>>,
-    > = std::sync::Arc::default();
-    let seen = latest_keymap.clone();
+    let keymap_updates = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = keymap_updates.clone();
     app.observe(move |_, batch| {
         for item in &batch.items {
-            if let nsh_core::MountItem::Keymap(km) = item {
-                *seen.lock().unwrap() = Some(km.clone());
+            if matches!(item, nsh_core::MountItem::Keymap(_)) {
+                count.fetch_add(1, Ordering::SeqCst);
             }
         }
     });
-    let has_binding = |key: &str| {
-        let stroke = nsh_core::keymap::Keystroke::parse(key, Os::Linux).unwrap();
-        latest_keymap
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|km| km.bindings().iter().any(|b| b.keystroke == stroke))
-    };
 
     typed_at_end(&mut app, ".");
     see(&mut app, "fn");
     app.press_key("enter").unwrap();
     see(&mut app, &value("x .fn name(arg) {}"));
     see(&mut app, "Selected 0:6-0:10");
-    for key in ["tab", "shift+tab", "escape", "down"] {
-        assert!(has_binding(key), "expected {key} bound before composition");
-    }
 
-    // Start CJK composition over the first snippet placeholder.
+    // Starting a composition must not rebuild the mounted key table.
+    let before_start = keymap_updates.load(Ordering::SeqCst);
     compose(&mut app, true, "ni");
     see(&mut app, "x .fn nameni(arg) {}");
+    assert_eq!(
+        keymap_updates.load(Ordering::SeqCst),
+        before_start,
+        "composition start must not rebuild the keymap"
+    );
 
-    // Snippet, editor, clipboard, and completion bindings are suspended while
+    // Snippet, editor, clipboard, and direct completion commands no-op while
     // composing so the OS input method owns Tab, Escape, arrows, and Backspace.
     for key in [
         "tab",
@@ -2335,44 +2329,21 @@ fn ime_composition_suspends_snippet_and_editor_keys_until_commit() {
         "backspace",
         "mod+x",
     ] {
-        assert!(
-            !has_binding(key),
-            "expected {key} suspended during composition"
-        );
-    }
-    // Note: Escape is verified via the mounted keymap above because synthetic
-    // `compose()` does not set Headless's platform-side `input.composition`,
-    // so an unbound Escape falls through to `Headless::escape_field` blur.
-    for key in [
-        "tab",
-        "shift+tab",
-        "down",
-        "left",
-        "right",
-        "backspace",
-        "mod+x",
-    ] {
         app.press_key(key).unwrap();
     }
-    app.press("id:show").unwrap();
+    app.press("id:show-direct").unwrap();
     app.wait(Duration::from_millis(50)).unwrap();
     assert!(app.shows(&value("x .fn name(arg) {}")));
     assert!(app.shows("Selected 0:6-0:10"));
     assert!(app.shows("x .fn nameni(arg) {}"));
     assert!(app.shows("Requests 1"));
 
-    // Committing multi-byte CJK text updates snippet stop bounds and restores
-    // snippet Tab / Shift+Tab precedence over editor indent bindings.
+    // Committing multi-byte CJK text updates snippet stop bounds and resumes
+    // snippet Tab / Shift+Tab cleanly.
     sink_text(&mut app, "你好");
     compose(&mut app, false, "");
     see(&mut app, &value("x .fn 你好(arg) {}"));
     gone(&mut app, "x .fn nameni(arg) {}");
-    for key in ["tab", "shift+tab", "escape", "down"] {
-        assert!(
-            has_binding(key),
-            "expected {key} restored after composition"
-        );
-    }
 
     app.press_key("tab").unwrap();
     see(&mut app, "Selected 0:9-0:12");
@@ -2382,4 +2353,17 @@ fn ime_composition_suspends_snippet_and_editor_keys_until_commit() {
     see(&mut app, "Selected 0:9-0:12");
     typed(&mut app, "v");
     see(&mut app, &value("x .fn 你好(v) {}"));
+
+    // A full composition start + commit at a caret emits zero keymap rebuilds.
+    let before_cycle = keymap_updates.load(Ordering::SeqCst);
+    compose(&mut app, true, "de");
+    see(&mut app, "x .fn 你好(vde) {}");
+    sink_text(&mut app, "v的");
+    compose(&mut app, false, "");
+    see(&mut app, &value("x .fn 你好(v的) {}"));
+    assert_eq!(
+        keymap_updates.load(Ordering::SeqCst),
+        before_cycle,
+        "composition start and end must not rebuild the keymap"
+    );
 }
