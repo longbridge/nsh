@@ -4797,6 +4797,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             scroll_events: FxHashMap::default(),
             touch_move: None,
             mouse_moves: Vec::new(),
+            may_send: false,
             mouse_moved: None,
             key_path: Vec::new(),
             sets_seen: SetsSeen::default(),
@@ -5372,6 +5373,26 @@ impl<M: TextEngine + 'static> Driver<M> {
                     self.state.deliver_events(script);
                 }
                 true
+            }
+            message @ (Message::Event(
+                _,
+                EventKind::ChangeText | EventKind::SubmitEditing | EventKind::CompositionChange,
+                ..,
+            )
+            | Message::InputComposing(_, Some(_)))
+                if self.state.may_send && !ends_composition(&message) =>
+            {
+                // A Return, a shortcut or a press in the same turn may have
+                // sent a draft and emptied its input: the core has to know the
+                // app's text before it hears of an edit of the old one.
+                let script = self.script.as_ref();
+                self.state.deliver_queued_events(script);
+                self.state.dispatch_mouse_moves(script);
+                let batch = self.state.commit(script);
+                if !self.quitting {
+                    self.state.submit_mount(&*self.sink, batch);
+                }
+                handle(self.script.as_ref(), &mut self.state, message)
             }
             Message::Event(id, EventKind::AuxClick, payload, lifetime) => {
                 // Preceding `onMouseUp` (or inner `onAuxClick`) handlers in the
@@ -6305,6 +6326,9 @@ struct State<M: TextEngine> {
     /// latest per view, in the order they came; sent once per [`MOUSE_MOVE_INTERVAL`] at most, and before
     /// any other event.
     mouse_moves: Vec<(NodeId, EventKind, EventPayload)>,
+    /// A Return, a shortcut, a menu item or a press was handled since the last
+    /// commit: what apps send a draft on.
+    may_send: bool,
     /// When `mouse_moves` were last delivered.
     mouse_moved: Option<Instant>,
     /// The views a key transition reaches: the core fills it, and the
@@ -7198,6 +7222,7 @@ impl<M: TextEngine> State<M> {
     }
 
     fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
+        self.may_send = false;
         // Timed for the performance monitor and the trace only. The paced
         // binds below keep their own clock: it bounds them.
         let start = (self.perf.is_some() || self.trace).then(Instant::now);
@@ -8061,6 +8086,21 @@ fn handle<M: TextEngine>(
     handle_in_app_points(script, state, message, false)
 }
 
+/// Whether an `onCompositionChange` says that an input method composes, not
+/// that it stopped.
+fn composes(payload: &EventPayload) -> bool {
+    let EventPayload::Map(map) = payload else {
+        return false;
+    };
+    (map.iter()).any(|(name, value)| *name == "composing" && *value == PayloadValue::Bool(true))
+}
+
+/// A composition's end has nothing to commit before it: what the app set
+/// meanwhile is judged once it ended.
+fn ends_composition(message: &Message) -> bool {
+    matches!(message, Message::Event(_, EventKind::CompositionChange, payload, ..) if !composes(payload))
+}
+
 /// [`handle`] for a message in the app's points; `replayed`: an event that
 /// waited in [`AreaWaits`].
 fn handle_in_app_points<M: TextEngine>(
@@ -8078,7 +8118,7 @@ fn handle_in_app_points<M: TextEngine>(
             state.core.queue_main_thread_task(ready);
             return running;
         }
-        Message::Event(id, event, mut payload, _lifetime) => {
+        Message::Event(mut id, event, mut payload, _lifetime) => {
             state.events_handled += 1;
             // The OS asked the app to show itself: the app root's listeners
             // hear it (the app decides which window to open or focus).
@@ -8135,15 +8175,46 @@ fn handle_in_app_points<M: TextEngine>(
             {
                 scroll.dispatch(script, &mut state.core, id, nsh_core::time::now());
             }
-            // The core tracks input text for layout and to recognize stale
-            // values (from JS and from Rust components alike).
-            if let (EventKind::ChangeText, EventPayload::Text { text, count }) = (event, &payload) {
-                state.core.input_changed(id, text, *count);
-            }
-            // The platform knows the caret in the input, the core where
-            // the input is.
-            if event == EventKind::CaretMove {
-                state.core.locate_caret(id, &mut payload);
+            match event {
+                EventKind::Press | EventKind::KeyCommand | EventKind::Menu => {
+                    state.may_send = true;
+                }
+                EventKind::SubmitEditing => {
+                    state.may_send = true;
+                    id = state.core.event_target(id, event, &mut payload);
+                }
+                EventKind::CompositionChange => {
+                    id = state.core.event_target(id, event, &mut payload);
+                }
+                EventKind::KeyDown => {
+                    if let EventPayload::Key(key) = &payload {
+                        state.may_send |= key.key == "Enter";
+                    }
+                }
+                EventKind::KeyPress => {
+                    if let EventPayload::Map(map) = &payload {
+                        state.may_send |= map.iter().any(|(name, value)| {
+                            *name == "key"
+                                && matches!(value, PayloadValue::Str(key) if key == "Enter")
+                        });
+                    }
+                }
+                // The core tracks input text for layout and to recognize stale
+                // values (from JS and from Rust components alike).
+                EventKind::ChangeText => {
+                    if let EventPayload::Text { text, count } = &payload {
+                        state.core.input_changed(id, text, *count);
+                    }
+                    id = state.core.event_target(id, event, &mut payload);
+                }
+                // The platform knows the caret in the input, the core where
+                // the input is.
+                EventKind::CaretMove => state.core.locate_caret(id, &mut payload),
+                EventKind::Paste => {
+                    payload = payload.into_paste();
+                    state.core.limit_paste(id, &mut payload);
+                }
+                _ => {}
             }
             // The core knows the list rows the selection's ends are in,
             // the runtime the keys of its lists' items; rows of other
@@ -8172,10 +8243,6 @@ fn handle_in_app_points<M: TextEngine>(
                     return true;
                 }
             }
-            if event == EventKind::Paste {
-                payload = payload.into_paste();
-                state.core.limit_paste(id, &mut payload);
-            }
             // A secondary click goes down as a press does: the overlays it
             // is outside of hear `onPressOutside`. When one of them closes
             // on it, it is done: a click that closes an open menu opens no
@@ -8189,13 +8256,13 @@ fn handle_in_app_points<M: TextEngine>(
                 if dismiss {
                     return true;
                 }
+                // A built-in menu yields to the app's around it, to a JS
+                // listener as to a Rust one.
+                id = state.core.event_target(id, event, &mut payload);
             }
             if state.core.blur_told(id, event) {
                 return true;
             }
-            // A built-in menu yields to the app's around it, to a JS
-            // listener as to a Rust one.
-            let (id, payload) = state.core.event_target(id, event, payload);
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
             // alike, from this one platform event.

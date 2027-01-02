@@ -989,13 +989,20 @@ let eventView = 0;
 
 /** Runs the handler `f` of an event of node `id`. */
 export function inEventOf(id: number, f: () => void): void {
-  const before = eventView;
-  eventView = id;
+  const before = enterEventOf(id);
   try {
     f();
   } finally {
-    eventView = before;
+    enterEventOf(before);
   }
+}
+
+/** The event of view `id` runs from here ([`inEventOf`] without a closure):
+ * the view whose event ran, to put back after. */
+export function enterEventOf(id: number): number {
+  const before = eventView;
+  eventView = id;
+  return before;
 }
 
 /** The closest of the node whose event runs and the nodes it is in that `is`
