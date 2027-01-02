@@ -947,8 +947,10 @@ end of the command (`stop_all`), whatever a timed-out test still holds. A test's
 over by the next one. `--headless` implies `--background`, and does not
 go with `--foreground` or `--attach`.
 
-**Time limits.** A test's 30 s do not count the time `StartHost` takes (`run.rs` `Starts`): launching an app in a
-simulator that just booted can take longer, and a start has limits of its own (`LAUNCH`, `CONNECT`).
+**Time limits.** A test's 30 s do not count the time its apps take to build and `StartHost` takes (`run.rs` `Starts`).
+On nshs the first `open` of an entry compiles the whole app, after the test files that compile theirs (`nshs.rs` `once`),
+which alone can take longer on a small machine. So can launching an app in a simulator that just booted, and a start has
+limits of its own (`LAUNCH`, `CONNECT`); a build has none.
 
 **Attached sessions (`nsh test --attach`).** A developer's `nsh run` window can get into a state a fresh test run
 never reaches (a long session, many hot updates), and an agent cannot see that window. `--attach` takes the same steps
@@ -1354,7 +1356,11 @@ program that describes them, builds the hosts and runners with them, and does ev
   never give theirs. Cargo can reuse compatible versions and resolve additional host dependencies. Later changes to
   the source lock do not replace the generated one. Reading an nshm's lock for this never writes one beside it.
   When nsh's crates come from Git (a nightly) and Cargo cannot resolve the workspace with the copy, it is resolved
-  without it and the command warns (`settle_lock`).
+  without it and the command warns (`lock_conflict`). A lock that another `nsh` left, as the nightly before
+  `nsh upgrade`, stays, and with it the versions it pins, unless Cargo cannot resolve the workspace with it: the
+  workspace then starts over as a new one, from the app's lock, and the command warns too. nsh's own crates move to
+  this `nsh` before that is asked, and Cargo is asked again once it has resolved the workspace without the lock, as
+  its first failure may have been the network's.
   An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
   running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on

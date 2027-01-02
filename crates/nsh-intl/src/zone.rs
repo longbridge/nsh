@@ -506,53 +506,44 @@ pub fn format(
         date::Zone::Utc => (0, None, None),
         date::Zone::Offset(minutes) => (minutes, None, None),
         date::Zone::Named(index) => {
-            let named = zones.get(index);
-            let (seconds, abbr) = named.at(ms);
-            let abbr = writes_abbreviation(locale.tag.as_str(), abbr).then_some(abbr);
-            let long = abbr.and_then(|abbr| long_name(&named.name, abbr));
-            (seconds.div_euclid(60), abbr, long)
+            let (seconds, abbr) = zones.get(index).at(ms);
+            let long = north_american(seconds, abbr).filter(|_| writes_names(locale.tag.as_str()));
+            (seconds.div_euclid(60), long.map(|_| abbr), long)
         }
     };
     date::format(ms, offset, zone, abbr, long, f, locale)
 }
 
-/// Whether `locale` writes a named zone's short name as its abbreviation
-/// (`EST`), as browsers do with CLDR's names: North American zones in
-/// English as written in the US and Canada. Any other zone is written by
-/// its offset (`GMT+5:30`).
-fn writes_abbreviation(locale: &str, abbr: &str) -> bool {
-    const NORTH_AMERICAN: &[&str] = &[
-        "EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT", "AKST", "AKDT", "HST", "HDT",
-    ];
+/// Whether `locale` writes North American zones by their names (`EST`), as
+/// browsers do with CLDR's: English as written in the US and Canada. Any
+/// other zone is written by its offset (`GMT+5:30`).
+fn writes_names(locale: &str) -> bool {
     let mut tags = locale.split(['-', '_']);
     let english = tags.next().is_some_and(|l| l.eq_ignore_ascii_case("en"));
     let region =
         tags.find(|t| t.len() == 2 || t.len() == 3 && t.bytes().all(|b| b.is_ascii_digit()));
-    english
-        && region.is_none_or(|r| r.eq_ignore_ascii_case("US") || r.eq_ignore_ascii_case("CA"))
-        && NORTH_AMERICAN.contains(&abbr)
+    english && region.is_none_or(|r| r.eq_ignore_ascii_case("US") || r.eq_ignore_ascii_case("CA"))
 }
 
-/// The long name English uses for a North American zone's abbreviation
-/// (`EST`: `Eastern Standard Time`), as browsers write it. The bundled
-/// language data carries no long zone names.
-fn long_name(zone: &str, abbr: &str) -> Option<&'static str> {
-    if !zone.starts_with("America/") && zone != "Pacific/Honolulu" {
-        return None;
-    }
-    Some(match abbr {
-        "EST" => "Eastern Standard Time",
-        "EDT" => "Eastern Daylight Time",
-        "CST" => "Central Standard Time",
-        "CDT" => "Central Daylight Time",
-        "MST" => "Mountain Standard Time",
-        "MDT" => "Mountain Daylight Time",
-        "PST" => "Pacific Standard Time",
-        "PDT" => "Pacific Daylight Time",
-        "AKST" => "Alaska Standard Time",
-        "AKDT" => "Alaska Daylight Time",
-        "HST" => "Hawaii Standard Time",
-        "HDT" => "Hawaii Daylight Time",
+/// The long name English uses for the North American zone that is `seconds`
+/// east of UTC and abbreviated `abbr` (`EST`: `Eastern Standard Time`), as
+/// browsers write it; the bundled language data carries none. Other zones
+/// have some of these abbreviations at another offset: China's and Cuba's
+/// `CST`, the Philippines' `PST`.
+fn north_american(seconds: i32, abbr: &str) -> Option<&'static str> {
+    Some(match (abbr, seconds / 3600) {
+        ("EST", -5) => "Eastern Standard Time",
+        ("EDT", -4) => "Eastern Daylight Time",
+        ("CST", -6) => "Central Standard Time",
+        ("CDT", -5) => "Central Daylight Time",
+        ("MST", -7) => "Mountain Standard Time",
+        ("MDT", -6) => "Mountain Daylight Time",
+        ("PST", -8) => "Pacific Standard Time",
+        ("PDT", -7) => "Pacific Daylight Time",
+        ("AKST", -9) => "Alaska Standard Time",
+        ("AKDT", -8) => "Alaska Daylight Time",
+        ("HST", -10) => "Hawaii Standard Time",
+        ("HDT", -9) => "Hawaii Daylight Time",
         _ => return None,
     })
 }

@@ -17,21 +17,22 @@
 //! matching folds Unicode case. Unless the query is `literal`, `\n`, `\r`,
 //! `\t` and `\\` in a plain `search` and in `replace` stand for the
 //! characters. A regular expression's replacement refers to its groups as
-//! JS does: `$1`, `$&` (the whole match) and `$$` (a `$`).
+//! JS does: `$1`, `$&` (the whole match) and `$$` (a `$`). Replacement
+//! commands keep the marks on the text each reference copies.
 //!
 //! `prosemirror-search` draws matches with the CSS classes
 //! `ProseMirror-search-match` and `ProseMirror-active-search-match`; NSH has
 //! no stylesheet, so the plugin's options carry the classes themselves
 //! ([`SearchOptions::match_class`], [`SearchOptions::active_match_class`]).
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use regex::{Captures, Regex, RegexBuilder};
 use serde_json::{Value, json};
 
 use crate::rich_editor::{
     commands::{BoxCommand, CommandRegistry, Dispatch, command},
-    model::{Node, utf16_len, utf16_position},
+    model::{Fragment, Mark, Node, Schema, utf16_len, utf16_position, utf16_slice},
     state::{
         Decoration, DecorationSet, EditorState, EditorStateConfig, Plugin, PluginKey, PluginSpec,
         PluginState, TextSelection, Transaction,
@@ -209,6 +210,13 @@ impl SearchQuery {
         found
     }
 
+    fn replacement_matches(&self, doc: &Node, from: usize, to: usize) -> Vec<ReplaceMatch> {
+        let references = self.replace.contains('$');
+        self.collect_matches(doc, from, to, |from, to, captures| {
+            ReplaceMatch::new(from, to, captures, references)
+        })
+    }
+
     /// The first match at or after `from` (and ending before `to`).
     pub fn find_next(&self, doc: &Node, from: usize, to: usize) -> Option<SearchResult> {
         self.find_all(doc, from, to).into_iter().next()
@@ -220,15 +228,30 @@ impl SearchQuery {
         self.find_all(doc, to, from).into_iter().next_back()
     }
 
-    /// What replaces `result`: `replace`, with `$&` (the match), `$1`..`$9`
+    /// The replacement as plain text, with `$&` (the match), `$1`..`$9`
     /// (a regular expression's groups) and `$$` expanded.
     pub fn replacement(&self, result: &SearchResult) -> String {
+        let mut out = String::new();
+        for part in self.replacement_parts(result.groups.len()) {
+            match part {
+                Part::Text(text) => out.push_str(&text),
+                Part::Group(n) => {
+                    if let Some(Some(group)) = result.groups.get(n) {
+                        out.push_str(group);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn replacement_parts(&self, groups: usize) -> Vec<Part> {
         let replace = if self.literal {
             self.replace.clone()
         } else {
             unquote(&self.replace)
         };
-        expand(&replace, &result.groups)
+        parse_replacement(replace, groups)
     }
 }
 
@@ -270,41 +293,80 @@ fn unquote(text: &str) -> String {
     out
 }
 
-/// `replace` with `$&`, `$1`..`$9` and `$$` expanded from `groups`
-/// (`prosemirror-search`'s `parseReplacement`: one digit).
-fn expand(replace: &str, groups: &[Option<String>]) -> String {
-    let mut out = String::with_capacity(replace.len());
-    let bytes = replace.as_bytes();
-    let mut i = 0;
-    while i < replace.len() {
-        if bytes[i] == b'$' && i + 1 < replace.len() {
-            match bytes[i + 1] {
-                b'$' => {
-                    out.push('$');
-                    i += 2;
-                    continue;
-                }
-                b'&' => {
-                    out.push_str(groups.first().and_then(|g| g.as_deref()).unwrap_or(""));
-                    i += 2;
-                    continue;
-                }
-                b'1'..=b'9' => {
-                    let n = (bytes[i + 1] - b'0') as usize;
-                    if n < groups.len() {
-                        out.push_str(groups[n].as_deref().unwrap_or(""));
-                        i += 2;
-                        continue;
-                    }
-                }
-                _ => {}
+#[derive(PartialEq)]
+enum Part {
+    Text(String),
+    Group(usize),
+}
+
+/// Parts to expand once per match, how often they repeat, and the parts
+/// left over: `$&-$&-$&` is `$&-` twice, then `$&`.
+#[derive(Clone, Copy)]
+struct Template<'a> {
+    parts: &'a [Part],
+    repeats: usize,
+    tail: &'a [Part],
+}
+
+impl<'a> Template<'a> {
+    /// Tries the first recurrence of the opening part.
+    fn new(parts: &'a [Part]) -> Self {
+        if let Some((first, rest)) = parts.split_first()
+            && let Some(i) = rest.iter().position(|part| part == first)
+        {
+            let n = i + 1;
+            let repeats = parts.len() / n;
+            if repeats > 1 && parts[n..] == parts[..parts.len() - n] {
+                return Self {
+                    parts: &parts[..n],
+                    repeats,
+                    tail: &parts[n * repeats..],
+                };
             }
         }
-        let c = replace[i..].chars().next().unwrap_or('$');
-        out.push(c);
-        i += c.len_utf8();
+        Self {
+            parts,
+            repeats: 1,
+            tail: &[],
+        }
     }
-    out
+}
+
+/// As in `prosemirror-search`'s `parseReplacement`, a group number takes
+/// one digit. A reference to a group outside the pattern stays literal.
+fn parse_replacement(replace: String, groups: usize) -> Vec<Part> {
+    if !replace.contains('$') {
+        return vec![Part::Text(replace)];
+    }
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut chars = replace.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' {
+            let group = match chars.peek().copied() {
+                Some('$') => {
+                    chars.next();
+                    None
+                }
+                Some('&') => Some(0),
+                Some(d @ '1'..='9') => Some(d as usize - '0' as usize).filter(|&n| n < groups),
+                _ => None,
+            };
+            if let Some(n) = group {
+                chars.next();
+                if !text.is_empty() {
+                    parts.push(Part::Text(std::mem::take(&mut text)));
+                }
+                parts.push(Part::Group(n));
+                continue;
+            }
+        }
+        text.push(c);
+    }
+    if !text.is_empty() {
+        parts.push(Part::Text(text));
+    }
+    parts
 }
 
 /// Adjacent text nodes occupy consecutive UTF-16 positions even when
@@ -841,8 +903,295 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
     })
 }
 
+/// Keep the matched text for references so replacing from the end never
+/// has to scan the growing text node to recover each group.
+struct ReplaceMatch {
+    from: usize,
+    to: usize,
+    text: String,
+    // Byte ranges within the match. A group that did not participate is empty.
+    groups: Vec<Range<usize>>,
+}
+
+impl ReplaceMatch {
+    fn new(from: usize, to: usize, captures: &Captures<'_>, references: bool) -> Self {
+        if !references {
+            return Self {
+                from,
+                to,
+                text: String::new(),
+                groups: Vec::new(),
+            };
+        }
+        let matched = captures.get(0).expect("a match has group zero");
+        let groups = captures
+            .iter()
+            .skip(1)
+            .take(9)
+            .map(|group| {
+                let Some(group) = group else { return 0..0 };
+                group.start() - matched.start()..group.end() - matched.start()
+            })
+            .collect();
+        Self {
+            from,
+            to,
+            text: matched.as_str().to_owned(),
+            groups,
+        }
+    }
+
+    /// The group's text and its UTF-16 range within the match.
+    fn group(&self, n: usize) -> (&str, Range<usize>) {
+        if n == 0 {
+            return (&self.text, 0..self.to - self.from);
+        }
+        let range = &self.groups[n - 1];
+        let group = &self.text[range.clone()];
+        // Only ASCII has as many UTF-16 units as UTF-8 bytes.
+        if self.text.len() == self.to - self.from {
+            return (group, range.clone());
+        }
+        let offset = utf16_len(&self.text[..range.start]);
+        (group, offset..offset + utf16_len(group))
+    }
+
+    /// What a reference to group `n` copies from `parent`, in which the
+    /// match starts at `offset`. Matches never leave their textblock.
+    fn copy<'a>(&'a self, n: usize, parent: &'a Fragment, offset: usize) -> GroupCopy<'a> {
+        let (group, range) = self.group(n);
+        if group.is_empty() {
+            return GroupCopy::default();
+        }
+        let from = offset + range.start;
+        let to = offset + range.end;
+        let children = parent.children();
+        let (mut first, offset) = parent.find_index(from, -1);
+        let end = offset + children[first].node_size();
+        if from == offset && to == end {
+            return GroupCopy {
+                nodes: &children[first..=first],
+                ..GroupCopy::default()
+            };
+        }
+        if to <= end {
+            return GroupCopy {
+                head: (group, children[first].marks()),
+                ..GroupCopy::default()
+            };
+        }
+        let cut = |index: usize, from, to| {
+            let text = children[index].text().unwrap_or_default();
+            (utf16_slice(text, from, to), children[index].marks())
+        };
+        let mut copy = GroupCopy::default();
+        if offset < from {
+            copy.head = cut(first, from - offset, end - offset);
+            first += 1;
+        }
+        let (last, offset) = parent.find_index(to, -1);
+        copy.nodes = &children[first..last];
+        if offset < to {
+            copy.tail = cut(last, 0, to - offset);
+        }
+        copy
+    }
+
+    fn insert(&self, tr: &mut Transaction, template: Template) -> bool {
+        let Template {
+            parts,
+            repeats,
+            tail,
+        } = template;
+        if let [Part::Text(text)] = parts {
+            tr.insert_text(text, Some(self.from), Some(self.to));
+            return true;
+        }
+        let empty = parts.iter().all(|part| match part {
+            Part::Text(literal) => literal.is_empty(),
+            Part::Group(0) => self.text.is_empty(),
+            Part::Group(n) => self.groups[n - 1].is_empty(),
+        });
+        if empty {
+            tr.insert_text("", Some(self.from), Some(self.to));
+            return true;
+        }
+        let doc = tr.doc();
+        let (Ok(start), Ok(end)) = (doc.resolve(self.from), doc.resolve(self.to)) else {
+            return false;
+        };
+        let marks = tr.replacement_marks(&start, &end);
+        let parent = start.parent().content();
+        let mut pieces = Pieces::new(tr.schema(), &marks);
+        // Allow for the matched nodes and one text per template part.
+        let copied = end.index(end.depth) - start.index(start.depth) + 1;
+        pieces
+            .nodes
+            .reserve(copied + parts.len() * repeats + tail.len());
+        // A group is looked up once, however often the replacement names it.
+        let mut copies = [None; 10];
+        for (parts, repeats) in [(parts, repeats), (tail, 1)] {
+            for part in parts {
+                match part {
+                    Part::Text(literal) => pieces.push(literal, &marks),
+                    Part::Group(n) => {
+                        let copy = copies[*n]
+                            .get_or_insert_with(|| self.copy(*n, parent, start.parent_offset));
+                        pieces.push_copy(copy);
+                    }
+                }
+            }
+            if repeats > 1 {
+                pieces.repeat(repeats);
+            }
+        }
+        tr.insert_inline(&start, &end, pieces.finish());
+        true
+    }
+}
+
+/// The content of a group: whole nodes, with the end of the node before them
+/// and the start of the one after.
+#[derive(Clone, Copy, Default)]
+struct GroupCopy<'a> {
+    head: (&'a str, &'a [Mark]),
+    nodes: &'a [Node],
+    tail: (&'a str, &'a [Mark]),
+}
+
+/// The text nodes of a replacement: one for each stretch of equal marks.
+struct Pieces<'a> {
+    schema: &'a Schema,
+    nodes: Vec<Node>,
+    // The stretch being collected: a node of the document as long as it is
+    // that node alone, else `text` with `marks`.
+    node: Option<&'a Node>,
+    text: String,
+    marks: &'a [Mark],
+    // A text was made of marks that were not sorted: `Schema::text` sorts
+    // them, so it may still join a neighbor.
+    reordered: bool,
+}
+
+impl<'a> Pieces<'a> {
+    fn new(schema: &'a Schema, marks: &'a [Mark]) -> Self {
+        Self {
+            schema,
+            nodes: Vec::new(),
+            node: None,
+            text: String::new(),
+            marks,
+            reordered: false,
+        }
+    }
+
+    fn push(&mut self, text: &str, marks: &'a [Mark]) {
+        if text.is_empty() {
+            return;
+        }
+        self.start(marks);
+        if let Some(node) = self.node.take() {
+            self.text.push_str(node.text().unwrap_or_default());
+        }
+        self.text.push_str(text);
+    }
+
+    fn push_copy(&mut self, copy: &GroupCopy<'a>) {
+        self.push(copy.head.0, copy.head.1);
+        self.push_nodes(copy.nodes);
+        self.push(copy.tail.0, copy.tail.1);
+    }
+
+    /// Adds neighbors of the document, so no two of them join.
+    fn push_nodes(&mut self, nodes: &'a [Node]) {
+        let Some((first, rest)) = nodes.split_first() else {
+            return;
+        };
+        self.start(first.marks());
+        if self.node.is_none() && self.text.is_empty() {
+            self.node = Some(first);
+        } else {
+            self.push(first.text().unwrap_or_default(), first.marks());
+        }
+        if let Some((last, between)) = rest.split_last() {
+            self.end();
+            self.nodes.extend_from_slice(between);
+            self.node = Some(last);
+            self.marks = last.marks();
+        }
+    }
+
+    /// Ends the stretch when `marks` are others.
+    fn start(&mut self, marks: &'a [Mark]) {
+        if !std::ptr::eq(self.marks, marks) {
+            if self.marks != marks {
+                self.end();
+            }
+            self.marks = marks;
+        }
+    }
+
+    fn end(&mut self) {
+        if let Some(node) = self.node.take() {
+            self.nodes.push(node.clone());
+        } else if !self.text.is_empty() {
+            let node = self.text_node(&self.text);
+            self.reordered |= !self.marks.is_sorted_by_key(|mark| mark.ty.rank());
+            self.nodes.push(node);
+            self.text.clear();
+        }
+    }
+
+    /// `text` with the marks of the stretch. A reference named again often
+    /// makes the same text again: it is shared.
+    fn text_node(&self, text: &str) -> Node {
+        let mut recent = self.nodes.iter().rev().skip(1).take(3);
+        recent
+            .find(|node| node.text() == Some(text) && node.marks() == self.marks)
+            .cloned()
+            .unwrap_or_else(|| self.schema.text(text, self.marks.to_vec()))
+    }
+
+    /// Repeats what was added so far. The last stretch stays open.
+    fn repeat(&mut self, repeats: usize) {
+        let open = self.node.and_then(Node::text).unwrap_or(&self.text);
+        let Some(first) = self.nodes.first() else {
+            self.text = open.repeat(repeats);
+            self.node = None;
+            return;
+        };
+        // Where two copies meet: one text if their marks are equal.
+        let count = self.nodes.len();
+        let joins = first.marks() == self.marks;
+        let seam = if joins {
+            self.text_node(&[open, first.text().unwrap_or_default()].concat())
+        } else if let Some(node) = self.node {
+            node.clone()
+        } else {
+            self.reordered |= !self.marks.is_sorted_by_key(|mark| mark.ty.rank());
+            self.text_node(open)
+        };
+        self.nodes.reserve((count + 1) * (repeats - 1));
+        self.nodes.push(seam);
+        self.nodes.extend_from_within(usize::from(joins)..count);
+        let next = count..self.nodes.len();
+        for _ in 2..repeats {
+            self.nodes.extend_from_within(next.clone());
+        }
+    }
+
+    fn finish(mut self) -> Fragment {
+        self.end();
+        if self.reordered {
+            Fragment::from(self.nodes)
+        } else {
+            Fragment::from_joined(self.nodes)
+        }
+    }
+}
+
 /// The match the selection is exactly on.
-fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchResult> {
+fn selected_match(state: &EditorState, search: &SearchState) -> Option<ReplaceMatch> {
     let selection = state.selection();
     if selection.empty() {
         // The plugin found the empty matches too: no search for one here.
@@ -854,7 +1203,12 @@ fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchRes
             .matches
             .get(i)
             .filter(|m| m.from == at && m.to == at)
-            .cloned();
+            .map(|m| ReplaceMatch {
+                from: at,
+                to: at,
+                text: String::new(),
+                groups: vec![0..0; (m.groups.len() - 1).min(9)],
+            });
     }
     // A selection across textblocks cannot be a single match.
     if !selection
@@ -871,7 +1225,9 @@ fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchRes
     }
     search
         .query
-        .find_next(state.doc(), selection.from(), selection.to())
+        .replacement_matches(state.doc(), selection.from(), selection.to())
+        .into_iter()
+        .next()
         .filter(|m| m.from == selection.from() && m.to == selection.to())
 }
 
@@ -890,19 +1246,21 @@ fn replace_command(wrap: bool, next: bool) -> BoxCommand {
         let Some(dispatch) = dispatch else {
             return true;
         };
-        let replacement = search.query.replacement(&found);
+        let parts = search.query.replacement_parts(found.groups.len() + 1);
         // The next match, found in the document before the replacement (as
         // `prosemirror-search`) and mapped through it.
         let after = next
             .then(|| adjacent_match(state, &search, (from, to), true, wrap))
             .flatten();
         let mut tr = state.tr();
-        tr.insert_text(&replacement, Some(found.from), Some(found.to));
-        let end = found.from + utf16_len(&replacement);
+        if !found.insert(&mut tr, Template::new(&parts)) {
+            return false;
+        }
         let (anchor, head) = match after {
             Some((start, end)) => (tr.mapping.map(start, 1), tr.mapping.map(end, -1)),
             // No next match, or `replaceCurrent`: the replacement selected.
-            None => (found.from, end),
+            // Without text the whole block may be gone, and its end with it.
+            None => (found.from, tr.mapping.map(found.to, 1).max(found.from)),
         };
         let selection = TextSelection::create(tr.doc(), anchor, Some(head));
         tr.set_selection(selection);
@@ -954,15 +1312,19 @@ pub fn replace_all() -> BoxCommand {
         let Some((search, from, to)) = active(state) else {
             return false;
         };
-        let matches = search.query.find_all(state.doc(), from, to);
-        if matches.is_empty() {
+        let matches = search.query.replacement_matches(state.doc(), from, to);
+        let Some(first) = matches.first() else {
             return false;
-        }
+        };
         if let Some(dispatch) = dispatch {
             let mut tr = state.tr();
+            let parts = search.query.replacement_parts(first.groups.len() + 1);
+            let template = Template::new(&parts);
             // From the end, so earlier positions stay valid.
             for m in matches.iter().rev() {
-                tr.insert_text(&search.query.replacement(m), Some(m.from), Some(m.to));
+                if !m.insert(&mut tr, template) {
+                    return false;
+                }
             }
             tr.scroll_into_view();
             dispatch(tr);
@@ -1163,9 +1525,350 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(query.replacement(&found[0]), "1-a [a1] $ $9");
         assert_eq!(query.replacement(&found[1]), "22-b [b22] $ $9");
+        let mut empty = found[0].clone();
+        empty.groups.clear();
+        assert_eq!(query.replacement(&empty), "$2-$1 [] $ $9");
         assert!(!SearchQuery::new("(").regexp(true).valid());
         assert!(SearchQuery::new("(").regexp(true).error().is_some());
         assert!(!SearchQuery::new("").valid());
+    }
+
+    #[test]
+    fn replacing_with_only_an_empty_or_unmatched_group_deletes_the_match() {
+        for pattern in ["a()", "a(b)?"] {
+            let mut s = state(&["cat"], SearchOptions::default());
+            set(
+                &mut s,
+                SearchQuery::new(pattern).regexp(true).replace("$1"),
+                None,
+            );
+            assert!(run(&mut s, &*find_next()));
+            assert!(run(&mut s, &*replace_current()));
+            assert_eq!((text(&s), selected(&s)), ("ct".into(), (2, 2)));
+        }
+    }
+
+    #[test]
+    fn replacing_the_whole_match_keeps_marks_and_maps_the_next_selection() {
+        let mut s = state(&["Read more now Read more"], SearchOptions::default());
+        let bold = s.schema().mark("bold", None).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(6, 10, bold.clone()).unwrap();
+        tr.add_mark(20, 24, bold).unwrap();
+        tr.set_add_to_history(false);
+        s = s.apply(tr).unwrap();
+        let original = s.doc().clone();
+        set(&mut s, SearchQuery::new("Read more").replace("[$&]"), None);
+        assert!(run(&mut s, &*find_next()));
+        for (command, selection) in [
+            (replace_current(), (1, 12)),
+            (replace_next(), (17, 26)),
+            (replace_next_no_wrap(), (17, 26)),
+        ] {
+            let mut replaced = s.clone();
+            assert!(run(&mut replaced, &*command));
+            assert_eq!(text(&replaced), "[Read more] now Read more");
+            assert_eq!(selected(&replaced), selection);
+            assert_eq!(
+                replaced.doc().slice(2, 11, false).unwrap(),
+                original.slice(1, 10, false).unwrap()
+            );
+            assert!(replaced.doc().node_at(11).unwrap().marks().is_empty());
+            assert!(run(&mut replaced, &undo));
+            assert_eq!(replaced.doc(), &original);
+        }
+    }
+
+    #[test]
+    fn replacing_within_a_single_node_respects_non_inclusive_marks() {
+        let mut s = state(&["😀a 😀a"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let attrs = [("href".into(), json!("https://example.com"))].into();
+        let link = schema.mark("link", Some(attrs)).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(1, 4, bold.clone()).unwrap();
+        tr.add_mark(5, 8, link.clone()).unwrap();
+        s = s.apply(tr).unwrap();
+        let query = SearchQuery::new("(😀)(a)").regexp(true).replace("<$2$1>");
+        set(&mut s, query, None);
+        assert!(run(&mut s, &*replace_all()));
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[
+                schema.text("<a😀>", vec![bold]),
+                schema.text(" <", vec![]),
+                schema.text("a😀", vec![link]),
+                schema.text(">", vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn replacing_all_text_of_a_block_that_needs_some_leaves_a_caret() {
+        let spec = json!({
+            "nodes": [
+                ["doc", {"content": "block+"}],
+                ["paragraph", {"content": "text*", "group": "block"}],
+                ["title", {"content": "(break | text)+", "group": "block"}],
+                ["break", {"inline": true}],
+                ["text", {}],
+            ],
+        });
+        let schema = crate::rich_editor::model::SchemaSpec::from_json(&spec).unwrap();
+        let doc = json!({"type": "doc", "content": [
+            {"type": "title", "content": [{"type": "text", "text": "abc"}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "def"}]},
+        ]});
+        let doc = schema.node_from_json(&doc).unwrap();
+        let config = EditorStateConfig::new(schema).doc(doc);
+        let mut s =
+            EditorState::create(config.plugins(vec![search(SearchOptions::default())])).unwrap();
+        set(&mut s, SearchQuery::new("abc"), None);
+        let mut tr = s.tr();
+        tr.set_selection(TextSelection::create(tr.doc(), 1, Some(4)));
+        s = s.apply(tr).unwrap();
+        assert!(run(&mut s, &*replace_current()));
+        assert_eq!(s.doc().text_content(), "def");
+        assert_eq!((s.selection().from(), s.selection().to()), (1, 1));
+    }
+
+    #[test]
+    fn stored_marks_in_any_order_join_the_text_a_reference_copies() {
+        let mut s = state(&["foo"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let italic = schema.mark("italic", None).unwrap();
+        set(
+            &mut s,
+            SearchQuery::new("foo").regexp(true).replace("$&-"),
+            None,
+        );
+        let mut tr = s.tr();
+        tr.add_mark(1, 4, bold.clone()).unwrap();
+        tr.add_mark(1, 4, italic.clone()).unwrap();
+        s = s.apply(tr).unwrap();
+        let node = s.doc().child(0).child(0).clone();
+        let marks: Vec<Mark> = node.marks().iter().rev().cloned().collect();
+        let mut tr = s.tr();
+        tr.set_stored_marks(Some(marks));
+        s = s.apply(tr).unwrap();
+        assert!(run(&mut s, &*replace_all()));
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[node.with_text("foo-")]
+        );
+    }
+
+    #[test]
+    fn typed_text_with_marks_in_any_order_joins_the_literal_text() {
+        let mut s = state(&[""], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let italic = schema.mark("italic", None).unwrap();
+        select(&mut s, 1);
+        let mut tr = s.tr();
+        tr.set_stored_marks(Some(vec![italic.clone(), bold.clone()]));
+        tr.insert_text("foo", None, None);
+        s = s.apply(tr).unwrap();
+        set(
+            &mut s,
+            SearchQuery::new("(f)oo").regexp(true).replace("$1-"),
+            None,
+        );
+        assert!(run(&mut s, &*replace_all()));
+        let joined = schema.text("f-", vec![bold, italic]);
+        assert_eq!(s.doc().child(0).content().children(), &[joined]);
+    }
+
+    #[test]
+    fn a_reference_over_several_marks_cuts_its_ends_and_joins_equal_ones() {
+        let mut s = state(&["abcdef"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let italic = schema.mark("italic", None).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(1, 3, bold.clone()).unwrap();
+        tr.add_mark(4, 7, italic.clone()).unwrap();
+        s = s.apply(tr).unwrap();
+        // "bcde" starts in the bold "ab" and ends in the italic "def".
+        set(
+            &mut s,
+            SearchQuery::new("b(c)de").regexp(true).replace("$&$1$1-"),
+            None,
+        );
+        assert!(run(&mut s, &*replace_all()));
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[
+                schema.text("ab", vec![bold.clone()]),
+                schema.text("c", vec![]),
+                schema.text("de", vec![italic.clone()]),
+                schema.text("cc", vec![]),
+                schema.text("-", vec![bold]),
+                schema.text("f", vec![italic]),
+            ]
+        );
+    }
+
+    #[test]
+    fn groups_that_took_no_part_delete_the_match() {
+        let mut s = state(&["foo bar"], SearchOptions::default());
+        let bold = s.schema().mark("bold", None).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(2, 5, bold).unwrap();
+        s = s.apply(tr).unwrap();
+        set(
+            &mut s,
+            SearchQuery::new("(x)?foo ").regexp(true).replace("$1$1"),
+            None,
+        );
+        assert!(run(&mut s, &*replace_all()));
+        assert_eq!(s.doc().text_content(), "bar");
+        assert!(run(&mut s, &undo));
+        assert_eq!(s.doc().text_content(), "foo bar");
+    }
+
+    #[test]
+    fn repeated_copies_share_nodes_within_each_match_and_keep_its_link() {
+        let mut s = state(&["yz", "yz"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let mut tr = s.tr();
+        let links = ["one", "two"].map(|href| {
+            let attrs = [("href".into(), json!(href))].into();
+            schema.mark("link", Some(attrs)).unwrap()
+        });
+        tr.add_mark(2, 3, links[0].clone()).unwrap();
+        tr.add_mark(6, 7, links[1].clone()).unwrap();
+        tr.set_add_to_history(false);
+        s = s.apply(tr).unwrap();
+        let original = s.doc().clone();
+        set(
+            &mut s,
+            SearchQuery::new("yz").replace("-$&".repeat(16)),
+            None,
+        );
+        assert!(run(&mut s, &*replace_all()));
+        for (i, link) in links.into_iter().enumerate() {
+            let nodes = s.doc().child(i).content().children();
+            assert_eq!(nodes.len(), 32);
+            assert_eq!(nodes[0], schema.text("-y", vec![]));
+            assert_eq!(nodes[1], schema.text("z", vec![link]));
+            for pair in nodes.as_chunks::<2>().0 {
+                assert!(pair[0].ptr_eq(&nodes[0]));
+                assert!(pair[1].ptr_eq(&nodes[1]));
+            }
+        }
+        assert!(run(&mut s, &undo));
+        assert_eq!(s.doc(), &original);
+    }
+
+    #[test]
+    fn repeating_a_reference_joins_matching_marks_at_each_seam() {
+        let mut s = state(&["a😀b"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(2, 4, bold.clone()).unwrap();
+        tr.set_add_to_history(false);
+        s = s.apply(tr).unwrap();
+        let query = SearchQuery::new("a(😀)b").regexp(true);
+        set(&mut s, query.clone().replace("$1$1$1"), None);
+        assert!(run(&mut s, &*find_next()));
+        assert!(run(&mut s, &*replace_current()));
+        assert_eq!(selected(&s), (1, 7));
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[schema.text("😀😀😀", vec![bold.clone()])]
+        );
+        assert!(run(&mut s, &undo));
+        set(&mut s, query.replace("-$&-$&"), None);
+        assert!(run(&mut s, &*replace_all()));
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[
+                schema.text("-a", vec![]),
+                schema.text("😀", vec![bold.clone()]),
+                schema.text("b-a", vec![]),
+                schema.text("😀", vec![bold]),
+                schema.text("b", vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_template_that_repeats_gives_what_its_parts_give_one_by_one() {
+        let mut s = state(&["ayzb"], SearchOptions::default());
+        let bold = s.schema().mark("bold", None).unwrap();
+        let italic = s.schema().mark("italic", None).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(2, 3, bold).unwrap();
+        tr.add_mark(3, 4, italic).unwrap();
+        s = s.apply(tr).unwrap();
+        for copy in ["$&", "-$&", "$&-", "$1", "$&$1", "$2$1", "$&$&$1", "-$1-$&"] {
+            for tail in ["", "$&", "-", "-$1", "$&$1", "$1"] {
+                for repeats in 1..5 {
+                    let replace = copy.repeat(repeats) + tail;
+                    let query = SearchQuery::new("(y)(z)").regexp(true).replace(&replace);
+                    let parts = query.replacement_parts(3);
+                    let m = &query.replacement_matches(s.doc(), 0, 6)[0];
+                    let result = |template| {
+                        let mut tr = s.tr();
+                        assert!(m.insert(&mut tr, template));
+                        tr.doc().clone()
+                    };
+                    let one_by_one = Template {
+                        parts: &parts,
+                        repeats: 1,
+                        tail: &[],
+                    };
+                    let doc = result(Template::new(&parts));
+                    assert_eq!(doc, result(one_by_one), "{replace}");
+                    doc.check().unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replace_all_reorders_and_repeats_equal_groups_with_their_own_marks() {
+        let mut s = state(&["x😀😀 x😀😀"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let attrs = [("href".into(), json!("https://example.com"))].into();
+        let link = schema.mark("link", Some(attrs)).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(2, 4, bold.clone()).unwrap();
+        tr.add_mark(4, 6, link.clone()).unwrap();
+        tr.add_mark(10, 12, bold.clone()).unwrap();
+        tr.set_add_to_history(false);
+        s = s.apply(tr).unwrap();
+        let original = s.doc().clone();
+        let query = SearchQuery::new("x(😀)(😀)(!)?")
+            .regexp(true)
+            .replace("$2$$$1$3/$2");
+        let first = query.find_next(&original, 0, 12).unwrap();
+        assert_eq!(query.replacement(&first), "😀$😀/😀");
+        set(&mut s, query, None);
+        assert!(run(&mut s, &*replace_all()));
+        let bold = schema.text("😀", vec![bold]);
+        let linked = schema.text("😀", vec![link]);
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[
+                linked.clone(),
+                schema.text("$", vec![]),
+                bold.clone(),
+                schema.text("/", vec![]),
+                linked,
+                schema.text(" ", vec![]),
+                bold.clone(),
+                schema.text("$😀/", vec![]),
+                bold,
+            ]
+        );
+        assert!(run(&mut s, &undo));
+        assert_eq!(s.doc(), &original);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 // activates its pan (`activated`).
 import { clearJsResponder, deliversFiles, setDispatcher, setJsResponder, uncaught } from "native:nsh";
 import { batch, caughtFor, guarded, untracked } from "nsh-reactive";
-import { ViewNode, blobOf, handlerOf, inEventOf, isAncestor, nodeOf, rootNode, typed } from "nsh:dom";
+import { ViewNode, blobOf, enterEventOf, handlerOf, inEventOf, isAncestor, nodeOf, rootNode, typed } from "nsh:dom";
 import type { CoalescedSample, GestureResponderEvent, Modifiers, PointerType, ResponderGestureState, TouchPoint } from "nsh:types";
 
 const TOUCH_HANDLERS: Set<string> = new Set<string>([
@@ -299,11 +299,15 @@ function touchHandler(id: number, name: string): any {
 function runTouch(id: number, name: string, e: ResponderEvent): any {
   const h: any = touchHandler(id, name);
   if (typeof h !== "function") return undefined;
+  // As the view's event: it reads its window's color scheme.
+  const before = enterEventOf(id);
   try {
     return h(e);
   } catch (error) {
     touchThrew(id, error);
     return undefined;
+  } finally {
+    enterEventOf(before);
   }
 }
 
@@ -368,11 +372,14 @@ function negotiate(kind: string, path: number[], e: ResponderEvent, ours: Ours):
     const h: any = touchHandler(id, name);
     if (typeof h !== "function") return false;
     if (gs === null) gs = gesture.state();
+    const before = enterEventOf(id);
     try {
       return h(e, gs) === true;
     } catch (error) {
       touchThrew(id, error);
       return false;
+    } finally {
+      enterEventOf(before);
     }
   };
   let wanting = -1;
