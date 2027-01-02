@@ -1,7 +1,8 @@
 import { mount, signal, Text, View } from "nsh";
 
 /** A view that takes taps and long presses, with a view and a text at its
- * top that take only long presses: what was heard, in order. */
+ * top that take only long presses, and a card with a shadow that clips such a
+ * view: what was heard, in order. */
 function App() {
   const heard = signal("");
   const hear = (what: string) => heard.update((before) => `${before} ${what}`);
@@ -22,6 +23,23 @@ function App() {
         <Text testID="text" onLongPress={() => hear("text")}>
           Hold this text
         </Text>
+      </View>
+      <View
+        onPress={() => hear("tap")}
+        style={{
+          width: 240,
+          marginTop: 24,
+          overflow: "hidden",
+          borderRadius: 12,
+          boxShadow: "0 4px 12px #00000055",
+          backgroundColor: "#dddddd",
+        }}
+      >
+        <View
+          testID="clipped"
+          onLongPress={() => hear("clipped")}
+          style={{ width: 120, height: 80, backgroundColor: "#93c5fd" }}
+        />
       </View>
     </View>
   );
