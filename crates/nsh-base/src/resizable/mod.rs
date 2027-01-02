@@ -109,20 +109,20 @@
 //! handles keep their one-Cell steps.
 
 mod panel;
-mod resize_handle;
+pub(crate) mod resize_handle;
 mod state;
 
 use std::ops::Range;
 
 use nsh_core::geometry::{Axis, Points};
-/// Whether a group places handles: off for a dock area's splits that the
-/// user does not resize (`SplitView`'s columns).
-pub(crate) use panel::ShowHandles;
 pub use panel::{
     ResizablePanel, ResizablePanelElement, ResizablePanelEvent, ResizablePanelGroup,
     ResizablePanelGroupElement, ResizablePanelGroupEvent, ResizablePanelGroupProps,
     ResizablePanelProps, resizable_panel, resizable_panel_group,
 };
+/// Whether a group places handles: off for a dock area's splits that the
+/// user does not resize (`SplitView`'s columns).
+pub(crate) use panel::{ShowHandles, divider_keys, has_divider_keys, screen_reader_steps};
 /// The line a handle's band is centered on, 1 point: the indicator's
 /// default thickness, for the dock's edge handles too.
 pub(crate) use resize_handle::{HANDLE_SIZE, PointerOnly};
