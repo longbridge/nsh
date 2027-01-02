@@ -1,5 +1,7 @@
 use std::{
     any::Any,
+    cmp::Reverse,
+    collections::BinaryHeap,
     fmt,
     hash::{Hash, Hasher},
     ops::Range,
@@ -1124,32 +1126,30 @@ impl AttributedText {
         // `range.start - 1`.
         let min_at = range.start.saturating_sub(1);
 
-        // Pre-index link hrefs once (keeping the first entry per link to match
-        // `link_href`) and collect overlapping links sorted by `(start, index)`.
-        let mut range_links: Vec<(u32, u32, usize, &str)> = Vec::new();
-        if !self.links.is_empty() && !self.link_hrefs.is_empty() {
-            let mut hrefs: Vec<Option<&str>> = vec![None; self.links.len()];
+        // Keep the first href for each link, as `link_href` does. Only
+        // links intersecting the selection need a place in the sweep.
+        let mut hrefs = Vec::new();
+        let mut range_links = Vec::new();
+        if !self.link_hrefs.is_empty() {
+            hrefs.resize(self.links.len(), None);
             for entry in &self.link_hrefs {
-                if let Some(slot) = hrefs.get_mut(entry.link as usize)
-                    && slot.is_none()
+                let idx = entry.link as usize;
+                if let Some(link) = self.links.get(idx)
+                    && hrefs[idx].is_none()
+                    && link.start < link.end
+                    && link.end > min_at
+                    && link.start < range.end
                 {
-                    *slot = Some(&*entry.href);
+                    hrefs[idx] = Some(&*entry.href);
+                    range_links.push((link.start, idx));
                 }
             }
-            for (idx, l) in self.links.iter().enumerate() {
-                if l.start < l.end
-                    && l.end > min_at
-                    && l.start < range.end
-                    && let Some(href) = hrefs[idx]
-                {
-                    range_links.push((l.start, l.end, idx, href));
-                }
-            }
-            range_links.sort_unstable_by_key(|&(start, _, idx, _)| (start, idx));
+            range_links.sort_unstable();
         }
-        let mut link_cursor = 0usize;
-        // Active links: `(end, len, orig_idx, href)`.
-        let mut active: Vec<(u32, u32, usize, &str)> = Vec::new();
+        let mut upcoming = range_links.into_iter().peekable();
+        // The shortest link wins, with ties in source order. An expired
+        // link only needs removing when it reaches the top of the heap.
+        let mut active = BinaryHeap::<Reverse<(u32, usize)>>::new();
         let span_limit = self.spans.len().saturating_sub(1);
         let mut span_idx = self
             .spans
@@ -1174,23 +1174,22 @@ impl AttributedText {
                 while span_idx < span_limit && self.spans[span_idx].end <= at {
                     span_idx += 1;
                 }
-                while link_cursor < range_links.len() && range_links[link_cursor].0 <= at {
-                    let (start, end, idx, href) = range_links[link_cursor];
-                    link_cursor += 1;
+                while let Some(&Reverse((_, idx))) = active.peek()
+                    && self.links[idx].end <= at
+                {
+                    active.pop();
+                }
+                while let Some((start, idx)) = upcoming.next_if(|&(start, _)| start <= at) {
+                    let end = self.links[idx].end;
                     if end > at {
-                        active.push((end, end - start, idx, href));
+                        active.push(Reverse((end - start, idx)));
                     }
                 }
-                if !active.is_empty() {
-                    active.retain(|l| l.0 > at);
-                }
+                let winner = active.peek().map(|&Reverse((_, idx))| idx);
                 let span = self.spans.get(span_idx);
                 let format = match span {
                     Some(span) => Format {
-                        href: active
-                            .iter()
-                            .min_by_key(|&&(_, len, idx, _)| (len, idx))
-                            .map(|&(_, _, _, href)| href),
+                        href: winner.and_then(|idx| hrefs[idx]),
                         bold: span.style.font_weight >= 600,
                         italic: span.style.italic,
                     },
@@ -1203,46 +1202,35 @@ impl AttributedText {
                 {
                     next_change = next_change.min(span.end);
                 }
-                if let Some(&(start, ..)) = range_links.get(link_cursor) {
+                if let Some(&(start, _)) = upcoming.peek() {
                     next_change = next_change.min(start);
                 }
-                for &(end, ..) in &active {
-                    next_change = next_change.min(end);
+                if let Some(idx) = winner {
+                    next_change = next_change.min(self.links[idx].end);
                 }
                 let first = rest.chars().next().expect("non-empty");
-                if first == ATTACHMENT_CHAR {
+                let chunk = if first == ATTACHMENT_CHAR {
                     while copies.next_if(|t| t.index < at).is_some() {}
                     let copy = copies.next_if(|t| t.index == at);
                     rest = &rest[first.len_utf8()..];
                     at += first.len_utf16() as u32;
-                    let Some(copy) = copy else {
+                    let Some(copy) = copy.filter(|t| !t.text.is_empty()) else {
                         continue;
                     };
-                    if copy.text.is_empty() {
-                        continue;
+                    &*copy.text
+                } else {
+                    let mut byte_end = 0;
+                    for c in rest.chars() {
+                        if c == ATTACHMENT_CHAR || at >= next_change {
+                            break;
+                        }
+                        byte_end += c.len_utf8();
+                        at += c.len_utf16() as u32;
                     }
-                    if format != current {
-                        close(&mut out, current);
-                        open(&mut out, format);
-                        current = format;
-                        formatted |= format != plain;
-                    }
-                    write_lines(&mut out, &copy.text);
-                    continue;
-                }
-                // Consume a contiguous non-attachment run up to `next_change`.
-                let mut byte_end = 0usize;
-                let mut utf16 = 0u32;
-                for c in rest.chars() {
-                    if c == ATTACHMENT_CHAR || (byte_end > 0 && at + utf16 >= next_change) {
-                        break;
-                    }
-                    byte_end += c.len_utf8();
-                    utf16 += c.len_utf16() as u32;
-                }
-                let chunk = &rest[..byte_end];
-                rest = &rest[byte_end..];
-                at += utf16;
+                    let (chunk, tail) = rest.split_at(byte_end);
+                    rest = tail;
+                    chunk
+                };
                 if format != current {
                     close(&mut out, current);
                     open(&mut out, format);
@@ -5254,6 +5242,27 @@ mod geometry_tests {
         assert_eq!(
             engine.hit_test(&layout, point(px(118.0), px(5.0))).offset,
             5
+        );
+    }
+
+    #[test]
+    fn copied_html_skips_expired_links_when_the_shortest_link_ends() {
+        let mut t = AttributedText::default();
+        t.push("abcdefgh", ResolvedTextStyle::default());
+        // The middle link expires while the shorter one still wins.
+        for (start, end, href) in [(0, 8, "outer"), (0, 5, "middle"), (3, 6, "short")] {
+            t.link_hrefs.push(LinkHref::new(t.links.len() as u32, href));
+            t.links.push(TextLink {
+                start,
+                end,
+                node: 0,
+                events: EventMask::default(),
+                focus_stop: false,
+            });
+        }
+        assert_eq!(
+            t.copied_html(0..8).0,
+            r#"<a href="middle">abc</a><a href="short">def</a><a href="outer">gh</a>"#
         );
     }
 

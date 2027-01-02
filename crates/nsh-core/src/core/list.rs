@@ -3506,7 +3506,8 @@ impl ListState {
 
     /// Position in [`Self::sticky`] of the currently pinned sticky item.
     /// Searches exponentially from the start (1, 2, 4, ...) so scrolling near
-    /// the top stops after one or two checks while deep offsets stay O(log k).
+    /// the top stops after one or two checks. With nonnegative gaps, deep
+    /// offsets take O(log k) probes.
     fn active_sticky_index(&self) -> Option<usize> {
         if !self.sticky_enabled() {
             return None;
@@ -3519,6 +3520,16 @@ impl ListState {
                 && (body + self.row_prefix(s) as f32).partial_cmp(&at)
                     != Some(std::cmp::Ordering::Greater)
         };
+        // A negative gap can put the next header before a short row.
+        // Preserve the first unreached header as the cutoff even then.
+        if self.main_gap() < 0.0 {
+            return self
+                .sticky
+                .iter()
+                .take_while(|&&s| reached(s))
+                .count()
+                .checked_sub(1);
+        }
         if !reached(self.sticky[0]) {
             return None;
         }
@@ -5615,6 +5626,31 @@ mod tests {
         s.anchor_end(0.0);
         assert_eq!(s.offset, 0.0);
         assert_eq!(s.to_content(s.item_at(0), 50.0), 350.0);
+    }
+
+    #[test]
+    fn sticky_search_stops_at_the_first_unreached_header_with_negative_gaps() {
+        for horizontal in [false, true] {
+            let mut l = list(100, 50.0, 100.0);
+            l.set_horizontal(horizontal);
+            l.set_content(ListContentStyle {
+                row_gap: px(if horizontal { 0.0 } else { -10.0 }),
+                column_gap: px(if horizontal { -10.0 } else { 0.0 }),
+                ..Default::default()
+            });
+            l.set_sticky(vec![0, 1, 2, 30, 31]);
+            l.measured(30, 5.0);
+            assert_eq!((l.item_at(30), l.item_at(31)), (1200.0, 1195.0));
+            l.offset = 1196.0;
+            assert_eq!(l.active_sticky(), Some(2));
+            let mut binds = Vec::new();
+            l.update_window(&mut binds);
+            for header in [1, 2] {
+                assert!(binds.iter().any(|&(_, i)| i == header), "{binds:?}");
+            }
+            l.offset = 1200.0;
+            assert_eq!(l.active_sticky(), Some(31));
+        }
     }
 
     #[test]

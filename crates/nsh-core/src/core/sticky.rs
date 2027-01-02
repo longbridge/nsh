@@ -69,36 +69,28 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         ranges.sort_by_key(|&(view, ref r)| (view, r.cell));
-        let mut views: Vec<Key> = Vec::with_capacity(self.sticky_scrollers.len());
+        // Visit the union in key order so a view losing its last sticky
+        // child still gets a clear. Reuse the previous scroller buffer.
+        let views = &mut self.sticky_scrollers;
         for &(view, _) in &ranges {
             if views.last() != Some(&view) {
                 views.push(view);
             }
         }
-        views.extend_from_slice(&self.sticky_scrollers);
         views.sort_unstable();
         views.dedup();
-        let mut scrollers = Vec::new();
-        let mut cursor = 0usize;
-        for view in views {
-            while cursor < ranges.len() && ranges[cursor].0 < view {
-                cursor += 1;
-            }
-            let start = cursor;
-            while cursor < ranges.len() && ranges[cursor].0 == view {
-                cursor += 1;
-            }
-            let group = &ranges[start..cursor];
+        let mut groups = ranges.chunk_by(|a, b| a.0 == b.0).peekable();
+        views.retain(|&view| {
+            let group = groups
+                .next_if(|group| group[0].0 == view)
+                .unwrap_or_default();
             let Some(scroll) = self
                 .nodes
                 .get_mut(view as usize)
                 .and_then(|n| n.scroll.as_mut())
             else {
-                continue;
+                return false;
             };
-            if !group.is_empty() {
-                scrollers.push(view);
-            }
             let unchanged = scroll.view_sticky.len() == group.len()
                 && scroll
                     .view_sticky
@@ -110,8 +102,8 @@ impl<M: TextEngine> Core<M> {
                 scroll.view_sticky.extend(group.iter().map(|r| r.1));
                 self.sticky_views.push(view);
             }
-        }
-        self.sticky_scrollers = scrollers;
+            !group.is_empty()
+        });
     }
 
     /// Where sticky view `key` travels: the scroll view around it and its

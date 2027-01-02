@@ -7789,7 +7789,7 @@ fn standalone_commit_does_not_rearm_sight_until_on_idle_binds() {
 }
 
 #[test]
-fn active_sticky_exponential_search_and_sticky_views_grouping_match_reference() {
+fn active_sticky_matches_the_linear_search() {
     let ref_active = |l: &ListState, sticky_offset: f32| -> Option<u32> {
         if !l.sticky_enabled() {
             return None;
@@ -7865,38 +7865,32 @@ fn active_sticky_exponential_search_and_sticky_views_grouping_match_reference() 
     l.sticky.clear();
     assert_eq!(l.active_sticky(), None);
 
-    // `update_window` keeps both the active sticky item and the one before it.
-    let mut wl = ListState::new();
-    wl.set_estimated(50.0);
-    wl.viewport = 200.0;
-    wl.set_count(100);
-    wl.set_sticky(vec![0, 10, 20, 50]);
-    wl.offset = 2500.0; // active = 50, before = 20
-    let mut binds = Vec::new();
-    wl.update_window(&mut binds);
-    let bound: Vec<u32> = binds.iter().map(|&(_, idx)| idx).collect();
-    assert!(bound.contains(&50), "active sticky row should be bound");
-    // Scroll back slightly past row 50 after row 20 was previously bound: both
-    // active (50) and previous sticky (20) are kept when already slotted.
-    wl.offset = 1000.0;
-    binds.clear();
-    wl.update_window(&mut binds);
-    assert_eq!(wl.active_sticky(), Some(20));
-    wl.offset = 2500.0;
-    binds.clear();
-    wl.update_window(&mut binds);
-    assert!(wl.slots.iter().any(|s| s.index == Some(20)));
-    assert!(wl.slots.iter().any(|s| s.index == Some(50)));
+    // Measured heights span multiple blocks of the sparse row index.
+    // Adjacent zero-height rows can share the same start.
+    l.set_count(256);
+    l.set_sticky((0..256).collect());
+    for i in 0..256 {
+        l.measured(i, [0.0, 0.0, 21.5, 79.0][i as usize % 4]);
+    }
+    for i in 0..256 {
+        let start = l.item_at(i);
+        for off in [start - 0.25, start, start + 0.25] {
+            l.offset = off;
+            assert_eq!(l.active_sticky(), ref_active(&l, 0.0), "row={i} off={off}");
+        }
+    }
+}
 
+type StickyGroup = (NodeId, Vec<NodeId>);
+
+fn sticky_scrollers(count: usize, per_view: usize) -> (Core<FakeEngine>, Vec<StickyGroup>) {
     let mut c = core();
     let mut ops = Vec::new();
     let mut id = 2u32;
     let mut scrollers = Vec::new();
-    let mut stickies = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..count {
         let s = id;
         id += 1;
-        scrollers.push(s);
         ops.push(Op::Create {
             id: s,
             tag: Tag::Scroll,
@@ -7914,7 +7908,7 @@ fn active_sticky_exponential_search_and_sticky_views_grouping_match_reference() 
             before: None,
         });
         let mut children = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..per_view {
             let h = id;
             id += 1;
             children.push(h);
@@ -7936,47 +7930,65 @@ fn active_sticky_exponential_search_and_sticky_views_grouping_match_reference() 
                 before: None,
             });
         }
-        stickies.push(children);
+        scrollers.push((s, children));
     }
     apply(&mut c, ops);
     c.commit().unwrap();
-    for (s, children) in scrollers.iter().zip(&stickies) {
-        let k = c.key(*s).unwrap();
-        let vs = &c.nodes[k as usize].scroll.as_ref().unwrap().view_sticky;
-        assert_eq!(vs.len(), children.len());
-        let cells: Vec<u32> = vs.iter().map(|r| r.cell).collect();
-        let mut sorted = cells.clone();
-        sorted.sort_unstable();
-        assert_eq!(cells, sorted);
-    }
+    (c, scrollers)
+}
+
+#[test]
+fn sticky_views_follow_their_scroller_when_moved_or_removed() {
+    let (mut c, mut groups) = sticky_scrollers(4, 3);
+    let check = |c: &Core<FakeEngine>, groups: &[StickyGroup]| {
+        for (view, children) in groups {
+            let key = c.key(*view).unwrap();
+            let scroll = c.nodes[key as usize].scroll.as_ref().unwrap();
+            let cells: Vec<_> = scroll.view_sticky.iter().map(|r| r.cell).collect();
+            assert_eq!(&cells, children, "scroller {view}");
+            assert_eq!(c.sticky_scrollers.contains(&key), !children.is_empty());
+        }
+    };
+    check(&c, &groups);
 
     // Re-running with unchanged layout keeps `sticky_views` empty.
     c.sticky_views.clear();
     c.update_sticky_views(true);
     assert!(c.sticky_views.is_empty());
 
-    // Removing all sticky children from one scroller drops it from sticky_scrollers.
+    // Append a lower id to a later scroller. Its ranges stay in cell order.
+    let child = groups[0].1.pop().unwrap();
+    groups[2].1.insert(0, child);
     apply(
         &mut c,
-        stickies[1]
-            .iter()
-            .map(|&h| Op::Remove {
-                parent: scrollers[1],
-                child: h,
+        vec![Op::Insert {
+            parent: groups[2].0,
+            child,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    check(&c, &groups);
+    for (view, children) in [&groups[0], &groups[2]] {
+        let sent = sticky_of(&batch, *view).unwrap();
+        assert!(sent.iter().map(|r| r.0).eq(children.iter().copied()));
+    }
+
+    // The emptied scroller must receive a clear without disturbing its neighbors.
+    let (parent, children) = &mut groups[1];
+    apply(
+        &mut c,
+        children
+            .drain(..)
+            .map(|child| Op::Remove {
+                parent: *parent,
+                child,
             })
             .collect(),
     );
-    c.commit().unwrap();
-    let dropped_key = c.key(scrollers[1]).unwrap();
-    assert!(
-        c.nodes[dropped_key as usize]
-            .scroll
-            .as_ref()
-            .unwrap()
-            .view_sticky
-            .is_empty()
-    );
-    assert!(!c.sticky_scrollers.contains(&dropped_key));
+    let batch = c.commit().unwrap();
+    assert_eq!(sticky_of(&batch, *parent), Some(Vec::new()));
+    check(&c, &groups);
 }
 
 #[test]
@@ -8042,61 +8054,33 @@ fn bench_sticky_active_and_views() {
     }
     let end1_us = t_end1.elapsed().as_secs_f64() * 1e6;
 
-    let mut c = core();
-    let mut ops = Vec::new();
-    let mut id = 2u32;
-    for _ in 0..300 {
-        let s = id;
-        id += 1;
-        ops.push(Op::Create {
-            id: s,
-            tag: Tag::Scroll,
-        });
-        ops.push(style_op(
-            s,
-            &[
-                ("width", StyleValue::Number(200.0)),
-                ("height", StyleValue::Number(120.0)),
-            ],
-        ));
-        ops.push(Op::Insert {
-            parent: ROOT_ID,
-            child: s,
-            before: None,
-        });
-        for _ in 0..4 {
-            let h = id;
-            id += 1;
-            ops.push(Op::Create {
-                id: h,
-                tag: Tag::View,
-            });
-            ops.push(style_op(
-                h,
-                &[
-                    ("position", StyleValue::Str("sticky")),
-                    ("top", StyleValue::Number(0.0)),
-                    ("height", StyleValue::Number(20.0)),
-                ],
-            ));
-            ops.push(Op::Insert {
-                parent: s,
-                child: h,
-                before: None,
-            });
+    for i in 0..2_000 {
+        l_every1.measured(i, if i % 2 == 0 { 12.0 } else { 28.0 });
+    }
+    let t_mixed = Instant::now();
+    for i in 0..20_000u32 {
+        l_every1.offset = 39_000.0 + (i % 2) as f32;
+        binds.clear();
+        black_box(l_every1.update_window(&mut binds));
+    }
+    let mixed_us = t_mixed.elapsed().as_secs_f64() * 1e6;
+
+    let measure_views = |count, iterations| {
+        let (mut c, _) = sticky_scrollers(count, 4);
+        assert_eq!(c.sticky_scrollers.len(), count);
+        let start = Instant::now();
+        for _ in 0..iterations {
+            c.update_sticky_views(true);
         }
-    }
-    apply(&mut c, ops);
-    c.commit().unwrap();
-    let t1 = Instant::now();
-    for _ in 0..20 {
-        c.update_sticky_views(true);
-    }
-    let views_us = t1.elapsed().as_secs_f64() * 1e6;
-    black_box(c.sticky_scrollers.len());
+        let us = start.elapsed().as_secs_f64() * 1e6;
+        black_box(c.sticky_scrollers.len());
+        us
+    };
+    let single_us = measure_views(1, 20_000);
+    let views_us = measure_views(300, 20);
 
     eprintln!(
-        "bench_sticky_active_and_views: active_sticky_20k={active_us:.1}us top_every20_x20k={top20_us:.1}us top_every1_x20k={top1_us:.1}us end_every1_x20k={end1_us:.1}us update_sticky_views_300x4_x20={views_us:.1}us"
+        "bench_sticky_active_and_views: active_sticky_20k={active_us:.1}us top_every20_x20k={top20_us:.1}us top_every1_x20k={top1_us:.1}us end_every1_x20k={end1_us:.1}us mixed_end_x20k={mixed_us:.1}us update_sticky_views_1x4_x20k={single_us:.1}us update_sticky_views_300x4_x20={views_us:.1}us"
     );
 }
 
