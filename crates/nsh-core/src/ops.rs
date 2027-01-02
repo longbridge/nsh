@@ -4456,7 +4456,8 @@ pub enum Prop {
     SheetScrollHandoff(bool),
     /// Internal (components): the view is `nsh-base`'s `ContextMenu`
     /// trigger. The web gives it the context menu of a link inside it,
-    /// which a plain view's `onContextMenu` leaves to the browser.
+    /// which a plain view's `onContextMenu` leaves to the browser. iOS opens
+    /// no menu of the link around it, a linked image of `TextView`.
     #[doc(hidden)]
     ContextMenuTrigger(bool),
     /// Internal (components): scales a fitted canvas's natural size by

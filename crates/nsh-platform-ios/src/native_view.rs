@@ -1659,6 +1659,12 @@ impl NshView {
         menu.then(|| ivars.props.borrow().href.clone())?
     }
 
+    /// The view is a `ContextMenu`'s trigger in a linked image
+    /// (`ViewProps::context_menu_trigger`).
+    pub(crate) fn is_menu_trigger(&self) -> bool {
+        self.ivars().props.borrow().context_menu_trigger
+    }
+
     /// The view is a text that continues the one before it
     /// (`ViewProps::continues_text`: a wrapped line's later part).
     pub(crate) fn continues_text(&self) -> bool {

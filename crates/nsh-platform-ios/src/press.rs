@@ -135,11 +135,7 @@ define_class!(
             // ready the generators before the release.
             ivars.target.haptics().prepare();
             let deeper_long = self.long_deeper(&touch, &view);
-            let long_press = deeper_long.is_none()
-                && match link {
-                    Some(l) => l.events.contains(EventKind::LongPress),
-                    None => ivars.long_press.get(),
-                };
+            let long_press = deeper_long.is_none() && self.takes_long_press(link);
             ivars.deeper_long.replace(deeper_long);
             ivars.start.set(touch.locationInView(Some(&view)));
             ivars.start_in_window.set(crate::touch::in_window(&touch));
@@ -328,6 +324,15 @@ impl PressRecognizer {
     pub(crate) fn handles_tap(&self) -> bool {
         let ivars = self.ivars();
         self.isEnabled() && ivars.own.get() && ivars.handles_press.get() && ivars.taps.get()
+    }
+
+    /// Whether a hold on the pressable text span `link`, or beside one, is
+    /// a long press of its own.
+    fn takes_long_press(&self, link: Option<TextLink>) -> bool {
+        match link {
+            Some(l) => l.events.contains(EventKind::LongPress),
+            None => self.ivars().own.get() && self.ivars().long_press.get(),
+        }
     }
 
     /// Whether long presses are reported.
@@ -531,6 +536,20 @@ pub(crate) fn takes_tap(view: &UIView, point: CGPoint) -> bool {
                     .is_some_and(PressRecognizer::handles_tap)
             })
         })
+}
+
+/// Whether a finger held at `point` (in `view`'s coordinates) is a long
+/// press of `view` itself, or of the pressable text span there.
+pub(crate) fn takes_long_press(view: &UIView, point: CGPoint) -> bool {
+    let link = view
+        .downcast_ref::<TextView>()
+        .and_then(|t| t.link_at(point));
+    view.gestureRecognizers().is_some_and(|recognizers| {
+        recognizers.iter().any(|r| {
+            r.downcast_ref::<PressRecognizer>()
+                .is_some_and(|r| r.isEnabled() && r.takes_long_press(link))
+        })
+    })
 }
 
 /// A tap recognizer UIKit attaches to a window or a navigation bar (the

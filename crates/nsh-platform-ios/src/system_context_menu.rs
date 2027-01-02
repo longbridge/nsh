@@ -1416,8 +1416,9 @@ fn origin(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| format!("{scheme}//{host}"))
 }
 
-/// The link with a menu at `at` (in `scope`'s coordinates): none where a
-/// `ContextMenu` closer to the finger has items.
+/// The link with a menu at `at` (in `scope`'s coordinates): none where the
+/// hold is for something closer to the finger, a `ContextMenu` or what
+/// listens to long presses.
 fn link_at(scope: &UIView, at: CGPoint) -> Option<Link> {
     let mut next = scope.hitTest_withEvent(at, None);
     while let Some(view) = next {
@@ -1444,7 +1445,11 @@ fn link_at(scope: &UIView, at: CGPoint) -> Option<Link> {
         if link.is_some() {
             return link;
         }
-        if opens_a_menu(&view) {
+        let drawn_menu = view
+            .downcast_ref::<NshView>()
+            .is_some_and(NshView::is_menu_trigger);
+        let local = scope.convertPoint_toView(at, Some(&view));
+        if drawn_menu || opens_a_menu(&view) || crate::press::takes_long_press(&view, local) {
             return None;
         }
         next = view.superview();

@@ -720,6 +720,10 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             .unwrap_or_default()
     });
     let os = os();
+    if os == Os::Ios {
+        // Here, as what JS renders reads the component's own context.
+        provide_context(crate::menu::InTextView);
+    }
     let blocks: Rows = Rc::new(RowsShown {
         props,
         document,

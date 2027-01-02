@@ -348,7 +348,9 @@
   link a hyperlink take it: the web draws the link's characters as an `a` (`docs/dev/web.md` "Links of text").
   iOS finds the link a finger holds by it, for the menu of a `TextView`'s links (`linkMenus`): one interaction on the
   root view opens the menu of a link that listens to `EventKind::Menu`, and `ContextMenu`'s native component, made while
-  the link is held, has the items.
+  the link is held, has the items. Something in the link, closer to the finger, can have the hold instead (an app's
+  view of `renderImage`): a view that listens to long presses, or a `ContextMenu`. UIKit asks at once, so a menu the
+  app draws marks its trigger there (`ViewProps::context_menu_trigger`).
 - **Span backgrounds**: `backgroundColor` / `borderRadius` on a nested `<Text>` (its view style, which spans otherwise
   ignore) become `ResolvedTextStyle::background` (`TextBackground`: color, radius and the span's node, so neighboring
   spans that look the same stay apart), inherited by the spans inside it; the block's own background stays its view's.
