@@ -341,7 +341,7 @@ const HELPERS: &str = r#"(failed, activated, restored, disposeFailed, dispatchIn
     }
   };
   const disposeRecord = async (id, record) => {
-    if (!record || typeof record.dispose !== "function") return;
+    if (!record || typeof record.dispose !== "function") return false;
     const dispose = record.dispose;
     record.dispose = null;
     try {
@@ -349,6 +349,7 @@ const HELPERS: &str = r#"(failed, activated, restored, disposeFailed, dispatchIn
     } catch (error) {
       disposeFailed(id, formatError(error));
     }
+    return true;
   };
   const activateList = (api, ids) => enqueue(async () => {
     const results = [];
@@ -422,11 +423,28 @@ const HELPERS: &str = r#"(failed, activated, restored, disposeFailed, dispatchIn
   });
   const uninstall = (id) => enqueue(async () => {
     const prev = active.get(id);
-    if (prev) {
-      await disposeRecord(id, prev);
+    const disposed = prev ? await disposeRecord(id, prev) : false;
+    try {
+      await dispatchUninstall(id);
+    } catch (error) {
+      if (disposed && active.get(id) === prev) {
+        try {
+          const restoredCleanup = await withCallback(() => prev.module.default(prev.api));
+          if (active.get(id) === prev) {
+            active.set(id, {
+              module: prev.module,
+              api: prev.api,
+              dispose: typeof restoredCleanup === "function" ? restoredCleanup : null,
+            });
+          }
+        } catch (restoreError) {
+          if (active.get(id) === prev) active.delete(id);
+          failed(id, formatError(restoreError), false);
+        }
+      }
+      throw error;
     }
-    await dispatchUninstall(id);
-    active.delete(id);
+    if (prev && active.get(id) === prev) active.delete(id);
   });
   return { activateList, install, uninstall };
 }"#;
@@ -1552,5 +1570,109 @@ mod tests {
         // Dropping host while deferred install/uninstall promises are still in
         // flight must release every QuickJS JSValue without asserting on leak.
         drop(host);
+    }
+
+    fn capture_uninstalls(host: &Host) -> Rc<RefCell<Vec<(u64, String)>>> {
+        let q = Rc::new(RefCell::new(Vec::new()));
+        let u = q.clone();
+        host.set_extension_runtime_handler(Rc::new(move |ev| {
+            if let Event::Uninstall { request_id, id } = ev {
+                u.borrow_mut().push((request_id, id));
+            }
+        }));
+        q
+    }
+
+    #[test]
+    fn failed_uninstall_restores_active_extension_and_fresh_disposer() {
+        let keep = r#"import { Extensions } from "nsh/extensions"; let gen = 0;
+            export default (api) => { const n = ++gen; api.push(`up:${n}`);
+              if (n === 2) Extensions.uninstall("com.example.keep").catch((e) => api.push(`reenter:${e.message}`));
+              return () => api.push(`down:${n}`); };"#;
+        let nodispose = "export default (api) => { api.push('nodispose:up'); };";
+        let (host, failures) = host(
+            &[
+                ("com.example.keep", keep),
+                ("com.example.nodispose", nodispose),
+            ],
+            vec![
+                info("com.example.keep", ExtensionState::Running),
+                info("com.example.nodispose", ExtensionState::Running),
+            ],
+        );
+        let uninstalls = capture_uninstalls(&host);
+        host.eval_source(
+            r#"import { Extensions } from "nsh/extensions";
+            globalThis.events = []; Extensions.activate({ push: (s) => events.push(s) });
+            Extensions.uninstall("com.example.keep").catch((e) => {
+              globalThis.err1 = e;
+              globalThis.state1 = Extensions.list().find((x) => x.id === "com.example.keep")?.state;
+            });"#,
+        )
+        .unwrap();
+        let (req1, id1) = uninstalls.borrow_mut().pop().expect("uninstall 1");
+        assert_eq!(id1, "com.example.keep");
+        assert!(check(
+            &host,
+            "events.join(',') === 'up:1,nodispose:up,down:1'"
+        ));
+        host.complete_extension_uninstall(req1, &id1, Err(("denied".into(), Some("ERR_FS"))));
+        assert!(check(
+            &host,
+            "err1.message === 'denied' && err1.code === 'ERR_FS' && state1 === 'running' && \
+             events.slice(0, 4).join(',') === 'up:1,nodispose:up,down:1,up:2' && \
+             events[4]?.includes('re-entrantly')"
+        ));
+        assert!(failures.borrow().is_empty());
+
+        host.eval_source(r#"import { Extensions } from "nsh/extensions";
+            Extensions.uninstall("com.example.keep").then(() => { globalThis.ids2 = Extensions.list().map((x) => x.id).join(","); });
+            Extensions.uninstall("com.example.nodispose").catch((e) => { globalThis.err3 = e.message; });"#).unwrap();
+        let (req2, id2) = uninstalls.borrow_mut().pop().expect("uninstall 2");
+        host.complete_extension_uninstall(req2, &id2, Ok(()));
+        let (req3, id3) = uninstalls.borrow_mut().pop().expect("uninstall 3");
+        host.complete_extension_uninstall(req3, &id3, Err(("locked".into(), None)));
+        assert!(check(
+            &host,
+            "ids2 === 'com.example.nodispose' && events[5] === 'down:2' && \
+             err3 === 'locked' && events.filter((e) => e === 'nodispose:up').length === 1"
+        ));
+    }
+
+    #[test]
+    fn failed_uninstall_marks_extension_failed_when_restore_throws() {
+        let flaky = "let n = 0; export default (api) => { if (++n > 1) throw new Error('restore-boom'); api.push('up'); return () => api.push('down'); };";
+        let (host, failures) = host(
+            &[("com.example.flaky", flaky)],
+            vec![info("com.example.flaky", ExtensionState::Running)],
+        );
+        let uninstalls = capture_uninstalls(&host);
+        host.eval_source(r#"import { Extensions } from "nsh/extensions";
+            globalThis.events = []; Extensions.activate({ push: (s) => events.push(s) });
+            Extensions.uninstall("com.example.flaky").catch((e) => {
+              globalThis.hostErr = e.message; globalThis.stateAfterFail = Extensions.list()[0]?.state;
+            });
+            Extensions.uninstall("com.example.other").then(() => { globalThis.otherDone = true; });"#).unwrap();
+        assert_eq!(uninstalls.borrow().len(), 1);
+        let (req1, id1) = uninstalls.borrow_mut().pop().expect("flaky uninstall");
+        host.complete_extension_uninstall(req1, &id1, Err(("disk busy".into(), None)));
+        assert!(check(
+            &host,
+            "hostErr === 'disk busy' && stateAfterFail === 'failed' && events.join(',') === 'up,down'"
+        ));
+        assert_eq!(failures.borrow().len(), 1);
+        assert!(failures.borrow()[0].contains("restore-boom"));
+
+        let (req2, id2) = uninstalls.borrow_mut().pop().expect("other uninstall");
+        assert_eq!(id2, "com.example.other");
+        host.complete_extension_uninstall(req2, &id2, Ok(()));
+        host.eval_source(r#"import { Extensions } from "nsh/extensions";
+            Extensions.uninstall("com.example.flaky").then(() => { globalThis.left = Extensions.list().length; });"#).unwrap();
+        let (req3, id3) = uninstalls.borrow_mut().pop().expect("retry uninstall");
+        host.complete_extension_uninstall(req3, &id3, Ok(()));
+        assert!(check(
+            &host,
+            "otherDone && left === 0 && events.join(',') === 'up,down'"
+        ));
     }
 }
