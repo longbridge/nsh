@@ -165,10 +165,6 @@ json_type!(
     RectJson => "{ x: number; y: number; width: number; height: number }"
 );
 json_type!(
-    /// A range of the document.
-    RangeJson => "{ from: number; to: number }"
-);
-json_type!(
     /// A node around a position.
     ParentNodeJson => "{ pos: number; start: number; depth: number; node: RichNodeJSON }"
 );

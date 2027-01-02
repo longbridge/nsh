@@ -38,8 +38,8 @@ pub(crate) use self::{
 use self::{
     commands::{doc_of, fragment_of, resolve_with},
     json::{
-        AttrsJson, Content, FoundAttrsJson, NodeJson, ParentNodeJson, RangeJson, RectJson,
-        ResolvedPosJson, SchemaSpecJson, SelectionJson, StateJson, TransactionJson,
+        AttrsJson, Content, FoundAttrsJson, NodeJson, ParentNodeJson, RectJson, ResolvedPosJson,
+        SchemaSpecJson, SelectionJson, StateJson, TransactionJson,
     },
     plugins::{
         CallGuard, HookRef, KeyBindings, PluginEntry, RichDecoration, RichInputRule,
@@ -611,7 +611,7 @@ impl RichEditorSession {
         pos: usize,
         name: String,
         attrs: Option<AttrsJson>,
-    ) -> Result<Option<RangeJson>, JsError> {
+    ) -> Result<Option<extensions::RichRange>, JsError> {
         self.check_pos("getMarkRange", pos)?;
         let state = self.session.state();
         let ty = state
@@ -625,7 +625,7 @@ impl RichEditorSession {
         let attrs = commands::attrs_of(&attrs).map_err(JsError::Type)?;
         Ok(
             crate::rich_editor::commands::get_mark_range(&at, &ty, attrs.as_ref())
-                .map(|(from, to)| RangeJson(serde_json::json!({ "from": from, "to": to }))),
+                .map(|(from, to)| extensions::RichRange { from, to }),
         )
     }
 
