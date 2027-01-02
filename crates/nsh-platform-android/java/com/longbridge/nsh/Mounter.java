@@ -2,6 +2,7 @@ package com.longbridge.nsh;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.animation.PropertyValuesHolder;
 import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.content.Context;
@@ -2052,6 +2053,12 @@ final class Mounter {
         replaced.clear();
     }
 
+    /**
+     * From 0 to 1, for every animation of a frame: each reads its place from its {@link AnimatorTween} and never the
+     * animated value, which this holder keeps, so they can share one.
+     */
+    private static final PropertyValuesHolder PROGRESS = PropertyValuesHolder.ofFloat("", 0, 1);
+
     private void frame(int id, float x, float y, float w, float h) {
         // What `FrameContent` said holds for this frame alone.
         boolean follows = frameContentId == id;
@@ -2114,7 +2121,8 @@ final class Mounter {
         }
         if (running != null && !moves) running.cancel();
         if (moves) {
-            ValueAnimator a = ValueAnimator.ofFloat(0, 1);
+            ValueAnimator a = new ValueAnimator();
+            a.setValues(PROGRESS);
             a.setDuration(t.duration);
             a.setStartDelay(t.delay);
             AnimatorTween tween = tween(t, new float[] {f.left, f.top, f.right, f.bottom}, new float[] {to[0], to[1], to[2], to[3]});
