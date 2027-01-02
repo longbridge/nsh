@@ -61,7 +61,11 @@ use std::cell::Cell;
 use rustc_hash::FxHashMap;
 use taffy::NodeId as LayoutId;
 
-use super::{Core, Key, Kind, NO_KEY, definite, measure::Pin, text_measure::rounded_size};
+use super::{
+    Core, Key, Kind, NO_KEY, definite,
+    measure::Pin,
+    text_measure::{rounded_size, whole_pixels},
+};
 use crate::{
     ContextMenuEvent, EventKind, EventPayload, MouseEvent, NodeId, PayloadValue, PointerType, Prop,
     ROOT_ID, TabAfter, Tag, TextEngine, TouchEvent, TouchPhase,
@@ -3817,7 +3821,32 @@ impl<M: TextEngine> Core<M> {
             .extent_capped(layout, !horizontal, room.0, measure)?;
         // Rounded as its frame is: with room for it that frame is its size, and a
         // side it fits by one of them and not by the other it would leave and come
-        // back to for ever.
+        // back to for ever. One of whole pixels needs no place for that.
+        let ratio = self.frame_ratio();
+        let along = if horizontal {
+            ratio.width
+        } else {
+            ratio.height
+        };
+        let natural = match whole_pixels(measured, along) {
+            Some(natural) => natural,
+            None => self.rounded_extent(layout, horizontal, measured, ratio),
+        };
+        let natural = Points(natural).max(extent);
+        self.overlay_mut(key)?.natural = Some(natural);
+        Some(natural)
+    }
+
+    /// `extent`, the length of `layout` along one axis (`horizontal`: its
+    /// width), rounded as its frame is: to device pixels, from where it is laid
+    /// out.
+    fn rounded_extent(
+        &self,
+        layout: LayoutId,
+        horizontal: bool,
+        extent: f32,
+        ratio: taffy::Size<f32>,
+    ) -> f32 {
         let origin = self.layout_origin(layout);
         let laid = self.layout.unrounded_layout(layout);
         let at = taffy::Point {
@@ -3829,12 +3858,9 @@ impl<M: TextEngine> Core<M> {
             &mut size.width
         } else {
             &mut size.height
-        }) = measured;
-        let size = rounded_size(at, size, self.frame_ratio());
-        let natural = if horizontal { size.width } else { size.height };
-        let natural = Points(natural).max(extent);
-        self.overlay_mut(key)?.natural = Some(natural);
-        Some(natural)
+        }) = extent;
+        let size = rounded_size(at, size, ratio);
+        if horizontal { size.width } else { size.height }
     }
 
     /// Where unanchored overlay `key`, laid out at `frame` in host

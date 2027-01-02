@@ -984,11 +984,12 @@ fn overlays_held_to_the_room_they_were_told_flip_at_their_natural_size() {
 
 /// The sides an overlay goes on, one for each time it is told of its place, as
 /// its app keeps it to the room it was told last. It is `extent` long along
-/// its side by nature, with 126 points beside its anchor on the side asked for
-/// (`placement`) and 150 on the other.
+/// its side by nature, with `room` points beside its anchor on the side asked
+/// for (`placement`) and 24 more on the other.
 fn sides_held_to_the_room(
     placement: crate::overlay::Placement,
     extent: f32,
+    room: f32,
     ratio: f32,
 ) -> Vec<String> {
     use StyleValue::{Number, Str};
@@ -1006,13 +1007,14 @@ fn sides_held_to_the_room(
     };
     // The anchor is 40 points long, and the overlay 4 points from it.
     let before = match placement {
-        Placement::Bottom | Placement::Right => 150.0,
-        Placement::Top | Placement::Left => 126.0,
+        Placement::Bottom | Placement::Right => room + 24.0,
+        Placement::Top | Placement::Left => room,
     };
+    let window = room + 24.0 + 40.0 + 8.0 + room;
     let window = if across {
-        size_pt(324.0, 480.0)
+        size_pt(window, 480.0)
     } else {
-        size_pt(320.0, 324.0)
+        size_pt(320.0, window)
     };
     let mut c = Core::new(FakeEngine::default(), window);
     at_ratio(&mut c, ratio);
@@ -1086,11 +1088,42 @@ fn an_overlay_as_long_as_its_room_stays_on_the_side_it_opens_on() {
         for ratio in [1.0, 1.5, 2.0, 2.625, 3.0] {
             for tenths in 1252..=1276 {
                 let extent = tenths as f32 / 10.0;
-                let sides = sides_held_to_the_room(placement, extent, ratio);
+                let sides = sides_held_to_the_room(placement, extent, 126.0, ratio);
                 assert!(
                     sides.len() < 3 && sides.iter().all(|side| *side == sides[0]),
                     "{placement:?}, {extent} long in 126 points, {ratio} pixels each: {sides:?}"
                 );
+            }
+        }
+    }
+}
+
+/// So does one of as many whole pixels as its room, or a few more or fewer, with
+/// the last bit of its length in points either way: 106.66667 and 106.666664
+/// are both 160 pixels at 1.5 a point.
+#[test]
+fn an_overlay_of_whole_pixels_stays_on_the_side_it_opens_on() {
+    use crate::overlay::Placement;
+
+    for placement in [
+        Placement::Bottom,
+        Placement::Top,
+        Placement::Right,
+        Placement::Left,
+    ] {
+        for ratio in [0.75, 1.0, 1.5, 2.625, 3.0] {
+            for pixels in 150..=170 {
+                let points = |pixels: i32| (f64::from(pixels) / f64::from(ratio)) as f32;
+                let room = points(pixels);
+                for length in [points(pixels - 2), room, points(pixels + 2)] {
+                    for extent in [length.next_down(), length, length.next_up()] {
+                        let sides = sides_held_to_the_room(placement, extent, room, ratio);
+                        assert!(
+                            sides.len() < 3 && sides.iter().all(|side| *side == sides[0]),
+                            "{placement:?}, {extent} long in {room} points, {ratio} pixels each: {sides:?}"
+                        );
+                    }
+                }
             }
         }
     }
