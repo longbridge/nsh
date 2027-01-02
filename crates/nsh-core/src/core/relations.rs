@@ -230,7 +230,10 @@ impl<M: TextEngine> Core<M> {
             Some(_) if self.has_accessible_control(key) => {
                 (AccessibilityRole::None, None, Some(false))
             }
-            Some(alt) => (AccessibilityRole::ImageButton, Some(alt), None),
+            Some(alt) if self.nodes[key as usize].events.contains(EventKind::Press) => {
+                (AccessibilityRole::ImageButton, Some(alt), None)
+            }
+            Some(alt) => (AccessibilityRole::Image, Some(alt), None),
             None => (AccessibilityRole::None, None, None),
         };
         let props = self.nodes[key as usize].props.get_or_insert_default();

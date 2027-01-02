@@ -3210,9 +3210,10 @@ impl Interactive for View {}
 impl ParentElement for View {}
 
 impl View {
-    /// A pressable wrapper for a rendered image. The core gives it the
-    /// image button's role, label and focus stop only while its content
-    /// has no controls of its own. Internal to TextView.
+    /// A wrapper for a rendered image. The core gives it the label and the
+    /// role of an image, or of an image button and its focus stop where it
+    /// takes presses, only while its content has no controls of its own.
+    /// Internal to TextView.
     #[doc(hidden)]
     pub fn __fallback_image_button(mut self, alt: &str) -> Self {
         self.0.attrs.rare_mut().fallback_image_button = Some(Arc::from(alt));

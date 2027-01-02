@@ -123,10 +123,12 @@ colored with the theme's tokens; the app restyles each part over it.
   text (`[https://a.dev](https://b.dev)`) stays text of the outer link. An image in a link carries the same hint (the link's
   URL and title, `Cx::link`) as its tooltip, anchored to the image that takes the link's press (below it), or to the
   view around an app's `renderImage` element.
-- **Custom images** outside links keep their alt text and `ImagePress` action as an image button unless the
-  renderer supplies controls. The core checks the rendered subtree in `core/relations.rs` before sending view
-  props, including when JS fills the renderer later. While controls are present the wrapper still handles pointer
-  presses but has no role, label or focus stop of its own.
+- **Images** outside links take presses only where the app hears `ImagePress` (`RowsShown::hears_images`), and are
+  image buttons there; elsewhere they are images, and a press goes to what the view is in.
+- **Custom images** outside links keep the image's alt text and that role unless the renderer supplies controls. The
+  core checks the rendered subtree in `core/relations.rs` before sending view props, including when JS fills the
+  renderer later. While controls are present the wrapper still handles pointer presses but has no role, label or
+  focus stop of its own.
 
 ## Parts and their default styles
 
@@ -441,7 +443,8 @@ borrowing its column widths through `Memo::with`), their cells wrapping with the
 
 Headings have role `header` and their level, links (and footnote references) role `link` with their title as the hint, task markers
 role `checkbox` with their checked state, a disclosure's summary role `button` with its `expanded` state, images role
-`image` with their alt text as the label. The texts are real texts, so screen readers read the document in order.
+`image` (`imagebutton` where the app hears their press) with their alt text as the label. The texts are real texts, so
+screen readers read the document in order.
 
 ## Formulas on the web
 
