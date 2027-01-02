@@ -314,22 +314,12 @@ struct State<K, V> {
     entries: HashMap<K, Entry<V>>,
     /// The entries not in use, by when they were last used.
     unused: BTreeMap<u64, K>,
-    next_generation: u64,
-}
-
-impl<K, V> State<K, V> {
-    fn next_generation(&mut self) -> u64 {
-        self.next_generation = self.next_generation.wrapping_add(1);
-        self.next_generation
-    }
 }
 
 struct Entry<V> {
     value: V,
     cost: usize,
     leases: u32,
-    /// Identifies this entry instance so stale leases from removed entries are no-ops.
-    generation: u64,
     /// Drop immediately when its last lease ends rather than retaining in the LRU.
     transient: bool,
     /// When it was last used (its place in `unused` while not in use).
@@ -366,7 +356,6 @@ where
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 unused: BTreeMap::new(),
-                next_generation: 0,
             }),
             on_evict,
             rest: OnceLock::new(),
@@ -401,12 +390,11 @@ where
         let unused = entry.leases == 0;
         entry.leases += 1;
         let stamp = entry.stamp;
-        let generation = entry.generation;
         if unused {
             state.unused.remove(&stamp);
         }
         drop(state);
-        Some((value, self.lease(key.clone(), generation)))
+        Some((value, self.lease(key.clone(), stamp)))
     }
 
     /// Whether `key` has an entry (not counted as a use).
@@ -431,17 +419,16 @@ where
 
     fn insert_with(&self, key: K, value: V, cost: usize, transient: bool) -> Lease {
         let budget = &self.inner.budget;
-        let stamp = budget.tick();
-        let (old, generation) = {
+        let (old, stamp) = {
             let mut state = self.inner.state();
             let mut old = state.entries.remove(&key);
-            let (leases, generation) = match &old {
+            let (leases, stamp) = match &old {
                 Some(old) if old.leases == 0 => {
                     state.unused.remove(&old.stamp);
-                    (0, state.next_generation())
+                    (0, budget.tick())
                 }
-                Some(old) => (old.leases, old.generation),
-                None => (0, state.next_generation()),
+                Some(old) => (old.leases, old.stamp),
+                None => (0, budget.tick()),
             };
             let shown = old.as_mut().map(|old| std::mem::take(&mut old.shown));
             state.entries.insert(
@@ -450,14 +437,13 @@ where
                     value,
                     cost,
                     leases: leases + 1,
-                    generation,
                     transient,
                     stamp,
                     contents: Contents::Kept,
                     shown: shown.unwrap_or_default(),
                 },
             );
-            (old, generation)
+            (old, stamp)
         };
         budget.used.fetch_add(cost, Ordering::Relaxed);
         if let Some(old) = old {
@@ -465,7 +451,7 @@ where
             self.inner.evicted(&key, &old.value);
         }
         budget.enforce();
-        self.lease(key, generation)
+        self.lease(key, stamp)
     }
 
     /// Adds `delta` bytes to what `key`'s entry costs (a GPU copy made, or
@@ -512,9 +498,7 @@ where
         let mut dropped = Vec::new();
         {
             let mut state = self.inner.state();
-            let State {
-                entries, unused, ..
-            } = &mut *state;
+            let State { entries, unused } = &mut *state;
             let stale: Vec<K> = entries
                 .iter_mut()
                 .filter_map(|(k, entry)| {
@@ -568,11 +552,11 @@ where
         self.inner.state().entries.values().map(|e| e.cost).sum()
     }
 
-    fn lease(&self, key: K, generation: u64) -> Lease {
+    fn lease(&self, key: K, stamp: u64) -> Lease {
         Lease(Some(Box::new(Held {
             inner: self.inner.clone(),
             key,
-            generation,
+            stamp,
         })))
     }
 }
@@ -603,13 +587,13 @@ impl<K, V> Inner<K, V> {
 
 impl<K: Hash + Eq + Clone + Send, V: Send> Inner<K, V> {
     /// A lease of `key`'s entry ended.
-    fn release(&self, key: &K, generation: u64) {
+    fn release(&self, key: &K, stamp: u64) {
         let dropped = {
             let mut state = self.state();
             let Some(entry) = state.entries.get_mut(key) else {
                 return;
             };
-            if entry.generation != generation {
+            if entry.stamp != stamp {
                 return;
             }
             entry.leases -= 1;
@@ -665,9 +649,7 @@ impl<K: Hash + Eq + Clone + Send, V: Send> Evict for Inner<K, V> {
         let mut last = 0;
         loop {
             let mut state = self.state();
-            let State {
-                entries, unused, ..
-            } = &mut *state;
+            let State { entries, unused } = &mut *state;
             let Some((stamp, key)) = unused.range(last + 1..).next() else {
                 return;
             };
@@ -755,7 +737,7 @@ trait Release: Send + Sync {
 struct Held<K, V> {
     inner: Arc<Inner<K, V>>,
     key: K,
-    generation: u64,
+    stamp: u64,
 }
 
 impl<K, V> Release for Held<K, V>
@@ -764,7 +746,7 @@ where
     V: Send + 'static,
 {
     fn release(self: Box<Self>) {
-        self.inner.release(&self.key, self.generation);
+        self.inner.release(&self.key, self.stamp);
     }
 
     fn shown_in(&self, window: isize) {
@@ -772,7 +754,7 @@ where
         let Some(entry) = state.entries.get_mut(&self.key) else {
             return;
         };
-        if entry.generation != self.generation {
+        if entry.stamp != self.stamp {
             return;
         }
         if entry.shown.contains(&window) {
@@ -788,7 +770,7 @@ where
     fn again(&self) -> Box<dyn Release> {
         let mut state = self.inner.state();
         if let Some(entry) = state.entries.get_mut(&self.key)
-            && entry.generation == self.generation
+            && entry.stamp == self.stamp
         {
             entry.leases += 1;
         }
@@ -796,7 +778,7 @@ where
         Box::new(Held {
             inner: self.inner.clone(),
             key: self.key.clone(),
-            generation: self.generation,
+            stamp: self.stamp,
         })
     }
 }
@@ -1270,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn replacing_a_leased_entry_inherits_generation_for_existing_leases() {
+    fn replacing_a_leased_entry_keeps_its_stamp_for_existing_leases() {
         let budget = Budget::new(2 * MB);
         let cache = MemoryCache::new(&budget);
 
