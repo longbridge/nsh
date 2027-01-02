@@ -338,6 +338,45 @@ fn a_seeded_lock_cargo_cannot_resolve_is_not_used() {
 }
 
 #[test]
+fn a_lock_stays_where_only_its_crates_cannot_be_fetched() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("nsh-unfetched-lock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    // A registry that has lost its crates: the index is enough to resolve.
+    let checksum = "0".repeat(64);
+    let index = ["1.5.1", "1.5.2"].map(|version| {
+        format!(
+            "{{\"name\":\"dep\",\"vers\":\"{version}\",\"deps\":[],\"cksum\":\"{checksum}\",\
+             \"features\":{{}},\"yanked\":false}}\n"
+        )
+    });
+    fs::create_dir_all(dir.join("registry/index/3/d")).unwrap();
+    fs::write(dir.join("registry/index/3/d/dep"), index.concat()).unwrap();
+    fs::create_dir_all(dir.join("app/.cargo")).unwrap();
+    fs::write(
+        dir.join("app/.cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"local\"\n\n\
+         [source.local]\nlocal-registry = \"../registry\"\n",
+    )
+    .unwrap();
+    let workspace = dir.join("app/workspace");
+    write_crate(&workspace, "host", "", "dep = \"1.5\"\n\n[workspace]\n");
+    let locked = format!(
+        "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"1.5.1\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"{checksum}\"\n\n\
+         [[package]]\nname = \"host\"\nversion = \"0.1.0\"\ndependencies = [\n \"dep\",\n]\n"
+    );
+    let lock = workspace.join("Cargo.lock");
+    fs::write(&lock, &locked).unwrap();
+    assert_eq!(super::lock_conflict(&workspace).unwrap(), None);
+    let locked = fs::read_to_string(&lock).unwrap();
+    assert_eq!(locked_version(&locked, "dep"), "1.5.1", "{locked}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn the_lock_of_a_release_stays_with_a_nightly() {
     use std::fs;
 

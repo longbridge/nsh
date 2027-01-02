@@ -2670,7 +2670,8 @@ pub(super) fn seed_lock(workspace: &Path, root: &Path) -> std::io::Result<()> {
 /// what they need, and nothing else in it moves; any other stays as it is.
 ///
 /// `None` too when Cargo cannot resolve the workspace without the lock either
-/// (no network, a wrong manifest): the build reports the reason.
+/// (no network, a wrong manifest), or only cannot fetch a crate: the build
+/// reports the reason.
 pub(super) fn lock_conflict(workspace: &Path) -> anyhow::Result<Option<String>> {
     lock_conflict_with(workspace, cargo_command)
 }
@@ -2680,16 +2681,18 @@ pub(super) fn lock_conflict_with(
     workspace: &Path,
     cargo: impl Fn() -> Command,
 ) -> anyhow::Result<Option<String>> {
+    let run = |args: &[&str]| cargo_output(cargo(), workspace, args);
     // Resolves as the build does, which then need not. `cargo update` would
     // ask the index for every locked crate, to tell which are not the latest.
-    let resolve = || cargo_output(cargo(), workspace, &["tree", "--depth", "0"]);
-    let resolves_anew =
-        || cargo_output(cargo(), workspace, &["update", "--dry-run"]).map(|o| o.status.success());
-    if resolve()?.status.success() || !resolves_anew()? {
+    if run(&["tree", "--depth", "0"])?.status.success() {
         return Ok(None);
     }
-    // Once more: what failed first may have been the network.
-    let output = resolve()?;
+    // That fetches the crates as well, so the network may have failed it. These
+    // two only resolve: without the lock, then with it.
+    if !run(&["update", "--dry-run"])?.status.success() {
+        return Ok(None);
+    }
+    let output = run(&["update", "--workspace", "--dry-run"])?;
     if output.status.success() {
         return Ok(None);
     }
