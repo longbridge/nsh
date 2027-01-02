@@ -512,11 +512,13 @@ cell. Up and Down on a cell's first or last visual line go to the cell above or 
 cell, the keymaps' `arrow` leaves the table); Tab and Shift-Tab are the `table` extension's keys. Over the content,
 `controls` draws the tables' handles while the document can be edited: on desktops a 6-point band on each column's
 right border and each row's bottom border (`resizable`; the last column's when `lastColumnResizable`; a press anywhere
-on a band resizes, including the half of the last column's or row's band past the table's edge), the column- or
+on a band resizes, including the half of the last column's or row's band past the table's edge, and leaves the focus
+and the selection where they are), the column- or
 row-resize cursor, its line (`tableResizeHandle`, the theme's `primary`) on hover and while dragged; a drag previews
 the new size in the grid's tracks and commits `setColumnWidth` / `setRowHeight` once on release (at least
 `cellMinWidth`, rows 16 points). The current cell gets a column grip on the table's top border and a row grip
-on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`). The hovered cell takes precedence
+on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`; the 24 × 12 point grip around a bar
+takes the pointer and is its group, so `group-hover:` styles the bar). The hovered cell takes precedence
 over the selection. In a scrolling table the viewport clips the column grip and its left edge anchors the row grip. A press selects the column or row (a cell selection). A drag on desktops shows the drop line
 (`tableDropIndicator`, `primary`) and moves the column or row with `moveTableColumn` / `moveTableRow` on release.
 A grip let go before the pointer moved `DRAG_SLOP` (4 points, in any direction) is a press, reported after its
@@ -770,9 +772,12 @@ not.
   the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
   the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing
   "3 of 12" counts `get_match_highlights`.
-- Commands: `findNext` searches from the selection's end to the range's end, then (wrapping) from the range's start
-  to the selection's start; `findPrev` the other way. A scan starts at its start, so an earlier match does not hide
-  one overlapping it. `replaceNext` replaces the match the selection is exactly on
+- When the selection covers a match in the plugin's list, `findNext` and `findPrev` step through that list,
+  wrapping at its ends unless asked to stop. Otherwise they scan from the selection so they can find a match
+  that overlaps an earlier one. In either case the empty remainder of a match (such as `x*` after matching
+  `xx`) is never a separate result. For `xx|$` in `xxx`, the list used by `replaceAll` contains `[1, 3]` and
+  `[4, 4]`. A scan from position 2 finds `[2, 4]` instead, so `findNextNoWrap` skips `[4, 4]` as its empty
+  remainder. `replaceNext` replaces the match the selection is exactly on
   and selects the next one, found before the replacement and mapped through it (with none, the replacement stays
   selected; with no match selected it selects the next, as `findNext`); `replaceCurrent` replaces it and
   keeps the replacement selected; `replaceAll` replaces every match from the last to the first in **one**
