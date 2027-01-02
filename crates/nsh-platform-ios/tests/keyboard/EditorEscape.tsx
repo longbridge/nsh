@@ -2,7 +2,8 @@ import { keymap, mount, signal, Text, View } from "nsh";
 import { createNavStack, createRichEditor, Dialog, NavPage, NavStack, RichEditor, StarterKit } from "nsh/base";
 
 /** A rich editor in a dialog (Command+K keeps it open), in a dialog over
- * another, and on the top page of a stack in a dialog. Command+E focuses
+ * another, on the top page of a stack in a dialog, and in a sheet that
+ * leaves what is behind it usable at its medium detent. Command+E focuses
  * the editor in front. Shows what the dialogs heard and what has the focus. */
 function App() {
   const log = signal("");
@@ -12,11 +13,13 @@ function App() {
   const outer = signal(false);
   const inner = signal(false);
   const stacked = signal(false);
+  const sheet = signal(false);
   const nav = createNavStack<number>([1]);
   const editors = {
     single: createRichEditor({ extensions: [StarterKit] }),
     inner: createRichEditor({ extensions: [StarterKit] }),
     page: createRichEditor({ extensions: [StarterKit] }),
+    sheet: createRichEditor({ extensions: [StarterKit] }),
   };
   type Name = keyof typeof editors;
   const front = signal<Name>("single");
@@ -31,6 +34,7 @@ function App() {
   keymap.bind("mod+2", () => outer.set(true));
   keymap.bind("mod+3", () => show("inner", (o) => inner.set(o)));
   keymap.bind("mod+4", () => show("page", (o) => stacked.set(o)));
+  keymap.bind("mod+5", () => show("sheet", (o) => sheet.set(o)));
   keymap.bind("mod+k", () => kept.set(true));
   keymap.bind("mod+e", () => editors[front()].focus());
   const box = { padding: 24, backgroundColor: "#f4f5f7" };
@@ -77,6 +81,19 @@ function App() {
               </NavPage>
             )}
           </NavStack>
+        </View>
+      </Dialog>
+      <Dialog
+        open={sheet()}
+        presentation="pageSheet"
+        detents={["medium", "large"]}
+        largestUndimmedDetent="medium"
+        onCancel={() => note("sheet-cancel")}
+        onOpenChange={({ open }) => sheet.set(open)}
+      >
+        <View style={box}>
+          <Text>sheet</Text>
+          <RichEditor testID="sheet-editor" editor={editors.sheet} style={field} />
         </View>
       </Dialog>
     </View>

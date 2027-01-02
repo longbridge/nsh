@@ -66,3 +66,15 @@ test("Escape in a rich editor on a page of a stack in a dialog pops that page al
   expect(app.shows("text:depth:2")).toBe(true);
   expect(app.shows("text:log: page-focus")).toBe(true);
 });
+
+test("Escape in a rich editor closes a sheet that leaves what is behind it usable", async () => {
+  const app = await open("./EditorEscape.tsx");
+  await app.keyboard.press("mod+5");
+  await app.waitFor("sheet");
+  await app.wait(800);
+  // The sheet takes going back while the focus is in it.
+  await focus(app, "sheet");
+  await app.keyboard.press("escape");
+  await app.waitFor("text:log: sheet-focus sheet-cancel");
+  await app.waitFor("sheet", { state: "gone" });
+});

@@ -3698,13 +3698,17 @@ impl Mounter {
     /// The view of the topmost modal presented over `scope` (the surface
     /// root or a modal's view), in its window; `None` when none is.
     fn modal_over(&self, scope: &UIView) -> Option<Retained<UIView>> {
-        self.modal_in_front(scope)
+        self.modal_in_front(scope, |_| true)
             .map(|(_, modal)| Retained::into_super(modal.view.clone()))
     }
 
     /// The topmost modal presented over `scope` (the surface root or a
-    /// modal's view), in its window, with its node.
-    fn modal_in_front(&self, scope: &UIView) -> Option<(NodeId, &ModalHost)> {
+    /// modal's view) that `counts`, in its window, with its node.
+    fn modal_in_front(
+        &self,
+        scope: &UIView,
+        counts: impl Fn(&ModalHost) -> bool,
+    ) -> Option<(NodeId, &ModalHost)> {
         let window = scope.window()?;
         let mut next = crate::navigation::controller_of(scope)?.presentedViewController();
         let mut top = None;
@@ -3724,6 +3728,7 @@ impl Mounter {
                 .view
                 .window()
                 .is_some_and(|w| std::ptr::eq::<objc2_ui_kit::UIWindow>(&*w, &*window))
+                && counts(modal)
             {
                 top = Some((id, modal));
             }
@@ -3735,15 +3740,22 @@ impl Mounter {
     /// What going back as without the app's listeners acts on
     /// (`Command::Back`, [`nsh_core::navigation::back_target`]): the
     /// innermost stack that takes it inside the modal in front, else that
-    /// modal; without a modal the innermost stack that takes it.
+    /// modal; without a modal the innermost stack that takes it. A modal
+    /// that leaves what is behind it usable (a sheet at or below its
+    /// `largestUndimmedDetent`) counts only while the focus is in it, as
+    /// with Escape. While a stack shown there moves, the answer is to wait.
     pub(crate) fn default_back(&self) -> Option<crate::navigation::DefaultBack> {
         use crate::navigation::DefaultBack;
         let root = self.ui_view(nsh_core::ROOT_ID)?;
-        let front = self.modal_in_front(&root);
+        let front = self.modal_in_front(&root, |modal| {
+            modal.controller.blocks_behind()
+                || crate::navigation::first_responder(&modal.view).is_some()
+        });
+        let within = front.map_or(root, |(_, modal)| Retained::into_super(modal.view.clone()));
+        if let Some(nav) = self.moving_stack(&within) {
+            return Some(DefaultBack::Wait(nav.clone()));
+        }
         let target = nsh_core::navigation::back_target(front.map(|(id, _)| id), false, |_| {
-            let within = front.map_or(root.clone(), |(_, modal)| {
-                Retained::into_super(modal.view.clone())
-            });
             self.back_stack(&within)
         })?;
         match target {
@@ -3764,12 +3776,11 @@ impl Mounter {
         }
     }
 
-    /// The innermost stack (a split's compact one included) shown inside
-    /// `within` that takes going back: it has a page to pop, or its only
-    /// one hears it first (`popOnBack` false).
-    fn back_stack(&self, within: &UIView) -> Option<NodeId> {
-        let stacks = self
-            .views
+    /// The stacks, a split's compact one included.
+    fn stacks(
+        &self,
+    ) -> impl Iterator<Item = (NodeId, &Retained<crate::navigation::NavController>)> {
+        self.views
             .iter()
             .filter_map(|(id, slot)| match &slot.native {
                 Native::Stack(stack) => Some((id as NodeId, &stack.nav)),
@@ -3779,8 +3790,30 @@ impl Mounter {
                 self.splits
                     .iter()
                     .map(|(&id, split)| (id, &split.compact.nav)),
-            );
-        let candidates: Vec<(NodeId, Retained<UIView>)> = stacks
+            )
+    }
+
+    /// A stack shown inside `within` while a transition runs (its push, pop
+    /// or swipe, or the presentation of the modal it is in): until it shows
+    /// its new top page (`didShow`), it names the page that leaves as its
+    /// top while its controllers are already without it.
+    fn moving_stack(&self, within: &UIView) -> Option<&Retained<crate::navigation::NavController>> {
+        self.stacks()
+            .find(|(_, nav)| {
+                nav.transitionCoordinator().is_some()
+                    && nav
+                        .viewIfLoaded()
+                        .is_some_and(|view| shown_within(&view, within))
+            })
+            .map(|(_, nav)| nav)
+    }
+
+    /// The innermost stack (a split's compact one included) shown inside
+    /// `within` that takes going back: it has a page to pop, or its only
+    /// one hears it first (`popOnBack` false).
+    fn back_stack(&self, within: &UIView) -> Option<NodeId> {
+        let candidates: Vec<(NodeId, Retained<UIView>)> = self
+            .stacks()
             .filter_map(|(id, nav)| {
                 let view = nav.viewIfLoaded()?;
                 let takes = nav.viewControllers().count() > 1

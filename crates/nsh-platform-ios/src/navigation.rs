@@ -14,7 +14,9 @@
 //! Going back that the core took from UIKit and nothing used (an Escape a
 //! view passed on in a dialog, a back press no listener handled) comes back
 //! as `Command::Back`, and [`default_back`] goes back as Escape and the
-//! back button do: one step, in the modal in front first.
+//! back button do: one step, in the modal in front first (one that leaves
+//! what is behind it usable only while the focus is in it), once a stack
+//! there has stopped moving.
 
 use std::{
     cell::{Cell, RefCell},
@@ -448,6 +450,8 @@ pub(crate) enum DefaultBack {
     Stack(Retained<NavController>),
     /// The modal in front is asked to close.
     Modal(Retained<ModalController>),
+    /// This stack moves: going back is looked at again once it stops.
+    Wait(Retained<NavController>),
 }
 
 /// `Command::Back`: goes back as without the app's listeners, once the
@@ -456,7 +460,9 @@ pub(crate) enum DefaultBack {
 /// is asked to close (and closes with `closeOnEscape`); without a modal the
 /// innermost stack pops. The core sends it for what it took from UIKit and
 /// nothing used: an Escape a view passed on in a dialog, a back press no
-/// listener handled.
+/// listener handled. One that comes while a stack there moves waits for it
+/// to stop, so each goes back one step, as two presses in a row do on the
+/// desktops.
 pub(crate) fn default_back(shared: &SharedMounter) {
     let shared = shared.clone();
     DispatchQueue::main().exec_async(move || {
@@ -470,6 +476,27 @@ pub(crate) fn default_back(shared: &SharedMounter) {
         match target {
             Some(DefaultBack::Stack(nav)) => nav.go_back(),
             Some(DefaultBack::Modal(modal)) => modal.request_close(),
+            Some(DefaultBack::Wait(nav)) => {
+                let again = Cell::new(Some(shared.clone()));
+                let wait = RcBlock::new(
+                    move |_: NonNull<
+                        ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
+                    >| {
+                        // On the main queue's next turn: the transition is
+                        // over by then.
+                        if let Some(shared) = again.take() {
+                            default_back(&shared);
+                        }
+                    },
+                );
+                // Refused when the transition is already ending.
+                let waits = nav
+                    .transitionCoordinator()
+                    .is_some_and(|c| c.animateAlongsideTransition_completion(None, Some(&wait)));
+                if !waits {
+                    default_back(&shared);
+                }
+            }
             None => {}
         }
     });
@@ -1004,7 +1031,7 @@ impl ModalController {
     }
 
     /// Whether this modal currently dims and blocks interaction with the page behind it.
-    fn blocks_behind(&self) -> bool {
+    pub(crate) fn blocks_behind(&self) -> bool {
         let ivars = self.ivars();
         if !ivars.is_sheet.get() {
             return true;
