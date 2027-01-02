@@ -52,3 +52,15 @@ test("a listener around a scroll view only observes the wheel it scrolls by", as
   await app.waitFor("across 40");
   expect(app.texts()).toContain("turns 1");
 });
+
+test("a wheel over a cover can scroll the page around it but not the strip behind it", async () => {
+  const app = await open("./MouseWheel.tsx");
+  await app.wheel("id:cover", { x: 40 });
+  await app.wheel("id:cover", { y: 50 });
+  await app.waitFor("page 50");
+  expect(app.texts()).toContain("across 0");
+  expect(app.texts()).toContain("turns 0");
+  // An overlay with pointerEvents none leaves the wheel to the strip.
+  await app.wheel("id:pass", { x: 40 });
+  await app.waitFor("across 40");
+});

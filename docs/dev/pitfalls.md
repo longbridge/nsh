@@ -1167,6 +1167,10 @@ Things that were found the hard way. Read the section of the area you change bef
   with none, box-none away from its children, or alpha 0 (UIKit's hit test skips it) still passes it on. Views of
   other kinds under it (web views) do not check it. `tests/touch-routing/run.py` checks the routing on a device or
   emulator; `tests/covered-press.test.tsx` checks a Sheet with `nsh test --target android`.
+- **Android, mouse wheels over overlapping siblings**: `ViewGroup` also tries the siblings under a child that
+  leaves a wheel unused. `Box.dispatchGenericPointerEvent` sends `ACTION_SCROLL` to the child `coverAt` finds,
+  leaving an unused wheel to the views around it. Rotary input follows focus and stays with the platform.
+  `tests/mouse-wheel.test.tsx` checks a covered strip and a pass-through overlay with `nsh test --target android`.
 - **Android, Samsung's S Pen side button**: with the button held, Samsung devices report the pen's
   touches as actions 211 to 214 (down, up, move and cancel) instead of the standard actions. A
   view group only routes a gesture that starts with `ACTION_DOWN`, so those touches stopped at

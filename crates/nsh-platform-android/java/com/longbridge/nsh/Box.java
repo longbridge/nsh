@@ -2275,6 +2275,17 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         copy.recycle();
     }
 
+    /** An unused wheel goes to the view around the topmost child. ViewGroup would try its siblings next. */
+    @Override
+    protected boolean dispatchGenericPointerEvent(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_SCROLL) {
+            if (pointerEvents == 1 || pointerEvents == 3) return false;
+            View cover = coverAt(e.getX(), e.getY());
+            if (cover != null) return dispatchTo(cover, e);
+        }
+        return super.dispatchGenericPointerEvent(e);
+    }
+
     // --- Touch routing: pointerEvents and hitSlop -----------------------------
 
     // The down time of the touch whose DOWN this view, or a view inside it, took; -1 for none.
@@ -2404,25 +2415,25 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private View coverAt(float x, float y) {
         int count = getChildCount();
         if (count < 2) return null;
-        java.util.ArrayList<View> order = new java.util.ArrayList<>(count);
-        for (int i = count - 1; i >= 0; i--) order.add(getChildAt(i));
-        order.sort((a, b) -> Float.compare(b.getZ(), a.getZ()));
-        for (View c : order) {
-            if (c.getVisibility() != VISIBLE) continue;
-            float[] pt = {x + getScrollX() - c.getLeft(), y + getScrollY() - c.getTop()};
-            android.graphics.Matrix m = Skew.matrix(c);
-            if (!m.isIdentity()) {
-                android.graphics.Matrix inverse = new android.graphics.Matrix();
-                if (m.invert(inverse)) inverse.mapPoints(pt);
-            }
-            if (pt[0] < 0 || pt[1] < 0 || pt[0] >= c.getWidth() || pt[1] >= c.getHeight()) continue;
+        // A wheel can hit this on every tick. Visit later siblings first and keep the highest hit
+        // without building and sorting a list of children.
+        View top = null;
+        float[] pt = new float[2];
+        for (int i = count - 1; i >= 0; i--) {
+            View c = getChildAt(i);
+            if (top != null && c.getZ() <= top.getZ()) continue;
+            if (c.getVisibility() != VISIBLE || !TouchTracker.inChild(this, c, x, y, pt)) continue;
             Decor clipped = Decor.of(c);
             if (clipped != null && clipped.clipsOut(c, pt[0], pt[1])) continue;
-            if (!(c instanceof Node) || (c instanceof Box && ((Box) c).contentWrapper)) return null;
-            if (c.getAlpha() <= 0.01f || TouchTracker.deepest(c, pt[0], pt[1]) == null) continue;
-            return c;
+            if (c instanceof Node && !(c instanceof Box && ((Box) c).contentWrapper)) {
+                int events = TouchTracker.pointerEvents(c);
+                if (c.getAlpha() <= 0.01f || events == 1) continue;
+                if (events == 2 && TouchTracker.deepest(c, pt[0], pt[1]) == null) continue;
+            }
+            top = c;
         }
-        return null;
+        if (!(top instanceof Node) || (top instanceof Box && ((Box) top).contentWrapper)) return null;
+        return top;
     }
 
     /**
@@ -2517,9 +2528,12 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             android.graphics.Matrix inverse = new android.graphics.Matrix();
             if (m.invert(inverse)) local.transform(inverse);
         }
-        boolean handled = c.dispatchTouchEvent(local);
-        local.recycle();
-        return handled;
+        try {
+            return e.getActionMasked() == MotionEvent.ACTION_SCROLL
+                    ? c.dispatchGenericMotionEvent(local) : c.dispatchTouchEvent(local);
+        } finally {
+            local.recycle();
+        }
     }
 
     private static float clamp(float v, float min, float max) {
