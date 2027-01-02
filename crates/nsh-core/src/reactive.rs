@@ -3091,11 +3091,20 @@ fn runs_within<H: Host>(graph: &mut Graph<H>, id: u32) -> bool {
 #[inline(never)]
 fn looks_for_runs<H: Host>(graph: &mut Graph<H>, id: u32) -> bool {
     let mark = |graph: &Graph<H>| graph.slot(id).map_or(0, |n| n.ran_around);
-    // Where what runs is not known, what goes stays, to be safe.
-    let known = graph.knows_runs() || graph.mark_runs(false);
-    !known
-        || mark(graph) != 0
-            && (!(graph.marked_exactly || graph.mark_runs(true)) || mark(graph) == graph.marks)
+    if !graph.knows_runs() {
+        let marked = mark(graph) != 0;
+        if !graph.mark_runs(false) {
+            // What runs is not known: what goes stays, to be safe.
+            return true;
+        }
+        if !marked {
+            // Only what runs now can have marked it, as when a row lets
+            // itself go: no exact look is needed.
+            return mark(graph) != 0;
+        }
+    }
+    mark(graph) != 0
+        && (!(graph.marked_exactly || graph.mark_runs(true)) || mark(graph) == graph.marks)
 }
 
 /// Node `id` was disposed while it ran (its owner ran again), and gives
