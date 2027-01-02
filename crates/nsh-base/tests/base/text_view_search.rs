@@ -636,8 +636,10 @@ fn a_match_in_a_deferred_list_item_comes_into_view_on_the_first_reveal() {
 fn starting_a_search_and_revealing_a_list_item_together_keeps_it_in_view() {
     #[component]
     fn FirstSearch() -> impl IntoElement {
-        let markdown = numbered_list();
-        let target = ranges_of(&markdown, "Entry")[69];
+        let list = numbered_list();
+        let markdown = format!("{list}\n\n# More\n\n{}", list.replace("Entry", "Other"));
+        let target = ranges_of(&markdown, "Entry 70")[0];
+        let other = ranges_of(&markdown, "Other 70")[0];
         let ranges = signal(Vec::<TextViewRange>::new());
         let view_ref = component_ref::<TextView>();
         view()
@@ -653,6 +655,10 @@ fn starting_a_search_and_revealing_a_list_item_together_keeps_it_in_view() {
                 ranges.set(vec![target]);
                 view_ref.api::<TextViewApi>().unwrap().reveal_range(target);
             }))
+            .child(button("Change search", move || {
+                ranges.set(vec![other]);
+                view_ref.api::<TextViewApi>().unwrap().reveal_range(other);
+            }))
     }
 
     let config = EngineConfig::new(nsh_testing::windowed_root::<FirstSearch>());
@@ -663,5 +669,12 @@ fn starting_a_search_and_revealing_a_list_item_together_keeps_it_in_view() {
     // Measuring the runs above the match must not undo the scroll.
     assert!(app.settle());
     let row = app.screen().layout("text:Entry 70").unwrap().unwrap();
+    assert!(!row.clipped, "{row:?}");
+
+    // Reuse the same match index in another list while the old row is shown.
+    assert!(app.shows("70. Other 70"));
+    app.press("text:Change search").unwrap();
+    assert!(app.settle());
+    let row = app.screen().layout("text:Other 70").unwrap().unwrap();
     assert!(!row.clipped, "{row:?}");
 }

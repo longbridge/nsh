@@ -395,17 +395,17 @@ impl TextViewApi {
                     .iter()
                     .enumerate()
                     .filter(|(_, m)| meets(m))
-                    .find_map(|(i, _)| blocks.match_target(i).map(|target| (i, target)))
+                    .find_map(|(i, _)| blocks.target_of(i).map(|target| (i, target)))
             });
             let options = RevealOptions::default().vertical(ScrollAlignment::Center);
             match held {
-                Some((_, MatchTarget::Text(text))) => text.reveal(options),
-                Some((index, MatchTarget::Run(show))) => {
+                Some((_, RevealTarget::Text(text))) => text.reveal(options),
+                Some((index, RevealTarget::Run(show))) => {
                     // Show the run now. Its texts take over its matches in
                     // this commit, so reveal the exact row in the same batch.
                     show.set(true);
                     nsh_core::element::after_render(move || {
-                        if let Some(MatchTarget::Text(text)) = blocks.match_target(index) {
+                        if let Some(text) = blocks.text_of(index) {
                             text.reveal(options);
                         }
                     });
@@ -427,8 +427,7 @@ impl TextViewApi {
 pub(super) type Rows = Rc<RowsShown>;
 
 /// The text holding a match, or the run that will make it when shown.
-#[derive(Clone, Copy, PartialEq)]
-enum MatchTarget {
+enum RevealTarget {
     Text(ElementRef),
     Run(Signal<bool>),
 }
@@ -440,7 +439,10 @@ pub(super) struct RowsShown {
     document: Memo<Parsed>,
     os: Os,
     /// What `revealRange` brings into view, by the search match's place.
-    found: std::cell::RefCell<Vec<Option<MatchTarget>>>,
+    found: std::cell::RefCell<Vec<Option<ElementRef>>>,
+    /// The long lists that wait in runs, by their block's place: looked
+    /// through only when a match has no text yet.
+    lists: std::cell::RefCell<std::collections::HashMap<usize, (SharedBlock, ShownRuns)>>,
     roots: std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>,
     /// iOS and Android: a block shown so far has a link (only blocks that
     /// changed are looked into).
@@ -448,8 +450,30 @@ pub(super) struct RowsShown {
 }
 
 impl RowsShown {
-    fn match_target(&self, index: usize) -> Option<MatchTarget> {
+    fn text_of(&self, index: usize) -> Option<ElementRef> {
         self.found.borrow().get(index).copied().flatten()
+    }
+
+    fn target_of(&self, index: usize) -> Option<RevealTarget> {
+        if let Some(text) = self.text_of(index) {
+            return Some(RevealTarget::Text(text));
+        }
+        let mut held = Vec::new();
+        self.lists.borrow().values().find_map(|(block, shown)| {
+            let Block::List { items, .. } = &**block else {
+                return None;
+            };
+            let item = items.iter().position(|item| {
+                let [Block::Paragraph { content, .. }] = &item.children[..] else {
+                    return false;
+                };
+                held.clear();
+                Cx::match_indices(content, &mut held);
+                held.contains(&(index as u32))
+            })?;
+            let from = (item.checked_sub(1)? / RUN) * RUN + 1;
+            Some(RevealTarget::Run(shown.runs.borrow().get(&from).copied()?))
+        })
     }
 }
 
@@ -681,6 +705,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         document,
         os,
         found: Default::default(),
+        lists: Default::default(),
         roots: Default::default(),
         links: Default::default(),
     });
@@ -1372,7 +1397,7 @@ impl Cx {
         Self::match_indices(content, &mut held);
         if !held.is_empty() {
             let target = element_ref();
-            self.hold_matches(held, MatchTarget::Text(target));
+            self.hold_matches(held, target);
             el = el.element_ref(&target);
         }
         self.caret_after(el, tail)
@@ -1400,7 +1425,7 @@ impl Cx {
 
     /// Keep a target for just the matches it holds. A new target may
     /// have taken its place by the time it goes.
-    fn hold_matches(&self, held: Vec<u32>, target: MatchTarget) {
+    fn hold_matches(&self, held: Vec<u32>, target: ElementRef) {
         let rows = self.rows.clone();
         {
             let mut found = rows.found.borrow_mut();
@@ -1978,7 +2003,6 @@ impl Cx {
     }
 
     fn deferred_list(&self, row: &Row, shown: &ShownRuns) -> Option<AnyElement> {
-        const RUN: usize = 16;
         let Block::List {
             ordered,
             start,
@@ -2005,9 +2029,19 @@ impl Cx {
         let count = items.len();
         let key = Rc::<str>::from(row.index.to_string());
         let context = Rc::new(self.clone());
-        // Marking a match already changes the row. No search means the
-        // waiting runs need not walk their inlines for targets.
-        let searching = !self.rows.props.search_matches.with_untracked(Vec::is_empty);
+        let (rows, index, runs) = (self.rows.clone(), row.index, shown.runs.clone());
+        rows.lists
+            .borrow_mut()
+            .insert(index, (row.block.clone(), shown.clone()));
+        cleanup(move || {
+            let mut lists = rows.lists.borrow_mut();
+            if lists
+                .get(&index)
+                .is_some_and(|(_, s)| Rc::ptr_eq(&s.runs, &runs))
+            {
+                lists.remove(&index);
+            }
+        });
         let mut column = self.list_column(*ordered);
         // Permanent endpoints let Select All keep its anchor and focus while
         // intervening runs gain their styled rows.
@@ -2069,14 +2103,10 @@ impl Cx {
                     unreachable!()
                 };
                 let (ordered, start, _) = shape;
-                let mut held = Vec::new();
                 let rows = items[from..end].iter().enumerate().map(|(i, item)| {
                     let [Block::Paragraph { content, .. }] = &item.children[..] else {
                         unreachable!()
                     };
-                    if searching {
-                        Self::match_indices(content, &mut held);
-                    }
                     let mut plain = String::new();
                     super::document::inline_text(content, &mut plain);
                     let marker = if ordered {
@@ -2097,16 +2127,15 @@ impl Cx {
                         .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
                         .when(cx.selectable, |t| t.select_text())
                 });
-                let run = view()
-                    .flex_col()
-                    .gap(px(ITEM_GAP))
-                    .ps(px(list_indent(ordered, start, items.len())))
-                    .children(rows)
-                    .child(probe);
-                if !held.is_empty() {
-                    cx.hold_matches(held, MatchTarget::Run(revealed));
-                }
-                vec![run.into_element()]
+                vec![
+                    view()
+                        .flex_col()
+                        .gap(px(ITEM_GAP))
+                        .ps(px(list_indent(ordered, start, items.len())))
+                        .children(rows)
+                        .child(probe)
+                        .into_element(),
+                ]
             }));
         }
         Some(
@@ -4246,6 +4275,9 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         _ => false,
     })
 }
+
+/// How many items of a long list wait in one run.
+const RUN: usize = 16;
 
 /// The runs of a long list (`Cx::deferred_list`) a row has shown, by their
 /// first item: made with the row, outside its renders, so a render again
