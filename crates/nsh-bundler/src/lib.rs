@@ -56,9 +56,11 @@ pub use natives::{Imported, NativeUse};
 #[cfg(feature = "bundle")]
 #[doc(hidden)]
 pub mod internal {
-    //! Source diagnostics shared with nsh-cli only.
+    //! Source diagnostics, and where shipped files are, shared with nsh-cli
+    //! only.
     pub use crate::{
         classes::{JsxDiagnostics, check_jsx},
+        plugin::asset_sources,
         shaders::InvalidShaderAt,
     };
 }

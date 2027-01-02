@@ -401,7 +401,7 @@ impl Host {
 
     /// Has the view launch the app in `dir` of the APK's assets again
     /// (`NshView.relaunch`, UI thread).
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     fn relaunch(&self, dir: &str) {
         with_env(|env| {
             let dir = env.new_string(dir)?;

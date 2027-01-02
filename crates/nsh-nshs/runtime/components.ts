@@ -690,6 +690,43 @@ function invoke(v: any, name: string, args: any[]): any {
   }
 }
 
+/** The function that iterates async iterable `v` for Rust
+ * (`JsHost::chunk_puller`), `null` when it is none: given `false`, a promise
+ * of the next result, the iteration beginning with the first; given `true`,
+ * it ends one that began and is not over. */
+function chunksOf(v: any): any {
+  if (typeof v !== "object" || v === null) return null;
+  const own: any = v[Symbol.asyncIterator];
+  if (own === undefined || own === null) return null;
+  let iterator: any = null;
+  let started = false;
+  return async (end: any): Promise<any> => {
+    if (end) {
+      const left: any = iterator;
+      iterator = null;
+      try {
+        if (left !== null && typeof left.return === "function") await left.return();
+      } catch (e) {
+        // The app is told why it ended.
+      }
+      return undefined;
+    }
+    if (!started) {
+      started = true;
+      iterator = v[Symbol.asyncIterator]();
+    }
+    try {
+      const result: any = await iterator.next();
+      // (No result at all is Rust's to refuse, and then to end.)
+      if (result?.done) iterator = null;
+      return result;
+    } catch (e) {
+      iterator = null;
+      throw e;
+    }
+  };
+}
+
 setMakers({
   bytes: (): any => new Uint8Array(__adoptBytes(takeBytes())),
   date: (ms: number): any => new Date(ms),
@@ -741,7 +778,11 @@ setMakers({
     for (const x of v) out.push(x);
     return out;
   },
+  chunks: chunksOf,
   invoke: invoke,
+  // A promise of what a test's stand-in answers, for an export that gives
+  // its value at once.
+  answer: (call: number): any => awaitReply<any>(call),
   // Tells Rust how promise `p` settles, as `id`.
   settle: (p: any, id: number): void => {
     const promise: Promise<any> = p;

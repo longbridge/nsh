@@ -38,6 +38,15 @@ function App() {
       <View testID="refuses" canDrop={() => false} onDragEnter={() => say("wrong")} onDrop={() => say("wrong")} style={{ height: 100 }}>
         <Text>Refuses</Text>
       </View>
+      <View style={{ transform: "translateX(80px)" }}>
+        <View
+          testID="moved"
+          onDragOver={({ x, y }) => say(`over:${x},${y}`)}
+          onDrop={({ x, y }) => say(`moved:${x},${y}`)}
+          class="data-drag-over:bg-[#ff0000]"
+          style={{ width: 60, height: 40 }}
+        />
+      </View>
       <Text>{`Log: ${log()}`}</Text>
     </View>
   );

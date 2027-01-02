@@ -14,6 +14,7 @@ function element(tag) {
   return {
     tag,
     hidden: false,
+    style: {},
     attributes: {},
     children: [],
     listeners,
@@ -50,7 +51,7 @@ function response(url, { status = 200, bytes = [] } = {}) {
  * player's options, the files it requested and the status element. `app`
  * replaces the page's fields of it, and `fetch` answers its requests.
  */
-async function start({ prefetched, createPlayer, app: fields = {}, fetch: answer = (url) => Promise.resolve(response(url)) }) {
+async function start({ prefetched, createPlayer, app: fields = {}, address = base, fetch: answer = (url) => Promise.resolve(response(url)) }) {
   const app = {
     id: "app",
     // A data URL is absolute: the page's base leaves it as it is.
@@ -79,7 +80,8 @@ async function start({ prefetched, createPlayer, app: fields = {}, fetch: answer
     getElementById: (id) => elements[id] ?? null,
     createElement: element,
   };
-  globalThis.location = { reload: () => reloads++ };
+  const { pathname, search } = new URL(address);
+  globalThis.location = { pathname, search, reload: () => reloads++ };
   globalThis.fetch = (url) => {
     requested.push(url);
     return answer(url);
@@ -98,7 +100,7 @@ async function start({ prefetched, createPlayer, app: fields = {}, fetch: answer
   } finally {
     delete globalThis.createTestPlayer;
   }
-  return { options, requested, status, reloads: () => reloads };
+  return { options, requested, status, root: elements.app, reloads: () => reloads };
 }
 
 /** A runtime whose player starts every app. */
@@ -108,6 +110,265 @@ const startingPlayer = () => ({
   prefetchSides() {},
   preloadSides() {},
   runModule: () => Promise.resolve(),
+});
+
+/** The files of `app.locales` the page has as it starts, in a browser that
+ * prefers `languages`, and those it asked for. */
+async function startIn(languages, { stored = {}, fetch, choose, address, language, app = {}, createPlayer = startingPlayer } = {}) {
+  const has = ["de", "en", "zh-Hans"];
+  const kept = [Object.getOwnPropertyDescriptor(globalThis, "navigator"), Object.getOwnPropertyDescriptor(globalThis, "localStorage")];
+  const define = (name, value) => Object.defineProperty(globalThis, name, { configurable: true, value });
+  define("navigator", { languages, language });
+  define("localStorage", { getItem: (key) => stored[key] ?? null, setItem: (key, value) => { stored[key] = value; }, removeItem: (key) => { delete stored[key]; } });
+  try {
+    const page = await start({
+      app: { locales: Object.fromEntries(has.map((tag) => [tag, `locales/${tag}.json`])), ...app },
+      address,
+      createPlayer,
+      fetch: fetch ?? ((url) => Promise.resolve({ ...response(url), json: async () => ({ [url.match(/([\w-]+)\.json/)?.[1]]: {} }) })),
+    });
+    if (choose !== undefined) page.options.locales.chosen(choose);
+    const asked = page.requested.filter((url) => url.includes("locales/")).map((url) => url.match(/([\w-]+)\.json/)[1]);
+    return { ...page, asked, locales: page.options.locales };
+  } finally {
+    for (const [i, name] of ["navigator", "localStorage"].entries()) kept[i] ? Object.defineProperty(globalThis, name, kept[i]) : delete globalThis[name];
+  }
+}
+
+test("the page has the texts it shows before the app starts, and no others", async () => {
+  assert.deepEqual((await startIn(["de-CH", "en-US"])).asked, ["de"]);
+  assert.deepEqual((await startIn(["fr", "en-US"])).asked, ["en"]);
+  assert.deepEqual((await startIn(["fr"])).asked, ["en"]);
+  assert.deepEqual((await startIn([])).asked, ["en"]);
+  assert.deepEqual((await startIn([], { language: "de" })).asked, ["de"]);
+  // `t` finds English for `zh-CN`; the app may choose `zh-Hans`.
+  const { asked, locales } = await startIn(["zh-CN"]);
+  assert.deepEqual(asked, ["en", "zh-Hans"]);
+  assert.deepEqual(locales.tables, { en: { en: {} }, "zh-Hans": { "zh-Hans": {} } });
+});
+
+test("the next visits start in the browser's language, and have the one chosen last too, until the browser's change", async () => {
+  const stored = {};
+  await startIn(["en-US"], { stored, choose: "de" });
+  for (const visit of [2, 3]) {
+    const { asked, locales } = await startIn(["en-US"], { stored });
+    assert.deepEqual(asked, ["en", "de"], `visit ${visit}`);
+    assert.deepEqual(Object.keys(locales.tables).sort(), ["de", "en"]);
+  }
+  // In place of the one an app may choose for `zh-CN`.
+  await startIn(["zh-CN"], { stored, choose: "de" });
+  assert.deepEqual((await startIn(["zh-CN"], { stored })).asked, ["en", "de"]);
+  assert.deepEqual((await startIn(["zh-Hans"], { stored })).asked, ["zh-Hans"]);
+  await startIn(["en-US"], { stored, choose: null });
+  assert.deepEqual((await startIn(["en-US"], { stored })).asked, ["en"]);
+});
+
+test("the app starts without the texts it only may choose, not without those it shows", async () => {
+  const failing = (tag) => (url) => Promise.resolve(url.includes(`${tag}.json`) ? response(url, { status: 503 }) : { ...response(url), json: async () => ({}) });
+  const without = await startIn(["zh-CN"], { fetch: failing("zh-Hans") });
+  assert.notEqual(without.status.className, "failed");
+  assert.deepEqual(Object.keys(without.locales.tables), ["en"]);
+  assert.equal((await startIn(["zh-CN"], { fetch: failing("en") })).status.className, "failed");
+  const stored = {};
+  await startIn(["en-US"], { stored, choose: "de" });
+  const second = await startIn(["en-US"], { stored, fetch: failing("de") });
+  assert.notEqual(second.status.className, "failed", "the language chosen last time is not needed");
+  assert.deepEqual(Object.keys(second.locales.tables), ["en"]);
+});
+
+test("the language the address names is downloaded early, for the app to choose", async () => {
+  const asked = async (address, options) => (await startIn(["en-US"], { address: `https://app.example${address}`, ...options })).asked;
+  assert.deepEqual(await asked("/app/?lang=de&x=1"), ["en", "de"]);
+  assert.deepEqual(await asked("/?locale=zh-Hans"), ["en", "zh-Hans"]);
+  assert.deepEqual(await asked("/zh-Hans/orders#top"), ["en", "zh-Hans"]);
+  assert.deepEqual(await asked("/shop/de/orders", { app: { base: "/shop/" } }), ["en", "de"]);
+  assert.deepEqual(await asked("/constructor/?lang=__proto__"), ["en"]);
+  // It comes before the one chosen last time.
+  const stored = {};
+  await startIn(["en-US"], { stored, choose: "de" });
+  assert.deepEqual(await asked("/zh-Hans", { stored }), ["en", "zh-Hans"]);
+  // Another part of the address is no language, whatever it reads.
+  for (const address of ["/orders?id=zh-Hans", "/my/zh-Hans", "/orders#zh-Hans"]) assert.deepEqual(await asked(address, { stored }), ["en", "de"]);
+});
+
+/** Files of languages that come when the test says (`arrive`), but English's. */
+function held() {
+  const waiting = {};
+  const json = async () => ({});
+  return {
+    fetch: (url) => (/locales\/(?!en\.)/.test(url)
+      ? new Promise((resolve) => { waiting[url.match(/([\w-]+)\.json/)[1]] = (status = 200) => resolve({ ...response(url, { status }), json }); })
+      : Promise.resolve({ ...response(url), json })),
+    arrive: (tag, status) => waiting[tag](status),
+  };
+}
+const turn = () => new Promise((resolve) => setTimeout(resolve, 2));
+/** An app that runs `run(locales, root)` as it starts; `setLocale` and `t` ask for a file as `browser/i18n.js` does. */
+const starts = (run) => (root, { locales }) => ({
+  ...startingPlayer(),
+  runModule: () => run({
+    setLocale: (tag) => { if (tag !== "en") locales.load(tag).catch(() => {}); locales.chosen(tag); },
+    t: (tag) => { locales.load(tag).catch(() => {}); },
+  }, root),
+});
+
+test("an app that chooses a language as it starts shows once its texts are there", async () => {
+  for (const status of [200, 503]) {
+    const files = held();
+    let during;
+    const page = await startIn(["en-US"], {
+      ...files,
+      createPlayer: starts(async ({ setLocale }, root) => {
+        setLocale("de");
+        setTimeout(() => { during = root.style.opacity; files.arrive("de", status); }, 5);
+      }),
+    });
+    assert.equal(during, "0");
+    assert.equal(page.root.style.opacity, "");
+    assert.equal(page.status.hidden, true);
+    // One chosen later leaves the app on screen.
+    page.locales.load("zh-Hans");
+    page.locales.chosen("zh-Hans");
+    assert.equal(page.root.style.opacity, "");
+  }
+});
+
+test("the app shows only once the texts that came are drawn", async () => {
+  const files = held();
+  let drawn;
+  const page = await startIn(["en-US"], {
+    ...files,
+    createPlayer: (root, { locales }) => ({
+      ...startingPlayer(),
+      runModule: async () => {
+        // As the runtime: the file's texts are drawn in a task it queues.
+        locales.load("de").then(() => setTimeout(() => { drawn = root.style.opacity; }));
+        locales.chosen("de");
+        files.arrive("de");
+      },
+    }),
+  });
+  assert.equal(drawn, "0");
+  assert.equal(page.root.style.opacity, "");
+});
+
+test("a text in another language does not keep the app from showing", async () => {
+  let during;
+  await startIn(["en-US"], { ...held(), createPlayer: starts(async ({ t }, root) => { t("de"); during = root.style.opacity; }) });
+  assert.notEqual(during, "0");
+});
+
+test("the app shows in the language chosen last, though the one before is still on its way", async () => {
+  const files = held();
+  const seen = [];
+  await startIn(["en-US"], {
+    ...files,
+    createPlayer: starts(async ({ setLocale }, root) => {
+      const look = () => seen.push(root.style.opacity);
+      setLocale("de"); look();
+      setLocale("en"); look();
+      setLocale("zh-Hans"); look();
+      files.arrive("de"); await turn(); look();
+      files.arrive("zh-Hans"); await turn(); look();
+    }),
+  });
+  assert.deepEqual(seen, ["0", "", "0", "0", ""]);
+});
+
+test("an app still waiting for its language shows once it chooses one that is here", async () => {
+  let locales, root;
+  const page = startIn(["en-US"], {
+    ...held(),
+    createPlayer: (element, options) => {
+      ({ locales } = options);
+      root = element;
+      return starts(async ({ setLocale }) => setLocale("de"))(element, options);
+    },
+  });
+  while (root?.style.opacity !== "0") await turn();
+  await turn();
+  locales.chosen("en");
+  assert.equal(root.style.opacity, "");
+  await page;
+});
+
+test("the page keeps its loading screen while an app waits for another language it chose", async () => {
+  const files = held();
+  let locales, root;
+  const page = startIn(["en-US"], {
+    ...files,
+    createPlayer: (element, options) => {
+      ({ locales } = options);
+      root = element;
+      return starts(async ({ setLocale }) => setLocale("de"))(element, options);
+    },
+  });
+  let started = false;
+  page.then(() => { started = true; });
+  while (root?.style.opacity !== "0") await turn();
+  await turn();
+  locales.load("zh-Hans").catch(() => {});
+  locales.chosen("zh-Hans");
+  for (let i = 0; i < 5; i++) await turn();
+  assert.equal(root.style.opacity, "0");
+  assert.equal(started, false);
+  files.arrive("zh-Hans");
+  await page;
+  assert.equal(root.style.opacity, "");
+});
+
+test("an app that waits for something else as it starts shows once its language is there", async () => {
+  const files = held();
+  let during;
+  await startIn(["en-US"], {
+    ...files,
+    createPlayer: starts(async ({ setLocale }, root) => {
+      setLocale("de");
+      files.arrive("de");
+      await turn();
+      during = root.style.opacity;
+    }),
+  });
+  assert.equal(during, "");
+});
+
+test("a language that never comes keeps the app from showing for 3 seconds, also while the app starts", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const seen = [];
+  const page = await startIn(["en-US"], {
+    ...held(),
+    createPlayer: starts(async ({ setLocale }, root) => {
+      const after = (ms) => { t.mock.timers.tick(ms); seen.push(root.style.opacity); };
+      setLocale("de");
+      after(2000);
+      // Another one does not start the time again.
+      setLocale("zh-Hans");
+      after(999);
+      after(1);
+    }),
+  });
+  assert.deepEqual(seen, ["0", "0", ""]);
+  assert.equal(page.status.hidden, true);
+});
+
+test("the app does not wait for a language it may choose, and asks for its file once", async () => {
+  const files = held();
+  const stored = {};
+  await startIn(["en-US"], { stored, choose: "de" });
+  let asked = 0, during;
+  const page = await startIn(["en-US"], {
+    stored,
+    arrive: files.arrive,
+    fetch: (url) => { if (url.includes("de.json")) asked += 1; return files.fetch(url); },
+    createPlayer: starts(async ({ setLocale }, root) => {
+      setLocale("de");
+      during = root.style.opacity;
+      files.arrive("de");
+    }),
+  });
+  assert.equal(during, "0");
+  assert.equal(page.root.style.opacity, "");
+  assert.equal(asked, 1);
 });
 
 test("the page takes the responses the head's script requested", async () => {
