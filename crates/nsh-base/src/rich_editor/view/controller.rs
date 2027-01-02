@@ -5575,7 +5575,7 @@ impl Rv {
         // scrolls to show it, or it would run on a column ahead at each
         // move.
         if let Some((table, was)) = floating.table
-            && let Some(now) = self.geo.borrow().table_scroll.get(&table).map(|s| s.0)
+            && let Some(now) = self.geo.borrow().table_scroll.get(&table).map(|s| s.offset)
         {
             floating.from.x -= now - was;
             floating.table = Some((table, now));
@@ -5629,7 +5629,7 @@ impl Rv {
             cell_around(&state.doc().resolve(pos).ok()?)?
         };
         let table = self.tree.borrow().id_at(cell.before(cell.depth - 1))?;
-        let offset = self.geo.borrow().table_scroll.get(&table)?.0;
+        let offset = self.geo.borrow().table_scroll.get(&table)?.offset;
         Some((table, offset))
     }
 
@@ -5749,7 +5749,7 @@ impl Rv {
         let Some(table_id) = tree.id_at(cell.before(cell.depth - 1)) else {
             return;
         };
-        let (Some(viewport), Some((offset, _)), Some(handle)) = (
+        let (Some(viewport), Some(scroll), Some(handle)) = (
             geo.table_viewport(table_id),
             geo.table_scroll.get(&table_id),
             geo.table_scroll_handles.get(&table_id),
@@ -5786,7 +5786,10 @@ impl Rv {
         } else {
             return;
         };
-        handle.scroll_to(Point::new((*offset + delta).max(px(0.)), px(0.)), false);
+        handle.scroll_to(
+            Point::new((scroll.offset + delta).max(px(0.)), px(0.)),
+            false,
+        );
     }
 
     /// Recompute the virtual window after the layout has delivered all of

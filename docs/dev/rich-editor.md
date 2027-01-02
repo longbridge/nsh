@@ -523,16 +523,26 @@ box of the `selectedCell` part (the theme's selection color), and `selection_box
 Presses and keys in tables: a press inside a cell hits that cell's textblocks only (`Geometry::hit_in`: a neighbor
 beside it may be nearer), and a press on a cell's or table's own padding places the caret rather than selecting the
 cell. Up and Down on a cell's first or last visual line go to the cell above or below at the goal x (with no such
-cell, the keymaps' `arrow` leaves the table); Tab and Shift-Tab are the `table` extension's keys. Over the content,
-`controls` draws the tables' handles while the document can be edited: on desktops a 6-point band on each column's
-right border and each row's bottom border (`resizable`; the last column's when `lastColumnResizable`; a press anywhere
-on a band resizes, including the half of the last column's or row's band past the table's edge, and leaves the focus
-and the selection where they are), the column- or
-row-resize cursor, its line (`tableResizeHandle`, the theme's `primary`) on hover and while dragged; a drag previews
-the new size in the grid's tracks and commits `setColumnWidth` / `setRowHeight` once on release (at least
-`cellMinWidth`, rows 16 points). The current cell gets a column grip on the table's top border and a row grip
-on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`; the 24 × 12 point grip around a bar
-takes the pointer and is its group, so `group-hover:` styles the bar). The hovered cell takes precedence
+cell, the keymaps' `arrow` leaves the table); Tab and Shift-Tab are the `table` extension's keys. While the document
+can be edited, a table has resize handles on desktops (`handles`): a 6-point band on each column's right border and
+each row's bottom border (`resizable`; the last column's when `lastColumnResizable`), the column- or row-resize
+cursor, its line (`tableResizeHandle`, the theme's `primary`) on hover and while dragged; a drag previews the new size
+in the grid's tracks and commits `setColumnWidth` / `setRowHeight` once on release (at least `cellMinWidth`, rows 16
+points), and a press on a band leaves the focus and the selection where they are. The bands are in the table's grid: a wheel goes to the scroll views around the view under the pointer, so
+outside the table's own one a band would keep a swipe from it. That scroll view clips, so the bands on the table's
+right and bottom borders are inside the table rather than half past its edge. Each is placed by its column's or row's
+grid lines, so nothing is measured: a band placed from where the grid is in the scroll view would be part of what that
+place follows from, and right to left each would move the other without end. They are made again only when the table's
+columns or rows change, and none is made while there are none to show (read only, not `resizable`, a phone). They are
+one more row of the table's `each` of its cells, after them (`cells`): a region of their own, waiting for `editable`,
+cost 100 small tables of a document that is only shown 1% more instructions and 1.3% more memory to open. That row is
+made with the list, also where the cells past the first 32 wait as placeholders (`each_with_eager`): a placeholder is
+in the grid's flow, so theirs would add a row under the table, and a wide table scrolled sideways would have no handles
+as the editor becomes editable. A border inside merged cells, which no cell ends at, has none; right to left, the cell
+past a column's right border is the column before's. A table that a node view draws has no grid of ours, and its bands
+are over the content (`table_controls`). Also there, the current cell gets a column grip on the table's top border and
+a row grip on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`; the 24 × 12 point grip
+around a bar takes the pointer and is its group, so `group-hover:` styles the bar). The hovered cell takes precedence
 over the selection. In a scrolling table the viewport clips the column grip and its left edge anchors the row grip. A press selects the column or row (a cell selection). A drag on desktops shows the drop line
 (`tableDropIndicator`, `primary`) and moves the column or row with `moveTableColumn` / `moveTableRow` on release.
 A grip let go before the pointer moved `DRAG_SLOP` (4 points, in any direction) is a press, reported after its
@@ -544,7 +554,7 @@ On touch screens a tap on a grip reports at once (a finger never drags a grip). 
 row or column ends up selected either way: NSH selects it at the press, so a drag shows what it carries.
 Table gestures come before the content box's selecting (`Rv::table_target` at the press).
 
-Each table's handles and grips are a region of their own (`table_controls`), placed from that table's layout alone
+Each table's grips are a region of their own (`table_controls`), placed from that table's layout alone
 (`Rv::table_layout`). Every block reports its frame in an event of its own, so a region over all the tables, run again
 on `layout_rev`, laid every table out again for each block: the first commit of a long document with tables grew with
 its square. A table's region follows its own revision (`Rv::watch_table`), which `Rv::table_moved` moves when the
@@ -557,7 +567,7 @@ The controls are in a layer of their own over the content box, out of the docume
 its content, an `each` makes its rows past the 32nd later, and the core sizes their placeholders as the views in the
 flow beside them: beside the document's wrapper, every table past the 32nd added the document's whole height to the
 scroll range. The layer also holds an empty view placed absolutely, so the core asks for those rows at once
-(`Core::size_placeholders`), also when no table has controls yet (no resize handles, or the caret elsewhere).
+(`Core::size_placeholders`), also when no table has controls yet (the caret is elsewhere).
 
 Each drawn table is memoized once per table node change (`Rv::track_table` -> `TableMemo` / `TableData` in
 `view/table.rs`, unified under the table block id for both plain tables and `editable_content_slot` node views).

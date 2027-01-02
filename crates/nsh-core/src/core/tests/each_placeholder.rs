@@ -1209,3 +1209,82 @@ fn bench_each_placeholder_replace() {
         );
     }
 }
+
+thread_local! {
+    static SHOWS_LINE: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+}
+
+/// Forty rows, and after them, while it is shown, a line over them all, in
+/// a scroll view that shows ten.
+#[component]
+fn RowsUnderALine() -> impl IntoElement {
+    let shown = signal(false);
+    SHOWS_LINE.with(|s| s.set(Some(shown)));
+    let list = move || {
+        let mut list: Vec<u32> = (0..40).collect();
+        list.extend(shown.get().then_some(LINE));
+        list
+    };
+    scroll()
+        .w(px(300.0))
+        .h(px(200.0))
+        .child(
+            view()
+                .test_id("rows")
+                .relative()
+                .child(crate::element::each_with_eager(
+                    list,
+                    |n| *n,
+                    |n| *n == LINE,
+                    |n, _| {
+                        let n = n.get_untracked();
+                        let row = view().test_id(&format!("row-{n}"));
+                        if n == LINE {
+                            row.absolute().inset(px(0.0))
+                        } else {
+                            row.h(px(20.0))
+                        }
+                    },
+                )),
+        )
+}
+
+/// The item of [`RowsUnderALine`] that is its line.
+const LINE: u32 = 1000;
+
+/// A row that is not in the flow is made with its list, past the rows made
+/// at once and with others still waiting: a placeholder in the flow would
+/// make the list a row higher until the line's place came near.
+#[test]
+fn an_eager_row_is_made_past_the_rows_that_wait() {
+    let mut c = core();
+    c.mount_root(&Root::of::<RowsUnderALine>());
+    while c.commit().is_some() {}
+    let shown = SHOWS_LINE.with(Cell::get).expect("the signal");
+    let rows = find_by_test_id(&c, "rows").expect("rows");
+    let line = format!("row-{LINE}");
+    let waiting = |c: &Core<FakeEngine>| {
+        let key = c.key(rows).unwrap();
+        let children = &c.nodes[key as usize].children;
+        children
+            .iter()
+            .filter(|&&k| c.nodes[k as usize].placeholder)
+            .count()
+    };
+    let height = |c: &Core<FakeEngine>| c.measure(rows).unwrap().frame.size.height;
+    let (rows_waiting, high) = (waiting(&c), height(&c));
+    assert!(rows_waiting > 0, "the last rows wait");
+    for show in [true, false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            shown.set(show);
+        }
+        while c.commit().is_some() {}
+        assert_eq!(find_by_test_id(&c, &line).is_some(), show);
+        assert_eq!(waiting(&c), rows_waiting, "shown: {show}");
+        assert_eq!(height(&c), high, "shown: {show}");
+    }
+    let id = find_by_test_id(&c, &line).unwrap();
+    assert_eq!(c.measure(id).unwrap().frame.size.height, high);
+    assert_eq!(logical_children_ids(&c, rows).last(), Some(&id));
+}

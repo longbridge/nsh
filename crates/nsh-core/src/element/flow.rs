@@ -459,9 +459,29 @@ where
     K: Hash + Eq + Clone + 'static,
     E: IntoElements,
 {
+    each_with_eager(items, key, |_| false, row)
+}
+
+/// [`each`], the rows of the items `eager` holds for made with their list
+/// wherever they are in it. A lazy row waits as a placeholder, a view in
+/// the flow that is sized as the rows beside it; one placed absolutely
+/// takes no room there, and its placeholder would.
+#[doc(hidden)]
+pub fn each_with_eager<T, K, E>(
+    items: impl IntoReactive<Vec<T>>,
+    key: impl Fn(&T) -> K + 'static,
+    eager: fn(&T) -> bool,
+    row: impl Fn(ReadSignal<T>, ReadSignal<usize>) -> E + 'static,
+) -> AnyElement
+where
+    T: Clone + PartialEq + 'static,
+    K: Hash + Eq + Clone + 'static,
+    E: IntoElements,
+{
     region(Region::Each(Rc::new(Rows {
         items: items.into_reactive(),
         key: Box::new(key),
+        eager,
         row: Rc::new(move |item, index| row(item, index).into_elements()),
         state: RefCell::new(RowsState {
             rows: Vec::new(),
@@ -510,6 +530,8 @@ impl<T: 'static, K> Default for RowsState<T, K> {
 struct Rows<T: 'static, K> {
     items: Reactive<Vec<T>>,
     key: Box<dyn Fn(&T) -> K>,
+    /// Whether an item's row is made at once, also where rows are lazy.
+    eager: fn(&T) -> bool,
     row: RowFn<T>,
     /// The live rows and pending-placeholder index.
     state: RefCell<RowsState<T, K>>,
@@ -863,7 +885,8 @@ impl<T: Clone + PartialEq + 'static, K: Hash + Eq + Clone + 'static> Rows<T, K> 
                     None => {
                         let id = self.next.get();
                         self.next.set(id + 1);
-                        let (live, elements) = if self.lazy.get() && index >= EAGER_ROWS {
+                        let waits = self.lazy.get() && index >= EAGER_ROWS && !(self.eager)(&item);
+                        let (live, elements) = if waits {
                             let elements = placeholder_row(
                                 &mut out,
                                 id,

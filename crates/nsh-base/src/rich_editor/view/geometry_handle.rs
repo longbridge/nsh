@@ -229,7 +229,10 @@ mod tests {
             SelectionRange, TextSelection,
         },
         transform::Mappable,
-        view::{EditorSession, NodeViews, geometry::TextGeo},
+        view::{
+            EditorSession, NodeViews,
+            geometry::{TableScroll, TextGeo},
+        },
     };
 
     fn fixture(x: f32, plugins: Vec<Plugin>) -> LocalGeometry {
@@ -346,11 +349,14 @@ mod tests {
         assert_eq!(proxy.node_rect(99), None);
         assert_eq!(proxy.table_viewport(0), None);
 
-        local
-            .geo
-            .borrow_mut()
-            .table_scroll
-            .insert(1, (px(12.0), px(40.0)));
+        local.geo.borrow_mut().table_scroll.insert(
+            1,
+            TableScroll {
+                offset: px(12.0),
+                width: px(40.0),
+                grid: px(0.0),
+            },
+        );
         assert_eq!(
             proxy.table_viewport(0),
             Some(Bounds::new(

@@ -198,6 +198,18 @@ pub(crate) struct TextGeo {
     pub(crate) geometry: Option<TextGeometry>,
 }
 
+/// A table's horizontal scroll view.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct TableScroll {
+    /// How far its content is scrolled from the left.
+    pub(crate) offset: Points,
+    /// The width it shows.
+    pub(crate) width: Points,
+    /// Where the grid begins in its content: right to left, a grid narrower
+    /// than its content begins at the content's other end.
+    pub(crate) grid: Points,
+}
+
 /// The geometry of a rendered document.
 #[derive(Default)]
 pub(crate) struct Geometry {
@@ -223,8 +235,8 @@ pub(crate) struct Geometry {
     /// its frame is measured in that holder (a `details` summary, beside
     /// its marker): added to its frame's origin.
     pub(crate) holders: HashMap<u64, Point<Points>>,
-    /// Horizontal scroll offset and visible width of each independently scrolling grid.
-    pub(crate) table_scroll: HashMap<u64, (Points, Points)>,
+    /// The horizontal scroll view of each table that has one.
+    pub(crate) table_scroll: HashMap<u64, TableScroll>,
     pub(crate) table_scroll_handles: HashMap<u64, ElementRef>,
     /// The textblocks, by block id.
     pub(crate) texts: rustc_hash::FxHashMap<u64, TextGeo>,
@@ -575,12 +587,12 @@ impl Geometry {
     }
 
     pub(crate) fn table_viewport(&self, id: u64) -> Option<Bounds<Points>> {
-        let (offset, width) = self.table_scroll.get(&id)?;
+        let scroll = self.table_scroll.get(&id)?;
         let original = self.origin(id)?;
         let (_, grid) = self.frames.get(&id)?;
         Some(Bounds::new(
-            Point::new(original.x + *offset, original.y),
-            Size::new(*width, grid.size.height),
+            Point::new(original.x - scroll.grid + scroll.offset, original.y),
+            Size::new(scroll.width, grid.size.height),
         ))
     }
 
