@@ -74,7 +74,8 @@ While it has the focus:
 
 A letter is the one the layout types on the key, as the keymap matches it (Ctrl+A on AZERTY is `ctrl+a`); digits and
 punctuation are read from their physical position where the platform reports one, so Shift+1 is `shift+1`, not `!`.
-Held keys repeat nothing.
+Held keys repeat nothing. Keys during input-method composition change nothing, nor do dead keys and AltGr without
+Control, Alt or Command.
 
 ## Props
 

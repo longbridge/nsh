@@ -623,6 +623,9 @@ impl FileDrop {
 struct FileDrag {
     session: Option<Weak<AnyObject>>,
     current: FileDrop,
+    /// Where this view last heard the drag is (`onFileDragOver`): UIKit
+    /// repeats `dropInteraction:sessionDidUpdate:` while a drag rests.
+    over: std::cell::Cell<Option<nsh_core::MouseEvent>>,
 }
 
 impl FileDrag {
@@ -1350,6 +1353,7 @@ impl NshView {
         }
         drag.current.drag += 1;
         drag.session = Some(Weak::from(session));
+        drag.over.set(None);
         true
     }
 
@@ -1357,6 +1361,7 @@ impl NshView {
         let mut state = self.ivars().file_drag.borrow_mut();
         let drag = state.as_mut().filter(|d| d.over(session))?;
         drag.session = None;
+        drag.over.set(None);
         Some(drag.current.clone())
     }
 
@@ -1368,7 +1373,26 @@ impl NshView {
         } else {
             drag.current.drag += 1;
         }
+        drag.over.set(None);
         drag.current.clone()
+    }
+
+    pub(crate) fn active_file_drag(&self, session: &AnyObject) -> Option<FileDrop> {
+        self.ivars()
+            .file_drag
+            .borrow()
+            .as_ref()
+            .filter(|d| d.over(session))
+            .map(|d| d.current.clone())
+    }
+
+    pub(crate) fn file_drag_moved(&self, drag: &FileDrop, event: nsh_core::MouseEvent) -> bool {
+        self.ivars().file_drag.borrow().as_ref().is_some_and(|d| {
+            d.session.is_some()
+                && drag.same_listener(&d.current)
+                && drag.same_drag(&d.current)
+                && nsh_core::input::file_drag_moved(&d.over, event)
+        })
     }
 
     pub(crate) fn current_file_drop(&self) -> Option<FileDrop> {
@@ -1657,6 +1681,13 @@ impl NshView {
         let ivars = self.ivars();
         let menu = ivars.events.get().contains(EventKind::Menu);
         menu.then(|| ivars.props.borrow().href.clone())?
+    }
+
+    /// The view is a `ContextMenu`'s trigger in a linked image
+    /// (`ViewProps::context_menu_trigger`), and not `disabled`.
+    pub(crate) fn is_menu_trigger(&self) -> bool {
+        let props = self.ivars().props.borrow();
+        props.context_menu_trigger && !props.disabled
     }
 
     /// The view is a text that continues the one before it
@@ -2592,5 +2623,58 @@ mod tests {
         );
         let (start, end) = fading_edges(fade, Points(200.0), Points(150.0), Points(0.0));
         assert_eq!(fade_stops(start, end, 200.0), None);
+    }
+
+    /// `onFileDragOver` reports each new position once per active drag, ignores
+    /// stale drags after leave, drop or listener reset, and fires again when a
+    /// drag re-enters at the same point.
+    #[test]
+    fn file_drag_over_deduplicates_and_resets_across_sessions() {
+        // SAFETY: the view lives on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = NshView::new(mtm);
+        let session_a: Retained<AnyObject> = Retained::into_super(NSObject::new());
+        let session_b: Retained<AnyObject> = Retained::into_super(NSObject::new());
+        let at = |x: f32, y: f32| {
+            let p = nsh_core::geometry::point(Points(x), Points(y));
+            nsh_core::MouseEvent::new(p, p, Default::default(), None)
+        };
+
+        assert!(view.active_file_drag(&session_a).is_none());
+        assert!(view.file_drag_entered(&session_a));
+        assert!(!view.file_drag_entered(&session_a));
+        let drag_a = view.active_file_drag(&session_a).expect("active drag");
+        assert!(view.active_file_drag(&session_b).is_none());
+
+        assert!(view.file_drag_moved(&drag_a, at(10.0, 20.0)));
+        assert!(!view.file_drag_moved(&drag_a, at(10.0, 20.0)));
+        assert!(view.file_drag_moved(&drag_a, at(15.0, 20.0)));
+
+        assert!(view.take_file_drag(&session_a).is_some());
+        assert!(view.active_file_drag(&session_a).is_none());
+        assert!(!view.file_drag_moved(&drag_a, at(20.0, 20.0)));
+
+        // Re-entering at the last reported point fires again; the ended drag
+        // handle is ignored.
+        assert!(view.file_drag_entered(&session_a));
+        let drag_a2 = view.active_file_drag(&session_a).expect("re-entered drag");
+        assert!(!view.file_drag_moved(&drag_a, at(25.0, 20.0)));
+        assert!(view.file_drag_moved(&drag_a2, at(15.0, 20.0)));
+
+        let committed = view.commit_file_drop(&session_a);
+        assert!(committed.same_drag(&drag_a2));
+        assert!(!view.file_drag_moved(&drag_a2, at(30.0, 20.0)));
+
+        assert!(view.file_drag_entered(&session_b));
+        let drag_b = view.active_file_drag(&session_b).expect("second session");
+        assert!(view.file_drag_moved(&drag_b, at(15.0, 20.0)));
+
+        // Clearing `FileDrop` starts a new listener epoch: a stale handle with
+        // the same drag counter (1) cannot fire on the new listener.
+        view.set_events(EventMask::default());
+        assert!(view.active_file_drag(&session_b).is_none());
+        assert!(view.file_drag_entered(&session_b));
+        assert!(!view.file_drag_moved(&drag_a, at(40.0, 20.0)));
+        assert!(!view.file_drag_moved(&drag_b, at(40.0, 20.0)));
     }
 }

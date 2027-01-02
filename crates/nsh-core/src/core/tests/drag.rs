@@ -422,14 +422,19 @@ fn a_press_on_a_source_that_left_starts_no_drag() {
 #[test]
 fn a_destination_that_left_hears_no_leave() {
     use PointerType::Mouse;
-    for ops in leaves(4) {
+    let later = leaves(4).into_iter().map(|ops| (ops, true));
+    let at_once = leaves(4).into_iter().map(|ops| (ops, false));
+    for (ops, commits) in later.chain(at_once) {
         let mut c = board();
         send(&mut c, TouchPhase::Start, Mouse, 10.0);
         // Over 4, past 8 in it.
         send(&mut c, TouchPhase::Move, Mouse, 110.0);
         assert_eq!(drag_events(&mut c)[0], (4, EventKind::DragEnter, 0.0));
         apply(&mut c, ops);
-        c.commit();
+        // The pointer may move before the next frame too.
+        if commits {
+            c.commit();
+        }
         send(&mut c, TouchPhase::Move, Mouse, 120.0);
         send(&mut c, TouchPhase::End, Mouse, 120.0);
         assert!(drag_events(&mut c).is_empty());
