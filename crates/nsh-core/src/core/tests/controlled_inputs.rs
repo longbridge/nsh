@@ -548,6 +548,40 @@ struct Apart {
     count: u32,
 }
 
+/// What the app hears of an input's text event; `None`: what was reported.
+fn told_text(
+    c: &mut Core<FakeEngine>,
+    id: NodeId,
+    kind: EventKind,
+    (text, count): (&str, u32),
+) -> Option<String> {
+    let reported = text.to_owned();
+    let payload = EventPayload::Text {
+        text: reported,
+        count,
+    };
+    match c.event_target(id, kind, payload).1 {
+        EventPayload::Text { text: heard, .. } => (heard != text).then_some(heard),
+        _ => unreachable!(),
+    }
+}
+
+/// An edit, as the engine hands it on.
+fn heard(c: &mut Core<FakeEngine>, id: NodeId, text: &str, count: u32) -> Option<String> {
+    c.input_changed(id, text, count);
+    told_text(c, id, EventKind::ChangeText, (text, count))
+}
+
+fn returned(c: &mut Core<FakeEngine>, text: &str, count: u32) -> Option<String> {
+    told_text(c, 2, EventKind::SubmitEditing, (text, count))
+}
+
+/// The app hears that an input method composes, or stopped.
+fn told(c: &mut Core<FakeEngine>, composing: bool) {
+    let map = vec![("composing", PayloadValue::Bool(composing))];
+    c.event_target(2, EventKind::CompositionChange, EventPayload::Map(map));
+}
+
 impl Apart {
     fn new() -> Self {
         let mut core = core();
@@ -573,13 +607,13 @@ impl Apart {
     /// An input method composes, and the app listens.
     fn composes(&mut self) {
         self.listen(true);
-        self.core.input_composition_told(2, true);
+        told(&mut self.core, true);
     }
 
     /// The user's edit leaves `text` in the platform; what the app hears.
     fn edit(&mut self, text: &str) -> String {
         self.count += 1;
-        let moved = self.core.input_changed(2, text, self.count);
+        let moved = heard(&mut self.core, 2, text, self.count);
         moved.unwrap_or_else(|| text.to_owned())
     }
 
@@ -858,12 +892,12 @@ fn a_value_that_answers_a_composition_the_app_was_told_of_is_dropped() {
     app.edit("abcd");
     app.composes();
     let (_, held) = app.set("held").unwrap();
-    app.core.input_composition_told(2, false);
+    told(&mut app.core, false);
     app.take(held);
     app.composes();
     app.set("stale").unwrap();
     assert_eq!(app.edit("held\u{597d}"), "held\u{597d}");
-    app.core.input_composition_told(2, false);
+    told(&mut app.core, false);
     // Set once it ended, a value takes the text's place again.
     app.set("").unwrap();
     assert_eq!(app.edit("held\u{597d}t"), "t");
@@ -903,7 +937,7 @@ fn a_composition_nobody_is_told_of_any_more_answers_nothing() {
         app.edit("one");
         app.listen(false);
         if late {
-            app.core.input_composition_told(2, true);
+            told(&mut app.core, true);
         }
         app.set("/").unwrap();
         assert_eq!(app.edit("onet"), "/t", "{late}");
@@ -916,12 +950,12 @@ fn return_before_the_apps_text_arrived_submits_the_apps_text() {
     app.edit("one");
     app.set("").unwrap();
     app.edit("onetwo");
-    let submitted = app.core.input_submitted(2, "onetwo", app.count);
+    let submitted = returned(&mut app.core, "onetwo", app.count);
     assert_eq!(submitted.as_deref(), Some("two"));
     let (_, count) = app.sent().unwrap();
     app.take(count);
     app.edit("two!");
-    assert_eq!(app.core.input_submitted(2, "two!", app.count), None);
+    assert_eq!(returned(&mut app.core, "two!", app.count), None);
 }
 
 #[test]
@@ -933,7 +967,7 @@ fn a_bound_value_hears_the_edit_on_what_the_app_wrote() {
     assert_eq!(field.told().as_deref(), Some(""));
     // The key landed first: the platform did not take it.
     field.count = held + 1;
-    let moved = field.core.input_changed(field.input, "onet", field.count);
+    let moved = heard(&mut field.core, field.input, "onet", field.count);
     let (text, count) = (moved.unwrap(), field.count);
     let payload = EventPayload::Text { text, count };
     field
@@ -948,7 +982,7 @@ fn a_draft_typed_and_sent_in_one_turn_goes_too() {
     // last: only that is sent.
     let mut field = Field::of::<Kept>();
     for (text, count) in [("o", 1), ("on", 2), ("one", 3)] {
-        assert_eq!(field.core.input_changed(field.input, text, count), None);
+        assert_eq!(heard(&mut field.core, field.input, text, count), None);
         let text = text.to_owned();
         let payload = EventPayload::Text { text, count };
         field
@@ -960,7 +994,7 @@ fn a_draft_typed_and_sent_in_one_turn_goes_too() {
     let held = field.count;
     assert_eq!(field.told().as_deref(), Some(""));
     // The key landed before that value.
-    let moved = field.core.input_changed(field.input, "onet", held + 1);
+    let moved = heard(&mut field.core, field.input, "onet", held + 1);
     assert_eq!(moved.as_deref(), Some("t"));
 }
 
@@ -1047,8 +1081,8 @@ fn a_second_return_before_a_recalled_draft_is_emptied_sends_nothing() {
     app.edit("o");
     let (_, count) = app.set("recalled").unwrap();
     app.take(count);
-    assert_eq!(app.core.input_submitted(2, "recalled", app.count), None);
+    assert_eq!(returned(&mut app.core, "recalled", app.count), None);
     app.set("").unwrap();
-    let submitted = app.core.input_submitted(2, "recalled", app.count);
+    let submitted = returned(&mut app.core, "recalled", app.count);
     assert_eq!(submitted.as_deref(), Some(""));
 }

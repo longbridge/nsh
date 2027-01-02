@@ -32,7 +32,7 @@ pub(super) struct Typed {
     /// The platform was not sent the value yet.
     unsent: bool,
     /// The app was told of a composition that has not ended
-    /// ([`Core::input_composition_told`]).
+    /// (`onCompositionChange`).
     composing: bool,
     /// The last texts reported, as the platform had them and as the app heard
     /// of them, by length and last bytes: an app that writes one of them back
@@ -254,13 +254,16 @@ impl<M: TextEngine> Core<M> {
     ///
     /// The app may have replaced the text before it heard of this edit: the
     /// platform drops that value, as the user typed since. The edit is then
-    /// made on the app's text instead, which is sent again, and returned: the
-    /// text the app hears of, as if its value had arrived before the key.
-    pub fn input_changed(&mut self, id: NodeId, text: &str, count: u32) -> Option<String> {
-        let key = self.key(id).ok()?;
+    /// made on the app's text instead, which is sent again; the app hears of
+    /// that text ([`Self::event_target`]), as if its value had arrived before
+    /// the key.
+    pub fn input_changed(&mut self, id: NodeId, text: &str, count: u32) {
+        let Ok(key) = self.key(id) else { return };
         let node = &mut self.nodes[key as usize];
         let resent = node.dirty & dirty::INPUT_VALUE != 0;
-        let input = node.input.as_mut()?;
+        let Some(input) = node.input.as_mut() else {
+            return;
+        };
         input.value_sent();
         input.count = count;
         let serial = crate::input_count::serial(count);
@@ -287,12 +290,40 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, dirty::INPUT_VALUE);
         }
         self.typed_over(id);
-        moved
+    }
+
+    /// What the app hears of an input's event `kind`, in place of what its
+    /// platform reports: an edit or a Return of a text the app had replaced is
+    /// one of the app's text.
+    pub(super) fn input_event(&mut self, id: NodeId, kind: EventKind, payload: &mut EventPayload) {
+        match (kind, payload) {
+            (EventKind::ChangeText, EventPayload::Text { text, .. }) => {
+                let input =
+                    (self.key(id).ok()).and_then(|key| self.nodes[key as usize].input.as_ref());
+                if let Some(input) = input
+                    && input.value != *text
+                {
+                    text.clone_from(&input.value);
+                }
+            }
+            (EventKind::SubmitEditing, EventPayload::Text { text, count }) => {
+                if let Some(value) = self.submitted(id, text, *count) {
+                    *text = value;
+                }
+            }
+            (EventKind::CompositionChange, EventPayload::Map(map)) => {
+                let composing = (map.iter()).any(|(name, value)| {
+                    *name == "composing" && *value == PayloadValue::Bool(true)
+                });
+                self.composition_told(id, composing);
+            }
+            _ => {}
+        }
     }
 
     /// Return in input `id`, which shows `text`: the text the app gave it
     /// instead, when the platform had not taken that yet.
-    pub fn input_submitted(&self, id: NodeId, text: &str, count: u32) -> Option<String> {
+    fn submitted(&self, id: NodeId, text: &str, count: u32) -> Option<String> {
         let key = self.key(id).ok()?;
         let input = self.nodes[key as usize].input.as_ref()?;
         let serial = crate::input_count::serial(count);
@@ -330,8 +361,7 @@ impl<M: TextEngine> Core<M> {
     /// The app hears (`onCompositionChange`) that an input method composes in
     /// input `id`, or stopped: a value it sets in between answers that. Not
     /// every platform reports what the input shows ([`Self::input_composing`]).
-    #[doc(hidden)]
-    pub fn input_composition_told(&mut self, id: NodeId, composing: bool) {
+    pub(super) fn composition_told(&mut self, id: NodeId, composing: bool) {
         let Ok(key) = self.key(id) else { return };
         let node = &mut self.nodes[key as usize];
         // Its end is told to a listener only: one on its way as the app

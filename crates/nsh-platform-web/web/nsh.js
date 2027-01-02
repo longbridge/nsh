@@ -12080,7 +12080,7 @@ class Player {
     const field = el?._field;
     if (!field) return;
     // The low bits count edits, the rest number the value (nsh-core's
-    // `input_count`), also when it is the text shown.
+    // `EventPayload::Text`), also when it is the text shown.
     if ((count & 0xffffff) < (field._count & 0xffffff)) {
       (this.staleValues ??= new Set()).add(id);
       return;

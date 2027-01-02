@@ -3,17 +3,18 @@
 //! bits). The serial tells the core which text an edit was made on.
 
 /// The bits that count edits.
-pub const EDITS: u32 = (1 << 24) - 1;
+pub(crate) const EDITS: u32 = (1 << 24) - 1;
 
 /// Whether a value sent with `count` is based on fewer edits than the user
 /// made in the input, whose own count is `held`. An input that takes the
 /// value takes `count` with it, also when it shows that text already.
-pub const fn is_stale(count: u32, held: u32) -> bool {
+#[cfg(test)]
+pub(crate) const fn is_stale(count: u32, held: u32) -> bool {
     count & EDITS < held & EDITS
 }
 
 /// Whether two counts are of the same edit, whatever value each names.
-pub const fn same_edits(a: u32, b: u32) -> bool {
+pub(crate) const fn same_edits(a: u32, b: u32) -> bool {
     a & EDITS == b & EDITS
 }
 

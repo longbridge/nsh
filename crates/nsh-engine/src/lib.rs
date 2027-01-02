@@ -8191,21 +8191,8 @@ fn handle_in_app_points<M: TextEngine>(
             };
             // The core tracks input text for layout and to recognize stale
             // values (from JS and from Rust components alike).
-            // An edit of a text the app replaced meanwhile goes on as one of
-            // the app's text.
-            if let EventPayload::Text { text, count } = &mut payload {
-                let moved = match event {
-                    EventKind::ChangeText => state.core.input_changed(id, text, *count),
-                    EventKind::SubmitEditing => state.core.input_submitted(id, text, *count),
-                    _ => None,
-                };
-                if let Some(moved) = moved {
-                    *text = moved;
-                }
-            }
-            if event == EventKind::CompositionChange {
-                let composing = composes(&payload);
-                state.core.input_composition_told(id, composing);
+            if let (EventKind::ChangeText, EventPayload::Text { text, count }) = (event, &payload) {
+                state.core.input_changed(id, text, *count);
             }
             // The platform knows the caret in the input, the core where
             // the input is.

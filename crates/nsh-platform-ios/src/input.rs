@@ -16,7 +16,6 @@ use nsh_core::{
     ReturnKeyType, SubmitBehavior, TextAlign,
     element::PropEnum,
     geometry::{point, px, size},
-    input_count,
     platform::Os,
     text_edit::{clip_chars, next_cluster},
 };
@@ -45,6 +44,10 @@ use objc2_ui_kit::{
 };
 
 use crate::{target::EventTarget, text};
+
+/// The bits of an input's count that count edits; the rest number the value it
+/// took last (`EventPayload::Text`).
+const EDITS: u32 = 0xff_ffff;
 
 /// Limits shared by both input classes, read synchronously by delegate
 /// callbacks (which cannot wait for the mounter).
@@ -2678,7 +2681,7 @@ impl Input {
         let (edits, current) = (self.count, self.text() == self.known);
         if let Some((text, count)) = self
             .pending
-            .take_if(|(_, count)| current && input_count::same_edits(*count, edits))
+            .take_if(|(_, count)| current && *count & EDITS == edits & EDITS)
         {
             self.composition = None;
             self.count = count;
@@ -3068,13 +3071,13 @@ impl Input {
             return false;
         }
         self.pending = None;
-        let stale = !input_count::same_edits(count, self.count);
+        let stale = count & EDITS != self.count & EDITS;
         self.apply_value(text, count);
         stale
     }
 
     fn apply_value(&mut self, text: &str, count: u32) {
-        if !input_count::same_edits(count, self.count) {
+        if count & EDITS != self.count & EDITS {
             return;
         }
         self.count = count;

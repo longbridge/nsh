@@ -1353,9 +1353,9 @@ pub enum MountItem {
         /// The text.
         text: String,
         /// The input's edit count this value is based on: the platform drops
-        /// it if the user typed since ([`crate::input_count::is_stale`]), and
-        /// takes it as its own count otherwise, also when it shows `text`
-        /// already.
+        /// it if the user typed since (the low 24 bits of its own count are
+        /// higher), and takes it as its own count otherwise, also when it
+        /// shows `text` already.
         count: u32,
     },
     /// Where the text of an input goes (inside padding and border).

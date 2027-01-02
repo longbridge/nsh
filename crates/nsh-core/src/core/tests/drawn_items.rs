@@ -284,7 +284,7 @@ fn taken_over(
 fn only_views_that_hold_something_are_made_anew() {
     let input_cell = |_| input().test_id("held").into_element();
     assert_eq!(
-        taken_over(input_cell, |c, id| drop(c.input_changed(id, "draft", 1))),
+        taken_over(input_cell, |c, id| c.input_changed(id, "draft", 1)),
         [true, false]
     );
     assert_eq!(
