@@ -18,7 +18,7 @@ export function createLinkMenu(editor: RichEditorSession, revision: () => number
   const draft = signal("");
   const href = () => {
     void revision();
-    const value = (editor.getAttributes("link") as { href?: unknown }).href;
+    const value = editor.getAttributes("link").href;
     return typeof value === "string" ? value : "";
   };
   const inLink = () => {

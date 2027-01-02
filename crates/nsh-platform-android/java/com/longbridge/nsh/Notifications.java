@@ -124,7 +124,7 @@ final class Notifications {
                 if (icon.isEmpty()) {
                     iconWaits.remove(id);
                     answerShown(mounter, request,
-                            show(context, id, title, subtitle, body, silent, sound, actions, null));
+                            show(mounter, id, title, subtitle, body, silent, sound, actions, null));
                     return;
                 }
                 Object wait = new Object();
@@ -132,7 +132,7 @@ final class Notifications {
                 loadIcon(mounter, icon, pixels, bitmap -> {
                     // Shown again or closed since: it counts as shown and replaced.
                     boolean shown = !iconWaits.remove(id, wait)
-                            || show(context, id, title, subtitle, body, silent, sound, actions, bitmap);
+                            || show(mounter, id, title, subtitle, body, silent, sound, actions, bitmap);
                     answerShown(mounter, request, shown);
                 });
                 return;
@@ -390,8 +390,9 @@ final class Notifications {
     }
 
     @SuppressWarnings("deprecation")
-    private static boolean show(Context context, String id, String title, String subtitle, String body, boolean silent,
+    private static boolean show(Mounter mounter, String id, String title, String subtitle, String body, boolean silent,
             String sound, String[][] actions, Bitmap largeIcon) {
+        Context context = mounter.context;
         if (!permission(context).equals("granted")) return false;
         NotificationManager manager = manager(context);
         // The app's sound, a raw resource `nsh package` added; none found plays the default.
@@ -448,10 +449,10 @@ final class Notifications {
         }
         if (largeIcon != null) builder.setLargeIcon(largeIcon);
         if (badge > 0) builder.setNumber(badge);
-        PendingIntent press = pressIntent(context, id, null);
+        PendingIntent press = pressIntent(mounter, id, null);
         if (press != null) builder.setContentIntent(press);
         for (String[] action : actions) {
-            PendingIntent button = pressIntent(context, id, action[0]);
+            PendingIntent button = pressIntent(mounter, id, action[0]);
             if (button == null) break;
             builder.addAction(new Notification.Action.Builder((Icon) null, action[1], button).build());
         }
@@ -465,13 +466,27 @@ final class Notifications {
     }
 
     /**
-     * What a press of the notification {@code id}, or of its button {@code action}, sends: the app's launcher activity
-     * with both in its extras, null for an app without one.
+     * The app's launcher activity as a press in the system's shade opens it, null for an app without one. The press
+     * leads to the app, and its activity hears of one only on top of its task. What is above that of an app on its own
+     * is another app's page, which closes; an embedding app's own pages stay.
      */
-    private static PendingIntent pressIntent(Context context, String id, String action) {
+    static Intent launch(Mounter mounter) {
+        Context context = mounter.context;
         Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
         if (launch == null) return null;
         launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (mounter.ownsSystemBars) launch.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        return launch;
+    }
+
+    /**
+     * What a press of the notification {@code id}, or of its button {@code action}, sends: the app's launcher activity
+     * with both in its extras, null for an app without one.
+     */
+    private static PendingIntent pressIntent(Mounter mounter, String id, String action) {
+        Context context = mounter.context;
+        Intent launch = launch(mounter);
+        if (launch == null) return null;
         launch.putExtra(EXTRA, id);
         launch.putExtra(MARK_EXTRA, mark(context));
         if (action != null) launch.putExtra(ACTION_EXTRA, action);

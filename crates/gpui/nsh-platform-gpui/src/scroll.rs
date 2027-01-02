@@ -1067,6 +1067,14 @@ fn pick(view: &NshView, x: f32, y: f32) -> Option<NshView> {
     hit.or_else(|| inside.then(|| view.clone()))
 }
 
+/// Ends the scroll animation of `view`, and returns where it rests.
+#[cfg(test)]
+pub(crate) fn settle(surface: &Rc<Surface>, view: &NshView) -> Points {
+    let end = surface.clock() * 1000.0 + 10_000.0;
+    let _ = shared::frame(&Host::new(surface, view), end);
+    view.state().scroll.as_ref().unwrap().y
+}
+
 #[cfg(test)]
 mod tests {
     use nsh_core::{Bounds, Point, Points, Size, scroll::KEY_LINE};
