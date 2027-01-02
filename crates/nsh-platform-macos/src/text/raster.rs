@@ -796,6 +796,7 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
     let mut resized: FxHashSet<NodeId> = FxHashSet::default();
     let mut texts: FxHashMap<NodeId, usize> = FxHashMap::default();
     let mut created: FxHashSet<NodeId> = FxHashSet::default();
+    let mut deleted = false;
     for (i, item) in batch.items.iter().enumerate() {
         match item {
             MountItem::Create { id, kind } => {
@@ -887,6 +888,7 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
                 texts.insert(*id, i);
             }
             MountItem::Delete { id } => {
+                deleted = true;
                 state.frames.remove(id);
                 state.parents.remove(id);
                 state.clips.remove(id);
@@ -919,6 +921,15 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
         if !same || resized.contains(id) {
             state.leave(*id);
         }
+    }
+    // One that waits is another by now, moved in its box or gone: it waits
+    // again below, or is drawn when it shows.
+    if !state.waiting.is_empty() && (deleted || !texts.is_empty()) {
+        let frames = &state.frames;
+        state.waiting.retain(|w| {
+            let id = &w.job.id;
+            !texts.contains_key(id) && frames.contains_key(id)
+        });
     }
     state.batches += 1;
     let moves = state.moves(MOVE_AGE);
@@ -3281,6 +3292,46 @@ mod tests {
         assert_eq!(next[0], 6_000 + n);
         let top = 600.0 + 24.0 * n as f32;
         assert!(top > y + 300.0 && top <= y + 400.0, "{top} at {y}");
+    }
+
+    /// A text that waits and is moved in its box is not painted where it was.
+    #[test]
+    fn a_waiting_text_moved_in_its_box_is_not_painted_where_it_was() {
+        let mut list = Scrolled::new();
+        let rows = list.row(6_000, 700.0);
+        let mut moved = rows.last().cloned().expect("its text");
+        assert!(list.batch(100.0, rows).is_empty());
+        if let MountItem::Text { content, .. } = &mut moved {
+            content.origin.x = Points(12.0);
+        }
+        assert!(list.batch(200.0, vec![moved]).is_empty());
+        assert!(list.batch(400.0, vec![]).is_empty());
+    }
+
+    /// Rows that change places and texts with each step wait once each, and
+    /// not at all once they are gone.
+    #[test]
+    fn a_row_that_moves_and_changes_waits_once() {
+        let mut list = Scrolled::new();
+        let rows = [list.row(6_000, 600.0), list.row(6_001, 624.0)].concat();
+        list.batch(1.0, rows);
+        for i in 2..=40u8 {
+            let (a, b) = if i % 2 == 0 {
+                (624.0, 600.0)
+            } else {
+                (600.0, 624.0)
+            };
+            let items = vec![
+                frame_item(6_000, 0.0, a, 100.0, 24.0),
+                list.text(6_000),
+                frame_item(6_001, 0.0, b, 100.0, 24.0),
+                list.text(6_001),
+            ];
+            list.batch(f32::from(i), items);
+            assert_eq!(list.state.waiting.len(), 2);
+        }
+        list.batch(40.0, vec![MountItem::Delete { id: 6_001 }]);
+        assert_eq!(list.state.waiting.len(), 1);
     }
 
     /// What is not painted ahead: rows behind, rows a long step goes past,
