@@ -36,6 +36,19 @@ function change(): void {
     // Scrolled.
     next.splice(0, 3);
     for (let i = 0; i < 3; i++) next.push(`n${random(80)}`);
+  } else if (step % 25 === 17) {
+    // Many more, each once.
+    next.length = 0;
+    for (let i = 0; i < 300; i++) next.push(`m${i}`);
+  } else if (step % 25 === 18) {
+    // Filtered: only some of them, in the same order, one of them moved.
+    const all = next.splice(0);
+    for (const row of all) if (random(4) === 0) next.push(row);
+    next.push(next.splice(3, 1)[0]);
+  } else if (step % 25 === 19) {
+    // All of them again.
+    next.length = 0;
+    for (let i = 0; i < 300; i++) next.push(`m${i}`);
   } else {
     for (let i = random(4); i > 0; i--) next.splice(random(next.length + 1), 0, `n${made++ % 40}`);
     for (let i = random(4); i > 0 && next.length > 0; i--) next.splice(random(next.length), 1);

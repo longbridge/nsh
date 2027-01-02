@@ -211,8 +211,9 @@ function sameKey(a: unknown, b: unknown): boolean {
   return a === b || (a !== a && b !== b);
 }
 
-/** How many rows are passed over in all, looking for the row of an item
- * right after the one before it: what a list scrolls by. */
+/** How many rows are passed over in vain, looking for the row of an item
+ * after the one before it: what a list scrolls by. Those passed for the first
+ * time on the way to the row do not count: each is so once. */
 const PASSED = 64;
 /** Of how many pairs of a row and an item the keys are compared, rather than
  * looked up in a `Map`. */
@@ -298,10 +299,13 @@ class Rows<T> {
       for (let k = 0; k < count; k++) found.push(null);
       return found;
     }
-    // Most rows are where they were, or right after the one before.
+    // Most rows are where they were, or a little after the one before: some
+    // between them may be gone, as in a list that is filtered.
     const without: number[] = [];
     let after = start;
     let passed = 0;
+    // Before which each row was passed already, or is some item's.
+    let reached = start;
     for (let k = 0; k < count; k++) {
       const key = keys[k];
       const same = start + k;
@@ -310,9 +314,12 @@ class Rows<T> {
         row = old[same];
         after = same + 1;
       } else {
+        const before = passed;
         for (let j = after; j < from; j++) {
           if (!old[j].stays && sameKey(old[j].key, key)) {
             row = old[j];
+            passed = before + Math.max(0, Math.min(j, reached) - after);
+            reached = Math.max(reached, j + 1);
             after = j + 1;
             break;
           }
