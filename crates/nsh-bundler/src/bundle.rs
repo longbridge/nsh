@@ -5157,7 +5157,7 @@ mod tests {
              import { shown } from \"lib\";\n\
              if (process.env.NODE_ENV !== \"production\") Toast.show(\"dev\");\n\
              const unused = /* @__PURE__ */ Menu.toString();\n\
-             export const Never = () => <Editor />;\n\
+             const Never = () => <Editor />;\n\
              mount(() => <Button><Text>{shown}</Text></Button>);\n",
         );
         let lib = dir.join("node_modules/lib");
@@ -5182,6 +5182,7 @@ mod tests {
         let options = BundleOptions {
             entry: dir.join("App.tsx"),
             minify: true,
+            ui_sets: vec![nsh_base::registry().into()],
             ..Default::default()
         };
         let used = |bundle: Bundle| {
