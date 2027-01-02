@@ -329,31 +329,35 @@ fn drops(c: &mut Core<FakeEngine>, id: NodeId, kind: EventKind) -> bool {
 
 #[test]
 fn a_finger_held_for_a_view_presses_nothing_around_it() {
-    let mut c = trigger_in_card();
-    touched(&mut c, TouchPhase::Start, 0.0);
-    c.components.executor.hold.set(Some(3));
-    c.set_states(2, crate::tailwind::state::PRESSED);
-    c.commit().unwrap();
-    assert!(drops(&mut c, 2, EventKind::LongPress));
-    assert!(!drops(&mut c, 3, EventKind::LongPress));
-    let command = Command::CancelPress;
-    apply(&mut c, vec![Op::Command { id: 3, command }]);
-    let batch = c.commit().unwrap();
-    assert_eq!(
-        view_style_of(&batch, 2).unwrap().background_color,
-        Color(0xffff_ffff)
-    );
-    // The platform reports the release after the touch's. Another view's
-    // goes on.
-    touched(&mut c, TouchPhase::End, 0.0);
-    assert!(drops(&mut c, 2, EventKind::PressUp));
-    assert!(!drops(&mut c, 4, EventKind::PressUp));
-    // This one brought no `onPress`: what comes after the next frame is
-    // another press.
-    assert!(c.wants_frame());
-    c.run_frame(crate::time::now());
-    assert!(!c.wants_frame());
-    assert!(!drops(&mut c, 2, EventKind::Press));
+    for next_frame in [false, true] {
+        let mut c = trigger_in_card();
+        touched(&mut c, TouchPhase::Start, 0.0);
+        c.components.executor.hold.set(Some(3));
+        c.set_states(2, crate::tailwind::state::PRESSED);
+        c.commit().unwrap();
+        assert!(drops(&mut c, 2, EventKind::LongPress));
+        assert!(!drops(&mut c, 3, EventKind::LongPress));
+        let command = Command::CancelPress;
+        apply(&mut c, vec![Op::Command { id: 3, command }]);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            view_style_of(&batch, 2).unwrap().background_color,
+            Color(0xffff_ffff)
+        );
+        // The platform reports the release after the touch's: the card hears
+        // that its press ended.
+        touched(&mut c, TouchPhase::End, 0.0);
+        assert!(drops(&mut c, 3, EventKind::PressUp));
+        assert!(!drops(&mut c, 2, EventKind::PressUp));
+        assert!(!drops(&mut c, 4, EventKind::Press));
+        // What comes after the next frame is another press.
+        assert!(c.wants_frame());
+        if next_frame {
+            c.run_frame(crate::time::now());
+            assert!(!c.wants_frame());
+        }
+        assert_eq!(drops(&mut c, 2, EventKind::Press), !next_frame);
+    }
 }
 
 #[test]

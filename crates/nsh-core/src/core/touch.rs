@@ -462,9 +462,9 @@ impl<T: TextEngine> Core<T> {
     /// The press going on in view `id` or inside it ends without its
     /// release ([`Command::CancelPress`]): what the platform reports of
     /// its release is dropped until the next press begins, and the views
-    /// pressed there lose their `active:` styles. A press around the view
-    /// ends with it while the finger is held for the view
-    /// ([`crate::element::ElementRef::take_hold`]).
+    /// pressed there lose their `active:` styles. While the finger is held
+    /// for the view ([`crate::element::ElementRef::take_hold`]), so do the
+    /// views around it, which hear their `onPressUp` but no `onPress`.
     pub(super) fn cancel_press(&mut self, id: NodeId) {
         if self.key(id).is_err() {
             return;
@@ -643,11 +643,17 @@ impl<T: TextEngine> Core<T> {
 
     /// Whether a press of view `key` is the one that was cancelled.
     pub(super) fn press_cancelled(&self, key: super::Key) -> bool {
-        let Some(id) = self.components.touch.cancelled else {
-            return false;
-        };
-        let inside = self.key(id).is_ok_and(|outer| self.is_within(key, outer));
-        inside || self.components.executor.hold.get() == Some(id) && self.held_inside(key)
+        let held = self.components.executor.hold.get();
+        self.in_cancelled(key) || self.components.touch.cancelled == held && self.held_inside(key)
+    }
+
+    /// Whether view `key` is inside the view whose press was cancelled.
+    fn in_cancelled(&self, key: super::Key) -> bool {
+        self.components
+            .touch
+            .cancelled
+            .and_then(|id| self.key(id).ok())
+            .is_some_and(|outer| self.is_within(key, outer))
     }
 
     /// Whether the finger is held for a view inside view `key`
@@ -688,15 +694,15 @@ impl<T: TextEngine> Core<T> {
                 self.components.touch.cancelled = None;
                 false
             }
-            EventKind::Press | EventKind::PressUp => {
-                let Ok(key) = self.key(id) else { return false };
-                if !self.press_cancelled(key) {
-                    return false;
-                }
-                if kind == EventKind::Press {
+            // The views around the one the finger is held for heard the press
+            // go in: they hear it go out.
+            EventKind::PressUp => self.key(id).is_ok_and(|key| self.in_cancelled(key)),
+            EventKind::Press => {
+                let cancelled = self.key(id).is_ok_and(|key| self.press_cancelled(key));
+                if cancelled {
                     self.components.touch.cancelled = None;
                 }
-                true
+                cancelled
             }
             _ => false,
         }

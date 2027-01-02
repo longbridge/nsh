@@ -1988,11 +1988,13 @@ struct MenuInCardProps {
 /// presses itself; the text counts them.
 #[component]
 fn MenuInCard(props: MenuInCardProps) -> impl IntoElement {
-    let presses = signal(0);
-    let longs = signal(0);
+    let heard = signal([0; 4]);
+    let hears = move |event: usize| move || heard.update(|n| n[event] += 1);
     let card = view()
         .pt(px(100.0))
-        .on_press(move || presses.update(|n| *n += 1))
+        .on_press_down(hears(0))
+        .on_press_up(hears(1))
+        .on_press(hears(2))
         .child(
             context_menu()
                 .disabled(props.disabled)
@@ -2006,11 +2008,12 @@ fn MenuInCard(props: MenuInCardProps) -> impl IntoElement {
                 .child(menu_item().child(text("Rename"))),
         )
         .child(view().test_id("beside").w(px(200.0)).h(px(40.0)))
-        .child(text(move || format!("p{} l{}", presses.get(), longs.get())));
+        .child(text(move || {
+            let [down, up, press, long] = heard.get();
+            format!("d{down} u{up} p{press} l{long}")
+        }));
     match props.long_press {
-        Some(after) => card
-            .long_press_delay(after)
-            .on_long_press(move || longs.update(|n| *n += 1)),
+        Some(after) => card.long_press_delay(after).on_long_press(hears(3)),
         None => card,
     }
 }
@@ -2037,12 +2040,14 @@ fn a_held_finger_opens_the_menu_and_not_what_is_around_it() {
     for long_press in [None, Some(300.0), Some(500.0)] {
         let mut app = hold_in_card("id:row", long_press, false);
         app.wait_for("Rename").unwrap();
+        app.wait_for("text:d1 u1 p0 l0")
+            .unwrap_or_else(|e| panic!("{long_press:?}: {e}"));
         app.press("Rename").unwrap();
         app.wait_for_gone("Rename", std::time::Duration::from_secs(5))
             .unwrap();
         // The next tap is the card's.
         app.press("id:row").unwrap();
-        app.wait_for("text:p1 l0")
+        app.wait_for("text:d2 u2 p1 l0")
             .unwrap_or_else(|e| panic!("{long_press:?}: {e}"));
     }
 }
@@ -2051,7 +2056,7 @@ fn a_held_finger_opens_the_menu_and_not_what_is_around_it() {
 fn a_hold_that_opens_no_menu_is_for_what_is_around_it() {
     for (selector, disabled) in [("id:row", true), ("id:beside", false)] {
         let mut app = hold_in_card(selector, Some(500.0), disabled);
-        app.wait_for("text:p0 l1")
+        app.wait_for("text:d1 u1 p0 l1")
             .unwrap_or_else(|e| panic!("{selector}: {e}"));
         assert!(!app.shows("Rename"), "{selector}");
     }
