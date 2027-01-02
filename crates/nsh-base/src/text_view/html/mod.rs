@@ -33,6 +33,9 @@ mod tests;
 /// Elements below this depth are not read: the tree is walked recursively,
 /// and malformed or hostile input may nest without bound.
 const MAX_DEPTH: usize = 256;
+/// How many links and formatting elements around a block are read: each is
+/// made again for every block in them, and the input is untrusted.
+const MAX_AROUND: usize = 16;
 
 /// Columns a cell's `colspan` spans at most.
 const MAX_COLSPAN: usize = 64;
@@ -476,7 +479,15 @@ impl<'p> Reader<'p> {
                     .into_iter()
                     .find(|c| element_name(c) == Some("summary"));
                 let summary_content = match &summary {
-                    Some(summary) => self.inline_content(summary, depth),
+                    Some(summary) => {
+                        // A press on it opens the section, as in a browser,
+                        // not the link around that.
+                        let around = self.around.clone();
+                        self.around.retain(|node| element_name(node) != Some("a"));
+                        let content = self.inline_content(summary, depth);
+                        self.around = around;
+                        content
+                    }
                     None => Vec::new(),
                 };
                 let children = self.blocks_of(node, depth, summary.as_ref());
@@ -529,7 +540,8 @@ impl<'p> Reader<'p> {
                 self.flush(flow);
                 let start = flow.blocks.len();
                 let around = self.around.len();
-                if formatted(node, Vec::new).is_some() && !is_bold_off(node) {
+                if around < MAX_AROUND && formatted(node, Vec::new).is_some() && !is_bold_off(node)
+                {
                     self.around.push(node.clone());
                 }
                 if depth < MAX_DEPTH {

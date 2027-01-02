@@ -975,6 +975,22 @@ fn links_and_formatting_around_blocks_are_around_their_content() {
             p(vec![t("new")]),
         ]
     );
+    // A section's summary opens the section, not the link.
+    assert_eq!(
+        doc("<a href=\"/x\"><b><details><summary>More</summary><p>text</p></details></b></a>"),
+        [Block::Details {
+            open: false,
+            summary: vec![Inline::Strong {
+                content: vec![t("More")]
+            }],
+            children: vec![p(vec![link(
+                "/x",
+                vec![Inline::Strong {
+                    content: vec![t("text")]
+                }]
+            )])],
+        }]
+    );
     // A link holds no link: a cell with its own keeps it.
     let blocks = doc(concat!(
         "<a href=\"/all\"><table><tr><td>All</td><td></td>",
@@ -991,6 +1007,23 @@ fn links_and_formatting_around_blocks_are_around_their_content() {
             TableCell::new(vec![t("by "), link("/ann", vec![t("Ann")])]),
         ]]
     );
+}
+
+/// Each element around a block is made again for every block in it: the
+/// input is untrusted, so only so many are read.
+#[test]
+fn formatting_around_blocks_is_bounded() {
+    let blocks = doc(&format!("{}<div><p>x</p></div>", "<b>".repeat(200)));
+    let [Block::Paragraph { content, .. }] = &blocks[..] else {
+        panic!("{blocks:?}");
+    };
+    let mut content = content;
+    let mut around = 0;
+    while let [Inline::Strong { content: inner }] = &content[..] {
+        content = inner;
+        around += 1;
+    }
+    assert_eq!((around, &content[..]), (16, &[t("x")][..]));
 }
 
 #[test]
