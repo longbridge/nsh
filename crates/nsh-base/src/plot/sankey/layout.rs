@@ -754,16 +754,12 @@ fn compute_link_breadths(graph: &mut Graph) {
         let node_y0 = node.y0;
         let node_height = node.y1 - node.y0;
 
-        let outgoing: f64 = node
-            .source_links
-            .iter()
-            .map(|&link| graph.links[link].value)
-            .sum();
+        let (unit, outgoing) = scaled_sum(&graph.links, &node.source_links);
         let mut y0 = node_y0;
         for i in 0..graph.nodes[index].source_links.len() {
             let link = &mut graph.links[graph.nodes[index].source_links[i]];
             let width = if outgoing > 0. {
-                (link.value / outgoing) as f32 * node_height
+                ((link.value / unit) / outgoing) as f32 * node_height
             } else {
                 0.
             };
@@ -772,17 +768,12 @@ fn compute_link_breadths(graph: &mut Graph) {
             y0 += width;
         }
 
-        let node = &graph.nodes[index];
-        let incoming: f64 = node
-            .target_links
-            .iter()
-            .map(|&link| graph.links[link].value)
-            .sum();
+        let (unit, incoming) = scaled_sum(&graph.links, &graph.nodes[index].target_links);
         let mut y1 = node_y0;
         for i in 0..graph.nodes[index].target_links.len() {
             let link = &mut graph.links[graph.nodes[index].target_links[i]];
             let width = if incoming > 0. {
-                (link.value / incoming) as f32 * node_height
+                ((link.value / unit) / incoming) as f32 * node_height
             } else {
                 0.
             };
@@ -791,6 +782,24 @@ fn compute_link_breadths(graph: &mut Graph) {
             y1 += width;
         }
     }
+}
+
+/// Sum the values of `indices`, rescaling by the largest value when the raw
+/// sum overflows `f64::MAX`. Returns `(unit, sum)` with `unit == 1.0` for
+/// finite sums so ordinary values take the unscaled path.
+fn scaled_sum(links: &[LinkLayout], indices: &[usize]) -> (f64, f64) {
+    let sum: f64 = indices.iter().map(|&link| links[link].value).sum();
+    if sum.is_infinite() {
+        let unit = indices
+            .iter()
+            .map(|&link| links[link].value)
+            .fold(0.0, f64::max);
+        if unit > 0.0 && unit.is_finite() {
+            let scaled: f64 = indices.iter().map(|&link| links[link].value / unit).sum();
+            return (unit, scaled);
+        }
+    }
+    (1.0, sum)
 }
 
 /// The outline of a link's ribbon (`gpui-base`'s `sankey_link_path`,
@@ -929,6 +938,63 @@ mod tests {
                 .iter()
                 .all(|l| l.y0.is_finite() && l.y1.is_finite())
         );
+    }
+
+    #[test]
+    fn overflowing_link_sums_keep_proportional_ribbon_widths() {
+        // Middle node (2) has both incoming and outgoing sums past `f64::MAX`
+        // (`1.2e308 + 0.6e308 = f64::INFINITY`). Both sides should still keep
+        // positive, proportional ribbon widths covering the node height.
+        let graph = Generator {
+            node_width: 10.,
+            ..sized(200., 100.)
+        }
+        .layout(
+            5,
+            &links(&[
+                (0, 2, 1.2e308),
+                (1, 2, 0.6e308),
+                (2, 3, 1.2e308),
+                (2, 4, 0.6e308),
+            ]),
+        )
+        .unwrap();
+
+        let middle = &graph.nodes[2];
+        let height = middle.y1 - middle.y0;
+        assert!(height.is_finite() && height > 0.);
+
+        // Fan-in side: links 0 (1.2e308) and 1 (0.6e308) fill `middle` in 2:1 ratio.
+        let in_major = &graph.links[0];
+        let in_minor = &graph.links[1];
+        assert!(in_major.target_width > 0. && in_minor.target_width > 0.);
+        assert!((in_major.target_width + in_minor.target_width - height).abs() < EPSILON);
+        assert!((in_major.target_width / in_minor.target_width - 2.).abs() < EPSILON);
+
+        let mut y = middle.y0;
+        for &l in &middle.target_links {
+            let link = &graph.links[l];
+            assert!((link.y1 - (y + link.target_width / 2.)).abs() < EPSILON);
+            y += link.target_width;
+        }
+        assert!((y - middle.y1).abs() < EPSILON);
+        assert!(graph.links[middle.target_links[0]].y1 < graph.links[middle.target_links[1]].y1);
+
+        // Fan-out side: links 2 (1.2e308) and 3 (0.6e308) fill `middle` in 2:1 ratio.
+        let out_major = &graph.links[2];
+        let out_minor = &graph.links[3];
+        assert!(out_major.source_width > 0. && out_minor.source_width > 0.);
+        assert!((out_major.source_width + out_minor.source_width - height).abs() < EPSILON);
+        assert!((out_major.source_width / out_minor.source_width - 2.).abs() < EPSILON);
+
+        let mut y = middle.y0;
+        for &l in &middle.source_links {
+            let link = &graph.links[l];
+            assert!((link.y0 - (y + link.source_width / 2.)).abs() < EPSILON);
+            y += link.source_width;
+        }
+        assert!((y - middle.y1).abs() < EPSILON);
+        assert!(graph.links[middle.source_links[0]].y0 < graph.links[middle.source_links[1]].y0);
     }
 
     #[test]

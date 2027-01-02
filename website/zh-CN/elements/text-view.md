@@ -254,7 +254,7 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 ## 查找文字
 
-`searchMatches` 把文档纯文本中的若干范围显示为搜索结果，就像查找栏显示匹配项那样：在字形后面绘制背景（`searchMatch` 部件，半透明琥珀色），`currentSearchMatch` 后面的背景更醒目（`currentSearchMatch` 部件）。粗体和链接保持原有样式。行内代码保留代码字体，只有匹配的字符会变换底色。跨行的匹配会逐行高亮。修改范围或当前匹配项只会重绘匹配项，不会重新排版。在其上选择、复制和点击链接都与其他地方一样。ref 的 `revealRange(range)` 会滚动周围的滚动视图，让包含纯文本中某个范围（传入当前匹配项的范围）的段落显示在中间。
+`searchMatches` 把文档纯文本中的若干范围显示为搜索结果，就像查找栏显示匹配项那样：在字形后面绘制背景（`searchMatch` 部件，半透明琥珀色），`currentSearchMatch` 后面的背景更醒目（`currentSearchMatch` 部件）。粗体和链接保持原有样式。行内代码和键帽（`<kbd>`）保持原有字体，只有匹配的字符会变换底色。跨行的匹配会逐行高亮。修改范围或当前匹配项只会重绘匹配项，不会重新排版。在其上选择、复制和点击链接都与其他地方一样。ref 的 `revealRange(range)` 会滚动周围的滚动视图，让包含纯文本中某个范围（传入当前匹配项的范围）的段落显示在中间。
 
 为 `searchMatch` 部件设置的背景色也会覆盖当前匹配项默认的琥珀色背景。要突出当前匹配项，请为 `currentSearchMatch` 部件设置不同的背景色。
 
@@ -416,7 +416,7 @@ text_view()
 
 ### 链接的菜单
 
-在 iOS 和 Android 上，长按链接或链接图片会打开系统的 context menu，包含 **Open Link** 和 **Copy Link**，不再选中链接的文字。在 iOS 上被抬起的是链接本身，不会加载网页；菜单标题是链接的 scheme、主机和端口。长按其他位置仍然选择文字。
+在 iOS 和 Android 上，长按链接或链接图片会打开系统的 context menu，包含 **Open Link** 和 **Copy Link**，不再选中链接的文字。在 iOS 上被抬起的是链接本身，不会加载网页；菜单标题是链接的 scheme、主机和端口。长按其他位置仍然选择文字。链接里的视图（例如 `renderImage` 画的图片）如果自己监听 `onLongPress` 或带有 [`ContextMenu`](./menu.md)，长按就归这个视图，不打开链接的菜单。
 
 `linkMenus` 为链接设置应用自己的菜单，在这两个平台和桌面平台（右键点击）上都有效。它接受与 [`ContextMenu` 的 `items`](./menu.md) 相同的项：id、文字、图标、子菜单和分组。id 为 `openLink` 和 `copyLink` 的项会打开和复制链接，每次选择都会通过 `onContextMenuSelect` 报告 `id` 和链接的 `url`。
 
@@ -468,7 +468,7 @@ text_view()
 | `renderImage` | `.render_image(\|InContext(image, context)\| ..)` | `TextViewImage`（`Image`），然后是 `TextViewImageContext` | 替换图片（`{ src, alt, title }`）：自己的加载方式、尺寸、点击查看大图。第二个参数说明图片周围的内容：`context.link`（`{ url, title }`）是图片所在的链接。 |
 | `renderCustom` | `.render_custom(\|node\| ..)` | `TextViewCustomNode`（`CustomNode`） | 按 `name` 显示自定义节点（[Markdown 扩展](#markdown-extensions)）。 |
 
-代码块的右上角浮动着操作按钮，外观统一：幽灵按钮，悬停或按下时显示背景；桌面上指针悬停在代码块上时显示，触摸屏上始终显示。`copy` 是内置的：复制代码，并短暂显示一个对勾。其他操作由应用定义：`renderCodeBlockAction` 绘制它们的图标，`onCodeBlockAction` 报告按下（内置的 `copy` 复制后也会报告）。`copy` 与 `Clipboard` 一样写入剪贴板，因此需要应用的 `clipboard` 权限（`nsh.json`）。
+代码块的右上角浮动着操作按钮，外观统一：幽灵按钮，悬停或按下时显示背景；桌面上指针悬停在代码块上，或键盘焦点在其中一个按钮上时显示，触摸屏上始终显示。获得键盘焦点的按钮带有焦点环，颜色取主题的 `ring`。`copy` 是内置的：复制代码，并短暂显示一个对勾。其他操作由应用定义：`renderCodeBlockAction` 绘制它们的图标，`onCodeBlockAction` 报告按下（内置的 `copy` 复制后也会报告）。`copy` 与 `Clipboard` 一样写入剪贴板，因此需要应用的 `clipboard` 权限（`nsh.json`）。
 
 ```tsx tabs
 import { Text } from "nsh";

@@ -100,6 +100,8 @@ module:
 - **Host elements and components**: static props and children are set once, changing ones are followed natively
   (Solid's rule: an expression changes when it calls something or reads a member outside nested functions).
   Components are called untracked with a props object whose changing props are getters; spreads go through `merge`.
+  A getter has a `this` and `arguments` of its own, so an expression that reads those around the element
+  (`title={this.title}` in a class method) is an arrow function made there, which the getter calls (`Gen::hoist`).
   A spread that changes by the same rule (`{...props()}`, `{...p.inner}`) is passed as a function, alone too, which
   `merge` reads through on every access (its keys too) and a host element's `spread` calls in its effect, as Solid's
   `mergeProps` does; a name or a literal is passed as it is. That effect follows every prop of the spread but an

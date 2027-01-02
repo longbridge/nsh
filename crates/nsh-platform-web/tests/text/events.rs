@@ -433,3 +433,17 @@ fn a_key_event_reports_altgraph_as_the_native_backends_do() {
     assert_eq!(&*plain.code, "KeyQ");
     assert_eq!(plain.timestamp, 7.0);
 }
+
+#[test]
+fn an_edit_keeps_every_bit_of_its_count() {
+    // The first edit of the first value: no `f32` is this number.
+    for count in [(1 << 24) | 1, (0x7f << 24) | 0xff_ffff] {
+        for kind in [EventKind::ChangeText, EventKind::SubmitEditing] {
+            let sent = payload(kind, json!({ "text": "a", "count": count }));
+            let Some(EventPayload::Text { text, count: got }) = sent else {
+                panic!("{kind:?} carries a text: {sent:?}");
+            };
+            assert_eq!((text.as_str(), got), ("a", count));
+        }
+    }
+}

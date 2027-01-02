@@ -72,11 +72,13 @@
 //!   its width as the view changes.
 
 use std::{
+    cell::OnceCell,
     collections::{HashSet, VecDeque},
     rc::Rc,
+    time::Duration,
 };
 
-use chrono::{Datelike, Days, Months, NaiveDate};
+use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike};
 use nsh_core::{
     element::{
         Arg, Callback, JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, Style, TextPartStyle,
@@ -768,6 +770,19 @@ pub(crate) fn weeks(month: NaiveDate, first_day: u32) -> Vec<[NaiveDate; 7]> {
 
 /// Today where the app runs: the engine's clock in the local time zone.
 pub(crate) fn today() -> NaiveDate {
+    local_now().date()
+}
+
+/// How long to wait before reading [`today`] again: to the day's end, but an
+/// hour at most. The clocks may change before it, and a sleep holds the
+/// timers, which not every platform reports (a web page's).
+fn today_holds() -> Duration {
+    let left = 86_400 - local_now().num_seconds_from_midnight();
+    Duration::from_secs(left.min(3_600).into())
+}
+
+/// The engine's clock in the local time zone.
+fn local_now() -> NaiveDateTime {
     let ms = nsh_core::time::unix_ms();
     let utc = chrono::DateTime::from_timestamp_millis(ms as i64).unwrap_or_default();
     #[cfg(not(target_arch = "wasm32"))]
@@ -775,7 +790,7 @@ pub(crate) fn today() -> NaiveDate {
         use chrono::TimeZone;
         chrono::Local
             .from_utc_datetime(&utc.naive_utc())
-            .date_naive()
+            .naive_local()
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -788,7 +803,7 @@ pub(crate) fn today() -> NaiveDate {
         // SAFETY: a pure host function.
         let east = unsafe { local_offset(ms) };
         let east = if east.is_finite() { east as i64 } else { 0 };
-        (utc + chrono::TimeDelta::try_seconds(east).unwrap_or_default()).date_naive()
+        (utc + chrono::TimeDelta::try_seconds(east).unwrap_or_default()).naive_utc()
     }
 }
 
@@ -838,7 +853,11 @@ pub(crate) struct Grid {
     page: Signal<NaiveDate>,
     /// The first year of the shown page of years.
     year_page: Signal<i32>,
-    today: NaiveDate,
+    /// Follows the clock ([`Grid::follow_today`]).
+    today: Signal<NaiveDate>,
+    /// The year the calendar was made in, which the default years are
+    /// around: a new one would turn the pages of years the user is at.
+    made_in: i32,
     /// The day the keyboard is on while the days have the focus.
     cursor: Signal<Option<NaiveDate>>,
     /// The day a half range's preview reaches to ([`Marks::of`]): the
@@ -922,7 +941,8 @@ impl Grid {
             view: signal(Mode::Day),
             page: signal(shown_month),
             year_page: signal(0),
-            today,
+            today: signal(today),
+            made_in: today.year(),
             cursor: signal(None),
             reach: signal(None),
             focus_to: stored(None),
@@ -968,8 +988,26 @@ impl Grid {
                 }
             });
         });
+        grid.follow_today();
         grid.light_stop();
         grid
+    }
+
+    /// Moves today on with the day while the calendar stays on screen: at
+    /// midnight, and as the app comes back from the background or the system
+    /// from a sleep, which holds the timers.
+    fn follow_today(self) {
+        let day = self.today;
+        effect(move || {
+            lifecycle();
+            wake_count();
+            spawn(async move {
+                loop {
+                    day.set(today());
+                    timer(today_holds()).await;
+                }
+            });
+        });
     }
 
     /// Keeps [`Grid::stop_lit`] on the stop: a move of it notifies the two
@@ -1047,8 +1085,8 @@ impl Grid {
             .get()
             .filter(|r| r.start < r.end)
             .unwrap_or(YearRange {
-                start: self.today.year() - 50,
-                end: self.today.year() + 50,
+                start: self.made_in - 50,
+                end: self.made_in + 50,
             })
     }
 
@@ -1288,7 +1326,7 @@ impl Grid {
             .shown()
             .start()
             .filter(shown)
-            .or(Some(self.today).filter(shown))
+            .or_else(|| Some(self.today.get()).filter(shown))
             .unwrap_or(page);
         // A disabled day takes no focus: the stop is the next day that
         // does, else the one before.
@@ -1354,12 +1392,12 @@ impl Grid {
     /// to the days and kept while it moves among them. The weeks run from
     /// the right in a right-to-left layout, where Left is the next day and
     /// Right the previous.
-    fn bind_keys(self, changed: Rc<dyn Fn(Date)>) {
+    fn bind_keys(self, changed: Rc<dyn Fn(Date)>, row_rtl: impl Fn() -> bool + 'static) {
         effect(move || {
             if !self.days_focused.get() {
                 return;
             }
-            let rtl = layout_rtl();
+            let rtl = row_rtl();
             // A disabled day takes no focus (and a focus sent to one would
             // leave the days, unbinding these keys): a move past it goes on
             // to the next day that takes it, `skip` days at a time.
@@ -1579,12 +1617,12 @@ impl Grid {
     /// month or a year, or a row; Home and End to the row's ends; in the
     /// year view Page Up and Down a page, and a move past the page turns
     /// it; Return and Space pick.
-    fn bind_pick_keys(self) {
+    fn bind_pick_keys(self, row_rtl: impl Fn() -> bool + 'static) {
         effect(move || {
             if !self.picker_focused.get() {
                 return;
             }
-            let rtl = layout_rtl();
+            let rtl = row_rtl();
             // Where a key moves the keyboard from `from`, `None` where the
             // view has no such move.
             type PickStep = fn(Grid, i32) -> Option<i32>;
@@ -1663,8 +1701,19 @@ impl Grid {
 pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyElement> {
     let config = grid.config;
     grid.ask_js(changed.clone());
-    grid.bind_keys(changed.clone());
-    grid.bind_pick_keys();
+    // All rows share the same style. Watch one from the first focus,
+    // keeping the watch across changes of focus and view.
+    let first_row = element_ref();
+    let owner = Owner::current();
+    let direction = Rc::new(OnceCell::new());
+    let row_rtl = move || {
+        direction
+            .get_or_init(|| owner.run(|| first_row.layout_rtl()))
+            .get()
+            .unwrap_or_else(layout_rtl)
+    };
+    grid.bind_keys(changed.clone(), row_rtl.clone());
+    grid.bind_pick_keys(row_rtl);
     // A change of view tears down the previous view's items without firing
     // `on_blur`: release both grids' focus state here so their shortcuts
     // unbind. Keep a pending `focus_to` when entering the day view (set before
@@ -1844,7 +1893,7 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
                 .inline_style(config.body_style)
                 .children(
                     (0..months)
-                        .map(|m| month(grid, m, changed.clone()))
+                        .map(|m| month(grid, m, first_row, changed.clone()))
                         .collect::<Vec<_>>(),
                 )
                 .into_element()
@@ -1853,13 +1902,14 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
             grid,
             rows(
                 grid,
+                first_row,
                 (1..=12)
                     .map(|m| picker_item(grid, CalendarItemKind::Month, m as usize))
                     .collect(),
                 MONTHS_PER_ROW,
             ),
         ),
-        Mode::Year => centered(grid, year_view(grid)),
+        Mode::Year => centered(grid, year_view(grid, first_row)),
     });
     vec![header.into_element(), body]
 }
@@ -1884,7 +1934,7 @@ fn centered(grid: Grid, body: AnyElement) -> AnyElement {
 }
 
 /// `items` in rows of `per_row`: the month view.
-fn rows(grid: Grid, items: Vec<AnyElement>, per_row: usize) -> AnyElement {
+fn rows(grid: Grid, first_row: ElementRef, items: Vec<AnyElement>, per_row: usize) -> AnyElement {
     let config = grid.config;
     let mut rows = Vec::new();
     let mut items = items.into_iter().peekable();
@@ -1896,6 +1946,7 @@ fn rows(grid: Grid, items: Vec<AnyElement>, per_row: usize) -> AnyElement {
         }
         rows.push(
             view()
+                .when(rows.is_empty(), |v| v.element_ref(&first_row))
                 .flex_row()
                 .intrinsic_flex_fraction()
                 .when(grid.terminal, |v| v.gap(cells(1)))
@@ -1916,7 +1967,7 @@ fn rows(grid: Grid, items: Vec<AnyElement>, per_row: usize) -> AnyElement {
 /// terminal [`TERMINAL_YEARS_PER_ROW`]), each place showing the year it
 /// holds on the page (a turn of the pages changes the numbers); places past
 /// the last year are empty, and rows of them go.
-fn year_view(grid: Grid) -> AnyElement {
+fn year_view(grid: Grid, first_row: ElementRef) -> AnyElement {
     let config = grid.config;
     let per_row = match grid.terminal {
         true => TERMINAL_YEARS_PER_ROW,
@@ -1933,6 +1984,7 @@ fn year_view(grid: Grid) -> AnyElement {
     let row = move |r: usize| {
         let first = r * per_row;
         view()
+            .when(r == 0, |v| v.element_ref(&first_row))
             .flex_row()
             .intrinsic_flex_fraction()
             .app_class(config.row_class)
@@ -2391,7 +2443,7 @@ fn picker_item(grid: Grid, kind: CalendarItemKind, at: usize) -> AnyElement {
 /// Month `offset` of the day view: the weekdays over [`WEEKS`] rows of
 /// cells. A turn of the months changes the dates the cells show (and hides
 /// the rows past the month's weeks): it makes and drops no view.
-fn month(grid: Grid, offset: u32, changed: Rc<dyn Fn(Date)>) -> AnyElement {
+fn month(grid: Grid, offset: u32, first_row: ElementRef, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     let config = grid.config;
     let first_day = config.first_day_of_week;
     // The month (its first day), and the first day its weeks show.
@@ -2445,7 +2497,7 @@ fn month(grid: Grid, offset: u32, changed: Rc<dyn Fn(Date)>) -> AnyElement {
         .when(grid.terminal && offset > 0, |v| v.pl(cells(MONTH_GAP)))
         .app_class(config.month_class)
         .inline_style(config.month_style)
-        .child(weekdays)
+        .child(weekdays.when(offset == 0, |v| v.element_ref(&first_row)))
         .children(weeks)
         .into_element()
 }
@@ -2606,7 +2658,7 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
             date: Some(label.get()),
             year: page.year(),
             month: page.month(),
-            today: date == grid.today,
+            today: date == grid.today.get(),
             outside: !own.get(),
         }
     });
@@ -2952,7 +3004,8 @@ mod tests {
             view: signal(Mode::Day),
             page: signal(page),
             year_page: signal(0),
-            today,
+            today: signal(today),
+            made_in: today.year(),
             cursor: signal(None),
             reach: signal(None),
             focus_to: stored(None),

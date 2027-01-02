@@ -1371,6 +1371,12 @@ impl Headless {
         &self.screen
     }
 
+    /// The values the app's animations leave on `views`.
+    #[cfg(feature = "js")]
+    pub(crate) fn animated_ends(&self, views: &[NodeId]) -> crate::bound::Ends {
+        self.animator.ends(views)
+    }
+
     /// Forgets the commands the app sent so far ([`Screen::clear_commands`]),
     /// for a long test that checks only the commands of its later steps.
     pub fn clear_commands(&mut self) {
@@ -3155,7 +3161,11 @@ impl Headless {
         // listen to touches (an overlay's `onPressOutside` among them).
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // A desktop moves the focus first: an overlay the press closes takes
+        // the field in it along.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
         }
         // A text field that listens to presses (a combobox's) takes the
@@ -3170,6 +3180,9 @@ impl Headless {
             None => self.screen.press_point(&parsed, id),
         });
         let payload = self.press_payload(id, inside);
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         // The finger lifts before the press ends, as platforms report it:
         // `onResponderRelease` and `onTouchEnd` come before `onPressUp`
@@ -3210,10 +3223,16 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
@@ -3248,8 +3267,12 @@ impl Headless {
         let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
         let window = self.screen.focus_window(view);
         let focus = self.screen.focus_in(window);
-        if desktop && self.environment.os == Os::Windows {
-            self.move_focus_in(window, self.screen.windows_press_focus(view, page_position));
+        if desktop && matches!(self.environment.os, Os::MacOs | Os::Windows | Os::Linux) {
+            let controls = self.environment.os != Os::MacOs;
+            let next = self
+                .screen
+                .desktop_press_focus(view, page_position, controls);
+            self.move_focus_in(window, next);
         } else if self.environment.idiom == nsh_core::platform::Idiom::Terminal
             && let Some(stop) = self.screen.stop_around(view)
         {
@@ -3260,8 +3283,8 @@ impl Headless {
                 && !self.screen.keeps_focus(view))
         {
             // A pointer's press takes the keyboard focus off the view Tab
-            // gave it to, and on the desktops off a field it is outside of
-            // (unless pressed in a `focusable={false}` view).
+            // gave it to, and in a desktop's browser off a field it is
+            // outside of (unless pressed in a `focusable={false}` view).
             self.move_focus_in(window, None);
         }
         let now = self.clock.now();
@@ -3312,10 +3335,16 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
@@ -3342,11 +3371,17 @@ impl Headless {
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
-        if !path.is_empty() {
+        // As in `press`: a desktop moves the focus first.
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
+        if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
         }
         let inside = self.screen.press_point(&parsed, id);
         let payload = self.press_payload(id, inside);
+        if focus_first && !path.is_empty() {
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
+        }
         self.send(id, EventKind::PressDown, payload.clone());
         self.elapse(delay);
         self.send(id, EventKind::LongPress, payload.clone());
@@ -7910,9 +7945,9 @@ mod tests {
         assert_eq!(app.screen().key_focus(), Some(chart));
         app.wait_for("Opens 0 presses 1 steps 1 focused true")
             .unwrap();
-        // A press on the chart is the card's: being focusable takes none.
+        // A press on the chart is the card's, and leaves the chart the focus.
         app.press("id:chart").unwrap();
-        app.wait_for("Opens 1 presses 1 steps 1 focused false")
+        app.wait_for("Opens 1 presses 1 steps 1 focused true")
             .unwrap();
     }
 
@@ -7931,6 +7966,29 @@ mod tests {
         app.press_key("right").unwrap();
         app.wait_for("Opens 1 presses 0 steps 1 focused true")
             .unwrap();
+    }
+
+    /// A field editing keeps the keys after a press on a control where
+    /// controls take no focus from the pointer.
+    #[test]
+    fn a_press_leaves_a_field_editing_as_each_desktop_does() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+            let mut config = EngineConfig::new(crate::windowed_root::<ReturnAllows>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app.type_text("id:note", "a").unwrap();
+            assert!(app.screen().focused().is_some());
+            app.press("id:deny").unwrap();
+            app.wait_for("Allows 0 denies 1 cancels 0 sends 0").unwrap();
+            assert_eq!(app.screen().focused().is_some(), os == Os::MacOs, "{os:?}");
+            assert_eq!(
+                app.screen().key_focus().is_some(),
+                matches!(os, Os::Windows | Os::Linux),
+                "{os:?}"
+            );
+        }
     }
 
     /// A dialog whose Return allows (a global binding, outside text
@@ -8044,6 +8102,123 @@ mod tests {
         app.press_key("tab").unwrap();
         assert_eq!(app.screen().focused(), Some(note));
         assert_eq!(app.screen().key_focus(), None);
+    }
+
+    /// A form longer than its scroll view, with nothing to Tab to between
+    /// its first field and its last ones.
+    #[component]
+    fn LongForm() -> impl IntoElement {
+        let show = signal(false);
+        on_key("f1", move |_| show.set(true));
+        view()
+            .flex_1()
+            .child(input().test_id("before"))
+            .child(when(show, || {
+                scroll()
+                    .test_id("form")
+                    .h(px(100.0))
+                    .child(input().test_id("first").h(px(40.0)))
+                    .child(view().h(px(3000.0)))
+                    .child(input().test_id("middle").h(px(40.0)))
+                    .child(view().h(px(3000.0)))
+                    .child(input().test_id("last").h(px(40.0)))
+            }))
+            .child(input().test_id("after"))
+    }
+
+    #[test]
+    fn tab_reaches_the_fields_of_a_form_that_are_not_made_yet() {
+        for os in [Os::MacOs, Os::Windows] {
+            let mut config = EngineConfig::new(crate::windowed_root::<LongForm>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            // As the desktop platforms run.
+            app.engine.control().set_content_culling(true);
+            app.press_key("f1").unwrap();
+            app.wait_for("id:first").unwrap();
+            let order = ["before", "first", "middle", "last", "after"];
+            let mut walk = |key: &str, to: &str| {
+                app.press_key(key).unwrap();
+                let at = Selector::parse(&format!("id:{to}")).unwrap();
+                let focused = app.screen().focused().map(crate::screen::Pick::One);
+                assert_eq!(
+                    focused,
+                    Some(app.screen().view(&at)),
+                    "{os:?} {key} to {to}"
+                );
+            };
+            for to in order {
+                walk("tab", to);
+            }
+            for to in order.iter().rev().skip(1) {
+                walk("shift+tab", to);
+            }
+        }
+    }
+
+    /// Fields far down in the rows of an `each`, in a scroll view in another,
+    /// and after them.
+    #[component]
+    fn LongFormOfRows() -> impl IntoElement {
+        let show = signal(false);
+        on_key("f1", move |_| show.set(true));
+        view().flex_1().child(when(show, || {
+            scroll()
+                .h(px(100.0))
+                .child(input().test_id("first").h(px(40.0)))
+                .child(view().h(px(3000.0)))
+                .child(view().child(each(
+                    || (0..40).collect::<Vec<u32>>(),
+                    |i| *i,
+                    |i, _| {
+                        view().h(px(500.0)).child(
+                            input()
+                                .test_id(&format!("row{}", i.get()))
+                                .h(px(40.0))
+                                .mt(px(400.0)),
+                        )
+                    },
+                )))
+                .child(
+                    scroll()
+                        .h(px(90.0))
+                        .child(view().h(px(900.0)))
+                        .child(input().test_id("nested").h(px(40.0))),
+                )
+                .child(view().h(px(3000.0)))
+                .child(input().test_id("last").h(px(40.0)))
+        }))
+    }
+
+    #[test]
+    fn tab_reaches_the_fields_of_rows_that_are_not_rendered_yet() {
+        let mut config = EngineConfig::new(crate::windowed_root::<LongFormOfRows>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.engine.control().set_content_culling(true);
+        app.press_key("f1").unwrap();
+        app.wait_for("id:first").unwrap();
+        let mut walk = |key: &str, to: &str| {
+            app.press_key(key).unwrap();
+            let at = Selector::parse(&format!("id:{to}")).unwrap();
+            let focused = app.screen().focused().map(crate::screen::Pick::One);
+            assert_eq!(focused, Some(app.screen().view(&at)), "{key} to {to}");
+        };
+        let rows: Vec<String> = (0..40).map(|i| format!("row{i}")).collect();
+        let order: Vec<&str> = std::iter::once("first")
+            .chain(rows.iter().map(String::as_str))
+            .chain(["nested", "last"])
+            .collect();
+        for to in &order {
+            walk("tab", to);
+        }
+        for to in order.iter().rev().skip(1) {
+            walk("shift+tab", to);
+        }
     }
 
     /// A list of 200 rows of its own, each a button showing its row.

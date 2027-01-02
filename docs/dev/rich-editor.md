@@ -336,7 +336,12 @@ of the text it deletes when the caret's textblock reads that text there (`sink_r
 text change: `handle_text_input` with its range, else `insert_text` over it, which keeps the replaced text's marks
 (`marks_across`), the caret after the new text. Replayed as Backspaces and typing, a bold word corrected whole would
 take the marks before it. What the two texts end with before the caret stays, with its marks: iOS corrects a word also as
-a tap further along the line moves the caret, in the text the sink is set to for the new caret. iOS says what a
+a tap further along the line moves the caret, in the text the sink is set to for the new caret. Letters that are only
+added to a word go in after it as if typed there (`replacement`): they have the word's marks, and the space or the
+mention after the word stays as it is. The plugins are asked with what changed, so a correction does not complete a rule
+that stands after the word (`**wrd**` to `**word**`, `1, ` to `1. `); `. ` for two spaces is typed, and does. A
+correction an input method makes as a composition is drawn, and goes in, the same way: what it did not change is not part
+of what it typed (`Composition::kept`). iOS says what a
 correction replaces (`onKeyPress`'s `key`, the new text, with `start` and `end`), and a text that bears that out is read
 against the text the sink was set to (`is_replacement`): a correction at its start can share nothing with it ("i" to
 "I"), and read from the texts alone, as typed into the text the platform reported before the sink was set, would go in
@@ -517,7 +522,8 @@ and the selection where they are), the column- or
 row-resize cursor, its line (`tableResizeHandle`, the theme's `primary`) on hover and while dragged; a drag previews
 the new size in the grid's tracks and commits `setColumnWidth` / `setRowHeight` once on release (at least
 `cellMinWidth`, rows 16 points). The current cell gets a column grip on the table's top border and a row grip
-on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`). The hovered cell takes precedence
+on its left border (bars of the `tableGrip` part, the theme's `muted-foreground`; the 24 × 12 point grip around a bar
+takes the pointer and is its group, so `group-hover:` styles the bar). The hovered cell takes precedence
 over the selection. In a scrolling table the viewport clips the column grip and its left edge anchors the row grip. A press selects the column or row (a cell selection). A drag on desktops shows the drop line
 (`tableDropIndicator`, `primary`) and moves the column or row with `moveTableColumn` / `moveTableRow` on release.
 A grip let go before the pointer moved `DRAG_SLOP` (4 points, in any direction) is a press, reported after its
@@ -764,7 +770,9 @@ not.
   regular expression, so both kinds run on `regex` (linear time whatever the app's query, Unicode case folding,
   `^` / `$` per line). Unless `literal`, `\n` `\r` `\t` `\\` in a plain `search` and in `replace` are the
   characters. A replacement expands `$&` (the match), `$1`..`$9` (a regexp's groups) and `$$`, one digit as
-  `prosemirror-search`'s `parseReplacement`. Empty matches (`^`) are found for
+  `prosemirror-search`'s `parseReplacement`. Replacement commands copy the document slices at the captured
+  UTF-16 ranges so the text keeps its marks even when groups change order. Literal text inherits marks
+  as in `Transaction::insert_text`. Empty matches (`^`) are found for
   replacement and get no decoration. The caret selects an empty match at its position. Navigation skips that
   match on both passes, including the scan after wrapping. A nonempty match at the caret remains eligible.
 - State: `apply` rebuilds the matches and decorations when the meta sets a query, and when a transaction changes
