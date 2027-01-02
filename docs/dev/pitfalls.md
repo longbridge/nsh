@@ -1878,6 +1878,13 @@ Things that were found the hard way. Read the section of the area you change bef
   (`beginWithCompletionHandler:`); `NSAlert` shows on its own only app-modal (`runModal`), as Electron's message boxes
   do without a visible parent (electron/electron#22671). How that modal loop is entered and ended, so the app's batches
   go on while it shows, is in `system::run_alone` and its neighbours' comments (`tests/native/window_alert.rs`).
+- **`+[NSOpenPanel openPanel]` and `+[NSSavePanel savePanel]` can return `nil`** despite AppKit's nonnull header
+  annotations: both are backed by `com.apple.appkit.xpc.openAndSavePanelService`, which can fail to initialize (for
+  example when an app bundle is replaced in place on disk while an older process is still running). Decoding them as
+  non-null `Retained<AnyObject>` panics across ObjC FFI callbacks (`displayLinkDidFire:`, `WKUIDelegate`) and aborts
+  the process. Create panels through `file_requests::new_open_panel` / `new_save_panel` (`Option<Retained<AnyObject>>`,
+  logging a warning on `nil`) and read `-[NSOpenPanel URLs]` through `file_requests::panel_urls`
+  (`Option<Retained<NSArray<NSURL>>>`).
 - While the screen is locked an app cannot become active (`activateIgnoringOtherApps:` does nothing), its windows are
   occluded and the display link stops; events posted to the app's own queue, `sendEvent:` and in-process drawing
   keep working. `CGSessionCopyCurrentDictionary`'s `CGSSessionScreenIsLocked` (present only while locked) and
