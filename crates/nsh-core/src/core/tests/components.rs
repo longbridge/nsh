@@ -4192,6 +4192,76 @@ fn resources_go_with_their_owners_and_give_back_their_loading_boundary() {
     assert_eq!(c.components.executor.task_count(), 0);
 }
 
+thread_local! {
+    static FAILING_SOURCE: Cell<Option<Signal<Option<u32>>>> = const { Cell::new(None) };
+}
+
+/// A resource whose load fails, with its source for the test to unset.
+#[component]
+fn FailingResource() -> impl IntoElement {
+    let id = signal(Some(3u32));
+    FAILING_SOURCE.with(|s| s.set(Some(id)));
+    let user = resource(
+        move || id.get(),
+        |id, _| async move { Err::<u32, _>(format!("no user {id}")) },
+    );
+    view().child(text(move || {
+        format!("{:?} {:?}", user.state(), user.error())
+    }))
+}
+
+#[test]
+fn an_unset_source_clears_the_last_error() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<FailingResource>(|| ()));
+    c.commit();
+    c.run_component_tasks();
+    c.commit();
+    assert_eq!(texts_shown(&c), [r#"Errored Some("no user 3")"#]);
+    {
+        let _entered = c.components.runtime.enter();
+        FAILING_SOURCE.with(Cell::get).unwrap().set(None);
+    }
+    c.commit();
+    assert_eq!(texts_shown(&c), ["Unresolved None"]);
+}
+
+thread_local! {
+    static SHORT_QUERY: Cell<Option<Signal<u32>>> = const { Cell::new(None) };
+    static ERROR_READS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// A resource without a source while its query is short, as a search box's.
+#[component]
+fn SearchResource() -> impl IntoElement {
+    let query = signal(0u32);
+    SHORT_QUERY.with(|s| s.set(Some(query)));
+    let found = resource(
+        move || Some(query.get()).filter(|query| *query > 2),
+        |query, _| async move { Ok::<u32, String>(query) },
+    );
+    view().child(text(move || {
+        ERROR_READS.with(|n| n.set(n.get() + 1));
+        format!("{:?}", found.error())
+    }))
+}
+
+#[test]
+fn a_source_that_stays_unset_does_not_notify_who_reads_the_error() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<SearchResource>(|| ()));
+    c.commit();
+    let reads = ERROR_READS.with(Cell::get);
+    for query in [1, 2] {
+        {
+            let _entered = c.components.runtime.enter();
+            SHORT_QUERY.with(Cell::get).unwrap().set(query);
+        }
+        c.commit();
+    }
+    assert_eq!(ERROR_READS.with(Cell::get), reads);
+}
+
 /// Runs the tasks and commits until `done` holds of what was shown.
 fn run_until(c: &mut Core<FakeEngine>, done: impl Fn(&[String]) -> bool) -> Vec<String> {
     let mut shown = Vec::new();

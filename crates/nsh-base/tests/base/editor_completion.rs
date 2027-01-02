@@ -115,6 +115,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let accept_count = signal(0u32);
     let inline = signal(String::from("-"));
     let inline_delay = signal(props.inline_delay);
+    let enabled = signal(true);
     let read_only = signal(false);
     let selected = signal(String::from("0:0"));
     let suggested = props.items.clone();
@@ -139,6 +140,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         when: When::Always,
         ..Default::default()
     };
+    on_key_with("f5", always(), move |_| enabled.update(|v| *v = !*v));
     on_key_with("f6", always(), move |_| api(&|a| a.set_value("x".into())));
     on_key_with("f7", always(), move |_| {
         api(&|a| a.set_value("other".into()))
@@ -182,7 +184,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 })
                 .collect::<Vec<_>>(),
         )
-        .completion(true)
+        .completion(move || enabled.get())
         .completion_trigger_characters(vec![SharedString::from(".")])
         .inline_completion_delay(move || inline_delay.get())
         .read_only(move || read_only.get())
@@ -238,6 +240,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Selected {}", selected.get())))
         .child(text(move || format!("Inline {}", inline.get())))
         .child(text(move || format!("ReadOnly {}", read_only.get())))
+        .child(text(move || format!("Enabled {}", enabled.get())))
         .child(
             view()
                 .flex_row()
@@ -2260,4 +2263,83 @@ fn typing_before_empty_stops_keeps_the_active_stop() {
     see(&mut app, "Selected 0:3-0:6");
     app.press_key("tab").unwrap();
     see(&mut app, "Selected 0:6");
+}
+
+#[test]
+fn turning_completion_off_releases_enter() {
+    let mut app = start(props(""));
+    typed(&mut app, "pr");
+    see(&mut app, "print");
+    app.press_key("f5").unwrap();
+    see(&mut app, "Enabled false");
+    gone(&mut app, "print");
+    typed(&mut app, " ");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("pr \n"));
+    see(&mut app, "AcceptedCount 0");
+}
+
+#[test]
+fn turning_completion_back_on_drops_old_answers_and_accepts_new_ones() {
+    let mut app = start_paused(HarnessProps {
+        answer: false,
+        ..props("")
+    });
+    typed(&mut app, "pr");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Requests 1"));
+    assert!(app.shows("Inline 1 at 2"));
+    app.press_key("f5").unwrap();
+    see(&mut app, "Enabled false");
+    app.press_key("f5").unwrap();
+    see(&mut app, "Enabled true");
+    app.press("id:answer-inline").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(!app.shows("ln!()"));
+    app.press_key("f10").unwrap();
+    app.run_for(Duration::from_millis(10)).unwrap();
+    assert!(!app.shows("print"));
+    typed(&mut app, "i");
+    see(&mut app, "Requests 2");
+    app.press("id:answer").unwrap();
+    see(&mut app, "print");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("print"));
+    see(&mut app, "AcceptedCount 1");
+}
+
+#[test]
+fn turning_completion_off_cancels_the_typing_pause_and_clears_ghost_text() {
+    let mut app = start_paused(HarnessProps {
+        answer: false,
+        inline: Some("ln!()".into()),
+        ..props("")
+    });
+    typed(&mut app, "p");
+    app.press_key("f5").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Inline -"));
+    app.press_key("f5").unwrap();
+    typed(&mut app, "r");
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(app.shows("ln!()"));
+    app.press_key("f5").unwrap();
+    gone(&mut app, "ln!()");
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("pr  "));
+}
+
+#[test]
+fn turning_completion_off_keeps_the_accepted_snippets_stops() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg})")]),
+        ..props("")
+    });
+    typed(&mut app, "fn");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:3-0:7");
+    app.press_key("f5").unwrap();
+    see(&mut app, "Enabled false");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:8-0:11");
 }
