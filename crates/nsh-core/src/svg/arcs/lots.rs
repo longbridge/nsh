@@ -820,6 +820,33 @@ pub(super) fn has_arc(data: Data<'_>) -> bool {
     any_lot::<false>(data, Arc)
 }
 
+/// Whether `bytes` may have an `a` or an `A`. It is true for what else has their five lowest
+/// bits, such as a `!`, none of which is in a path. This takes two thirds of the instructions
+/// that it takes to compare each byte.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(super) fn may_have_arc(bytes: &[u8; 4 * LOT]) -> bool {
+    // A product without carries leaves only the five lowest bits of a byte, at the top. It is
+    // another one for each of the 32 there are, and this one, the largest, for a 1.
+    const OF_ONE: u8 = 0xF8;
+
+    // SAFETY: a lot has as many bytes as four vectors, and all processors for arm64 that NSH
+    // is built for have NEON.
+    unsafe {
+        let of = |part| {
+            let part = vreinterpretq_p8_u8(part);
+            vreinterpretq_u8_p8(vmulq_p8(part, vdupq_n_p8(OF_ONE)))
+        };
+        let mut most = vdupq_n_u8(0);
+        for lot in bytes.as_chunks::<LOT>().0 {
+            let uint8x16x4_t(a, b, c, d) = vld1q_u8_x4(lot.as_ptr());
+            let these = vmaxq_u8(vmaxq_u8(of(a), of(b)), vmaxq_u8(of(c), of(d)));
+            most = vmaxq_u8(most, these);
+        }
+        vmaxvq_u8(most) == OF_ONE
+    }
+}
+
 /// Whether `text`, a document without references to characters, may have path data with an arc:
 /// an `a` before what a number may start with. It is true for some text and ids too.
 #[inline(always)]

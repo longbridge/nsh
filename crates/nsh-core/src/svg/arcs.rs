@@ -815,6 +815,16 @@ fn has_arc(data: Data<'_>) -> bool {
 /// The same for much data.
 #[inline(always)]
 fn has_arc_far(data: &[u8]) -> bool {
+    // Most have none, which takes less to tell there.
+    #[cfg(target_arch = "aarch64")]
+    let data = {
+        let (lots, rest) = data.as_chunks();
+        let mut lots = lots.iter().filter(|lot| lots::may_have_arc(lot));
+        if lots.any(|lot| find_far::<0x20>(lot, b'a').is_some()) {
+            return true;
+        }
+        rest
+    };
     find_far::<0x20>(data, b'a').is_some()
 }
 
@@ -1767,6 +1777,23 @@ mod tests {
         ] {
             let data = format!("M0 0{}{arc}", "l1 1".repeat(200));
             assert_eq!(may_be_large(&data), is_large, "{arc}");
+        }
+    }
+
+    /// Each byte is told from those of an arc, wherever it is in much data.
+    #[test]
+    fn svg_arc_in_much_data_is_found() {
+        for length in [1usize, 64, 255, 256, 257, 511, 512, 900] {
+            for byte in 0..=u8::MAX {
+                let is_arc = byte.eq_ignore_ascii_case(&b'a');
+                for at in [0, length / 2, length - 1] {
+                    for fill in [b' ', b'!', b'9', b'z'] {
+                        let mut data = vec![fill; length];
+                        data[at] = byte;
+                        assert_eq!(has_arc_far(&data), is_arc, "{byte} at {at} of {length}");
+                    }
+                }
+            }
         }
     }
 
