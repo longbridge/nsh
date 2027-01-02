@@ -72,6 +72,7 @@
 //!   its width as the view changes.
 
 use std::{
+    cell::OnceCell,
     collections::{HashSet, VecDeque},
     rc::Rc,
     time::Duration,
@@ -1391,12 +1392,12 @@ impl Grid {
     /// to the days and kept while it moves among them. The weeks run from
     /// the right in a right-to-left layout, where Left is the next day and
     /// Right the previous.
-    fn bind_keys(self, changed: Rc<dyn Fn(Date)>) {
+    fn bind_keys(self, changed: Rc<dyn Fn(Date)>, row_rtl: impl Fn() -> bool + 'static) {
         effect(move || {
             if !self.days_focused.get() {
                 return;
             }
-            let rtl = layout_rtl();
+            let rtl = row_rtl();
             // A disabled day takes no focus (and a focus sent to one would
             // leave the days, unbinding these keys): a move past it goes on
             // to the next day that takes it, `skip` days at a time.
@@ -1616,12 +1617,12 @@ impl Grid {
     /// month or a year, or a row; Home and End to the row's ends; in the
     /// year view Page Up and Down a page, and a move past the page turns
     /// it; Return and Space pick.
-    fn bind_pick_keys(self) {
+    fn bind_pick_keys(self, row_rtl: impl Fn() -> bool + 'static) {
         effect(move || {
             if !self.picker_focused.get() {
                 return;
             }
-            let rtl = layout_rtl();
+            let rtl = row_rtl();
             // Where a key moves the keyboard from `from`, `None` where the
             // view has no such move.
             type PickStep = fn(Grid, i32) -> Option<i32>;
@@ -1700,8 +1701,19 @@ impl Grid {
 pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyElement> {
     let config = grid.config;
     grid.ask_js(changed.clone());
-    grid.bind_keys(changed.clone());
-    grid.bind_pick_keys();
+    // All rows share the same style. Watch one from the first focus,
+    // keeping the watch across changes of focus and view.
+    let first_row = element_ref();
+    let owner = Owner::current();
+    let direction = Rc::new(OnceCell::new());
+    let row_rtl = move || {
+        direction
+            .get_or_init(|| owner.run(|| first_row.layout_rtl()))
+            .get()
+            .unwrap_or_else(layout_rtl)
+    };
+    grid.bind_keys(changed.clone(), row_rtl.clone());
+    grid.bind_pick_keys(row_rtl);
     // A change of view tears down the previous view's items without firing
     // `on_blur`: release both grids' focus state here so their shortcuts
     // unbind. Keep a pending `focus_to` when entering the day view (set before
@@ -1881,7 +1893,7 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
                 .inline_style(config.body_style)
                 .children(
                     (0..months)
-                        .map(|m| month(grid, m, changed.clone()))
+                        .map(|m| month(grid, m, first_row, changed.clone()))
                         .collect::<Vec<_>>(),
                 )
                 .into_element()
@@ -1890,13 +1902,14 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
             grid,
             rows(
                 grid,
+                first_row,
                 (1..=12)
                     .map(|m| picker_item(grid, CalendarItemKind::Month, m as usize))
                     .collect(),
                 MONTHS_PER_ROW,
             ),
         ),
-        Mode::Year => centered(grid, year_view(grid)),
+        Mode::Year => centered(grid, year_view(grid, first_row)),
     });
     vec![header.into_element(), body]
 }
@@ -1921,7 +1934,7 @@ fn centered(grid: Grid, body: AnyElement) -> AnyElement {
 }
 
 /// `items` in rows of `per_row`: the month view.
-fn rows(grid: Grid, items: Vec<AnyElement>, per_row: usize) -> AnyElement {
+fn rows(grid: Grid, first_row: ElementRef, items: Vec<AnyElement>, per_row: usize) -> AnyElement {
     let config = grid.config;
     let mut rows = Vec::new();
     let mut items = items.into_iter().peekable();
@@ -1933,6 +1946,7 @@ fn rows(grid: Grid, items: Vec<AnyElement>, per_row: usize) -> AnyElement {
         }
         rows.push(
             view()
+                .when(rows.is_empty(), |v| v.element_ref(&first_row))
                 .flex_row()
                 .intrinsic_flex_fraction()
                 .when(grid.terminal, |v| v.gap(cells(1)))
@@ -1953,7 +1967,7 @@ fn rows(grid: Grid, items: Vec<AnyElement>, per_row: usize) -> AnyElement {
 /// terminal [`TERMINAL_YEARS_PER_ROW`]), each place showing the year it
 /// holds on the page (a turn of the pages changes the numbers); places past
 /// the last year are empty, and rows of them go.
-fn year_view(grid: Grid) -> AnyElement {
+fn year_view(grid: Grid, first_row: ElementRef) -> AnyElement {
     let config = grid.config;
     let per_row = match grid.terminal {
         true => TERMINAL_YEARS_PER_ROW,
@@ -1970,6 +1984,7 @@ fn year_view(grid: Grid) -> AnyElement {
     let row = move |r: usize| {
         let first = r * per_row;
         view()
+            .when(r == 0, |v| v.element_ref(&first_row))
             .flex_row()
             .intrinsic_flex_fraction()
             .app_class(config.row_class)
@@ -2428,7 +2443,7 @@ fn picker_item(grid: Grid, kind: CalendarItemKind, at: usize) -> AnyElement {
 /// Month `offset` of the day view: the weekdays over [`WEEKS`] rows of
 /// cells. A turn of the months changes the dates the cells show (and hides
 /// the rows past the month's weeks): it makes and drops no view.
-fn month(grid: Grid, offset: u32, changed: Rc<dyn Fn(Date)>) -> AnyElement {
+fn month(grid: Grid, offset: u32, first_row: ElementRef, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     let config = grid.config;
     let first_day = config.first_day_of_week;
     // The month (its first day), and the first day its weeks show.
@@ -2482,7 +2497,7 @@ fn month(grid: Grid, offset: u32, changed: Rc<dyn Fn(Date)>) -> AnyElement {
         .when(grid.terminal && offset > 0, |v| v.pl(cells(MONTH_GAP)))
         .app_class(config.month_class)
         .inline_style(config.month_style)
-        .child(weekdays)
+        .child(weekdays.when(offset == 0, |v| v.element_ref(&first_row)))
         .children(weeks)
         .into_element()
 }
