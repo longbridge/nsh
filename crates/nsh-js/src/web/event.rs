@@ -53,9 +53,17 @@ struct Listener {
     /// Removed (a dispatch in progress skips it, and a signal abort only
     /// removes this registration while it is still active).
     removed: Rc<Cell<bool>>,
+    /// The `AbortSignal` registered for `{ signal }` (`undefined` when none),
+    /// paired with `abort_id` so removing the listener unregisters its abort
+    /// algorithm.
+    abort_signal: V,
+    abort_id: u32,
 }
 
-trace!(Listener { callback });
+trace!(Listener {
+    callback,
+    abort_signal
+});
 
 /// The `EventTarget` part of an object.
 #[derive(Default)]
@@ -81,16 +89,16 @@ impl Object for Target {
 }
 
 impl Target {
-    fn remove(&mut self, kind: &str, callback: Raw, capture: bool) {
-        if let Some(i) = self.listeners.iter().position(|l| {
+    fn remove(&mut self, kind: &str, callback: Raw, capture: bool) -> Option<Listener> {
+        let i = self.listeners.iter().position(|l| {
             l.kind == kind
                 && l.capture == capture
                 && !l.callback.is_undefined()
                 && js::same(l.callback.raw(), callback)
-        }) {
-            let l = self.listeners.remove(i);
-            l.removed.set(true);
-        }
+        })?;
+        let l = self.listeners.remove(i);
+        l.removed.set(true);
+        Some(l)
     }
 
     /// Sets event handler attribute `kind` (`null` removes it).
@@ -117,6 +125,8 @@ impl Target {
                     once: false,
                     passive: false,
                     removed: Rc::default(),
+                    abort_signal: V::undefined(),
+                    abort_id: 0,
                 });
             }
             None => {}
@@ -375,11 +385,18 @@ fn capture_option(cx: Ctx, options: Raw) -> R<bool> {
 
 /// Removes a listener of target `v`.
 fn remove_listener(cx: Ctx, v: Raw, kind: &str, callback: Raw, capture: bool) -> R<()> {
-    let held_by = {
+    let (removed, held_by) = {
         let mut t = target(cx, v)?;
-        t.remove(kind, callback, capture);
-        t.dependent && kind == "abort"
+        let removed = t.remove(kind, callback, capture);
+        (removed, t.dependent && kind == "abort")
     };
+    if let Some(l) = removed {
+        if !l.abort_signal.is_undefined() {
+            remove_algorithm(cx, l.abort_signal.raw(), l.abort_id)?;
+        }
+        // Freed after the borrow (a finalizer may run).
+        drop(l);
+    }
     if held_by {
         hold_while_observed(cx, v)?;
     }
@@ -423,35 +440,21 @@ native!(
         {
             return Ok(V::undefined());
         }
-        let (registration, held_by) = {
-            let mut t = target(cx, this)?;
+        {
+            let t = target(cx, this)?;
             let exists = t.listeners.iter().any(|l| {
                 l.kind == kind && l.capture == capture && js::same(l.callback.raw(), callback)
             });
             if exists {
                 return Ok(V::undefined());
             }
-            let held_by = t.dependent && kind == "abort";
-            let removed = Rc::<Cell<bool>>::default();
-            // For the signal below, which most listeners have none of.
-            let registration = signal.is_some().then(|| removed.clone());
-            t.listeners.push(Listener {
-                kind,
-                callback: V::dup(cx, callback),
-                capture,
-                once,
-                passive,
-                removed,
-            });
-            (registration, held_by)
-        };
-        if held_by {
-            hold_while_observed(cx, this)?;
         }
-        if let (Some(s), Some(registration)) = (signal, registration) {
+        let removed = Rc::<Cell<bool>>::default();
+        let (abort_signal, abort_id) = if let Some(s) = signal {
             // Aborting the signal removes only this registration: a later one
             // of the same callback, after this was removed (explicitly or via
             // `once`), must stay.
+            let registration = removed.clone();
             let captures = vec![V::dup(cx, this)];
             let remove = js::closure(cx, captures, move |cx, c, _| {
                 if !registration.get() {
@@ -459,7 +462,28 @@ native!(
                 }
                 Ok(V::undefined())
             })?;
-            add_algorithm(cx, s.raw(), remove)?;
+            let id = add_algorithm(cx, s.raw(), remove)?;
+            (s, id)
+        } else {
+            (V::undefined(), 0)
+        };
+        let held_by = {
+            let mut t = target(cx, this)?;
+            let held_by = t.dependent && kind == "abort";
+            t.listeners.push(Listener {
+                kind,
+                callback: V::dup(cx, callback),
+                capture,
+                once,
+                passive,
+                removed,
+                abort_signal,
+                abort_id,
+            });
+            held_by
+        };
+        if held_by {
+            hold_while_observed(cx, this)?;
         }
         Ok(V::undefined())
     }
@@ -546,7 +570,7 @@ fn dispatch_with(cx: Ctx, target_obj: Raw, e: Raw, untrusted: bool) -> R<bool> {
                 continue;
             }
             if *once {
-                target(cx, target_obj)?.remove(&kind, callback.raw(), capture_phase);
+                remove_listener(cx, target_obj, &kind, callback.raw(), capture_phase)?;
             }
             let callback = if callback.is_undefined() {
                 // An event handler attribute: its current value.

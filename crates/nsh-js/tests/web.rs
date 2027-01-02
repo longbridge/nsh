@@ -582,6 +582,32 @@ fn abort_signal_any_keeps_its_listeners_alive() {
             new ReadableStream({ start: (k) => k.close() })
                 .pipeTo(new WritableStream(), { signal: piped });
             globalThis.piped = new WeakRef(piped);
+
+            // Listeners removed explicitly or after `{ once: true }` must
+            // unregister their abort algorithm so both the target and an
+            // `AbortSignal.any` dependent can be collected before abort.
+            const removedTarget = new EventTarget();
+            const removedSig = any();
+            removedTarget.addEventListener("ping", listener, { signal: removedSig });
+            removedTarget.removeEventListener("ping", listener);
+            globalThis.removedTarget = new WeakRef(removedTarget);
+            globalThis.removedSig = new WeakRef(removedSig);
+
+            const onceTarget = new EventTarget();
+            const onceSig = any();
+            onceTarget.addEventListener("ping", () => out.push("once"), {
+                once: true,
+                signal: onceSig,
+            });
+            onceTarget.dispatchEvent(new Event("ping"));
+            globalThis.onceTarget = new WeakRef(onceTarget);
+            globalThis.onceSig = new WeakRef(onceSig);
+
+            // Self-signalled listener removal must not double-borrow the signal.
+            const selfSig = any();
+            selfSig.addEventListener("custom", listener, { signal: selfSig });
+            selfSig.removeEventListener("custom", listener);
+            globalThis.selfSig = new WeakRef(selfSig);
         })();
         "#,
     )
@@ -593,12 +619,12 @@ fn abort_signal_any_keeps_its_listeners_alive() {
         &host,
         r#"
         // Before the abort, which would free them anyway.
-        out.push([removed, cleared, piped].every((w) => w.deref() === undefined));
+        out.push([removed, cleared, piped, removedTarget, removedSig, onceTarget, onceSig, selfSig].every((w) => w.deref() === undefined));
         c.abort();
         target.dispatchEvent(new Event("x"));
         "#,
     );
-    assert_eq!(out, r#"[true,"listener","onabort"]"#);
+    assert_eq!(out, r#"["once",true,"listener","onabort"]"#);
 }
 
 #[test]
