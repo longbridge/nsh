@@ -53,6 +53,14 @@ pub(crate) const READY_CALLS_ONCE_STARTED: u32 = 2;
 /// moment frees them ([`App::work_while_idle`]).
 pub(crate) const MANY_REMOVED: usize = 256;
 
+/// By how many more elements than were left last time the next idle moment
+/// frees those taken out, when they went with few views.
+const MANY_MORE: usize = 1024;
+
+/// About what an element takes in the core, with its style and layout: what
+/// freeing some is worth, next to marking all the app holds.
+const ELEMENT_BYTES: usize = 1500;
+
 impl App {
     /// What ran of the modules of [`Options::coverage`](crate::Options::coverage) by now.
     pub fn coverage(&self) -> Result<Vec<Covered>, String> {
@@ -148,6 +156,7 @@ impl App {
             if !s.bound_props.is_empty() {
                 s.bound_props.retain(|(id, _), _| !released.contains(id));
             }
+            s.kept = s.kept.min(s.tags.len());
             s.forget.take()
         };
         out.extend(released.iter().map(|&id| Op::Release { id }));
@@ -387,7 +396,11 @@ impl App {
 
     /// Collects garbage now.
     pub fn collect_garbage(&mut self) {
-        self.shared.borrow_mut().removed = 0;
+        {
+            let mut s = self.shared.borrow_mut();
+            s.removed = 0;
+            s.kept = s.tags.len();
+        }
         self.vm.collect_gc();
     }
 
@@ -401,8 +414,19 @@ impl App {
         }
         {
             let mut s = self.shared.borrow_mut();
-            if s.removed >= MANY_REMOVED.max(s.tags.len() / 4) {
+            if s.kept == 0 {
+                s.kept = s.tags.len();
+            }
+            // (Each counts once, whatever is in it: a page that took the place
+            // of another shows in how many elements there are.)
+            let more = s.tags.len().saturating_sub(s.kept);
+            if s.removed >= MANY_REMOVED.max(s.tags.len() / 4)
+                || s.removed > 0
+                    && more >= MANY_MORE.max(s.kept / 2)
+                    && more * ELEMENT_BYTES >= self.vm.gc_stats().bytes_in_use / 4
+            {
                 s.removed = 0;
+                s.kept = s.tags.len();
                 self.vm.collect_soon();
             }
         }

@@ -50,6 +50,9 @@ pub(crate) struct Shared {
     /// How many views were taken out since a collection for them
     /// ([`App::work_while_idle`]).
     pub(crate) removed: usize,
+    /// The fewest elements there were since a collection was last asked for
+    /// ([`App::work_while_idle`]), counted when it was and as some are freed.
+    pub(crate) kept: usize,
     /// Told of the nodes collected, for what the runtime keeps by id.
     pub(crate) forget: Option<Root<TsFunc<(Vec<f64>,), ()>>>,
     pub(crate) dispatcher: Option<Root<Dispatcher>>,
