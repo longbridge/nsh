@@ -178,22 +178,42 @@ fn imported_sets(natives: &[String]) -> Vec<String> {
 }
 
 /// The app's assets: `imported` (relative to the app's directory `root`,
-/// the bundle's `asset_root`) and the UI sets' ([`crate_assets`]).
-fn assets(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
-    sort_assets(
-        imported
-            .iter()
-            .map(|rel| Asset {
-                path: rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/"),
-                source: root.join(rel),
-                targets: Vec::new(),
-            })
-            .chain(crate_assets()),
-    )
+/// the bundle's `asset_root`, or an nshm's) and the UI sets'
+/// ([`crate_assets`]).
+fn assets(root: &Path, imported: &[PathBuf]) -> Result<Vec<Asset>, BuildError> {
+    let imported: Vec<Asset> = nsh_bundler::internal::asset_sources(root, imported)
+        .into_iter()
+        .map(|(path, source)| Asset {
+            path,
+            source,
+            targets: Vec::new(),
+        })
+        .collect();
+    let crates: Vec<Asset> = crate_assets().collect();
+    check_names(&imported, &crates)?;
+    Ok(sort_assets(imported.into_iter().chain(crates)))
+}
+
+/// Refuses a build in which the TSX of an nshm and its crate ship two files
+/// under one name (`@<package>/…`): one would show in place of the other.
+fn check_names(imported: &[Asset], crates: &[Asset]) -> Result<(), BuildError> {
+    for a in imported.iter().filter(|a| a.path.starts_with('@')) {
+        let Some(b) = crates.iter().find(|b| b.path == a.path) else {
+            continue;
+        };
+        let real = |asset: &Asset| {
+            dunce::canonicalize(&asset.source).unwrap_or_else(|_| asset.source.clone())
+        };
+        if real(a) != real(b) {
+            return Err(BuildError::other(anyhow::anyhow!(
+                "two files ship as `asset:/{}`: {} and {}; rename one",
+                a.path,
+                a.source.display(),
+                b.source.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Built {
@@ -343,6 +363,7 @@ pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildEr
         app: AppInfo::default(),
         asset_root_from: None,
         validate_output: false,
+        translations_apart: false,
         extension: None,
         checker: crate::nshs::checker(),
     })?;
@@ -372,6 +393,8 @@ fn compile_with(
     app: AppInfo,
 ) -> Result<Built, BuildError> {
     let start = Instant::now();
+    let translations_apart =
+        skip_bytecode && crate::web::translations_apart(entry).map_err(BuildError::other)?;
     let mut bundle = nsh_bundler::bundle(&BundleOptions {
         entry: entry.to_path_buf(),
         minify: release,
@@ -381,6 +404,7 @@ fn compile_with(
         app,
         asset_root_from: None,
         validate_output: skip_bytecode,
+        translations_apart,
         extension: None,
         checker: crate::nshs::checker(),
     })?;
@@ -427,13 +451,14 @@ fn compile_with(
             .collect();
         (bytecode, chunks)
     };
+    let shipped = assets(&bundle.asset_root, &bundle.assets)?;
     Ok(Built {
         code: bundle.code,
         bytecode,
         source_map: bundle.source_map,
         chunks,
         entry_imports: bundle.entry_imports,
-        assets: assets(&bundle.asset_root, &bundle.assets),
+        assets: shipped,
         asset_root: Some(bundle.asset_root),
         watch_files: bundle.watch_files,
         capabilities: bundle.capabilities,
@@ -455,7 +480,7 @@ pub(crate) fn compile_hot(entry: &Path) -> Result<(Built, nsh_bundler::HotBundle
     let start = Instant::now();
     let hot = nsh_bundler::bundle_hot(entry, &crate::ui_sets())?;
     let (code, source_map) = hot.script();
-    let built = hot_built(&hot, code, source_map, start.elapsed());
+    let built = hot_built(&hot, code, source_map, start.elapsed())?;
     Ok((built, hot))
 }
 
@@ -467,14 +492,14 @@ pub(crate) fn hot_built(
     code: String,
     source_map: Option<String>,
     elapsed: Duration,
-) -> Built {
-    Built {
+) -> Result<Built, BuildError> {
+    Ok(Built {
         code,
         bytecode: Vec::new(),
         source_map,
         chunks: Vec::new(),
         entry_imports: Vec::new(),
-        assets: assets(&hot.asset_root, &hot.assets),
+        assets: assets(&hot.asset_root, &hot.assets)?,
         asset_root: Some(hot.asset_root.clone()),
         watch_files: hot.watch_files.clone(),
         capabilities: hot.capabilities.clone(),
@@ -484,7 +509,7 @@ pub(crate) fn hot_built(
         entry_native_use: None,
         elapsed,
         rust_root: false,
-    }
+    })
 }
 
 /// The QuickJS bytecode of a development script ([`compile_hot`]'s `code`):
@@ -533,11 +558,23 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
     for (name, bytes) in files {
         crate::output_dir::write(out, &out.join(name), bytes)?;
     }
-    // The app's id, which names where it keeps its data, and the links it
-    // claims (`Bundle::read`).
+    // The app's id, which names where it keeps its data, and the links and
+    // file types it claims (`Bundle::read`): those of the `nsh.json` the
+    // bundle is built with, whose id `appInfo()` reports, also for another
+    // module of the app's built as the entry. The main window and lifecycle
+    // options are the entry's own, as the bundle reads them
+    // (`nsh_bundler::Bundle::main_window`).
     let app = out.join("app.json");
-    let id = crate::package::app_id(entry)?;
-    let config = crate::package::read_config(&dunce::canonicalize(entry)?)?;
+    let canonical = dunce::canonicalize(entry)?;
+    let dir = crate::package::bundle_config_dir(&canonical);
+    let config = crate::package::read_config_in(&dir)?;
+    let (_, id) = crate::package::name_and_id_in(&dir, &config);
+    let own_dir = nsh_bundler::app_dir::config_dir_of(&canonical);
+    let own = match own_dir == dir {
+        true => None,
+        false => Some(crate::package::read_config_in(&own_dir)?),
+    };
+    let own = own.as_ref().unwrap_or(&config);
     let links = config.app_links();
     crate::output_dir::write(
         out,
@@ -547,13 +584,13 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
                 let mut info = serde_json::json!({ "id": id });
                 config.add_file_types_to_app_json(&mut info);
                 config.add_data_dir_to_app_json(&mut info);
-                if let Some(application) = &config.application {
+                if let Some(application) = &own.application {
                     info["application"] = application.clone();
                 }
                 info
             },
             &links,
-            config.window.as_ref(),
+            own.window.as_ref(),
         ),
     )?;
     let declared = out.join("capabilities.json");
@@ -594,6 +631,28 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    /// A file an nshm's TSX imports and one its crate ships (`assets!()`, for
+    /// every target or some) never stand in for each other.
+    #[test]
+    fn an_nshms_tsx_and_crate_ship_one_file_a_name() {
+        let asset = |path: &str, source: &str, targets: &[nsh_core::platform::Os]| super::Asset {
+            path: path.into(),
+            source: source.into(),
+            targets: targets.to_vec(),
+        };
+        let tsx = [asset("@acme-ui/logo.png", "/ui/logo.png", &[])];
+        for targets in [&[][..], &[nsh_core::platform::Os::Web]] {
+            let crates = [asset("@acme-ui/logo.png", "/ui/assets/logo.png", targets)];
+            let error = super::check_names(&tsx, &crates).unwrap_err().plain;
+            assert!(error.contains("`asset:/@acme-ui/logo.png`"), "{error}");
+        }
+        let others = [
+            asset("@acme-ui/logo.png", "/ui/logo.png", &[]),
+            asset("@acme-ui/mark.png", "/ui/assets/mark.png", &[]),
+        ];
+        assert!(super::check_names(&tsx, &others).is_ok());
+    }
 
     /// Separates development bundling, hot-script assembly and QuickJS compilation
     /// (which the hot update no longer waits for).
@@ -648,7 +707,8 @@ mod tests {
         let assets = super::assets(
             Path::new("/app"),
             &[PathBuf::from("img/a.png"), PathBuf::from("b.ttf")],
-        );
+        )
+        .unwrap();
         let paths: Vec<_> = assets
             .iter()
             .map(|a| (a.path.as_str(), a.source.clone()))
@@ -949,5 +1009,232 @@ mount(() => <Text>{String(typeof load)}</Text>);
             ]
         );
         assert_eq!(pick(Os::Linux), [("@pkg/shared.txt", "shared.txt")]);
+    }
+
+    const MODULE: &str = "import { mount, Text } from \"nsh\";\nmount(() => <Text>Hello</Text>);\n";
+
+    /// A project in a directory of its own, removed when dropped.
+    struct Project(PathBuf);
+
+    impl Project {
+        fn new(name: &str, files: &[(&str, &str)]) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("nsh-build-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            for (path, text) in files {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            Self(dunce::canonicalize(&root).unwrap())
+        }
+
+        /// `nsh build <entry>`: its `app.json`, and the id the bundle's setup
+        /// gives `appInfo()` (`None` for a Rust app, which has no bundle),
+        /// checked to be the one `app.json` gives when there is one. A host
+        /// reads the output (`nsh_engine::Bundle::read`) with the links the
+        /// bundle was built with, and the main window and lifecycle options
+        /// of the entry's own `nsh.json`.
+        fn build(&self, entry: &str) -> anyhow::Result<(serde_json::Value, Option<String>)> {
+            let out = self.0.join(".nsh/out").join(entry.replace('/', "-"));
+            super::build(&self.0.join(entry), &out, false, false)?;
+            let app = std::fs::read_to_string(out.join("app.json"))?;
+            let app: serde_json::Value = serde_json::from_str(&app)?;
+            let Ok(code) = std::fs::read_to_string(out.join("bundle.js")) else {
+                return Ok((app, None));
+            };
+            let at = code.find(r#""{\"id\":"#).expect(&code);
+            let info: String = serde_json::Deserializer::from_str(&code[at..])
+                .into_iter()
+                .next()
+                .unwrap()?;
+            let info: serde_json::Value = serde_json::from_str(&info)?;
+            let setup = info["id"].as_str().map(str::to_owned);
+            if let Some(setup) = &setup {
+                assert_eq!(
+                    app["id"].as_str(),
+                    Some(setup.as_str()),
+                    "{entry}: app.json and bundle.js"
+                );
+            }
+            // A host reads the same of the output.
+            let bundle = nsh_engine::Bundle::read(&out.join("bundle.js"))?;
+            assert_eq!(bundle.app_id.as_deref(), app["id"].as_str(), "{entry}");
+            let entry = self.0.join(entry);
+            let links = nsh_bundler::app_links(&nsh_bundler::app_dir::app_dir_of(&entry))?;
+            assert_eq!(bundle.links, links, "{}", entry.display());
+            let own = nsh_bundler::app_dir::config_dir_of(&entry);
+            let window = nsh_bundler::main_window(&own)?;
+            assert_eq!(
+                bundle.main_window.is_some(),
+                window.is_some(),
+                "{}",
+                entry.display()
+            );
+            let application = nsh_bundler::application(&own)?;
+            assert_eq!(
+                bundle.application.is_some(),
+                application.is_some(),
+                "{}",
+                entry.display()
+            );
+            Ok((app, setup))
+        }
+
+        /// The id `nsh build <entry>` gives the app in `app.json` (which
+        /// [`Self::build`] checks the bundle's setup gives too).
+        fn id(&self, entry: &str) -> String {
+            let (app, _) = self.build(entry).unwrap();
+            app["id"].as_str().unwrap().to_owned()
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Another module of an app's built as the entry is the app the bundle
+    /// is built with: `app.json` gives the id, links, file types and data
+    /// directory of the `nsh.json` whose id `appInfo()` reports, and keeps
+    /// the main window and lifecycle options the entry's own, as the bundle
+    /// does.
+    #[test]
+    fn app_json_describes_the_app_its_bundle_is_built_with() {
+        let config = r#"{
+            "name": "probe", "id": "org.sample.reader", "entry": "src/app.tsx",
+            "schemes": ["reader"], "links": [{ "host": "example.com", "paths": ["/r/*"] }],
+            "fileTypes": [{ "name": "Notes", "extensions": ["note"] }],
+            "dataDir": "${homeDir}/.reader", "logDir": "${homeDir}/.reader-logs",
+            "window": { "title": "Reader" }, "application": { "quitMode": "explicit" }
+        }"#;
+        let project = Project::new(
+            "module",
+            &[
+                ("nsh.json", config),
+                ("src/app.tsx", MODULE),
+                ("src/other.tsx", MODULE),
+            ],
+        );
+        for entry in ["src/app.tsx", "src/other.tsx"] {
+            let (app, setup) = project.build(entry).unwrap();
+            assert_eq!(setup.as_deref(), Some("org.sample.reader"), "{entry}");
+            assert_eq!(app["id"], "org.sample.reader", "{entry}");
+            assert_eq!(app["schemes"], serde_json::json!(["reader"]), "{entry}");
+            assert_eq!(app["links"][0]["host"], "example.com", "{entry}");
+            assert_eq!(app["fileTypes"][0]["name"], "Notes", "{entry}");
+            assert_eq!(app["dataDir"], "${homeDir}/.reader", "{entry}");
+            assert_eq!(app["logDir"], "${homeDir}/.reader-logs", "{entry}");
+            let named = entry == "src/app.tsx";
+            assert_eq!(app.get("window").is_some(), named, "{entry}");
+            assert_eq!(app.get("application").is_some(), named, "{entry}");
+        }
+    }
+
+    /// The id `app.json` and the bundle's setup give an app built from each
+    /// entry, wherever its `nsh.json` is.
+    #[test]
+    fn app_json_and_the_bundle_give_one_id() {
+        // An `nsh.json` that names no entry, above a module with no
+        // `App.tsx` beside it: the bundle is built with it.
+        let project = Project::new(
+            "no-entry",
+            &[
+                (
+                    "nsh.json",
+                    r#"{ "id": "org.sample.plain", "schemes": ["plain"] }"#,
+                ),
+                ("App.tsx", MODULE),
+                ("src/other.tsx", MODULE),
+            ],
+        );
+        assert_eq!(project.id("App.tsx"), "org.sample.plain");
+        assert_eq!(project.id("src/other.tsx"), "org.sample.plain");
+        // A module below the named entry's directory (one a test opens).
+        let project = Project::new(
+            "below",
+            &[
+                (
+                    "nsh.json",
+                    r#"{ "id": "org.sample.app", "entry": "app/App.tsx" }"#,
+                ),
+                ("app/App.tsx", MODULE),
+                ("app/tests/MenuApp.tsx", MODULE),
+            ],
+        );
+        assert_eq!(project.id("app/App.tsx"), "org.sample.app");
+        assert_eq!(project.id("app/tests/MenuApp.tsx"), "org.sample.app");
+        // An `nsh.json` without an id: both entries make up the same one from
+        // its name (the bundle's setup gives none).
+        let project = Project::new(
+            "no-id",
+            &[
+                ("nsh.json", r#"{ "name": "Probe", "entry": "src/app.tsx" }"#),
+                ("src/app.tsx", MODULE),
+                ("src/other.tsx", MODULE),
+            ],
+        );
+        assert_eq!(project.id("src/app.tsx"), "com.example.probe");
+        assert_eq!(project.id("src/other.tsx"), "com.example.probe");
+        // Nor a name: both make it up from the name of its directory.
+        let project = Project::new(
+            "bare",
+            &[
+                ("nsh.json", r#"{ "entry": "src/app.tsx" }"#),
+                ("src/app.tsx", MODULE),
+                ("src/other.tsx", MODULE),
+            ],
+        );
+        let dir = project.0.file_name().unwrap().to_str().unwrap();
+        let id = format!("com.example.{}", dir.replace('-', ""));
+        assert_eq!(project.id("src/app.tsx"), id);
+        assert_eq!(project.id("src/other.tsx"), id);
+        // An `nsh.json` beside the entry is its app's, not the one above.
+        let project = Project::new(
+            "own",
+            &[
+                (
+                    "nsh.json",
+                    r#"{ "id": "org.sample.root", "entry": "src/app.tsx" }"#,
+                ),
+                ("src/nsh.json", r#"{ "id": "org.sample.own" }"#),
+                ("src/app.tsx", MODULE),
+                ("src/other.tsx", MODULE),
+            ],
+        );
+        assert_eq!(project.id("src/other.tsx"), "org.sample.own");
+        // No `nsh.json`: the entry's directory names the app.
+        let project = Project::new("none", &[("App.tsx", MODULE), ("src/other.tsx", MODULE)]);
+        assert_eq!(project.id("src/other.tsx"), "com.example.src");
+        // A Rust app's entry is its `nsh.json`.
+        let project = Project::new(
+            "rust",
+            &[(
+                "nsh.json",
+                r#"{ "id": "org.sample.rust", "root": "app::root", "rust": "app" }"#,
+            )],
+        );
+        assert_eq!(project.id("nsh.json"), "org.sample.rust");
+    }
+
+    /// An `nsh.json` that does not parse, or cannot be read, fails the build
+    /// of another module of the app's as it fails the app's.
+    #[test]
+    fn a_broken_nsh_json_fails_the_build() {
+        for (name, config) in [("syntax", Some("{ \"entry\": ")), ("unreadable", None)] {
+            let project =
+                Project::new(name, &[("src/main.tsx", MODULE), ("src/other.tsx", MODULE)]);
+            match config {
+                Some(text) => std::fs::write(project.0.join("nsh.json"), text).unwrap(),
+                // A directory in its place.
+                None => std::fs::create_dir(project.0.join("nsh.json")).unwrap(),
+            }
+            for entry in ["src/main.tsx", "src/other.tsx"] {
+                let error = crate::ui::with_details(&project.build(entry).unwrap_err());
+                assert!(error.contains("nsh.json"), "{name} {entry}: {error}");
+            }
+        }
     }
 }

@@ -267,7 +267,7 @@ events! {
     Pinch = "onPinch": "A touchpad pinch over the view (payload: [`EventPayload::Pinch`]; macOS, Linux, GPUI, Safari): the nearest listener around the view under the pointer hears it; one nearer than any view that pinches natively takes it, so nothing zooms or pinches natively ([`crate::input::wheel_listener`]); a pinch stays on the view its start went to.",
 
     WebEvaluation = "onWebEvaluation" as "": "A native WebView evaluation reply (internal; payload: id and a JSON envelope string data).",
-    MouseUp = "onMouseUp": "A mouse button was released over the view or a view inside it (payload: [`EventPayload::Mouse`], its `button` naming the released one, with where and the modifiers). The primary button's release also reports `onPressUp`.",
+    MouseUp = "onMouseUp": "A mouse button was released over the view or a view inside it, or elsewhere after that button's [`EventKind::MouseDown`] on the view (payload: [`EventPayload::Mouse`], its `button` naming the released one, with where and the modifiers). The primary button's release also reports `onPressUp`.",
     CanvasImage = "onCanvasImage": "A [`Command::RenderCanvas`] request finished (root only; payload: [`EventPayload::CanvasImage`]).",
     KeyDown = "onKeyDown": "A hardware key went down on the focused view or a view inside it (payload: [`EventPayload::Key`]). Notifications bubble to enabled listening ancestors within the same native window; returning from the listener cannot change handling, and `default_prevented` reports the mounted capture policy's decision for this transition. A focused native input reports only the keys it does not use (a function key, or Tab on a single-line input): it keeps the keys that edit it.",
     KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition and `cancelled` when the platform cancelled the release (for example Android's `FLAG_CANCELED`). It bubbles to enabled ancestors as `onKeyDown` does. Not every key down gets its up: when `lifecycle()` leaves `Active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released. A focused native input reports only the keys it lets through, as `onKeyDown` says.",
@@ -279,7 +279,7 @@ events! {
     DetentChange = "onDetentChange": "The user moved an iOS sheet dialog to another of its `detents` (dragging it, its grabber, a scroll at its edge, a screen reader; payload: [`EventPayload::Json`], `{ detent }`, [`SheetDetent::change_payload`]).",
     FocusIn = "onFocusIn": "The keyboard focus came into the view: onto it or a view inside it, from outside (it entered `focus-within`; raised by the core). Moving between views inside it is no new coming in.",
     FocusOut = "onFocusOut": "The keyboard focus left the view: from it or a view inside it to one outside, or to none (it left `focus-within`; raised by the core).",
-    TextDrop = "onTextDrop" as "": "Text dragged from another app or view was dropped on the view (payload: [`EventPayload::TextDrop`]): a Rust component's, such as `RichEditor`'s, which inserts it where it was let go (iOS, Android).",
+    TextDrop = "onTextDrop" as "": "Text dragged from another app or view was dropped on the view (payload: [`EventPayload::TextDrop`]): a Rust component's, such as `RichEditor`'s, which inserts it where it was let go.",
     OpenAppSettings = "onOpenAppSettings" as "": "A [`Command::OpenAppSettings`] request finished (root only; payload: `id`, `opened`: whether the system opened the app's page in its settings; [`crate::mobile::open_app_settings`]; never reaches a listener).",
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
     FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
@@ -296,7 +296,8 @@ events! {
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
     MediaSession = "onMediaSession" as "": "The user pressed a system media control (root only; payload: `action`, [`crate::media_session::ACTION`]).",
     TextInput = "onTextInput": "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly (payload: `text`). Text inputs report edits as `onChangeText` instead. Raised only while the view holds the focus; nothing while it composes.",
-    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops, Android and the Web).",
+    FileDragOver = "onFileDragOver": "A drag of local files or web links moved over its drop destination, or a modifier key changed while it rests there (payload: [`EventPayload::Mouse`]; at most one per frame; desktops, iOS, Android and the Web).",
+    MouseDown = "onMouseDown": "A mouse button went down over the view or a view inside it (payload: [`EventPayload::Mouse`], its `button` naming the one pressed, with where and the modifiers), before the `onPressDown` or `onContextMenu` of the same press. The view hears that button's [`EventKind::MouseUp`] wherever it is released.",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -520,8 +521,8 @@ impl TouchPoint {
 
 /// Where the mouse is over a view ([`EventKind::MouseEnter`],
 /// [`EventKind::MouseMove`], [`EventKind::MouseLeave`]), and where a mouse
-/// button was released ([`EventKind::MouseUp`]), in points, as GPUI's
-/// `MouseMoveEvent`.
+/// button went down ([`EventKind::MouseDown`]) or was released
+/// ([`EventKind::MouseUp`]), in points, as GPUI's `MouseMoveEvent`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct MouseEvent {
@@ -534,7 +535,8 @@ pub struct MouseEvent {
     pub modifiers: crate::keymap::Modifiers,
     /// The button held down, if any (a drag).
     pub pressed_button: Option<MouseButton>,
-    /// The button that changed at this event: the released one on
+    /// The button that changed at this event: the pressed one on
+    /// [`EventKind::MouseDown`], the released one on
     /// [`EventKind::MouseUp`], none on a move.
     pub button: Option<MouseButton>,
     /// What the pointer is: the mouse, or a pen over a tablet (on Android
@@ -606,6 +608,20 @@ impl MouseEvent {
             button: None,
             pressure: if pressed_button.is_some() { 0.5 } else { 0.0 },
             ..Self::default()
+        }
+    }
+
+    /// Mouse `button` pressed at `position` in the view and `page_position`
+    /// in its root view, with `modifiers` held ([`EventKind::MouseDown`]).
+    pub fn pressed(
+        position: Point<Points>,
+        page_position: Point<Points>,
+        modifiers: crate::keymap::Modifiers,
+        button: MouseButton,
+    ) -> Self {
+        Self {
+            button: Some(button),
+            ..Self::new(position, page_position, modifiers, Some(button))
         }
     }
 
@@ -1550,16 +1566,17 @@ pub enum EventPayload {
     Text {
         /// The whole text.
         text: String,
-        /// Number of edits the input has reported so far. A value set by JS
-        /// based on an older edit is stale and must not overwrite newer
-        /// typing.
+        /// Number of edits the input has reported so far, in the low 24 bits;
+        /// the rest are those of the last value it took
+        /// ([`crate::MountItem::InputValue`]). A value set by JS based on an
+        /// older edit is stale and must not overwrite newer typing.
         count: u32,
     },
     /// Touches (`onTouch`).
     Touch(Box<TouchEvent>),
     /// The mouse over a view (`onMouseEnter`, `onMouseMove`,
-    /// `onMouseLeave`) or a button released over it (`onMouseUp`, its
-    /// `button` naming the released one).
+    /// `onMouseLeave`), or a button pressed over it (`onMouseDown`) or
+    /// released (`onMouseUp`), `button` naming it.
     Mouse(MouseEvent),
     /// A non-primary mouse button click (`onAuxClick`).
     AuxClick(AuxClickEvent),
@@ -4332,6 +4349,9 @@ pub enum Prop {
     /// spelling off also stops autocorrection.
     #[prop(js = "spellCheck", on = INPUT)]
     SpellCheck(Option<bool>),
+    /// Whether a touch elsewhere has the keyboard make the correction it has
+    /// pending in an editor's sink (iOS, Rust components; default true).
+    CorrectOnPress(bool),
     /// `multiline`: several lines; return inserts a line break.
     #[prop(js = "multiline", on = INPUT)]
     Multiline(bool),
@@ -4437,7 +4457,8 @@ pub enum Prop {
     SheetScrollHandoff(bool),
     /// Internal (components): the view is `nsh-base`'s `ContextMenu`
     /// trigger. The web gives it the context menu of a link inside it,
-    /// which a plain view's `onContextMenu` leaves to the browser.
+    /// which a plain view's `onContextMenu` leaves to the browser. iOS opens
+    /// no menu of the link around it, a linked image of `TextView`.
     #[doc(hidden)]
     ContextMenuTrigger(bool),
     /// Internal (components): scales a fitted canvas's natural size by
@@ -5178,15 +5199,16 @@ pub enum Op {
         /// Whether a handler is attached.
         enabled: bool,
     },
-    /// Records whether a component node has any `on…` handler attached
-    /// from JS (the presence record `Scope::has_listeners` reads): JS
-    /// hosts queue it as they register or drop component handlers, since
+    /// Records which events of a component node have an `on…` handler
+    /// attached from JS (the presence record `Scope::has_listeners` reads):
+    /// JS hosts queue it as they register or drop component handlers, since
     /// their handler table is theirs alone.
     SetListened {
         /// Component node id.
         host: NodeId,
-        /// Whether a handler is attached.
-        listened: bool,
+        /// The events with a handler, a bit each, in the order of the
+        /// component's spec (`element::__private::event_bit`); 0 for none.
+        events: u16,
     },
     /// Inserts (or moves) `child` into `parent` before `before`, or appends.
     Insert {

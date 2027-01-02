@@ -2488,8 +2488,8 @@ fn byte_tee_error_both(cx: Ctx, t: Raw, e: Raw) -> R<()> {
 
 /// A copy of `chunk` (an ArrayBufferView) as a Uint8Array.
 fn clone_as_uint8(cx: Ctx, chunk: Raw) -> R<V> {
-    let bytes =
-        js::buffer_source(cx, chunk).ok_or_else(|| js::type_error(cx, "not an ArrayBufferView"))?;
+    let bytes = js::buffer_source(cx, chunk)?
+        .ok_or_else(|| js::type_error(cx, "not an ArrayBufferView"))?;
     js::uint8_array(cx, &bytes)
 }
 
@@ -2702,6 +2702,9 @@ struct Pipe {
     signal: V,
     abort_algorithm: u32,
     shutting_down: bool,
+    /// The destination's `write` is on the stack: `current_write` is the
+    /// write before it.
+    writing: bool,
     current_write: V,
     promise: Deferred,
 }
@@ -2748,6 +2751,7 @@ pub(crate) fn pipe_to(
             signal: signal.as_ref().map_or_else(V::undefined, V::clone_ref),
             abort_algorithm: 0,
             shutting_down: false,
+            writing: false,
             current_write: js::resolved(cx, js::UNDEFINED)?,
             promise,
         },
@@ -2831,10 +2835,21 @@ fn pipe_loop(cx: Ctx, p: Raw) -> R<()> {
                 vec![V::dup(cx, p)],
                 |cx, c, chunk| {
                     let p = c[0].raw();
-                    let writer = pipe(cx, p)?.writer.clone_ref();
-                    let w = writable::writer_write(cx, writer.raw(), chunk)?;
+                    let writer = {
+                        let mut st = pipe(cx, p)?;
+                        if st.shutting_down {
+                            return Ok(());
+                        }
+                        st.writing = true;
+                        st.writer.clone_ref()
+                    };
+                    let w = writable::writer_write(cx, writer.raw(), chunk);
+                    let mut st = pipe(cx, p)?;
+                    st.writing = false;
+                    let w = w?;
                     js::mark_handled(cx, w.raw());
-                    pipe(cx, p)?.current_write = w;
+                    st.current_write = w;
+                    drop(st);
                     pipe_loop(cx, p)
                 },
                 |_, _, _| Ok(()),
@@ -2951,14 +2966,28 @@ fn pipe_abort(cx: Ctx, p: Raw) -> R<()> {
 /// Waits for the writes in flight unless the destination cannot take
 /// them, then runs `rest`.
 fn pipe_after_writes(cx: Ctx, p: Raw, rest: V) -> R<()> {
-    let (dest, current) = {
+    let (dest, current, writing) = {
         let st = pipe(cx, p)?;
-        (st.dest.clone_ref(), st.current_write.clone_ref())
+        (
+            st.dest.clone_ref(),
+            st.current_write.clone_ref(),
+            st.writing,
+        )
     };
     if writable::state_of(cx, dest.raw())? == WState::Writable
         && !writable::close_queued_or_in_flight(cx, dest.raw())?
     {
-        let p = js::then(cx, current.raw(), rest.raw(), rest.raw())?;
+        let after = if writing {
+            // The shutdown began inside the destination's `write`, whose
+            // promise is stored only when it returns: look again by then.
+            js::closure(cx, vec![V::dup(cx, p), rest], |cx, c, _| {
+                pipe_after_writes(cx, c[0].raw(), c[1].clone_ref())?;
+                Ok(V::undefined())
+            })?
+        } else {
+            rest
+        };
+        let p = js::then(cx, current.raw(), after.raw(), after.raw())?;
         js::mark_handled(cx, p.raw());
         Ok(())
     } else {
@@ -3246,6 +3275,119 @@ native!(
     }
 );
 
+// --- An async iterable's chunks, for Rust ---------------------------------
+
+/// The iteration [`chunk_puller`]'s function runs.
+struct ChunkPull {
+    iterable: V,
+    /// Undefined until the first result is asked for, and once it is over.
+    iterator: V,
+    next: V,
+    started: bool,
+}
+
+trace!(ChunkPull {
+    iterable,
+    iterator,
+    next
+});
+
+/// `JsHost::chunk_puller`: a function that iterates `iterable`, or `None`
+/// when it is no async iterable.
+pub(crate) fn chunk_puller(cx: Ctx, iterable: Raw) -> R<Option<V>> {
+    if !js::is_object(iterable) {
+        return Ok(None);
+    }
+    let method = js::get_atom(
+        cx,
+        iterable,
+        rquickjs::qjs::JS_ATOM_Symbol_asyncIterator as _,
+    )?;
+    if js::is_nullish(method.raw()) {
+        return Ok(None);
+    }
+    let state = new_internal(
+        cx,
+        ChunkPull {
+            iterable: V::dup(cx, iterable),
+            iterator: V::undefined(),
+            next: V::undefined(),
+            started: false,
+        },
+    )?;
+    js::closure(cx, vec![state], |cx, c, args| {
+        if js::to_bool(cx, args.get(0)) {
+            return end_chunks(cx, c[0].raw());
+        }
+        let started = internal::<ChunkPull>(cx, c[0].raw())?.started;
+        if !started {
+            let iterable = {
+                let mut s = internal::<ChunkPull>(cx, c[0].raw())?;
+                s.started = true;
+                std::mem::take(&mut s.iterable)
+            };
+            let method = js::get_atom(
+                cx,
+                iterable.raw(),
+                rquickjs::qjs::JS_ATOM_Symbol_asyncIterator as _,
+            )?;
+            let iterator = js::call(cx, method.raw(), iterable.raw(), &[])?;
+            if !js::is_object(iterator.raw()) {
+                return Err(js::type_error(cx, "the iterator is not an object"));
+            }
+            let next = js::get(cx, iterator.raw(), "next")?;
+            let mut s = internal::<ChunkPull>(cx, c[0].raw())?;
+            s.iterator = iterator;
+            s.next = next;
+        }
+        let (iterator, next) = {
+            let s = internal::<ChunkPull>(cx, c[0].raw())?;
+            (s.iterator.clone_ref(), s.next.clone_ref())
+        };
+        // An iterator that fails or ends is over: it is not returned from.
+        let result = match js::call(cx, next.raw(), iterator.raw(), &[]) {
+            Ok(result) => js::resolved(cx, result.raw())?,
+            Err(thrown) => {
+                internal::<ChunkPull>(cx, c[0].raw())?.iterator = V::undefined();
+                return Err(thrown);
+            }
+        };
+        let seen = js::closure(cx, vec![c[0].clone_ref()], |cx, c, args| {
+            let result = args.get(0);
+            let done = js::is_object(result) && {
+                let done = js::get(cx, result, "done")?;
+                js::to_bool(cx, done.raw())
+            };
+            if done {
+                internal::<ChunkPull>(cx, c[0].raw())?.iterator = V::undefined();
+            }
+            Ok(V::dup(cx, result))
+        })?;
+        let failed = js::closure(cx, vec![c[0].clone_ref()], |cx, c, args| {
+            internal::<ChunkPull>(cx, c[0].raw())?.iterator = V::undefined();
+            js::rejected(cx, args.get(0))
+        })?;
+        js::then(cx, result.raw(), seen.raw(), failed.raw())
+    })
+    .map(Some)
+}
+
+/// Ends the iteration of `state` if it began and is not over. Why it ends
+/// is what the app is told: what `return()` fails with is dropped, as a
+/// `for await` left by an exception drops it.
+fn end_chunks(cx: Ctx, state: Raw) -> R<V> {
+    let iterator = std::mem::take(&mut internal::<ChunkPull>(cx, state)?.iterator);
+    if iterator.is_undefined() {
+        return Ok(V::undefined());
+    }
+    let returned = js::promise_of(cx, || match js::get_method(cx, iterator.raw(), "return")? {
+        Some(method) => js::call(cx, method.raw(), iterator.raw(), &[]),
+        None => Ok(V::undefined()),
+    })?;
+    js::mark_handled(cx, returned.raw());
+    Ok(V::undefined())
+}
+
 // --- ReadableStream.from --------------------------------------------------
 
 struct FromIter {
@@ -3383,21 +3525,21 @@ fn read_all_step(cx: Ctx, reader: &V, close: &V, reject: &V, state: &Rc<ReadAll>
         move |cx, c, args| {
             let (reader, close, reject) = (&c[0], &c[1], &c[2]);
             let chunk = args.get(0);
-            // SAFETY: the kind is read inline and the bytes copied before running JS.
+            // SAFETY: copied before any JS runs.
             let bytes = unsafe {
-                let kind = rquickjs::qjs::JS_GetTypedArrayType(chunk);
-                (kind == rquickjs::qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as c_int)
-                    .then(|| js::bytes_of(cx, chunk))
-                    .flatten()
-            };
-            let Some(bytes) = bytes else {
-                let e = js::type_error_value(
+                js::chunk_bytes(
                     cx,
+                    chunk,
                     "the body stream gave a chunk that is not a Uint8Array",
-                );
-                let s = common(cx, reader.raw())?.stream.clone_ref();
-                let _ = cancel_stream(cx, s.raw(), e.raw());
-                return js::call(cx, reject.raw(), js::UNDEFINED, &[e.raw()]);
+                )
+            };
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let s = common(cx, reader.raw())?.stream.clone_ref();
+                    let _ = cancel_stream(cx, s.raw(), e.raw());
+                    return js::call(cx, reject.raw(), js::UNDEFINED, &[e.raw()]);
+                }
             };
             let kept = {
                 let mut all = acc.bytes.borrow_mut();
@@ -3409,7 +3551,7 @@ fn read_all_step(cx: Ctx, reader: &V, close: &V, reject: &V, state: &Rc<ReadAll>
                     .is_some_and(|len| len <= limit)
                     && all.try_reserve(bytes.len()).is_ok();
                 if fits {
-                    all.extend_from_slice(bytes);
+                    all.extend_from_slice(&bytes);
                 }
                 fits
             };
@@ -3671,3 +3813,113 @@ interface StreamPipeOptions {
   signal?: AbortSignal;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::Op;
+
+    use crate::Host;
+
+    fn run_async(body: &str) -> String {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            "globalThis.done = (async () => {{ {body} }})().then((v) => {{ globalThis.result = JSON.stringify(v); }}, (e) => {{ globalThis.result = `ERR ${{e}} ${{e && e.stack}}`; }});"
+        )).unwrap();
+        for _ in 0..4 {
+            host.run_jobs();
+        }
+        host.eval_source(
+            "import { text as __text } from \"nsh:rt\";\n__text(String(globalThis.result));",
+        )
+        .unwrap();
+        host.take_ops()
+            .ops
+            .into_iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::CreateText { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+            .expect("no output")
+    }
+
+    #[test]
+    fn pipe_to_drops_chunk_arriving_after_abort_starts_shutdown() {
+        let out = run_async(
+            r#"
+            let ctrl;
+            const source = new ReadableStream({ start(c) { ctrl = c; } });
+            const written = [], ac = new AbortController();
+            const dest = new WritableStream({ write(chunk) { written.push(chunk); } });
+            const piped = source.pipeTo(dest, { signal: ac.signal, preventAbort: true, preventCancel: true });
+            await Promise.resolve();
+            ac.abort("stop");
+            ctrl.enqueue("after-abort");
+            const reason = await piped.catch((e) => e);
+            return { written, reason, locked: dest.locked };
+            "#,
+        );
+        assert_eq!(out, r#"{"written":[],"reason":"stop","locked":false}"#);
+    }
+
+    #[test]
+    fn pipe_to_does_not_overwrite_current_write_after_shutdown_starts() {
+        let out = run_async(
+            r#"
+            let ctrl, settled = false, inFlight = 0;
+            const source = new ReadableStream({ start(c) { ctrl = c; } });
+            const written = [], resolvers = [], ac = new AbortController();
+            const dest = new WritableStream({
+                write(chunk) {
+                    written.push(chunk); inFlight += 1;
+                    return new Promise((r) => resolvers.push(() => { inFlight -= 1; r(); }));
+                },
+            }, { highWaterMark: 2 });
+            const piped = source.pipeTo(dest, { signal: ac.signal, preventAbort: true, preventCancel: true });
+            const done = piped.then(() => { settled = true; }, (e) => { settled = true; return e; });
+            await Promise.resolve();
+            ctrl.enqueue("chunk1");
+            await Promise.resolve();
+            ac.abort("stop");
+            ctrl.enqueue("chunk2");
+            for (let i = 0; i < 8; i++) await Promise.resolve();
+            const before = [settled, dest.locked, inFlight];
+            resolvers.shift()();
+            const reason = await done;
+            return { written, before, after: [settled, dest.locked, inFlight, reason] };
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"{"written":["chunk1"],"before":[false,true,1],"after":[true,false,0,"stop"]}"#
+        );
+    }
+
+    #[test]
+    fn pipe_to_waits_for_write_that_aborts_synchronously() {
+        let out = run_async(
+            r#"
+            let resolveWrite, settled = false, inFlight = 0;
+            const ac = new AbortController();
+            const source = new ReadableStream({ start(c) { c.enqueue("chunk1"); } });
+            const dest = new WritableStream({
+                write() {
+                    inFlight += 1; ac.abort("stop");
+                    return new Promise((r) => { resolveWrite = () => { inFlight -= 1; r(); }; });
+                },
+            });
+            const piped = source.pipeTo(dest, { signal: ac.signal, preventAbort: true, preventCancel: true });
+            const done = piped.then(() => { settled = true; }, (e) => { settled = true; return e; });
+            for (let i = 0; i < 8; i++) await Promise.resolve();
+            const before = [settled, dest.locked, inFlight];
+            resolveWrite();
+            const reason = await done;
+            return { before, after: [settled, dest.locked, inFlight, reason] };
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"{"before":[false,true,1],"after":[true,false,0,"stop"]}"#
+        );
+    }
+}

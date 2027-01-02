@@ -195,10 +195,17 @@ pub(crate) struct Pointer {
     drag: Option<Drag>,
     active_states: Vec<NodeId>,
     aux_clicks: AuxClickTracker<NodeId, NodeId, ()>,
+    /// The views that heard `onMouseDown` of a button still down.
+    mouse_downs: nsh_core::input::MouseDownTracker<NodeId>,
 }
 
 struct Drag {
+    /// The view pressed, which may leave the tree before the release.
     target: NodeId,
+    /// The root or dialog it went down in.
+    scope: NodeId,
+    /// `target` is no longer shown: views hold the press no more.
+    target_left: bool,
     origin: Point<Points>,
     start: Point<Points>,
     page: Point<Points>,
@@ -253,6 +260,39 @@ impl Drag {
     }
 }
 
+/// The core's name of a terminal's mouse button.
+const fn button_of(button: MouseButton) -> nsh_core::MouseButton {
+    match button {
+        MouseButton::Left => nsh_core::MouseButton::Left,
+        MouseButton::Right => nsh_core::MouseButton::Right,
+        MouseButton::Middle => nsh_core::MouseButton::Middle,
+    }
+}
+
+/// Whether view `id` is there and listens to `kind`.
+fn hears(tree: &Mounter, id: NodeId, kind: EventKind) -> bool {
+    tree.get(id).is_some_and(|view| view.events.contains(kind))
+}
+
+/// Where view `id` is in the root.
+fn origin_of(id: NodeId, geometry: &[Geometry]) -> Point<Points> {
+    let of = geometry.iter().find(|g| g.id == id);
+    of.map_or_else(Point::default, |g| g.frame.origin)
+}
+
+/// `onMouseUp` of view `id` at `origin`, the mouse at `page`.
+fn released(
+    control: &EngineControl,
+    id: NodeId,
+    origin: Point<Points>,
+    page: Point<Points>,
+    modifiers: Modifiers,
+    button: nsh_core::MouseButton,
+) {
+    let event = nsh_core::MouseEvent::released(page - origin, page, modifiers, button);
+    control.dispatch_event(id, EventKind::MouseUp, EventPayload::Mouse(event));
+}
+
 impl Pointer {
     /// Counts a press for double and triple clicks; call once per button press, before routing it.
     pub(crate) fn count_click(&mut self, mouse: MouseInput) -> u32 {
@@ -304,6 +344,8 @@ impl Pointer {
         }
         let touch = Drag {
             target: hit.node,
+            scope,
+            target_left: false,
             origin: hit.node_origin,
             start: page,
             page,
@@ -380,53 +422,90 @@ impl Pointer {
         }
     }
 
+    /// A button pressed: every view around the one under the pointer that
+    /// listens to `onMouseDown` hears it, inside out, and then hears that
+    /// button's release wherever it happens ([`Self::release_held`]).
+    pub(crate) fn mouse_down(&mut self, mouse: MouseInput, cx: &PointerContext<'_>) {
+        let MouseKind::Down(button) = mouse.kind else {
+            return;
+        };
+        if !cx.tree.hears_mouse_down {
+            return;
+        }
+        let button = button_of(button);
+        let page = page_point(mouse, cx.area, cx.cells);
+        let mut heard = self.views_under(mouse, cx);
+        heard.retain(|&id| hears(cx.tree, id, EventKind::MouseDown));
+        for &id in &heard {
+            let at = page - origin_of(id, cx.geometry);
+            let event = nsh_core::MouseEvent::pressed(at, page, mouse.modifiers, button);
+            let event = EventPayload::Mouse(event);
+            cx.control.dispatch_event(id, EventKind::MouseDown, event);
+        }
+        self.mouse_downs.press(button, page, heard);
+    }
+
     /// A button released: every view around the one under the pointer that
-    /// listens to `onMouseUp` hears it, inside out, as on the desktops.
+    /// listens to `onMouseUp` hears it, inside out, as on the desktops,
+    /// but for those [`Self::release_held`] told.
     /// Nothing is consumed: the release goes on to whatever it ends.
-    pub(crate) fn mouse_up(&self, mouse: MouseInput, cx: &PointerContext<'_>) {
+    pub(crate) fn mouse_up(&mut self, mouse: MouseInput, cx: &PointerContext<'_>) {
         let MouseKind::Up(button) = mouse.kind else {
             return;
         };
+        let button = button_of(button);
+        let over = self.views_under(mouse, cx);
+        let page = page_point(mouse, cx.area, cx.cells);
+        for id in self.mouse_downs.release(button, over) {
+            if hears(cx.tree, id, EventKind::MouseUp) {
+                let origin = origin_of(id, cx.geometry);
+                released(cx.control, id, origin, page, mouse.modifiers, button);
+            }
+        }
+    }
+
+    /// The views that heard a button go down hear it go up: the one `mouse`
+    /// releases, before anything takes it (a menu the press opened, a text
+    /// field, a scroll bar), or without `mouse` every one held, whose
+    /// releases may never come (the terminal lost the focus).
+    pub(crate) fn release_held(
+        &mut self,
+        mouse: Option<(MouseInput, Rect, CellSize)>,
+        geometry: &[Geometry],
+        tree: &Mounter,
+        control: &EngineControl,
+    ) {
+        let (button, page, modifiers) = match mouse {
+            None => (None, self.mouse_downs.pressed_at(), Modifiers::default()),
+            Some((mouse, area, cells)) => {
+                let MouseKind::Up(button) = mouse.kind else {
+                    return;
+                };
+                let page = page_point(mouse, area, cells);
+                (Some(button_of(button)), page, mouse.modifiers)
+            }
+        };
+        for (button, views) in self.mouse_downs.lost(button) {
+            for id in views {
+                if hears(tree, id, EventKind::MouseUp) {
+                    let origin = origin_of(id, geometry);
+                    released(control, id, origin, page, modifiers, button);
+                }
+            }
+        }
+    }
+
+    /// The view under the pointer and those it is in, innermost first.
+    fn views_under(&self, mouse: MouseInput, cx: &PointerContext<'_>) -> Vec<NodeId> {
         let position = Position::new(mouse.column, mouse.row);
         if !cx.area.contains(position) {
-            return;
+            return Vec::new();
         }
         let scope = crate::navigation::focus_scope(cx.tree);
-        let Some(hit) = cx.hits.iter().rev().find(|hit| {
+        let under = cx.hits.iter().rev().find(|hit| {
             hit.area.contains(position) && crate::keyboard::contains(cx.tree, scope, hit.node)
-        }) else {
-            return;
-        };
-        let button = match button {
-            MouseButton::Left => nsh_core::MouseButton::Left,
-            MouseButton::Right => nsh_core::MouseButton::Right,
-            MouseButton::Middle => nsh_core::MouseButton::Middle,
-        };
-        let page = page_point(mouse, cx.area, cx.cells);
-        let mut node = Some(hit.node);
-        while let Some(id) = node {
-            let Some(view) = cx.tree.get(id) else {
-                break;
-            };
-            if view.events.contains(EventKind::MouseUp) {
-                let origin = cx
-                    .geometry
-                    .iter()
-                    .find(|g| g.id == id)
-                    .map_or_else(Point::default, |g| g.frame.origin);
-                cx.control.dispatch_event(
-                    id,
-                    EventKind::MouseUp,
-                    EventPayload::Mouse(nsh_core::MouseEvent::released(
-                        page - origin,
-                        page,
-                        mouse.modifiers,
-                        button,
-                    )),
-                );
-            }
-            node = if id == scope { None } else { view.parent };
-        }
+        });
+        under.map_or_else(Vec::new, |hit| self.chain_of(hit.node, scope, cx.tree))
     }
 
     fn chain_of(&self, start: NodeId, scope: NodeId, tree: &Mounter) -> Vec<NodeId> {
@@ -607,21 +686,22 @@ impl Pointer {
     /// hovered views changed.
     fn hover_under(&mut self, cx: &mut PointerContext<'_>) -> bool {
         let scope = crate::navigation::focus_scope(cx.tree);
+        self.mouse_downs
+            .cancel_removed(|&id| cx.tree.get(id).is_none());
         self.aux_clicks.cancel_removed(|&id| {
             !visible_target(cx.tree, id) || !crate::keyboard::contains(cx.tree, scope, id)
         });
-        if self
-            .drag
-            .as_ref()
-            .is_some_and(|drag| !visible_target(cx.tree, drag.target))
-        {
-            self.cancel_primary(cx.tree, Some(cx.control));
+        if let Some(drag) = &self.drag {
+            if drag.scope != scope {
+                self.cancel_primary(cx.tree, Some(cx.control));
+            } else if drag.target_left || !visible_target(cx.tree, drag.target) {
+                self.target_left(cx.tree, cx.control);
+            }
         }
         let Some(mouse) = self.last else {
             return false;
         };
         let position = Position::new(mouse.column, mouse.row);
-        let scope = crate::navigation::focus_scope(cx.tree);
         let mut hovered = Vec::new();
         let mut node = cx
             .area
@@ -687,6 +767,33 @@ impl Pointer {
             for event in press.press_out(false) {
                 control.dispatch_event(press.node, event, EventPayload::None);
             }
+        }
+    }
+
+    /// The view pressed left the tree, or hides: its press ends, and what the
+    /// drag moved with it. The touches go on until the release, as on the
+    /// other platforms: a drag may outlive its source. Asked again until then,
+    /// as the view it scrolls or pans may leave later.
+    fn target_left(&mut self, tree: &mut Mounter, control: &EngineControl) {
+        let Some(mut drag) = self.drag.take() else {
+            return;
+        };
+        // Ends the press.
+        self.cancel_primary(tree, Some(control));
+        drag.target_left = true;
+        // Nothing else starts moving.
+        drag.gate = None;
+        drag.candidates.clear();
+        if let Some((id, candidate)) = drag.active
+            && !visible_target(tree, id)
+        {
+            if matches!(candidate, nsh_core::input::Candidate::Pan { .. }) {
+                pan_event(tree, control, id, EventKind::PanEnd, &drag);
+            }
+            drag.active = None;
+        }
+        if !drag.path.is_empty() || drag.active.is_some() {
+            self.drag = Some(drag);
         }
     }
 
@@ -756,13 +863,6 @@ impl Pointer {
             self.aux_clicks.move_pointer(&scope, &(), page);
         } else if matches!(mouse.kind, MouseKind::Down(MouseButton::Middle)) {
             self.aux_clicks.cancel_any_button(AuxClickButton::Middle);
-        }
-        if self
-            .drag
-            .as_ref()
-            .is_some_and(|drag| !crate::keyboard::contains(tree, scope, drag.target))
-        {
-            self.cancel_primary(tree, Some(control));
         }
         if matches!(
             mouse.kind,
@@ -925,6 +1025,8 @@ impl Pointer {
                     {
                         let mut drag = Drag {
                             target: hit.node,
+                            scope,
+                            target_left: false,
                             origin: hit.node_origin,
                             start: page,
                             page,

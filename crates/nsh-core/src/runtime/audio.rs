@@ -22,6 +22,14 @@ use crate::{
     image::ImageData,
 };
 
+/// What a pending `play()` rejects with when interrupted by `pause()`,
+/// matching WHATWG's `AbortError` and Node's `ABORT_ERR`.
+fn play_aborted() -> JsError {
+    JsError::Error("the play() request was interrupted by a pause".into())
+        .with("name", "AbortError")
+        .with_code("ABORT_ERR")
+}
+
 /// The error a failure rejects or reports with: its `code` the
 /// runtime's (`ERR_ACCESS_DENIED`, `ERR_NSH_QUOTA_EXCEEDED`,
 /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`) where it has one, else an
@@ -486,7 +494,10 @@ struct State {
     position: Cell<Duration>,
     /// `None` while unknown, `Some(None)` a live stream.
     duration: Cell<Option<Option<Duration>>>,
-    plays: RefCell<Vec<PlayWait>>,
+    plays: RefCell<Vec<(u64, PlayWait)>>,
+    /// Incremented on each `pause()` so `AudioEvent::Paused` aborts only
+    /// `play()` calls issued before a pause.
+    pause_gen: Cell<u64>,
     /// The platform said it plays, and has not paused, ended or failed.
     playing: Cell<bool>,
     closed: Cell<bool>,
@@ -525,8 +536,8 @@ impl State {
         }
     }
 
-    fn settle(&self, result: Result<(), JsError>) {
-        for wait in self.plays.take() {
+    fn wake(waits: impl IntoIterator<Item = PlayWait>, result: Result<(), JsError>) {
+        for wait in waits {
             let waker = {
                 let mut wait = wait.borrow_mut();
                 wait.0 = Some(result.clone());
@@ -536,6 +547,23 @@ impl State {
                 waker.wake();
             }
         }
+    }
+
+    fn settle(&self, result: Result<(), JsError>) {
+        Self::wake(self.plays.take().into_iter().map(|(_, wait)| wait), result);
+    }
+
+    fn settle_before(&self, pause_gen: u64, result: Result<(), JsError>) {
+        let mut aborted = Vec::new();
+        self.plays.borrow_mut().retain(|(play_gen, wait)| {
+            if *play_gen < pause_gen {
+                aborted.push(wait.clone());
+                false
+            } else {
+                true
+            }
+        });
+        Self::wake(aborted, result);
     }
 
     /// Stops and frees the player; its listeners go, and `play()`s waiting
@@ -594,6 +622,7 @@ async fn run(state: Rc<State>, cleanup: Cleanup) {
                 AudioEvent::Paused => {
                     state.playing.set(false);
                     state.state.set(Some(AudioPlayerState::Paused));
+                    state.settle_before(state.pause_gen.get(), Err(play_aborted()));
                 }
                 AudioEvent::Progress { position, duration } => {
                     state.position.set(position);
@@ -770,7 +799,10 @@ impl AudioPlayer {
             if self.state.state() != AudioPlayerState::Playing {
                 self.state.state.set(Some(AudioPlayerState::Loading));
             }
-            self.state.plays.borrow_mut().push(wait.clone());
+            self.state
+                .plays
+                .borrow_mut()
+                .push((self.state.pause_gen.get(), wait.clone()));
             self.state.act(Queued::Play);
         }
         Later::new(std::future::poll_fn(move |cx| {
@@ -793,6 +825,9 @@ impl AudioPlayer {
 
     /// Pauses.
     pub(crate) fn pause(&self) {
+        self.state
+            .pause_gen
+            .set(self.state.pause_gen.get().wrapping_add(1));
         self.state.act(Queued::Pause);
     }
 

@@ -128,6 +128,60 @@ fn text_ids(batch: &MountBatch, wanted: &str) -> Option<u32> {
     })
 }
 
+/// Two timers of one turn: the row goes to the other group, and back.
+const THERE_AND_BACK: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Group } from "test/ui";
+
+const away = signal(false);
+const back = signal(false);
+setTimeout(() => away.set(true), 30);
+setTimeout(() => {
+  away.set(false);
+  back.set(true);
+}, 30);
+
+function App() {
+  // Made once: the same view in either group.
+  const row = <Text>row</Text>;
+  return (
+    <View>
+      <Group>
+        <If when={!away()}>{row}</If>
+        <Text>first</Text>
+      </Group>
+      <Group>
+        <If when={away()}>{row}</If>
+        <Text>second</Text>
+      </Group>
+      <Text>{back() ? "back" : "there"}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// Each row of a `Group` is in a view of its own, which stays with its row:
+/// the row that left and came back between two commits is still in it.
+#[test]
+fn a_row_put_back_before_the_next_commit_stays() {
+    let (_engine, rx) = start(THERE_AND_BACK);
+    let (mut row, mut placed, mut back) = (None, false, false);
+    while !back {
+        let batch = rx.recv_timeout(Duration::from_secs(5)).expect("a frame");
+        row = row.or_else(|| text_ids(&batch, "row"));
+        back = text_ids(&batch, "back").is_some();
+        for item in &batch.items {
+            match item {
+                MountItem::Insert { child, .. } if Some(*child) == row => placed = true,
+                MountItem::Remove { id } if Some(*id) == row => placed = false,
+                _ => {}
+            }
+        }
+    }
+    assert!(row.is_some() && placed, "the row is in no view");
+}
+
 const INSET: &str = r#"import { mount, signal, Text } from "nsh";
 import { ListView } from "test/ui";
 
@@ -187,6 +241,33 @@ fn rows_know_whether_they_are_last() {
         corners(&next, d).map(rounded),
         Some(vec![false, false, true, true])
     );
+}
+
+#[test]
+fn a_tabs_handler_that_comes_after_it_is_mounted_is_called() {
+    let (engine, rx) = start(LATE_HANDLER);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    assert!(text_ids(&first, "downs 0").is_some());
+    let listens = |kind| {
+        first.items.iter().find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(kind) => {
+                Some((*id, events.contains(EventKind::PressUp)))
+            }
+            _ => None,
+        })
+    };
+    let (tab, hears_up) = listens(EventKind::PressDown).expect("the tab");
+    assert!(!hears_up, "it has no handler of a press going up");
+    let (follow, _) = listens(EventKind::LongPress).expect("the switch");
+    let control = engine.control();
+    // No function yet: nothing to call.
+    control.dispatch_event(tab, EventKind::PressDown, EventPayload::None);
+    control.dispatch_event(follow, EventKind::LongPress, EventPayload::None);
+    control.dispatch_event(tab, EventKind::PressDown, EventPayload::None);
+    let next = rx.recv_timeout(Duration::from_secs(5)).expect("the count");
+    assert!(text_ids(&next, "downs 1").is_some(), "{:?}", next.items);
 }
 
 #[test]
@@ -999,7 +1080,9 @@ fn a_rust_text_field_clears_after_typing_on((engine, rx): (Engine, Receiver<Moun
     control.dispatch_event(clear, EventKind::Press, EventPayload::None);
     let after = until(&rx, |b| shows(b, "name "));
     let value = after.iter().flat_map(|b| &b.items).find_map(|i| match i {
-        MountItem::InputValue { id, text, count } if *id == input => Some((text.clone(), *count)),
+        MountItem::InputValue { id, text, count } if *id == input => {
+            Some((text.clone(), *count & 0xff_ffff))
+        }
         _ => None,
     });
     assert_eq!(value, Some((String::new(), 2)));
@@ -2849,6 +2932,21 @@ fn components_place_the_apps_children_and_rows() {
     assert!(!top_border(row0) && top_border(row1));
     assert!(text_ids(&first, "Row 99").is_none());
 }
+
+/// A handler that is `undefined` as the tab is made, and a function later.
+const LATE_HANDLER: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Tab } from "nsh/base";
+
+const downs = signal(0);
+const follow = signal(false);
+mount(() => (
+  <View>
+    <Tab onPressDown={follow() ? () => downs.update((n) => n + 1) : undefined} />
+    <View onLongPress={() => follow.set(true)} />
+    <Text>{`downs ${downs()}`}</Text>
+  </View>
+));
+"#;
 
 const STEPPER: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { Stepper } from "test/ui";
@@ -8779,10 +8877,17 @@ mount(() => (
         // Without a value the calendar would open on the month of the day the
         // test runs on.
         let props = &format!(r#"defaultMonth="2026-12-01" {props}"#);
-        let source = source
-            .replace("DISABLED", disabled)
-            .replace("PROPS", props)
-            .replace("START", start);
+        // (A prop is given once: nshs takes no second one.)
+        let source = [
+            "disabledMatcher={matcher}",
+            "onChange={(e: any) => change(e.value)}",
+        ]
+        .into_iter()
+        .filter(|given| props.contains(given.split_inclusive('=').next().unwrap()))
+        .fold(source.to_owned(), |source, given| source.replace(given, ""))
+        .replace("DISABLED", disabled)
+        .replace("PROPS", props)
+        .replace("START", start);
         let (engine, rx) = start_in(
             &source,
             Environment {
@@ -8873,9 +8978,13 @@ mount(() => (
     /// one turn takes, as the app is busy when they come.
     fn act(&mut self, steps: &str) {
         let (sent, busy) = std::sync::mpsc::channel::<()>();
-        self.engine.control().flush(move |_| {
+        let control = self.engine.control();
+        control.advance_clock(Duration::ZERO, move || {
             let _ = busy.recv();
         });
+        // Takes all the steps in one turn. The engine's own loop ends a turn
+        // after a frame, and on a busy machine one step takes longer.
+        control.flush(|_| {});
         for step in steps.split('+') {
             match step {
                 "answer" => self.event(self.button("Answer"), EventKind::Press),
@@ -9616,7 +9725,7 @@ fn a_base_number_input_steps_its_field_and_refuses_text_that_is_no_number() {
             .flat_map(|b| &b.items)
             .filter_map(|i| match i {
                 MountItem::InputValue { id, text, count } if *id == field => {
-                    Some((text.clone(), *count))
+                    Some((text.clone(), *count & 0xff_ffff))
                 }
                 _ => None,
             })

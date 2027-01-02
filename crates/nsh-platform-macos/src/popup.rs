@@ -36,6 +36,12 @@
 //! closes the menus that watch presses. So is another window or app that
 //! takes the keyboard without a press (Command-Tab, [`key_resigned`]).
 //!
+//! A panel opens just above its window. Only an overlay that takes the
+//! pointer, in the window the user works in ([`in_use`]), brings that window
+//! to the front of the app's: a menu opened by a right press in a window
+//! behind shows whole, while a tooltip or a hover card, which shows because
+//! the pointer rests there, leaves the windows in their order.
+//!
 //! Ordering a panel out holds the main thread for about a frame, so a
 //! click-through overlay (a tooltip) leaves its panel in place, empty, for
 //! a moment ([`Spare`]), and the next one of the same window shows in it: a
@@ -69,7 +75,9 @@ use objc2_app_kit::{
     NSWindowStyleMask,
 };
 use objc2_core_graphics::{kCGDockWindowLevel, kCGMainMenuWindowLevel};
-use objc2_foundation::{NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    NSEdgeInsets, NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+};
 
 use crate::{surface::Surface, view::NshView};
 
@@ -98,6 +106,9 @@ thread_local! {
     static LOOKED: Cell<usize> = const { Cell::new(0) };
     /// See [`refocusing`].
     static REFOCUSING: Cell<bool> = const { Cell::new(false) };
+    /// The window of the last press ([`note_press`]) and the one that had the
+    /// keyboard then, by their numbers ([`in_use`]).
+    static PRESSED: Cell<(NSInteger, NSInteger)> = const { Cell::new((0, 0)) };
 }
 
 /// A surface's overlays shown beyond their windows.
@@ -125,6 +136,8 @@ struct Popup {
     /// Whether its panel holds its window's keyboard focus
     /// ([`make_first_responder`]).
     focused: Cell<bool>,
+    /// A view took focus while another window had the keyboard.
+    waiting_for_key: Cell<bool>,
     /// When its overlay last heard of a press beyond its root view, and of
     /// the keyboard going elsewhere, in seconds since the system started
     /// ([`press_beyond`], [`key_resigned`]).
@@ -180,6 +193,11 @@ pub(crate) fn sync(surface: &Surface) {
             && shows_beyond(&popup.view);
         if keep {
             place(&popup);
+            if popup.waiting_for_key.get() && popup.owner.isKeyWindow() && popup.panel.isVisible() {
+                // Making the panel key reports both windows again.
+                popup.waiting_for_key.set(false);
+                popup.panel.makeKeyWindow();
+            }
             if NSEvent::pressedMouseButtons() == 0 {
                 sync_pointer(&popup, NSEvent::mouseLocation());
             }
@@ -372,6 +390,7 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         host,
         room: Cell::new([0.0; 4]),
         focused: Cell::new(false),
+        waiting_for_key: Cell::new(false),
         pressed: Cell::new(0.0),
         left: Cell::new(0.0),
     });
@@ -414,12 +433,17 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     }
     // A spare panel is ordered in already.
     if !shown {
-        // A child window stays above its parent and moves with it.
+        // A child window stays above its parent and moves with it, and shows
+        // with it.
         // SAFETY: both windows are AppKit's, alive while this runs.
         unsafe {
             owner.addChildWindow_ordered(&popup.panel, NSWindowOrderingMode::Above);
         }
-        popup.panel.orderFront(None);
+        // Ordering it front takes its window along, so that a menu opened by
+        // a right press in a window behind shows whole.
+        if owner.isVisible() && !click_through(view) && in_use(owner) {
+            popup.panel.orderFront(None);
+        }
     }
     if let Some(responder) = focused {
         // A field moved to another window begins editing again there, with
@@ -439,6 +463,35 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     }
     REFOCUSING.set(false);
     crate::sight::moved();
+}
+
+/// Notes that the user acts on `view`, in a window or in an overlay of it: a
+/// press, or an action of an assistive technology.
+pub(crate) fn note_press(view: &NSView) {
+    if let Some(window) = view.window().map(key_window) {
+        PRESSED.set((window.windowNumber(), key_number(&window)));
+    }
+}
+
+/// Whether the user works in `window`, which an overlay opens in: it has the
+/// keyboard, or was pressed last and the keyboard has stayed where it was. A
+/// right press and one with Command neither give a window the keyboard nor
+/// order it front. A press counts for one overlay: the next may be a hover
+/// card, in a window that is behind again.
+fn in_use(window: &NSWindow) -> bool {
+    if crate::window::is_key(window) {
+        return true;
+    }
+    let pressed = PRESSED.get() == (window.windowNumber(), key_number(window));
+    if pressed {
+        PRESSED.take();
+    }
+    pressed
+}
+
+/// The number of the app's window that has the keyboard, 0 for none.
+fn key_number(window: &NSWindow) -> NSInteger {
+    crate::window::app_key_window(MainThreadMarker::from(window)).map_or(0, |w| w.windowNumber())
 }
 
 /// Whether AppKit is transferring an overlay's first responder into its
@@ -849,6 +902,28 @@ pub(crate) fn is_host_of(root: &NshView, view: &NSView) -> bool {
     })
 }
 
+/// The host of `panel`, if it is the panel of an open overlay: the top of
+/// what shows there.
+pub(crate) fn host_in(panel: &NSWindow) -> Option<Retained<PopupHost>> {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .find(|p| is_panel(&p.panel, panel))
+            .map(|p| p.host.clone())
+    })
+}
+
+/// The node of the overlay shown in a panel of its own that `view` is in.
+pub(crate) fn overlay_of(view: &NshView) -> Option<NodeId> {
+    let mut at = Some(view.clone());
+    while let Some(view) = at {
+        if adopted(&view) {
+            return Some(view.id());
+        }
+        at = view.parent_view();
+    }
+    None
+}
+
 /// The overlay whose panel's host is `view`.
 pub(crate) fn overlay_in(view: &NSView) -> Option<NshView> {
     OPEN.with_borrow(|o| {
@@ -910,15 +985,19 @@ pub(crate) fn panel_owns_key(window: &NSWindow) -> bool {
 /// The panel `panel` became the key window or stopped being it
 /// (`resigned`): its window's state (`focused`) follows.
 fn key_changed(panel: &NSWindow, resigned: bool) {
+    let is_key = panel.isKeyWindow();
     let found = OPEN.with_borrow(|o| {
-        o.iter()
-            .find(|p| is_panel(&p.panel, panel))
-            .map(|p| (p.surface, p.root_id, p.owner.clone()))
+        o.iter().find(|p| is_panel(&p.panel, panel)).map(|p| {
+            if is_key || resigned {
+                p.waiting_for_key.set(false);
+            }
+            (p.surface, p.root_id, p.owner.clone())
+        })
     });
     if let Some((key, root, owner)) = found
         && let Some(surface) = Surface::with_key(key)
     {
-        if !panel.isKeyWindow() {
+        if !is_key {
             crate::input::cancel_press_on_blur(&surface, root);
             // Not as the panel becomes the key window: pressed in an app
             // that is not active, it is told so before the window server
@@ -968,7 +1047,16 @@ fn move_first_responder(window: &NSWindow, responder: Option<&NSResponder>) -> b
     if has_key && !into.isKeyWindow() {
         into.makeKeyWindow();
     }
-    into.makeFirstResponder(responder)
+    let moved = into.makeFirstResponder(responder);
+    if !has_key && moved && into != owner {
+        OPEN.with_borrow(|o| {
+            if let Some(p) = o.iter().find(|p| is_panel(&p.panel, &into)) {
+                p.waiting_for_key
+                    .set(responder.is_some() && p.focused.get() && !into.isKeyWindow());
+            }
+        });
+    }
+    moved
 }
 
 /// The keyboard focus of `owner` and its panels moves to `into`, one of
@@ -982,6 +1070,7 @@ fn move_focus(owner: &NSWindow, into: &NSWindow) {
     OPEN.with_borrow(|o| {
         for p in o.iter().filter(|p| &*p.owner == owner) {
             p.focused.set(is_panel(&p.panel, into));
+            p.waiting_for_key.set(false);
         }
     });
 }
@@ -993,6 +1082,10 @@ fn move_focus(owner: &NSWindow, into: &NSWindow) {
 pub(crate) fn focus_enters(window: &NSWindow) {
     if any_open() && !refocusing() {
         move_focus(&key_window(window.retain()), window);
+        // The key notification can reach the panel before this press.
+        if panel_is_key(window) {
+            window.makeKeyWindow();
+        }
     }
 }
 

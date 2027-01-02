@@ -624,6 +624,11 @@ impl<M: TextEngine> Core<M> {
         self.dirty_overlay_watch();
     }
 
+    #[inline]
+    pub(super) fn has_explicit_anchors(&self) -> bool {
+        !self.overlay_state.explicit_anchors.is_empty()
+    }
+
     /// Notes that an explicit anchor or alias id `id` appeared or disappeared.
     pub(super) fn note_explicit_anchor_id(&mut self, id: NodeId, aliased: bool) {
         if self.overlay_state.explicit_anchors.is_empty() {
@@ -785,17 +790,19 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.root = Some(Box::default());
         let layout = node.layout.expect("a view has a layout");
-        let style = self.layout.style(layout).clone();
-        self.nodes[key as usize].rare_mut().base_layout = Some(Box::new(style));
+        if node.rare().base_layout.is_none() {
+            let style = self.layout.style(layout).clone();
+            self.nodes[key as usize].rare_mut().base_layout = Some(Box::new(style));
+        }
         self.overlay_made(key, layout);
         self.sync_reclaim_self(key);
         self.sync_layout_style(key);
-        self.uncull_subtree(key);
+        self.uncull_subtree(key, false);
     }
 
     /// Overlay `key`, a view `position: fixed` made one, is a view again:
     /// out of its root view, laid out in its parent.
-    fn unfix_view(&mut self, key: Key) {
+    pub(super) fn unfix_view(&mut self, key: Key) {
         self.set_native_overlay_anchor(key, None);
         let (id, created) = (
             self.nodes[key as usize].id,
@@ -827,13 +834,14 @@ impl<M: TextEngine> Core<M> {
         self.hit_epoch += 1;
         let node = &mut self.nodes[key as usize];
         node.root = None;
-        if let Some(base) = node.rare().base_layout.as_deref() {
-            self.layout.set_style(layout, base.clone());
-        }
-        if !node.kind.derives_layout()
-            && let Some(rare) = node.rare.as_deref_mut()
+        if node.kind.derives_layout() {
+            self.sync_layout_style(key);
+        } else if let Some(base) = node
+            .rare
+            .as_deref_mut()
+            .and_then(|rare| rare.base_layout.take())
         {
-            rare.base_layout = None;
+            self.layout.set_style(layout, *base);
         }
         self.sync_reclaim_self(key);
         self.needs_layout = true;
@@ -935,6 +943,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn tooltip_released(&mut self, id: NodeId) {
         if let Some(made) = self.overlay_state.tooltips.remove(&id) {
             self.release_tooltip(made);
+            self.mark_relations_dirty();
         }
     }
 
@@ -1403,6 +1412,7 @@ impl<M: TextEngine> Core<M> {
             state.host = target_id;
             state.placed = None;
             state.platform_placed = None;
+            self.mark_relations_dirty();
             if let Some(host) = target_id {
                 self.ensure_created(key);
                 self.mount.push(MountItem::Insert {
@@ -2479,6 +2489,7 @@ impl<M: TextEngine> Core<M> {
     /// inside it, showing the element JS made.
     pub(super) fn set_tooltip(&mut self, key: Key, content: TooltipContent) {
         self.set_tooltip_name(key, content != TooltipContent::None);
+        self.mark_relations_dirty();
         let id = self.nodes[key as usize].id;
         let mut made = self.overlay_state.tooltips.get(&id).copied();
         // The element was the hint overlay itself: anything else starts
@@ -2639,6 +2650,7 @@ impl<M: TextEngine> Core<M> {
             let mut made = made;
             made.overlay = content;
             self.overlay_state.tooltips.insert(id, made);
+            self.mark_relations_dirty();
         }
     }
 

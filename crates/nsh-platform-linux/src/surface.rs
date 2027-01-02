@@ -205,8 +205,7 @@ impl Sink {
         if !self.pending.swap(true, Ordering::AcqRel) {
             let key = self.key;
             run_on_main(move || {
-                let surface = SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade));
-                if let Some(surface) = surface {
+                if let Some(surface) = Surface::by_key(key) {
                     surface.drain();
                 }
             });
@@ -448,7 +447,9 @@ impl Surface {
             .get_or_init(|| {
                 let renderer =
                     nsh_engine::shader::Renderer::new(nsh_engine::shader::PixelFormat::Rgba);
-                if renderer.is_none() {
+                if renderer.is_some() {
+                    crate::shader::note_wgpu_local();
+                } else {
                     self.control(EngineControl::shaders_unavailable);
                 }
                 renderer.map(Rc::new)
@@ -635,20 +636,27 @@ impl Surface {
 
     /// Every surface of this thread.
     pub(crate) fn all() -> Vec<Rc<Surface>> {
-        SURFACES.with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
+        SURFACES
+            .try_with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
+            .unwrap_or_default()
     }
 
     /// Whether `f` holds for a surface.
     pub(crate) fn any(f: impl Fn(&Surface) -> bool) -> bool {
-        SURFACES.with(|s| {
-            let surfaces = s.borrow();
-            surfaces.values().filter_map(Weak::upgrade).any(|s| f(&s))
-        })
+        SURFACES
+            .try_with(|s| {
+                let surfaces = s.borrow();
+                surfaces.values().filter_map(Weak::upgrade).any(|s| f(&s))
+            })
+            .unwrap_or(false)
     }
 
     /// The surface `key` names, while it exists.
     pub(crate) fn by_key(key: u64) -> Option<Rc<Surface>> {
-        SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
+        SURFACES
+            .try_with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
+            .ok()
+            .flatten()
     }
 
     /// Whether a native animation runs: the graph's (not one looping
@@ -1663,6 +1671,9 @@ impl Drop for Surface {
         crate::global_shortcut::clear(self);
         crate::tray::clear(self);
         crate::media_session::clear(self);
+        if !crate::shader::wgpu_local_alive() {
+            std::mem::forget(self.shader_renderer.take());
+        }
         let key = self.key;
         let _ = SURFACES.try_with(|s| s.borrow_mut().remove(&key));
     }

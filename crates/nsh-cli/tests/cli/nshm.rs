@@ -4,11 +4,11 @@
 //! A shared build can coexist with a local target's workspace.
 //! `nsh compat record` refuses a crate that offers its hosts no API.
 //! An nshm from Git installs and updates where Git takes a bare repository
-//! only by name.
+//! only by name, and the app ships the files its TSX imports.
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
-use crate::git_hook::git;
+use crate::{git_hook::git, test_program};
 
 struct Directory(std::path::PathBuf);
 impl Drop for Directory {
@@ -48,15 +48,13 @@ fn run(root: &Path, args: &[&str]) -> (std::process::Output, bool) {
     let probe = root.join("cargo-probe");
     let started = root.join("cargo-started");
     let _ = fs::remove_file(&started);
-    fs::write(
+    test_program::write(
         &probe,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n",
             started.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
         .args(args)
         .arg(root.join("app"))
@@ -93,8 +91,7 @@ fn a_tsx_nshm_published_as_a_crate_starts_no_cargo() {
     .unwrap();
     fs::write(app.join("tsconfig.json"), "{}").unwrap();
     let tsc = root.join("tsc");
-    fs::write(&tsc, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+    test_program::write(&tsc, "#!/bin/sh\nexit 0\n");
 
     let (output, cargo) = run(root, &["build"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -170,15 +167,13 @@ fn a_package_that_leaves_an_nshm_out_has_types_to_check_with() {
     // the package ends after its type check, before any runner is built.
     let tsc = root.join("tsc");
     let seen = root.join("tsconfig-seen");
-    fs::write(
+    test_program::write(
         &tsc,
-        format!(
+        &format!(
             "#!/bin/sh\ncp \"$2/.nsh/tsconfig.json\" '{}'\n",
             seen.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let package = || {
         let _ = fs::remove_file(&seen);
         let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
@@ -259,7 +254,7 @@ fn a_shared_web_build_preserves_the_native_workspace() {
     // Only an installed CLI shares builds. An empty, offline Cargo home lets
     // it prepare the workspace without compiling a web runtime.
     let cli = root.join("nsh");
-    fs::copy(env!("CARGO_BIN_EXE_nsh"), &cli).unwrap();
+    test_program::copy(env!("CARGO_BIN_EXE_nsh").as_ref(), &cli);
     let output = Command::new(cli)
         .current_dir(&app)
         .args(["test", "--target", "web"])
@@ -355,4 +350,99 @@ fn a_git_nshm_installs_where_bare_repositories_must_be_named() {
     nsh(&["update"]);
     assert!(locked().contains("1.1.0"), "{}", locked());
     nsh(&["build"]);
+}
+
+/// The images, sounds and fonts an installed nshm's TSX imports ship with the
+/// app, and a test that opens the app reads them.
+#[test]
+fn an_app_ships_the_files_of_a_git_nshm() {
+    let dir = Directory(std::env::temp_dir().join(format!("nsh-cli-files-{}", std::process::id())));
+    let root = &dir.0;
+    let _ = fs::remove_dir_all(root);
+    let kit = root.join("kit");
+    let app = root.join("app");
+    fs::create_dir_all(kit.join("src")).unwrap();
+    fs::create_dir_all(&app).unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let files = [
+        (
+            "logo.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16"/>"#.to_vec(),
+        ),
+        ("mark.png", png(4, 4)),
+        ("mark@2x.png", png(8, 8)),
+        ("chime.mp3", b"ID3 a sound".to_vec()),
+        (
+            "face.ttf",
+            fs::read(repo.join("examples/gallery/fonts/RobotoFlex-Subset.ttf")).unwrap(),
+        ),
+    ];
+    for (name, bytes) in &files {
+        fs::write(kit.join("src").join(name), bytes).unwrap();
+    }
+    fs::write(
+        kit.join("src/index.ts"),
+        "export { default as logo } from \"./logo.svg\";\n\
+         export { default as mark } from \"./mark.png\";\n\
+         export { default as chime } from \"./chime.mp3\";\n\
+         export { default as face } from \"./face.ttf\";\n",
+    )
+    .unwrap();
+    fs::write(
+        kit.join("nsh.json"),
+        r#"{ "name": "acme-kit", "version": "1.0.0", "exports": { "acme-kit": "src/index.ts" } }"#,
+    )
+    .unwrap();
+    git(&kit, "init -q -b main");
+    git(&kit, "add .");
+    git(&kit, "commit -q -m release");
+    git(&kit, "tag v1.0.0");
+    fs::write(
+        app.join("App.tsx"),
+        "import { Image, mount, Text, View } from \"nsh\";\n\
+         import { chime, face, logo, mark } from \"acme-kit\";\n\
+         mount(() => (\n  <View>\n    <Image src={logo} />\n    <Image src={mark} />\n    \
+         <Text style={{ fontFamily: face }}>{chime}</Text>\n  </View>\n));\n",
+    )
+    .unwrap();
+    fs::write(app.join("nsh.json"), "{}").unwrap();
+    let nsh = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
+            .args(args)
+            .current_dir(&app)
+            .env("NSH_HOME", root.join("home"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "nsh {args:?}: {said}");
+    };
+    nsh(&["add", &format!("file://{}", kit.display())]);
+    nsh(&["build"]);
+    for (name, bytes) in &files {
+        let shipped = app.join(".nsh/out/assets/@acme-kit/src").join(name);
+        assert!(
+            fs::read(&shipped).is_ok_and(|read| read == *bytes),
+            "{}",
+            shipped.display()
+        );
+    }
+    fs::write(
+        app.join("App.test.tsx"),
+        "import { expect, open, test } from \"nsh/test\";\nimport { chime, mark } from \"acme-kit\";\n\
+         test(\"shows them\", async () => {\n  const app = await open(\"./App.tsx\");\n  \
+         expect(mark.url).toBe(\"asset:/@acme-kit/src/mark.png\");\n  \
+         expect(app.texts()).toContain(\"asset:/@acme-kit/src/chime.mp3\");\n  \
+         expect(await (await fetch(chime)).text()).toBe(\"ID3 a sound\");\n});\n",
+    )
+    .unwrap();
+    nsh(&["test"]);
+}
+
+/// A `w`×`h` PNG as far as its size is read.
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    out.extend(w.to_be_bytes());
+    out.extend(h.to_be_bytes());
+    out.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    out
 }

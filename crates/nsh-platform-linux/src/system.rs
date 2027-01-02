@@ -521,10 +521,12 @@ fn install_watchers() {
 /// Whether the system is in dark mode (the portal's answer, or GTK's
 /// scheme at start), whatever the app's own appearance: the panels'.
 pub(crate) fn system_dark() -> bool {
-    SYSTEM.with(|s| {
-        let s = s.borrow();
-        s.portal_dark.unwrap_or(s.initial_dark)
-    })
+    SYSTEM
+        .try_with(|s| {
+            let s = s.borrow();
+            s.portal_dark.unwrap_or(s.initial_dark)
+        })
+        .unwrap_or(false)
 }
 
 /// The system's settings now.
@@ -549,11 +551,15 @@ fn appearance() -> Appearance {
 
 /// This thread's surfaces.
 pub(crate) fn surfaces() -> Vec<Rc<Surface>> {
-    SYSTEM.with(|s| {
-        let mut s = s.borrow_mut();
-        s.surfaces.retain(|w| w.strong_count() > 0);
-        s.surfaces.iter().filter_map(Weak::upgrade).collect()
-    })
+    // `try_with`: unmapping a window as the thread ends runs `lifecycle_changed`
+    // after `SYSTEM` may already be destroyed.
+    SYSTEM
+        .try_with(|s| {
+            let mut s = s.borrow_mut();
+            s.surfaces.retain(|w| w.strong_count() > 0);
+            s.surfaces.iter().filter_map(Weak::upgrade).collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A system setting changed: tells every surface.
@@ -769,7 +775,7 @@ pub(crate) fn environment_applied(surface: &Surface) {
     // once it has installed the style sheets: setting the interface color
     // scheme reloads the theme (~7 ms), which held the engine's start, as
     // `run_app` sizes its hidden main window before it loads the app.
-    if !SYSTEM.with(|s| s.borrow().installed) {
+    if !SYSTEM.try_with(|s| s.borrow().installed).unwrap_or(false) {
         return;
     }
     let Some(settings) = gtk::Settings::default() else {
@@ -1379,7 +1385,7 @@ pub(crate) fn surface_resized(surface: &Surface, width: f32, height: f32) {
 /// Root view `root` (the surface's or a window's) is `width` ×
 /// `height`: the overlays in it follow.
 pub(crate) fn root_resized(root: &NshView, width: f32, height: f32) {
-    SYSTEM.with(|s| {
+    let _ = SYSTEM.try_with(|s| {
         for overlay in s.borrow().overlays.iter().filter(|o| &o.root == root) {
             place(overlay, width, height);
         }
@@ -1388,7 +1394,7 @@ pub(crate) fn root_resized(root: &NshView, width: f32, height: f32) {
 
 /// The app stopped: its dialogs go too.
 pub(crate) fn clear(surface: &Surface) {
-    DIALOGS.with(|dialogs| {
+    let _ = DIALOGS.try_with(|dialogs| {
         dialogs
             .borrow_mut()
             .retain(|d| !std::ptr::eq(d.surface.as_ptr(), surface as *const Surface));
@@ -1396,14 +1402,16 @@ pub(crate) fn clear(surface: &Surface) {
     // Those in its windows of its own too (still open: they close after).
     let mut roots = vec![surface.root.clone()];
     roots.extend(crate::window::roots(surface).into_iter().map(|(_, r)| r));
-    let removed: Vec<Overlay> = SYSTEM.with(|s| {
-        let mut s = s.borrow_mut();
-        let (removed, kept) = std::mem::take(&mut s.overlays)
-            .into_iter()
-            .partition(|o| roots.contains(&o.root));
-        s.overlays = kept;
-        removed
-    });
+    let removed: Vec<Overlay> = SYSTEM
+        .try_with(|s| {
+            let mut s = s.borrow_mut();
+            let (removed, kept) = std::mem::take(&mut s.overlays)
+                .into_iter()
+                .partition(|o| roots.contains(&o.root));
+            s.overlays = kept;
+            removed
+        })
+        .unwrap_or_default();
     for overlay in removed {
         if let Some(fade) = overlay.fade {
             fade.cancel();
@@ -1653,7 +1661,7 @@ impl DialogAnswer {
 
     /// Takes the dialog off the window.
     fn take_down(&self) {
-        DIALOGS.with(|dialogs| {
+        let _ = DIALOGS.try_with(|dialogs| {
             if let Ok(mut dialogs) = dialogs.try_borrow_mut() {
                 dialogs.retain(|d| !std::ptr::eq(&**d, self));
             }
@@ -1670,15 +1678,17 @@ impl DialogAnswer {
 /// Whether `widget` is in an alert or action sheet, which gives the focus
 /// back as it closes.
 pub(crate) fn in_dialog(widget: &gtk::Widget) -> bool {
-    DIALOGS.with(|dialogs| {
-        dialogs.try_borrow().is_ok_and(|dialogs| {
-            dialogs.iter().any(|d| {
-                d.backdrop
-                    .upgrade()
-                    .is_some_and(|backdrop| widget.is_ancestor(&backdrop))
+    DIALOGS
+        .try_with(|dialogs| {
+            dialogs.try_borrow().is_ok_and(|dialogs| {
+                dialogs.iter().any(|d| {
+                    d.backdrop
+                        .upgrade()
+                        .is_some_and(|backdrop| widget.is_ancestor(&backdrop))
+                })
             })
         })
-    })
+        .unwrap_or(false)
 }
 
 /// Takes back the dialog [`show_dialog`] showed as `id`
@@ -1741,15 +1751,17 @@ fn dialog_label(text: &str, class: &str, sheet: bool) -> gtk::Label {
 /// The alerts and action sheets shown over `root`, oldest first: they stay
 /// over the app's modals ([`crate::navigation`] raises them with those).
 pub(crate) fn overlays_on(root: &NshView) -> Vec<gtk::Widget> {
-    SYSTEM.with(|system| {
-        system
-            .borrow()
-            .overlays
-            .iter()
-            .filter(|o| &o.root == root)
-            .map(|o| o.widget.clone())
-            .collect()
-    })
+    SYSTEM
+        .try_with(|system| {
+            system
+                .borrow()
+                .overlays
+                .iter()
+                .filter(|o| &o.root == root)
+                .map(|o| o.widget.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Native dialog controls own input over this NSH subtree until dismissal.
@@ -2401,7 +2413,7 @@ async fn read_html(board: &gdk::Clipboard) -> Option<String> {
 }
 
 /// Clipboard HTML bytes as text.
-fn decode_html(bytes: &[u8]) -> String {
+pub(crate) fn decode_html(bytes: &[u8]) -> String {
     match bytes {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),

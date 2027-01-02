@@ -862,6 +862,16 @@ impl JsHost for CallHost<'_> {
 
     fn bytes(&self, v: JsRaw) -> Option<Vec<u8>> {
         let v = from_raw(v);
+        #[cfg(not(target_arch = "wasm32"))]
+        match crate::web::file_bytes::read(self.cx, v) {
+            Ok(None) => {}
+            Ok(bytes) => return bytes,
+            Err(Throw) => {
+                let e = js::take_exception(self.cx);
+                log::error!(target: "js", "{}", js::to_string(self.cx, e.raw()).unwrap_or_default());
+                return None;
+            }
+        }
         let view = js::view(self.cx, v)?;
         if view.kind != Some(qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as c_int) {
             return None;
@@ -1043,7 +1053,10 @@ impl JsHost for CallHost<'_> {
     }
 
     fn buffer(&self, v: JsRaw) -> Option<Vec<u8>> {
-        js::buffer_source(self.cx, from_raw(v))
+        js::buffer_source(self.cx, from_raw(v)).unwrap_or_else(|Throw| {
+            let _ = js::take_exception(self.cx);
+            None
+        })
     }
 
     fn iterate(&self, v: JsRaw) -> Result<Option<Vec<JsRaw>>, PropError> {
@@ -1064,6 +1077,12 @@ impl JsHost for CallHost<'_> {
     fn invoke(&self, v: JsRaw, name: &str, args: &[JsRaw]) -> Result<JsRaw, PropError> {
         let args: Vec<Raw> = args.iter().map(|&a| from_raw(a)).collect();
         self.checked(js::invoke(self.cx, from_raw(v), name, &args))
+    }
+
+    fn chunk_puller(&self, v: JsRaw) -> Result<Option<JsRaw>, PropError> {
+        crate::web::chunk_puller(self.cx, from_raw(v))
+            .map(|f| f.map(|f| to_raw(f.take())))
+            .map_err(|Throw| self.threw())
     }
 
     fn to_json(&self, v: JsRaw) -> Result<JsonValue, PropError> {
@@ -1191,6 +1210,20 @@ impl JsHost for CallHost<'_> {
 
     fn new_bytes(&self, bytes: &[u8]) -> Result<JsRaw, PropError> {
         self.checked(js::uint8_array(self.cx, bytes))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new_file_bytes(
+        &self,
+        file: std::sync::Arc<nsh_core::pieces::SourceFile>,
+        quotas: &nsh_core::element::Quotas,
+    ) -> Result<JsRaw, PropError> {
+        self.checked(crate::web::file_bytes::file_bytes(self.cx, file, quotas))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pieces(&self, v: JsRaw) -> Option<nsh_core::pieces::Pieces> {
+        crate::web::file_bytes::pieces(self.cx, from_raw(v))
     }
 
     fn new_file(
@@ -1804,24 +1837,30 @@ fn thrown_json(cx: Ctx, e: Raw) -> Option<JsonValue> {
     // An `Error` is an object whose type rquickjs reports apart
     // (`Type::Exception`): its own properties are read as an object's.
     let converted = match value.as_object() {
-        Some(object) if value.type_of() == rquickjs::Type::Exception => object
-            .props::<String, rquickjs::Value>()
-            .filter_map(|entry| match entry {
-                Ok((_, item))
-                    if matches!(
-                        item.type_of(),
-                        rquickjs::Type::Undefined
-                            | rquickjs::Type::Function
-                            | rquickjs::Type::Symbol
-                    ) =>
-                {
-                    None
-                }
-                Ok((key, item)) => Some(crate::protocol::to_json(&item).map(|v| (key, v))),
-                Err(e) => Some(Err(e)),
-            })
-            .collect::<rquickjs::Result<serde_json::Map<_, _>>>()
-            .map(JsonValue::Object),
+        Some(object) if value.type_of() == rquickjs::Type::Exception => {
+            crate::protocol::props(object)
+                .and_then(|entries| {
+                    entries
+                        .filter_map(|entry| match entry {
+                            Ok((_, item))
+                                if matches!(
+                                    item.type_of(),
+                                    rquickjs::Type::Undefined
+                                        | rquickjs::Type::Function
+                                        | rquickjs::Type::Symbol
+                                ) =>
+                            {
+                                None
+                            }
+                            Ok((key, item)) => {
+                                Some(crate::protocol::to_json(&item).map(|v| (key, v)))
+                            }
+                            Err(e) => Some(Err(e)),
+                        })
+                        .collect::<rquickjs::Result<serde_json::Map<_, _>>>()
+                })
+                .map(JsonValue::Object)
+        }
         _ => crate::protocol::to_json(&value),
     };
     let Ok(mut json) = converted else {
@@ -1836,7 +1875,9 @@ fn thrown_json(cx: Ctx, e: Raw) -> Option<JsonValue> {
             }
             match object.get::<_, rquickjs::Value>(key) {
                 Ok(v) => {
-                    if let Some(text) = v.as_string().and_then(|s| s.to_string().ok()) {
+                    if v.is_string()
+                        && let Ok(text) = js::to_string(cx, v.as_raw())
+                    {
                         fields.insert(key.to_owned(), JsonValue::String(text));
                     }
                 }

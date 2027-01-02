@@ -2056,7 +2056,8 @@ impl WebItem {
                 && (origin == page || self.allows(url.strip_prefix("blob:").unwrap_or(url), false))
         });
         if !allowed {
-            log::warn!(target: "js", "web view {} capture is refused for a frame of {}, which the web view may not show", media.as_str(), frame.url());
+            let shown = nsh_core::access::shown_url(&frame.url());
+            log::warn!(target: "js", "web view {} capture is refused for a frame of {shown}, which the web view may not show", media.as_str());
         }
         allowed
     }
@@ -2128,7 +2129,8 @@ impl WebItem {
         if long_html_path(url).is_some() {
             return;
         }
-        log::warn!(target: "js", "web view navigation to {url} is not granted");
+        let shown = nsh_core::access::shown_url(url);
+        log::warn!(target: "js", "web view navigation to {shown} is not granted");
         let message = format!("navigation to {url} is not granted");
         self.emitter.emit(EventKind::Error, || {
             EventPayload::Map(vec![
@@ -2257,7 +2259,8 @@ impl WebItem {
                 if url.is_empty() {
                     log::warn!(target: "js", "web view download without a URL is not granted");
                 } else {
-                    log::warn!(target: "js", "web view download from {url} is not granted");
+                    let shown = nsh_core::access::shown_url(&url);
+                    log::warn!(target: "js", "web view download from {shown} is not granted");
                 }
                 // SAFETY: WebView2 calls on the live event.
                 unsafe {

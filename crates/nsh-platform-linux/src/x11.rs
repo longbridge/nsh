@@ -619,7 +619,10 @@ thread_local! {
 
 impl X11 {
     fn with<R>(f: impl FnOnce(&X11) -> R) -> Option<R> {
-        X11_API.with(|cell| cell.get_or_init(Self::load).as_ref().map(f))
+        X11_API
+            .try_with(|cell| cell.get_or_init(Self::load).as_ref().map(f))
+            .ok()
+            .flatten()
     }
 
     fn load() -> Option<Self> {
@@ -1023,7 +1026,7 @@ fn handle_xevent(ev: &XEvent) {
     else {
         return;
     };
-    XEVENT_STATE.with(|cell| {
+    let _ = XEVENT_STATE.try_with(|cell| {
         let Ok(mut state) = cell.try_borrow_mut() else {
             return;
         };
@@ -1157,8 +1160,8 @@ pub(crate) fn watch_window(window: &gtk::Window, surface: &Rc<Surface>, id: Node
 /// Stops watching window `(surface, id)` for X11 geometry changes.
 pub(crate) fn unwatch_window(surface: &Surface, id: NodeId) {
     let surface_key = surface.key();
-    XEVENT_STATE.with_borrow_mut(|state| {
-        state.windows.retain(|w| {
+    let _ = XEVENT_STATE.try_with(|state| {
+        state.borrow_mut().windows.retain(|w| {
             w.surface.strong_count() > 0 && !(w.surface_key == surface_key && w.id == id)
         });
     });

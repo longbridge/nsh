@@ -1990,7 +1990,14 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         closable: held.closable.get(),
         activate: held.activate.get(),
     });
-    let content = options.default_size.map_or(DEFAULT_SIZE, ns_size);
+    // AppKit's content limits (`apply`) hold only the user's resizes: the
+    // window is made within them, so it is placed at the size it shows at.
+    let limits = (a.min_size.flatten(), a.max_size.flatten());
+    let content = within_limits(
+        options.default_size.map_or(DEFAULT_SIZE, ns_size),
+        limits.0,
+        limits.1,
+    );
     let window = make_window(
         mtm,
         kind,
@@ -2057,6 +2064,7 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
                 crate::window_state::from_bounds(placement.bounds, primary),
                 false,
             );
+            hold_placed(&window, limits.0, limits.1);
         }
         None => place(
             surface,
@@ -2137,9 +2145,7 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     if let Some(appearance) = window_appearance(surface, id) {
         view.ns().setAppearance(Some(&appearance));
     }
-    if crate::file_drop::accepting(surface) {
-        crate::file_drop::register(view.ns());
-    }
+    crate::file_drop::register(surface, view.ns());
     // Screen shaders of its first render were mounted on the root it was under.
     crate::shader::window_opened(surface, view);
     resized(surface, view);
@@ -2227,6 +2233,56 @@ fn opening_position(
         _ if display => Some(WindowPosition::Center),
         _ => None,
     })
+}
+
+/// Content size `size` held to a window's `min` and `max` content sizes
+/// (`minSize`, `maxSize`), each axis on its own; a `min` larger than `max`
+/// wins, as it does when the window fits its content
+/// ([`clamp_content_resize_frame`]).
+fn within_limits(size: NSSize, min: Option<Size<Points>>, max: Option<Size<Points>>) -> NSSize {
+    let (min, max) = (min.map(ns_size), max.map(ns_size));
+    let axis = |value: f64, min: Option<f64>, max: Option<f64>| {
+        let value = max.map_or(value, |max| value.min(max));
+        min.map_or(value, |min| value.max(min))
+    };
+    NSSize::new(
+        axis(size.width, min.map(|s| s.width), max.map(|s| s.width)),
+        axis(size.height, min.map(|s| s.height), max.map(|s| s.height)),
+    )
+}
+
+/// Content rect `content` (Cocoa coordinates) held to `min` and `max`, its
+/// top left corner kept; `None` when it is within them.
+fn held_content(
+    content: NSRect,
+    min: Option<Size<Points>>,
+    max: Option<Size<Points>>,
+) -> Option<NSRect> {
+    let size = within_limits(content.size, min, max);
+    if size == content.size {
+        return None;
+    }
+    let top = content.origin.y + content.size.height;
+    Some(NSRect::new(
+        NSPoint::new(content.origin.x, top - size.height),
+        size,
+    ))
+}
+
+/// Holds `window`, placed where it was kept (`restoreBounds`), to its
+/// content limits, which the app may have changed since: its top left
+/// corner stays, and when that grows it past an edge of its screen it
+/// moves back as little as it takes.
+fn hold_placed(window: &NSWindow, min: Option<Size<Points>>, max: Option<Size<Points>>) {
+    let Some(content) = held_content(window.contentRectForFrameRect(window.frame()), min, max)
+    else {
+        return;
+    };
+    let mut frame = window.frameRectForContentRect(content);
+    if let Some(screen) = window.screen() {
+        frame.origin = crate::window_state::within(frame, screen.visibleFrame());
+    }
+    window.setFrame_display(frame, false);
 }
 
 /// A batch was applied: the windows waiting for their first frame show
@@ -3618,6 +3674,101 @@ mod tests {
                 "{kind:?}, parent {parent}, display {display}"
             );
         }
+    }
+
+    #[test]
+    fn a_window_opens_within_its_limits() {
+        let size = |w, h| Some(Size::new(Points(w), Points(h)));
+        let ns = NSSize::new;
+        // (size, min, max) -> held; each axis on its own.
+        let cases = [
+            // No limits: the size as given, the platform's default too.
+            (DEFAULT_SIZE, None, None, ns(480.0, 360.0)),
+            (ns(123.25, 4567.5), None, None, ns(123.25, 4567.5)),
+            // Within them, or at them: as given.
+            (
+                DEFAULT_SIZE,
+                size(300.0, 200.0),
+                size(900.0, 700.0),
+                DEFAULT_SIZE,
+            ),
+            (
+                DEFAULT_SIZE,
+                size(480.0, 360.0),
+                size(480.0, 360.0),
+                DEFAULT_SIZE,
+            ),
+            // Grown to `min`, one axis or both.
+            (DEFAULT_SIZE, size(760.0, 510.0), None, ns(760.0, 510.0)),
+            (DEFAULT_SIZE, size(600.0, 100.0), None, ns(600.0, 360.0)),
+            (DEFAULT_SIZE, size(100.0, 400.0), None, ns(480.0, 400.0)),
+            // Shrunk to `max`, one axis or both.
+            (DEFAULT_SIZE, None, size(300.0, 200.0), ns(300.0, 200.0)),
+            (DEFAULT_SIZE, None, size(400.0, 1000.0), ns(400.0, 360.0)),
+            (
+                ns(1000.0, 720.0),
+                size(760.0, 510.0),
+                size(800.0, 600.0),
+                ns(800.0, 600.0),
+            ),
+            // `min` wins over a smaller `max`, axis by axis.
+            (
+                DEFAULT_SIZE,
+                size(760.0, 510.0),
+                size(700.0, 400.0),
+                ns(760.0, 510.0),
+            ),
+            (
+                DEFAULT_SIZE,
+                size(760.0, 100.0),
+                size(700.0, 300.0),
+                ns(760.0, 300.0),
+            ),
+            // Larger than any screen: still `min` (it is placed with its
+            // title bar on its screen, and AppKit keeps its least size).
+            (DEFAULT_SIZE, size(5000.0, 4000.0), None, ns(5000.0, 4000.0)),
+        ];
+        for (given, min, max, held) in cases {
+            assert_eq!(
+                within_limits(given, min, max),
+                held,
+                "{given:?}, min {min:?}, max {max:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kept_window_grows_or_shrinks_from_its_top_left_corner() {
+        let size = |w, h| Some(Size::new(Points(w), Points(h)));
+        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let kept = rect(100.0, 500.0, 300.0, 200.0);
+        assert_eq!(held_content(kept, None, None), None);
+        assert_eq!(
+            held_content(kept, size(300.0, 200.0), size(300.0, 200.0)),
+            None
+        );
+        // Cocoa's origin is the bottom left corner: the top (700) stays.
+        assert_eq!(
+            held_content(kept, size(760.0, 510.0), None),
+            Some(rect(100.0, 190.0, 760.0, 510.0))
+        );
+        assert_eq!(
+            held_content(kept, None, size(250.0, 150.0)),
+            Some(rect(100.0, 550.0, 250.0, 150.0))
+        );
+        assert_eq!(
+            held_content(kept, size(100.0, 300.0), size(250.0, 900.0)),
+            Some(rect(100.0, 400.0, 250.0, 300.0))
+        );
+        // A display left of and below the primary one.
+        assert_eq!(
+            held_content(
+                rect(-1500.0, -300.0, 300.0, 200.0),
+                size(760.0, 510.0),
+                None
+            ),
+            Some(rect(-1500.0, -610.0, 760.0, 510.0))
+        );
     }
 
     fn inputs(kind: WindowKind) -> StyleInputs {

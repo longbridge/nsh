@@ -49,6 +49,11 @@ pub struct BundleOptions {
     /// chunks during the `NativeUse` pass (used when QuickJS bytecode
     /// compilation is skipped, e.g. `nsh package --target web`).
     pub validate_output: bool,
+    /// Leaves the app's translations (`locales/`) and language data out of
+    /// the bundle: it names their languages only, and the host hands the
+    /// runtime each one's texts (the web page, `nsh package --target web`:
+    /// `docs/dev/web.md`).
+    pub translations_apart: bool,
     /// Bundles an extension package with this id (`docs/dev/extensions.md`)
     /// instead of an app: the entry's default export (the `activate` its
     /// host calls) is its interface and must be there; it sets up nothing
@@ -167,12 +172,13 @@ pub struct Bundle {
     /// Static dependency closure needed before evaluating the entry.
     pub entry_imports: Vec<String>,
     /// Asset files the app imports, relative to [`Bundle::asset_root`]
-    /// (`asset:/<path>` URIs refer to them).
+    /// (`asset:/<path>` URIs refer to them). Those of an nshm outside that
+    /// directory are `@<package>/<path in the nshm>`.
     pub assets: Vec<PathBuf>,
     /// The directory [`Bundle::assets`] and `asset:/` URLs are relative to:
     /// the app's directory (its `nsh.json`'s; without one, the entry's or
     /// the nearest one up with an `App.tsx`), canonical. Every file the app
-    /// imports is inside it, else the build fails.
+    /// imports is inside it or an nshm of the app's, else the build fails.
     pub asset_root: PathBuf,
     /// Source and configuration files read by the build, as absolute paths.
     /// Development servers watch these even outside the entry directory.
@@ -349,6 +355,8 @@ pub(crate) struct ResolveSetup {
     /// The Rust modules of the app's nshm (`nsh.lock`,
     /// [`crate::nshm::modules`]): package and specifier.
     pub(crate) nshm_modules: Vec<(String, String)>,
+    /// The nshm outside the app's directory, whose files the app ships.
+    pub(crate) nshm_roots: Arc<Vec<plugin::NshmRoot>>,
 }
 
 impl ResolveSetup {
@@ -417,16 +425,30 @@ impl ResolveSetup {
     /// imported by their specifiers as the app's own modules are; an alias
     /// of `nsh.json` `"resolve"` wins.
     pub(crate) fn with_nshm(mut self, dir: &std::path::Path) -> Result<Self, BundleError> {
-        for (specifier, file) in crate::nshm::exports(dir).map_err(BundleError::other)? {
+        let packages = crate::nshm::packages(dir).map_err(BundleError::other)?;
+        let exports = crate::nshm::exports_of(dir, &packages).map_err(BundleError::other)?;
+        for (specifier, file) in exports {
             if self.alias.iter().any(|(from, _)| *from == specifier) {
                 continue;
             }
+            // As its nshm's directory is spelled, which its files are found by.
+            let file = dunce::canonicalize(&file).unwrap_or(file);
             self.alias.push((
                 specifier,
                 vec![Some(bundler_path(&file).to_string_lossy().into_owned())],
             ));
         }
-        self.nshm_modules = crate::nshm::modules(dir).map_err(BundleError::other)?;
+        self.nshm_modules = crate::nshm::modules_of(&packages);
+        self.nshm_roots = Arc::new(
+            crate::nshm::dirs_of(dir, &packages)
+                .into_iter()
+                .map(|(name, dir)| plugin::NshmRoot {
+                    name,
+                    bundler_dir: bundler_path(&dir),
+                    dir,
+                })
+                .collect(),
+        );
         Ok(self)
     }
 
@@ -732,12 +754,13 @@ fn bundle_blocking(
 /// Path spelling passed into Rolldown / `oxc_resolver` (`InputItem.import`,
 /// `BundlerOptions.cwd`, and file-path aliases). Keeps NSH's own paths
 /// canonical for filesystem ownership checks (`asset_root`, `strip_prefix`),
-/// while avoiding verbatim UNC (`\\?\UNC\...`) spellings whose `?` prefix
+/// while avoiding verbatim spellings (`\\?\UNC\...`, and `\\?\C:\...`, which
+/// canonical paths of more than 260 characters keep) whose `?` prefix
 /// Rolldown and `oxc_resolver` misparse as a query separator once proven to
 /// name the same native filesystem target.
 fn bundler_path(path: &std::path::Path) -> PathBuf {
     #[cfg(windows)]
-    if let Some(candidate) = ordinary_unc_candidate(path)
+    if let Some(candidate) = ordinary_candidate(path)
         && let (Ok(actual), Ok(expected)) = (
             std::fs::canonicalize(&candidate),
             std::fs::canonicalize(path),
@@ -750,7 +773,7 @@ fn bundler_path(path: &std::path::Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn ordinary_unc_candidate(path: &std::path::Path) -> Option<PathBuf> {
+fn ordinary_candidate(path: &std::path::Path) -> Option<PathBuf> {
     use std::{
         ffi::OsString,
         path::{Component, Prefix},
@@ -760,14 +783,17 @@ fn ordinary_unc_candidate(path: &std::path::Path) -> Option<PathBuf> {
     let Component::Prefix(prefix) = components.next()? else {
         return None;
     };
-    let Prefix::VerbatimUNC(server, share) = prefix.kind() else {
-        return None;
+    let mut candidate = match prefix.kind() {
+        Prefix::VerbatimUNC(server, share) => {
+            let mut root = OsString::from(r"\\");
+            root.push(server);
+            root.push(r"\");
+            root.push(share);
+            PathBuf::from(root)
+        }
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!(r"{}:\", char::from(drive))),
+        _ => return None,
     };
-    let mut root = OsString::from(r"\\");
-    root.push(server);
-    root.push(r"\");
-    root.push(share);
-    let mut candidate = PathBuf::from(root);
     for component in components {
         match component {
             Component::RootDir => {}
@@ -811,6 +837,14 @@ async fn bundle_impl(
         let setup = Arc::get_mut(&mut tailwind).expect("a new setup");
         setup.app.clear();
         setup.i18n = None;
+    } else if options.translations_apart {
+        let translations = nsh_i18n::read_translations(&app).map_err(BundleError::other)?;
+        let setup = Arc::get_mut(&mut tailwind)
+            .ok_or_else(|| BundleError::other("the app's setup is in use already"))?;
+        setup.i18n = (!translations.is_empty()).then(|| {
+            let locales: Vec<&String> = translations.keys().collect();
+            serde_json::json!({ "locales": locales }).to_string()
+        });
     }
     let capabilities = capabilities(&app)?;
     let links = app_links(&app)?;
@@ -896,6 +930,7 @@ async fn bundle_impl(
             root: cwd_for_errors,
             bundler_asset_root: bundler_path(&asset_root),
             asset_root: asset_root.clone(),
+            nshm: resolve.nshm_roots.clone(),
             error: plugin_error.clone(),
             assets: assets.clone(),
             hot: false,
@@ -969,12 +1004,9 @@ async fn bundle_impl(
     chunks.sort_by(|a, b| a.id.cmp(&b.id));
     let entry_imports = entry_dependencies(imports, &chunks);
     // Each one is inside: the plugin named it, or failed the build.
-    let mut assets: Vec<PathBuf> = std::mem::take(&mut *assets.lock().expect("assets lock"))
-        .into_iter()
-        .filter_map(|p| p.strip_prefix(&asset_root).ok().map(PathBuf::from))
-        .collect();
-    assets.sort();
-    assets.dedup();
+    let shipped = std::mem::take(&mut *assets.lock().expect("assets lock"));
+    let watched_assets = shipped.clone();
+    let assets = plugin::asset_names(shipped, &asset_root, &resolve.nshm_roots);
     let natives = std::mem::take(&mut *natives.lock().expect("natives lock"));
     let check_host = capabilities.as_ref().is_none_or(|c| c.host.is_empty());
     let mut warns_ungranted_host = false;
@@ -1021,7 +1053,7 @@ async fn bundle_impl(
     if warns_ungranted_host {
         log::warn!(target: "nsh::build", "{UNGRANTED_HOST_WARNING}");
     }
-    let watch_files = watch_files(&bundler, &watch_root, &asset_root, &assets);
+    let watch_files = watch_files(&bundler, &watch_root, watched_assets);
     Ok(Bundle {
         code,
         source_map,
@@ -1060,8 +1092,7 @@ fn entry_dependencies(mut pending: Vec<String>, chunks: &[Chunk]) -> Vec<String>
 fn watch_files(
     bundler: &rolldown::Bundler,
     dir: &std::path::Path,
-    asset_root: &std::path::Path,
-    assets: &[PathBuf],
+    assets: Vec<PathBuf>,
 ) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = bundler
         .watch_files()
@@ -1075,8 +1106,7 @@ fn watch_files(
     // does not add them to `bundler.watch_files()`.
     files.extend(
         assets
-            .iter()
-            .map(|rel| asset_root.join(rel))
+            .into_iter()
             .map(|path| dunce::canonicalize(&path).unwrap_or(path)),
     );
     // The app's `nsh.json` itself, which may be above the entry's directory
@@ -1923,6 +1953,7 @@ pub async fn bundle_hot_async(
             natives,
             preloads,
             raw_assets,
+            nshm: &resolve.nshm_roots,
             capabilities,
             links,
             start,
@@ -2001,6 +2032,7 @@ fn make_hot_bundler(setup: HotBundlerSetup<'_>) -> Result<Bundler, BundleError> 
             root: setup.cwd,
             bundler_asset_root: setup.bundler_asset_root,
             asset_root: setup.app,
+            nshm: setup.resolve.nshm_roots.clone(),
             error: setup.plugin_error,
             assets: setup.assets,
             hot: true,
@@ -2146,6 +2178,7 @@ struct HotBundlerState {
     plugin_error: Arc<Mutex<Option<String>>>,
     deps: Arc<Mutex<plugin::IncrementalDeps>>,
     left_out: std::collections::HashSet<String>,
+    nshm_roots: Arc<Vec<plugin::NshmRoot>>,
     capabilities: Option<nsh_core::access::Capabilities>,
     links: nsh_core::url_scheme::AppLinks,
     config_stamps: Vec<(PathBuf, Option<FileStamp>)>,
@@ -2343,6 +2376,7 @@ struct HotAssembly<'a> {
     natives: std::collections::BTreeSet<String>,
     preloads: std::collections::BTreeSet<String>,
     raw_assets: Vec<PathBuf>,
+    nshm: &'a [plugin::NshmRoot],
     capabilities: Option<nsh_core::access::Capabilities>,
     links: nsh_core::url_scheme::AppLinks,
     start: Instant,
@@ -2358,6 +2392,7 @@ fn assemble_hot_bundle(
         natives,
         preloads,
         raw_assets,
+        nshm,
         capabilities,
         links,
         start,
@@ -2411,19 +2446,15 @@ fn assemble_hot_bundle(
         });
     }
     set_waits(&mut modules, imports);
-    let mut assets: Vec<PathBuf> = raw_assets
-        .into_iter()
-        .filter_map(|p| p.strip_prefix(app).ok().map(PathBuf::from))
-        .collect();
-    assets.sort();
-    assets.dedup();
+    let watched_assets = raw_assets.clone();
+    let assets = plugin::asset_names(raw_assets, app, nshm);
     if let Some(warning) = ungranted_host(
         modules.iter().map(|m| m.code.as_str()),
         capabilities.as_ref(),
     ) {
         log::warn!(target: "nsh::build", "{warning}");
     }
-    let watch_files = watch_files(bundler, app, app, &assets);
+    let watch_files = watch_files(bundler, app, watched_assets);
     Ok(HotBundle {
         modules,
         natives: natives.into_iter().collect(),
@@ -2651,6 +2682,7 @@ impl HotBundler {
                         natives,
                         preloads,
                         raw_assets: raw_assets.clone(),
+                        nshm: &state.nshm_roots,
                         capabilities: state.capabilities.clone(),
                         links: state.links.clone(),
                         start,
@@ -2805,6 +2837,7 @@ impl HotBundler {
                 natives,
                 preloads,
                 raw_assets: raw_assets.clone(),
+                nshm: &resolve.nshm_roots,
                 capabilities: capabilities.clone(),
                 links: links.clone(),
                 start,
@@ -2861,6 +2894,7 @@ impl HotBundler {
             plugin_error,
             deps,
             left_out,
+            nshm_roots: resolve.nshm_roots,
             capabilities,
             links,
             config_stamps: current_config,
@@ -2884,17 +2918,21 @@ mod windows_bundler_path_tests {
     use super::*;
 
     #[test]
-    fn ordinary_unc_candidate_preserves_components_without_unicode_conversion() {
+    fn ordinary_candidate_preserves_components_without_unicode_conversion() {
         assert_eq!(
-            ordinary_unc_candidate(Path::new(r"\\?\UNC\server\share\目录\App.tsx")),
+            ordinary_candidate(Path::new(r"\\?\UNC\server\share\目录\App.tsx")),
             Some(PathBuf::from(r"\\server\share\目录\App.tsx"))
+        );
+        assert_eq!(
+            ordinary_candidate(Path::new(r"\\?\C:\目录\App.tsx")),
+            Some(PathBuf::from(r"C:\目录\App.tsx"))
         );
         let name = OsString::from_wide(&[0xd800, b'.' as u16, b't' as u16, b's' as u16]);
         let mut verbatim = PathBuf::from(r"\\?\UNC\server\share\");
         verbatim.push(&name);
         let mut ordinary = PathBuf::from(r"\\server\share\");
         ordinary.push(name);
-        let candidate = ordinary_unc_candidate(&verbatim).unwrap();
+        let candidate = ordinary_candidate(&verbatim).unwrap();
         assert_eq!(
             candidate.as_os_str().encode_wide().collect::<Vec<_>>(),
             ordinary.as_os_str().encode_wide().collect::<Vec<_>>()
@@ -2905,13 +2943,38 @@ mod windows_bundler_path_tests {
     fn other_path_namespaces_are_not_rewritten() {
         for path in [
             r"C:\app\App.tsx",
-            r"\\?\C:\app\App.tsx",
+            r"\\?\Volume{1}\App.tsx",
             r"\\server\share\App.tsx",
             r"\\.\pipe\fixture",
             "/tmp/App.tsx",
         ] {
-            assert!(ordinary_unc_candidate(Path::new(path)).is_none(), "{path}");
+            assert!(ordinary_candidate(Path::new(path)).is_none(), "{path}");
         }
+    }
+
+    /// Canonical paths of more than 260 characters keep the prefix.
+    #[test]
+    fn an_app_on_a_long_path_is_bundled() {
+        let root = std::env::temp_dir().join(format!("nsh-long-path-{}", std::process::id()));
+        let dir = (0..5).fold(root.clone(), |dir, _| dir.join("d".repeat(60)));
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { a } from './lib/a';\nconsole.log(a);\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("lib/a.ts"), "export const a = 'from a';\n").unwrap();
+        let entry = dunce::canonicalize(dir.join("App.tsx")).unwrap();
+        assert!(entry.to_string_lossy().starts_with(r"\\?\"), "{entry:?}");
+        let bundled = bundle(&BundleOptions {
+            entry,
+            minify: false,
+            split: false,
+            ui_sets: Vec::new(),
+            ..Default::default()
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(bundled.unwrap().code.contains("from a"));
     }
 
     #[test]
@@ -4461,6 +4524,258 @@ mod tests {
         }
         let _ = std::fs::remove_file(outside);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An app `name` beside the nshm `packages`, each exporting `src/index.tsx`
+    /// with its text; the app and the directory of the nshm.
+    fn nshm_app(name: &str, app: &str, packages: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+        let dir = asset_app(name, true, &[("App.tsx", app)]);
+        let nshm = dir.with_file_name(format!(
+            "{}-nshm",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(&nshm);
+        let mut locked = Vec::new();
+        for (package, index) in packages {
+            std::fs::create_dir_all(nshm.join(package).join("src")).unwrap();
+            std::fs::write(nshm.join(package).join("src/index.tsx"), index).unwrap();
+            locked.push(serde_json::json!({
+                "name": package,
+                "path": nshm.join(package),
+                "exports": { *package: "src/index.tsx" },
+            }));
+        }
+        let lock = serde_json::json!({ "version": 2, "packages": locked });
+        std::fs::write(dir.join(crate::nshm::LOCK), lock.to_string()).unwrap();
+        (dir, dunce::canonicalize(nshm).unwrap())
+    }
+
+    /// What the TSX of an nshm outside the app imports ships under the
+    /// nshm's name, so two nshm (and the app) may have files of one path; a
+    /// bitmap's variants too, and in each kind of bundle.
+    #[test]
+    fn an_nshm_outside_the_app_ships_its_files() {
+        let app = "import { Image, mount } from \"nsh\";\nimport own from \"./src/logo.png\";\n\
+                   import { logo } from \"acme-ui\";\nimport { mark } from \"acme-kit\";\n\
+                   mount(() => [<Image src={own} />, <Image src={logo} />, <Image src={mark} />]);\n";
+        let (dir, nshm) = nshm_app(
+            "nshm",
+            app,
+            &[
+                (
+                    "acme-ui",
+                    "export { default as logo } from \"./logo.png\";\n",
+                ),
+                (
+                    "acme-kit",
+                    "export { default as mark } from \"./logo.png\";\n",
+                ),
+            ],
+        );
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/logo.png"), png(2, 2)).unwrap();
+        std::fs::write(nshm.join("acme-ui/src/logo.png"), png(4, 4)).unwrap();
+        std::fs::write(nshm.join("acme-ui/src/logo@2x.png"), png(8, 8)).unwrap();
+        std::fs::write(nshm.join("acme-kit/src/logo.png"), png(6, 6)).unwrap();
+        let entry = dir.join("App.tsx");
+        let built = release(&entry).unwrap();
+        let hot = bundle_hot(&entry, &[]).unwrap();
+        let mut bundler = HotBundler::new(&entry, &[]).unwrap();
+        let first = bundler.rebuild().unwrap();
+        std::fs::write(&entry, format!("{app}// Edited.\n")).unwrap();
+        let again = bundler
+            .rebuild_changed(std::slice::from_ref(&entry))
+            .unwrap();
+        let names = [
+            "@acme-kit/src/logo.png",
+            "@acme-ui/src/logo.png",
+            "@acme-ui/src/logo@2x.png",
+            "src/logo.png",
+        ]
+        .map(PathBuf::from);
+        for (code, assets, root, watched) in [
+            (
+                built.code.clone(),
+                &built.assets,
+                &built.asset_root,
+                &built.watch_files,
+            ),
+            (
+                hot_code(&hot),
+                &hot.assets,
+                &hot.asset_root,
+                &hot.watch_files,
+            ),
+            (
+                hot_code(&first),
+                &first.assets,
+                &first.asset_root,
+                &first.watch_files,
+            ),
+            (
+                hot_code(&again),
+                &again.assets,
+                &again.asset_root,
+                &again.watch_files,
+            ),
+        ] {
+            assert_eq!(assets[..], names);
+            for name in [
+                "@acme-kit/src/logo.png",
+                "@acme-ui/src/logo.png",
+                "src/logo.png",
+            ] {
+                assert!(
+                    code.contains(&format!("\"asset:/{name}\"")),
+                    "{name}: {code}"
+                );
+            }
+            let (shown, sources): (Vec<_>, Vec<_>) = crate::internal::asset_sources(root, assets)
+                .into_iter()
+                .unzip();
+            assert_eq!(shown, names.each_ref().map(|name| name.to_str().unwrap()));
+            let files = [
+                nshm.join("acme-kit/src/logo.png"),
+                nshm.join("acme-ui/src/logo.png"),
+                nshm.join("acme-ui/src/logo@2x.png"),
+                dir.join("src/logo.png"),
+            ];
+            assert_eq!(sources, files);
+            assert!(
+                files.iter().all(|file| watched.contains(file)),
+                "{watched:?}"
+            );
+        }
+        // The app has a file where the nshm's would ship.
+        std::fs::create_dir_all(dir.join("@acme-ui/src")).unwrap();
+        std::fs::write(dir.join("@acme-ui/src/logo.png"), png(1, 1)).unwrap();
+        let error = release(&entry).unwrap_err().plain;
+        assert!(
+            error.contains("ships as `@acme-ui/src/logo.png`"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(nshm);
+    }
+
+    /// The files of an nshm inside the app's directory (`ext/`) are the
+    /// app's; an app inside its nshm (its example) ships both.
+    #[test]
+    fn an_nshm_around_or_inside_the_app_ships_its_files() {
+        let logo = "export { default as logo } from \"./logo.png\";\n";
+        let app = "import { Image, mount } from \"nsh\";\nimport { logo } from \"acme-ui\";\n\
+                   import dot from \"./assets/dot.png\";\n\
+                   mount(() => [<Image src={logo} />, <Image src={dot} />]);\n";
+        for (at, path, name) in [
+            ("ext/ui", "ext/ui", "ext/ui/src/logo.png"),
+            ("..", "..", "@acme-ui/src/logo.png"),
+        ] {
+            let outer = asset_app(&format!("nested-{}", at.len()), false, &[]);
+            let dir = outer.join("example");
+            std::fs::create_dir_all(dir.join("assets")).unwrap();
+            std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+            std::fs::write(dir.join("assets/dot.png"), png(4, 4)).unwrap();
+            std::fs::write(dir.join("App.tsx"), app).unwrap();
+            std::fs::create_dir_all(dir.join(at).join("src")).unwrap();
+            std::fs::write(dir.join(at).join("src/index.tsx"), logo).unwrap();
+            std::fs::write(dir.join(at).join("src/logo.png"), png(4, 4)).unwrap();
+            let lock = serde_json::json!({ "version": 2, "packages": [{
+                "name": "acme-ui", "path": path, "exports": { "acme-ui": "src/index.tsx" },
+            }] });
+            std::fs::write(dir.join(crate::nshm::LOCK), lock.to_string()).unwrap();
+            let built = release(&dir.join("App.tsx")).unwrap();
+            let mut names = [name, "assets/dot.png"].map(PathBuf::from);
+            names.sort();
+            assert_eq!(built.assets, names);
+            let _ = std::fs::remove_dir_all(outer);
+        }
+    }
+
+    /// An nshm ships its own files only: a link out of it is refused, in
+    /// what it imports and in a variant found beside it, to another nshm or
+    /// the app too; so is a file beside it.
+    #[cfg(unix)]
+    #[test]
+    fn an_nshm_ships_nothing_from_outside_it() {
+        let app = "import { Image, mount } from \"nsh\";\nimport { logo } from \"acme-ui\";\n\
+                   mount(() => <Image src={logo} />);\n";
+        let (dir, nshm) = nshm_app(
+            "nshm-out",
+            app,
+            &[
+                (
+                    "acme-ui",
+                    "export { default as logo } from \"./logo.png\";\n",
+                ),
+                ("acme-kit", ""),
+            ],
+        );
+        let entry = dir.join("App.tsx");
+        let errors = || {
+            [
+                release(&entry).unwrap_err().plain,
+                bundle_hot(&entry, &[]).unwrap_err().plain,
+            ]
+        };
+        let logo = nshm.join("acme-ui/src/logo.png");
+        let secret = nshm.join("secret.png");
+        std::fs::write(&secret, png(8, 8)).unwrap();
+        // The imported file links out.
+        std::os::unix::fs::symlink(&secret, &logo).unwrap();
+        for error in errors() {
+            assert!(error.contains("is outside the app's directory"), "{error}");
+        }
+        std::fs::remove_file(&logo).unwrap();
+        // A variant does.
+        std::fs::write(&logo, png(4, 4)).unwrap();
+        std::fs::write(nshm.join("acme-kit/src/other.png"), png(8, 8)).unwrap();
+        std::fs::write(dir.join("assets/big.png"), png(8, 8)).unwrap();
+        let variant = nshm.join("acme-ui/src/logo@2x.png");
+        for target in [
+            secret.clone(),
+            nshm.join("acme-kit/src/other.png"),
+            dir.join("assets/big.png"),
+        ] {
+            std::os::unix::fs::symlink(&target, &variant).unwrap();
+            for error in errors() {
+                assert!(
+                    error.contains("`src/logo@2x.png` of the nshm acme-ui links to"),
+                    "{error}"
+                );
+                assert!(error.contains("outside the nshm's directory"), "{error}");
+            }
+            std::fs::remove_file(&variant).unwrap();
+        }
+        // An app that links to the nshm names its files as one beside it.
+        std::fs::create_dir_all(dir.join("ext")).unwrap();
+        std::os::unix::fs::symlink(nshm.join("acme-ui"), dir.join("ext/ui")).unwrap();
+        let lock = std::fs::read_to_string(dir.join(crate::nshm::LOCK)).unwrap();
+        let mut linked: serde_json::Value = serde_json::from_str(&lock).unwrap();
+        linked["packages"][0]["path"] = "ext/ui".into();
+        std::fs::write(dir.join(crate::nshm::LOCK), linked.to_string()).unwrap();
+        assert_eq!(
+            release(&entry).unwrap().assets,
+            [PathBuf::from("@acme-ui/src/logo.png")]
+        );
+        std::fs::write(dir.join(crate::nshm::LOCK), lock).unwrap();
+        // One that stays inside keeps its image's name.
+        std::fs::write(nshm.join("acme-ui/big.png"), png(8, 8)).unwrap();
+        std::os::unix::fs::symlink("../big.png", &variant).unwrap();
+        assert_eq!(
+            release(&entry).unwrap().assets,
+            ["@acme-ui/src/logo.png", "@acme-ui/src/logo@2x.png"].map(PathBuf::from)
+        );
+        // Its code names a file beside it.
+        std::fs::write(
+            nshm.join("acme-ui/src/index.tsx"),
+            "export { default as logo } from \"../../secret.png\";\n",
+        )
+        .unwrap();
+        for error in errors() {
+            assert!(error.contains("is outside the app's directory"), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(nshm);
     }
 
     /// Without an `nsh.json`, the app's directory is the nearest one up

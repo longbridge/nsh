@@ -73,13 +73,25 @@ core and never mounted (Android's `Native.java` still lists their codes, as it l
 holding a JS function (`HostInput::callback`) asked once per drag with `Callback::call_async`; the value of a JS
 source is its JSON (`HostInput::json`), carried in `EventPayload::Drag`. `dragPreview` is an overlay the core makes
 inside the source, as for `tooltip`, hidden until the drag (`OverlayProp::DragPreview`, which Rust's `drag_preview`
-sets on its own overlay). Destinations are hit tested from the last layout on every move and every ~16 ms tick, which
-also steps the scroll view or list near whose edge the pointer is. Both skip what the views around it clip under the
-pointer (`Core::shows_at`): each clip counts where it is drawn, translations and sticky pinning included, and not at all
-where the core cannot tell (a scale, a rotation, an animated value, a mirrored list's rows). Both go by the box a view
-shows as under the zooms of the scroll views around it (`Core::shown`). While a drag goes on, the
-core binds Escape in its window with every combination of modifiers, over the app's, the views' and the overlays'
-bindings.
+sets on its own overlay). Each move tests destinations against the last layout. Each ~16 ms tick steps the scroll
+view or list near whose edge the pointer is and repeats the hit test if the tree may have changed. The drag keeps
+the accepting destinations' boxes until the geometry or the answers change. Moving `data-drag-over` between rows
+keeps the boxes unless a style reacts to it. Hit testing and auto-scroll both skip what
+the views around the pointer clip (`Core::shows_at`). The hit box and scroll edges (`Core::drag_bounds`) follow
+scroll zoom, translations and sticky pinning. Each remembered page origin also
+names the innermost view around it that may be drawn away from its place (`Place`), so a page where nothing moves costs
+one comparison, and a moved view adds that view's shift. A tick
+away from all scroll edges needs no new scan while the pointer and views stay put. `onDragOver`
+and `onDrop` measure from the hit box's top left corner in the destination's unzoomed points. When the core cannot
+tell the displacement (a scale, a rotation, an animated value, a mirrored list's rows), the clip cuts nothing off
+and both hits and positions use the layout box.
+The source may leave the tree and be released meanwhile: the drag keeps the value and goes on. When a JS element is
+released is up to its engine's collector, so nothing an app sees may follow from it: what ends a drag, and who hears a
+leave, goes by what is in the tree (`Core::in_tree`). So a backend whose pressed view is removed ends what the press
+does to the views that go (the press itself, a pan, a scroll, a pinch), but goes on reporting its touches until the
+release; only when the window or dialog they began in goes does it cancel them.
+While a drag goes on, the core binds Escape in its window with every combination of modifiers, over the app's,
+the views' and the overlays' bindings.
 
 ## WebView downloads
 
@@ -98,7 +110,8 @@ download id. Backends hold native objects and streams; the common coordinator
 decides app-facing `DownloadPending` and `Download` events, destinations, publication and terminal outcomes.
 
 `source` records where the bytes come from: `Transfer` is a held browser response, `Request` a request NSH owns,
-`None` metadata after the engine released the response, and `Page` the reserved page-data source. Optional
+`None` metadata after the engine released the response, and `Page` bytes only the page has, which NSH reads from
+it. Optional
 `method`, `mime_type` and expected `bytes` are observations, not guesses. In particular, a URL-to-method cache
 cannot correlate concurrent requests or redirected POSTs to Android's `DownloadListener`.
 NSH does not silently re-request a released response.
@@ -143,9 +156,19 @@ one GET of that URL itself on a thread of its own, with the page's cookies (`Coo
 `Accept-Encoding: identity`, so the file is the bytes as served. It follows redirects only to what the web view may
 show. The listener does not say how the page asked, so the offer has no `method` and a form's POST download is
 fetched with a GET. The offer declares no `bytes`: the listener's length is the WebView's response's, maybe
-compressed, and the core holds a file to a declared size. A `data:` URL is decoded there, and a `blob:` URL, whose
-bytes only the page holds, is offered as `None`. Neither names a file, and the link's `download` attribute does not
-reach the listener: the name is the response's `Content-Disposition` one, else `download` with the type's extension.
+compressed, and the core holds a file to a declared size. A `data:` URL is decoded there. It names no file, and the
+link's `download` attribute does not reach the listener: the name is the response's `Content-Disposition` one, else
+`download` with the type's extension.
+
+Only the page holds the bytes of a `blob:` URL. Once the app listens to downloads, a script that runs before the
+page's own (`WebPageFiles.SCRIPT`, through `WebStartScript`) keeps the `Blob` behind each URL the page makes, and the
+clicked link's `download`. As the page revokes a URL its `Blob` goes, 10 seconds later if a link with it was clicked.
+The offer is `Page`, with that name and the blob's size, and the transfer thread reads the blob in parts of 512 KiB
+through `evaluateJavascript`, so the page gets no bridge to the app. It reads the object, not the URL: a page's `Content-Security-Policy` can refuse to fetch
+`blob:`, and pages revoke the URL right after the click. A download the page leaves before its end fails. A blob made
+in a frame or a worker, or before the app listened, and every blob of a WebView without start scripts (before Android
+9, or an old WebView package) is offered as `None`.
+
 `StartDownload` is answered once the staging file exists; a running download's `CancelDownload` once its writer
 stopped. A transfer still reports its stop after its web view went (the cancel's answer, else `DownloadEnd` failed
 with `ERR_NSH_DOWNLOAD_TEARDOWN`), so the staging is cleaned. Commands reach `WebBox.downloadRequest` as Mounter's
@@ -277,6 +300,15 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   GPUI's `PinchEvent` (`touchpad_pinch`; its Linux deltas change the absolute scale), the web Safari's `gesturestart` /
   `gesturechange` / `gestureend` (`nsh.js` `pinchEvent`). Windows and the other browsers report a touchpad pinch as
   Ctrl + wheel, which `onWheel` hears, so they raise no `onPinch`.
+- **`onMouseDown`** (any element): a mouse button went down over it or a view inside it (the DOM's `mousedown`), with
+  `onMouseUp`'s payload: `button` names the pressed one and `pressedButton` is the same (`MouseEvent::pressed`; Rust
+  `.on_mouse_down`). It comes before the `onPressDown`, `onContextMenu` or back navigation of the same press, inside out,
+  on the platforms that report `onMouseUp`. The views that heard it hear that button's `onMouseUp` wherever it is
+  released, outside them and the window too, and when the system takes the mouse (`WM_CAPTURECHANGED`, `GrabBroken`,
+  `pointercancel`, a menu tracking the mouse), where it was last: `nsh_core::input::MouseDownTracker`, `nsh.js`'s
+  `buttonDown` / `mouseUp`. A view removed meanwhile hears nothing. Until a view listens, a press costs one flag
+  test and no hit test; then the primary button's is told by `down`, of the view it found for the press. A press that
+  moves or resizes the window is the window's and is not reported.
 - **`onMouseUp`** (any element): a mouse button was released over it or a view inside it (the DOM's `mouseup`):
   `button` names it (`"left"`, `"right"`, `"middle"`, `"back"`, `"forward"`), with `position`, `pagePosition` and
   `modifiers` (`EventPayload::Mouse`, `MouseEvent`; Rust `.on_mouse_up`). The primary button's release also
@@ -284,9 +316,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   the view under the pointer, as a move does, and every listener hears it; iOS and Android never report it (an iPad
   or Android mouse included). On macOS a Control-click's release is the secondary button's (`"right"`), as its press
   is; a right click's release
-  is what completes it, so an app that waits for it can open its menu without a timer or a press guess. Only a release
-  over the view (or a view inside it) is reported: the event has no pointer capture, so a release after the pointer
-  leaves the view or the window is not heard. The headless
+  is what completes it, so an app that waits for it can open its menu without a timer or a press guess. A release
+  elsewhere is heard only by a view whose `onMouseDown` heard that button's press. The headless
   driver's `rightClick` and the desktop test agents (Linux's included) release the secondary button too.
 - **`onAuxClick`** (host views; the DOM's `auxclick`): a non-primary mouse button was pressed and released within the
   10-point Euclidean `PRESS_SLOP` without an existing action taking either transition (`EventKind::AuxClick`,
@@ -375,8 +406,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (macOS `scroll::reveal` unless a click focused it, Linux on any focus widget, the browser's own `focus()`, the
   headless driver's Tab at once); a list keeps the rows beside the focused one rendered, so Tab walks all its rows
   ("Kept rows" in `scrolling-and-lists.md`). A focus the pointer gives (`ElementRef::focus_in_place`,
-  `Command::FocusInPlace`: a menu item the pointer moves onto) leaves the scroll views where they are, as a click's
-  does: the view is where the pointer is, and scrolling it would put another one under a still pointer.
+  `Command::FocusInPlace`: a menu item the pointer moves onto, a slider's thumb a press on its track moves, a field a
+  component passes a press on to) leaves the scroll views where they are, as a click's does: the view is where the pointer
+  is, and scrolling it would put another one under a still pointer. `focus_in_place` goes nowhere from inside a
+  `focusable={false}` or disabled view, as a click does (`Core::refuses_pointer_focus`).
   (`focusable={true}` on a view that takes no presses made nothing focusable before 2026-10-26; with no release
   recorded, it now means what React Native's `focusable` and the web's `tabIndex={0}` mean.) Windows and GPUI
   move the focus between fields and native components only so far; iOS moves it between inputs; Android moves it
@@ -571,9 +604,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   values, `onPanStart`) starts when its activation activates (Rust: `.pan_activation(..)`), so a drawer's edge pan
   and its one-way content pan need no hot zone of their own. iOS uses the system's screen edge recognizer and lets
   a navigation stack's swipe back go first; Android leaves the edges the system's back gesture takes to it.
-  The exception is the thumb of a horizontal `Slider` (an enabled `Adjustable` with a horizontal orientation), which
-  keeps the gesture off itself as a `SeekBar`'s does (`Box.java` `keepsEdgeSwipe`): the system decides as the finger
-  goes down, before a responder is granted. `tests/slider-back-gesture/run.py` checks it under gesture navigation.
+  The exception is an enabled `Adjustable` with a horizontal orientation (the thumb of a horizontal `Slider`, a slider
+  the app draws itself with `accessibilityOrientation`), which keeps the gesture off itself as a `SeekBar`'s thumb does
+  (`Box.java` `keepsEdgeSwipe`): the system decides as the finger goes down, before a responder is granted.
+  `tests/slider-back-gesture/run.py` checks it under gesture navigation.
   `PanEvent::origin` is where the drag's finger went down, in the surface.
 - **Accessibility**: `accessible`, `role`, `accessibilityLabel` / `Hint` / `Description` / `State` / `Value` / `Actions` / `Level` +
   `onAccessibilityAction`, `accessibilityElementsHidden`, `importantForAccessibility`, `accessibilityLiveRegion`, `testID`
@@ -598,7 +632,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   style it; a slot's element keeps the app's beside the component's states),
   `required` (`aria-required`: user input or selection is required before submission; a slot's element keeps the app's
   beside the component's states);
-  `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
+  `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth); `accessibilityOrientation`
+  (`aria-orientation`: the axis of a slider, a splitter, a tab list or a toolbar; the web and GTK report it). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
   their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text
@@ -666,6 +701,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   On Windows, either action makes the UI Automation range writable. Screen readers use `RangeValue.SetValue`
   to request one step in the given direction. The provider accepts changes up to `SmallChange` (one twentieth
   of the range, allowing for rounding) and rejects larger jumps. The app chooses the actual step size.
+  For a splitter with no explicit maximum, the Windows provider reserves at least one more
+  `SmallChange` above the current size. Each of the 20 intervals spans at least 10 points,
+  the step of a dock or panel handle. The component enforces the space available at the time of the action.
 - **Frames**: `requestAnimationFrame` / `cancelAnimationFrame` follow the display (CADisplayLink / Choreographer).
 - **Back button** (`nsh/mobile`): `BackHandler.on("press", listener)` (returns the function that removes it; a
   listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after the top overlay
@@ -781,7 +819,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `window.windowScene`, its `activationState` read when the view moves to a window), UIApplication's
   (`didBecomeActive` / `willResignActive` / `didEnterBackground` / `willEnterForeground`) while it is in no window
   with a scene, by the notification: the scene and `applicationState` still say active during `willDeactivate` /
-  `willResignActive`; Android from `NshView`'s activity: resumed is `active`, paused or started again
+  `willResignActive`. An app extension (`.appex`) may not use `sharedApplication`: its window has a scene as well
+  (`_UIHostedWindowScene`), and while a surface is in none the state is what UIApplication's notifications, which UIKit
+  posts there too, said last, `background` before the first; Android from `NshView`'s activity: resumed is `active`, paused or started again
   `inactive`, stopped `background`, through one `ActivityLifecycleCallbacks` per application, registered by the first
   view attached and kept, which remembers each activity's last state: a view attached again starts from it). The change reaches JS through the engine's thread, and iOS may suspend the
   process seconds after `didEnterBackground` (Android's `onStop` is looser): `background` is for pausing work, and
@@ -813,6 +853,20 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   Tab of its own.
 - **Controlled inputs**: each native edit carries an edit count; a `value` from JS is applied only if it is based on the latest
   edit, so a slow JS round trip can never overwrite newer typing (React Native's eventCount).
+  A dropped value is not lost: the count also names the last value the platform took (`nsh-core/src/input_count.rs`), so
+  `Core::input_changed` knows when an edit was made on a text the app had replaced. It makes the edit on the app's text,
+  sends that, and `Core::event_target` gives it to `onChange`: a box emptied as it sends keeps only what was typed since. A platform must take
+  the `count` of a value it applies, also of one it shows already. A value that repeats a text typed a moment ago is an
+  echo, and one set while an input method composes is an answer to it (not an empty one: that clears the input); both are
+  dropped as before.
+  An input the app replaces while it has the focus keeps taking keys until the batch is applied. Those edits reach
+  `Core::input_changed` with the old id as any other, and are made in the input of the same commit that takes its focus;
+  `Core::event_target` then gives `onChange` that input and its text. Never from a password in a plain field.
+  After the batch no view takes keys until the new input has the focus. On Android `autoFocus` waits for the next layout,
+  so a key event that comes before gives the new input the focus first (`Mounter.focusReplacing`); when the app asked
+  for the focus more than once in the batch, nothing changes. `nsh-platform-android/tests/replaced-input/run.py` checks it
+  on a device or emulator. The software keyboard connects to the new input after that layout: any earlier, and the text
+  that follows ends the connection (`setText`), with more keys lost than in the wait.
   While an input method composes, a `value` is held natively and applied when the composition ends, if no edit came
   after it: setting a field's text ends its composition on every platform, so an app that uppercases or filters its
   value would otherwise commit the pinyin as typed (#170).
@@ -1170,7 +1224,10 @@ and hides its size from the page's scripts. So it gets `visible`. In every other
 makes it a box in a browser too, and stays, with `hidden` for what the user could scroll. The
 script looks at the page's own styles when its body appears, before that is drawn, again once the
 document is parsed, and when its style sheets have loaded. In a page without scripts on Windows
-the host runs it again on `DOMContentLoaded` and once the page has loaded.
+the host runs it again on `DOMContentLoaded` and once the page has loaded. WebKitGTK shows a page
+from the history as the user left it, without running its document scripts again. So once
+`scrollable` has changed, the Linux host runs the script in each page it commits that has not
+heard of the change.
 
 The script holds the page in two ways, since the page can undo either. The rules are in a constructed
 style sheet, which works while the page loads and which no content security policy refuses, as it can

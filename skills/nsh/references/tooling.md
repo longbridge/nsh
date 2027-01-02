@@ -229,7 +229,7 @@ Declared in `nsh.json`, enforced natively, in development too. They bound TSX, a
 ```sh
 nsh package --target macos            # unsigned .app (--sign - signs it ad hoc)
 nsh package --target linux            # <Name>/ and <Name>.tar.gz
-nsh package --target windows          # <Name>\ and <Name>.zip
+nsh package --target windows          # <Name>\, <Name>.zip and, with NSH Setup, <Name>-setup.exe
 nsh package --target ios-simulator --run
 nsh package --target ios --sign "Apple Distribution: Example Inc (ABCDE12345)" --profile AppStore.mobileprovision
 nsh package --target macos --format pkg --sign "Apple Distribution: Example Inc (ABCDE12345)" \
@@ -243,6 +243,7 @@ nsh package --target web              # static site
 - `--run` installs and launches; `web` serves the site. Not for `--target ios`.
 - macOS and iOS packages are signed only with `--sign`. Without it, `--target macos` leaves the `.app` unsigned, writes its `macos.entitlements` (and each extension's) next to it as `.entitlements` files, and makes no update archive: sign the app, then archive it. `--sign -` signs it ad hoc; a certificate adds Hardened Runtime and a secure timestamp. Either is verified with `codesign --verify --deep --strict`.
 - A Mac App Store package (`--format pkg`) needs `"com.apple.security.app-sandbox": true` in `macos.entitlements`, `macos.infoPlist.LSApplicationCategoryType` and an `icon`; it leaves out `updater`.
+- The Windows installer needs [NSH Setup](https://github.com/huacnlee/nsh-setup) on the Windows machine that packages: `irm https://huacnlee.github.io/nsh-setup/install.ps1 | iex`. `nsh package` writes `<Name>.iss` from `nsh.json` and compiles it with the first `ISCC` on `PATH`. Do not write the script by hand. On GitHub Actions, `native-shell/setup-nsh@v1` installs it. Testing and signing: `https://nsh.dev/docs/packaging.md#nsh-setup`.
 - Android defaults to the debug key and to `arm64-v8a` and `armeabi-v7a`. `--abi` changes them. `NSH_KEYSTORE_PASSWORD` holds the password.
 - A TSX entry adds its name: `nsh package App.tsx --target ...`. A mixed app is run from its directory the same way, with Cargo building its runner.
 

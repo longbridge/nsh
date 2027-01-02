@@ -274,6 +274,130 @@ fn has_listeners_tracks_the_registered_handlers() {
     assert!(texts(&c.commit().unwrap()).contains(&"listened false".to_owned()));
 }
 
+/// Shows which of its events have a handler, as its view is made.
+#[component]
+fn Listening(cx: Scope<ChooserEvent>) -> impl IntoElement {
+    let [press, pick, placed] = [
+        ChooserEvent::Press,
+        ChooserEvent::Pick(0),
+        ChooserEvent::Placed { at: 0 },
+    ]
+    .map(|event| cx.__hears(&event));
+    text(format!("press {press} pick {pick} placed {placed}"))
+}
+
+#[test]
+fn a_component_knows_which_of_its_events_have_a_handler() {
+    #[component]
+    fn Listeners() -> impl IntoElement {
+        view()
+            .child(listening())
+            .child(listening().on_pick(|_: &u32| {}))
+            .child(listening().on_press(|| {}).on_placed(|_: &ChooserEvent| {}))
+            .child(listening().0.on_event(|_: &ChooserEvent| {}))
+    }
+    let mut c = core();
+    c.mount_root(&Root::new::<Listeners>(|| ()));
+    assert_eq!(
+        texts(&c.commit().unwrap()),
+        [
+            "press false pick false placed false",
+            "press false pick true placed false",
+            "press true pick false placed true",
+            "press true pick true placed true",
+        ]
+    );
+}
+
+#[test]
+fn a_component_js_makes_knows_which_of_its_events_have_a_handler() {
+    use crate::element::component::event_bit;
+    for (events, shown) in [
+        (0, "press false pick false placed false"),
+        (event_bit(1), "press false pick true placed false"),
+        (
+            event_bit(0) | event_bit(2),
+            "press true pick false placed true",
+        ),
+    ] {
+        let mut c = core();
+        let mut registry = crate::element::Registry::new();
+        registry.register::<Listening>();
+        c.set_components(registry);
+        let (id, tag) = (2, Tag::View);
+        for op in [
+            Op::Create { id, tag },
+            Op::SetProp {
+                id,
+                prop: Prop::Component(std::any::type_name::<Listening>().into()),
+            },
+            Op::SetListened { host: id, events },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            },
+        ] {
+            c.apply(op).unwrap();
+        }
+        assert_eq!(texts(&c.commit().unwrap()), [shown]);
+    }
+}
+
+#[test]
+fn events_past_the_last_bit_count_as_heard_together() {
+    use crate::element::component::event_bit;
+    assert_eq!(event_bit(0), 1);
+    assert_eq!(event_bit(14), 1 << 14);
+    assert_eq!(event_bit(15), 1 << 15);
+    assert_eq!(event_bit(200), 1 << 15);
+}
+
+/// Events of a type with a `Drop` of its own.
+#[derive(Event)]
+enum DroppedEvent {
+    Press,
+    Name(String),
+}
+
+impl Drop for DroppedEvent {
+    fn drop(&mut self) {}
+}
+
+#[test]
+fn an_event_without_data_is_queued_without_an_allocation() {
+    let press = ChooserEvent::Press.__queued().0;
+    assert_eq!(size_of_val(&*press), 0);
+    assert_eq!(press.name(), "press");
+    assert!(matches!(
+        press.as_any().downcast_ref(),
+        Some(ChooserEvent::Press)
+    ));
+
+    let press = DroppedEvent::Press.__queued().0;
+    assert_eq!(size_of_val(&*press), 0);
+    assert!(matches!(
+        press.as_any().downcast_ref(),
+        Some(DroppedEvent::Press)
+    ));
+}
+
+#[test]
+fn an_event_with_data_is_queued_with_it() {
+    let pick = ChooserEvent::Pick(7).__queued().0;
+    assert_eq!(pick.name(), "pick");
+    assert!(matches!(
+        pick.as_any().downcast_ref(),
+        Some(ChooserEvent::Pick(7))
+    ));
+
+    let name = DroppedEvent::Name("a".into()).__queued().0;
+    assert!(matches!(
+        name.as_any().downcast_ref(),
+        Some(DroppedEvent::Name(name)) if name == "a"
+    ));
+}
+
 /// A region made again with what it read: its pressable text is kept
 /// (the same node), its listener the new run's.
 #[component]
@@ -2377,6 +2501,38 @@ fn bound_styles_change_alone() {
     assert_eq!(style.background_color, crate::style::Color(0xff00_00ff));
     assert_eq!(style.opacity, 0.5);
     let _ = Rc::new(());
+}
+
+/// Runs of a bound style between two commits: the last one counts, and
+/// nothing is sent when it is what the platform has.
+#[test]
+fn a_bound_style_that_changes_back_before_a_commit_sends_nothing() {
+    let mut c = core();
+    c.mount_root(&Root::new::<Lamp>(|| LampProps {}));
+    let batch = c.commit().unwrap();
+    let host = root_host(&batch);
+    let press =
+        |c: &mut Core<FakeEngine>| c.component_event(host, EventKind::Press, &EventPayload::None);
+    press(&mut c);
+    press(&mut c);
+    let styled = |batch: &MountBatch| {
+        let of_style = |item: &&MountItem| matches!(item, MountItem::ViewStyle { .. });
+        batch.items.iter().filter(of_style).count()
+    };
+    assert!(c.commit().is_none(), "nothing changed");
+    for _ in 0..3 {
+        press(&mut c);
+    }
+    let batch = c.commit().unwrap();
+    assert_eq!(styled(&batch), 1);
+    let style = view_style_of(&batch, host).unwrap();
+    assert_eq!(style.background_color, crate::style::Color(0xff00_00ff));
+    assert_eq!(style.opacity, 0.5);
+    // The queue is another one after a commit.
+    press(&mut c);
+    let batch = c.commit().unwrap();
+    let style = view_style_of(&batch, host).unwrap();
+    assert_eq!(style.background_color, crate::style::Color(0x0000_ffff));
 }
 
 /// Its own rows in a list, from a signal: a press on a row removes it,

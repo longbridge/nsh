@@ -3094,6 +3094,12 @@ fn drain_paced_without(c: &mut Core<FakeEngine>, view: NodeId) {
 /// made) at the top.
 fn culled_rows(rows: u32, height: f32) -> Core<FakeEngine> {
     let mut c = core();
+    add_culled_rows(&mut c, rows, height);
+    c
+}
+
+/// Puts the scroll view of [`culled_rows`] in `c`.
+fn add_culled_rows(c: &mut Core<FakeEngine>, rows: u32, height: f32) {
     let mut ops = vec![
         Op::Create {
             id: 2,
@@ -3110,14 +3116,13 @@ fn culled_rows(rows: u32, height: f32) -> Core<FakeEngine> {
     for i in 0..rows {
         ops.extend(child_view(10 + 2 * i, 4, height, &[]));
     }
-    apply(&mut c, ops);
+    apply(c, ops);
     for _ in 0..200 {
         c.commit();
         if !c.has_paced_mounts() {
             break;
         }
     }
-    c
 }
 
 /// The style of the group of [`rows_with_escaping_views`]: hidden or not.
@@ -4107,6 +4112,7 @@ mod layout_kept_by_restyle;
 mod download_decisions;
 
 mod reconciliation_cleanup;
+mod replaced_inputs;
 
 mod ref_listeners;
 
@@ -4119,6 +4125,8 @@ mod host_children;
 mod children_order;
 
 mod each_placeholder;
+
+mod culled_moves;
 
 mod canvas_draw;
 
@@ -5629,6 +5637,7 @@ mod focus;
 mod hero_links;
 mod images;
 mod inline_margins;
+mod inline_widths;
 mod inputs;
 mod layout;
 mod layout_flex_fraction;
@@ -5641,6 +5650,7 @@ mod shared_layout;
 mod shared_motion;
 mod shared_scope;
 mod styles;
+mod tab_beside;
 mod text_1;
 mod text_2;
 mod tree_1;

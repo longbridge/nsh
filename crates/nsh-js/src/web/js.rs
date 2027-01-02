@@ -7,7 +7,8 @@
 //! native returns `R<V>`, `Err(Throw)` meaning a JS exception is pending.
 
 use std::{
-    ffi::{CStr, CString, c_int, c_void},
+    borrow::Cow,
+    ffi::{CStr, CString, c_char, c_int, c_void},
     mem::MaybeUninit,
     ptr::{self, NonNull},
 };
@@ -265,13 +266,36 @@ pub(crate) fn string(cx: Ctx, s: &str) -> R<V> {
 /// which QuickJS hands out as 3-byte WTF-8 sequences, become one U+FFFD
 /// each.
 pub(crate) fn to_string(cx: Ctx, v: Raw) -> R<String> {
-    // SAFETY: a live value; the C string is freed below.
+    let mut len = 0;
+    // SAFETY: a live value; the C string is the reader's.
+    unsafe { take_c_string(cx, qjs::JS_ToCStringLen(cx, &mut len, v), len) }
+}
+
+/// The name of property key `atom`, read as [`to_string`] reads a value: all
+/// of it (a NUL does not end it), always UTF-8.
+/// [`rquickjs::Atom::to_string`], and so `String` keys of
+/// [`rquickjs::Object::props`], promise neither.
+pub(crate) fn atom_to_string(cx: Ctx, atom: qjs::JSAtom) -> R<String> {
+    let mut len = 0;
+    // SAFETY: a live atom; the C string is the reader's.
     unsafe {
-        let mut len = 0usize;
-        let p = qjs::JS_ToCStringLen(cx, &mut len, v);
-        if p.is_null() {
-            return Err(Throw);
-        }
+        let text = qjs::JS_AtomToCStringLen(cx, &mut len, atom);
+        take_c_string(cx, text, len as usize)
+    }
+}
+
+/// The text of a C string QuickJS made, which is freed; null is a throw.
+///
+/// # Safety
+///
+/// `p` is null or an owned C string of `cx`, `len` bytes long.
+#[inline]
+unsafe fn take_c_string(cx: Ctx, p: *const c_char, len: usize) -> R<String> {
+    if p.is_null() {
+        return Err(Throw);
+    }
+    // SAFETY: as the caller promises.
+    unsafe {
         let bytes = std::slice::from_raw_parts(p.cast::<u8>(), len);
         let s = match std::str::from_utf8(bytes) {
             Ok(s) => s.to_owned(),
@@ -320,24 +344,25 @@ pub(crate) fn to_wtf8(cx: Ctx, v: Raw) -> R<Vec<u8>> {
 }
 
 /// WTF-8 (UTF-8 with encoded surrogates) as UTF-8, a U+FFFD for each
-/// surrogate.
+/// surrogate. Apart from the callers' code, for which it is the rare case.
+#[inline(never)]
 pub(crate) fn from_wtf8(bytes: &[u8]) -> String {
-    let mut out = Vec::with_capacity(bytes.len());
+    // Both take three bytes, so each is replaced where it is.
+    const REPLACEMENT: &[u8; 3] = b"\xEF\xBF\xBD";
+    let mut out = bytes.to_vec();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0xED
-            && i + 2 < bytes.len()
-            && (0xA0..=0xBF).contains(&bytes[i + 1])
-            && (0x80..=0xBF).contains(&bytes[i + 2])
+    while i + 2 < out.len() {
+        if out[i] == 0xED
+            && (0xA0..=0xBF).contains(&out[i + 1])
+            && (0x80..=0xBF).contains(&out[i + 2])
         {
-            out.extend_from_slice("\u{FFFD}".as_bytes());
+            out[i..i + 3].copy_from_slice(REPLACEMENT);
             i += 3;
         } else {
-            out.push(bytes[i]);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// `ToString(v)` unless `v` is undefined (then `None`).
@@ -567,7 +592,7 @@ fn cstr(key: &str) -> CString {
 
 /// The atom of `key` (owned): from the key's bytes, not a C string, so
 /// no allocation, and a key with a NUL in it keeps all of its name.
-fn new_atom(cx: Ctx, key: &str) -> R<qjs::JSAtom> {
+pub(crate) fn new_atom(cx: Ctx, key: &str) -> R<qjs::JSAtom> {
     // SAFETY: QuickJS copies the bytes.
     let atom = unsafe { qjs::JS_NewAtomLen(cx, key.as_ptr().cast(), key.len() as _) };
     if atom == qjs::JS_ATOM_NULL {
@@ -1118,10 +1143,59 @@ pub(crate) unsafe fn bytes_mut<'a>(cx: Ctx, v: Raw) -> Option<&'a mut [u8]> {
     Some(unsafe { std::slice::from_raw_parts_mut(p.as_ptr(), len) })
 }
 
-/// Copies the bytes of a BufferSource (`None`: not one).
-pub(crate) fn buffer_source(cx: Ctx, v: Raw) -> Option<Vec<u8>> {
+/// How many bytes [`buffer_source`] would copy.
+pub(crate) fn byte_length(cx: Ctx, v: Raw) -> Option<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pieces) = super::file_bytes::pieces(cx, v) {
+        return Some(pieces.len() as usize);
+    }
+    raw_bytes(cx, v).map(|(_, len)| len)
+}
+
+/// Copies the bytes of a BufferSource (`None`: not one). Those of a large
+/// file are read from it, which may throw.
+pub(crate) fn buffer_source(cx: Ctx, v: Raw) -> R<Option<Vec<u8>>> {
     // SAFETY: copied before any JS runs.
-    unsafe { bytes_of(cx, v) }.map(<[u8]>::to_vec)
+    if let Some(bytes) = unsafe { bytes_of(cx, v) } {
+        return Ok(Some(bytes.to_vec()));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    return super::file_bytes::read(cx, v);
+    #[cfg(target_arch = "wasm32")]
+    Ok(None)
+}
+
+/// The bytes of `chunk`, which a body's stream gave, or the error for one
+/// that is no `Uint8Array` (`wrong`) or a part of a large file that cannot be
+/// read.
+///
+/// # Safety
+/// As [`bytes_of`]: no JS may run while they are borrowed.
+pub(crate) unsafe fn chunk_bytes<'a>(cx: Ctx, chunk: Raw, wrong: &str) -> Result<Cow<'a, [u8]>, V> {
+    // SAFETY: only the kind is read; the borrow is the caller's.
+    let bytes = unsafe {
+        (qjs::JS_GetTypedArrayType(chunk)
+            == qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as std::ffi::c_int)
+            .then(|| bytes_of(cx, chunk))
+            .flatten()
+    };
+    if let Some(bytes) = bytes {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pieces) = super::file_bytes::pieces(cx, chunk) {
+        let limit = crate::dom::shared(cx).limits.memory_bytes;
+        let read = match limit != 0 && pieces.len() > limit as u64 {
+            // Before it is in memory, not after.
+            true => Err(range_error(
+                cx,
+                &format!("the chunk is over the VM's {limit}-byte limit"),
+            )),
+            false => super::file_bytes::read_pieces(cx, &pieces),
+        };
+        return read.map(Cow::Owned).map_err(|Throw| take_exception(cx));
+    }
+    Err(type_error_value(cx, wrong))
 }
 
 /// An ArrayBufferView's buffer, byte offset and length; its element size

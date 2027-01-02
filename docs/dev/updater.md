@@ -16,6 +16,9 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    development hosts, and the embedded `nsh.aar` SDK; libraries and `nsh.json` are prevented from declaring it).
 2. `nsh update-manifest` writes `latest.json` and `latest.json.sig` for one version's archives and APKs; with `--previous`,
    a zstd patch per desktop platform from the previous version (`Asset::deltas`, `nsh_updater::delta`).
+   An APK's `versionName`, read from its compiled manifest without the Android SDK (`nsh-cli`'s `apk_version.rs`), must
+   be the version offered: another semver version is an error, an unreadable one, a label that is not semver or
+   other build metadata only (`1.3.0+free`) a warning.
 3. `checkForUpdate` reads the asset, gets the manifest, checks the signature, the id and that the version is newer.
    On Android `nsh_updater::platform()` remains `"android"`, while `Config::check` tries `android-<arch>`
    (`android-aarch64`, `android-arm`, `android-x86_64`) before falling back to `"android"`.
@@ -259,13 +262,17 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   quitting only renames, so it adds no visible delay. The swap runs in the runner after its run loop returns, not in a
   quit listener, which gets 200 ms while the main thread waits. It runs in the process still holding the old
   executable, as `installAndRestart`'s swap does: on Windows the entries in use are renamed aside and removed by the
-  next run. A swap that fails at exit (the app moved meanwhile) leaves the app as it was, is logged, and does not keep
+  next run. Just before swapping, `Staged::finish` checks that the app on disk still holds the `nsh-updater.json` the
+  update was found for, which names its version: once another process or an installer updated the app, the waiting update is dropped and
+  the version on disk stays. `installAndRestart` refuses the same way. `Installation::directory` has no configuration
+  and is not compared.
+  A swap that fails at exit (the app moved or was updated meanwhile) leaves the app as it was, is logged, and does not keep
   the app from exiting; nothing is recorded for the next start, whose check offers the update again. Only a quit
   installs: a crash or a kill leaves the stage beside the app (`.nsh-updater-staged-<pid>.<seq>-<name>`), which
   `remove_leftovers` removes only once the owning process has exited (legacy `<pid>-<name>` stages are cleaned the
   same way). In Rust, a process may hold multiple `Staged` handles concurrently; `installOnQuit` keeps one exit hook,
   replacing the earlier staged update only after the newer stage succeeds (and keeping the earlier one if staging
-  fails), while `installAndRestart` drops any staged exit hook before installing. A view embedded in another app never quits
+  fails), while `installAndRestart` drops a staged exit hook once it has installed. A view embedded in another app never quits
   as an app, but has no installation either, so it cannot stage one.
 - **macOS** checks the new app with `codesign --verify --deep --strict` and starts it with `open -n`. Whether Gatekeeper
   accepts it is the developer's signing and notarization.

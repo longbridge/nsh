@@ -369,6 +369,10 @@ fn run(
     let mut response = match (request.body, body) {
         (HttpBody::Bytes(bytes), _) => agent.run(builder.body(bytes)?)?,
         (HttpBody::Shared(bytes), _) => agent.run(builder.body(bytes.bytes())?)?,
+        (HttpBody::Pieces(pieces), _) => {
+            builder = builder.header(ureq::http::header::CONTENT_LENGTH, pieces.len());
+            agent.run(builder.body(SendBody::from_owned_reader(pieces.reader()))?)?
+        }
         (HttpBody::Stream, Some(chunks)) => {
             let reader = BodyReader {
                 chunks,
@@ -378,6 +382,10 @@ fn run(
                 done: false,
             };
             agent.run(builder.body(SendBody::from_owned_reader(reader))?)?
+        }
+        // As the engine's: with a length of 0, where ureq would send it chunked.
+        (HttpBody::Empty, _) if matches!(request.method.as_str(), "POST" | "PUT" | "PATCH") => {
+            agent.run(builder.body("")?)?
         }
         _ => agent.run(builder.body(())?)?,
     };

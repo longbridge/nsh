@@ -560,7 +560,10 @@ impl nsh_core::element::CallbackArgs for FakeArgs {
 impl JsValue for ModuleFakes {
     fn ts_type(_types: &mut TsTypes) -> String {
         // Not `unknown | …`, which is `unknown` and leaves the arrows untyped.
-        "Record<string, Record<string, {} | null | ((...args: any[]) => unknown)>>".into()
+        // (`{}` takes strings, numbers and booleans too, on nshs only
+        // where it knows which one.)
+        "Record<string, Record<string, {} | string | number | boolean | null | ((...args: any[]) => unknown)>>"
+            .into()
     }
 
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
@@ -1377,18 +1380,10 @@ impl JsValue for DragTo {
 impl DragTo {
     /// How far the pointer moves from the middle of what `from` names.
     fn resolve(self, app: &mut dyn Driver, from: &str) -> Result<Point<Points>, String> {
-        let target = match self {
-            Self::By(by) => return Ok(nsh_core::geometry::point(by.x, by.y)),
-            Self::Onto(target) => target,
-        };
-        let mut middle = |selector: &str| -> Result<(f32, f32), String> {
-            let l = app
-                .layout(selector)?
-                .ok_or_else(|| format!("no view matches `{selector}`"))?;
-            Ok((l.x + l.width / 2.0, l.y + l.height / 2.0))
-        };
-        let (a, b) = (middle(from)?, middle(&target)?);
-        Ok(nsh_core::geometry::point(px(b.0 - a.0), px(b.1 - a.1)))
+        match self {
+            Self::By(by) => Ok(nsh_core::geometry::point(by.x, by.y)),
+            Self::Onto(target) => app.drag_distance(from, &target),
+        }
     }
 }
 
@@ -1882,6 +1877,10 @@ pub struct AccessibilityNode {
     pub current: Option<String>,
     /// Its `accessibilityState.busy`: it is loading.
     pub busy: bool,
+    /// Its `accessibilityState.required`: it needs input or a selection.
+    pub required: bool,
+    /// Its `accessibilityState.invalid`: its value failed validation.
+    pub invalid: bool,
     /// Its `accessibilityValue.text`.
     #[prop(skip_none)]
     pub value: Option<String>,
@@ -1908,6 +1907,8 @@ impl From<nsh_dev::protocol::AccessibilityNode> for AccessibilityNode {
             pressed: n.pressed,
             current: n.current,
             busy: n.busy,
+            required: n.required,
+            invalid: n.invalid,
             value: n.value,
             level: n.level,
             description: n.description,
@@ -2823,7 +2824,7 @@ impl App {
     /// `id:<key>` or its label: it presses it, or opens its menu.
     /// `options.button` presses with the mouse's middle, back or forward
     /// button instead: the view and those around it listening hear
-    /// `onMouseUp` with that `button`, followed by `onAuxClick` unless back
+    /// `onMouseDown` and `onMouseUp` with that `button`, followed by `onAuxClick` unless back
     /// navigation consumed `"back"`, and no `onPress` (the back button goes
     /// back too, as in browsers). Desktops and the web, headless and on
     /// Windows for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
@@ -2884,14 +2885,14 @@ impl App {
         step(&this, move |app| app.wheel(&selector, delta)).await
     }
 
-    /// Drags what `selector` names: a finger lands on its middle, rests for
+    /// Drags what `selector` names: a finger lands on its drawn middle, rests for
     /// `options.hold` milliseconds (100 by default), moves by `by` points,
     /// 10 per display frame, and lifts. On a desktop or the web it is the
     /// mouse, its button down. A pan moves with it (`onPanStart`, `onPanEnd`),
     /// the views listening to touches hear them (`pointerType` `"touch"`,
     /// or `"mouse"`), a scroll view scrolls with a finger (pulled past its
     /// top, it refreshes) but not with the mouse, and the press is cancelled.
-    /// `by` may be a selector instead: the drag ends on the middle of what
+    /// `by` may be a selector instead: the drag ends on the drawn middle of what
     /// it names (a drop on a destination).
     pub async fn drag(
         this: Instance<Self>,
@@ -2906,8 +2907,8 @@ impl App {
 
     /// Drags as `drag` does but keeps the finger down, so the test can look
     /// at the screen mid-drag (a drag preview, a drop line, or `:active`
-    /// pressed styling); `drop()` lifts it. Headless, Linux, macOS, Windows,
-    /// iOS and Android; other native agents reject with
+    /// pressed styling); `drop()` lifts it. Headless, TUI, Linux, macOS,
+    /// Windows, iOS and Android; other native agents reject with
     /// `ERR_NSH_TEST_UNSUPPORTED`.
     pub async fn drag_and_hold(
         this: Instance<Self>,
@@ -2962,8 +2963,8 @@ impl App {
     }
 
     /// The mouse's secondary button over the middle of what `selector`
-    /// names: it, or the nearest view around it listening, hears
-    /// `onContextMenu`, whose handler shows a menu (`Menu.popup`: read it
+    /// names: `onMouseDown` (`"right"`), then it, or the nearest view around
+    /// it listening, hears `onContextMenu`, whose handler shows a menu (`Menu.popup`: read it
     /// with `menu()`), followed by `onMouseUp` (`"right"`) and, when
     /// unconsumed by `onContextMenu`, `onAuxClick`. Desktops and the web
     /// only: a phone has no mouse.
@@ -3227,7 +3228,8 @@ impl App {
 
     /// The accessibility tree as assistive technologies read it: the
     /// views on screen with a role or a label, each with `role`, `label`,
-    /// `disabled`, `selected`, `checked`, `expanded`, `pressed`, `current`, `level`,
+    /// `name`, `disabled`, `selected`, `checked`, `expanded`, `pressed`,
+    /// `current`, `busy`, `required`, `invalid`, `value`, `level`,
     /// `description` and the nodes inside it (`children`). With a
     /// selector, from the view it names (`null` when none is on screen);
     /// without, from a root that has no role.
@@ -4759,6 +4761,42 @@ mod tests {
     #[test]
     fn every_export_is_documented() {
         assert_eq!(registry().undocumented(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_drag_uses_both_layout_boxes_when_one_view_has_no_native_bounds() {
+        use nsh_dev::protocol::{SceneQuery, TestStep};
+
+        // The parent moves both views 80 points right. Only the first has native bounds.
+        struct Translated;
+
+        impl crate::Host for Translated {
+            fn step(&self, step: TestStep, _: Duration) -> Result<JsonValue, String> {
+                match step {
+                    TestStep::Scene {
+                        query: SceneQuery::Pick { selector, .. },
+                    } => Ok(json!({ "one": if selector == "view" { 2 } else { 3 } })),
+                    TestStep::Scene {
+                        query: SceneQuery::Bounds { id: 2 },
+                    } => Ok(json!([80, 0, 40, 40])),
+                    TestStep::Scene {
+                        query: SceneQuery::Bounds { id: 3 },
+                    }
+                    | TestStep::Quit => Ok(JsonValue::Null),
+                    TestStep::Layout { selector } => Ok(json!({
+                        "x": if selector == "view" { 0 } else { 120 }, "y": 0,
+                        "width": 40, "height": 40, "hidden": false, "clipped": false
+                    })),
+                    other => Err(format!("unexpected step: {other:?}")),
+                }
+            }
+        }
+
+        let mut app = crate::driver::Remote::new(Box::new(Translated), Arc::default(), false);
+        for (from, to, x) in [("view", "node", 120.0), ("node", "view", -120.0)] {
+            let by = DragTo::Onto(to.into()).resolve(&mut app, from).unwrap();
+            assert_eq!(by, Point::new(px(x), px(0.0)));
+        }
     }
 
     /// Runs `checks`, a module importing `expect` from `nsh/test`, on a VM

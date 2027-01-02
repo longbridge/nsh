@@ -1159,6 +1159,70 @@ fn html_in_markdown() {
 }
 
 #[test]
+fn closing_tags_right_above_other_html_close_their_elements() {
+    let details = |summary: &str, children: Vec<Block>| Block::Details {
+        open: false,
+        summary: vec![t(summary)],
+        children,
+    };
+    // One section after another with no blank line between them, in a quote
+    // too, and text right under the last.
+    let source = "<details>\n<summary>A</summary>\n\ntext A\n\n</details>\n<details>\n<summary>B</summary>\n\ntext B\n\n</details>\nAfter";
+    let sections = vec![
+        details("A", vec![p(vec![t("text A")])]),
+        details("B", vec![p(vec![t("text B")])]),
+        p(vec![t("After")]),
+    ];
+    assert_eq!(blocks(source), sections);
+    assert_eq!(
+        blocks(&format!("> {}", source.replace('\n', "\n> "))),
+        vec![Block::Blockquote {
+            children: sections,
+            alert: None,
+        }]
+    );
+    // Sections in each other, closed on lines in a row.
+    assert_eq!(
+        blocks(
+            "<details>\n<summary>Outer</summary>\n\n<details>\n<summary>Inner</summary>\n\ntext\n\n</details>\n</details>\n\nAfter"
+        ),
+        vec![
+            details("Outer", vec![details("Inner", vec![p(vec![t("text")])])]),
+            p(vec![t("After")]),
+        ]
+    );
+    // An aligned block likewise.
+    assert_eq!(
+        blocks("<div align=\"center\">\n\none\n\n</div>\n<div align=\"right\">\n\ntwo\n\n</div>"),
+        vec![
+            Block::Paragraph {
+                content: vec![t("one")],
+                align: ColumnAlign::Center,
+            },
+            Block::Paragraph {
+                content: vec![t("two")],
+                align: ColumnAlign::Right,
+            },
+        ]
+    );
+
+    // The nodes are where they are written (what a plugin reads).
+    let source = "> </details>\n>  </div> <div>\n> x";
+    let tree = super::tree(&Parser::new(), source, true);
+    let quote = &tree.root.children().expect("blocks")[0];
+    let written: Vec<&str> = quote
+        .children()
+        .expect("blocks")
+        .iter()
+        .map(|node| {
+            let position = node.position().expect("a position");
+            &source[position.start.offset..position.end.offset]
+        })
+        .collect();
+    assert_eq!(written, ["</details>", "</div>", "<div>\n> x"]);
+}
+
+#[test]
 fn tags_of_no_element_are_text() {
     // Not HTML's elements: the tags show as written.
     assert_eq!(
@@ -1460,6 +1524,25 @@ fn streamed_reference_brackets_and_unknown_tags_stay_text() {
     );
     assert_eq!(blocks("\\[1\\] \\[3\\]"), vec![p(vec![t("[1] [3]")])]);
     assert_eq!(blocks("<foo> x"), vec![p(vec![t("<foo> x")])]);
+}
+
+#[test]
+fn streamed_text_after_a_less_than_sign_shows() {
+    // Every prefix shows all that arrived but the last word or two, which
+    // may still be a tag's.
+    for (source, held) in [
+        ("若 a<b，则交换二者的值。", "<b"),
+        ("If a<b then the loop goes on", "<b then"),
+    ] {
+        for (prefix, doc) in streamed_prefixes(source) {
+            let (text, prefix) = (doc.plain_text(), prefix.trim_end());
+            let rest = prefix.strip_prefix(text.as_str());
+            assert!(
+                rest.is_some_and(|rest| held.starts_with(rest)),
+                "{prefix:?}: {text:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2156,4 +2239,44 @@ fn markdown_inside_an_aligned_div_takes_its_alignment() {
 fn a_text_the_parser_fails_on_is_shown_as_its_source() {
     let source = "- | a |\n  | --- |\n- <";
     assert_eq!(blocks(source), [p(vec![t("- | a |   | --- | - <")])]);
+}
+
+#[test]
+fn only_closing_tags_with_more_below_are_split() {
+    fn tags(node: &mdast::Node) -> usize {
+        let within = node
+            .children()
+            .into_iter()
+            .flatten()
+            .map(tags)
+            .sum::<usize>();
+        within + usize::from(matches!(node, mdast::Node::Html(_)))
+    }
+    // The nodes of HTML each text has.
+    for (text, nodes) in [
+        ("Hello <b>there</b> you", 2),
+        ("<details>\n\na\n\n</details>\n\n<details>", 3),
+        ("<div>\n</div>", 1),
+        ("</details>\n", 1),
+        ("<div>\n\n</details>\r\n\r\nb", 2),
+        ("> <div>\n>\n> </details>\n>\n> b", 2),
+        ("</details>\n<details>", 2),
+        ("</details>\r\n<details>", 2),
+        ("</details></div>\n</div>", 1),
+        ("<div>\n\n  </details></div>", 3),
+        ("> </details>\n> <details>", 2),
+        ("1. </details>\n   <details>", 2),
+        ("<div>\n\n</details", 2),
+    ] {
+        let tree = super::tree(&Parser::new(), text, true);
+        assert_eq!(tags(&tree.root), nodes, "{text:?}");
+    }
+}
+
+#[test]
+fn closing_tags_with_nothing_open_hide_no_section_below() {
+    let text = "</div>\n<details>\n<summary>A</summary>\n\ntext A\n\n</details>\n";
+    let below = text.split_once('\n').unwrap().1;
+    assert_eq!(blocks(text), blocks(below));
+    assert_eq!(blocks(&"</div>\n".repeat(50)), []);
 }

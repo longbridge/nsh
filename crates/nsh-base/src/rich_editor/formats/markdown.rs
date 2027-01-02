@@ -10,7 +10,9 @@
 //! line from turning its indentation into block syntax.
 //! A reference for the last space or tab keeps it from being trimmed
 //! or turning a soft break into a hard break.
-//! References for consecutive soft breaks keep a blank line inside its paragraph.
+//! References keep blank lines and a final soft break inside the paragraph.
+//! An empty paragraph is two more blank lines, between blocks and at the ends
+//! of the document, a quote and a collapsible block.
 //! A URL in a link label keeps the enclosing link's destination and title.
 //! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
@@ -35,9 +37,9 @@
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
 //! HTML `<table>` blocks. A table GFM can express (a header row of header
-//! cells, no merged cells, each cell one paragraph without line breaks)
-//! is written as a pipe table; any other is written as its HTML, which
-//! reads back as it was.
+//! cells, no merged cells, each cell one paragraph without a line feed
+//! before its end) is written as a pipe table; any other is written as
+//! its HTML, which reads back as it was.
 //!
 //! Collapsible details blocks (`details` with `detailsSummary`,
 //! `detailsContent` and `open`, `rich_editor::details`) read from paired
@@ -56,13 +58,13 @@ use std::{
     ops::Range,
 };
 
-use markdown::mdast;
+use markdown::{mdast, unist::Position};
 use serde_json::Value;
 
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
-    mdast_parse::{html_end, is_punctuation},
-    mdast_tree::{Mdast, plain_text},
+    mdast_parse::{html_end, is_punctuation, starts_character_reference},
+    mdast_tree::{Mdast, plain_text, shift},
     rich_editor::{
         details,
         model::{Attrs, Fragment, Mark, Node, NodeType, Schema},
@@ -249,47 +251,29 @@ impl DocFormat for MarkdownFormat {
     type Error = FormatError;
 
     fn parse(&self, schema: &Schema, input: &str) -> Result<Node, FormatError> {
-        let mut roots = read_mdast(input)?;
+        let mut parts = read_mdast(input, PART)?;
         let details = details_node_types(schema);
-        let definitions = if roots.len() > 1 && details.is_some() {
-            // `part_ends` splits inside a long `<details>` block so `markdown-rs`
-            // stays near-linear; join top-level nodes so open and close tags pair
-            // across part boundaries. (`read_mdast` returns multiple parts only
-            // when none has definitions.)
-            let mut all_nodes = Vec::new();
-            for root in &mut roots {
-                if let Some(children) = root.children_mut() {
-                    all_nodes.append(children);
-                }
-            }
-            roots = vec![Mdast(mdast::Node::Root(mdast::Root {
-                children: all_nodes,
-                position: None,
-            }))];
-            HashMap::new()
-        } else {
-            link_definitions(&roots)
-        };
-        let reader = Reader {
+        if details.is_some() && parts.len() > 1 {
+            // A long `<details>` block is split as well: its tags pair
+            // across parts.
+            parts = vec![join(parts)];
+        }
+        let mut reader = Reader {
             schema,
             names: &self.names,
-            definitions,
+            definitions: link_definitions(&parts),
             details,
             empty_details_content: OnceCell::new(),
             depth: Cell::new(0),
+            empty_paragraphs: true,
+            empty_paragraph: OnceCell::new(),
         };
-        let mut blocks = Vec::new();
-        for root in &roots {
-            blocks.extend(reader.blocks(root.children().map(Vec::as_slice).unwrap_or(&[]))?);
-        }
-        if blocks.is_empty() {
-            blocks.push(reader.node(&self.names.paragraph, Attrs::new(), Vec::new())?);
-        }
-        let top = schema.top_node_type();
-        let doc = reader.node(top.name(), Attrs::new(), blocks)?;
-        doc.check()
-            .map_err(|e| FormatError::Schema(e.to_string()))?;
-        Ok(doc)
+        reader.document(&parts).or_else(|_| {
+            // The schema may have no room for one, as a document that is
+            // a single paragraph.
+            reader.empty_paragraphs = false;
+            reader.document(&parts)
+        })
     }
 
     fn serialize(&self, doc: &Node) -> Result<String, FormatError> {
@@ -307,8 +291,8 @@ impl DocFormat for MarkdownFormat {
     fn is_lossless_for(&self, schema: &Schema) -> bool {
         // Underlines, custom nodes and attributes beyond those mapped have
         // no Markdown syntax; a schema without any of them still loses
-        // empty paragraphs and whitespace-only lines, which Markdown
-        // collapses, so no schema is lossless.
+        // empty paragraphs at the ends of a list item, so no schema is
+        // lossless.
         let _ = schema;
         false
     }
@@ -319,15 +303,15 @@ impl DocFormat for MarkdownFormat {
 /// (#3949), so a long text is read in parts of about this size.
 const PART: usize = 16 * 1024;
 
-/// The mdast of `input`, as roots of consecutive parts.
+/// The mdast of `input`, as roots of consecutive parts of about `size` bytes.
 ///
 /// A long text is split before lines that start a top-level block whatever
 /// came before ([`part_ends`]), and each part is parsed alone. Link and
 /// footnote definitions apply to the whole text, so a text whose parts
 /// define any is parsed again as a whole.
-fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
+fn read_mdast(input: &str, size: usize) -> Result<Vec<Mdast>, FormatError> {
     let parse = |text: &str| read_tree(text).map_err(FormatError::Markdown);
-    let ends = part_ends(input, PART);
+    let ends = part_ends(input, size);
     if ends.len() > 1 {
         let mut start = 0;
         let mut roots = Vec::with_capacity(ends.len());
@@ -340,6 +324,21 @@ fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
         }
     }
     Ok(vec![parse(input)?])
+}
+
+/// The blocks of all `parts` in one root, with their lines in the whole text.
+fn join(parts: Vec<Mdast>) -> Mdast {
+    let mut children = Vec::new();
+    let mut position: Option<Position> = None;
+    for mut part in parts {
+        let lines = position.map_or(0, |before| before.end.line - 1);
+        shift(&mut part, 0, lines);
+        position = part.position().cloned();
+        if let Some(blocks) = part.children_mut() {
+            children.append(blocks);
+        }
+    }
+    Mdast(mdast::Node::Root(mdast::Root { children, position }))
 }
 
 /// Link and footnote definitions in document order, including those in containers.
@@ -377,6 +376,23 @@ fn link_definitions(roots: &[Mdast]) -> HashMap<&str, &mdast::Definition> {
         }
     }
     links
+}
+
+/// The line `node` starts on.
+fn first_line(node: &mdast::Node) -> usize {
+    node.position().map_or(0, |position| position.start.line)
+}
+
+/// The last line of `node`'s content. The position of a list, an item and a
+/// footnote ends after the blank lines that follow.
+fn last_line(mut node: &mdast::Node) -> usize {
+    while let mdast::Node::List(_) | mdast::Node::ListItem(_) | mdast::Node::FootnoteDefinition(_) =
+        node
+        && let Some(last) = node.children().and_then(|children| children.last())
+    {
+        node = last;
+    }
+    node.position().map_or(0, |position| position.end.line)
 }
 
 /// Where `text` can be split into parts of at least `size` bytes, the
@@ -489,6 +505,11 @@ struct Reader<'a> {
     /// How many `blocks` / `inlines` are being read around the current
     /// node ([`MAX_DEPTH`]).
     depth: Cell<usize>,
+    /// Whether blank lines beyond the one between two blocks read as the
+    /// empty paragraphs the writer leaves them for.
+    empty_paragraphs: bool,
+    /// The one they all are, built once per parse when there is one.
+    empty_paragraph: OnceCell<Node>,
 }
 
 /// How deep blocks and inline content are read: deeper content is its text.
@@ -571,7 +592,8 @@ impl Reader<'_> {
         make: impl Fn(Vec<Node>) -> Result<Node, FormatError>,
         out: &mut Vec<Node>,
     ) -> Result<(), FormatError> {
-        if content.is_empty() {
+        // Almost always, and then nothing needs to be copied.
+        if content.iter().all(Node::is_inline) {
             out.push(make(content)?);
             return Ok(());
         }
@@ -585,7 +607,69 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// The document the text of `parts` is.
+    fn document(&self, parts: &[Mdast]) -> Result<Node, FormatError> {
+        let mut blocks = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            // After a line feed, a text ends on a line without content: on
+            // it the next part starts.
+            let mut end = part.position().map_or(1, |position| {
+                position.end.line + usize::from(position.end.column > 1)
+            });
+            if i + 1 < parts.len() {
+                end -= 1;
+            }
+            let nodes = part.children().map(Vec::as_slice).unwrap_or(&[]);
+            blocks.append(&mut self.blocks_on(1..end, nodes)?);
+        }
+        if blocks.is_empty() {
+            blocks.push(self.paragraph(Vec::new())?);
+        }
+        let doc = self.node(self.schema.top_node_type().name(), Attrs::new(), blocks)?;
+        doc.check()
+            .map_err(|e| FormatError::Schema(e.to_string()))?;
+        Ok(doc)
+    }
+
+    /// Adds the empty paragraphs before a block on `line` which would be on
+    /// line `due` without them. Each takes two lines: its own and the blank
+    /// one between it and the next block.
+    fn empty_paragraphs(
+        &self,
+        due: usize,
+        line: usize,
+        out: &mut Vec<Node>,
+    ) -> Result<(), FormatError> {
+        let count = line.saturating_sub(due) / 2;
+        if count > 0 && self.empty_paragraphs {
+            let empty = match self.empty_paragraph.get() {
+                Some(empty) => empty,
+                None => {
+                    let empty = self.paragraph(Vec::new())?;
+                    self.empty_paragraph.get_or_init(|| empty)
+                }
+            };
+            out.resize(out.len() + count, empty.clone());
+        }
+        Ok(())
+    }
+
+    /// The blocks `nodes` are, with the empty paragraphs between them.
     fn blocks(&self, nodes: &[mdast::Node]) -> Result<Vec<Node>, FormatError> {
+        let lines = match (nodes.first(), nodes.last()) {
+            (Some(first), Some(last)) => first_line(first)..last_line(last) + 1,
+            _ => 0..0,
+        };
+        self.blocks_on(lines, nodes)
+    }
+
+    /// The blocks of a container on `lines` of the text, with the empty
+    /// paragraphs between them and at both ends.
+    fn blocks_on(
+        &self,
+        lines: Range<usize>,
+        nodes: &[mdast::Node],
+    ) -> Result<Vec<Node>, FormatError> {
         let has_details_html = self.details.is_some()
             && nodes
                 .iter()
@@ -597,10 +681,17 @@ impl Reader<'_> {
                 return Ok(vec![self.paragraph(inline)?]);
             }
             self.depth.set(self.depth.get() + 1);
-            let mut out = Vec::new();
-            let read = nodes.iter().try_for_each(|node| self.block(node, &mut out));
+            let mut out = Vec::with_capacity(nodes.len());
+            let mut due = lines.start;
+            let read = nodes.iter().try_for_each(|node| {
+                self.empty_paragraphs(due, first_line(node), &mut out)?;
+                due = last_line(node) + 2;
+                self.block(node, &mut out)
+            });
             self.depth.set(self.depth.get() - 1);
-            return read.map(|()| out);
+            read?;
+            self.empty_paragraphs(due, lines.end + 1, &mut out)?;
+            return Ok(out);
         }
         let has_tables = table_node_types(self.schema).is_some();
         let mut items = Vec::with_capacity(nodes.len());
@@ -626,7 +717,7 @@ impl Reader<'_> {
             }
         }
         let pairs = pair_details(&items, has_tables);
-        self.blocks_items(nodes, &items, &pairs, 0..items.len(), has_tables)
+        self.blocks_items(nodes, &items, &pairs, 0..items.len(), lines, has_tables)
     }
 
     fn blocks_items(
@@ -635,6 +726,7 @@ impl Reader<'_> {
         items: &[BlockItem<'_>],
         pairs: &[Option<usize>],
         range: Range<usize>,
+        lines: Range<usize>,
         has_tables: bool,
     ) -> Result<Vec<Node>, FormatError> {
         if self.depth.get() >= MAX_DEPTH {
@@ -652,9 +744,17 @@ impl Reader<'_> {
         }
         self.depth.set(self.depth.get() + 1);
         let mut out = Vec::new();
+        let due = |i: usize| {
+            if i == range.start {
+                lines.start
+            } else {
+                last_line(items[i - 1].node(nodes)) + 2
+            }
+        };
         let read = (|| {
             let mut i = range.start;
             while i < range.end {
+                self.empty_paragraphs(due(i), first_line(items[i].node(nodes)), &mut out)?;
                 match &items[i] {
                     BlockItem::Node(node) => {
                         self.block(node, &mut out)?;
@@ -715,7 +815,7 @@ impl Reader<'_> {
                     }
                 }
             }
-            Ok(())
+            self.empty_paragraphs(due(range.end), lines.end + 1, &mut out)
         })();
         self.depth.set(self.depth.get() - 1);
         read.map(|()| out)
@@ -778,11 +878,15 @@ impl Reader<'_> {
         }
         // Blocks `DomParser` cannot place inside `details` land after it.
         content_blocks.extend(parsed.content().iter().skip(1).cloned());
+        // A blank line is between the body and the tags around it.
+        let lines = last_line(items[body_start - 1].node(nodes)) + 2
+            ..first_line(items[close].node(nodes)).saturating_sub(1);
         content_blocks.extend(self.blocks_items(
             nodes,
             items,
             pairs,
             body_start..close,
+            lines,
             has_tables,
         )?);
         let content_node = if content_blocks.is_empty() {
@@ -839,7 +943,7 @@ impl Reader<'_> {
                 }
             }
             mdast::Node::Blockquote(q) => {
-                let inner = self.blocks(&q.children)?;
+                let inner = self.blocks_on(first_line(node)..last_line(node) + 1, &q.children)?;
                 if let Some(quote) = self.schema.node_type(&n.blockquote) {
                     // A quote containing only a definition has no visible blocks.
                     if inner.is_empty() {
@@ -869,8 +973,12 @@ impl Reader<'_> {
                 }
             }
             mdast::Node::ThematicBreak(_) => {
-                if self.has_node(&n.horizontal_rule) {
-                    out.push(self.node(&n.horizontal_rule, Attrs::new(), Vec::new())?);
+                if let Some(ty) = self.schema.node_type(&n.horizontal_rule) {
+                    let rule = ty
+                        .create(None, Fragment::empty(), Vec::new())
+                        .and_then(|rule| ty.check_attrs(rule.attrs()).map(|()| rule))
+                        .map_err(|e| FormatError::Schema(e.to_string()))?;
+                    out.push(rule);
                 }
             }
             mdast::Node::List(l) => {
@@ -1086,7 +1194,8 @@ impl Reader<'_> {
     fn inline(&self, node: &mdast::Node, marks: &[Mark], out: &mut Vec<Node>) {
         let n = self.names;
         match node {
-            mdast::Node::Text(t) => out.extend(self.text(&t.value, marks.to_vec())),
+            mdast::Node::Text(t) if t.value.is_empty() => {}
+            mdast::Node::Text(t) => out.push(self.schema.text(&t.value, marks.to_vec())),
             mdast::Node::Html(h) => out.extend(self.text(&h.value, marks.to_vec())),
             mdast::Node::InlineCode(c) => {
                 let marks = self.with_mark(marks, &n.code, Attrs::new());
@@ -1258,6 +1367,16 @@ enum BlockItem<'a> {
         range: Range<usize>,
         text: &'a str,
     },
+}
+
+impl<'a> BlockItem<'a> {
+    /// The one of `nodes` this is, or is a part of.
+    fn node(&self, nodes: &'a [mdast::Node]) -> &'a mdast::Node {
+        match self {
+            Self::Node(node) => node,
+            Self::Html { node_idx, .. } => &nodes[*node_idx],
+        }
+    }
 }
 
 enum OpenTagScan {
@@ -1557,7 +1676,7 @@ fn image_text(node: &Node) -> String {
     };
     format!(
         "![{}]({})",
-        escape(attr("alt"), false, true, 0, false),
+        escape(attr("alt"), false, true, 0, false, 0),
         destination(attr("src"), attr("title"))
     )
 }
@@ -1598,21 +1717,51 @@ impl Writer<'_> {
     }
 
     fn block_nodes(&self, nodes: &[Node]) -> String {
-        let mut parts = Vec::new();
-        // Blank lines can separate items of one loose list. Only a
-        // change of marker separates adjacent lists of the same type.
-        for run in nodes.chunk_by(|a, b| a.ty() == b.ty()) {
-            for (i, node) in run.iter().enumerate() {
-                parts.push(self.block(node, i % 2 == 1));
+        let single = nodes.len() == 1;
+        let mut parts = Vec::with_capacity(if single { 0 } else { nodes.len() });
+        // Blank lines can separate items of one loose list, those of empty
+        // paragraphs as well. Only a change of marker separates lists of
+        // the same type with no other text between them. A bullet list and a
+        // task list are told apart by their items, but would lose the empty
+        // paragraphs between them.
+        let mut last: Option<(&Node, bool)> = None;
+        for node in nodes {
+            let other = last.is_some_and(|(before, other)| {
+                let alike = before.ty() == node.ty()
+                    || parts.last().is_some_and(String::is_empty)
+                        && self.is_dashed(before)
+                        && self.is_dashed(node);
+                !other && alike
+            });
+            let part = self.block(node, other);
+            if single {
+                return part;
             }
+            if !part.is_empty() {
+                last = Some((node, other));
+            } else if node.is_leaf() {
+                // Markdown has no syntax for it. Its blank lines would read as
+                // an empty paragraph.
+                continue;
+            }
+            parts.push(part);
         }
         parts.join("\n\n")
+    }
+
+    /// Whether `node` is a list of bullets or tasks, whose items begin alike.
+    fn is_dashed(&self, node: &Node) -> bool {
+        let name = node.ty().name();
+        name == self.names.bullet_list || name == self.names.task_list
     }
 
     fn block(&self, node: &Node, alternate_list_marker: bool) -> String {
         let n = self.names;
         let name = node.ty().name();
-        if name == n.heading {
+        if name == n.paragraph && node.is_textblock() {
+            // First, as most blocks are one.
+            self.inline(node.content(), None)
+        } else if name == n.heading {
             let level = node
                 .attrs()
                 .get(&n.heading_level)
@@ -1646,7 +1795,7 @@ impl Writer<'_> {
                 title.push_str(if level == 1 { "\n===" } else { "\n---" });
                 title
             } else {
-                format!("{} {title}", "#".repeat(level as usize))
+                [&"######"[..level as usize], " ", &title].concat()
             }
         } else if name == n.blockquote {
             prefix_lines(&self.blocks(node), "> ", ">")
@@ -1659,7 +1808,7 @@ impl Writer<'_> {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let lang = code_language(lang);
-            format!("{fence}{lang}\n{text}\n{fence}")
+            [&*fence, &lang, "\n", &text, "\n", &fence].concat()
         } else if name == n.horizontal_rule {
             "---".into()
         } else if name == n.bullet_list || name == n.ordered_list || name == n.task_list {
@@ -1729,9 +1878,18 @@ impl Writer<'_> {
                 {
                     return None;
                 }
-                let text = self.inline(paragraph.content(), None);
+                let mut text = self.inline(paragraph.content(), None);
+                // Two single-byte searches avoid decoding every character in a long cell.
                 if text.contains('\n') {
                     return None;
+                }
+                // A carriage return would end the row. A reference keeps it,
+                // but not in a code span, which reads it as text.
+                if text.contains('\r') {
+                    if text.contains('`') {
+                        return None;
+                    }
+                    text = text.replace('\r', "&#13;");
                 }
                 if i == 0 {
                     aligns.push(
@@ -1743,7 +1901,7 @@ impl Writer<'_> {
                         },
                     );
                 }
-                cells.push(escape_cell_pipes(&text));
+                cells.push(escape_cell_pipes(text));
             }
             match width {
                 None => width = Some(cells.len()),
@@ -1770,7 +1928,7 @@ impl Writer<'_> {
         // A list whose items are one block each is tight; otherwise loose,
         // so items' paragraphs read back as such either way.
         let tight = (0..node.child_count()).all(|i| node.child(i).child_count() <= 1);
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(node.child_count());
         for i in 0..node.child_count() {
             let child = node.child(i);
             let marker = if ordered {
@@ -1810,6 +1968,8 @@ impl Writer<'_> {
             } else {
                 self.blocks(child)
             };
+            // Exact for an item of two paragraphs.
+            item.reserve(marker.len() + body.len() + indent.len());
             for line in body.split('\n') {
                 if item.is_empty() {
                     item.push_str(&marker);
@@ -1826,13 +1986,35 @@ impl Writer<'_> {
         items.join(if tight { "\n" } else { "\n\n" })
     }
 
-    /// A textblock's inline content with its marks.
+    /// A textblock's inline content with its marks. Separate from
+    /// `inline_runs` so that an empty block costs only this test.
+    #[inline]
     fn inline(&self, block: &Fragment, heading_level: Option<u64>) -> String {
-        if block.child_count() == 0 {
-            return String::new();
+        match block.last_child() {
+            Some(last) => self.inline_runs(block, last, heading_level),
+            None => String::new(),
         }
+    }
+
+    fn inline_runs(&self, block: &Fragment, last: &Node, heading_level: Option<u64>) -> String {
         let n = self.names;
         let mut out = String::new();
+        let break_len = if heading_level.is_none()
+            && let Some(text) = last.text()
+            && matches!(text.as_bytes().last(), Some(b'\r' | b'\n'))
+        {
+            text.len() - trim_end_line_break(text, 0, text.len())
+        } else {
+            0
+        };
+        let break_extra = break_len * (LINE_FEED_REFERENCE.len() - 1);
+        // A single run can reuse its escaped string. For several runs,
+        // allow for the final references and paired bold or strike delimiters.
+        // Only an unmarked last run grows by its references here.
+        if break_len != 0 && block.child_count() > 1 && last.marks().is_empty() {
+            let delimiters = 4 * (block.child_count() - 1);
+            out.reserve(block.size() + break_extra + delimiters);
+        }
         let mut open: Vec<Mark> = Vec::new();
         let mut marks = Vec::new();
         let mut line_start = true;
@@ -1924,6 +2106,19 @@ impl Writer<'_> {
                 if code {
                     code_span(text)
                 } else {
+                    let next = block.children().get(i + 1);
+                    let final_break = break_len != 0 && next.is_none() && link.is_none();
+                    // A break on its own follows spaces moved outside
+                    // the previous run when we closed its marks.
+                    if final_break
+                        && i > 0
+                        && (marks.is_empty() || leading_break)
+                        && text.len() == break_len
+                    {
+                        escape_trailing_space(&mut out);
+                        write_soft_break(&mut out, text, true);
+                        break;
+                    }
                     if leading_break {
                         let rest = text.trim_start_matches(['\r', '\n']);
                         let br = &text[..text.len() - rest.len()];
@@ -1932,7 +2127,6 @@ impl Writer<'_> {
                     }
                     let trailing_break =
                         !marks.is_empty() && matches!(text.as_bytes().last(), Some(b'\r' | b'\n'));
-                    let next = block.children().get(i + 1);
                     // A whitespace-only link can move outside a mark
                     // even when its text node has that mark. A break on
                     // its own has no text to close before the link.
@@ -1994,7 +2188,9 @@ impl Writer<'_> {
                     // A bare www. can become a link once the leading spaces
                     // move outside the opening delimiter. In a label they
                     // can rejoin the URL when the Markdown is read back.
-                    let start = if keep < marks.len() || label_break {
+                    let start = if (keep < marks.len() || label_break)
+                        && text.starts_with(char::is_whitespace)
+                    {
                         text.len()
                             - text
                                 .trim_start_matches(|c| {
@@ -2006,7 +2202,29 @@ impl Writer<'_> {
                         0
                     };
                     label_mark = label_next.is_some_and(touches_mark);
-                    escape(text, line_start, single_line, start, label_break)
+                    if final_break && marks.is_empty() {
+                        // A literal final break would end the paragraph.
+                        // Reserve its references before escaping the text.
+                        let (body, br) = text.split_at(text.len() - break_len);
+                        let (body, space) = match body.chars().next_back().and_then(space_reference)
+                        {
+                            Some(space) => (&body[..body.len() - 1], space),
+                            None => (body, ""),
+                        };
+                        let extra = break_len * LINE_FEED_REFERENCE.len() + space.len();
+                        let mut content = escape(body, line_start, false, 0, false, extra);
+                        content.push_str(space);
+                        write_soft_break(&mut content, br, true);
+                        // Earlier marks and escapes can exceed the estimate.
+                        // The last run needs no room for further growth.
+                        if i > 0 {
+                            out.reserve_exact(content.len());
+                        }
+                        content
+                    } else {
+                        let extra = if next.is_none() { break_extra } else { 0 };
+                        escape(text, line_start, single_line, start, label_break, extra)
+                    }
                 }
             } else if child.ty().name() == n.hard_break {
                 // A hard break needs a following line in the same block.
@@ -2095,7 +2313,12 @@ impl Writer<'_> {
             }
             line_start = matches!(out.as_bytes().last(), Some(b'\r' | b'\n'));
         }
-        let trailing_space = self.close_marks(&mut out, &open, None);
+        let trailing_space = if open.is_empty() {
+            matches!(out.as_bytes().last(), Some(b' ' | b'\t'))
+                && !out.trim_end_matches([' ', '\t']).is_empty()
+        } else {
+            self.close_marks(&mut out, &open, None)
+        };
         // Keep the reference outside the marks. Leave blank paragraphs alone.
         if trailing_space && heading_level.is_none() {
             escape_trailing_space(&mut out);
@@ -2118,19 +2341,27 @@ impl Writer<'_> {
     /// Close the innermost mark first, inserting the delimiters before any
     /// trailing spaces. Return whether nonblank text ends in those spaces.
     fn close_marks(&self, out: &mut String, marks: &[Mark], next: Option<&Node>) -> bool {
-        // A link's brackets protect its label, unless a following word
-        // needs a space after the outer delimiter for it to close.
-        let mut at = if marks.last().is_some_and(|m| m.ty.name() == self.names.link)
-            && !next.is_some_and(touches_mark)
+        let mut at = out.len();
+        if matches!(out.as_bytes().last(), Some(b' ' | b'\t')) {
+            at = out.trim_end_matches([' ', '\t']).len();
+        }
+        // Other spaces stay in a link's label, which its brackets protect,
+        // unless a following word needs a space after the outer delimiter
+        // for it to close.
+        if out[..at].ends_with(unicode_space)
+            && marks.last().is_some_and(|m| {
+                let not_link = |m: &Mark| m.ty.name() != self.names.link;
+                not_link(m) || (next.is_some_and(touches_mark) && marks.iter().any(not_link))
+            })
         {
-            out.trim_end_matches([' ', '\t']).len()
-        } else {
-            out.trim_end_matches(|c| self.edge_space(c, marks)).len()
-        };
+            at = out[..at]
+                .trim_end_matches(|c| matches!(c, ' ' | '\t') || unicode_space(c))
+                .len();
+        }
         // A delimiter cannot close against a soft break. Keep the first
         // space after the break inside the mark as a reference.
         if at < out.len()
-            && out[..at].ends_with(['\r', '\n'])
+            && matches!(out.as_bytes()[..at].last(), Some(b'\r' | b'\n'))
             && let Some(c) = out[at..].chars().next().filter(|&c| unicode_space(c))
         {
             let reference = format!("&#{};", u32::from(c));
@@ -2140,7 +2371,11 @@ impl Writer<'_> {
         let trailing_space = at != 0 && at < out.len();
         for mark in marks.iter().rev() {
             let close = self.close(mark);
-            out.insert_str(at, &close);
+            if at == out.len() {
+                out.push_str(&close);
+            } else {
+                out.insert_str(at, &close);
+            }
             at += close.len();
         }
         trailing_space
@@ -2254,14 +2489,8 @@ impl Writer<'_> {
 
     fn close(&self, mark: &Mark) -> Cow<'static, str> {
         if mark.ty.name() == self.names.link {
-            let attr = |k: &str| {
-                mark.attrs
-                    .get(k)
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string()
-            };
-            Cow::Owned(format!("]({})", destination(&attr("href"), &attr("title"))))
+            let attr = |k: &str| mark.attrs.get(k).and_then(Value::as_str).unwrap_or("");
+            Cow::Owned(format!("]({})", destination(attr("href"), attr("title"))))
         } else {
             Cow::Borrowed(self.open(mark))
         }
@@ -2352,16 +2581,16 @@ fn escape_label_url(out: &mut String, start: usize) {
 }
 
 fn prefix_lines(text: &str, prefix: &str, empty: &str) -> String {
-    text.split('\n')
-        .map(|line| {
-            if line.is_empty() {
-                empty.to_string()
-            } else {
-                format!("{prefix}{line}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let mut out = String::with_capacity(text.len() + lines * prefix.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(if line.is_empty() { empty } else { prefix });
+        out.push_str(line);
+    }
+    out
 }
 
 fn longest_run(text: &str, c: char) -> usize {
@@ -2418,24 +2647,6 @@ fn code_span(text: &str) -> String {
         ""
     };
     format!("{fence}{pad}{text}{pad}{fence}")
-}
-
-/// Whether the text after an `&` starts a CommonMark character reference.
-fn starts_character_reference(rest: &str) -> bool {
-    // The longest name has 31 bytes. Bound the search even for a URL
-    // with many query parameters and no semicolon.
-    let Some(end) = rest.bytes().take(32).position(|b| b == b';') else {
-        return false;
-    };
-    match &rest.as_bytes()[..end] {
-        [b'#', b'x' | b'X', digits @ ..] => {
-            (1..=6).contains(&digits.len()) && digits.iter().all(u8::is_ascii_hexdigit)
-        }
-        [b'#', digits @ ..] => {
-            (1..=7).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
-        }
-        _ => html5ever::data::NAMED_ENTITIES.contains_key(&rest[..=end]),
-    }
 }
 
 const LINE_FEED_REFERENCE: &str = "&#10;";
@@ -2601,9 +2812,10 @@ fn escape(
     in_label: bool,
     start: usize,
     label_break: bool,
+    extra: usize,
 ) -> String {
     let inline_special = |c| matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|');
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len() + extra);
     // GFM reads escapes inside a bare URL literally. Break the autolink
     // even in a label when it could swallow a backslash or a character reference.
     let escape_autolinks = !in_label
@@ -2682,17 +2894,32 @@ fn escape(
 /// `text` with each pipe the inline writer left bare escaped (in code
 /// spans), so a GFM table cell ends only at its own pipes: pipes already
 /// escaped (after an odd run of backslashes) stay as they are.
-fn escape_cell_pipes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut backslashes = 0;
-    for c in text.chars() {
-        if c == '|' && backslashes % 2 == 0 {
-            out.push('\\');
+fn escape_cell_pipes(text: String) -> String {
+    if !text.contains('|') {
+        return text;
+    }
+    let mut escaped = false;
+    let mut is_bare = |c: u8| {
+        let bare = c == b'|' && !escaped;
+        escaped = c == b'\\' && !escaped;
+        bare
+    };
+    // Pipes in plain text are escaped already: keep that text.
+    let Some(first) = text.bytes().position(&mut is_bare) else {
+        return text;
+    };
+    let (before, rest) = text.as_bytes().split_at(first);
+    let pipes = rest.iter().filter(|&&c| c == b'|').count();
+    let mut out = Vec::with_capacity(text.len() + pipes);
+    out.extend_from_slice(before);
+    out.extend_from_slice(b"\\|");
+    for &c in &rest[1..] {
+        if is_bare(c) {
+            out.push(b'\\');
         }
-        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
         out.push(c);
     }
-    out
+    String::from_utf8(out).expect("a backslash before a pipe keeps UTF-8 valid")
 }
 
 #[cfg(test)]
@@ -3215,6 +3442,8 @@ mod tests {
             details: None,
             empty_details_content: OnceCell::new(),
             depth: Cell::new(0),
+            empty_paragraphs: true,
+            empty_paragraph: OnceCell::new(),
         };
         let blocks = reader.blocks(&[task_mdast]).unwrap();
         let doc = schema
@@ -4030,6 +4259,26 @@ mod tests {
     }
 
     #[test]
+    fn paragraphs_keep_a_final_soft_break() {
+        for md in [
+            "Plan&#10;",
+            "ok&#32;&#10;",
+            "ok&#9;&#13;&#10;",
+            "&#32;&#10;",
+            "&#32;&#32;&#13;",
+            "&#9;&#13;&#10;",
+            "first\nsecond&#13;",
+            "first\r\nsecond&#13;&#10;",
+            "**Plan**&#10;",
+            "- &#13;b&#13;",
+            "> quote&#10;",
+            "first&#10;\n\nsecond",
+        ] {
+            assert_eq!(round_trip(md).1, format!("{md}\n"));
+        }
+    }
+
+    #[test]
     fn consecutive_soft_breaks_stay_in_one_paragraph() {
         for md in [
             "**Plan\n&#10;Next**",
@@ -4061,6 +4310,8 @@ mod tests {
             (vec![both("A\n"), strong("B")], "***A*\nB**"),
             (vec![strong("A"), both("\nB")], "**A\n*B***"),
             (vec![strong("A\n"), plain("\nB")], "**A**\n&#10;B"),
+            (vec![strong("A"), plain("B\r\n")], "**A**B&#13;&#10;"),
+            (vec![strong("A "), plain("\n")], "**A**&#32;&#10;"),
             (vec![plain("A"), strong("\n\t\n"), plain("B")], "A\n&#9;\nB"),
             (
                 vec![plain("A"), strong("\nB\u{a0}\n"), plain("C")],
@@ -4505,19 +4756,80 @@ mod tests {
         use crate::rich_editor::tables::test_util::schema;
         let schema = schema();
         let f = MarkdownFormat::default();
-        let md = "| a | **b** |\n| --- | --- |\n| c \\| d |  |\n";
+        let md = "| a | **b** |\n| --- | --- |\n| c \\| d |  |\n| `a\\|b\\|c` | e |\n";
         let doc = f.parse(&schema, md).unwrap();
         let table = doc.child(0);
         assert_eq!(table.ty().name(), "table");
         assert_eq!(table.child(0).child(0).ty().name(), "tableHeader");
         assert_eq!(table.child(1).child(0).ty().name(), "tableCell");
         assert_eq!(table.child(1).child(0).text_content(), "c | d");
+        assert_eq!(table.child(2).child(0).text_content(), "a|b|c");
         let out = f.serialize(&doc).unwrap();
         assert_eq!(out, md);
         assert!(f.losses(&doc).is_empty());
         // Rows short of cells are filled.
         let doc = f.parse(&schema, "| a | b |\n| - | - |\n| c |\n").unwrap();
         assert_eq!(doc.child(0).child(1).child_count(), 2);
+    }
+
+    #[test]
+    fn cell_pipes_are_escaped_once() {
+        for (text, escaped) in [
+            ("ab", "ab"),
+            ("a\\|b", "a\\|b"),
+            ("|", "\\|"),
+            ("\u{4e2d}|\u{6587}||", "\u{4e2d}\\|\u{6587}\\|\\|"),
+            // A backslash that is escaped itself leaves the pipe bare.
+            ("a\\\\|b\\|c|", "a\\\\\\|b\\|c\\|"),
+        ] {
+            assert_eq!(escape_cell_pipes(text.to_string()), escaped);
+        }
+    }
+
+    #[test]
+    fn a_carriage_return_in_a_cell_does_not_split_the_table() {
+        use crate::rich_editor::tables::test_util::{schema, table, td, tr};
+        let f = MarkdownFormat::default();
+        let schema = schema();
+        let code = schema.mark("code", None).unwrap();
+        for (text, marks, start) in [
+            ("a\rb\n", vec![], "| a&#13;b&#10; | H |\n"),
+            ("a\rb", vec![], "| a&#13;b | H |\n"),
+            // A code span reads a reference as text, so the table is HTML.
+            ("a\rb", vec![code], "<table"),
+        ] {
+            let row = |children: Vec<Node>, last: &str| {
+                let cell = |children: Vec<Node>| {
+                    let para = schema.node("paragraph", None, Fragment::from(children), vec![]);
+                    let para = Fragment::from(vec![para.unwrap()]);
+                    schema.node("tableHeader", None, para, vec![]).unwrap()
+                };
+                tr(vec![cell(children), cell(vec![schema.text(last, vec![])])])
+            };
+            let source = schema
+                .node(
+                    "doc",
+                    None,
+                    Fragment::from(vec![table(vec![
+                        row(vec![schema.text(text, marks.clone())], "H"),
+                        tr(vec![td("c"), td("d")]),
+                    ])]),
+                    vec![],
+                )
+                .unwrap();
+            let md = f.serialize(&source).unwrap();
+            assert!(md.starts_with(start), "{md:?}");
+            let back = f.parse(&schema, &md).unwrap();
+            assert_eq!(back.child_count(), 1, "{md:?}");
+            let table = back.child(0);
+            assert_eq!(table.ty().name(), "table");
+            assert_eq!(table.child_count(), 2);
+            assert_eq!(table.child(0).child(1).text_content(), "H");
+            assert_eq!(table.child(1).child(0).text_content(), "c");
+            if marks.is_empty() {
+                assert_eq!(table.child(0).child(0).text_content(), text);
+            }
+        }
     }
 
     #[test]
@@ -4597,6 +4909,78 @@ mod tests {
     }
 
     #[test]
+    fn empty_paragraphs_round_trip() {
+        for md in [
+            "One\n\n\n\nTwo\n",
+            "\n\n\n\nOne\n\n\n",
+            "\n\n\n",
+            "# One\n\n\n\n```\ntwo\n```\n\n\n\n\n\n---\n",
+            "- one\n\n\n\n  two\n\n\n\nThree\n",
+            "> one\n>\n>\n>\n> two\n>\n>\n\nThree\n",
+            ">\n>\n> one\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
+        let (doc, _) = round_trip("\n\nOne\n\n\n\n\n\nTwo\n\n\n");
+        let texts: Vec<_> = doc.content().iter().map(Node::text_content).collect();
+        assert_eq!(texts, ["", "One", "", "", "Two", ""]);
+        // Two blank lines separate blocks as one does.
+        let (doc, out) = round_trip("\nOne\n\n\nTwo\n\n");
+        assert_eq!(doc.child_count(), 2);
+        assert_eq!(out, "One\n\nTwo\n");
+    }
+
+    /// Blank lines alone would join them to one list.
+    #[test]
+    fn lists_with_empty_paragraphs_between_them_stay_separate() {
+        for md in [
+            "- a\n\n\n\n+ b\n\n\n\n\n\n- c\n",
+            "1. a\n\n\n\n1) b\n\n- c\n",
+            "- a\n\nText\n\n\n\n- b\n",
+            "- a\n\n\n\n+ [x] b\n\n\n\n- c\n",
+            "- [x] a\n\n\n\n+ b\n\n- [ ] c\n",
+        ] {
+            let (doc, out) = round_trip(md);
+            let lists = doc
+                .content()
+                .iter()
+                .filter(|n| n.ty().name() != "paragraph");
+            assert_eq!(lists.count(), md.matches(['a', 'b', 'c']).count());
+            assert_eq!(out, md);
+        }
+    }
+
+    #[test]
+    fn a_schema_without_room_for_empty_paragraphs_reads_as_before() {
+        let mut spec = starter::schema_spec();
+        let (_, doc) = spec.nodes.iter_mut().find(|(n, _)| n == "doc").unwrap();
+        doc.content = Some("heading paragraph".into());
+        let schema = Schema::new(spec).unwrap();
+        let doc = MarkdownFormat::default()
+            .parse(&schema, "\n\n# One\n\n\n\nTwo\n\n\n")
+            .unwrap();
+        assert_eq!(doc.child_count(), 2);
+    }
+
+    /// Its place reads as no empty paragraph.
+    #[test]
+    fn a_leaf_without_syntax_leaves_no_blank_lines() {
+        let mut spec = starter::schema_spec();
+        let card = crate::rich_editor::model::NodeSpec {
+            group: Some("block".into()),
+            ..Default::default()
+        };
+        spec.nodes.push(("card".into(), card));
+        let schema = Schema::new(spec).unwrap();
+        let f = MarkdownFormat::default();
+        let text = f.parse(&schema, "One\n\nTwo\n").unwrap();
+        let card = schema.node("card", None, Fragment::empty(), Vec::new());
+        let blocks = vec![text.child(0).clone(), card.unwrap(), text.child(1).clone()];
+        let doc = schema.node("doc", None, Fragment::from(blocks), Vec::new());
+        assert_eq!(f.serialize(&doc.unwrap()).unwrap(), "One\n\nTwo\n");
+    }
+
+    #[test]
     fn empty_input_is_one_paragraph() {
         let schema = starter::schema();
         let doc = MarkdownFormat::default().parse(&schema, "").unwrap();
@@ -4623,6 +5007,15 @@ mod tests {
         .unwrap()
         .schema()
         .clone()
+    }
+
+    #[test]
+    fn details_keep_empty_paragraphs() {
+        let md = "One\n\n\n\n<details>\n<summary>S</summary>\n\n\n\nA\n\n\n\n> B\n\n\n\n</details>\n\n\n\nTwo\n";
+        let (doc, out) = round_trip_in(details_schema(), md);
+        assert_eq!(out, md);
+        assert_eq!(doc.child_count(), 5);
+        assert_eq!(doc.child(2).child(1).child_count(), 5);
     }
 
     #[test]
@@ -5145,20 +5538,26 @@ mod part_tests {
     use crate::rich_editor::extensions::starter;
 
     fn whole(md: &str) -> Node {
-        let schema = starter::schema();
-        let root = Mdast(markdown::to_mdast(md, &markdown::ParseOptions::gfm()).unwrap());
+        whole_in(&starter::schema(), md)
+    }
+
+    fn whole_in(schema: &Schema, md: &str) -> Node {
+        let root = markdown::to_mdast(md, &markdown::ParseOptions::gfm()).unwrap();
+        document(schema, &[Mdast(root)])
+    }
+
+    fn document(schema: &Schema, parts: &[Mdast]) -> Node {
         let reader = Reader {
-            schema: &schema,
+            schema,
             names: &MarkdownNames::default(),
-            definitions: link_definitions(std::slice::from_ref(&root)),
-            details: None,
+            definitions: link_definitions(parts),
+            details: details_node_types(schema),
             empty_details_content: OnceCell::new(),
             depth: Cell::new(0),
+            empty_paragraphs: true,
+            empty_paragraph: OnceCell::new(),
         };
-        let blocks = reader.blocks(root.children().unwrap()).unwrap();
-        schema
-            .node("doc", None, Fragment::from(blocks), Vec::new())
-            .unwrap()
+        reader.document(parts).unwrap()
     }
 
     fn sections(n: usize) -> String {
@@ -5167,7 +5566,7 @@ mod part_tests {
             s += &format!(
                 "## Section {i}\n\nalpha **bold** and `code` text.\n\n- a\n- b\n\n- loose\n\n\
                  ```rust\nlet x = {i};\n\nlet y = 2;\n```\n\n> quote {i}\n\nlazy\n\n\
-                 <!-- note\n\nstill a comment -->\n\n1. one\n\n2. two\n\n    indented\n\n\
+                 <!-- note\n\nstill a comment -->\n\n\n\n1. one\n\n2. two\n\n    indented\n\n\n\n\
                  | a | b |\n| - | - |\n| 1 | 2 |\n\n~~~\n```\n\nx\n~~~\n\n"
             );
         }
@@ -5185,18 +5584,9 @@ mod part_tests {
         assert!(doc.eq(&whole(&md)));
         // Every split, even a small one, keeps the blocks.
         for size in [1, 64, 300] {
-            let ends = part_ends(&md, size);
-            let mut start = 0;
-            let mut blocks = Vec::new();
-            for end in ends {
-                let part = whole(&md[start..end]);
-                blocks.extend(part.content().iter().cloned());
-                start = end;
-            }
-            let parted = schema
-                .node("doc", None, Fragment::from(blocks), Vec::new())
-                .unwrap();
-            assert!(parted.eq(&whole(&md)), "size {size}");
+            let parts = read_mdast(&md, size).unwrap();
+            assert!(document(&schema, &parts).eq(&doc), "size {size}");
+            assert!(document(&schema, &[join(parts)]).eq(&doc), "size {size}");
         }
     }
 
@@ -5212,22 +5602,6 @@ mod part_tests {
         assert!(doc.eq(&whole(&md)));
         let markdown = MarkdownFormat::default().serialize(&doc).unwrap();
         assert!(markdown.starts_with("See [docs](https://nsh.dev)"));
-    }
-
-    fn whole_in(schema: &Schema, md: &str) -> Node {
-        let root = Mdast(markdown::to_mdast(md, &markdown::ParseOptions::gfm()).unwrap());
-        let reader = Reader {
-            schema,
-            names: &MarkdownNames::default(),
-            definitions: link_definitions(std::slice::from_ref(&root)),
-            details: details_node_types(schema),
-            empty_details_content: OnceCell::new(),
-            depth: Cell::new(0),
-        };
-        let blocks = reader.blocks(root.children().unwrap()).unwrap();
-        schema
-            .node("doc", None, Fragment::from(blocks), Vec::new())
-            .unwrap()
     }
 
     fn details_schema() -> Schema {

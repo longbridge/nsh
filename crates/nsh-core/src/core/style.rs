@@ -418,6 +418,7 @@ impl<M: TextEngine> Core<M> {
         node.z_index = z_index;
         node.set_rare(vertical_align, |r| &mut r.vertical_align);
         if hidden_changed {
+            self.tab_beside.goes_stale();
             self.selected_texts_changed(key);
         }
         if transform_plain_changed {
@@ -473,8 +474,10 @@ impl<M: TextEngine> Core<M> {
             .layout
             .is_some_and(|l| self.layout.displays_none(l));
         if hid_before != hid_after {
+            self.tab_beside.goes_stale();
             // The frame of an empty view may stay as it is.
             self.selected_texts_changed(key);
+            self.mark_relations_dirty();
             if self.nodes[key as usize].subtree_overlays > 0 {
                 self.queue_overlays_in(key, true);
             }
@@ -768,20 +771,12 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Re-resolves the direction of `key` (moved, or its parent's changed)
-    /// and of the nodes inheriting it.
+    /// and of the nodes inheriting it. Returns whether the change restyled
+    /// `key` itself.
     #[inline]
-    pub(super) fn update_direction(&mut self, key: Key) {
+    pub(super) fn update_direction(&mut self, key: Key) -> bool {
         let rtl = self.resolved_rtl(key);
-        if self.nodes[key as usize].rtl != rtl {
-            self.turn(key, rtl);
-        }
-    }
-
-    /// Few views ever turn: apart from the check each inserted one gets.
-    #[inline(never)]
-    fn turn(&mut self, key: Key, rtl: bool) {
-        self.flip_direction(key, rtl);
-        self.direction_changed(key);
+        self.nodes[key as usize].rtl != rtl && self.flip_direction(key, rtl)
     }
 
     /// Has the platform hear which way `key` is laid out, or no longer hear
@@ -850,7 +845,8 @@ impl<M: TextEngine> Core<M> {
     /// Lays `key` out in the other direction. Its left and right properties
     /// keep their sides, as in CSS; its start / end ones move with the
     /// direction, so it is styled again when it has some.
-    pub(super) fn flip_direction(&mut self, key: Key, rtl: bool) {
+    #[inline(never)]
+    fn flip_direction(&mut self, key: Key, rtl: bool) -> bool {
         let direction = if rtl {
             taffy::Direction::Rtl
         } else {
@@ -876,7 +872,8 @@ impl<M: TextEngine> Core<M> {
             self.needs_layout = true;
         }
         self.mark(key, dirty::VIEW);
-        if logical || self.reads_direction(key) {
+        let restyle = logical || self.reads_direction(key);
+        if restyle {
             self.restyle(key);
         }
         self.parts_direction_changed(key);
@@ -891,6 +888,8 @@ impl<M: TextEngine> Core<M> {
             }
             _ => {}
         }
+        self.direction_changed(key);
+        restyle
     }
 
     /// Updates a horizontal scroll view or list after its resolved direction

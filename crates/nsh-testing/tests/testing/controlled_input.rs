@@ -101,7 +101,7 @@ fn run(file: &str, tests: usize) {
 
 #[test]
 fn an_input_follows_the_value_its_app_writes() {
-    run("App.test.tsx", 6);
+    run("App.test.tsx", 8);
 }
 
 /// So does an input in a component written in Rust, which is given its text
@@ -116,4 +116,10 @@ fn a_rust_components_input_follows_the_value_its_app_writes() {
 #[test]
 fn an_input_follows_the_value_a_function_gives_among_its_props() {
     run("Spreads.test.tsx", 4);
+}
+
+/// One whose value is undefined has its default value until it gets one.
+#[test]
+fn an_input_without_a_value_yet_has_its_default_value() {
+    run("Initial.test.tsx", 1);
 }

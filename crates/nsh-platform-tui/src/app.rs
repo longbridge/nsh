@@ -598,8 +598,14 @@ impl AppView {
             .resolve(self.environment.color_scheme)
     }
 
-    /// Gives or removes the surface's keyboard focus.
+    /// Gives or removes the surface's keyboard focus. Without it the surface
+    /// takes no keys; the control focused in it stays so, as in a desktop's
+    /// inactive window, and has the keys again with the surface.
     pub fn set_focused(&mut self, focused: bool) {
+        if focused && !self.focused {
+            // The focused field shows its cursor again.
+            self.surface.wake.notify();
+        }
         self.focused = focused;
         if !focused {
             self.minibuffer.end();
@@ -609,7 +615,6 @@ impl AppView {
             self.bar_drag = None;
             self.selection.clear();
             if let Some(engine) = &self.surface.engine {
-                self.keyboard.focus(None, &mut self.tree, &engine.control());
                 self.pointer.leave(&mut crate::input::PointerContext {
                     area: self.area,
                     cells: self.options.cells,
@@ -618,6 +623,9 @@ impl AppView {
                     tree: &mut self.tree,
                     control: &engine.control(),
                 });
+                let control = engine.control();
+                self.pointer
+                    .release_held(None, &self.geometry, &self.tree, &control);
             }
             self.surface.wake.notify();
             self.pointer.cancel(
@@ -751,6 +759,11 @@ impl AppView {
                 || (self.editing_field().is_none() && !self.minibuffer.is_open()))
             && self.diagnostics.handle(&input)
         {
+            if let Some(engine) = &self.surface.engine {
+                let control = engine.control();
+                self.pointer
+                    .release_held(None, &self.geometry, &self.tree, &control);
+            }
             self.pointer.cancel(
                 &mut self.tree,
                 self.surface.engine.as_ref().map(Engine::control).as_ref(),
@@ -773,6 +786,14 @@ impl AppView {
         if let Input::Mouse(mouse) = &input {
             let position = ratatui_core::layout::Position::new(mouse.column, mouse.row);
             self.tree.menus.pointer = Some(position);
+            if let Some(engine) = &self.surface.engine {
+                self.pointer.release_held(
+                    Some((*mouse, self.area, self.options.cells)),
+                    &self.geometry,
+                    &self.tree,
+                    &engine.control(),
+                );
+            }
             // A press on the menu bar is the bar's, open or not.
             let down = matches!(mouse.kind, crate::MouseKind::Down(_));
             menu |= down && self.tree.menus.on_bar(position);
@@ -818,6 +839,19 @@ impl AppView {
             Input::Mouse(mouse) => {
                 if matches!(mouse.kind, crate::MouseKind::Down(_)) {
                     self.pointer.count_click(mouse);
+                    // Before what takes the press (a text field, the
+                    // selection).
+                    if let Some(engine) = &self.surface.engine {
+                        let cx = crate::input::PointerContext {
+                            area: self.area,
+                            cells: self.options.cells,
+                            hits: &self.hits,
+                            geometry: &self.geometry,
+                            tree: &mut self.tree,
+                            control: &engine.control(),
+                        };
+                        self.pointer.mouse_down(mouse, &cx);
+                    }
                 }
                 if let Some(handled) = self.handle_scrollbar(mouse) {
                     return handled;
@@ -2064,6 +2098,11 @@ impl AppView {
             }
             if let Some(engine) = &self.surface.engine {
                 let control = engine.control();
+                for id in std::mem::take(&mut self.tree.edited) {
+                    if let Some(field) = self.tree.get_mut(id).and_then(|v| v.field.as_mut()) {
+                        field.report(id, &control, true);
+                    }
+                }
                 for (id, focus) in std::mem::take(&mut self.tree.focus_requests) {
                     // A target scrolled out of sight is focused and revealed,
                     // as keyboard navigation reveals what it moves to.

@@ -575,6 +575,8 @@ pub(crate) struct ComponentEl {
     pub(crate) props: Box<dyn AnyProps>,
     /// The handlers of its events in the view that has it, in order.
     pub(crate) on_event: Vec<Listener<dyn Any>>,
+    /// The events they hear, a bit each ([`super::component::event_bit`]).
+    pub(crate) heard: u16,
     /// Made by its registered type, not by `make` and `spec`
     /// ([`ComponentElement::by_name`]): the code of the component is only
     /// what registers it (a web runtime's side module). Its type
@@ -594,6 +596,7 @@ impl Clone for ComponentEl {
             spec: self.spec,
             props: self.props.clone_box(),
             on_event: self.on_event.clone(),
+            heard: self.heard,
             by_name: self.by_name,
             caller: self.caller,
         }
@@ -1852,10 +1855,11 @@ pub trait Accessible: Element {
         self
     }
 
-    /// The list's orientation for screen readers (ARIA's
-    /// `aria-orientation`, reported on the web): `"horizontal"` or
-    /// `"vertical"`, for a tab list or toolbar laid out along that axis;
-    /// `None` has none.
+    /// The axis it runs along (TS: `accessibilityOrientation`; ARIA's
+    /// `aria-orientation`), for a slider, a splitter, a tab list or a
+    /// toolbar; `None` has none. Android keeps the system's back gesture off
+    /// an enabled slider that is horizontal and off a splitter that is
+    /// vertical, so that they can be dragged from the edge of the screen.
     fn accessibility_orientation(mut self, orientation: impl IntoReactive<Option<Axis>>) -> Self {
         self.node().bind_attr(orientation, |a, orientation| {
             super::host::set_in(
@@ -2119,8 +2123,8 @@ pub trait Interactive: Element {
     /// A local file drag moved over this drop destination (an element with
     /// [`Interactive::on_file_drop`]), or a modifier key changed while it
     /// rests there: where, in it and in its root view, and with which
-    /// modifier keys, at most once per frame, on the desktops, Android and the
-    /// Web.
+    /// modifier keys, at most once per frame, on the desktops, iOS, Android
+    /// and the Web.
     /// The files are those [`Interactive::on_file_drag_enter`] told.
     fn on_file_drag_over<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
         self.on(
@@ -2289,10 +2293,24 @@ pub trait Interactive: Element {
         )
     }
 
-    /// A mouse button was released over it (or an element inside it): which
-    /// button (`button`), where, and with the modifier keys. The primary
-    /// button's release also reports [`Self::on_press_up`] (the DOM's
-    /// `mouseup`).
+    /// A mouse button went down over it (or an element inside it): which
+    /// button (`button`), where, and with the modifier keys, before the
+    /// [`Self::on_press_down`] or [`Self::on_context_menu`] of the same
+    /// press (the DOM's `mousedown`). The element then hears that button's
+    /// [`Self::on_mouse_up`] wherever it is released, outside the element
+    /// and the window too (macOS, Windows, Linux, GPUI, Web and TUI).
+    fn on_mouse_down<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        self.on(
+            EventKind::MouseDown,
+            events::typed(listener.into_listener(), events::mouse),
+        )
+    }
+
+    /// A mouse button was released over it (or an element inside it), or
+    /// anywhere after [`Self::on_mouse_down`] told the element of its press:
+    /// which button (`button`), where, and with the modifier keys. The
+    /// primary button's release also reports [`Self::on_press_up`] (the
+    /// DOM's `mouseup`).
     fn on_mouse_up<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
         self.on(
             EventKind::MouseUp,
@@ -2472,7 +2490,13 @@ pub trait Interactive: Element {
         )
     }
 
-    /// Its frame changed (relative to its parent).
+    /// Its frame changed (relative to its parent). Its edges are on whole
+    /// device pixels, so at a fractional pixel ratio its size can change by
+    /// a pixel when only its position did.
+    ///
+    /// A listener whose changes keep bringing its view back to the same
+    /// frames is stopped after about 4,000 rounds of layout, with a warning:
+    /// it does not hear the last one.
     fn on_layout<M>(self, listener: impl IntoListener<Bounds<Points>, M>) -> Self {
         self.on(
             EventKind::Layout,
@@ -2728,8 +2752,9 @@ pub trait Interactive: Element {
     }
 
     /// Marks the view as a `ContextMenu`'s trigger ([`Prop::ContextMenuTrigger`]):
-    /// on the web it takes the context menu of a link inside it. `nsh-base`'s
-    /// `ContextMenu` sets it; apps use that.
+    /// on the web it takes the context menu of a link inside it, on iOS the
+    /// held finger from the link around it. `nsh-base`'s `ContextMenu` sets
+    /// it; apps use that.
     #[doc(hidden)]
     fn __context_menu_trigger(mut self, on: impl IntoReactive<bool>) -> Self {
         super::host::bind_prop(self.node(), on, Prop::ContextMenuTrigger);
@@ -3753,6 +3778,7 @@ impl<C: Component> ComponentElement<C> {
             spec: || ComponentSpec::of::<C>(super::TsTypes::left_out()),
             props: Box::new(props),
             on_event: Vec::new(),
+            heard: 0,
             by_name: None,
             caller: super::Owner::current_or_detached(),
         });
@@ -3786,6 +3812,7 @@ impl<C: Component> ComponentElement<C> {
             spec: super::component::missing_spec,
             props: Box::new(props),
             on_event: Vec::new(),
+            heard: 0,
             by_name: Some(super::component::component_type_id::<C>),
             caller: super::Owner::current_or_detached(),
         });
@@ -3893,9 +3920,14 @@ impl<C: Component> ComponentElement<C> {
     /// `#[component]`'s constructor makes has a listener method per event
     /// instead (`.on_press(..)`: [`ComponentBuilder`]); this stays for
     /// components implemented by hand.
-    pub fn on_event<M>(mut self, listener: impl IntoListener<C::Event, M>) -> Self {
-        let listener = listener.into_listener();
+    pub fn on_event<M>(self, listener: impl IntoListener<C::Event, M>) -> Self {
+        self.hear(u16::MAX, listener.into_listener())
+    }
+
+    /// Adds `listener`, which hears `events` (a bit each).
+    fn hear(mut self, events: u16, listener: Listener<C::Event>) -> Self {
         if let ElKind::Component(c) = &mut self.node.kind {
+            c.heard |= events;
             c.on_event.push(listener.wrap(|inner, event: &dyn Any| {
                 if let Some(event) = event.downcast_ref::<C::Event>() {
                     inner(event);
@@ -3905,21 +3937,23 @@ impl<C: Component> ComponentElement<C> {
         self
     }
 
-    /// Handles the events `pick` picks, with the data it gives: the listener
-    /// method of one event (`on_press`) that `#[derive(Event)]` generates
-    /// calls it.
+    /// Handles the events `pick` picks, the variant at `index` of the event
+    /// type's spec, with the data it gives: the listener method of one event
+    /// (`on_press`) that `#[derive(Event)]` generates calls it.
     #[doc(hidden)]
     pub fn __on_variant<T: ?Sized + 'static, M>(
         self,
+        index: usize,
         pick: fn(&C::Event) -> Option<&T>,
         listener: impl IntoListener<T, M>,
     ) -> Self {
         let listener = listener.into_listener();
-        self.on_event(listener.wrap(move |inner, event: &C::Event| {
+        let picked = listener.wrap(move |inner, event: &C::Event| {
             if let Some(data) = pick(event) {
                 inner(data);
             }
-        }))
+        });
+        self.hear(super::component::event_bit(index), picked)
     }
 }
 
@@ -4178,6 +4212,13 @@ pub trait ComponentBuilder: Element {
     fn on_mouse_move<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
         let listener = events::typed(listener.into_listener(), events::mouse);
         self.__listen(EventKind::MouseMove, listener)
+    }
+
+    /// A mouse button went down over its root or an element inside it:
+    /// which, where, as [`Interactive::on_mouse_down`].
+    fn on_mouse_down<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        let listener = events::typed(listener.into_listener(), events::mouse);
+        self.__listen(EventKind::MouseDown, listener)
     }
 
     /// A mouse button was released over its root or an element inside

@@ -1499,6 +1499,40 @@ fn mouse_ups_reach_rust_listeners_with_their_positions_and_button() {
 }
 
 #[test]
+fn mouse_downs_reach_rust_listeners_with_the_button_held() {
+    use crate::prelude::*;
+    #[component]
+    fn Press() -> impl IntoElement {
+        let at = signal(String::new());
+        view()
+            .on_mouse_down(move |e: &MouseEvent| {
+                let (x, y) = (e.position.x.0, e.position.y.0);
+                at.set(format!("{x} {y} {:?} {:?}", e.button, e.pressed_button));
+            })
+            .child(text(move || at.get()))
+    }
+    let mut c = core();
+    c.mount_root(&crate::element::Root::of::<Press>());
+    let batch = c.commit().unwrap();
+    let down = |item: &MountItem| match item {
+        MountItem::Events { id, events } if events.contains(EventKind::MouseDown) => Some(*id),
+        _ => None,
+    };
+    let host = batch.items.iter().find_map(down).unwrap();
+    let event = crate::MouseEvent::pressed(
+        point(px(6.0), px(7.0)),
+        point(px(16.0), px(27.0)),
+        crate::keymap::Modifiers::default(),
+        crate::MouseButton::Middle,
+    );
+    assert_eq!(event.pressure, 0.5);
+    assert!(c.component_event(host, EventKind::MouseDown, &EventPayload::Mouse(event)));
+    let delivered = c.commit().unwrap();
+    assert!(delivered.items.iter().any(|item| matches!(item,
+        MountItem::Text { text, .. } if text.text == "6 7 Some(Middle) Some(Middle)")));
+}
+
+#[test]
 fn pinches_reach_rust_listeners_with_their_delta_and_phase() {
     use crate::prelude::*;
     #[component]
@@ -2696,4 +2730,302 @@ fn the_lists_own_lifecycle_events_never_reach_js_unless_it_listens() {
     c.commit();
     assert!(!c.component_event(2, EventKind::ScrollDragStart, &scroll));
     assert_eq!(ownership_of(&c, 2), list::ScrollOwnership::Dragging);
+}
+
+#[test]
+fn watch_order_tree_paths_match_reference() {
+    fn ref_tree_paths(
+        c: &Core<FakeEngine>,
+        top: Key,
+        nodes: &[Option<NodeId>],
+    ) -> Vec<Option<Vec<u32>>> {
+        nodes
+            .iter()
+            .map(|node| {
+                let mut key = node.and_then(|id| c.key(id).ok())?;
+                let mut path = Vec::new();
+                while key != top {
+                    let parent = c.nodes[key as usize].parent;
+                    if parent == NO_KEY {
+                        return None;
+                    }
+                    let at = c.nodes[parent as usize]
+                        .children
+                        .iter()
+                        .position(|&ch| ch == key)? as u32;
+                    path.push(at);
+                    key = parent;
+                }
+                path.reverse();
+                Some(path)
+            })
+            .collect()
+    }
+
+    // Flat container of 2,000 children: in-order, reverse, shuffled, duplicates,
+    // small slices, `top`, sibling of `top`, outside `top`, and `None`.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::View, ROOT_ID, &[]); // sibling of `top`
+    let n = 2_000u32;
+    let mut ids = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let id = 10 + i * 2;
+        add(&mut c, id, Tag::View, 2, &[]);
+        ids.push(Some(id));
+    }
+    c.commit().unwrap();
+    let root_key = c.key(2).unwrap();
+
+    for query in [
+        ids[..1].to_vec(),
+        ids[..3].to_vec(),
+        vec![ids[2], ids[0], ids[1]],
+        vec![ids[4], ids[2], ids[0]],
+        vec![ids[0], ids[4], ids[2]],
+        vec![ids[6], ids[4], ids[2], ids[0]],
+        ids[..16].to_vec(),
+        ids[..100].to_vec(),
+        ids[n as usize - 3..].to_vec(),
+        ids.clone(),
+        ids.iter().rev().copied().collect(),
+        vec![
+            None,
+            Some(2),
+            Some(4),
+            Some(ROOT_ID),
+            ids[0],
+            ids[0],
+            ids[1999],
+            ids[1998],
+            Some(999_999),
+        ],
+    ] {
+        assert_eq!(
+            c.tree_paths(root_key, &query),
+            ref_tree_paths(&c, root_key, &query)
+        );
+    }
+
+    // Deterministic pseudo-random permutation over all 2,000 children exercises
+    // the lazy map upgrade threshold and matches the reference walk.
+    let mut shuffled = ids.clone();
+    let mut seed = 0x51a7_c0de_1234_5678u64;
+    for i in (1..shuffled.len()).rev() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let j = ((seed >> 32) as usize) % (i + 1);
+        shuffled.swap(i, j);
+    }
+    assert_eq!(
+        c.tree_paths(root_key, &shuffled),
+        ref_tree_paths(&c, root_key, &shuffled)
+    );
+
+    // Deep multi-row tree (100 rows x 4 items, 6 levels down): in-order and shuffled.
+    let mut c2 = core();
+    add(&mut c2, 2, Tag::View, ROOT_ID, &[]);
+    let mut next_id = 10u32;
+    let mut deep_ids = Vec::with_capacity(400);
+    for _ in 0..100 {
+        let mut parent = 2;
+        for _ in 0..5 {
+            let w = next_id;
+            next_id += 2;
+            add(&mut c2, w, Tag::View, parent, &[]);
+            parent = w;
+        }
+        for _ in 0..4 {
+            let item = next_id;
+            next_id += 2;
+            add(&mut c2, item, Tag::View, parent, &[]);
+            deep_ids.push(Some(item));
+        }
+    }
+    c2.commit().unwrap();
+    let top2 = c2.key(2).unwrap();
+    assert_eq!(
+        c2.tree_paths(top2, &deep_ids),
+        ref_tree_paths(&c2, top2, &deep_ids)
+    );
+    let mut deep_shuffled = deep_ids.clone();
+    for i in (1..deep_shuffled.len()).rev() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let j = ((seed >> 32) as usize) % (i + 1);
+        deep_shuffled.swap(i, j);
+    }
+    assert_eq!(
+        c2.tree_paths(top2, &deep_shuffled),
+        ref_tree_paths(&c2, top2, &deep_shuffled)
+    );
+}
+
+#[test]
+fn watch_removals_preserve_id_order_across_gaps() {
+    use std::{cell::Cell, rc::Rc};
+
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    let hits = Rc::new(Cell::new(0));
+    let mut ids = Vec::new();
+    for _ in 0..200 {
+        let mut watches = c.components.executor.watches.borrow_mut();
+        let hits = hits.clone();
+        ids.push((
+            watches.add(Rc::new(|| None), Rc::new(|_| {})),
+            watches.add_focus(Rc::new(|| None), Rc::new(|_| {})),
+            watches.add_measure(
+                Rc::new(|| Some(2)),
+                Rc::new(move |_, _| hits.set(hits.get() + 1)),
+            ),
+        ));
+    }
+    c.commit();
+    assert_eq!(hits.get(), 200);
+    let mut watches = c.components.executor.watches.borrow_mut();
+    // Front, back, alternating middle entries, then the rest in order.
+    for i in [0, 199]
+        .into_iter()
+        .chain((1..199).step_by(2))
+        .chain((2..199).step_by(2))
+    {
+        let (scroll, focus, measure) = ids[i];
+        assert_eq!(watches.remove(scroll).unwrap().id, scroll);
+        assert_eq!(watches.remove_focus(focus).unwrap().id, focus);
+        assert_eq!(watches.remove_measure(measure).unwrap().id, measure);
+        assert!(watches.remove(scroll).is_none());
+        assert!(watches.remove_focus(focus).is_none());
+        assert!(watches.remove_measure(measure).is_none());
+    }
+    assert!(watches.list.is_empty() && watches.focus.is_empty() && watches.measures.is_empty());
+}
+
+/// `cargo test --release -p nsh-core --lib bench_watch_lookups -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn bench_watch_lookups() {
+    use std::{rc::Rc, time::Instant};
+
+    fn make_flat(n: u32) -> (Core<FakeEngine>, Key, Vec<Option<NodeId>>) {
+        let mut c = core();
+        add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+        let mut ids = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let id = 10 + i * 2;
+            add(&mut c, id, Tag::View, 2, &[]);
+            ids.push(Some(id));
+        }
+        c.commit().unwrap();
+        let top = c.key(2).unwrap();
+        (c, top, ids)
+    }
+
+    fn make_rows(
+        rows: usize,
+        per_row: usize,
+        depth: usize,
+    ) -> (Core<FakeEngine>, Key, Vec<Option<NodeId>>) {
+        let mut c = core();
+        add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+        let mut next_id = 10u32;
+        let mut ids = Vec::with_capacity(rows * per_row);
+        for _ in 0..rows {
+            let mut parent = 2;
+            for _ in 0..depth.saturating_sub(1) {
+                let w = next_id;
+                next_id += 2;
+                add(&mut c, w, Tag::View, parent, &[]);
+                parent = w;
+            }
+            for _ in 0..per_row {
+                let item = next_id;
+                next_id += 2;
+                add(&mut c, item, Tag::View, parent, &[]);
+                ids.push(Some(item));
+            }
+        }
+        c.commit().unwrap();
+        let top = c.key(2).unwrap();
+        (c, top, ids)
+    }
+
+    fn time_paths(c: &Core<FakeEngine>, top: Key, query: &[Option<NodeId>], iters: u32) -> f64 {
+        let t = Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(c.tree_paths(top, query));
+        }
+        t.elapsed().as_secs_f64() * 1e6 / iters as f64
+    }
+
+    let (c4, top4, ids4) = make_flat(4);
+    let (c3, top3, ids3) = make_flat(3);
+    let (c8, top8, ids8) = make_flat(8);
+    let (c16, top16, ids16) = make_flat(16);
+    let (c100, top100, ids100) = make_flat(100);
+    let (c2000, top2000, ids2000) = make_flat(2_000);
+    let (cr12, topr12, idsr12) = make_rows(12, 1, 6);
+    let (cr100, topr100, idsr100) = make_rows(100, 4, 6);
+
+    let rev2000: Vec<_> = ids2000.iter().rev().copied().collect();
+    let mut shuf2000 = ids2000.clone();
+    let mut seed = 0x51a7_c0de_1234_5678u64;
+    for i in (1..shuf2000.len()).rev() {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let j = ((seed >> 32) as usize) % (i + 1);
+        shuf2000.swap(i, j);
+    }
+
+    for (name, c, top, query, iters) in [
+        ("1of4", &c4, top4, &ids4[..1], 100_000),
+        ("3of3", &c3, top3, &ids3[..], 100_000),
+        ("8of8", &c8, top8, &ids8[..], 50_000),
+        ("16of16", &c16, top16, &ids16[..], 25_000),
+        ("100of100", &c100, top100, &ids100[..], 3_000),
+        ("1of2000", &c2000, top2000, &ids2000[..1], 100_000),
+        ("3of2000_last", &c2000, top2000, &ids2000[1997..], 10_000),
+        ("12x1_d6", &cr12, topr12, &idsr12[..], 20_000),
+        ("100x4_d6", &cr100, topr100, &idsr100[..], 1_000),
+        ("2000_ord", &c2000, top2000, &ids2000[..], 100),
+        ("2000_rev", &c2000, top2000, &rev2000[..], 100),
+        ("2000_shuf", &c2000, top2000, &shuf2000[..], 100),
+    ] {
+        println!("{name}={:.5}us", time_paths(c, top, query, iters));
+    }
+    // Short watches may move backwards by more than one within a wide parent.
+    for positions in [&[2, 0, 1][..], &[4, 2, 0], &[0, 4, 2], &[6, 4, 2, 0]] {
+        let query: Vec<_> = positions.iter().map(|&i| ids2000[i]).collect();
+        let us = time_paths(&c2000, top2000, &query, 100_000);
+        println!("{positions:?}={us:.5}us");
+    }
+
+    // Measure watches moving (400).
+    let mut cm = core();
+    add(&mut cm, 2, Tag::View, ROOT_ID, &[]);
+    for i in 0..400u32 {
+        let id = 10 + i * 2;
+        add(&mut cm, id, Tag::View, 2, &[]);
+        cm.components
+            .executor
+            .watches
+            .borrow_mut()
+            .add_measure(Rc::new(move || Some(id)), Rc::new(|_, _| {}));
+    }
+    let t_m = Instant::now();
+    cm.commit().unwrap();
+    let measure_us = t_m.elapsed().as_secs_f64() * 1e6;
+
+    // 400 watches added and removed in insertion order (FIFO).
+    let t_fifo = Instant::now();
+    for _ in 0..200 {
+        let mut w = crate::element::watch::Watches::default();
+        let mut wids = Vec::with_capacity(400);
+        for i in 0..400u32 {
+            wids.push(w.add_measure(Rc::new(move || Some(i)), Rc::new(|_, _| {})));
+        }
+        for wid in wids {
+            std::hint::black_box(w.remove_measure(wid));
+        }
+    }
+    let fifo_us = t_fifo.elapsed().as_secs_f64() * 1e6 / 200.0;
+
+    println!("measure400={measure_us:.1}us fifo400={fifo_us:.2}us");
 }

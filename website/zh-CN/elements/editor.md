@@ -480,7 +480,7 @@ fn note() -> impl IntoElement {
 
 折叠从缩进比上一行更深的行开始。`foldRanges` 改用应用自己的范围（`{ startLine, endLine }`，即语言服务器折叠范围的形状，可以原样传入）：第 `startLine` 行显示折叠，其后直到 `endLine` 的行被折叠起来。它们在编辑中留在自己的行上，直到应用传入新的范围。
 
-折叠可以嵌套：折叠一个块时，块内的折叠保持折叠，所以展开这个块时它们仍是原来的样子。`foldRecursive` 折叠一个块和其中的每个块，`unfoldRecursive` 把它们全部展开，`foldLevel(n)` 折叠嵌套层级为 `n` 的每个块，`foldSelection`（或 `foldRange(range)`）折叠任意的行，不论折叠从哪里开始。`onFoldChange` 在每次改变后报告已折叠的范围，`folds()` / `setFolds(ranges)` 读取并恢复它们，以便与文件一起保存。
+折叠可以嵌套：折叠一个块时，块内的折叠保持折叠，所以展开这个块时它们仍是原来的样子。`foldRecursive` 折叠一个块和其中的每个块，`unfoldRecursive` 把它们全部展开，`foldLevel(n)` 折叠嵌套层级为 `n` 的每个块，`foldSelection`（或 `foldRange(range)`）折叠任意的行，不论折叠从哪里开始。`onFoldChange` 在每次改变后报告已折叠的范围，`folds()` / `setFolds(ranges)` 读取并恢复它们，以便与文件一起保存。编辑周围的文本时，块保持折叠；编辑块自身的行会展开它。
 
 ```tsx
 const ranges = signal<EditorFoldRange[]>([]);
@@ -586,7 +586,7 @@ const breakpoints = signal<number[]>([]);
 - 上下方向键（以及 Control+P / Control+N）在列表中移动，Page Up 和 Page Down 按页移动，Enter 和 Tab 接受，Escape 关闭。指针标记一项，点击（触摸屏上轻点）接受它。选中项的 `documentation` 显示在列表旁边。
 - 接受时，用该项的 `insertText`（默认用标签）替换 `range`（默认为查询范围）。编辑器也会替换其他光标前相同的文本，然后报告 `onCompletionAccept({ item })`。
 - 要在补全时一并导入符号，可在补全项的 `additionalTextEdits` 中传入一组与 `edit` 相同的 `{ range, text }`。坐标以发出请求时的文档为准。即使有多个光标，额外编辑也只执行一次。撤销一次即可恢复原文和选区。所有范围都须有效、互不重叠且起点不同。否则编辑器会关闭列表，保留原文，也不会触发 `onCompletionAccept`。继续输入时，列表会就地过滤。编辑器会随输入调整额外编辑的位置。如果输入改动了额外编辑要替换的内容，编辑器会取消整个补全操作。
-- 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是空占位符，`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本，停在该占位符时打开候选列表），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。在选项中，用 `\,` 表示逗号，用 `\|` 表示竖线。例如，在 TypeScript 中设置 `insertText: "${1|a\\,b,c|}"` 会插入 `a,b`。当选择占位符有多个选项时，可用上下方向键（或 Control+P / Control+N）、Page Up 和 Page Down 移动，按 Enter 或点击（触摸屏上轻点）在一次撤销步骤内替换该占位符及所有同编号占位符并跳到下一位置，不会再次触发 `onCompletionAccept` 或 `additionalTextEdits`；按 Tab 会在你主动高亮选项后应用它并跳到下一位置，否则只跳到下一位置而不覆盖当前文本（例如当前文本不在选项中时不会高亮任何项）。按 Shift+Tab 回到上一位置时会重新打开它的候选列表。第一次按 Escape（或点击列表外）只关闭候选列表并保留代码片段跳转，第二次按 Escape 才结束跳转。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
+- 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是不带文本的占位符（同编号的占位符有文本时使用该文本），`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本，停在该占位符时打开候选列表），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。在选项中，用 `\,` 表示逗号，用 `\|` 表示竖线。例如，在 TypeScript 中设置 `insertText: "${1|a\\,b,c|}"` 会插入 `a,b`。当选择占位符有多个选项时，可用上下方向键（或 Control+P / Control+N）、Page Up 和 Page Down 移动，按 Enter 或点击（触摸屏上轻点）在一次撤销步骤内替换该占位符及所有同编号占位符并跳到下一位置，不会再次触发 `onCompletionAccept` 或 `additionalTextEdits`；按 Tab 会在你主动高亮选项后应用它并跳到下一位置，否则只跳到下一位置而不覆盖当前文本（例如当前文本不在选项中时不会高亮任何项）。按 Shift+Tab 回到上一位置时会重新打开它的候选列表。第一次按 Escape（或点击列表外）只关闭候选列表并保留代码片段跳转，第二次按 Escape 才结束跳转。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
 - 光标离开单词、输入空格或其他标点、编辑器失去焦点，以及光标滚出视野时，列表关闭。
 
 如果补全列表没有打开，停顿一段时间（`inlineCompletionDelay`，默认 300 毫秒）后，编辑器会请求行内补全：`onInlineCompletionRequest({ id, offset, position })`。`presentInlineCompletion(id, text)` 在光标处用淡色显示 `text`。建议显示时，按 Ctrl+Right（macOS 上按 Cmd+Right）插入下一个词，按 Tab 插入整条建议，按 Escape 忽略。编辑文本或移动光标也会清除建议。

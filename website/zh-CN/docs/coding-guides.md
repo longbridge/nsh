@@ -775,6 +775,7 @@ view()
 - 测量与几何放在拥有行为的层；
 - 只有普通布局无法表达关系时才观察布局；
 - 不能在每次布局事件中写入无关的应用状态；
+- 不能用视图自己的 `onLayout` 上报的值决定它的大小或位置；如果视图因此在约 4,000 轮布局中反复回到相同的位置和尺寸，NSH 会省去最后一次上报来结束循环，并输出警告；
 - 测得的数据只在某个版本内有效；字号、宽度、主题或内容改变后可能过期；
 - 弹出层交给 `nsh/base` 的浮层定位：它们的定位、翻转和安全区域边距遵循同一套规则。
 
@@ -1138,6 +1139,20 @@ fn fragment(in: Out) -> @location(0) vec4f {
 处理被拒绝的请求：宿主应用授予的权限可能少于应用声明的。被拒绝的调用以 `code` 为 `"ERR_ACCESS_DENIED"` 的错误失败，
 它的 `permission` 是能力名，`resource` 是请求的内容。
 
+### 制作 Windows 安装程序
+
+用 [NSH Setup](./packaging.md#nsh-setup) 制作 Windows 安装程序。在负责打包的 Windows 机器上安装它，再运行 `nsh package`。在 GitHub Actions 上，`native-shell/setup-nsh@v1` 会自动装好它。
+
+```powershell
+irm https://huacnlee.github.io/nsh-setup/install.ps1 | iex
+nsh package --target windows    # .nsh\out\<Name>-setup.exe
+```
+
+- 不要自己写 `.iss` 脚本，也不要另做安装器。`nsh package` 根据 `nsh.json` 写出脚本，每次运行都会覆盖它。应用的名称、图标、发布者、文件类型和 URL scheme 都在 `nsh.json` 里改。
+- 各个版本的 `id` 要保持不变。安装程序会升级 `id` 相同的已安装应用。
+- 发布前用 NSH Setup 的 `Test-Setup.ps1` 检查安装程序。它会真的安装应用。
+- 先签名可执行文件，再重新编译安装程序，最后签名安装程序（[签名与分发](./packaging.md#sign-and-distribute)）。
+
 ## 文件、代码与命名风格
 
 - 页面和组件以产品概念命名：`ProjectList`、`ProjectEditor`、`SettingsPage`；
@@ -1173,7 +1188,7 @@ fn fragment(in: Out) -> @location(0) vec4f {
 | 其他事件 | `on<Event>`，现在时，一个对象 | `onPress()`、`onSubmit({ text })` |
 | 阶段 | `<act>Start`、`<act>End` | `onPanStart`、`onLoadStart` |
 | 鼠标位于视图上方 | `Enter` / `Move` / `Leave`，与 DOM 相同 | `onMouseEnter`、`onMouseMove`、`onMouseLeave` |
-| 鼠标按键松开 | `Up`，与 DOM 相同 | `onMouseUp` |
+| 鼠标按键按下和松开 | `Down` / `Up`，与 DOM 相同 | `onMouseDown`、`onMouseUp` |
 | 非主鼠标按键点击 | `AuxClick`，与 DOM 相同 | `onAuxClick` |
 | 开始监听 | `on(event, listener)`，返回 `() => void` | `host.on(name, l)`、`BackHandler.on("press", l)` |
 | 环境中的值 | 访问器，旁边是 `set<Value>` | `colorScheme()`、`setColorScheme` |

@@ -221,6 +221,10 @@ With `autoCorrect` the keyboard corrects what is typed as it does in an `Input`,
 suggestions; a word it replaces is replaced in the document. `autoCapitalize` takes `"none"`, `"sentences"`, `"words"`
 or `"characters"`; with `"sentences"` a soft keyboard starts each sentence and each new block with a capital. A word
 the keyboard corrects keeps its formatting: a bold word stays bold. Text in a code block is always typed as it is.
+On iOS a touch elsewhere first corrects the word the keyboard has a correction for, as it does beside an `Input`, so a
+Send button or an item of a menu reads the corrected text. While the list of a
+[suggestion](#links-character-counts-and-suggestions) is open the word stays as typed, so a press on a row picks that
+row.
 
 ### Bubble menu
 
@@ -280,11 +284,13 @@ files the editor reads. Larger ones appear in `tooLarge` as `{ name, mime, size 
 On the desktops, files or web links dragged from another application onto
 the editor call its `onFileDrop` with `{ uris, mimeTypes, links }`, as a [view's file drops](./view.md#desktop-file-drops)
 do, and `onFileDragEnter` / `onFileDragLeave` follow the drag, for a hint such as "Release to attach". Without
-`onFileDrop` the editor leaves dropped files and links to the view around it that listens.
+`onFileDrop` the editor leaves dropped files and links to the view around it that listens. A link that no view takes
+goes in as a link of the document.
 
 Text dragged onto the editor from another app or another view goes in where it is let go: the caret moves there and
 the text goes in as a paste of it would (with its HTML when the drag has some, through `transformPasted` and
-`handlePaste`), as one undo step. iOS delivers text drops; the desktops and Android leave text drags to the platform.
+`handlePaste`), as one undo step. On the desktops and
+the web the drop cursor shows where while the text is dragged over the editor.
 
 ```tsx
 <RichEditor
@@ -344,8 +350,13 @@ Bold, italic and strikethrough can start or end at a soft break.
 If you remove bold from the second line of a paragraph, RichEditor writes the closing `**` before the break.
 The first line stays bold when you import the Markdown again.
 
+Empty paragraphs stay when you export and reimport Markdown. RichEditor writes two more blank lines for each,
+so three blank lines between two paragraphs read as an empty paragraph between them. Other Markdown readers show
+them as the usual space between paragraphs.
+
 RichEditor keeps blank lines within a paragraph when you export and reimport Markdown.
 For example, `**Plan&#10;&#10;Next**` stays one bold paragraph with a blank line between the words.
+To keep a soft break at the end of a paragraph, RichEditor writes a line feed as `&#10;` and a carriage return as `&#13;`.
 
 Bold, italic and strikethrough keep the punctuation you select. For example, if you make
 `(file)` bold in `open(file)now`, both parentheses stay bold when you export and reimport Markdown.
@@ -902,9 +913,12 @@ editor.run(replaceAll()); // every match, one undo step
 
 - `setSearchState(query, range?)` sets the query: `search` (text, or a regular expression with `regexp: true`),
   `caseSensitive`, `wholeWord`, `replace`, and `literal`, without which `\n`, `\t` and `\\` in `search` and
-  `replace` are a line break, a tab and a backslash. In `replace`, `$&` is the whole match and `$1`..`$9` a regular
-  expression's groups. `range` (`{ from, to }`) searches only that part of the document. An empty query, or
+  `replace` are a line break, a tab and a backslash.
+  `range` (`{ from, to }`) searches only that part of the document. An empty query, or
   a regular expression that is not valid, finds nothing.
+- In `replace`, `$&` copies the whole match and `$1`..`$9` copy a regular expression's groups.
+  Both keep the original formatting. For example, replacing Read **more** with `[$&]` keeps **more** bold.
+  Use `$$` for a dollar sign.
 - A match stays in one paragraph (or other block) and goes across bold, links and other marks, but not across an
   image or a mention.
 - `findNext()` / `findPrev()` select the next / previous match, wrapping around; `findNextNoWrap()` /
@@ -1037,11 +1051,12 @@ While the document can be edited:
 
 - On desktops, the right border of each column and the bottom border of each row resize them: the pointer shows the
   resize cursor and the `tableResizeHandle` line, the table follows the drag, and the release sets `colwidth` or
-  `height` in one step that undo takes back. `resizable: false` turns this off, `lastColumnResizable: false` keeps the
-  last column's width.
+  `height` in one step that undo takes back. The focus and the caret stay where they are. `resizable: false`
+  turns this off, `lastColumnResizable: false` keeps the last column's width.
 - The table the selection is in shows grips (`tableGrip`) on its top border over each column and on its left border
   beside each row. Pressing one selects that column or row; dragging it on desktops shows where it drops
-  (`tableDropIndicator`) and moves it there on release.
+  (`tableDropIndicator`) and moves it there on release. The part is the bar in the grip; `group-hover:` styles it while
+  the pointer is anywhere on the grip.
 - A grip pressed and let go without dragging (a tap on touch screens) calls `onTableMenu` after it selected its
   column or row, with `{ table, row, column, bounds }`: `table` is the position before the table, `row` is set for a
   row's grip and `column` for a column's, and `bounds` is the grip's box in the root view, where the app opens its own
@@ -1063,7 +1078,7 @@ While the document can be edited:
   classes={{
     nodes: { tableHeader: "font-semibold", tableCell: "px-3 py-2" },
     selectedCell: "bg-primary/10",
-    tableGrip: "bg-muted-foreground/60 rounded-full",
+    tableGrip: "bg-muted-foreground/60 group-hover:bg-primary rounded-full",
   }}
 />
 ```

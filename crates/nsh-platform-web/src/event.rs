@@ -56,6 +56,12 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
             event.at_rest = value.get("atRest").and_then(|v| v.as_bool()) == Some(true);
             EventPayload::Mouse(with_pointer(event, &value))
         }
+        // `{ text, html, pagePosition }`.
+        EventKind::TextDrop => EventPayload::TextDrop(Box::new(nsh_core::TextDrop::new(
+            text("text"),
+            text("html"),
+            pointer_at(&value).1,
+        ))),
         // `{ position, pagePosition, delta, phase, modifiers }`, as
         // handlers get it.
         EventKind::Pinch => {
@@ -94,6 +100,19 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         }
         // `{ position, pagePosition, modifiers, button }`, as handlers get
         // it.
+        EventKind::MouseDown => {
+            let (position, page_position, modifiers) = pointer_at(&value);
+            let button = value.get("button").and_then(|v| v.as_str())?;
+            EventPayload::Mouse(with_pointer(
+                nsh_core::MouseEvent::pressed(
+                    position,
+                    page_position,
+                    modifiers,
+                    mouse_button(button)?,
+                ),
+                &value,
+            ))
+        }
         EventKind::MouseUp => {
             let (position, page_position, modifiers) = pointer_at(&value);
             EventPayload::Mouse(with_pointer(
@@ -178,7 +197,9 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         }
         EventKind::ChangeText | EventKind::SubmitEditing => EventPayload::Text {
             text: text("text"),
-            count: num("count") as u32,
+            // Whole: an `f32` keeps 24 bits, no edit above a value's number
+            // (`EventPayload::Text`).
+            count: value.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
         },
         // `{ bounds: { origin, size } }`, as handlers get it.
         EventKind::CaretMove => {

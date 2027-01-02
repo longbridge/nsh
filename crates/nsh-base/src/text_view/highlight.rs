@@ -212,7 +212,7 @@ mod syntect_highlighter {
 
     use super::{SharedTokens, spans};
     use crate::{
-        syntax::{Parse, find_syntax, loaded, plain, scope_token, syntaxes},
+        syntax::{Parse, find_syntax, loaded, parse_line, plain, scope_token, syntaxes},
         text_view::CodeBlock,
     };
 
@@ -575,7 +575,7 @@ mod syntect_highlighter {
                 // A line syntect cannot parse keeps the scopes it started
                 // with; the next line starts over from them.
                 let Parse { state, scopes } = &mut self.parse;
-                if let Ok(operations) = state.parse_line(line, set) {
+                if let Some(operations) = parse_line(state, line, set) {
                     let mut cursor = 0;
                     for (index, operation) in operations {
                         let range = offset + cursor..offset + index;
@@ -667,6 +667,22 @@ mod syntect_highlighter {
             assert_eq!(check("rs", rs), tokens);
         }
 
+        /// two-face 0.4.5's JavaScript never left these lines (#9771).
+        #[test]
+        fn a_comment_after_an_increment_in_javascript_ends() {
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in ["i++ /* next */", "i-- /* next */"] {
+                    let tokens = check("js", line);
+                    assert_eq!(token_of(&tokens, line, "/* next */"), Some(Token::Comment));
+                }
+                done.send(()).unwrap();
+            });
+            ended
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the lines are highlighted");
+        }
+
         #[test]
         fn aliases_find_syntaxes() {
             for language in [
@@ -740,7 +756,7 @@ mod syntect_highlighter {
                 ("fortran", "Fortran (Modern)"),
                 ("scheme", "Lisp"),
                 ("delphi", "Pascal"),
-                ("x86asm", "Assembly (x86_64)"),
+                ("x86asm", "x86_64 Assembly"),
                 ("dos", "Batch File"),
                 ("osascript", "AppleScript"),
                 ("django", "Jinja2"),

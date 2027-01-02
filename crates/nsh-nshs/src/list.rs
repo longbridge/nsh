@@ -1,6 +1,7 @@
 //! `<List>`'s part of `native:nsh` (`runtime/list.ts`): how its rows
 //! changed goes to the core ([`ListDiff`]), and the core's requests for rows
-//! go to the list ([`App::bind_list`], [`App::list_item_key`]).
+//! go to the list ([`App::bind_list`], [`App::list_item_key`],
+//! [`App::list_item_type`]).
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
@@ -14,11 +15,13 @@ type Bind = TsFunc<(f64, Vec<f64>), ()>;
 /// What a list calls a row: `k` and its key, `-` when the list is not the
 /// runtime's, or nothing.
 type RowKey = TsFunc<(f64, f64), String>;
+/// The number of a row's kind (`itemType`; 0: none).
+type RowType = TsFunc<(f64, f64), f64>;
 
 /// See [`Shared::lists`].
 #[derive(Default)]
 pub(crate) struct Lists {
-    handlers: Option<(Root<Bind>, Root<RowKey>)>,
+    handlers: Option<(Root<Bind>, Root<RowKey>, Root<RowType>)>,
     /// How the lists' rows changed since the core was told.
     diffs: HashMap<NodeId, Vec<Rc<ListDiff>>>,
 }
@@ -90,6 +93,15 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
         });
     });
     let s = shared.clone();
+    // Whether the rows of list `id` have kinds (`itemType`), which the core
+    // asks then.
+    let module = module.func("listTyped", move |id: f64, typed: bool| {
+        s.borrow_mut().ops.push(Op::SetProp {
+            id: id as NodeId,
+            prop: Prop::ListTyped(typed),
+        });
+    });
+    let s = shared.clone();
     // Cell `id` shows row `index`.
     let module = module.func("bindCell", move |id: f64, index: f64| {
         s.borrow_mut().ops.push(Op::SetProp {
@@ -100,8 +112,12 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
     let s = shared.clone();
     module.func(
         "setListHandlers",
-        move |cx: &mut nshs::HostCx, bind: Bind, key: RowKey| {
-            s.borrow_mut().lists.handlers = Some((Root::new(cx, &bind), Root::new(cx, &key)));
+        move |cx: &mut nshs::HostCx, bind: Bind, key: RowKey, kind: RowType| {
+            s.borrow_mut().lists.handlers = Some((
+                Root::new(cx, &bind),
+                Root::new(cx, &key),
+                Root::new(cx, &kind),
+            ));
         },
     )
 }
@@ -141,5 +157,24 @@ impl App {
                 ListItemKey::Failed
             }
         }
+    }
+
+    /// The kind of row `index` of `list` (`itemType`), which the core keeps
+    /// its cells apart by: 0 for none, and when `itemType` threw (reported).
+    pub fn list_item_type(&mut self, list: NodeId, index: u32) -> u32 {
+        let Some(handlers) = self.shared.borrow_mut().lists.handlers.take() else {
+            return 0;
+        };
+        let result = handlers
+            .2
+            .call(&mut self.vm, (f64::from(list), f64::from(index)));
+        self.shared.borrow_mut().lists.handlers = Some(handlers);
+        result.map_or_else(
+            |e| {
+                crate::errors::failed(&self.shared, e.is_interrupt(), &e.to_string());
+                0
+            },
+            |kind| kind as u32,
+        )
     }
 }

@@ -37,6 +37,8 @@ mod picker;
 mod process;
 mod runtime_info;
 mod storage;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod tcp;
 mod updater;
 mod url_scheme;
 mod websocket;

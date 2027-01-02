@@ -4,6 +4,99 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Watch lookups and accessibility relations (`nsh-core`, 2027-01-02, Linux x86-64). Watch removal checks both
+ends of the id-ordered list before searching the middle. Order watches reuse sibling paths, try adjacent
+positions and scan from the start on a miss. Repeated scans of a wide parent can trigger a child index.
+Measure watches track runs by id. The core resolves relations again when a target, tree or relevant property
+changes, including labels read through an ancestor.
+
+Medians of 30 alternating pairs on one pinned CPU, against `3cdce3c6d` with the `old_parent` build fix
+from #9855 applied to both builds. Release without LTO, 16 codegen units, `bench_watch_lookups` and
+`bench_relations_dirty_gate`. Brackets give zero-based child positions in watch order.
+
+| Case | Before | After | Speedup |
+|---|---:|---:|---:|
+| `tree_paths` (1 of 4) | 0.0303 µs | 0.0209 µs | 1.45× |
+| `tree_paths` (3 of 3) | 0.0549 µs | 0.0495 µs | 1.11× |
+| `tree_paths` (8 of 8) | 0.1193 µs | 0.1149 µs | 1.04× |
+| `tree_paths` (16 of 16) | 0.2453 µs | 0.2209 µs | 1.11× |
+| `tree_paths` (100 of 100) | 3.46 µs | 2.22 µs | 1.56× |
+| `tree_paths` (1 of 2,000, first) | 0.0301 µs | 0.0211 µs | 1.43× |
+| `tree_paths` (3 of 2,000, last) | 1.22 µs | 0.81 µs | 1.51× |
+| `tree_paths` ([2, 0, 1] of 2,000) | 0.0548 µs | 0.0491 µs | 1.12× |
+| `tree_paths` ([4, 2, 0] of 2,000) | 0.0543 µs | 0.0510 µs | 1.07× |
+| `tree_paths` ([0, 4, 2] of 2,000) | 0.0546 µs | 0.0502 µs | 1.09× |
+| `tree_paths` ([6, 4, 2, 0] of 2,000) | 0.0669 µs | 0.0670 µs | 1.00× |
+| `tree_paths` (12 rows × 1, depth 6) | 0.3468 µs | 0.3499 µs | 0.99× |
+| `tree_paths` (100 rows × 4, depth 6) | 12.01 µs | 11.62 µs | 1.03× |
+| `tree_paths` (2,000 in order) | 452.4 µs | 47.9 µs | 9.45× |
+| `tree_paths` (2,000 reverse) | 441.3 µs | 52.3 µs | 8.43× |
+| `tree_paths` (2,000 shuffled) | 443.0 µs | 68.8 µs | 6.44× |
+| `measure_watches(400)` | 545.4 µs | 456.4 µs | 1.20× |
+| `remove_measure(400, FIFO)` | 55.52 µs | 55.58 µs | 1.00× |
+| `relations: 500 unrelated commits w/ 400 relators` | 32170.3 µs | 512.2 µs | 62.80× |
+
+Debug `nsh test examples/counter/App.tsx --trace` (30 alternating pairs). The median commit took 720.5 → 716.5 µs
+and the first frame 4745 → 4764.5 µs. Both builds sent 50 ops and 50 mount items for 15 nodes.
+
+HTML copy sweep and sticky lookups (`nsh-core` `text.rs`, `core/{list,sticky}.rs`, 2027-01-02, Linux x86-64,
+release without LTO, `codegen-units = 16`, one pinned CPU, against `d18c2aca7`): `copied_html` compares up to
+8 links in the range one by one, and pre-indexes the hrefs of more and sweeps `each_shown` monotonically with a
+min-heap of active links; `ListState::active_sticky_index` hoists `blocks().body`, checks the first 8 headers in
+order and then at doubling distances when gaps are nonnegative, so near-top scrolling stays fast while deep
+offsets take O(log k) probes, and gives
+`update_window_for_turn` the previous sticky index in O(1); `update_sticky_views` sorts ranges once, walks
+groups in lockstep, and reuses `self.sticky_scrollers` and `scroll.view_sticky` without per-scroller
+allocations when unchanged. Medians of five alternating pairs, taken before the two one-by-one steps were added:
+
+| Case | Before | After | Speedup |
+|---|---:|---:|---:|
+| `copied_html(400 links)` | 2200.6 µs | 36.0 µs | 61.1× |
+| `copied_html(small)` | 0.142 µs | 0.103 µs | 1.38× |
+| `copied_html(nested)` | 162.0 µs | 5.5 µs | 29.5× |
+| `active_sticky_20k` | 719244.4 µs | 1350.8 µs | 532× |
+| `top_every20_x20k` (row 0, 2,000 headers) | 4651.9 µs | 4582.0 µs | 1.02× |
+| `top_every1_x20k` (row 0, 2,000 headers) | 4641.9 µs | 4506.5 µs | 1.03× |
+| `end_every1_x20k` (end, 2,000 headers) | 145436.1 µs | 5377.5 µs | 27.1× |
+| `mixed_end_x20k` (measured, end, 2,000 headers) | 918506.9 µs | 14226.0 µs | 64.6× |
+| `update_sticky_views_1x4_x20k` | 2554.4 µs | 1609.0 µs | 1.59× |
+| `update_sticky_views_300x4_x20` | 2673.0 µs | 596.9 µs | 4.48× |
+
+In-place `each` placeholder replacement (`nsh-core` `core/{classes,style,tree}.rs`, 2027-01-01, Linux x86-64,
+release without LTO, 16 codegen units, one pinned CPU). Medians of 12 runs per build, rotating the order
+of `799e35712`, `7d57ad1ee` and the revision sharing the row's restyle. Replacing 40 of 200 settled rows
+with `odd:` and `space-y-2` takes `position_work` from 8,000 to 0. In `bench_each_placeholder_replace`,
+replacing ten of 50 rows with `odd:`, `rtl:`, `group-data-open:` and `@xs:` takes 59.96 → 62.99 → 43.61 µs
+per commit (842,335 → 816,682 → 638,230 user-space instructions). The last two builds resolve the row's
+classes four times and once respectively after creation. For ten of 2,000 rows with `odd:` and spacing,
+the times are 430 → 387 → 389 µs, or 481 → 398 → 393 µs with a container query. One plain row among
+2,000 takes 300 → 301 → 302 µs. One `odd:` row on an even place needs the restyle the baseline skipped,
+about 4,900 additional instructions (2.03% at 50 rows, 0.06% at 2,000). A row whose place changes nothing
+its classes read (`odd:` on an odd place, `last:` at the end) is not restyled and costs no more than the
+baseline. Debug counter trace, one run each on `7d57ad1ee` and this revision, 872 → 701 µs per commit,
+both 50 ops, 50 mount items and 15 nodes.
+
+Terminal layout (`nsh-core` `terminal_layout.rs`, Linux x86-64, release without LTO, 16 codegen units,
+against `433395111`). Nine alternating pairs on one CPU. The terminal now walks icon layers and label groups
+once per query and asks each parent once for both edges (since #9406 a parent hands them down). Grid placement
+reuses the track sizes for cumulative ends. With 2,000 items, `compute` took 492.6 → 446.8 µs for 20 columns and
+560.7 → 440.9 µs for 200 columns.
+At depth 16 the icon case took 1,971 → 1.87 µs and the band reach case took 39,176 → 7.20 µs.
+
+Median `Core::commit` times on an 8×16 pt cell grid, resizing between 320 and 640 pt. Allocation counts
+(including reallocations) stayed the same on both builds.
+
+| Terminal screen | Mount, µs | Resize, µs | Allocations, mount / resize |
+| --- | ---: | ---: | ---: |
+| Four icon buttons and a text button | 37.79 → 34.27 | 8.66 → 6.93 | 101 / 16 |
+| Five fields and a submit button | 72.46 → 66.88 | 17.70 → 15.25 | 297 / 38 |
+| 3×2 cards | 63.27 → 60.28 | 18.81 → 17.05 | 294 / 54 |
+| Eight menu items | 99.08 → 83.89 | 32.17 → 25.69 | 451 / 92 |
+| Eight nested boxes | 89.75 → 61.21 | 29.65 → 19.33 | 188 / 46 |
+
+The debug counter trace (`nsh test examples/counter/App.tsx --trace`) took 622 → 605 µs per commit
+in one run per build, both with 50 ops, 50 mount items and 15 nodes. It uses the regular layout path.
+
 Reuse plain views in render props and `DataTable` custom cells (`nsh-js` `{animated,components,dom,host,reactive,touch}.rs`,
 2026-12-31, Mac mini arm64, a real window, release build, against `1800740c2`). A cell that returns a string writes into the
 text node it has (`dom::update_lone_text`). Slots of up to 64 plain views (`MAX_SLOT_NODES`) are tracked from their second

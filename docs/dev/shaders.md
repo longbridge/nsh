@@ -131,11 +131,13 @@ changes) or an animated value (`&AnimatedValue`, `&AnimatedNode`), whose node it
 uniforms) and the render pipelines by source hash (`None` for one the device refused, reported once with a `js`
 warning). A backend opens it the first time a shader is mounted on a surface (Android: on the `NshView`, kept across
 app loads), so an app without shaders opens no device. `Renderer::new` requests a low-power adapter with WebGL 2's
-downlevel limits backend by backend (Linux: GL, then the primary ones; Windows: Direct3D 12, then every backend at
-once; Android: the primary ones and GL at once, then GL alone; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
+downlevel limits backend by backend (Linux: GL, then the primary ones; Windows: Direct3D 12, Vulkan, GL, then Direct3D
+12 again; Android: the primary ones and GL at once, then GL alone; elsewhere the primary ones and GL at once; no setting chooses one) and keeps the first whose device opens, so
 an adapter that refuses its device gives the next backend its turn; on Windows a software adapter (Direct3D 12's
-WARP, its only one on Haswell's integrated GPUs and in many virtual machines) is tried only from the last entry, where
-a hardware Vulkan or GL adapter sorts ahead of it (`takes`); on Linux an OpenGL context in which wgpu loses the bindings (`loses_bindings`: NVIDIA's driver) is passed over for Vulkan; on Android a Vulkan adapter whose driver is known to crash the app (`broken_vulkan`) or crashed inside Vulkan on a previous launch (`VulkanGuard`, persisted in `files/nsh/vulkan-guard.json`) is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
+WARP, its only one on Haswell's integrated GPUs and in many virtual machines) is tried only from the last entry, after
+the hardware adapters of all three (`takes`), and each backend has an instance of its own: a device keeps all backends
+of its instance, and GL's has a hidden window whose thread answers no messages (wgpu 30), which an installer that asks
+the app to quit waits for in vain; on Linux an OpenGL context in which wgpu loses the bindings (`loses_bindings`: NVIDIA's driver) is passed over for Vulkan; on Android a Vulkan adapter whose driver is known to crash the app (`broken_vulkan`) or crashed inside Vulkan on a previous launch (`VulkanGuard`, persisted in `files/nsh/vulkan-guard.json`) is passed over for OpenGL ES (`takes`); where none opens it is `None` and shader views show their background and children. Uncaptured device errors are warnings, never panics.
 
 On Android, `VulkanGuard` records the GPU + driver + `Build.FINGERPRINT` in `files/nsh/vulkan-guard.json` before opening a Vulkan device and removes that trial marker once the first 3 Vulkan frames complete cleanly (removing the file as well when no drivers are blocked). Normal launches therefore perform no `ActivityManager` IPC and never wait before opening a renderer. Only when a previous launch died before completing those 3 frames does the next launch inspect `ActivityManager.getHistoricalProcessExitReasons` off the UI thread on Android 11+: on Android 12+ (API 31+), the driver is added to the local blocklist when the previous process exited with `REASON_CRASH_NATIVE` and its protobuf tombstone's crashing thread includes `libvulkan.so`, `vulkan.*.so` or `libvulkan_*.so` (or the trace was omitted/truncated; confirmed non-Vulkan native crashes, LMK kills, user swipes, Java crashes and ANRs do not block Vulkan); on Android 11 (API 30, no native tombstone), any `REASON_CRASH_NATIVE` blocks it; on Android 10 and below (no `ApplicationExitInfo`), dying before the first 3 completed frames blocks it. When `Build.FINGERPRINT` changes after an OS update, older blocklist entries are pruned so Vulkan is tried again.
 
@@ -190,7 +192,9 @@ pass between them.
   size (`shader_surfaces.rs`), tagged sRGB, instead of reading pixels back: `surface()` is the frame to show, which the
   backend sets as its layer's `contents`, and the window server matches its colours to the display on the GPU. A
   surface the window server still uses is not rendered into again (`IOSurfaceIsInUse`); with none free the frame is
-  skipped. A resized view keeps showing its previous size's IOSurface until the new size collects a frame (matching the
+  skipped. With the screen locked and a picture taken of the window (`nsh test` screenshots), the window server kept every
+  frame replaced from then on, and the view stopped after three more. So once it has held all of them for 250 ms with no
+  frame on its way, the oldest is rendered into all the same (not a GPU view's, whose frames may show before the GPU finished them). A resized view keeps showing its previous size's IOSurface until the new size collects a frame (matching the
   Windows shared-texture path and read-back frames), so live resizes do not clear the layer while the new size renders.
   `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts over a
   running one). Where the device is not Metal's, frames are read back.
@@ -239,7 +243,7 @@ each platform that draws them does it; the others ignore `MountItem::ShaderTrans
 
 | Platform | Pictures | Hides the children, keeps their input | Over them | Pages and dialogs |
 |---|---|---|---|---|
-| macOS (AppKit) | `renderInContext:` of the children's container (`NshView::ensure_container`) without its mask, at the window's backing scale (a screen's: all the root shows but the frames over it); the backdrop: the root without the view's layer and the layers that draw over it (after it and after each ancestor by `zPosition`, then order: later views, effects' frames, borders in front) and the trees that draw nothing in the box and `overflow` (`shader::cull`: a list's rows away from it), hidden while it draws (`renderInContext:` rasterizes every layer it is given), only the box and `overflow` drawn | an empty `mask` on the container's layer (AppKit hit-tests views), which the decoration's clipping leaves in place until they show again (`decor::hide_children`); the root's while any screen shader hides it | the frames' sublayer at `zPosition` 1e6, `overflow` points beyond the box; a screen's on the root, which it leaves when its view is deleted or the app stops | the motion drawn through a layer over the stack (the root for a dialog) from pictures of it without and with the upper side (a page or dialog that left: its last image), taken on the first display frame, the live side again on the next three and after a view under it changed; the views at rest under it until it ends (`navigation::Motion::Shader`); popping and dismissing run backwards |
+| macOS (AppKit) | `renderInContext:` of the children's container (`NshView::ensure_container`) without its mask, at the window's backing scale (a screen's: all the root shows but the frames over it); the backdrop: the root (for a view in an overlay's panel, `popup.rs`, that panel's content: `shader::backdrop_root`) without the view's layer and the layers that draw over it (after it and after each ancestor by `zPosition`, then order: later views, effects' frames, borders in front) and the trees that draw nothing in the box and `overflow` (`shader::cull`: a list's rows away from it), hidden while it draws (`renderInContext:` rasterizes every layer it is given), only the box and `overflow` drawn | an empty `mask` on the container's layer (AppKit hit-tests views), which the decoration's clipping leaves in place until they show again (`decor::hide_children`); the root's while any screen shader hides it | the frames' sublayer at `zPosition` 1e6, `overflow` points beyond the box; a screen's on the root, which it leaves when its view is deleted or the app stops | the motion drawn through a layer over the stack (the root for a dialog) from pictures of it without and with the upper side (a page or dialog that left: its last image), taken on the first display frame, the live side again on the next three and after a view under it changed; the views at rest under it until it ends (`navigation::Motion::Shader`); popping and dismissing run backwards |
 | iOS | `renderInContext:` of a view holding the children (`Decor::set_effect`, the view children are added to) without its mask, at the screen's scale; the backdrop: the window with the view's layer at opacity 0 | an empty `mask` on that view's layer (UIKit hit-tests views); the root view's while any screen shader hides it | the frames' sublayer at `zPosition` 1e6, `overflow` points beyond the box; a screen's on the root view (dialogs, presented by UIKit above it, are outside) | the screens change and the dialog is presented or dismissed at once, under a layer over the window's part where the surface (the stack) is, from pictures before the change (taken when the app removes the page or the dialog, before its views go: `Shaders::hold`) and after it (the first tick, the window laid out first), every other overlay left out of both; it stays until the frames on their way when the run ends have shown; a change of the same stack (of the surface, for a dialog) that starts while one runs ends that one first; popping and dismissing run backwards |
 
 macOS retakes an effect's pictures on the display frame after the core says they changed (`MountItem::ShaderInput`) or
@@ -391,7 +395,9 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   `Core::compile`, the cache `Shader`'s `source` uses too ("Pages and dialogs" below says what the platforms do).
 - **Android** (API 29 and later; Android 9 shows the children as they are). `Pictures.java` records the children
   into a `RenderNode`, renders it with a `HardwareRenderer` into an `ImageReader` and hands the rows to
-  `Native.shaderInput` (rows `stride` apart, the last one without its padding, as the engine takes them). `Box.java`
+  `Native.shaderInput` (rows `stride` apart, the last one without its padding, as the engine takes them).
+  One larger than the GPU's largest texture is not taken (`Pictures.tooLarge`): no shader could read it, and a WebView
+  drawn into it would end the process. The children then show as they are, with a warning. `Box.java`
   takes the role, overflow and inputs from the `SHADER` opcode: an effect pictures its children only after they drew
   anew (`onDescendantInvalidated`) or the core marks them (`SHADER_INPUT`), and draws its frame in `dispatchDraw`
   instead of them (touches and accessibility still reach them); a screen layer pictures the surface only after a view
@@ -411,7 +417,9 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   overlays and screen layer with it (`NshView.endShaders`). A screen layer draws over the surface while its view is in
   the window: detached, deleted or turned off, it gives the surface back and redraws it, unless another screen layer
   took its place. A view leaving the window lets its `Pictures` go (a `HardwareRenderer` and an `ImageReader` each)
-  and takes its pictures again once it is back. Without a GPU device `Native.shaderTransition` starts no run (the children show as they are) and
+  and takes its pictures again once it is back. A picture of a new size gets a new `ImageReader` and keeps its
+  renderer: destroying that drops the display lists of an effect's children, which no window draws, and leaves the
+  picture empty. Without a GPU device `Native.shaderTransition` starts no run (the children show as they are) and
   `Native.navTransition` declines, so a page moves with its own animation (`StackBox`) and a dialog with its
   `animation` (`ModalHost`).
 

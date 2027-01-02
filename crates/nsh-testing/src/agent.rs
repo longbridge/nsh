@@ -47,7 +47,7 @@ mod forward;
 
 pub use self::forward::{Outgoing, Send as SendOutgoing};
 pub use crate::screen::Pick;
-use crate::{DragOptions, MemoryStorage, screen::Screen, selector::Selector};
+use crate::{DragOptions, MemoryStorage, followed::Followed, screen::Screen, selector::Selector};
 
 /// How far a dragging finger moves in a display frame, as headless drags
 /// move it.
@@ -339,6 +339,8 @@ struct Setup {
 
 struct State {
     screen: Screen,
+    /// What the app's animations put on the views they are bound to.
+    animations: Followed,
     /// Batches applied so far.
     batches: u64,
     /// When the last one was.
@@ -358,6 +360,7 @@ impl Default for State {
         screen.set_os(OS);
         State {
             screen,
+            animations: Followed::default(),
             batches: 0,
             last: None,
             started_at: 0,
@@ -402,6 +405,7 @@ impl Model {
         }
         let mut state = self.lock();
         state.screen.apply(batch);
+        state.animations.apply(batch);
         state.batches += 1;
         state.last = Some(Instant::now());
         drop(state);
@@ -521,10 +525,18 @@ impl Model {
         // Before the engine starts, not once it has: a host whose engine
         // runs on the host's own thread (the web's) gets the app's first batch
         // while starting it.
+        let clock = {
+            let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
+            setup.as_ref().and_then(|s| s.clock.clone())
+        };
         {
             let mut state = self.lock();
             if state.batches > 0 {
                 state.screen = state.screen.restarted();
+                state.animations = Followed::default();
+            }
+            if let Some(clock) = clock {
+                state.animations.set_clock(clock);
             }
             state.started_at = state.batches;
         }
@@ -1265,10 +1277,10 @@ impl Scene for Model {
         Ok(span)
     }
     fn view_style(&self, selector: &str) -> Result<Option<ViewStyle>, String> {
-        Ok(self
-            .lock()
+        let state = self.lock();
+        Ok(state
             .screen
-            .view_style_with_shadows(selector)?
+            .view_style_with_shadows(selector, |views| state.animations.ends(views))?
             .map(crate::style_protocol::view_style))
     }
     fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {
@@ -1459,20 +1471,6 @@ fn pick_value(pick: Pick) -> serde_json::Value {
     }
 }
 
-fn pick_of(value: &serde_json::Value) -> Result<Pick, String> {
-    if let Some(id) = value.get("one").and_then(serde_json::Value::as_u64) {
-        return Ok(Pick::One(id as NodeId));
-    }
-    if let Some(n) = value.get("many").and_then(serde_json::Value::as_u64) {
-        return Ok(Pick::Many(n as usize));
-    }
-    match value.as_str() {
-        Some("none") => Ok(Pick::None),
-        Some("disabled") => Ok(Pick::Disabled),
-        _ => Err(format!("the host answered oddly: {value}")),
-    }
-}
-
 /// What `model` answers of a host's part of `step` (a query
 /// [`TestStep`], or a [`TestStep::Scene`] question about the model):
 /// `None` for what only the platform's views answer (where a view is, how
@@ -1656,7 +1654,7 @@ impl Scene for RemoteScene {
             selector: selector.into(),
             target,
         })?;
-        pick_of(&value)
+        crate::screen::from_protocol_pick(&value)
     }
     fn scroll_ancestors(&self, id: NodeId) -> Result<Vec<(NodeId, bool)>, String> {
         self.query(SceneQuery::ScrollAncestors { id })
@@ -2085,7 +2083,7 @@ pub trait Native: Send + Sync {
         let _ = (from, to, options);
         Err(crate::failure::unsupported_here(
             "dragAndHold",
-            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+            "it runs headless, in a terminal, and on Linux, macOS, Windows, iOS and Android for now",
         ))
     }
     /// Drops local files (`file:` URLs) at `at`, as a file manager's drag
@@ -2099,7 +2097,7 @@ pub trait Native: Send + Sync {
         let _ = at;
         Err(crate::failure::unsupported_here(
             "drop",
-            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+            "it runs headless, in a terminal, and on Linux, macOS, Windows, iOS and Android for now",
         ))
     }
     /// Holds modifier keys down (`down`) or lets go of them: the presses,

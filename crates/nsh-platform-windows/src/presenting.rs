@@ -99,7 +99,7 @@ pub fn element_bounds(node: NodeId) -> Option<ElementBounds> {
 /// dialog's owner, a menu's window), from a function a module runs on the
 /// main thread (`run_on_main_thread`): the surface's visible window the
 /// user is in (the one with the focus, else the window the surface is in,
-/// else another window of the app's own). `None` outside such a function
+/// else the app's own window that had it last). `None` outside such a function
 /// and when the surface shows in no visible window, where Windows would
 /// show the UI ownerless.
 ///
@@ -112,9 +112,9 @@ pub fn presenting_window() -> Option<HWND> {
 
 /// The visible top-level window that should own system UI (dialogs, menus)
 /// for `surface`: the focused visible app window, else the visible top-level
-/// window hosting `surface` (for embedded views), else another visible app
-/// window. `None` when `surface` has no visible window, so callers open
-/// system UI ownerless rather than targeting a hidden host window.
+/// window hosting `surface` (for embedded views), else the visible app window
+/// that had the focus last. `None` when `surface` has no visible window, so
+/// callers open system UI ownerless rather than targeting a hidden host window.
 pub(crate) fn window_for(surface: &Surface) -> Option<HWND> {
     let visible = |hwnd: HWND| {
         // SAFETY: a plain query; a stale handle is not visible.
@@ -132,9 +132,7 @@ pub(crate) fn window_for(surface: &Surface) -> Option<HWND> {
             return Some(top);
         }
     }
-    crate::app_window::hwnds(surface)
-        .into_iter()
-        .find(|&h| visible(h))
+    crate::app_window::last_focused_hwnd(surface)
 }
 
 /// The surface whose main-thread function runs now, while it lives.

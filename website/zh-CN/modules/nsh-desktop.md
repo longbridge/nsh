@@ -200,7 +200,7 @@ let Some(doc) = open_window(
 | | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controls: "app"` 在隐藏的标题栏中不显示系统窗口按钮，供自己绘制按钮的应用使用（[见下](#自定义窗口按钮)）；`"system"`（默认）保留系统按钮。`controlsOffset`（`{ x, y }`）设置隐藏标题栏中 macOS 红绿灯的位置；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里，按钮高度减到 24 点时 `y` 不再增加；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
 | | `frame` | `"default"`，或 `"none"`：没有标题栏和边框，由应用绘制全部内容。 |
 | 外观 | `colorScheme` | `"light"`、`"dark"` 或 `null`（默认）：窗口自己的配色方案，或跟随应用。它的标题栏和边框、背景材质、从它打开的菜单和弹出框，以及窗口内的 `colorScheme()`、`dark()`、`dark:` 类和主题颜色都跟随它。见[窗口的配色方案](#窗口的配色方案)。 |
-| 尺寸 | `minSize`、`maxSize` | 用户或 `sizeToContent` 能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。 |
+| 尺寸 | `minSize`、`maxSize` | 用户或 `sizeToContent` 能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。在 macOS 上（GPUI 应用暂不支持），窗口打开时的尺寸也在两者之间：`defaultSize`（不给时为平台的尺寸）和 `restoreBounds` 恢复的尺寸超出时以它们为准。 |
 | | `aspectRatio` | 用户调整大小时内容保持的比例：宽除以高（`16 / 9`），用户拖动边或角时视频、画布始终铺满窗口。`null` 清除。只限制用户的调整：`setBounds`、`sizeToContent` 和最大化不受它约束；设置后窗口保持当前尺寸，直到用户调整。Windows 和 macOS 支持（GPUI 应用只有 macOS）；Linux 暂不支持（[见下文](#宽高比)）。 |
 | | `sizeToContent` | `true`、`"width"` 或 `"height"`：窗口跟随内容布局后的尺寸，原生完成，不经过 JS。 |
 | 行为 | `resizable`、`movable`、`minimizable`、`maximizable`、`closable` | 用户能对它做什么。应用的请求不受它们限制。 |
@@ -223,7 +223,7 @@ let Some(doc) = open_window(
 macOS 使用 `NSScreenSaverWindowLevel`（1000）。Windows 上的置顶效果与 `"aboveDock"` 相同。
 `"overlay"` 默认使用 `"aboveDock"`，点击会穿透。要让浮层接收点击，请设置 `pointerEvents: "auto"`。
 
-平台的窗口没有的属性会被保留，在那里不起作用：Linux Wayland 上由合成器放置窗口和安排层叠，而在 X11 上位置、层级和 `taskbar` 通过 EWMH 提示请求。
+平台的窗口没有的属性会被保留，在那里不起作用：Linux Wayland 上由合成器放置窗口和安排层叠，而在 X11 上位置、层级和 `taskbar` 通过 EWMH 提示请求。因此在 Wayland 上，`level` 不能让窗口保持在其他应用之上。`focusable: false` 在 Linux 上不起作用，Wayland 和 X11 都一样：点按这个窗口，可能会拿走用户正在输入的应用的键盘焦点。
 
 ### 窗口的配色方案
 
@@ -558,7 +558,7 @@ macOS 的 Dock/访达重新打开，Windows/Linux 上的再次启动，或 Linux
 `on_reopen`）：应用自己打开或聚焦想要的窗口。NSH 不会自己显示窗口。
 
 没有监听 `quitRequest` 时，应用菜单的 `{ role: "quit" }`
-项和平台的退出快捷键（Cmd+Q、Ctrl+Q）会立即退出。需要先询问用户的应用（有未保存的修改、正在上传）用
+项和平台的退出快捷键（macOS 的 Cmd+Q、Linux 的 Ctrl+Q）会立即退出。需要先询问用户的应用（有未保存的修改、正在上传）用
 `Application.on("quitRequest", listener)`（Rust：`on_quit_request`）监听它，与 AppKit 的 `applicationShouldTerminate:`
 相同：此后「退出」项、退出快捷键和 Dock 的「退出」都交给 listener，应用不会退出；应用询问之后调用 `quit()`，`quit()`
 总会退出。最后一个 listener 停止后，「退出」项和快捷键恢复立即退出。默认情况下，系统结束应用（用户注销、关机）时会先执行清理，再退出。
@@ -691,7 +691,7 @@ Application.on("openFiles", ({ paths }) => {
 | Web | 不声明；它的包不包含 `fileTypes` |
 
 Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应用分享给它或用它打开的文件：只接收这些类型的 `content://` 流，最多 16 个文件、
-每个 256 MiB（每次分享共 512 MiB）。应用已在运行时，分享会交给现有的 Activity（`singleTask`）。路径指向临时副本，Android 可能清理这些缓存；NSH 收到新分享时也会清理超过一周的副本。
+每个 256 MiB（每次分享共 512 MiB）。应用已在运行时，分享会直接交给它。路径指向临时副本，Android 可能清理这些缓存；NSH 收到新分享时也会清理超过一周的副本。
 
 开启 [`singleInstance`](#单实例) 时，第二次启动还会以原样的参数报告 `secondInstance`。
 
@@ -1137,7 +1137,7 @@ const Menu: {
 | `setApplicationMenu(items)` | 设置应用菜单：每个顶层项是一个子菜单（`File`、`Edit`……）。在 macOS 上是菜单栏，第一个菜单是应用菜单（AppKit 以应用名作为标题）。在 Windows 上是每个普通窗口的菜单栏（对话框、面板、弹出窗口和浮层窗口没有），窗口隐藏标题栏或处于全屏时不显示；`close` 等窗口角色作用于使用了其菜单或快捷键的那个窗口。窗口模型 v2 尚未在 Linux 上显示它：菜单发往应用宿主，因此请绘制应用自己的控件（用 `⋯` 按钮打开 `Menu.popup`），并用 `keymap` 绑定它们的快捷键。在 iPad 上它是应用的主菜单：iPadOS 26 及以上显示为菜单栏，更早的版本在硬件键盘上按住 Command 时列出其中的快捷键。`null` 恢复平台默认菜单。 |
 | `setDockMenu(items)` | 设置 macOS 上应用 Dock 图标的菜单，显示在系统添加的条目（选项、显示所有窗口、隐藏、退出）上方，例如多窗口应用的「New Window」。条目与应用菜单相同，选中后在正在运行的应用里执行它的 `onSelect`。`null` 移除它。其他平台没有这种菜单，调用不起作用。Rust：`set_dock_menu(items)`。 |
 | `setMenuBar(mode)` | 在 GPUI 应用的 Windows 和 Linux 上，窗口把应用菜单绘制成应用上方的菜单栏：`"shown"`（默认）始终显示；`"autoHide"` 在单独按下并松开 Alt 后显示，再次单独按 Alt 时隐藏，与 Windows 和 GNOME 应用一致。两种模式下 F10 和 Alt 加菜单首字母都会打开菜单，菜单打开期间菜单栏显示。macOS 的菜单栏是系统的。Rust：`set_menu_bar(mode)`。 |
-| `perform(role)` | 像应用菜单中该角色的菜单项一样执行 `role`：`"copy"`、`"paste"` 等编辑角色作用于获得焦点的输入框，窗口角色作用于当前窗口，`"quit"` 与退出菜单项一样先询问。用于应用自己绘制的菜单。适用于独立运行的桌面应用；在终端中只有 `"quit"` 和 `"close"` 有效，会结束应用；其他环境不执行任何操作。Rust：`perform_menu_role(role)`。 |
+| `perform(role)` | 像应用菜单中该角色的菜单项一样执行 `role`：`"copy"`、`"paste"` 等编辑角色作用于获得焦点的输入框，窗口角色作用于获得焦点的窗口（在 Windows 和 Linux 上，其他应用在前台时，作用于最后获得焦点的那个窗口），`"quit"` 与退出菜单项一样先询问。用于应用自己绘制的菜单。适用于独立运行的桌面应用；在终端中只有 `"quit"` 和 `"close"` 有效，会结束应用；其他环境不执行任何操作。Rust：`perform_menu_role(role)`。 |
 | `popup(items, at?)` | 显示右键菜单，左上角在 `at`（窗口坐标，单位为点：`onContextMenu` 的 `e.pagePosition`），省略时在指针处。菜单关闭时（无论是否选中了菜单项）返回的 Promise 会 resolve：打开它的按钮可以在此之前一直保持按下样式。 |
 
 在 Rust 中，`set_application_menu(items)` 接受 `Vec<MenuItem>`（`None` 恢复平台默认菜单），`popup_menu(items)`（在指针处）和 `popup_menu_at(items, at)` 返回一个 `Answer<()>`，菜单关闭时得到结果（可以不 await）。菜单项的处理函数在设置菜单的 owner 下运行，只在该 owner 存活期间有效。
@@ -1232,7 +1232,7 @@ Role：
 
 在 macOS 上，第一个含窗口 role 的顶层菜单就是应用的 Window 菜单：macOS 会在它末尾加上“Bring All to Front”和已打开的窗口（按标题），并自动保持同步。默认菜单栏的 Window 菜单同样如此。其他平台没有这个列表。
 
-带 role 的菜单项默认使用平台的文字和快捷键，除非自己设置（macOS 会在 `about`、`hide` 和 `quit` 中加上应用名）。
+带 role 的菜单项默认使用平台的文字和快捷键，除非自己设置（macOS 会在 `about`、`hide` 和 `quit` 中加上应用名）。`quit` 菜单项在 macOS 上是 Cmd+Q，在 Linux 上是 Ctrl+Q（菜单中其他项已使用这个键时除外），在 Windows 上没有快捷键。Alt+F4 是 Windows 和 Linux 系统的快捷键：它关闭按下时所在的窗口，关闭的是最后一个窗口时应用才退出（[退出](#退出)）。
 
 菜单快捷键的优先级最高，和原生应用一样：菜单项占用的按键不会再传给获得焦点的输入框，也不会触发 NSH 自己的按键处理。排在它们前面的只有两类按键：[`keymap`](./nsh.md#keymap) 中相同按键组合的绑定，以及获得焦点的 `Editor`、`RichEditor` 或 `Terminal` 自己要用的键（如加粗的 `mod+b`）。所以编辑快捷键（`mod+c`、`mod+v`、`mod+x`、`mod+a`、`mod+z`）只交给编辑类 role（它们会把按键转给输入框），也不要使用不带修饰键的键（`escape`、方向键、字母），否则输入框和返回导航就收不到它们了。在 GPUI 后端上，`when: "auto"` 让菜单项和输入框共用按键：没有输入框获得焦点时，`delete` 或 `mod+z` 选中菜单项；有输入框获得焦点时，它们编辑文本。
 

@@ -15,9 +15,9 @@ use std::{
 };
 
 use nsh_base::{
-    DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffHunkBounds, DiffInline,
-    DiffLayout, DiffLineRange, DiffRevealOptions, DiffSide, DiffView, DiffViewApi, DiffViewEvent,
-    diff_view, input,
+    DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffHunkBounds, DiffIndicators,
+    DiffInline, DiffLayout, DiffLineRange, DiffRevealOptions, DiffSide, DiffView, DiffViewApi,
+    DiffViewClasses, DiffViewEvent, diff_view, input,
 };
 use nsh_core::{
     Command, MountItem, ScrollAlignment, Size,
@@ -78,6 +78,8 @@ struct HarnessProps {
     /// Wrap the view in a selectable view that reports a selection's
     /// copy as `Copied <text>`.
     report_copy: bool,
+    /// The class of the view's `line` part.
+    line_class: Option<String>,
 }
 
 fn texts(old: &str, new: &str) -> HarnessProps {
@@ -93,6 +95,7 @@ fn texts(old: &str, new: &str) -> HarnessProps {
         custom_header: false,
         hunk_actions: false,
         report_copy: false,
+        line_class: None,
     }
 }
 
@@ -227,7 +230,10 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             .h(px(20.0))
             .on_press(move || api(&*f))
     };
+    let mut classes = DiffViewClasses::default();
+    classes.line = props.line_class.clone().map(Into::into);
     let mut el = diff_view()
+        .classes(classes)
         .layout(props.layout)
         .soft_wrap(props.soft_wrap)
         .content_inset(move || EdgeInsets {
@@ -940,6 +946,61 @@ fn the_ref_sets_the_selected_lines_and_reads_their_text() {
     // Setting them reports nothing: the harness reads them back.
     see(&mut app, "Selection Old 8-9");
     see(&mut app, "Selected \"line 9\\nline 10\"");
+}
+
+/// A theme's selection color may be opaque: the tint of the selected lines is
+/// under the code and the line numbers, as a text selection is, also in a split
+/// diff and where the app styles the line.
+#[test]
+fn the_selected_lines_tint_is_under_their_text() {
+    for (layout, line_class) in [
+        (DiffLayout::Unified, None),
+        (DiffLayout::Unified, Some("inset-x-1".to_owned())),
+        (DiffLayout::Split, None),
+    ] {
+        selected_lines_tint(HarnessProps {
+            layout,
+            line_class,
+            ..one_change()
+        });
+    }
+}
+
+/// Selects the old lines 9 and 10: the tints that come are under the texts of
+/// their rows.
+fn selected_lines_tint(props: HarnessProps) {
+    let mut app = start(props);
+    see(&mut app, "line ten");
+    let before: Vec<_> = app.screen().layout_nodes().iter().map(|n| n.id).collect();
+    app.press("id:select-old").unwrap();
+    see(&mut app, "Selection Old 8-9");
+    let screen = app.screen();
+    let nodes = screen.layout_nodes();
+    let tints: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            !before.contains(&n.id)
+                && screen
+                    .view_style(&format!("view:{}", n.id))
+                    .is_ok_and(|s| s.is_some_and(|s| s.background_color.is_some()))
+        })
+        .collect();
+    // Two lines, each in the gutter and in the code.
+    assert_eq!(tints.len(), 4);
+    for (at, tint) in tints {
+        // Later in the tree draws over it.
+        let over = |text: &str| {
+            nodes.iter().skip(at).any(|n| {
+                n.text.as_ref().is_some_and(|t| t.text.text == text)
+                    && tint.bounds.contains(&n.bounds.center())
+            })
+        };
+        assert!(
+            ["9", "10", "line 9", "line 10"].iter().any(|t| over(t)),
+            "{tint:?} is over its row's text"
+        );
+    }
 }
 
 #[test]
@@ -1665,6 +1726,268 @@ fn typed_part_styles_reach_line_numbers_the_later_winning() {
     assert_eq!(color("id:diff >> text:2 >> nth=1"), Color(0x0000_ffff));
 }
 
+/// The kind of a row's line changes: the typed styles of the kind it has then
+/// reach it, and those of the kind it had leave it.
+#[test]
+fn typed_line_styles_follow_the_kind_of_a_rows_line() {
+    use nsh_base::{DiffViewStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    #[component]
+    fn Typed() -> impl IntoElement {
+        let step = signal(0usize);
+        let mut styles = DiffViewStyles::default();
+        styles.line_deleted = Some(PartStyle(
+            StyleRefinement::default().bg(rgb(0x0000ff)).into(),
+        ));
+        view()
+            .w(px(700.0))
+            .h(px(300.0))
+            .child(
+                text("Change")
+                    .test_id("change")
+                    .on_press(move || step.update(|n| *n += 1)),
+            )
+            .child(
+                diff_view()
+                    .layout(DiffLayout::Unified)
+                    .old_value(move || SharedString::from(["one\n", "zero\n", "two\n"][step.get()]))
+                    .new_value(move || SharedString::from(["one\n", "one\n", "two\n"][step.get()]))
+                    .styles(styles)
+                    .h(px(200.0)),
+            )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Typed>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "one");
+    let blue = |app: &Headless| {
+        let screen = app.screen();
+        screen
+            .layout_nodes()
+            .iter()
+            .filter(|n| {
+                screen
+                    .view_style(&format!("view:{}", n.id))
+                    .is_ok_and(|s| s.is_some_and(|s| s.background_color == Some(0x0000_ffff)))
+            })
+            .count()
+    };
+    assert_eq!(blue(&app), 0);
+    app.press("id:change").unwrap();
+    see(&mut app, "zero");
+    assert_eq!(blue(&app), 1);
+    app.press("id:change").unwrap();
+    see(&mut app, "two");
+    assert_eq!(blue(&app), 0);
+}
+
+#[test]
+fn rows_with_line_classes_share_their_styles_as_their_lines_change_kind() {
+    #[component]
+    fn Classed() -> impl IntoElement {
+        let step = signal(0usize);
+        let mut classes = DiffViewClasses::default();
+        classes.line_added = Some("bg-[#00ff00]".into());
+        classes.line_deleted = Some("bg-[#ff0000]".into());
+        let lines = |odd: &str, even: &str| {
+            let line = |i: usize| format!("{} {i}\n", if i % 2 == 1 { odd } else { even });
+            SharedString::from((0..12).map(line).collect::<String>())
+        };
+        view()
+            .w(px(700.0))
+            .child(
+                text("Change")
+                    .test_id("change")
+                    .on_press(move || step.update(|n| *n += 1)),
+            )
+            .child(
+                diff_view()
+                    .layout(DiffLayout::Unified)
+                    .old_value(lines("same", "same"))
+                    .new_value(move || match step.get() % 2 {
+                        0 => lines("same", "zero"),
+                        _ => lines("one", "same"),
+                    })
+                    .classes(classes)
+                    .h(px(600.0)),
+            )
+    }
+
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Classed>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "zero 0");
+    let green = |app: &Headless| {
+        let screen = app.screen();
+        screen
+            .layout_nodes()
+            .iter()
+            .filter(|n| {
+                screen
+                    .view_style(&format!("view:{}", n.id))
+                    .is_ok_and(|s| s.is_some_and(|s| s.background_color == Some(0x00ff_00ff)))
+            })
+            .count()
+    };
+    assert_eq!(green(&app), 6, "the added lines have the app's class");
+    // Both texts were shown before: the styles of every kind of row are known.
+    app.press("id:change").unwrap();
+    see(&mut app, "one 1");
+    app.press("id:change").unwrap();
+    see(&mut app, "zero 0");
+    let before = app.work_counts().unwrap().style_cache_misses;
+    app.press("id:change").unwrap();
+    see(&mut app, "one 1");
+    let resolved = app.work_counts().unwrap().style_cache_misses - before;
+    assert_eq!(resolved, 0, "styles made afresh for the rows");
+}
+
+/// A row's places in the gutters and in the code have one style, which the core
+/// keeps for each row it has shown: a second would double what a diff that was
+/// scrolled through holds. The sides of a split row have different backgrounds.
+#[test]
+fn the_places_of_a_row_share_a_style() {
+    #[derive(Clone, PartialEq, Props)]
+    struct RowsProps {
+        count: usize,
+        layout: DiffLayout,
+        inset: bool,
+    }
+
+    #[component]
+    fn Rows(props: RowsProps) -> impl IntoElement {
+        let mut classes = DiffViewClasses::default();
+        classes.line = props.inset.then(|| "inset-x-1".into());
+        let count = props.count;
+        diff_view()
+            .layout(props.layout)
+            .old_value("")
+            .new_value((0..count).map(|i| format!("new {i}\n")).collect::<String>())
+            .classes(classes)
+            .w(px(700.0))
+            .h(px(800.0))
+    }
+
+    let resolved = |count: usize, layout: DiffLayout, inset: bool| {
+        let props = move || RowsProps {
+            count,
+            layout,
+            inset,
+        };
+        let config = EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<Rows>(props))
+        };
+        let mut app = Headless::start(config).expect("the engine starts");
+        see(&mut app, &format!("new {}", count - 1));
+        app.work_counts().unwrap().style_cache_misses
+    };
+    for (layout, inset) in [
+        (DiffLayout::Unified, false),
+        (DiffLayout::Unified, true),
+        (DiffLayout::Split, false),
+    ] {
+        let more = resolved(30, layout, inset) - resolved(10, layout, inset);
+        assert_eq!(more, 20, "{layout:?}, inset: {inset}");
+    }
+}
+
+/// A row whose line changes kind keeps its views: they change where they are.
+/// A row of the gutter has two that need a native view, its place and, right
+/// in it, the box with the name of its line, which has the numbers: on macOS
+/// a number beside the box or in another named view would have one too.
+#[test]
+fn rows_keep_their_views_as_their_lines_change_kind() {
+    #[component]
+    fn Changing() -> impl IntoElement {
+        let step = signal(0usize);
+        let lines = |odd: &str, even: &str| {
+            let line = |i: usize| format!("{} {i}\n", if i % 2 == 1 { odd } else { even });
+            SharedString::from((0..12).map(line).collect::<String>())
+        };
+        view()
+            .w(px(700.0))
+            .child(
+                text("Change")
+                    .test_id("change")
+                    .on_press(move || step.update(|n| *n += 1)),
+            )
+            .child(when(
+                move || step.get() > 0,
+                move || {
+                    diff_view()
+                        .layout(DiffLayout::Unified)
+                        // A bar would come with a changed line.
+                        .indicators(DiffIndicators::None)
+                        .old_value(lines("same", "same"))
+                        .new_value(move || match step.get() % 2 {
+                            1 => lines("same", "zero"),
+                            _ => lines("one", "same"),
+                        })
+                        .h(px(600.0))
+                },
+            ))
+    }
+
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Changing>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Change");
+    let items = Arc::new(Mutex::new(Vec::new()));
+    let seen = items.clone();
+    app.observe(move |_, batch| seen.lock().unwrap().extend(batch.items.iter().cloned()));
+    app.press("id:change").unwrap();
+    see(&mut app, "zero 0");
+    {
+        let items = items.lock().unwrap();
+        let parent = |id| {
+            items.iter().rev().find_map(|item| match item {
+                MountItem::Insert { parent, child, .. } if *child == id => Some(*parent),
+                _ => None,
+            })
+        };
+        let named: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::ViewProps { id, props } => {
+                    let name = props.test_id.as_deref()?.strip_prefix("diff-line:")?;
+                    Some((*id, name.rsplit(':').next()?.to_owned()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named.len(), 18, "12 lines, 6 of them changed");
+        let gutter = parent(named[0].0).and_then(parent);
+        assert!(gutter.is_some());
+        for (id, number) in named {
+            assert_eq!(parent(id).and_then(parent), gutter, "the box is in a place");
+            let has_number = items.iter().any(|item| match item {
+                MountItem::Text { id: at, text, .. } => {
+                    text.text == number && parent(*at).and_then(parent) == Some(id)
+                }
+                _ => false,
+            });
+            assert!(has_number, "line {number}'s number is in its named box");
+        }
+    }
+    items.lock().unwrap().clear();
+    app.press("id:change").unwrap();
+    see(&mut app, "one 1");
+    let items = items.lock().unwrap();
+    let made = |item: &&MountItem| matches!(item, MountItem::Create { .. });
+    assert_eq!(items.iter().filter(made).count(), 0, "views made anew");
+}
+
 #[test]
 fn a_floating_bar_can_name_the_diff_scroll_edge() {
     use nsh_core::ScrollEdge;
@@ -2006,6 +2329,96 @@ fn select_line_on_press_selects_code_lines_and_reports_one_based_patch_numbers()
     app.press("text:new-line").unwrap();
     see(&mut app, "Pressed New 1 #43");
     see(&mut app, "Selected New 1-1");
+}
+
+/// The box with the `line` styles is the one that takes a code line's press
+/// (an `active:` style follows the presses of its own view); a filler takes
+/// none.
+/// The styles set its insets and not the row's place, and typed ones that
+/// come later reach the rows already made.
+#[test]
+fn the_box_with_the_line_styles_takes_the_press() {
+    use nsh_base::{DiffViewStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    #[component]
+    fn Pressed() -> impl IntoElement {
+        let (styled, press) = (signal(false), signal(false));
+        view()
+            .w(px(700.0))
+            .child(
+                text("Style")
+                    .test_id("style")
+                    .on_press(move || styled.set(true)),
+            )
+            .child(
+                text("Press")
+                    .test_id("press")
+                    .on_press(move || press.update(|p| *p = !*p)),
+            )
+            .child(
+                diff_view()
+                    .layout(DiffLayout::Split)
+                    .old_value("one\n")
+                    .new_value("one\ntwo\n")
+                    .select_line_on_press(move || press.get())
+                    .styles(move || {
+                        let mut styles = DiffViewStyles::default();
+                        if styled.get() {
+                            let line = StyleRefinement::default().bg(rgb(0x0000ff));
+                            styles.line = Some(PartStyle(line.top(px(1.0)).bottom(px(1.0)).into()));
+                        }
+                        styles
+                    })
+                    .h(px(200.0)),
+            )
+    }
+
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Pressed>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "two");
+    // The boxes with the styles: how many, how many of them take presses,
+    // and where they are down the page.
+    let boxes = |app: &Headless| {
+        let screen = app.screen();
+        let nodes = screen.layout_nodes();
+        let blue: Vec<_> = nodes
+            .iter()
+            .filter(|n| {
+                screen
+                    .view_style(&format!("view:{}", n.id))
+                    .is_ok_and(|s| s.is_some_and(|s| s.background_color == Some(0x0000_ffff)))
+            })
+            .collect();
+        let pressable = blue
+            .iter()
+            .filter(|n| screen.press_target(&format!("view:{}", n.id)) == Ok(Some(n.id)))
+            .count();
+        let mut tops: Vec<_> = blue.iter().map(|n| n.bounds.origin.y.0 as i32).collect();
+        // Rows of 20 points, less the insets.
+        assert!(blue.iter().all(|n| n.bounds.size.height == px(18.0)));
+        tops.sort_unstable();
+        tops.dedup();
+        (blue.len(), pressable, tops.len())
+    };
+    assert_eq!(boxes(&app), (0, 0, 0));
+    app.press("id:style").unwrap();
+    app.settle();
+    assert_eq!(boxes(&app), (4, 0, 2));
+    // The three lines, not the filler beside the added one.
+    app.press("id:press").unwrap();
+    app.settle();
+    assert_eq!(boxes(&app), (4, 3, 2));
+    let screen = app.screen();
+    let target = screen.press_target("text:two").unwrap().expect("a target");
+    let style = screen.view_style(&format!("view:{target}")).unwrap();
+    assert_eq!(style.and_then(|s| s.background_color), Some(0x0000_ffff));
+    app.press("id:press").unwrap();
+    app.settle();
+    assert_eq!(boxes(&app), (4, 0, 2));
 }
 
 #[cfg(target_pointer_width = "64")]

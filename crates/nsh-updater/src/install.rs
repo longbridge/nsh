@@ -128,6 +128,9 @@ pub struct Installation {
     root: PathBuf,
     /// The executable, under `root`.
     executable: PathBuf,
+    /// The configuration it was found by, which names its version; `None`
+    /// for a plain directory ([`Installation::directory`]).
+    config: Option<Vec<u8>>,
 }
 
 impl Installation {
@@ -155,10 +158,11 @@ impl Installation {
         let installation = Installation {
             root: root.to_owned(),
             executable: executable.strip_prefix(root).ok()?.to_owned(),
+            config: Some(config.to_owned()),
         };
-        let holds_config = fs::read(resources(root).join("assets").join(crate::CONFIG_ASSET))
-            .is_ok_and(|held| held == config);
-        (holds_config && package_text(root, "id").as_deref() == Some(id)).then_some(installation)
+        (installation.is_unchanged().unwrap_or(false)
+            && package_text(root, "id").as_deref() == Some(id))
+        .then_some(installation)
     }
 
     /// A directory replaced as a whole, `executable` under it: an archive
@@ -168,7 +172,25 @@ impl Installation {
         Some(Installation {
             root: root.to_owned(),
             executable: executable.strip_prefix(root).ok()?.to_owned(),
+            config: None,
         })
+    }
+
+    /// Whether the app on disk still holds the configuration it was found by:
+    /// not once another process or an installer put another version there,
+    /// or one without a configuration. Fails when the app is no longer there.
+    fn is_unchanged(&self) -> std::io::Result<bool> {
+        let Some(config) = &self.config else {
+            return Ok(true);
+        };
+        let held = resources(&self.root)
+            .join("assets")
+            .join(crate::CONFIG_ASSET);
+        match fs::read(held) {
+            Ok(held) => Ok(held == *config),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.root.exists() => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Whether the user can replace the app: `false` under a directory only
@@ -375,8 +397,9 @@ impl Staged {
     /// [`Installation::install`] does: on Linux two renames, on macOS the
     /// `.app`'s `Contents` (two renames of the bundle when it takes a new
     /// name), on Windows the entries of the directory. Fails, leaving the
-    /// installed app as it was, when either moved meanwhile (another
-    /// update, the user moving the app). Returns the new app's executable,
+    /// installed app as it was, when either moved meanwhile, or when the
+    /// app on disk is no longer the version the update was found for
+    /// (another process or an installer updated it). Returns the new app's executable,
     /// the one to restart. The running app is left as it is.
     ///
     /// Borrows `self` so a caller can retry when Windows reports
@@ -387,7 +410,15 @@ impl Staged {
     /// or when `self` is dropped.
     pub fn finish(&self) -> Result<PathBuf, Error> {
         let result = (|| {
-            let Installation { root, executable } = &self.installation;
+            let Installation {
+                root, executable, ..
+            } = &self.installation;
+            let unchanged = self.installation.is_unchanged();
+            if !unchanged.map_err(|e| rename_error(root, e))? {
+                return Err(Error::Install(
+                    "the installed app changed since the update was found".into(),
+                ));
+            }
             if self.target != *root {
                 // The next run, under the new name, would not know these.
                 self.installation.remove_leftovers();
@@ -561,8 +592,7 @@ struct Limits {
     /// The bytes of its files.
     bytes: u64,
     /// The parts of its entries' paths: `App/bin/app` is three, as an entry
-    /// also makes the directories it is in. The path a hard link names counts
-    /// too, and what a `.zip`'s links lead to.
+    /// also makes the directories it is in. The path a link names counts too.
     parts: u64,
     /// The memory for what waits until its files are unpacked: a `.tar`'s
     /// directories and links.
@@ -800,10 +830,10 @@ fn unpack_tar(tar: impl std::io::Read, into: &Path, mut limits: Limits) -> std::
                 let target = entry
                     .link_name()?
                     .ok_or_else(|| std::io::Error::other("a link without a target"))?;
+                limits.take(target.as_os_str().as_encoded_bytes(), 0)?;
                 let target = if kind.is_symlink() {
                     Some(target.into_owned())
                 } else {
-                    limits.take(target.as_os_str().as_encoded_bytes(), 0)?;
                     // A second name of a link is one more link; of a file, it
                     // is made here.
                     links.get(&into.join(target)).cloned()
@@ -833,6 +863,13 @@ fn unpack_tar(tar: impl std::io::Read, into: &Path, mut limits: Limits) -> std::
         }
     }
     for (path, target) in links {
+        if !stays_inside(into, &path, &target) {
+            return Err(std::io::Error::other(format!(
+                "`{}` links to `{}`, which may be outside the archive",
+                path.display(),
+                target.display()
+            )));
+        }
         symlink(&target, &path)?;
     }
     // Last and deepest first: a directory's mode may not let files in.
@@ -2677,7 +2714,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zip_with_a_link_that_may_lead_outside_is_refused() {
+    fn an_archive_with_a_link_that_may_lead_outside_is_refused() {
         for target in [
             "../../out",
             "/out",
@@ -2702,25 +2739,47 @@ mod tests {
                 Entry::Link("App/link", target),
                 Entry::Link("App/z-link", "dir"),
             ];
-            let [_, zip] = archives_of(dir.path(), &entries);
-            let into = dir.path().join("into");
-            fs::create_dir(&into).unwrap();
-            let refused = unpack_at(&zip, &into, LIMITS).unwrap_err();
-            assert!(refused.to_string().contains("outside"), "{refused}");
-            assert!(fs::symlink_metadata(into.join("App/link")).is_err());
+            for archive in archives_of(dir.path(), &entries) {
+                let into = dir.path().join("into");
+                fs::create_dir(&into).unwrap();
+                let refused = unpack_at(&archive, &into, LIMITS).unwrap_err();
+                assert!(refused.to_string().contains("outside"), "{refused}");
+                assert!(fs::symlink_metadata(into.join("App/link")).is_err());
+                fs::remove_dir_all(&into).unwrap();
+            }
         }
     }
 
     #[test]
-    fn a_zip_with_a_link_to_a_too_deep_path_is_refused() {
+    #[cfg(unix)]
+    fn a_tar_hard_link_to_a_symlink_that_escapes_at_its_new_depth_is_refused() {
+        let dir = TempDir::new();
+        let entries = [
+            Entry::File("App/app"),
+            // Safe inside `App/sub`, but `../../app` escapes `into` from `App/`.
+            Entry::Link("App/sub/link", "../../app"),
+            Entry::HardLink("App/escape", "App/sub/link"),
+        ];
+        let [tar, _] = archives_of(dir.path(), &entries);
+        let into = dir.path().join("into");
+        fs::create_dir(&into).unwrap();
+        let refused = unpack_at(&tar, &into, LIMITS).unwrap_err();
+        assert!(refused.to_string().contains("outside"), "{refused}");
+        assert!(fs::symlink_metadata(into.join("App/escape")).is_err());
+    }
+
+    #[test]
+    fn an_archive_with_a_link_to_a_too_deep_path_is_refused() {
         let dir = TempDir::new();
         let target = format!("{}app", "a/../".repeat(MAX_DEPTH));
         let entries = [Entry::File("App/a/f"), Entry::Link("App/link", &target)];
-        let [_, zip] = archives_of(dir.path(), &entries);
-        let into = dir.path().join("into");
-        fs::create_dir(&into).unwrap();
-        let refused = unpack_at(&zip, &into, LIMITS).unwrap_err();
-        assert!(refused.to_string().contains("too deep"), "{refused}");
+        for archive in archives_of(dir.path(), &entries) {
+            let into = dir.path().join("into");
+            fs::create_dir(&into).unwrap();
+            let refused = unpack_at(&archive, &into, LIMITS).unwrap_err();
+            assert!(refused.to_string().contains("too deep"), "{refused}");
+            fs::remove_dir_all(&into).unwrap();
+        }
     }
 
     /// A drive in the middle of a path would replace the directory it goes to.
@@ -2947,6 +3006,48 @@ mod tests {
         let staged = installation.stage_verified(&archive, &crate::sha256(&bytes), None);
         staged.unwrap().finish().unwrap();
         assert_eq!(version(&root), "2.0.0");
+    }
+
+    /// An update found or staged before something else updated the app is
+    /// refused: finishing it would put the older version back.
+    #[test]
+    fn an_update_does_not_replace_an_app_changed_meanwhile() {
+        let dir = TempDir::new();
+        // Each version has its own configuration, as `nsh package` writes it.
+        let config = |version: &str| format!("{{\"version\":\"{version}\"}}").into_bytes();
+        let app = |at: &Path, version: &str| {
+            let (root, exe) = package(at, name(), "com.example.app", version);
+            let held = resources(&root).join("assets").join(crate::CONFIG_ASSET);
+            fs::write(held, config(version)).unwrap();
+            sign(&root);
+            (root, exe)
+        };
+        let archive = |version: &str| {
+            let build = dir.path().join(format!("build-{version}"));
+            let (new, _) = app(&build, version);
+            tar_gz(&build, &new, "new.tar.gz")
+        };
+        let (root, exe) = app(dir.path(), "1.0.0");
+        let (second, third) = (archive("2.0.0"), archive("3.0.0"));
+        let find = || Installation::of(&exe, "com.example.app", &config("1.0.0"));
+        let (waiting, other) = (find().unwrap(), find().unwrap());
+
+        let staged = waiting.stage(&second).unwrap();
+        other.install(&third).unwrap();
+        assert_eq!(version(&root), "3.0.0");
+
+        // Staged before the other update, then installed after it.
+        for refused in [staged.finish(), waiting.install(&second)] {
+            assert!(matches!(refused, Err(Error::Install(_))), "{refused:?}");
+            assert_eq!(version(&root), "3.0.0");
+            assert_eq!(left_beside(dir.path()), Vec::<String>::new());
+        }
+
+        // A build without the updater holds no configuration.
+        fs::remove_file(resources(&root).join("assets").join(crate::CONFIG_ASSET)).unwrap();
+        let refused = waiting.install(&second);
+        assert!(matches!(refused, Err(Error::Install(_))), "{refused:?}");
+        assert_eq!(version(&root), "3.0.0");
     }
 
     #[test]

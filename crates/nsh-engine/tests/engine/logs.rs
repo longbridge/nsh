@@ -26,6 +26,10 @@ impl log::Log for Capture {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
+            // (Why an app does not compile on nshs is only logged.)
+            if crate::vm::nshs() && record.level() == log::Level::Error {
+                eprintln!("{}", record.args());
+            }
             LINES.lock().unwrap().push((
                 record.level() == log::Level::Error,
                 std::thread::current().id(),
@@ -39,7 +43,8 @@ impl log::Log for Capture {
 
 static CAPTURE: Capture = Capture;
 
-/// Captures from here on (installed once).
+/// Captures from here on (installed once: the process has one logger, so no
+/// test may install another).
 pub(crate) fn capture() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {

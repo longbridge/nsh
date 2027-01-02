@@ -10,10 +10,13 @@ mod next_steps;
 mod nshm;
 #[cfg(unix)]
 mod open_files;
-mod platform;
 #[cfg(unix)]
 mod output_links;
+mod platform;
 #[cfg(unix)]
 mod runtime;
+#[cfg(unix)]
+#[path = "../../src/test_program.rs"]
+mod test_program;
 #[cfg(unix)]
 mod tui;

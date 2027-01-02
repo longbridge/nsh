@@ -244,6 +244,30 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Gives the Quit items of a menu the app shows their key on this
+    /// platform ([`MenuRole::quit_shortcut`]), unless they have their own or
+    /// another item of the menu has that key.
+    ///
+    /// [`MenuRole::quit_shortcut`]: crate::desktop::MenuRole::quit_shortcut
+    pub(super) fn give_quit_shortcut(&self, desktop: &mut crate::desktop::DesktopCommand) {
+        use crate::desktop::{DesktopCommand, MenuItem, MenuRole};
+        let menu = match desktop {
+            DesktopCommand::SetMenu(Some(items)) | DesktopCommand::PopupMenu { items, .. } => items,
+            DesktopCommand::SetTray(Some(tray)) => &mut tray.menu,
+            _ => return,
+        };
+        let environment = &self.components.environment;
+        let terminal = environment.idiom == crate::platform::Idiom::Terminal;
+        let Some(quit) = MenuRole::quit_shortcut(environment.os, terminal) else {
+            return;
+        };
+        if MenuItem::lacks_quit(menu, &quit) {
+            let mut items = menu.to_vec();
+            MenuItem::give_quit(&mut items, quit);
+            *menu = items.into();
+        }
+    }
+
     /// Whether node `key` is a web view and `url` a `javascript:` address,
     /// which is then reported as refused.
     fn is_script_page(&mut self, key: Key, url: &str) -> bool {
@@ -496,8 +520,9 @@ impl<M: TextEngine> Core<M> {
             && !hosts.allows(url)
         {
             return Some(format!(
-                "the download {url} is not granted: the web view's `allowNavigation` does not \
-                 name its host"
+                "the download from {} is not granted: the web view's `allowNavigation` does not \
+                 name its host",
+                crate::access::shown_url(url)
             ));
         }
         let granted = self.access.is_unrestricted()
@@ -505,7 +530,7 @@ impl<M: TextEngine> Core<M> {
                 .access
                 .allows_webview_with(url, props.and_then(|p| p.allow_origin.as_ref()))
             || key.is_some_and(|key| self.serves_web_url(key, url));
-        (!granted).then(|| super::not_granted("the download", url, "webview.hosts"))
+        (!granted).then(|| super::not_granted("the download from", url, "webview.hosts"))
     }
 
     /// Whether the platform's web views serve URL schemes: Android's and
@@ -2363,6 +2388,9 @@ impl<M: TextEngine> Core<M> {
                 if props.focusable != value {
                     props.focusable = value;
                     flags |= dirty::VIEW_PROPS;
+                    self.mark_relations_dirty();
+                    self.tab_beside.goes_stale();
+                    self.note_tab_stop(key);
                 }
             }
             Prop::KeyCapture(value) => {
@@ -2459,6 +2487,7 @@ impl<M: TextEngine> Core<M> {
                     } else {
                         dirty::VIEW_PROPS
                     };
+                    self.mark_relations_dirty();
                 }
                 if states_changed {
                     if flags != 0 {
@@ -2887,9 +2916,10 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Value(value) => {
                 if let Some(input) = node.input.as_mut() {
-                    input.value_set = true;
+                    // Its first value takes no text's place.
+                    let shown = std::mem::replace(&mut input.value_set, true) && node.created;
                     if input.value != value {
-                        input.value = value;
+                        input.replace_value(value, shown);
                         flags |= dirty::INPUT_VALUE;
                         self.measure_input(key);
                     }
@@ -2953,12 +2983,19 @@ impl<M: TextEngine> Core<M> {
                         c.spell_check = on;
                         false
                     }
+                    Prop::CorrectOnPress(on) => {
+                        c.correct_on_press = on;
+                        false
+                    }
                     Prop::MaxLength(len) => {
                         c.max_length = len;
                         false
                     }
                     Prop::Readonly(on) => {
-                        c.editable = !on;
+                        if c.editable == on {
+                            c.editable = !on;
+                            self.tab_beside.goes_stale();
+                        }
                         false
                     }
                     Prop::SubmitBehavior(behavior) => {
