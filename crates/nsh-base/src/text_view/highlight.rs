@@ -27,7 +27,7 @@ use std::{ops::Range, rc::Rc};
 use nsh_core::element::AnyElement;
 
 #[cfg(feature = "highlight")]
-pub(super) use self::syntect_highlighter::{built_in, highlighted_now};
+pub(super) use self::syntect_highlighter::{HighlightedLater, built_in};
 #[cfg(all(feature = "highlight", feature = "rich-editor"))]
 pub(crate) use self::syntect_highlighter::{tokens_later, tokens_now};
 use crate::syntax::Token;
@@ -61,10 +61,20 @@ pub(super) fn built_in(_: &super::CodeBlock) -> Option<Vec<nsh_core::element::An
     None
 }
 
-/// Without the feature no block has tokens: code blocks are made whole.
+/// The tokens of a streamed code block that take long to get, made off the
+/// engine thread: none without the feature.
 #[cfg(not(feature = "highlight"))]
-pub(super) fn highlighted_now(_: &super::CodeBlock) -> Option<SharedTokens> {
-    None
+pub(super) struct HighlightedLater;
+
+#[cfg(not(feature = "highlight"))]
+impl HighlightedLater {
+    pub(super) fn new() -> Self {
+        Self
+    }
+
+    pub(super) fn tokens(&self, _: &super::CodeBlock) -> Option<(SharedTokens, bool)> {
+        None
+    }
 }
 
 /// `code` in spans styled by its `tokens` (byte ranges of it, in order, not
@@ -88,11 +98,59 @@ pub(super) fn spans(code: &str, tokens: &[(Range<usize>, Token)]) -> Vec<AnyElem
     out
 }
 
-/// The runs a streamed code block's lines are shown in ([`CodeParts`]), by
-/// the number of lines each ends at a whole multiple of: the first run's
-/// spans are made again every 256 lines, the second's every 16, and the
-/// last's, the lines still being written, with every token.
+/// How many lines of a streamed code block one of its texts holds: what an
+/// update lays out and draws again at most. Five lines of the built-in size
+/// are a whole number of points high, so texts of a multiple of them stand
+/// exactly where the lines of one text would.
+const CHUNK_LINES: usize = 40;
+
+/// The runs the lines of a text of a streamed code block are in
+/// ([`CodeChunk`]), by the number of lines each ends at a whole multiple of:
+/// the first run's spans are made again every 256 lines (in a block kept in
+/// one text), the second's every 16, and the last's, the lines still being
+/// written, with every token.
 const PART_LINES: [usize; 2] = [256, 16];
+
+/// Where the text of a streamed code block that starts at byte `start` of
+/// `code` ends, before a line break and with no blank line on either side of
+/// it; `None` for the last, which the stream goes on in. A text only grows
+/// and its lines never move to another, which keeps a selection that ends in
+/// it while the stream goes on. Code with carriage returns is in one: a text
+/// would end in one.
+fn chunk_end(code: &str, start: usize) -> Option<usize> {
+    let mut from = start;
+    for (line, (at, _)) in code[start..].match_indices('\n').enumerate() {
+        let next = start + at + 1;
+        // Not after a blank line: whether a break at a text's end leaves
+        // room for a line differs between the text engines. Nor before one:
+        // the web gives an empty line's break to the line above it in its
+        // text, and a copy would lose that of a text's first. Code with a
+        // blank line after each of its lines is thus in one text.
+        let lines = &code[from..next];
+        if line + 1 >= CHUNK_LINES
+            && code[next..].starts_with(|c| !matches!(c, '\n' | '\r'))
+            && !lines.ends_with("\r\n")
+            && !lines.trim().is_empty()
+        {
+            return Some(next - 1);
+        }
+        from = next;
+    }
+    None
+}
+
+/// The lines of `code` in the texts it is shown in while it streams, each
+/// without its last line break: the next text starts on a line of its own,
+/// and a copy breaks the line between the two.
+pub(super) fn chunks(code: &str) -> impl Iterator<Item = &str> {
+    let mut next = Some(0);
+    std::iter::from_fn(move || {
+        let start = next?;
+        let end = chunk_end(code, start);
+        next = end.map(|end| end + 1);
+        Some(&code[start..end.unwrap_or(code.len())])
+    })
+}
 
 /// Lines of a streamed code block and their tokens (byte ranges in those
 /// lines), compared by pointer: their spans are made again only for a new
@@ -140,49 +198,137 @@ impl CodePart {
     }
 }
 
-/// A streamed code block's lines in the runs [`PART_LINES`] cuts them in,
-/// kept from one version of its code to the next (`Cx::streaming_code`). A
-/// part is the one made before while it and every line before it read the
-/// same: its tokens are then the same too, as the parser reads a line from
-/// the state the lines before it leave.
-#[derive(Default)]
-pub(super) struct CodeParts(Vec<(Range<usize>, CodePart)>);
+/// The lines of a streamed code block in one of its texts ([`chunk_end`]).
+#[derive(Clone, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) struct CodeChunk {
+    /// Its place among the block's.
+    pub(super) index: usize,
+    /// Where its lines are in the code.
+    range: Range<usize>,
+    /// Its lines in the runs [`PART_LINES`] cuts them in.
+    pub(super) parts: [CodePart; CodeChunk::PARTS],
+    /// Whether it is the block's last.
+    pub(super) last: bool,
+}
 
-impl CodeParts {
-    /// How many parts a block's lines are in.
-    pub(super) const COUNT: usize = PART_LINES.len() + 1;
+impl CodeChunk {
+    /// How many parts its lines are in.
+    pub(super) const PARTS: usize = PART_LINES.len() + 1;
 
-    /// The parts of `code`, whose tokens are `tokens`.
-    pub(super) fn update(&mut self, code: &str, tokens: &[(Range<usize>, Token)]) -> Vec<CodePart> {
-        let [first, second] = part_ends(code);
-        let ranges = [0..first, first..second, second..code.len()];
+    /// Chunk `index` of `code` at `range`; it keeps the parts of `old`, the
+    /// chunk that was there, that read the same.
+    fn new(
+        code: &str,
+        tokens: &[(Range<usize>, Token)],
+        index: usize,
+        (range, last): (Range<usize>, bool),
+        old: Option<&CodeChunk>,
+    ) -> Self {
+        let [first, second] = part_ends(&code[range.clone()]).map(|end| range.start + end);
+        let ends = [range.start, first, second, range.end];
+        let old = old.filter(|old| old.range.start == range.start);
         let mut same = true;
-        for (i, range) in ranges.into_iter().enumerate() {
-            same = same
-                && self
-                    .0
-                    .get(i)
-                    .is_some_and(|(kept, part)| *kept == range && part.0.0 == code[range.clone()]);
-            if !same {
-                let part = (range.clone(), CodePart::new(code, range, tokens));
-                match self.0.get_mut(i) {
-                    Some(kept) => *kept = part,
-                    None => self.0.push(part),
-                }
+        let parts = std::array::from_fn(|i| {
+            let run = ends[i]..ends[i + 1];
+            let kept = old.map(|old| &old.parts[i]);
+            same = same && kept.is_some_and(|kept| kept.0.0 == code[run.clone()]);
+            match kept {
+                Some(kept) if same => kept.clone(),
+                _ => CodePart::new(code, run, tokens),
             }
+        });
+        Self {
+            index,
+            range,
+            parts,
+            last,
         }
-        self.current()
     }
 
-    /// The parts made last.
-    pub(super) fn current(&self) -> Vec<CodePart> {
-        self.0.iter().map(|(_, part)| part.clone()).collect()
+    /// What its text shows.
+    #[cfg(test)]
+    fn text(&self) -> String {
+        self.parts.iter().map(CodePart::text).collect()
+    }
+
+    /// Whether `code` still has its lines where they are, with more after
+    /// them that a chunk can start with ([`chunk_end`]).
+    fn settled_in(&self, code: &str) -> bool {
+        let after = code.as_bytes().get(self.range.end..);
+        let goes_on = matches!(after, Some([b'\n', next, ..]) if !matches!(next, b'\n' | b'\r'));
+        if self.last || !goes_on {
+            return false;
+        }
+        let mut at = self.range.start;
+        self.parts.iter().all(|part| {
+            let from = at;
+            at += part.0.0.len();
+            code.as_bytes()[from..at] == *part.0.0.as_bytes()
+        })
     }
 }
 
-/// Where the parts of `code` before its last end: after the last line whose
-/// number is a whole multiple of each of [`PART_LINES`] (0 before there is
-/// one).
+/// A streamed code block's lines in the texts that show them, kept from one
+/// version of its code to the next (`Cx::streaming_code`). A chunk or a part
+/// is the one made before while it and every line before it read the same:
+/// its tokens are then the same too, as the parser reads a line from the
+/// state the lines before it leave.
+pub(super) struct CodeChunks {
+    chunks: Vec<CodeChunk>,
+    /// Whether all the lines are in one.
+    whole: bool,
+    /// Whether they were made with all the tokens.
+    all: bool,
+}
+
+impl CodeChunks {
+    /// None yet; all the lines go in one when `whole`.
+    pub(super) fn new(whole: bool) -> Self {
+        Self {
+            chunks: Vec::new(),
+            whole,
+            all: true,
+        }
+    }
+
+    /// The chunks of `code`, whose tokens are `tokens` (`all` of them, or
+    /// those known so far): at least one.
+    pub(super) fn update(
+        &mut self,
+        code: &str,
+        tokens: &[(Range<usize>, Token)],
+        all: bool,
+    ) -> &[CodeChunk] {
+        if !(std::mem::replace(&mut self.all, all) && all) {
+            // The same lines may have other tokens now.
+            self.chunks.clear();
+        }
+        let chunks = &mut self.chunks;
+        let settled = chunks.iter().take_while(|c| c.settled_in(code)).count();
+        let old = chunks.get(settled).cloned();
+        chunks.truncate(settled);
+        let mut next = Some(chunks.last().map_or(0, |c| c.range.end + 1));
+        while let Some(start) = next {
+            let end = (!self.whole).then(|| chunk_end(code, start)).flatten();
+            let index = chunks.len();
+            let old = old.as_ref().filter(|_| index == settled);
+            let range = (start..end.unwrap_or(code.len()), end.is_none());
+            chunks.push(CodeChunk::new(code, tokens, index, range, old));
+            next = end.map(|end| end + 1);
+        }
+        chunks
+    }
+
+    /// The chunks made last.
+    pub(super) fn current(&self) -> &[CodeChunk] {
+        &self.chunks
+    }
+}
+
+/// Where the parts of `code`, the lines of a chunk, before its last end:
+/// after the last line whose number is a whole multiple of each of
+/// [`PART_LINES`] (0 before there is one).
 fn part_ends(code: &str) -> [usize; 2] {
     let mut ends = [0; 2];
     for (line, (at, _)) in code.match_indices('\n').enumerate() {
@@ -198,8 +344,9 @@ fn part_ends(code: &str) -> [usize; 2] {
 #[cfg(feature = "highlight")]
 mod syntect_highlighter {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         ops::Range,
+        rc::Rc,
         sync::{Mutex, MutexGuard},
         time::Duration,
     };
@@ -298,24 +445,82 @@ mod syntect_highlighter {
         };
         let source = code.code.clone();
         let highlighted = signal(SharedTokens::from(partial));
-        later(language.to_owned(), source.clone(), highlighted);
+        later(language.to_owned(), source.clone(), move |_, tokens| {
+            highlighted.set(tokens);
+        });
         Some(vec![dynamic(move || {
             highlighted.with(|tokens| spans(&source, tokens))
         })])
     }
 
-    /// The tokens of `code` when the built-in highlighter has them at once,
-    /// on `built_in`'s per-block budget (a streamed block's parts,
-    /// `Cx::streaming_code`); `None` for a block it leaves plain or would
-    /// color later. Exempt from the shared per-frame budget so a live
-    /// streaming block does not drop off `StreamedCode` when static blocks
-    /// mount in the same frame.
-    pub(in crate::text_view) fn highlighted_now(code: &CodeBlock) -> Option<SharedTokens> {
-        let language = code.language.as_deref()?.trim();
-        if plain(language) || !loaded() {
-            return None;
+    /// The tokens of a streamed code block (`Cx::streaming_code`), those that
+    /// take long to get made off the engine thread as `built_in`'s are, one
+    /// version of the code at a time.
+    pub(in crate::text_view) struct HighlightedLater {
+        /// What the tasks are of: what asks for the tokens is made again
+        /// before they are there, which would end them.
+        owner: Owner,
+        busy: Rc<Cell<bool>>,
+        /// The tokens made last, with the language and the code they are of.
+        made: Signal<Option<(String, String, SharedTokens)>>,
+    }
+
+    impl HighlightedLater {
+        pub(in crate::text_view) fn new() -> Self {
+            Self {
+                owner: Owner::current(),
+                busy: Rc::default(),
+                made: signal(None),
+            }
         }
-        now_with_budget(find_syntax(language)?, &code.code, false).ok()
+
+        /// The tokens of `code` and whether these are all of them: until
+        /// then, those of a part it starts with, and what reads them is told
+        /// when the rest are there. `None` for a block `built_in` leaves
+        /// plain. Exempt from the shared per-frame budget, so a live block
+        /// is not colored late when static ones mount in the same frame.
+        pub(in crate::text_view) fn tokens(
+            &self,
+            code: &CodeBlock,
+        ) -> Option<(SharedTokens, bool)> {
+            let language = code.language.as_deref()?.trim();
+            if plain(language) {
+                return None;
+            }
+            let partial = if loaded() {
+                match now_with_budget(find_syntax(language)?, &code.code, false) {
+                    Ok(tokens) => return Some((tokens, true)),
+                    Err(partial) => partial,
+                }
+            } else {
+                Tokens::new()
+            };
+            // The cache may have let go of them already.
+            let made = self.made.with(|made| {
+                let (of, source, tokens) = made.as_ref()?;
+                (of == language && *source == code.code).then(|| tokens.clone())
+            });
+            if let Some(tokens) = made {
+                return Some((tokens, true));
+            }
+            // Those of an older version, when they are there, leave less to
+            // do for this one, which is then asked for again.
+            if !self.busy.replace(true) {
+                let (busy, made) = (self.busy.clone(), self.made);
+                let of = language.to_owned();
+                self.owner.run(|| {
+                    later(
+                        language.to_owned(),
+                        code.code.clone(),
+                        move |code, tokens| {
+                            busy.set(false);
+                            made.set(Some((of, code, tokens)));
+                        },
+                    );
+                });
+            }
+            Some((partial.into(), false))
+        }
     }
 
     /// The tokens of `code` when they cost little to get here, else the
@@ -352,12 +557,17 @@ mod syntect_highlighter {
         Ok(lock().finish(job))
     }
 
-    /// Highlights `code` off the engine thread and sets `highlighted`.
+    /// Highlights `code` off the engine thread and hands it and its tokens to
+    /// `done`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn later(language: String, code: String, highlighted: Signal<SharedTokens>) {
+    fn later(language: String, code: String, done: impl FnOnce(String, SharedTokens) + 'static) {
         spawn(async move {
-            if let Ok(tokens) = blocking(move || tokens(&language, &code)).await {
-                highlighted.set(tokens);
+            let made = blocking(move || {
+                let tokens = tokens(&language, &code);
+                (code, tokens)
+            });
+            if let Ok((code, tokens)) = made.await {
+                done(code, tokens);
             }
         });
     }
@@ -366,10 +576,11 @@ mod syntect_highlighter {
     /// frame that shows it plain, once the syntaxes have come from the
     /// page; without them it stays plain.
     #[cfg(target_arch = "wasm32")]
-    fn later(language: String, code: String, highlighted: Signal<SharedTokens>) {
+    fn later(language: String, code: String, done: impl FnOnce(String, SharedTokens) + 'static) {
         spawn(async move {
             if crate::syntax::load_async().await {
-                highlighted.set(tokens(&language, &code));
+                let tokens = tokens(&language, &code);
+                done(code, tokens);
             }
         });
     }
@@ -643,7 +854,11 @@ mod syntect_highlighter {
                 assert_eq!(token_of(&tokens, json, key), Some(Token::Attr), "{key}");
             }
             for value in [r#""value""#, r#""item""#, r#""end""#] {
-                assert_eq!(token_of(&tokens, json, value), Some(Token::String), "{value}");
+                assert_eq!(
+                    token_of(&tokens, json, value),
+                    Some(Token::String),
+                    "{value}"
+                );
             }
             assert_eq!(token_of(&tokens, json, "1"), Some(Token::Number));
         }
@@ -926,13 +1141,8 @@ mod syntect_highlighter {
                 now(syntax, cached_code).is_ok(),
                 "cached static block still returns immediately when frame budget is exhausted"
             );
-            let streamed_block = CodeBlock {
-                language: Some("json".to_owned()),
-                code: streamed_code.to_owned(),
-                ..Default::default()
-            };
             assert!(
-                highlighted_now(&streamed_block).is_some(),
+                now_with_budget(syntax, streamed_code, false).is_ok(),
                 "live streamed block stays on StreamedCode even when static frame budget is exhausted"
             );
 
@@ -1021,12 +1231,7 @@ mod syntect_highlighter {
 
                     // A simultaneously streaming reply adds one line in the same frame.
                     streamed_buf.push_str(&format!("    let step_{commit} = {commit};\n"));
-                    let streamed = CodeBlock {
-                        language: Some("rust".to_owned()),
-                        code: streamed_buf.clone(),
-                        ..Default::default()
-                    };
-                    if highlighted_now(&streamed).is_some() {
+                    if now_with_budget(find_syntax("rust").unwrap(), &streamed_buf, false).is_ok() {
                         streamed_kept += 1;
                     }
 
@@ -1237,8 +1442,8 @@ mod syntect_highlighter {
 
         /// A code block streamed 24 bytes at a time: the spans made on each
         /// update for all of its code (`Cx::code_block`), or only for the
-        /// parts that changed (`CodeParts`, `Cx::streaming_code`) with the
-        /// parts' own upkeep. The tokens are the same both ways and not
+        /// parts that changed (`CodeChunks`, `Cx::streaming_code`) with the
+        /// chunks' own upkeep. The tokens are the same both ways and not
         /// timed; the core's reconciling of the spans made is not included.
         /// `cargo test --release -p nsh-base --lib bench_streamed_code -- --ignored --nocapture`
         #[test]
@@ -1246,7 +1451,7 @@ mod syntect_highlighter {
         fn bench_streamed_code() {
             use std::time::{Duration, Instant};
 
-            use super::super::{CodePart, CodeParts};
+            use super::super::{CodeChunks, CodePart};
             let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
             let source =
                 std::fs::read_to_string(format!("{root}crates/nsh-base/src/text_view/view.rs"))
@@ -1261,7 +1466,7 @@ mod syntect_highlighter {
                 cuts.push(code.len());
                 let (mut all, mut all_spans) = (Duration::ZERO, 0);
                 let (mut parted, mut parted_spans) = (Duration::ZERO, 0);
-                let mut parts = CodeParts::default();
+                let mut chunks = CodeChunks::new(false);
                 let mut shown: Vec<CodePart> = Vec::new();
                 for &cut in &cuts {
                     let code = &code[..cut];
@@ -1272,7 +1477,11 @@ mod syntect_highlighter {
                     all_spans += made.len();
                     drop(made);
                     let start = Instant::now();
-                    let now = parts.update(code, &tokens);
+                    let now: Vec<CodePart> = chunks
+                        .update(code, &tokens, true)
+                        .iter()
+                        .flat_map(|chunk| chunk.parts.clone())
+                        .collect();
                     let made: Vec<AnyElement> = now
                         .iter()
                         .enumerate()
@@ -1351,6 +1560,26 @@ mod part_tests {
         out
     }
 
+    /// The lines of each of `chunks`.
+    fn lines(chunks: &[CodeChunk]) -> Vec<usize> {
+        chunks
+            .iter()
+            .map(|c| c.text().matches('\n').count() + usize::from(!c.last))
+            .collect()
+    }
+
+    /// What `chunks` show, a line break between two.
+    fn shown(chunks: &[CodeChunk]) -> String {
+        let texts: Vec<String> = chunks.iter().map(CodeChunk::text).collect();
+        texts.join("\n")
+    }
+
+    fn chunks_of(code: &str) -> Vec<CodeChunk> {
+        CodeChunks::new(false)
+            .update(code, &tokens(code), true)
+            .to_vec()
+    }
+
     #[test]
     fn parts_end_after_whole_runs_of_lines() {
         let code = program(600);
@@ -1368,48 +1597,113 @@ mod part_tests {
         assert_eq!(part_ends(&code[..after(300)]), [after(256), after(288)]);
     }
 
-    /// A block streamed a few bytes at a time: its parts spell it, each
-    /// byte with its token, and a part whose lines did not move is the one
-    /// made before.
     #[test]
-    fn streamed_parts_spell_the_code_and_keep_settled_lines() {
+    fn a_chunk_ends_once_there_is_a_line_after_its_last() {
         let code = program(600);
-        let mut parts = CodeParts::default();
-        let mut before: Vec<CodePart> = Vec::new();
-        let mut ends_before = [0; 2];
+        let after = |n: usize| {
+            code.match_indices('\n')
+                .nth(n - 1)
+                .map_or(0, |(i, _)| i + 1)
+        };
+        for (end, expected) in [
+            (0, vec![0]),
+            (after(39), vec![39]),
+            (after(40), vec![40]),
+            (after(40) + 1, vec![40, 0]),
+            (after(81), vec![40, 40, 1]),
+            (code.len(), vec![40; 15]),
+        ] {
+            let chunks = chunks_of(&code[..end]);
+            assert!(super::chunks(&code[..end]).eq(chunks.iter().map(CodeChunk::text)));
+            assert_eq!(lines(&chunks), expected, "at {end}");
+            assert_eq!(shown(&chunks), code[..end]);
+            assert!(
+                chunks
+                    .iter()
+                    .enumerate()
+                    .all(|(i, c)| c.index == i && c.last == (i + 1 == chunks.len()))
+            );
+        }
+    }
+
+    /// A break at a text's end leaves room for a line in some engines only:
+    /// no chunk ends in a blank line, which goes on until one that is not.
+    #[test]
+    fn a_chunk_goes_on_past_blank_lines() {
+        let code = format!("{}{}{}", program(38), "\n \n\t\n\n", program(50));
+        let chunks = chunks_of(&code);
+        assert_eq!(lines(&chunks), [43, 40, 9]);
+        assert_eq!(shown(&chunks), code);
+        // Nor does one start with a blank line.
+        let code = format!("{}\n\n{}", program(40), program(50));
+        assert_eq!(lines(&chunks_of(&code)), [43, 40, 9]);
+        assert_eq!(shown(&chunks_of(&code)), code);
+        assert_eq!(chunks_of(&format!("{}\n", program(40))).len(), 1);
+        assert_eq!(chunks_of(&format!("{}\r\nx", program(40))).len(), 1);
+        assert_eq!(chunks_of(&program(50).replace('\n', "\r\n")).len(), 1);
+        let blank = "\n".repeat(200);
+        assert_eq!(chunks_of(&blank).len(), 1);
+    }
+
+    /// A block streamed a few bytes at a time: its chunks spell it, each
+    /// byte with its token, and every chunk but the one being written is the
+    /// one made before.
+    #[test]
+    fn streamed_chunks_spell_the_code_and_keep_settled_lines() {
+        let code = program(300);
+        let (mut kept, mut whole) = (CodeChunks::new(false), CodeChunks::new(true));
+        let mut before: Vec<CodeChunk> = Vec::new();
+        let (mut tails, mut updates) = (0, 0);
         for end in (1..code.len()).step_by(7).chain([code.len()]) {
-            let shown = &code[..end];
-            let tokens = tokens(shown);
-            let now = parts.update(shown, &tokens);
-            assert_eq!(now.len(), CodeParts::COUNT);
-            let text: String = now.iter().map(|part| part.text()).collect();
-            assert_eq!(text, shown);
+            let (code, tokens) = (&code[..end], tokens(&code[..end]));
+            let now = kept.update(code, &tokens, true).to_vec();
+            assert_eq!(shown(&now), code);
+            let one = whole.update(code, &tokens, true);
+            assert_eq!((one.len(), one[0].text().as_str()), (1, code));
             let bytes: Vec<Option<Token>> = now
                 .iter()
-                .flat_map(|part| styled(part.text(), part.tokens()))
+                .flat_map(|chunk| {
+                    let mut bytes: Vec<Option<Token>> = chunk
+                        .parts
+                        .iter()
+                        .flat_map(|part| styled(part.text(), part.tokens()))
+                        .collect();
+                    if !chunk.last {
+                        bytes.push(styled(code, &tokens)[chunk.range.end]);
+                    }
+                    bytes
+                })
                 .collect();
-            assert_eq!(bytes, styled(shown, &tokens), "at {end}");
-            let ends = part_ends(shown);
-            if !before.is_empty() {
-                assert_eq!(
-                    now[0] == before[0],
-                    ends[0] == ends_before[0],
-                    "first part at {end}"
-                );
-                assert_eq!(
-                    now[1] == before[1],
-                    ends == ends_before,
-                    "second part at {end}"
-                );
+            assert_eq!(bytes, styled(code, &tokens), "at {end}");
+            let settled = before.len().saturating_sub(1);
+            assert_eq!(now[..settled], before[..settled], "at {end}");
+            if let (Some(old), Some(new)) = (before.get(settled), now.get(settled)) {
+                // What it showed stays at its start: a selection in it does.
+                assert!(new.text().starts_with(old.text().trim_end_matches('\n')));
+                updates += 1;
+                tails += usize::from(new.parts[..2] == old.parts[..2]);
             }
             before = now;
-            ends_before = ends;
         }
-        // An edit before the parts' lines makes them all again.
+        // Most updates make the last few lines again and nothing else.
+        assert!(tails * 10 > updates * 8, "{tails} of {updates}");
+        // An edit before the chunks' lines makes them all again.
         let edited = format!("x{}", &code[1..]);
-        let now = parts.update(&edited, &tokens(&edited));
-        assert!(now.iter().zip(&before).all(|(a, b)| a != b));
-        // The same code again keeps them all.
-        assert_eq!(parts.update(&edited, &tokens(&edited)), now);
+        let now = kept.update(&edited, &tokens(&edited), true).to_vec();
+        assert!(now.iter().zip(&before).all(|(a, b)| a.parts != b.parts));
+        // A blank line put where a chunk ended goes to that chunk.
+        let end = now[0].range.end;
+        let spaced = format!("{}\n{}", &edited[..end], &edited[end..]);
+        let apart = kept.update(&spaced, &tokens(&spaced), true).to_vec();
+        assert_eq!(shown(&apart), spaced);
+        assert!(super::chunks(&spaced).eq(apart.iter().map(CodeChunk::text)));
+        let now = kept.update(&edited, &tokens(&edited), true).to_vec();
+        // The same code again keeps them all, and less of it the first ones.
+        assert_eq!(kept.update(&edited, &tokens(&edited), true), now);
+        let less = &edited[..now[2].range.start + 5];
+        let fewer = kept.update(less, &tokens(less), true).to_vec();
+        assert_eq!(fewer.len(), 3);
+        assert_eq!(fewer[..2], now[..2]);
+        assert_eq!(shown(&fewer), less);
     }
 }

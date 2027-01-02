@@ -247,16 +247,18 @@
   `SelectionTexts::continues` reads it): a copy gives the line whole, a triple click selects the whole line, and a
   double click takes a word the wrap cut across its parts. Every backend reads it from its text views' props (Android
   passes it to the model with the texts, `nativeSetTexts`); the web's copy joins such texts by nothing (the browser's
-  own selection takes the clicks). Positions are (text index, UTF-16 offset),
-  never inside a surrogate pair. A point outside every text is hit-tested in reading order: when it sits below a text
+  own selection takes the clicks). A component that lays one text out as several, each starting on a line of its own (a
+  streamed code block's), gives them all the same `ViewProps::document_line` instead: without a document, texts of one
+  line with no gap between them are one paragraph to a triple click, and a copy breaks the line between two.
+  Positions are (text index, UTF-16 offset), never inside a surrogate pair. A point outside every text is hit-tested in reading order: when it sits below a text
   in a closer, horizontally disjoint column than any text whose row contains it, it stays in that column (clamping to
   the vertically nearer text above or below in the column, but never a text below the end of the point's row, as
   the next row of a table whose wrapped cell makes this one taller); otherwise the horizontally nearest text on its row, above
   every text the first text's start, and between rows or below a column the vertically nearer edge in the point's
   column (falling back to document order when no column has width). Words are runs of letters, digits and `_`
   with the apostrophes inside them (`don't`), runs of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
-  a whole text. Desktops select as their single texts do (drag, double click words, triple click paragraphs, drags go
-  on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears, unless it is on a
+  a whole text, with those that show one text with it. Desktops select as their single texts do (drag, double click
+  words, triple click paragraphs, drags go on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears, unless it is on a
   link or a control that selects no text itself (`nsh_core::input::keeps_selection`), whose action may be about the
   selected text, as native buttons leave it; an `Editor`, pressed or focused by the app, ends it; a dialog over the
   selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`). When text

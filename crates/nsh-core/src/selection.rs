@@ -174,7 +174,10 @@ pub trait SelectionTexts {
     /// The line of [`Self::document`] text `i` shows, by its
     /// [`DocumentLine::id`] (the text's
     /// [`ViewProps::document_line`](crate::ViewProps::document_line)); the
-    /// parts of a wrapped line all name it.
+    /// parts of a wrapped line all name it. Without a document, texts one
+    /// right under the other that name the same line show one text: a
+    /// paragraph (a triple click) is all of them, and a copy breaks the
+    /// line between two.
     #[doc(hidden)]
     fn document_line(&self, i: usize) -> Option<u32> {
         let _ = i;
@@ -991,11 +994,7 @@ impl SelectionModel {
             };
             let place = match previous {
                 Some((before, _)) if before + 1 == i && continues(texts, i) => Place::Continues,
-                Some((_, previous))
-                    if previous.top() < frame.bottom() && frame.top() < previous.bottom() =>
-                {
-                    Place::Cell
-                }
+                Some((_, previous)) if on_one_row(previous, frame) => Place::Cell,
                 Some((_, previous)) => Place::Row {
                     gap: frame.top() - previous.bottom() >= BLOCK_BREAK,
                 },
@@ -1180,9 +1179,7 @@ fn copied_utf16_len_up_to(
             Some((before, _)) if before + 1 == i && continues(texts, i) => {
                 total += part_len;
             }
-            Some((_, prev_frame))
-                if prev_frame.top() < frame.bottom() && frame.top() < prev_frame.bottom() =>
-            {
+            Some((_, prev_frame)) if on_one_row(prev_frame, frame) => {
                 cur_row_cells += 1;
                 total += 1 + part_len;
             }
@@ -2145,10 +2142,9 @@ fn unit_at(
                 TextPosition::new(first + end_text, range.end - starts[end_text]),
             )
         }
-        // The whole line: the text and the texts it continues and that
-        // continue it.
+        // The whole line, or all the texts that show one text.
         Unit::Paragraph => {
-            let (first, last) = line_of(texts, pos.text);
+            let (first, last) = paragraph_of(texts, pos.text);
             (
                 TextPosition::new(first, 0),
                 TextPosition::new(last, utf16_len(texts.content(last))),
@@ -2161,6 +2157,15 @@ fn unit_at(
 /// between them, as between two paragraphs: wider than the spacing of a
 /// list's items or a text's lines, narrower than a paragraph's.
 pub const BLOCK_BREAK: Points = Points(8.0);
+
+/// Whether texts at `a` and `b` are side by side: their frames overlap
+/// vertically, by more than an edge that two texts one under the other share
+/// is rounded by for each of them (on a screen whose scale is no whole
+/// number).
+fn on_one_row(a: Bounds<Points>, b: Bounds<Points>) -> bool {
+    const ROUNDING: Points = Points(0.05);
+    a.top() + ROUNDING < b.bottom() && b.top() + ROUNDING < a.bottom()
+}
 
 /// The marker of a text whose frame is `frame`, given the last text that
 /// selection leaves out before it (`chrome`, its content and frame): that
@@ -2195,12 +2200,41 @@ fn continues(texts: &impl SelectionTexts, i: usize) -> bool {
 /// The first and last texts of the line text `i` is part of: it, the
 /// texts it continues and the texts that continue it.
 fn line_of(texts: &impl SelectionTexts, i: usize) -> (usize, usize) {
+    run_of(texts, i, |i| continues(texts, i))
+}
+
+/// The first and last texts of the paragraph text `i` is part of: its line,
+/// and where a component shows one text as several (a long streamed code
+/// block), all of those.
+fn paragraph_of(texts: &impl SelectionTexts, i: usize) -> (usize, usize) {
+    run_of(texts, i, |i| continues(texts, i) || goes_on(texts, i))
+}
+
+/// Whether text `i` goes on with the text before it on a line of its own:
+/// both name the same line ([`SelectionTexts::document_line`]) and no gap is
+/// between them. Two sides of a split diff, whose lines have the same
+/// names, are beside each other.
+fn goes_on(texts: &impl SelectionTexts, i: usize) -> bool {
+    // A text's height is rounded to whole points at most.
+    const ROUNDING: Points = Points(1.0);
+    let Some(before) = i.checked_sub(1) else {
+        return false;
+    };
+    let line = texts.document_line(i);
+    line.is_some()
+        && line == texts.document_line(before)
+        && (texts.frame(i).top() - texts.frame(before).bottom()).abs() <= ROUNDING
+}
+
+/// The first and last of the texts around text `i` that `joined` says go
+/// with the one before them.
+fn run_of(texts: &impl SelectionTexts, i: usize, joined: impl Fn(usize) -> bool) -> (usize, usize) {
     let mut first = i;
-    while continues(texts, first) {
+    while joined(first) {
         first -= 1;
     }
     let mut last = i;
-    while last + 1 < texts.len() && continues(texts, last + 1) {
+    while last + 1 < texts.len() && joined(last + 1) {
         last += 1;
     }
     (first, last)
@@ -2535,20 +2569,20 @@ fn line_edge(
 /// and the texts that continue it), or of the next or previous paragraph
 /// when it is there already.
 fn paragraph_step(texts: &impl SelectionTexts, pos: TextPosition, forward: bool) -> TextPosition {
-    let (first, last) = line_of(texts, pos.text);
+    let (first, last) = paragraph_of(texts, pos.text);
     if forward {
         let end = TextPosition::new(last, utf16_len(texts.content(last)));
         if pos < end || last + 1 >= texts.len() {
             return end;
         }
-        let (_, next) = line_of(texts, last + 1);
+        let (_, next) = paragraph_of(texts, last + 1);
         TextPosition::new(next, utf16_len(texts.content(next)))
     } else {
         let start = TextPosition::new(first, 0);
         if pos > start || first == 0 {
             return start;
         }
-        let (previous, _) = line_of(texts, first - 1);
+        let (previous, _) = paragraph_of(texts, first - 1);
         TextPosition::new(previous, 0)
     }
 }
@@ -3774,6 +3808,19 @@ mod tests {
         assert!(!model.press(&none, at(0.0, 0.0), 1, false));
     }
 
+    /// Texts one under the other whose shared edge a fractional scale rounds
+    /// are two lines of a copy, not two cells of a row.
+    #[test]
+    fn a_rounded_edge_between_texts_is_no_row() {
+        let texts = Fake::new(&[
+            ("ab", (0.0, 0.0, 80.0, 832.001)),
+            ("cd", (0.0, 832.0, 80.0, 20.0)),
+        ]);
+        let mut model = SelectionModel::new();
+        model.select_all(&texts);
+        assert_eq!(model.text(&texts), "ab\ncd");
+    }
+
     #[test]
     fn copies_rows_with_tabs_and_leaves_attachments_out() {
         let texts = Fake::new(&[
@@ -4568,6 +4615,118 @@ mod tests {
         // A text that continues none and that none continues: itself.
         model.press(&texts, at(8.0, 5.0), 3, false);
         assert_eq!(model.text(&texts), "first line");
+    }
+
+    /// Texts that name lines ([`SelectionTexts::document_line`]) without a
+    /// document that has them.
+    struct Named(Fake, Vec<Option<u32>>);
+
+    impl SelectionTexts for Named {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn content(&self, i: usize) -> &str {
+            self.0.content(i)
+        }
+
+        fn frame(&self, i: usize) -> Bounds<Points> {
+            self.0.frame(i)
+        }
+
+        fn offset_at(&self, i: usize, point: Point<Points>) -> u32 {
+            self.0.offset_at(i, point)
+        }
+
+        fn document_line(&self, i: usize) -> Option<u32> {
+            self.1[i]
+        }
+    }
+
+    /// Code in three texts one under the other, between two paragraphs.
+    fn code_in_texts() -> Named {
+        Named(
+            Fake::new(&[
+                ("before", (0.0, 0.0, 48.0, 20.0)),
+                ("one {\n\n  two", (16.0, 40.0, 80.0, 60.0)),
+                ("three\nfour", (16.0, 100.0, 48.0, 40.0)),
+                // Its edge rounded up.
+                ("}", (16.0, 140.5, 48.0, 20.0)),
+                ("after", (0.0, 180.0, 48.0, 20.0)),
+            ]),
+            vec![None, Some(7), Some(7), Some(7), None],
+        )
+    }
+
+    #[test]
+    fn a_triple_click_selects_all_the_texts_that_show_one() {
+        const CODE: &str = "one {\n\n  two\nthree\nfour\n}";
+        let texts = code_in_texts();
+        let mut model = SelectionModel::new();
+        for y in [45.0, 65.0, 85.0, 105.0, 125.0, 145.0] {
+            model.press(&texts, at(20.0, y), 3, false);
+            assert_eq!(model.bounds(), Some((pos(1, 0), pos(3, 1))), "at {y}");
+            assert_eq!(model.text(&texts), CODE);
+        }
+        // Drags go on by paragraphs, from all of it.
+        model.drag(&texts, at(8.0, 185.0));
+        assert_eq!(model.text(&texts), format!("{CODE}\n\nafter"));
+        model.drag(&texts, at(8.0, 5.0));
+        assert_eq!(model.text(&texts), format!("before\n\n{CODE}"));
+        // By the keys too.
+        model.press(&texts, at(32.0, 105.0), 1, false);
+        model.extend(&texts, Movement::Paragraph, Direction::Forward);
+        assert_eq!(model.bounds(), Some((pos(2, 2), pos(3, 1))));
+        model.extend(&texts, Movement::Paragraph, Direction::Forward);
+        assert_eq!(model.bounds(), Some((pos(2, 2), pos(4, 5))));
+        // A word ends with its line.
+        model.press(&texts, at(20.0, 105.0), 2, false);
+        assert_eq!(model.text(&texts), "three");
+    }
+
+    #[test]
+    fn a_selection_starts_and_ends_where_one_text_goes_on_in_another() {
+        let texts = code_in_texts();
+        let mut model = SelectionModel::new();
+        // To the end of the first, and from the start of the second.
+        model.press(&texts, at(16.0, 45.0), 1, false);
+        model.drag(&texts, at(200.0, 95.0));
+        assert_eq!(model.text(&texts), "one {\n\n  two");
+        model.press(&texts, at(16.0, 105.0), 1, false);
+        model.drag(&texts, at(24.0, 145.0));
+        assert_eq!(model.text(&texts), "three\nfour\n}");
+        // From the end of the first and to the start of the third, as
+        // between paragraphs: a copy has no break at its own ends.
+        model.press(&texts, at(200.0, 95.0), 1, false);
+        model.drag(&texts, at(16.0, 145.0));
+        assert_eq!(model.bounds(), Some((pos(1, 12), pos(3, 0))));
+        assert_eq!(model.text(&texts), "three\nfour");
+    }
+
+    #[test]
+    fn texts_apart_that_name_one_line_are_paragraphs_of_their_own() {
+        // The two sides of a split diff, the left one's line wrapped, whose
+        // view has no document of its own in another selectable one; and a
+        // text further down.
+        let texts = Named(
+            Fake::new(&[
+                ("left", (0.0, 0.0, 80.0, 20.0)),
+                ("wraps", (0.0, 20.0, 80.0, 20.0)),
+                ("right", (100.0, 0.0, 80.0, 20.0)),
+                ("below", (0.0, 42.0, 80.0, 20.0)),
+            ]),
+            vec![Some(5), Some(6), Some(6), Some(6)],
+        );
+        let mut model = SelectionModel::new();
+        for (x, y, text) in [
+            (8.0, 5.0, "left"),
+            (8.0, 25.0, "wraps"),
+            (108.0, 5.0, "right"),
+            (8.0, 50.0, "below"),
+        ] {
+            model.press(&texts, at(x, y), 3, false);
+            assert_eq!(model.text(&texts), text);
+        }
     }
 
     #[test]

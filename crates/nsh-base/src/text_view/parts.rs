@@ -258,7 +258,7 @@ impl TextViewParts {
     }
 
     /// Whether the app refines this part.
-    pub(super) fn has(&self, part: TextViewPart) -> bool {
+    pub(crate) fn has(&self, part: TextViewPart) -> bool {
         self.0.iter().any(|(p, _)| *p == part)
     }
 

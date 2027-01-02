@@ -237,15 +237,29 @@ millisecond more. So the engine thread parses only what is cheap:
   `nsh package --target web` publishes it as `nsh-syntaxes.<digest>.bin` and names it in the page's `data`). The
   first block with a language asks for it (`syntax::load_async`, `nsh_core::runtime_data`), the page fetches it once
   and every block waiting is highlighted when it arrives. A page that cannot serve it keeps code plain (one warning).
-- In a streaming view a top-level code block whose tokens the built-in highlighter has at once keeps its frame
-  (actions, scroll view) while its code arrives (`Cx::streaming_code`), as a streaming table keeps its grid. Its code
-  is still one text, whose spans are three runs made again on their own (`highlight::CodeParts`): its lines in whole
-  256s, then in whole 16s, then the rest. A token streamed in makes again the spans of the last few lines only, the
-  run before them every 16 lines and the first every 256 (a run made again is reconciled in place, so its spans that
-  stay send nothing). A run is kept while it and every line before it read the same: its tokens are then the same.
-  Runs are not an `Each` inside the text: an `Each` in a scroll view makes rows past its first 32 as they come near,
-  and culling never reaches into a text. Its actions get the block as it is when pressed. Blocks the app highlights
-  or renders, annotated blocks, terminals and blocks whose tokens are not ready yet are made whole on each change.
+- In a streaming view a top-level code block that the built-in highlighter colors keeps its frame (actions, scroll view)
+  while its code arrives (`Cx::streaming_code`), as a streaming table keeps its grid. Tokens that take long to get come
+  later (`highlight::HighlightedLater`), into the same frame. Its lines are in texts of 40 each, one under the other
+  (`highlight::CodeChunks`), so that an update lays out and draws the last of them and not the block. A text only grows
+  and its lines never move to another, so a selection that ends in it stays; the texts share the view's selection as
+  blocks do, a copy breaks the line between two, and a triple click selects them all (`Cx::part_of_code`). Each leaves
+  out its last line break. None ends in a blank line, which the text engines measure differently, or starts with one,
+  whose break a copy on the web would lose: a text with a blank line there goes on to the next two lines that are not
+  blank. The spans of a text are in runs made again on their own: its lines in whole 16s, then the rest. A text or a run
+  is kept while it and every line before it read the same: its tokens are then the same. An `each` in a scroll view
+  makes rows past its first 32 as they come near, where a copy would miss their lines, so the texts after the first are
+  in views of 32.
+- A top-level block in no language highlighted is made whole on each change, in the same texts
+  (`Cx::streamed_plain_code`): matched in place, only the last of them is a change.
+- Up to 40 lines a block is the one text in the scroll view that a whole one is. With more, the scroll view, which lays
+  out in a row, turns to `display: block` to stack them, each as wide as its longest line.
+- A block keeps its texts when the stream ends: one text of it all would be laid out and drawn again whole.
+- The padding of a `codeBlockCode` part is each text's, left out where the next one goes on. Code that wraps, and a part
+  with a style that is of one text or of its box (a line limit, an ellipsis, a background, a border: all that
+  `Cx::code_in_texts` does not know) keep the code in one text, whose runs end at whole 256s of lines too, as do typed
+  styles of `TextViewParts`, which cannot be read. A block's actions get it as it is when pressed. Blocks the app
+  highlights or renders, annotated blocks, terminals, and blocks in a list or a quote are one text made whole on each
+  change.
   `bench_streamed_code` (ignored: `cargo test --release -p nsh-base --lib bench_streamed_code -- --ignored
   --nocapture`) prints the spans made both ways.
 
