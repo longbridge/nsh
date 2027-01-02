@@ -2956,7 +2956,11 @@ fn measurer(font: &Font) -> Rc<dyn Fn(&str) -> Points> {
         // mark is measured between ideographs. The pairs are shorter than
         // copies of it alone would be, which pays for the ideograph.
         const PAIRS: usize = COPIES * 3 / 8;
-        let pairs = text_width(&css, &format!("{IDEOGRAPH}{text}").repeat(PAIRS));
+        // One more ideograph ends them: a mark at the end of a text is drawn
+        // closer as well.
+        let mut copies = format!("{IDEOGRAPH}{text}").repeat(PAIRS);
+        copies.push_str(IDEOGRAPH);
+        let pairs = text_width(&css, &copies);
         // A decoration's font keeps its measurer when the language changes.
         let language = untracked(nsh_core::element::shaping_locale);
         let width = match ideograph.get() {
@@ -2967,7 +2971,7 @@ fn measurer(font: &Font) -> Rc<dyn Fn(&str) -> Points> {
                 width
             }
         };
-        pairs / PAIRS as f32 - width
+        (pairs - width) / PAIRS as f32 - width
     })
 }
 
@@ -2995,7 +2999,7 @@ pub(crate) fn text_width(css: &str, text: &str) -> Points {
 }
 
 /// Whether `c` is a full-width mark (`，`, `。`, `「`).
-fn is_wide_mark(c: char) -> bool {
+pub(crate) fn is_wide_mark(c: char) -> bool {
     matches!(c, '\u{3001}'..='\u{3003}' | '\u{3008}'..='\u{301f}'
         | '\u{ff01}'..='\u{ff0f}' | '\u{ff1a}'..='\u{ff20}'
         | '\u{ff3b}'..='\u{ff40}' | '\u{ff5b}'..='\u{ff60}')
