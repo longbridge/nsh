@@ -6,6 +6,7 @@
 
 mod accessibility;
 mod bidi_caret;
+mod caret_edges;
 mod code_highlight;
 mod commands;
 mod composition;
@@ -41,7 +42,7 @@ use nsh_base::rich_editor::{
     extensions::{ExtensionManager, kit, markdown::markdown, starter, suggestion::mention_node},
     model::{Node, NodeSpec, Schema, SchemaSpec},
     state::{EditorState, EditorStateConfig, NodeSelection},
-    view::{EditorSession, NodeView, NodeViewCx, NodeViews, rich_editor},
+    view::{EditorSession, NodeView, NodeViewCx, NodeViews, RichEditorClasses, rich_editor},
 };
 use nsh_core::{
     PasteEvent, PayloadValue, Size,
@@ -166,9 +167,9 @@ fn doc_text(doc: &Node) -> String {
     doc.text_between(0, doc.content().size(), Some("|"), Some("@"))
 }
 
-/// An editor of 600 × 400 (in a view `editor`), and what the app heard:
-/// the document's text, its blocks' types, how many bold texts, the
-/// selection.
+/// An editor of 600 × 400 (in a view `editor`) with bold text in bold, and
+/// what the app heard: the document's text, its blocks' types, how many bold
+/// texts, the selection.
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
     let session = props.session.clone().expect("a session");
@@ -201,11 +202,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     };
     let shown = signal(read());
     let (on_change, on_select) = (read.clone(), read);
+    let mut classes = RichEditorClasses::default();
+    classes.marks = Some([("bold".to_owned(), "font-bold".to_owned())].into());
     view()
         .child(
             view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
                 rich_editor()
                     .editor(session)
+                    .classes(classes)
                     .size_full()
                     .on_change(move |_: &_| shown.set(on_change()))
                     .on_selection_change(move |_: &_| shown.set(on_select())),

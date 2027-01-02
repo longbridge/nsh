@@ -39,7 +39,9 @@
   pending movement flushed before the same view's subscribed drag, momentum and scroll-end events), `onScrollDragStart` /
   `onScrollDragEnd`, `onMomentumStart` / `End` (a glide caught by a new drag ends with `onMomentumEnd`). On the
   desktops a drag that something other than letting go ends (scrolling turned off, a `scrollTo`, a key) sends
-  `onScrollDragEnd` all the same (`interrupt` in `scroll.rs`), which a list that follows its end waits for. `scrollsToTop`
+  `onScrollDragEnd` all the same (`interrupt` in `scroll.rs`), which a list that follows its end waits for. An instant
+  `scrollTo` that stops a moving scroll (a drag, wheel, glide or eased scroll) also reports `onScrollEnd` even when
+  the target matches the current offset. `scrollsToTop`
   (default true) is UIKit's: a tap at the top of the window scrolls the scroll view under it to its top; `false` turns
   that off for it (a chat thread that keeps the reader's place). iOS and Mac Catalyst only. `scrollbarInset` keeps
   the indicator clear of bars floating over the view (`ScrollBehavior::scrollbar_inset`): iOS sets its indicator
@@ -121,7 +123,8 @@
   `scroll_content` (QuickJS' in `nsh-js`'s `dom.rs`, the browser runtime's in `nsh-platform-web`'s `browser/dom.rs`;
   a change to one goes to both): the first one set makes a view the scroll view's children move into (also the ones
   already there; later inserts and removals go to it), and styles it. The core lays a scroll view's children out in
-  the scroll view itself, so without it nothing changes (no extra view).
+  the scroll view itself, so without it nothing changes (no extra view). A binding or a spread that gives
+  `undefined` from the start sets neither: no container until it gives a value.
 - **Zooming** (`<Scroll>`, not lists): `maximumZoomScale` above `minimumZoomScale` makes the content zoomable; `zoomScale`
   zooms when it changes, `bouncesZoom`, `zoomable`, `centerContent` (content smaller than the viewport is centered);
   ref `zoomTo({ scale, x, y, animated })` (content point `x`, `y` in the middle); `onScroll` reports `zoomScale` and the zoomed
@@ -279,6 +282,13 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   exist, so the next row is always there for them, however far the render window lags behind (keys repeating faster
   than the reveal scrolls, a runtime list binding its overscan paced, the list scrolled away from the focus); the row
   the focus reaches scrolls into view, which renders the rows around it.
+- **Stops of Tab beside the focus** (`core/tab_beside.rs`): what a scroll view culls far from its viewport has no view
+  for the platforms' Tab either, so while something has the focus the core makes the next and the previous stop of the
+  app's tree wherever they are, with the views around them only, and keeps them made: the nearest stop of any kind (a
+  pressable, a link) and the nearest field, as not every platform stops at the former. Where an `<Each>`'s rows on the
+  way are not rendered, the nearest few are, to know whether they hold a stop. The tree is walked only when the focus
+  moved or a stop came or changed. A view made this way far down a long column is not counted by its parent until
+  culling reaches it (`Core::far_after`), so a scroll does not go through the rows before it.
 - **Revealing a view** (`reveal`, `ElementRef::reveal`): a command on the view that the
   core turns into `ScrollTo` commands of the `Scroll`s around it at the commit, in place among the commands
   (`Core::reveal_scrolls`, `core/measure.rs`), innermost first, each from where the ones inside it end up and the
@@ -324,14 +334,16 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   else the root view it is in. The window, `onLoadMore`, viewability and pins run unchanged in list coordinates.
   Anchoring is a browser's: the view moves only for rows measured or spliced wholly above its viewport's top while
   the list's start is scrolled past; `scrollToIndex`, `scrollToEnd` and `initialScrollIndex` scroll the view,
-  clamped to its content. The scroll view's props (`onScroll` and the other scroll events, `scrollValue`,
+  clamped to its content as laid out last; a target cut off there stays pinned until the list's measured length is in
+  that layout. The scroll view's props (`onScroll` and the other scroll events, `scrollValue`,
   `refreshing`, `refreshIndicator`, `pullValue`, paging and snapping, `contentInset`, `scrollbar`, `scrollable`,
   `keyboardDismissMode`) and what needs a scroll view of the list's own (`inverted`,
-  `maintainVisibleContentPosition`) are ignored there, each warned of once; a zoomable scroll view around it is not
-  supported. Sticky rows stick to the view's viewport, as CSS `position: sticky` in its container. Its props carry
-  `ViewProps::screen_order` (its axis): the platforms read its cells in the order they are on screen, as they read a
-  scroll view's content, since recycled cells are not in their rows' order in the tree. Lists of their
-  own pay nothing (`crates/nsh-core/src/core/parent_viewport.rs`).
+  `maintainVisibleContentPosition`) are ignored there, each warned of once. Sticky rows stick to the view's viewport,
+  as CSS `position: sticky` in its container, unless the view is zoomable. A zoomed view's offset, viewport and range
+  count in the points of its content, as the list is laid out (`OuterInput`), and what the list asks of it in the
+  points it scrolls by. The list's props carry `ViewProps::screen_order` (its axis): the platforms read its cells in
+  the order they are on screen, as they read a scroll view's content, since recycled cells are not in their rows' order
+  in the tree. Lists of their own pay nothing (`crates/nsh-core/src/core/parent_viewport.rs`).
 - **List internals** (the window, binding cells, recycling): `crates/nsh-core/src/core/list.rs`; its rows under a
   layout animation (they slide though the core scrolls the list, a recycled cell appears in place): `core/list_motion.rs`
   (`docs/dev/animation.md` "Layout animation"). The render window is the viewport and one viewport of overscan on

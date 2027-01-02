@@ -972,7 +972,7 @@ impl<M: TextEngine> Core<M> {
                     .list
                     .as_mut()
                     .expect("list")
-                    .unplace(cell);
+                    .unplace(i);
             }
         }
         let mut sticky_cells = Vec::new();
@@ -1111,10 +1111,10 @@ impl<M: TextEngine> Core<M> {
             // its end; a scroll to an offset after the anchoring, which
             // it supersedes), and the list takes its new length in layout.
             if anchor != 0.0 {
-                self.ask_outer(o.view, None, anchor);
+                self.ask_outer(o.view, None, anchor * o.zoom);
             }
-            if outer_to.is_some() {
-                self.ask_outer(o.view, outer_to, 0.0);
+            if let Some((to, animated)) = outer_to {
+                self.ask_outer(o.view, Some((to * o.zoom, animated)), 0.0);
             }
             self.sync_spacer(key, false);
             return;

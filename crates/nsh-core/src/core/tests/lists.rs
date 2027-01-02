@@ -2602,6 +2602,102 @@ fn follow_end_keeps_its_place_for_main_axis_reveals_in_rows_and_footer() {
     }
 }
 
+/// The keyboard opens under a list at its end: the rows are led by the whole
+/// scroll before it, then slide back to their places. Android takes back from
+/// the rows what the list, at its old height until the animation shrinks it,
+/// cannot scroll yet (#9772, `Mounter.startShort`), so it counts on that order.
+#[test]
+fn a_list_that_shrinks_with_the_keyboard_leads_its_rows_by_the_scroll() {
+    // Rows that just fit, and more than a screen of them.
+    for count in [9, 14] {
+        let mut c = core();
+        c.set_environment(env_with_keyboard(0.0, 250.0));
+        let mut ops = tagged(
+            5,
+            ROOT_ID,
+            Tag::View,
+            &[
+                ("flexGrow", StyleValue::Number(1.0)),
+                (
+                    "paddingBottom",
+                    StyleValue::Str("env(keyboard-inset-height)"),
+                ),
+            ],
+        );
+        ops.extend(tagged(
+            2,
+            5,
+            Tag::List,
+            &[
+                ("flexGrow", StyleValue::Number(1.0)),
+                ("flexBasis", StyleValue::Number(0.0)),
+            ],
+        ));
+        for prop in [
+            Prop::EstimatedItemSize(px(50.0)),
+            Prop::FollowEnd(Some(px(80.0)), false),
+            Prop::Count(count),
+        ] {
+            ops.push(Op::SetProp { id: 2, prop });
+        }
+        apply(&mut c, ops);
+        c.commit();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        c.commit();
+        apply(
+            &mut c,
+            vec![Op::Command {
+                id: 2,
+                command: Command::ScrollToEnd { animated: false },
+            }],
+        );
+        c.commit();
+        for _ in 0..4 {
+            render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+            c.commit();
+        }
+        let end = (count as f32 * 50.0 - 480.0).max(0.0);
+        c.set_scroll_offset(2, point(px(0.0), px(end)), u32::MAX);
+        c.commit();
+
+        c.begin_mount_turn();
+        c.set_environment(env_with_keyboard(200.0, 250.0));
+        let batch = c.commit().unwrap();
+        let scrolled = count as f32 * 50.0 - 280.0 - end;
+        let (mut animated, mut by) = (false, None);
+        let (mut led, mut slid) = (Vec::new(), Vec::new());
+        for item in &batch.items {
+            match item {
+                MountItem::LayoutAnimation(a) => animated = a.update.is_some(),
+                MountItem::ScrollBy { id: 2, dy, .. } => by = Some(dy.0),
+                MountItem::Frame { id, frame } if cells.contains(id) => {
+                    assert_eq!(animated, by.is_some(), "row {id}: {:?}", batch.items);
+                    let rows = if animated { &mut slid } else { &mut led };
+                    rows.push((*id, frame.origin.y.0));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(by, Some(scrolled));
+        assert_eq!(slid.len(), count as usize);
+        let back: Vec<_> = led.iter().map(|&(id, y)| (id, y - scrolled)).collect();
+        assert_eq!(back, slid);
+
+        // It closes: the list grows over its rows, which stay as they are.
+        c.set_scroll_offset(2, point(px(0.0), px(end + scrolled)), u32::MAX);
+        c.commit();
+        c.begin_mount_turn();
+        c.set_environment(env_with_keyboard(0.0, 250.0));
+        let batch = c.commit().unwrap();
+        assert!(!(batch.items.iter()).any(|item| match item {
+            MountItem::ScrollBy { .. } => true,
+            MountItem::Frame { id, .. } => cells.contains(id),
+            _ => false,
+        }));
+    }
+}
+
 #[test]
 fn follow_end_keeps_its_place_while_the_last_row_reveals() {
     // #2218: a scroll to the new end lands at once while the row slides
@@ -3881,6 +3977,57 @@ fn a_list_below_a_header_renders_the_rows_in_the_pages_viewport() {
     assert_eq!(frame_of(&batch, cell), Some(rect(0.0, 2000.0, 320.0, 50.0)));
 }
 
+/// A zoomed page shows less of its content, or more: a list in its viewport
+/// renders the rows that show then, and what it asks of the page is in the
+/// points the page scrolls by.
+#[test]
+fn a_list_in_a_zoomed_page_renders_the_rows_that_show() {
+    let mut c = core();
+    page(&mut c, 100.0, &[100]);
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(crate::ops::ScrollProp::MaxZoom(2.0)),
+    })
+    .unwrap();
+    c.commit();
+    // 1000 to 1200 of the content show, which is 900 to 1100 of the list,
+    // and as much more is rendered on either side.
+    c.set_zoom(2, 2.0);
+    c.set_scroll_offset(2, point(px(0.0), px(2000.0)), 0);
+    c.commit();
+    assert_eq!(bound_items(&c, 4), (14..=26).collect::<Vec<_>>());
+    // The four rows above row 18 are 10 taller than estimated: it stays in
+    // its place on the screen.
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 60.0);
+    let batch = c.commit().unwrap();
+    assert_eq!(page_scrolls(&batch), [(false, 80.0)]);
+
+    let to_row = |index| Op::Command {
+        id: 4,
+        command: Command::ScrollToIndex {
+            index,
+            animated: false,
+            view_position: crate::geometry::Percentage(0.0),
+            view_offset: px(0.0),
+        },
+    };
+    let mut c = core();
+    page(&mut c, 100.0, &[100]);
+    c.commit();
+    // Zoomed out, the first 800 of the content show without a scroll.
+    c.set_zoom(2, 0.5);
+    c.commit();
+    assert_eq!(bound_items(&c, 4), (0..=30).collect::<Vec<_>>());
+
+    c.set_zoom(2, 2.0);
+    c.apply(to_row(10)).unwrap();
+    assert_eq!(page_scrolls(&c.commit().unwrap()), [(true, 1200.0)]);
+    // As far as the page scrolls.
+    c.apply(to_row(99)).unwrap();
+    assert_eq!(page_scrolls(&c.commit().unwrap()), [(true, 9820.0)]);
+}
+
 #[test]
 fn a_list_far_below_the_viewport_renders_nothing() {
     let mut c = core();
@@ -4020,6 +4167,71 @@ fn culled_rows_keep_their_frames_while_a_row_after_them_grows() {
         many <= few * 3 / 2 + 20,
         "{few} for 1,000 rows, {many} for 4,000"
     );
+}
+
+/// A made view, `7` with `8` in it, put in `4`, which scroll view `2` culled
+/// 3,000 points down, and then scrolled to.
+#[test]
+fn a_made_view_put_in_a_culled_one_shows_once_it_is_scrolled_to() {
+    let settle = |c: &mut Core<FakeEngine>| {
+        for _ in 0..200 {
+            c.commit();
+            if !c.has_paced_mounts() {
+                return;
+            }
+        }
+        panic!("views still wait");
+    };
+    let made = |c: &Core<FakeEngine>, id| c.nodes[c.key(id).unwrap() as usize].created;
+    let top = |c: &Core<FakeEngine>, id| c.measure(id).unwrap().frame.origin.y;
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(200.0))]),
+        insert(ROOT_ID, 2),
+    ];
+    ops.extend(child_view(3, 2, 3000.0, &[]));
+    ops.extend([
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        insert(2, 4),
+    ]);
+    ops.extend(child_view(5, 4, 50.0, &[]));
+    // Where `7` is at first: far below where it is put.
+    ops.extend(child_view(6, ROOT_ID, 5000.0, &[]));
+    ops.extend(child_view(7, ROOT_ID, 40.0, &[]));
+    ops.extend(child_view(8, 7, 20.0, &[]));
+    apply(&mut c, ops);
+    settle(&mut c);
+    assert!(made(&c, 7) && made(&c, 8) && !made(&c, 4));
+
+    apply(&mut c, vec![insert(4, 7)]);
+    settle(&mut c);
+    assert!(!made(&c, 4));
+    assert_eq!(top(&c, 7), Points(50.0));
+
+    // A row before it grows while its parent is still culled.
+    apply(
+        &mut c,
+        vec![style_op(5, &[("height", StyleValue::Number(70.0))])],
+    );
+    settle(&mut c);
+    assert_eq!(top(&c, 7), Points(70.0));
+
+    c.set_scroll_offset(2, point(Points::ZERO, Points(2900.0)), 0);
+    settle(&mut c);
+    assert!(made(&c, 4) && made(&c, 5) && made(&c, 7) && made(&c, 8));
+    assert_eq!(top(&c, 7), Points(70.0));
 }
 
 /// `cargo test --release -p nsh-core --lib bench_a_row_growing_in_a_long_scroll -- --ignored --nocapture`
@@ -5458,6 +5670,226 @@ fn virtual_list_key_at_tracks_large_list_without_hashing_all_rows() {
         "reversed top row must show: {:?}",
         texts.values().take(10).collect::<Vec<_>>()
     );
+}
+
+type RowsChange = fn(&mut Vec<u32>);
+
+/// Where a list of `rows` (40 points each) rests after `change` when it was
+/// scrolled to `from`: its rows known by
+/// [`List::key_at`] (`indexed`) or by [`List::keys`].
+fn place_after(indexed: bool, rows: &[u32], from: f32, change: RowsChange) -> f32 {
+    use std::cell::{Cell, RefCell};
+
+    use crate::prelude::*;
+
+    thread_local! {
+        static ROWS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        static CHANGE: Cell<RowsChange> = const { Cell::new(|_| ()) };
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct RowsProps {
+        indexed: bool,
+    }
+    struct Rows;
+    impl Component for Rows {
+        type Props = RowsProps;
+        type Event = NoEvent;
+
+        fn view(RowsProps { indexed }: RowsProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let change = CHANGE.get();
+            let rows = signal(ROWS.with(|r| r.borrow().clone()));
+            let list = list(
+                move || rows.with(Vec::len),
+                move |at| text(move || rows.with(|r| r[at.index()].to_string())).h(px(40.0)),
+            )
+            .estimated_item_size(px(40.0))
+            .flex_1();
+            view()
+                .flex_1()
+                .on_press(move || rows.update(change))
+                .child(if indexed {
+                    list.key_at(move |i| rows.with(|r| r[i]))
+                } else {
+                    list.keys(move || rows.get())
+                })
+        }
+    }
+
+    ROWS.with(|r| *r.borrow_mut() = rows.to_vec());
+    CHANGE.set(change);
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<Rows>(move || RowsProps {
+        indexed,
+    }));
+    let batch = c.commit().unwrap();
+    let button = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let list = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create { id, .. }
+                if c.key(*id)
+                    .is_ok_and(|key| c.nodes[key as usize].list.is_some()) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let mut y = 0.0;
+    let mut settle = |c: &mut Core<FakeEngine>, to: Option<f32>| {
+        if let Some(to) = to {
+            y = to;
+            c.set_scroll_offset(list, point(px(0.0), px(y)), u32::MAX);
+        }
+        while let Some(batch) = c.commit() {
+            for item in &batch.items {
+                if let MountItem::ScrollBy { id, dy, .. } = item
+                    && *id == list
+                {
+                    y += dy.0;
+                    c.set_scroll_offset(list, point(px(0.0), px(y)), u32::MAX);
+                }
+            }
+        }
+        y
+    };
+    settle(&mut c, None);
+    settle(&mut c, Some(from));
+    assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+    settle(&mut c, None)
+}
+
+/// An order with nothing of `rows`' own left in it.
+fn mixed(rows: &mut [u32]) {
+    rows.sort_by_key(|&k| (u64::from(k) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+}
+
+#[test]
+fn a_long_list_known_by_key_at_stays_when_its_order_changes() {
+    let plain: Vec<u32> = (0..5_000).collect();
+    let mut sorted = plain.clone();
+    mixed(&mut sorted);
+    let mut wrong = Vec::new();
+    // (A few of the rows in view land near where they were: they moved too.)
+    for at in (400..4_600).step_by(700) {
+        let from = at as f32 * 40.0;
+        for (name, rows, change) in [
+            ("sort", &plain, (|r| mixed(r)) as RowsChange),
+            ("restore", &sorted, |r| r.sort_unstable()),
+            ("restore, a row more", &sorted, |r| {
+                r.sort_unstable();
+                r.push(5_000);
+            }),
+            ("reverse", &plain, |r| r.reverse()),
+        ] {
+            let by_index = place_after(true, rows, from, change);
+            let by_keys = place_after(false, rows, from, change);
+            if by_index != from || by_keys != from {
+                wrong.push((name, from, by_index, by_keys));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn a_long_list_known_by_key_at_follows_its_rows_as_one_known_by_keys() {
+    let plain: Vec<u32> = (0..10_000).collect();
+    let from = 1_000.0 * 40.0;
+    let mut wrong = Vec::new();
+    for (name, change, row) in [
+        (
+            "append",
+            (|r| r.extend(10_000..10_300)) as RowsChange,
+            1_000,
+        ),
+        ("prepend", |r| drop(r.splice(0..0, 20_000..20_300)), 1_000),
+        ("insert above", |r| r.insert(500, 20_000), 1_000),
+        ("insert in view", |r| r.insert(1_003, 20_000), 1_000),
+        ("remove above", |r| drop(r.drain(400..700)), 1_000),
+        (
+            "remove in view",
+            |r| {
+                r.remove(1_003);
+            },
+            1_000,
+        ),
+        (
+            "a page above, as many gone at the end",
+            |r| {
+                r.splice(0..0, 20_000..20_100);
+                r.truncate(10_000);
+            },
+            1_000,
+        ),
+        (
+            "a row above, one gone at the end",
+            |r| {
+                r.insert(0, 20_000);
+                r.pop();
+            },
+            1_000,
+        ),
+        // Rows whose neighbors both went.
+        (
+            "one row in view left",
+            |r| r.retain(|&k| !(900..1_100).contains(&k) || k == 1_004),
+            1_004,
+        ),
+        ("a filter", |r| r.retain(|&k| k < 900 || k % 3 == 0), 1_002),
+        (
+            "a filter for another",
+            |r| {
+                for k in r.iter_mut().filter(|k| **k >= 990 && **k % 3 != 0) {
+                    *k += 20_000;
+                }
+                r.splice(0..0, 40_000..40_007);
+            },
+            1_002,
+        ),
+        (
+            "every other row replaced, a page above, as many gone at the end",
+            |r| {
+                for k in r.iter_mut().filter(|k| **k % 2 != 0) {
+                    *k += 20_000;
+                }
+                r.splice(0..0, 40_000..40_007);
+                r.truncate(10_000);
+            },
+            1_000,
+        ),
+        (
+            "all but one replaced, rows above",
+            |r| {
+                for k in r.iter_mut().filter(|k| **k != 1_004) {
+                    *k += 20_000;
+                }
+                r.splice(0..0, 40_000..40_007);
+            },
+            1_004,
+        ),
+    ] {
+        // The row that was at `row - 1_000` in the viewport is there still.
+        let mut rows = plain.clone();
+        change(&mut rows);
+        let now = rows.iter().position(|&k| k == row).unwrap() as f32;
+        let right = (now - (row - 1_000) as f32) * 40.0;
+        let by_index = place_after(true, &plain, from, change);
+        let by_keys = place_after(false, &plain, from, change);
+        if by_index != right || by_keys != right {
+            wrong.push((name, right, by_index, by_keys));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[test]
@@ -7785,6 +8217,302 @@ fn standalone_commit_does_not_rearm_sight_until_on_idle_binds() {
     assert_eq!(
         after_idle, after_scroll,
         "idle standalone commit must not re-arm sight_until"
+    );
+}
+
+#[test]
+fn active_sticky_matches_the_linear_search() {
+    let ref_active = |l: &ListState, sticky_offset: f32| -> Option<u32> {
+        if !l.sticky_enabled() {
+            return None;
+        }
+        let at = l.offset + sticky_offset;
+        let mut active = None;
+        for &s in &l.sticky {
+            if s >= l.count || l.item_at(s) > at {
+                break;
+            }
+            active = Some(s);
+        }
+        active
+    };
+
+    let mut l = ListState::new();
+    l.set_estimated(50.0);
+    l.viewport = 400.0;
+    l.set_count(20);
+    l.sticky = vec![0, 3, 7, 15, 20, 25];
+    for sticky_offset in [0.0f32, 20.0, 50.0] {
+        l.set_sticky_offset(sticky_offset);
+        for off in [
+            -10.0f32,
+            0.0,
+            1.0,
+            149.9,
+            150.0,
+            150.1,
+            350.0,
+            749.9,
+            750.0,
+            999.0,
+            2000.0,
+            f32::NAN,
+        ] {
+            l.offset = off;
+            assert_eq!(
+                l.active_sticky(),
+                ref_active(&l, sticky_offset),
+                "sticky_offset={sticky_offset}, off={off}"
+            );
+        }
+    }
+
+    // Power-of-two lengths and boundaries around exponential steps (1, 2, 4, ...).
+    l.set_sticky_offset(0.0);
+    for len in [0u32, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64] {
+        l.set_count(len.saturating_mul(2).max(1));
+        l.sticky = (0..len).map(|i| i * 2).collect();
+        for probe in 0..=len + 1 {
+            l.offset = (probe as f32) * 100.0 - 0.5;
+            assert_eq!(
+                l.active_sticky(),
+                ref_active(&l, 0.0),
+                "len={len} probe={probe} (just before)"
+            );
+            l.offset = (probe as f32) * 100.0;
+            assert_eq!(
+                l.active_sticky(),
+                ref_active(&l, 0.0),
+                "len={len} probe={probe} (exact)"
+            );
+        }
+    }
+    l.sticky = vec![5, 10];
+    l.set_count(20);
+    l.offset = 0.0;
+    assert_eq!(l.active_sticky(), None);
+    l.sticky = vec![20, 25];
+    l.offset = 10_000.0;
+    assert_eq!(l.active_sticky(), None);
+    l.sticky.clear();
+    assert_eq!(l.active_sticky(), None);
+
+    // Measured heights span multiple blocks of the sparse row index.
+    // Adjacent zero-height rows can share the same start.
+    l.set_count(256);
+    l.set_sticky((0..256).collect());
+    for i in 0..256 {
+        l.measured(i, [0.0, 0.0, 21.5, 79.0][i as usize % 4]);
+    }
+    for i in 0..256 {
+        let start = l.item_at(i);
+        for off in [start - 0.25, start, start + 0.25] {
+            l.offset = off;
+            assert_eq!(l.active_sticky(), ref_active(&l, 0.0), "row={i} off={off}");
+        }
+    }
+}
+
+type StickyGroup = (NodeId, Vec<NodeId>);
+
+fn sticky_scrollers(count: usize, per_view: usize) -> (Core<FakeEngine>, Vec<StickyGroup>) {
+    let mut c = core();
+    let mut ops = Vec::new();
+    let mut id = 2u32;
+    let mut scrollers = Vec::new();
+    for _ in 0..count {
+        let s = id;
+        id += 1;
+        ops.push(Op::Create {
+            id: s,
+            tag: Tag::Scroll,
+        });
+        ops.push(style_op(
+            s,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(120.0)),
+            ],
+        ));
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: s,
+            before: None,
+        });
+        let mut children = Vec::new();
+        for _ in 0..per_view {
+            let h = id;
+            id += 1;
+            children.push(h);
+            ops.push(Op::Create {
+                id: h,
+                tag: Tag::View,
+            });
+            ops.push(style_op(
+                h,
+                &[
+                    ("position", StyleValue::Str("sticky")),
+                    ("top", StyleValue::Number(0.0)),
+                    ("height", StyleValue::Number(20.0)),
+                ],
+            ));
+            ops.push(Op::Insert {
+                parent: s,
+                child: h,
+                before: None,
+            });
+        }
+        scrollers.push((s, children));
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    (c, scrollers)
+}
+
+#[test]
+fn sticky_views_follow_their_scroller_when_moved_or_removed() {
+    let (mut c, mut groups) = sticky_scrollers(4, 3);
+    let check = |c: &Core<FakeEngine>, groups: &[StickyGroup]| {
+        for (view, children) in groups {
+            let key = c.key(*view).unwrap();
+            let scroll = c.nodes[key as usize].scroll.as_ref().unwrap();
+            let cells: Vec<_> = scroll.view_sticky.iter().map(|r| r.cell).collect();
+            assert_eq!(&cells, children, "scroller {view}");
+            assert_eq!(c.sticky_scrollers.contains(&key), !children.is_empty());
+        }
+    };
+    check(&c, &groups);
+
+    // Re-running with unchanged layout keeps `sticky_views` empty.
+    c.sticky_views.clear();
+    c.update_sticky_views(true);
+    assert!(c.sticky_views.is_empty());
+
+    // Append a lower id to a later scroller. Its ranges stay in cell order.
+    let child = groups[0].1.pop().unwrap();
+    groups[2].1.insert(0, child);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: groups[2].0,
+            child,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    check(&c, &groups);
+    for (view, children) in [&groups[0], &groups[2]] {
+        let sent = sticky_of(&batch, *view).unwrap();
+        assert!(sent.iter().map(|r| r.0).eq(children.iter().copied()));
+    }
+
+    // The emptied scroller must receive a clear without disturbing its neighbors.
+    let (parent, children) = &mut groups[1];
+    apply(
+        &mut c,
+        children
+            .drain(..)
+            .map(|child| Op::Remove {
+                parent: *parent,
+                child,
+            })
+            .collect(),
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(sticky_of(&batch, *parent), Some(Vec::new()));
+    check(&c, &groups);
+}
+
+#[test]
+#[ignore = "micro-benchmark"]
+fn bench_sticky_active_and_views() {
+    use std::{hint::black_box, time::Instant};
+
+    let mut l = ListState::new();
+    l.set_estimated(20.0);
+    l.viewport = 600.0;
+    l.set_count(20_000);
+    l.sticky = (0..20_000u32).collect();
+    let t0 = Instant::now();
+    let mut sum = 0u64;
+    for i in 0..20_000u32 {
+        l.offset = (i as f32) * 20.0;
+        sum = sum.wrapping_add(l.active_sticky().unwrap_or(0) as u64);
+    }
+    let active_us = t0.elapsed().as_secs_f64() * 1e6;
+    black_box(sum);
+
+    // Near-top vs end scroll steps with 2,000 headers.
+    let mut l_every20 = ListState::new();
+    l_every20.set_estimated(20.0);
+    l_every20.viewport = 600.0;
+    l_every20.set_count(40_000);
+    l_every20.sticky = (0..2_000u32).map(|i| i * 20).collect();
+    let mut binds = Vec::new();
+    l_every20.offset = 0.0;
+    l_every20.update_window(&mut binds);
+    let t_top20 = Instant::now();
+    for i in 0..20_000u32 {
+        l_every20.offset = (i % 2) as f32;
+        binds.clear();
+        black_box(l_every20.update_window(&mut binds));
+    }
+    let top20_us = t_top20.elapsed().as_secs_f64() * 1e6;
+
+    let mut l_every1 = ListState::new();
+    l_every1.set_estimated(20.0);
+    l_every1.viewport = 600.0;
+    l_every1.set_count(2_000);
+    l_every1.sticky = (0..2_000u32).collect();
+    l_every1.offset = 0.0;
+    binds.clear();
+    l_every1.update_window(&mut binds);
+    let t_top1 = Instant::now();
+    for i in 0..20_000u32 {
+        l_every1.offset = (i % 2) as f32;
+        binds.clear();
+        black_box(l_every1.update_window(&mut binds));
+    }
+    let top1_us = t_top1.elapsed().as_secs_f64() * 1e6;
+
+    l_every1.offset = 39_000.0;
+    binds.clear();
+    l_every1.update_window(&mut binds);
+    let t_end1 = Instant::now();
+    for i in 0..20_000u32 {
+        l_every1.offset = 39_000.0 + (i % 2) as f32;
+        binds.clear();
+        black_box(l_every1.update_window(&mut binds));
+    }
+    let end1_us = t_end1.elapsed().as_secs_f64() * 1e6;
+
+    for i in 0..2_000 {
+        l_every1.measured(i, if i % 2 == 0 { 12.0 } else { 28.0 });
+    }
+    let t_mixed = Instant::now();
+    for i in 0..20_000u32 {
+        l_every1.offset = 39_000.0 + (i % 2) as f32;
+        binds.clear();
+        black_box(l_every1.update_window(&mut binds));
+    }
+    let mixed_us = t_mixed.elapsed().as_secs_f64() * 1e6;
+
+    let measure_views = |count, iterations| {
+        let (mut c, _) = sticky_scrollers(count, 4);
+        assert_eq!(c.sticky_scrollers.len(), count);
+        let start = Instant::now();
+        for _ in 0..iterations {
+            c.update_sticky_views(true);
+        }
+        let us = start.elapsed().as_secs_f64() * 1e6;
+        black_box(c.sticky_scrollers.len());
+        us
+    };
+    let single_us = measure_views(1, 20_000);
+    let views_us = measure_views(300, 20);
+
+    eprintln!(
+        "bench_sticky_active_and_views: active_sticky_20k={active_us:.1}us top_every20_x20k={top20_us:.1}us top_every1_x20k={top1_us:.1}us end_every1_x20k={end1_us:.1}us mixed_end_x20k={mixed_us:.1}us update_sticky_views_1x4_x20k={single_us:.1}us update_sticky_views_300x4_x20={views_us:.1}us"
     );
 }
 

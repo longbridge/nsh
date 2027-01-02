@@ -52,6 +52,12 @@ async function main() {
   await unlink(`${root}/notes/b.txt`);
   await rmdir(`${root}/notes/drafts`);
   show(`Removed: ${(await readdir(`${root}/notes`)).length}`);
+  await writeFile(`${root}/streamed.txt`, (async function* () {
+    yield "chunks ";
+    yield new TextEncoder().encode("of a stream");
+  })());
+  show(`Streamed: ${await readFile(`${root}/streamed.txt`, "utf8")}`);
+  await unlink(`${root}/streamed.txt`);
   const missing = await readFile(`${root}/missing.txt`, "utf8").then(
     () => "read",
     (error) => error.code,

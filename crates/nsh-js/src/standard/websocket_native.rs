@@ -6,16 +6,20 @@
 //! Transport futures are owned by QuickJS and disappear with the VM.
 use std::{cell::Cell, rc::Rc};
 
-use nsh_core::__websocket::{futures_util, rustls, rustls_platform_verifier, tokio_tungstenite};
-
 use futures_util::{FutureExt, SinkExt, StreamExt};
+use nsh_core::__websocket::{futures_util, rustls, rustls_platform_verifier, tokio_tungstenite};
 use rquickjs::{Ctx, Exception, Function, Object, Result, Value, function::Func};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{
-    Message,
+    Error, Message,
     client::IntoClientRequest,
+    error::UrlError,
+    handshake::client::{Request, Response},
     protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
 };
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// Messages one socket delivers before it lets the engine's turn end, and the
@@ -84,6 +88,34 @@ fn tls() -> std::result::Result<tokio_tungstenite::Connector, String> {
         ))
     });
     config.clone().map(tokio_tungstenite::Connector::Rustls)
+}
+
+/// Resolves `url`'s host, connects to the first of its addresses that answers
+/// (as the `websocket` module does) and makes `request`'s handshake.
+async fn handshake(
+    url: &url::Url,
+    request: Request,
+    config: WebSocketConfig,
+    connector: tokio_tungstenite::Connector,
+) -> std::result::Result<(Socket, Response), String> {
+    let failed = |error: Error| error.to_string();
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return Err(failed(Error::Url(UrlError::NoHostName)));
+    };
+    // The brackets around an IPv6 address are the URL's.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let addresses = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|error| failed(error.into()))?;
+    let stream = nsh_core::__websocket::connect(addresses)
+        .await
+        .map_err(|error| match error {
+            Some(error) => failed(error.into()),
+            None => "host resolved to no addresses".to_owned(),
+        })?;
+    tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), Some(connector))
+        .await
+        .map_err(failed)
 }
 
 /// Whether the app may open a WebSocket to `url`, checked before any DNS
@@ -201,30 +233,34 @@ fn open<'js>(
                 crate::web::blob::blob_of(send_cx.as_raw().as_ptr(), data.as_raw())
                     .map_err(|_| rquickjs::Error::Exception)?
             {
-                if blob.bytes().len() > MAX_MESSAGE {
+                if blob.len() > MAX_MESSAGE {
                     return Err(Exception::throw_range(
                         &send_cx,
                         "WebSocket message exceeds 8 MiB",
                     ));
                 }
-                Message::Binary(blob.bytes().to_vec().into())
+                Message::Binary(
+                    blob.read(send_cx.as_raw().as_ptr())
+                        .map_err(|_| rquickjs::Error::Exception)?
+                        .into(),
+                )
             } else {
-                // SAFETY: the bytes are copied while the JS value is alive.
-                let bytes =
-                    unsafe { crate::web::js::bytes_of(send_cx.as_raw().as_ptr(), data.as_raw()) }
-                        .ok_or_else(|| {
-                        Exception::throw_type(
-                            &send_cx,
-                            "send expects text, Blob, ArrayBuffer or a typed array",
-                        )
-                    })?;
-                if bytes.len() > MAX_MESSAGE {
+                let raw = send_cx.as_raw().as_ptr();
+                let length = crate::web::js::byte_length(raw, data.as_raw()).ok_or_else(|| {
+                    Exception::throw_type(
+                        &send_cx,
+                        "send expects text, Blob, ArrayBuffer or a typed array",
+                    )
+                })?;
+                if length > MAX_MESSAGE {
                     return Err(Exception::throw_range(
                         &send_cx,
                         "WebSocket message exceeds 8 MiB",
                     ));
                 }
-                Message::Binary(bytes.to_vec().into())
+                let bytes = crate::web::js::buffer_source(raw, data.as_raw())
+                    .map_err(|_| rquickjs::Error::Exception)?;
+                Message::Binary(bytes.unwrap_or_default().into())
             };
             let length = message.len();
             if send_buffered.get().saturating_add(length) > MAX_MESSAGE {
@@ -294,9 +330,9 @@ fn open<'js>(
         let _abort_lifetime = abort;
         let operation = async {
             let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
-            let handshake = tokio::time::timeout(std::time::Duration::from_secs(30), tokio_tungstenite::connect_async_tls_with_config(request, Some(config), false, Some(tls()?)));
+            let handshake = tokio::time::timeout(std::time::Duration::from_secs(30), handshake(&parsed, request, config, tls()?));
             let (mut socket, response) = tokio::select! {
-                result = handshake => result.map_err(|_| "WebSocket handshake timed out".to_string())?.map_err(|e| e.to_string())?,
+                result = handshake => result.map_err(|_| "WebSocket handshake timed out".to_string())??,
                 command = rx.recv() => {
                     if let Some(Command::Close(_)) = command {
                         return Err("WebSocket closed while connecting".into());

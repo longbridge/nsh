@@ -12,7 +12,7 @@ use nsh_core::{
     geometry::{point, px},
     time::Clock,
 };
-use nsh_engine::{Engine, Environment};
+use nsh_engine::{Engine, Environment, Os};
 
 use crate::{
     ChannelSink,
@@ -221,4 +221,42 @@ fn a_short_tap_does_not_open_the_menu() {
             .iter()
             .any(|s| s.as_str() == "Menu: true longPress")
     );
+}
+
+/// A menu JS draws in a linked image of a `TextView`.
+const MENU_IN_LINK: &str = r#"import { mount, Text, View } from "nsh";
+import { ContextMenu, MenuItem, TextView } from "nsh/base";
+
+mount(() => (
+  <TextView
+    markdown="[![A picture](a.png)](https://example.com)"
+    renderImage={() => (
+      <ContextMenu trigger={<View><Text>Picture</Text></View>}>
+        <MenuItem><Text>Save</Text></MenuItem>
+      </ContextMenu>
+    )}
+  />
+));
+"#;
+
+/// UIKit asks at once whether a held finger opens the link's menu, so the
+/// trigger has told it beforehand that the hold is its own. On Android the
+/// press tells.
+#[test]
+fn ios_hears_beforehand_of_a_menu_js_draws_in_a_link() {
+    for (os, marked) in [(Os::Ios, true), (Os::Android, false)] {
+        let environment = Environment {
+            os,
+            ..Default::default()
+        };
+        let config = app_config(MENU_IN_LINK, environment, None, None);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let _engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+        let batches = until(&rx, |b| shows(b, "Picture"));
+        let mut items = batches.iter().flat_map(|b| &b.items);
+        let marks = items.any(
+            |item| matches!(item, MountItem::ViewProps { props, .. } if props.context_menu_trigger),
+        );
+        assert_eq!(marks, marked, "{os:?}");
+    }
 }

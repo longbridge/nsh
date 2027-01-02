@@ -13,6 +13,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+dunce.workspace = true
 log.workspace = true
 # `declarations`: the UI sets' modules are named after them (ui_sets.rs);
 # `svg`: the sizes of imported SVGs (assets.rs).
@@ -51,3 +52,5 @@ post-editor-native = { path = "../../examples/post-editor/native" }
 nsh-extra = { path = "../nsh-extra", features = ["share", "speech"] }
 env_logger.workspace = true
 serde_json.workspace = true
+# The declarations `runtime/decl` has copies of (tests/declarations.rs).
+nsh-js = { path = "../nsh-js" }

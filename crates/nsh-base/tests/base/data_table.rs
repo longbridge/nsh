@@ -5423,3 +5423,319 @@ fn sort_buttons_say_their_column_and_direction_and_handles_nothing() {
     let moved = moved.map(|(label, value)| (label.to_owned(), value.to_owned()));
     assert_eq!(said(&app, AccessibilityRole::Button), moved);
 }
+
+#[component]
+fn RangeAutoScrollTable() -> impl IntoElement {
+    let offset = signal(px(0.0));
+    let table = component_ref::<nsh_base::DataTable>();
+    on_key("f8", move |_| {
+        if let Some(api) = table.api::<DataTableApi>() {
+            api.scroll_to_offset(point(px(0.0), px(0.0)), None);
+        }
+    });
+    let names: Vec<String> = (0..80).map(|i| format!("r{i}")).collect();
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .w(px(200.0))
+                .h(px(160.0))
+                .cell_selectable(true)
+                .cell_range_selectable(true)
+                .columns(vec![column("name"), column("value")])
+                .data(
+                    DataTableRows::new(names.len())
+                        .texts("name", names.iter().map(String::as_str))
+                        .texts("value", (0..80).map(|i| format!("v{i}"))),
+                )
+                .on_scroll(move |at: &nsh_base::DataTableEvent| {
+                    if let nsh_base::DataTableEvent::Scroll(at, ..) = at {
+                        offset.set(at.y);
+                    }
+                }),
+        )
+        .child(text(move || format!("ScrollY {:.2}", offset.get().0)))
+}
+
+#[test]
+fn ending_a_range_drag_cancels_its_auto_scroll_interval() {
+    use nsh_testing::DragOptions;
+
+    let mut app = desktop(EngineConfig {
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<RangeAutoScrollTable>())
+    });
+    app.pause_clock().unwrap();
+    app.wait_for("r0").unwrap();
+
+    let scroll_y = |app: &Headless| -> f32 {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find_map(|s| s.strip_prefix("ScrollY "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+
+    let advance_period = |app: &mut Headless| {
+        for _ in 0..4 {
+            app.run_for(Duration::from_millis(4)).unwrap();
+        }
+    };
+
+    // First edge drag: measure one 16 ms auto-scroll period.
+    app.drag_and_hold(
+        "role:rowgroup",
+        point(px(0.0), px(20.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let before_first = scroll_y(&app);
+    advance_period(&mut app);
+    let first_step = scroll_y(&app) - before_first;
+    assert!(
+        first_step > 0.5,
+        "edge drag should auto-scroll: {first_step}"
+    );
+    app.drop_held().unwrap();
+
+    // Repeat two more edge drags at staggered phases; each release must cancel
+    // its 16 ms interval instead of leaving it ticking alongside later drags.
+    for _ in 0..2 {
+        app.press_key("f8").unwrap();
+        app.settle();
+        app.run_for(Duration::from_millis(4)).unwrap();
+        app.drag_and_hold(
+            "role:rowgroup",
+            point(px(0.0), px(20.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        advance_period(&mut app);
+        app.drop_held().unwrap();
+    }
+
+    // Back at the top: a single 16 ms window during a new edge drag must advance
+    // at the same single-interval rate rather than multiple times from leaked
+    // intervals firing at staggered phases.
+    app.press_key("f8").unwrap();
+    app.settle();
+    app.run_for(Duration::from_millis(4)).unwrap();
+    assert_eq!(scroll_y(&app), 0.0);
+    app.drag_and_hold(
+        "role:rowgroup",
+        point(px(0.0), px(20.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let before_later = scroll_y(&app);
+    advance_period(&mut app);
+    let later_step = scroll_y(&app) - before_later;
+    app.drop_held().unwrap();
+    assert!(
+        (later_step - first_step).abs() < 1.0,
+        "leaked intervals compounded auto-scroll step: first={first_step}, later={later_step}"
+    );
+}
+
+#[component]
+fn TableInDialog() -> impl IntoElement {
+    let open = signal(true);
+    let cancels = signal(0_u32);
+    let selected = signal(None::<u32>);
+    let focuses = signal(0_u32);
+    let table = component_ref::<nsh_base::DataTable>();
+    on_key("f5", move |_| {
+        if let Some(api) = table.api::<DataTableApi>() {
+            api.focus();
+        }
+    });
+    on_key("f6", move |_| open.set(true));
+    view()
+        .child(text(move || {
+            format!(
+                "Open {} cancels {} focuses {} selected {:?}",
+                open.get(),
+                cancels.get(),
+                focuses.get(),
+                selected.get()
+            )
+        }))
+        .child(when(open, move || {
+            let area = element_ref();
+            area.on_focus_in(move || focuses.update(|n| *n += 1));
+            dialog()
+                .label("Table dialog")
+                .close_on_escape(true)
+                .on_cancel(move || {
+                    cancels.update(|n| *n += 1);
+                    open.set(false);
+                })
+                .child(
+                    view().element_ref(&area).child(
+                        data_table()
+                            .component_ref(&table)
+                            .w(px(300.0))
+                            .h(px(160.0))
+                            .columns(vec![column("symbol")])
+                            .data(DataTableRows::new(2).texts("symbol", ["AAPL", "MSFT"]))
+                            .on_selection_change(move |s: &Option<DataTableSelection>| {
+                                selected.set(s.and_then(|s| s.row));
+                            }),
+                    ),
+                )
+        }))
+}
+
+#[test]
+fn escape_on_an_unselected_table_closes_an_enclosing_dialog() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<TableInDialog>(),
+    ));
+    app.wait_for("AAPL").unwrap();
+
+    // Selecting a row then pressing Escape once clears the selection without
+    // closing the dialog; a second Escape passes on and closes it.
+    app.press("text:AAPL").unwrap();
+    app.wait_for("Open true cancels 0 focuses 1 selected Some(0)")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("Open true cancels 0 focuses 1 selected None")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("Open false cancels 1 focuses 1 selected None")
+        .unwrap();
+
+    // Focusing an unselected table inside a dialog lets the first Escape close
+    // the dialog directly.
+    app.press_key("f6").unwrap();
+    app.wait_for("AAPL").unwrap();
+    app.press_key("f5").unwrap();
+    app.wait_for("Open true cancels 1 focuses 2 selected None")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("Open false cancels 2 focuses 2 selected None")
+        .unwrap();
+}
+
+#[component]
+fn TableWithOuterEscape() -> impl IntoElement {
+    let outer = signal(0_u32);
+    let within = signal(false);
+    let selected = signal(None::<u32>);
+    let area = element_ref();
+    area.on_focus_in(move || within.set(true));
+    area.on_focus_out(move || within.set(false));
+    on_key("escape", move |_| outer.update(|n| *n += 1));
+    view()
+        .child(
+            view().element_ref(&area).child(
+                data_table()
+                    .h(px(160.0))
+                    .columns(vec![column("symbol")])
+                    .data(DataTableRows::new(2).texts("symbol", ["AAPL", "MSFT"]))
+                    .on_selection_change(move |s: &Option<DataTableSelection>| {
+                        selected.set(s.and_then(|s| s.row));
+                    }),
+            ),
+        )
+        .child(text(move || {
+            format!(
+                "Outer {} within {} selected {:?}",
+                outer.get(),
+                within.get(),
+                selected.get()
+            )
+        }))
+}
+
+#[test]
+fn unused_escape_passes_to_outer_bindings_and_still_blurs_the_table() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        TableWithOuterEscape,
+    >()));
+    app.press("text:AAPL").unwrap();
+    app.wait_for("Outer 0 within true selected Some(0)")
+        .unwrap();
+
+    // First Escape clears the table's selection without firing the outer binding.
+    app.press_key("escape").unwrap();
+    app.wait_for("Outer 0 within true selected None").unwrap();
+
+    // Second Escape passes on to the outer binding AND blurs the table so
+    // `focus-within:` drops and arrow keys stop acting on it.
+    app.press_key("escape").unwrap();
+    app.wait_for("Outer 1 within false selected None").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("Outer 1 within false selected None").unwrap();
+}
+
+#[component]
+fn DialogOverTable() -> impl IntoElement {
+    let open = signal(false);
+    let cancels = signal(0_u32);
+    let selected = signal(None::<u32>);
+    on_key("f5", move |_| open.set(true));
+    view()
+        .child(
+            data_table()
+                .h(px(160.0))
+                .columns(vec![column("symbol"), column("last")])
+                .data(
+                    DataTableRows::new(2)
+                        .texts("symbol", ["AAPL", "MSFT"])
+                        .texts("last", ["231.5", "412.0"]),
+                )
+                .on_selection_change(move |s: &Option<DataTableSelection>| {
+                    selected.set(s.and_then(|s| s.row));
+                }),
+        )
+        .child(when(open, move || {
+            dialog()
+                .label("Covering")
+                .close_on_escape(true)
+                .on_cancel(move || {
+                    cancels.update(|n| *n += 1);
+                    open.set(false);
+                })
+                .child(view().child(text("Covering dialog")))
+        }))
+        .child(text(move || {
+            format!(
+                "Open {} cancels {} selected {:?}",
+                open.get(),
+                cancels.get(),
+                selected.get()
+            )
+        }))
+}
+
+#[test]
+fn a_covering_dialog_suppresses_a_focused_tables_keys() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        DialogOverTable,
+    >()));
+    app.press("text:AAPL").unwrap();
+    app.wait_for("Open false cancels 0 selected Some(0)")
+        .unwrap();
+
+    // Open a dialog over the focused table: the table's `for_focus` bindings
+    // must not mutate selection, copy, or swallow Escape while covered.
+    app.press_key("f5").unwrap();
+    app.wait_for("Covering dialog").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("Open true cancels 0 selected Some(0)")
+        .unwrap();
+    app.set_clipboard(None);
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), None);
+    app.press_key("escape").unwrap();
+    app.wait_for("Open false cancels 1 selected Some(0)")
+        .unwrap();
+
+    // Once the covering dialog closes, the table's bindings resume.
+    app.press_key("down").unwrap();
+    app.wait_for("Open false cancels 1 selected Some(1)")
+        .unwrap();
+}

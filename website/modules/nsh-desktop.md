@@ -586,7 +586,7 @@ before the quit mode acts; JS listeners run in a later commit, after the decisio
 A macOS Dock or Finder reopen, a later launch on Windows and Linux, or a notification press on Linux reaches `Application.on("reopen")` (Rust:
 `on_reopen`): the app opens or focuses the window it wants. NSH never shows a window of its own.
 
-The application menu's `{ role: "quit" }` item and the platform's quit key (Cmd+Q, Ctrl+Q) quit at once while nothing
+The application menu's `{ role: "quit" }` item and the platform's quit key (Cmd+Q on macOS, Ctrl+Q on Linux) quit at once while nothing
 listens to `quitRequest`. An app that asks first (unsaved changes, a running upload) listens to it with
 `Application.on("quitRequest", listener)` (Rust: `on_quit_request`), as AppKit's `applicationShouldTerminate:`: the
 Quit item, the quit key and the Dock's Quit then reach the listener and nothing quits; the app asks, then calls
@@ -735,7 +735,7 @@ NSH takes opened files only for an app that declares file types.
 
 On Android the app receives the files other apps share to it (Share, Send to) or open with it (Open with), when a type
 names `mimeTypes`: only `content://` streams of those types are taken, at most 16 files and 256 MiB each (512 MiB per
-share), and a running app keeps its activity (`singleTask`). The paths point to temporary cache copies, which Android can evict.
+share), and they reach the running app. The paths point to temporary cache copies, which Android can evict.
 NSH also removes copies older than one week when it receives another share.
 
 With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
@@ -1217,7 +1217,7 @@ const Menu: {
 | `setApplicationMenu(items)` | Sets the application menu: one submenu per top-level item (`File`, `Edit`, ...). On macOS it is the menu bar, whose first menu is the app menu (AppKit titles it with the app's name). On Windows it is the menu bar of each normal window (not of dialogs, panels, popups or overlays), except while the window's title bar is hidden or it is in full screen, and window roles such as `close` act on the window whose menu, or whose shortcut, was used. Window model v2 does not yet show it on Linux: there the menu goes to the app host, so draw the app's own controls (a `⋯` button opening `Menu.popup`) and bind their shortcuts with `keymap`. On an iPad it is the app's main menu: the menu bar (iPadOS 26 and later), or the shortcuts listed while Command is held on a hardware keyboard. `null` restores the platform's default menu. |
 | `setDockMenu(items)` | Sets the menu of the app's Dock icon on macOS, shown above the items the system adds (Options, Show All Windows, Hide, Quit): a "New Window" item for a multi-window app, say. Items are those of the application menu, and a chosen item's `onSelect` runs in the running app. `null` removes it. Other platforms have no such menu, so it does nothing there. Rust: `set_dock_menu(items)`. |
 | `setMenuBar(mode)` | On Windows and Linux in GPUI apps, where the window draws the application menu as a bar above the app: `"shown"` (the default) shows it always; `"autoHide"` shows it after Alt is pressed and released alone, until Alt alone hides it again, as in Windows and GNOME apps. F10 and Alt with a menu's initial open a menu either way, and the bar shows while it is open. macOS's menu bar is the system's. Rust: `set_menu_bar(mode)`. |
-| `perform(role)` | Runs `role` as the application menu's item of that role does: `"copy"`, `"paste"` and the other edit roles act on the focused field, window roles on the focused window, and `"quit"` asks as the Quit item does. For menus the app draws itself. Standalone desktop apps; in a terminal only `"quit"` and `"close"`, which end the app. Elsewhere it does nothing. Rust: `perform_menu_role(role)`. |
+| `perform(role)` | Runs `role` as the application menu's item of that role does: `"copy"`, `"paste"` and the other edit roles act on the focused field, window roles on the focused window (on Windows and Linux, while another app is in front, on the one focused last), and `"quit"` asks as the Quit item does. For menus the app draws itself. Standalone desktop apps; in a terminal only `"quit"` and `"close"`, which end the app. Elsewhere it does nothing. Rust: `perform_menu_role(role)`. |
 | `popup(items, at?)` | Shows a context menu with its top left corner at `at` (the window's coordinates, in points: an `onContextMenu`'s `e.pagePosition`), or at the pointer. The promise resolves once the menu closes, whether an item was chosen or not: a button that opened it can stay pressed until then. |
 
 In Rust, `set_application_menu(items)` takes a `Vec<MenuItem>` (`None` restores the platform's default menu), and `popup_menu(items)` (at the pointer) and `popup_menu_at(items, at)` return an `Answer<()>` that comes once the menu closes (awaiting it is optional). An item's handler runs under the owner that set the menu, while that owner lives.
@@ -1312,7 +1312,7 @@ Roles:
 
 On macOS, the first top-level menu holding a window role is the app's Window menu: macOS adds "Bring All to Front" and the open windows (by title) at its end, and keeps them up to date. The default menu bar's Window menu does the same. Other platforms have no such list.
 
-A role's item has the platform's label and shortcut unless it sets its own (macOS adds the app's name to `about`, `hide` and `quit`).
+A role's item has the platform's label and shortcut unless it sets its own (macOS adds the app's name to `about`, `hide` and `quit`). A `quit` item has Cmd+Q on macOS, Ctrl+Q on Linux (unless another item of the menu has that key) and no shortcut on Windows. On Windows and Linux, Alt+F4 is the system's key: it closes the window it is pressed in, and the app quits when that was the last one ([Quitting](#quitting)).
 
 Menu shortcuts come first, as in native apps: a key an item takes never reaches the focused text field or NSH's own keys. Only a binding of [`keymap`](./nsh.md#keymap) of the same keystroke comes before them, and the keys a focused `Editor`, `RichEditor` or `Terminal` uses itself (`mod+b` for bold). So give the editing shortcuts (`mod+c`, `mod+v`, `mod+x`, `mod+a`, `mod+z`) only to the edit roles, which pass them to the text field, and avoid keys without a modifier (`escape`, the arrows, letters), which would take them from text fields and from back navigation. On the GPUI backend, `when: "auto"` lets an item share a key with text fields: `delete` or `mod+z` choose the item while no field has the focus and edit the text while one has it.
 

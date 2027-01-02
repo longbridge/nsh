@@ -105,7 +105,7 @@ fn dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("nsh-nshs-ext-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    dunce::canonicalize(&dir).unwrap()
 }
 
 fn package(name: &str) -> Package {
@@ -467,8 +467,10 @@ fn an_extension_on_disk() {
         ExtensionCode::compile(&path.to_string_lossy(), "com.example.tools", &sets)
     };
     let (code, files) = compile("tools/Tools.tsx").unwrap();
+    // (`dir` may have Windows' verbatim prefix, which modules are named without.)
+    let api = dir.join("types").join("host-api.d.ts");
     assert!(
-        files.contains(&dir.join("types/host-api.d.ts")),
+        (files.iter()).any(|f| f.canonicalize().is_ok_and(|f| f == api)),
         "{files:?}"
     );
     assert_eq!(

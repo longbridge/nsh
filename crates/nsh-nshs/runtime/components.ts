@@ -34,6 +34,7 @@ import {
   batch,
   currentOwner,
   dispose,
+  failed,
   flushWrites,
   guarded,
   memo,
@@ -113,9 +114,9 @@ class Rendered {
   holder: ViewNode;
   dispose: () => void;
   inline: boolean;
-  /** Shows another value. */
-  update: (f: any, value: any, spread: boolean) => void;
-  constructor(holder: ViewNode, dispose: () => void, inline: boolean, update: (f: any, value: any, spread: boolean) => void) {
+  /** Shows another value (`null`: the function threw and is called anew). */
+  update: ((f: any, value: any, spread: boolean) => void) | null;
+  constructor(holder: ViewNode, dispose: () => void, inline: boolean, update: ((f: any, value: any, spread: boolean) => void) | null) {
     this.holder = holder;
     this.dispose = dispose;
     this.inline = inline;
@@ -301,8 +302,9 @@ class ComponentHost {
     const f: any = given === undefined ? this.props[name] : given;
     if (typeof f !== "function") return;
     const old = this.renders.get(slot);
-    if (old !== undefined && old.inline === inline) {
-      old.update(f, value, spread);
+    const again = old !== undefined && old.inline === inline ? old.update : null;
+    if (again !== null) {
+      again(f, value, spread);
       return;
     }
     if (old !== undefined) this.unrender(slot);
@@ -310,7 +312,14 @@ class ComponentHost {
       root<void>((dispose: () => void): void => {
         const holder = element(inline ? "text" : "view");
         prop(holder, "componentRender", slot);
-        const update = once ? renderedOnce(holder, f, value) : renderedEach(holder, f, value, spread);
+        let update: ((f: any, value: any, spread: boolean) => void) | null = null;
+        try {
+          update = once ? renderedOnce(holder, f, value) : renderedEach(holder, f, value, spread);
+        } catch (e) {
+          failed(e);
+        }
+        // (Empty when `f` threw: the core does not measure the row the
+        // holder is for before it is there.)
         insertBefore(this.node, holder, null);
         this.renders.set(slot, new Rendered(holder, dispose, inline, update));
       });
@@ -342,7 +351,12 @@ function renderedEach(holder: ViewNode, f: any, value: any, spread: boolean): (f
       (): any => {
         track(shown);
         const { f, value, spread } = shown.value;
-        return untracked<any>((): any => (spread ? f(value[0], value[1]) : f(value)));
+        try {
+          return untracked<any>((): any => (spread ? f(value[0], value[1]) : f(value)));
+        } catch (e) {
+          failed(e);
+          return undefined;
+        }
       },
       null,
       true,
@@ -438,6 +452,7 @@ const ITEMS_PROPS: string[] = [
   "each",
   "children",
   "keyExtractor",
+  "itemType",
   "estimatedItemSize",
   "stickyHeaderIndices",
   "initialScrollIndex",
@@ -690,6 +705,43 @@ function invoke(v: any, name: string, args: any[]): any {
   }
 }
 
+/** The function that iterates async iterable `v` for Rust
+ * (`JsHost::chunk_puller`), `null` when it is none: given `false`, a promise
+ * of the next result, the iteration beginning with the first; given `true`,
+ * it ends one that began and is not over. */
+function chunksOf(v: any): any {
+  if (typeof v !== "object" || v === null) return null;
+  const own: any = v[Symbol.asyncIterator];
+  if (own === undefined || own === null) return null;
+  let iterator: any = null;
+  let started = false;
+  return async (end: any): Promise<any> => {
+    if (end) {
+      const left: any = iterator;
+      iterator = null;
+      try {
+        if (left !== null && typeof left.return === "function") await left.return();
+      } catch (e) {
+        // The app is told why it ended.
+      }
+      return undefined;
+    }
+    if (!started) {
+      started = true;
+      iterator = v[Symbol.asyncIterator]();
+    }
+    try {
+      const result: any = await iterator.next();
+      // (No result at all is Rust's to refuse, and then to end.)
+      if (result?.done) iterator = null;
+      return result;
+    } catch (e) {
+      iterator = null;
+      throw e;
+    }
+  };
+}
+
 setMakers({
   bytes: (): any => new Uint8Array(__adoptBytes(takeBytes())),
   date: (ms: number): any => new Date(ms),
@@ -741,6 +793,7 @@ setMakers({
     for (const x of v) out.push(x);
     return out;
   },
+  chunks: chunksOf,
   invoke: invoke,
   // A promise of what a test's stand-in answers, for an export that gives
   // its value at once.

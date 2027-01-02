@@ -200,7 +200,12 @@ pub(crate) struct Pointer {
 }
 
 struct Drag {
+    /// The view pressed, which may leave the tree before the release.
     target: NodeId,
+    /// The root or dialog it went down in.
+    scope: NodeId,
+    /// `target` is no longer shown: views hold the press no more.
+    target_left: bool,
     origin: Point<Points>,
     start: Point<Points>,
     page: Point<Points>,
@@ -339,6 +344,8 @@ impl Pointer {
         }
         let touch = Drag {
             target: hit.node,
+            scope,
+            target_left: false,
             origin: hit.node_origin,
             start: page,
             page,
@@ -684,18 +691,17 @@ impl Pointer {
         self.aux_clicks.cancel_removed(|&id| {
             !visible_target(cx.tree, id) || !crate::keyboard::contains(cx.tree, scope, id)
         });
-        if self
-            .drag
-            .as_ref()
-            .is_some_and(|drag| !visible_target(cx.tree, drag.target))
-        {
-            self.cancel_primary(cx.tree, Some(cx.control));
+        if let Some(drag) = &self.drag {
+            if drag.scope != scope {
+                self.cancel_primary(cx.tree, Some(cx.control));
+            } else if drag.target_left || !visible_target(cx.tree, drag.target) {
+                self.target_left(cx.tree, cx.control);
+            }
         }
         let Some(mouse) = self.last else {
             return false;
         };
         let position = Position::new(mouse.column, mouse.row);
-        let scope = crate::navigation::focus_scope(cx.tree);
         let mut hovered = Vec::new();
         let mut node = cx
             .area
@@ -761,6 +767,33 @@ impl Pointer {
             for event in press.press_out(false) {
                 control.dispatch_event(press.node, event, EventPayload::None);
             }
+        }
+    }
+
+    /// The view pressed left the tree, or hides: its press ends, and what the
+    /// drag moved with it. The touches go on until the release, as on the
+    /// other platforms: a drag may outlive its source. Asked again until then,
+    /// as the view it scrolls or pans may leave later.
+    fn target_left(&mut self, tree: &mut Mounter, control: &EngineControl) {
+        let Some(mut drag) = self.drag.take() else {
+            return;
+        };
+        // Ends the press.
+        self.cancel_primary(tree, Some(control));
+        drag.target_left = true;
+        // Nothing else starts moving.
+        drag.gate = None;
+        drag.candidates.clear();
+        if let Some((id, candidate)) = drag.active
+            && !visible_target(tree, id)
+        {
+            if matches!(candidate, nsh_core::input::Candidate::Pan { .. }) {
+                pan_event(tree, control, id, EventKind::PanEnd, &drag);
+            }
+            drag.active = None;
+        }
+        if !drag.path.is_empty() || drag.active.is_some() {
+            self.drag = Some(drag);
         }
     }
 
@@ -830,13 +863,6 @@ impl Pointer {
             self.aux_clicks.move_pointer(&scope, &(), page);
         } else if matches!(mouse.kind, MouseKind::Down(MouseButton::Middle)) {
             self.aux_clicks.cancel_any_button(AuxClickButton::Middle);
-        }
-        if self
-            .drag
-            .as_ref()
-            .is_some_and(|drag| !crate::keyboard::contains(tree, scope, drag.target))
-        {
-            self.cancel_primary(tree, Some(control));
         }
         if matches!(
             mouse.kind,
@@ -999,6 +1025,8 @@ impl Pointer {
                     {
                         let mut drag = Drag {
                             target: hit.node,
+                            scope,
+                            target_left: false,
                             origin: hit.node_origin,
                             start: page,
                             page,

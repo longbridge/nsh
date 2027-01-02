@@ -1888,6 +1888,9 @@ impl Surface {
             self.repaint.set(true);
             return;
         }
+        if crate::window::is_entering_mode(self.hwnd()) {
+            return;
+        }
         struct PaintingGuard<'a>(&'a Cell<bool>);
         impl Drop for PaintingGuard<'_> {
             fn drop(&mut self) {
@@ -2414,6 +2417,7 @@ impl Surface {
             Message::Batch(batch, scale) => {
                 self.app_font_scale.set(scale);
                 self.apply(&batch);
+                crate::startup::loaded();
                 return true;
             }
             Message::Error(message, load) => {

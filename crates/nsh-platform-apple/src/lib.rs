@@ -14,6 +14,7 @@ pub mod audio;
 // compatible.
 #[doc(hidden)]
 pub mod background_clip;
+pub mod body_stream;
 // The sides of borders that differ, for the backends' decorations, no API of
 // apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
@@ -76,6 +77,11 @@ pub mod layer_reach;
 // hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod locale;
+// Where the carets of a long line of text are, for the backends' text
+// engines, no API of apps': hidden from the docs, so it stays out of what NSH
+// keeps compatible.
+#[doc(hidden)]
+pub mod long_line;
 #[doc(hidden)]
 pub mod media_session;
 // The path monitor and the cellular data permission behind `network()`,
@@ -117,6 +123,10 @@ pub mod sight;
 // of apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod text_access;
+// How far a text's shadow reaches past its view on macOS and iOS, no API of
+// apps': hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod text_shadow;
 // The logger NSH's release runners and its iOS SDK install, no API of apps':
 // hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]

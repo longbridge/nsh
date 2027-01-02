@@ -182,7 +182,7 @@ view()
 | `onAuxClick` | `.on_aux_click` | `AuxClickEvent` | A non-primary mouse button was pressed and released within 10 points without an existing action taking either transition: `button` (with `nativeButton` when `"other"`), `position`, `pagePosition` and `modifiers`; dispatched after `onMouseUp` from the nearest live shared ancestor ([auxiliary clicks](./index.md#auxiliary-clicks)). Desktops, the terminal and the web, never iOS or Android. |
 | `onContextMenu` | `.on_context_menu` | `ContextMenuEvent` | A context menu was asked for over the view: the secondary button, the keyboard in the browser or a screen reader on macOS and Windows ([context menus](./index.md#context-menus)). |
 | `onFileDragEnter` | `.on_file_drag_enter` | `{ uris: string[], mimeTypes: string[], links: string[] }` (`FileDragEvent`) | A drag of local files or web links entered the active destination with its offered files, types and links. |
-| `onFileDragOver` | `.on_file_drag_over` | `MouseEvent` | The drag moved over the active destination, or a modifier key changed while it rests there, at most once per frame (macOS, Windows, Linux, Android and the Web). |
+| `onFileDragOver` | `.on_file_drag_over` | `MouseEvent` | The drag moved over the active destination, or a modifier key changed while it rests there, at most once per frame (macOS, Windows, Linux, iOS, Android and the Web). |
 | `onFileDragLeave` | `.on_file_drag_leave` | none | A drag of local files or web links left the active destination. |
 | `onFileDrop` | `.on_file_drop` | `{ uris: string[], mimeTypes: string[], links: string[], pagePosition?, modifiers }` (`FileDropEvent`) | Local files, directories or web links were dropped on the destination (desktops, iOS, Android and the Web). |
 | `onDragEnter` / `onDragOver` / `onDragLeave` | `.on_drag_enter` / `.on_drag_over` / `.on_drag_leave` | `{ value }`; `onDragOver`: `{ value, x, y, width, height }` (`DragEvent`) | A drag the destination takes came over it / moved over it, with the pointer in it / left it. |
@@ -279,8 +279,8 @@ release in its own `modifiers`, so what the drop does agrees with what the hint 
 />
 ```
 
-`onFileDragOver` is for macOS, Windows, Linux, Android and the Web. Android tells no keys with a drag, so `modifiers`
-holds none in either event there, nor in `onFileDrop` on iOS and the GPUI backend. The app moves or copies the
+`onFileDragOver` is for macOS, Windows, Linux, iOS, Android and the Web. iOS and Android tell no keys with a drag, so
+`modifiers` holds none in either event there, nor in `onFileDrop` on the GPUI backend. The app moves or copies the
 files itself: the source is always told of a copy, and the cursor shows one. On macOS a drag held with Control offers
 only a link, so it leaves the destination: use Option or Command there. On Wayland the compositor can keep the keys of
 another app's drag to itself, and `modifiers` holds none then.

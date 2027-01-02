@@ -2398,8 +2398,11 @@ frame parent:parent:text:Up 0 0 30 15
 frame parent:parent:text:Down 0 15 30 15
 style parent:parent:parent:text:Up backgroundColor #0000ffff
 event label:Amount onFocus
+# Typed past `max`: `onChange` reports the value held to it, the text stays
+# as typed until the field is left.
 type label:Amount 0
-expect Amount 40
+expect Amount 10
+prop label:Amount accessibilityValue max=10 now=40 text=40
 event label:Amount onBlur
 expect Amount 10
 prop label:Amount value 10
@@ -5922,6 +5925,7 @@ expect SetLink: false true true
 expect UnsetLink: true false
 expect ToggleLink: true true
 expect Unlink Markdown: true https://example.org false
+expect Empty paragraph Markdown: 3
 expect Count: 11 2 12 15
 expect Limit: true Hello world!
 expect SetLimit: null Hello world!?
@@ -5956,6 +5960,7 @@ expect ReplaceCurrent: true false one 2 one|2 []
 expect ReplaceNoWrap: true 0ne 2 one|2 7-8
 expect ReplaceAll: true 1 two 1|1 0 one two one|one
 expect Regexp: 1-3,4-6 ba dc efg
+expect Marks: <p>[Read <strong>more</strong>] <strong>more</strong></p>
 expect LineEnds: 5 2 a!|b 6
 expect Invalid: true 0 false false
 expect Literal: 1 true

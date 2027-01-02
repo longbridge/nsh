@@ -17,10 +17,7 @@ URLs there, and the drop copies each item into the app's temporary directory
 and reports those copies' `file:` URLs. Neither platform delivers web links yet
 (`links` is empty).
 
-Both also deliver a drag of text (`EventKind::TextDrop`, Rust components only:
-`RichEditor` inserts it where it was let go). A text input keeps the text drags
-that reach it. Elsewhere the closest view around the drop that listens and is
-enabled gets the text, and its HTML when the drag has some. On Android the
+Both also deliver a drag of text (see "Text"). On Android the
 surface's drag listener (`FileDrops.java`) takes a text drag that no input took:
 the drag of another app in split screen or a freeform window, or the app's own
 selected text, which `TextView` drags when held. It reads only the text the drag
@@ -57,14 +54,15 @@ the read files in `files` or classified web links in `links` at the drop, and
   drag comes over the destination, moves in it, or a modifier key changes
   while it rests there. It repeats no files: entry told them, and a drag can
   carry thousands. The systems repeat a resting drag's updates (OLE's
-  `DragOver`, AppKit's `draggingUpdated:`, the DOM's `dragover`), so each
-  backend sends one only when `nsh_core::input::file_drag_moved` says it is
-  new, and nothing is read or converted for a destination that does not
-  listen. The engine merges them as mouse moves: the latest per frame, and
-  always before the event after it (`State::mouse_moves`). Android tells a
-  drag's place only as it moves (`ACTION_DRAG_LOCATION`) and never the keys,
-  so `modifiers` is empty there (`FileDrops.over`). iOS and the GPUI backend
-  do not raise it.
+  `DragOver`, AppKit's `draggingUpdated:`, UIKit's
+  `dropInteraction:sessionDidUpdate:`, the DOM's `dragover`), so each backend
+  sends one only when `nsh_core::input::file_drag_moved` says it is new, and
+  nothing is read or converted for a destination that does not listen. The
+  engine merges them as mouse moves: the latest per frame, and always before
+  the event after it (`State::mouse_moves`). Android (`ACTION_DRAG_LOCATION`,
+  `FileDrops.over`) and iOS (`dropInteraction:sessionDidUpdate:`) report a
+  drag's place with no modifier keys, so `modifiers` is empty there. The GPUI
+  backend does not raise it.
 - `Interactive::on_file_drop(listener)` receives
   `FileDropEvent { uris, mime_types, page_position, files, links, modifiers }`.
   `modifiers` are the keys held at the release: OLE's `grfKeyState` of
@@ -151,6 +149,51 @@ the read files in `files` or classified web links in `links` at the drop, and
   drag operation is refused. Delivery means the user dropped the URI list, not
   that the application accepted or read the files. No transfer starts
   automatically.
+
+## Text
+
+iOS, Android, AppKit, GTK, Win32 and the web deliver a drag of text as
+`EventKind::TextDrop` (`TextDrop`: the text, its HTML when the drag has some,
+and the point). Only Rust components listen: `RichEditor` inserts it where it
+was let go, its HTML cleaned as a paste's is. The GPUI backend does
+not deliver it yet.
+
+- **Where it goes.** The closest view around the point that listens and is
+  enabled (`DISABLED_OFF` has `TextDrop`). A text input or a web view on the way keeps the
+  drag: GTK's text widgets and the browser's fields insert it themselves, and
+  the editors Win32 draws take none.
+- **Files are never text.** File managers offer their files' paths as text
+  too. A drag that lists files is refused by a view that takes only text. On
+  GTK a `text/uri-list` counts as files unless `text/x-moz-url`, which
+  Chromium and Firefox add for a link, is beside it.
+- **Links.** Browsers drag a link with its text and HTML. A view around the
+  point that takes links (`on_file_drop`) gets the link; otherwise the text
+  goes to the view that takes text, where its HTML keeps it a link. Win32
+  does the same with a picture that has text beside it.
+- **Where it would go.** The view that takes the text hears
+  `FileDragOver` as the drag moves in it and `FileDragLeave` when the drag
+  leaves, is cancelled or drops, if it listens; it never hears
+  `FileDragEnter`, which reports files. `RichEditor` shows its drop cursor
+  there. iOS and Android do not send the two for text.
+- **Formats.** AppKit registers for `NSPasteboardTypeString` only while a view
+  takes text, and reads what a paste of the same pasteboard reads
+  (`system::pasted_text`). GTK reads `text/plain;charset=utf-8`, `text/plain` and
+  `text/html` with a `GtkDropTargetAsync` of its own, as a `GtkDropTarget`
+  reads one type of a drag; it is there only while a view takes text, and is added
+  after the `GtkDropTarget`: GTK asks the last one added first, and a
+  `GtkDropTarget` ends every drop of its formats, taken or not. Win32
+  reads `CF_UNICODETEXT`, else `CF_TEXT`, and `HTML Format`. The web reads
+  `text/plain` and `text/html`.
+- **Nothing is read before the drop**; only the names of the formats are
+  looked at. Another app wrote the data: GTK and Win32 read each format up
+  to `MAX_PICKED_FILE_BYTES`, leave out one past it, and replace what does not
+  decode.
+- **The operation is Copy**, as for files: the source keeps its text. Where a
+  Wayland compositor has already chosen Move, GTK takes the text and ends the
+  drop with no action, so the source deletes nothing, also when the view put
+  none of it in. A selection
+  dragged within `RichEditor` is a pointer drag of its own, not a system
+  drag, and still moves.
 
 ## Implementation sequence
 

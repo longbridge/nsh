@@ -11,7 +11,7 @@ use crate::{
     errors, extensions, hot, i18n, limits,
     manifest::Manifest,
     package::{SOURCES_MAGIC, add_native_code, app_info_json},
-    sources, ui_sets, vm,
+    resolve, sources, ui_sets, vm,
 };
 
 /// What an app starts with ([`App::start_options`]).
@@ -104,6 +104,7 @@ impl App {
             ui_sets,
             ..Options::default()
         };
+        let path = &*resolve::unprefixed(path);
         let manifest = Manifest::covered(path, coverage);
         if manifest.extensions {
             let cache = Some(cache.to_owned());
@@ -127,6 +128,7 @@ impl App {
         ui_sets: &[nsh_core::element::Registry],
         cache: Option<&std::path::Path>,
     ) -> Result<Package, Error> {
+        let path = &*resolve::unprefixed(path);
         let manifest = Manifest::read(path);
         if manifest.extensions {
             let cache = cache.map(std::path::Path::to_path_buf);
@@ -284,6 +286,7 @@ impl App {
     /// [`App::start`] with `options`.
     pub fn start_options(path: &str, source: &str, mut options: Options<'_>) -> Result<App, Error> {
         let coverage = options.coverage.take();
+        let path = &*resolve::unprefixed(path);
         let manifest = Manifest::covered(path, coverage.as_deref());
         if manifest.extensions || options.extensions.any() {
             let cache = options.code_cache.clone();

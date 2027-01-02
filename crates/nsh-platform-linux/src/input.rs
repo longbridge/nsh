@@ -2401,6 +2401,16 @@ fn put(surface: &Surface, p: Pointer) {
     surface.input.pointers.borrow_mut().push(p);
 }
 
+/// Whether `field` is in a popup (an anchored overlay) and a press on `views`
+/// (innermost first) beside it: that ends the editing, as the press usually
+/// closes the popup, and a field that goes with it hears no blur. An overlay
+/// without an anchor is no popup: a `fixed` view of the page is one.
+fn beside_popup_of(field: &NshView, views: &[NshView]) -> bool {
+    std::iter::successors(Some(field.clone()), NshView::parent_view)
+        .find(|view| view.state().props.overlay_anchor.is_some())
+        .is_some_and(|popup| !views.contains(&popup))
+}
+
 /// A finger or the primary button went down: `onMouseDown` of the button,
 /// then the press, both of the one view under it.
 fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: gdk::ModifierType) {
@@ -2489,12 +2499,15 @@ fn press(
     // A press gives the focus to the stop it is on (the view or its nearest
     // focusable ancestor), as GTK's buttons, scales and lists take it
     // (`focus-on-click`). One on no stop (blank space, a plain text, a
-    // disabled control) leaves it on the view that has it, as a `GtkWindow`
-    // moves it only for a widget that grabs it, but ends the editing of a
-    // field (#3846): the app's keys then reach the app. A press that starts
-    // a text selection keeps the field (Ctrl+C copies around a composer).
-    // One that keeps a selection for the control it is on (`keeps`) gives
-    // the control no focus while there is one: it would end the selection.
+    // disabled control) leaves it on the view or field that has it, as a
+    // `GtkWindow` moves it only for a widget that grabs it. A press that
+    // starts a text selection keeps the field (Ctrl+C copies around a
+    // composer). One that keeps a selection for the control it is on
+    // (`keeps`) gives the control no focus while there is one: it would end
+    // the selection.
+    if !native {
+        crate::text_input::flush_in(event_root(surface).upcast_ref());
+    }
     if !native
         && !selects
         && !views.iter().any(|v| {
@@ -2506,21 +2519,21 @@ fn press(
             .iter()
             .find(|v| crate::key_focus::is_stop(v))
             .filter(|v| crate::key_focus::may_focus(v));
-        match stop {
-            Some(stop) if !(keeps && crate::selectable_view::selects_in_window(surface, stop)) => {
-                let focus = || stop.root().and_then(|root| root.focus());
-                let before = focus();
-                crate::text_input::flush_in(event_root(surface).upcast_ref());
-                crate::scroll::in_place(|| crate::key_focus::focus(stop));
-                // GTK may refuse it (a page under a modal).
-                if focus() == before {
-                    crate::text_input::blur_in(event_root(surface).upcast_ref());
-                }
-            }
-            _ => crate::text_input::blur_in(event_root(surface).upcast_ref()),
+        let focus = || hit.view.root().and_then(|root| root.focus());
+        let before = focus();
+        if let Some(stop) = stop
+            && !(keeps && crate::selectable_view::selects_in_window(surface, stop))
+        {
+            crate::scroll::in_place(|| crate::key_focus::focus(stop));
+        }
+        // No stop, or GTK refused it (a page under a modal).
+        if focus() == before
+            && let Some(field) = crate::text_input::focused_in(event_root(surface).upcast_ref())
+            && beside_popup_of(&field, &views)
+        {
+            crate::text_input::blur_in(event_root(surface).upcast_ref());
         }
     } else if !native {
-        crate::text_input::flush_in(event_root(surface).upcast_ref());
         // A text to select takes the focus from a stop, not a control (one
         // that is disabled too) or a link in it.
         if selects
@@ -3057,8 +3070,7 @@ fn on_link(target: &NshView, (x, y): (f32, f32)) -> bool {
 /// selected elsewhere selected: it is on a link or a control
 /// ([`nsh_core::input::keeps_selection`]) and selects no text itself.
 fn keeps_selection(target: &NshView, at: (f32, f32)) -> bool {
-    if crate::text::selectable(&target.state())
-        || crate::selectable_view::area_of(target).is_some()
+    if crate::text::selectable(&target.state()) || crate::selectable_view::area_of(target).is_some()
     {
         return false;
     }
@@ -4616,6 +4628,27 @@ pub(crate) fn file_drop_target_in(root: &NshView, x: f32, y: f32) -> Option<NshV
             return Some(view);
         }
         if view.kind() == ViewKind::Modal || view.id() == root.id() || view.id() == ROOT_ID {
+            return None;
+        }
+        view = view.parent_view()?;
+    }
+}
+
+/// The closest listener to dropped text ([`EventKind::TextDrop`]) under `x`,
+/// `y` in `root`, within its modal root. A text input or a web page before
+/// it keeps the drag.
+pub(crate) fn text_drop_target_in(root: &NshView, x: f32, y: f32) -> Option<NshView> {
+    let mut view = pick(root, x, y)?.view;
+    loop {
+        if view.state().events.contains(EventKind::TextDrop) {
+            return Some(view);
+        }
+        if matches!(
+            view.kind(),
+            ViewKind::Modal | ViewKind::Input | ViewKind::WebView
+        ) || view.id() == root.id()
+            || view.id() == ROOT_ID
+        {
             return None;
         }
         view = view.parent_view()?;

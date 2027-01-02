@@ -37,6 +37,8 @@ mod component_focus;
 #[cfg(target_os = "macos")]
 mod cut_text;
 #[cfg(target_os = "macos")]
+mod deleted_correction;
+#[cfg(target_os = "macos")]
 mod deleted_scroll;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod deleted_tracking;
@@ -58,6 +60,8 @@ mod file_drag;
 mod file_panels;
 #[cfg(target_os = "macos")]
 mod fitting_input;
+#[cfg(target_os = "macos")]
+mod focus_in_place;
 #[cfg(target_os = "macos")]
 mod focus_selection;
 #[cfg(target_os = "macos")]
@@ -133,6 +137,8 @@ mod menu_labels;
 #[cfg(target_os = "macos")]
 mod menu_lifetime;
 #[cfg(target_os = "macos")]
+mod menu_update;
+#[cfg(target_os = "macos")]
 mod modal_fade;
 #[cfg(target_os = "macos")]
 mod modal_focus;
@@ -162,6 +168,8 @@ mod overlay_menu_bar;
 mod overlay_open_focus;
 #[cfg(target_os = "macos")]
 mod pan_input;
+#[cfg(all(target_os = "macos", feature = "shader"))]
+mod popover_backdrop;
 #[cfg(target_os = "macos")]
 mod popover_input;
 #[cfg(target_os = "macos")]
@@ -214,6 +222,8 @@ mod scroll_indicator_layout;
 mod scroll_thumb_cursor;
 #[cfg(target_os = "macos")]
 mod scroll_thumb_press;
+#[cfg(target_os = "macos")]
+mod scroll_to_held;
 #[cfg(target_os = "macos")]
 mod scrollbar_pinning;
 #[cfg(target_os = "macos")]
@@ -429,6 +439,9 @@ fn main() {
             } else if std::env::var_os("NSH_SHADER_CONTENT_CHECK_ONLY").is_some() {
                 #[cfg(feature = "shader")]
                 shader_content::run();
+            } else if std::env::var_os("NSH_POPOVER_BACKDROP_CHECK_ONLY").is_some() {
+                #[cfg(feature = "shader")]
+                popover_backdrop::run();
             } else if std::env::var_os("NSH_WINDOW_SCREEN_EFFECT_CHECK_ONLY").is_some() {
                 #[cfg(feature = "shader")]
                 window_screen_effect::run();
@@ -445,6 +458,9 @@ fn main() {
             } else if std::env::var_os("NSH_MENU_LIFETIME_CHECK_ONLY").is_some() {
                 window_press::run();
                 menu_lifetime::run();
+            } else if std::env::var_os("NSH_MENU_UPDATE_CHECK_ONLY").is_some() {
+                window_press::run();
+                menu_update::run();
             } else if std::env::var_os("NSH_POPUP_MENU_DISPATCH_CHECK_ONLY").is_some() {
                 window_press::run();
                 popup_menu_dispatch::run();
@@ -517,6 +533,8 @@ fn main() {
                 removed_focus::run();
             } else if std::env::var_os("NSH_BLUR_FOCUS_CHECK_ONLY").is_some() {
                 blur_focus::run();
+            } else if std::env::var_os("NSH_FOCUS_IN_PLACE_CHECK_ONLY").is_some() {
+                focus_in_place::run();
             } else if std::env::var_os("NSH_INPUT_HIDDEN_CHECK_ONLY").is_some() {
                 input_hidden::run();
             } else if std::env::var_os("NSH_INPUT_LINE_HEIGHT_CHECK_ONLY").is_some() {
@@ -587,6 +605,10 @@ fn main() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_WHEEL_MOMENTUM_CHECK_ONLY").is_some() {
                 wheel_momentum::run();
+            } else if std::env::var_os("NSH_DELETED_CORRECTION_CHECK_ONLY").is_some() {
+                deleted_correction::run();
+            } else if std::env::var_os("NSH_SCROLL_TO_HELD_CHECK_ONLY").is_some() {
+                scroll_to_held::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
                 deleted_scroll::run();
             } else if std::env::var_os("NSH_DELETED_TRACKING_CHECK_ONLY").is_some() {
@@ -749,6 +771,8 @@ fn main() {
                 #[cfg(feature = "shader")]
                 shader_content::run();
                 #[cfg(feature = "shader")]
+                popover_backdrop::run();
+                #[cfg(feature = "shader")]
                 window_screen_effect::run();
                 #[cfg(feature = "shader")]
                 gpu_view::run();
@@ -763,6 +787,7 @@ fn main() {
                 menu_labels::run();
                 menu_backspace::run();
                 menu_lifetime::run();
+                menu_update::run();
                 popup_menu_dispatch::run();
                 menu_copy::run();
                 editor_selection_copy::run();
@@ -817,6 +842,7 @@ fn main() {
                 scrollbar_selection::run();
                 removed_focus::run();
                 blur_focus::run();
+                focus_in_place::run();
                 focus_selection::run();
                 text_view_selection::run();
                 fps_collapse::run();
@@ -831,6 +857,7 @@ fn main() {
                 overlay_menu_bar::run();
                 overlay_open_focus::run();
                 zoom::run();
+                deleted_correction::run();
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]
                 deleted_tracking::run();
@@ -839,6 +866,7 @@ fn main() {
                 refresh_dismiss::run();
                 clamped_scroll::run();
                 wheel_momentum::run();
+                scroll_to_held::run();
                 fading_scroll::run();
                 #[cfg(feature = "dev")]
                 scroll_indicator_hold::run();

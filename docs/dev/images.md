@@ -2,7 +2,9 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` sampling, same coalescing, the shared loader's 64 MiB limit a response or file (`ImageBytes.MAX_BYTES`); a cancelled download's connection is closed, as an interrupt does not wake a thread waiting on a socket;
+  `BitmapFactory` sampling, same coalescing, the shared loader's 64 MiB limit a response or file (`ImageBytes.MAX_BYTES`).
+  `ImageBytes.read` checks for cancellation before each read, including on files and MediaStore streams. A cancelled
+  download's connection is also closed, as an interrupt does not wake a thread waiting on a socket.
   `BitmapFactory` ignores a photo's EXIF orientation, so `Images.decode` turns the bitmap upright and `getSize` measures it so; downloads and file and asset reads run on threads of their own
   apart from decodes, so a stalled download never holds a decode, an in-memory `data:` icon's included). With `cover`, iOS and Android decode large enough to fill
   both of the view's sides (iOS with `fill` too, `image::fills`), so an image of another shape than the view decodes past the view's longer side. On Android `fill`
@@ -392,7 +394,14 @@
   and a marker once per vertex), and it is nested at most 1024 elements deep: usvg lays out and outlines every glyph
   while parsing, before the layer estimate runs. The count visits an element at each place it is drawn, so what an
   element refers to is read from its attributes at the first visits only and then kept (`svg/references.rs`), and the
-  steps are limited too (`MAX_STEPS`): do not read attributes or look at ancestors at each visit.
+  steps are limited too (`MAX_STEPS`): do not read attributes or look at ancestors at each visit. usvg lays out a text
+  again for each `<tspan>` or `<a>` up to the next `x` or `y`, so the spans times the characters are limited as well
+  (`svg/spans.rs`), and a large circle has more vertices for markers than a small one. The count must never
+  be less than what usvg lays out. `references.rs` adds up what is at most drawn, with the most that a rule of a
+  stylesheet may name for each element, and if that is too much for the elements with a class, an id, a tag or an
+  attribute that the rule asks for. Where that is over a limit or cannot be told, `svg/exact.rs` counts again with
+  the values and rules of each element, which takes as long as the first count did, or longer. Both read attributes, stylesheets and ids as usvg 0.51 does: compare them with it when usvg is upgraded
+  (nsh-docs has how to check that with random documents).
   usvg and resvg recurse into nested elements and references, and a
   stack overflow ends the process, so `svg/nesting.rs` first bounds how deep: over 48 levels a document is drawn on a
   thread with a stack for them (GCD workers have 512 KiB), over 32 Ki it is refused. The bound may count too much but
@@ -407,8 +416,9 @@
   convolve matrix), pattern tiles (not clamped) and each inline raster image's decoded area alive at once (a
   GIF's first frame, which may be larger than its logical screen, with its decoder buffers), and
   an SVG over `svg::MAX_LAYER_PIXELS` (64 Mi, four rasters' worth) or whose drawing visits more than a million nodes
-  (shared patterns count each time they are drawn) is refused with an `svg::Error`. A panic in usvg or resvg is an
-  `svg::Error` too (`catch_unwind`): the decoders run in GCD blocks and JNI functions, where an unwinding panic aborts.
+  (shared patterns count each time they are drawn) is refused with an `svg::Error`. So is one with a shape of hundreds
+  of millions of pixels across the canvas, which tiny-skia cannot fill: the same walk finds it. A panic in usvg or
+  resvg is an `svg::Error` too (`catch_unwind`): the decoders run in GCD blocks and JNI functions, where an unwinding panic aborts.
   Android's decode threads also catch `OutOfMemoryError`, so a load that runs out of memory fails instead of hanging.
   For a character the text's font lacks, usvg reads the character map of every installed face, for each piece of text
   again. `svg/fonts.rs` picks the same face and remembers for the process what the faces have: the first searches

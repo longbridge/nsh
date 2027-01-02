@@ -52,8 +52,9 @@ Hot reload works as it does on QuickJS. To go back to QuickJS, run the command w
 ## What does not work yet
 
 - npm packages that ship only JavaScript, and `.js` or `.jsx` modules of your app. nshs needs the TypeScript sources.
-- `eval`, `new Function`, `Proxy`, `Reflect` and decorators.
-- Changing a prototype while the app runs, such as `Array.prototype.last = …`.
+- `eval`, `new Function`, `Proxy` and decorators.
+- Changing a prototype while the app runs, such as `Array.prototype.last = …` or `Reflect.setPrototypeOf`.
 - Parameters and properties with no type (implicit `any`).
+- Reading files over 64 MiB: `fs.readFile` rejects with the code `ERR_FS_FILE_TOO_LARGE` while the app runs.
 
-nshs reports these when it compiles the app, with the place in your source. If an app runs on QuickJS and fails on nshs for another reason, please [open an issue](https://github.com/longbridge/nsh/issues).
+nshs reports the others when it compiles the app, with the place in your source. If an app runs on QuickJS and fails on nshs for another reason, please [open an issue](https://github.com/longbridge/nsh/issues).
