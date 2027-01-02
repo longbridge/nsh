@@ -308,6 +308,69 @@ fn a_double_click_resets_only_the_panels_beside_that_handle() {
     app.wait_for("Count 3/1").unwrap();
 }
 
+/// A group 400 wide whose first panel may get as small as nothing; the app
+/// keeps its `size` at what it reports (`synced`) or leaves it alone.
+fn two_panels(synced: bool) -> View {
+    let size = signal(px(150.0));
+    let widths = [signal(0.0_f32), signal(0.0)];
+    let [a, b] = widths;
+    view()
+        .child(
+            view().w(px(400.0)).h(px(100.0)).child(
+                h_resizable()
+                    .child(
+                        resizable_panel()
+                            .size(move || size.get())
+                            .min_size(px(0.0))
+                            .on_resize(move |to: &Points| {
+                                if synced {
+                                    size.set(*to);
+                                }
+                            })
+                            .child(content(a, Axis::Horizontal)),
+                    )
+                    .child(resizable_panel().child(content(b, Axis::Horizontal))),
+            ),
+        )
+        .child(text(move || format!("Widths {} {}", a.get(), b.get())))
+}
+
+#[component]
+fn NoMinimum() -> impl IntoElement {
+    two_panels(false)
+}
+
+#[component]
+fn NoMinimumSynced() -> impl IntoElement {
+    two_panels(true)
+}
+
+#[test]
+fn a_panel_dragged_to_nothing_keeps_its_handle() {
+    fn check<C: Component>()
+    where
+        C::Props: Default,
+    {
+        let mut app = start::<C>();
+        app.wait_for("Widths 150 249").unwrap();
+        let mut drag = |by: f32, widths: &str| {
+            app.drag(
+                "role:splitter",
+                point(px(by), px(0.0)),
+                DragOptions::default(),
+            )
+            .unwrap();
+            app.wait_for(widths).unwrap();
+            assert_eq!(app.screen().count("role:splitter").unwrap(), 1);
+        };
+        drag(-170.0, "Widths 0 399");
+        drag(80.0, "Widths 80 319");
+        drag(-80.0, "Widths 0 399");
+    }
+    check::<NoMinimum>();
+    check::<NoMinimumSynced>();
+}
+
 #[test]
 fn a_panel_shown_takes_its_space_from_the_others_and_gives_it_back() {
     let mut app = start::<Columns>();
