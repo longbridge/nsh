@@ -830,3 +830,275 @@ fn composing_over_a_touch_selection_hides_its_handles_and_menu() {
         assert_eq!(doc_text(editor.state().doc()), LINE);
     }
 }
+
+#[component]
+fn ScrollablePhone(props: HarnessProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    let sel = {
+        let session = session.clone();
+        move || {
+            let state = session.state();
+            let s = state.selection();
+            format!("{}-{}", s.from(), s.to())
+        }
+    };
+    let shown = signal(sel());
+    view()
+        .child(
+            view().test_id("editor").w(px(360.0)).h(px(200.0)).child(
+                rich_editor()
+                    .editor(session)
+                    .size_full()
+                    .on_selection_change(move |_: &_| shown.set(sel())),
+            ),
+        )
+        .child(text(move || format!("Sel {}", shown.get())))
+        .child(text("Ready"))
+}
+
+fn scroll_phone(doc: Value, os: Os) -> (Headless, EditorSession) {
+    let made = session(doc);
+    let editor = made.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ScrollablePhone>(
+            move || HarnessProps {
+                session: Some(made.clone()),
+            },
+        ))
+    };
+    config.environment.os = os;
+    config.environment.apple_keyboard = os == Os::Ios;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    (app, editor)
+}
+
+fn numbered_lines(count: usize) -> Value {
+    let owned: Vec<String> = (0..count)
+        .map(|i| format!("line{i:02} alpha beta gamma"))
+        .collect();
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    paragraphs(&refs)
+}
+
+fn line_top(app: &Headless, text: &str) -> f32 {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == text))
+        .unwrap_or_else(|| panic!("line `{text}` not found"))
+        .bounds
+        .top()
+        .0
+}
+
+fn handle_target(app: &Headless, knob: Bounds<Points>) -> (nsh_testing::LayoutNode, Point<Points>) {
+    let nodes = app.screen().layout_nodes();
+    let knob = nodes.iter().find(|n| n.bounds == knob).expect("knob node");
+    let slot = nodes
+        .iter()
+        .find(|n| n.id == knob.parent)
+        .expect("knob slot");
+    let handle = nodes
+        .iter()
+        .find(|n| n.id == slot.parent)
+        .expect("handle view")
+        .clone();
+    let down = Point::new(
+        knob.bounds.origin.x - handle.bounds.origin.x + knob.bounds.size.width / 2.0,
+        knob.bounds.origin.y - handle.bounds.origin.y + knob.bounds.size.height / 2.0,
+    );
+    (handle, down)
+}
+
+/// Long-pressing a word and sweeping past the editor's bottom edge
+/// autoscrolls the viewport, extends the selection by whole words across
+/// offscreen paragraphs, and opens the edit menu once the finger lifts.
+#[test]
+fn long_press_word_sweep_autoscrolls_past_the_bottom_edge() {
+    let (mut app, editor) = scroll_phone(numbered_lines(35), Os::Ios);
+    let first = "line00 alpha beta gamma";
+    let top_before = line_top(&app, first);
+
+    app.drag_and_hold(
+        &format!("text:{first}"),
+        Point::new(px(0.0), px(220.0)),
+        DragOptions::default().hold(Duration::from_millis(600)),
+    )
+    .unwrap();
+    app.drop_held().unwrap();
+
+    let top_after = line_top(&app, first);
+    assert!(
+        top_after < top_before - 200.0,
+        "sweep near bottom edge should autoscroll far past initial viewport: {top_before} -> {top_after}"
+    );
+    let final_sel = selection(&app);
+    assert!(
+        final_sel.1 > 600,
+        "autoscroll should extend swept selection deep into offscreen lines: {final_sel:?}"
+    );
+    let selected = editor
+        .state()
+        .doc()
+        .text_between(final_sel.0, final_sel.1, Some("\n"), None);
+    assert!(
+        selected.ends_with("alpha")
+            || selected.ends_with("beta")
+            || selected.ends_with("gamma")
+            || selected
+                .rsplit_once('\n')
+                .map_or(selected.as_str(), |(_, tail)| tail)
+                .starts_with("line"),
+        "swept selection should end on a word boundary: {selected:?}"
+    );
+    assert!(app.menu().is_some(), "edit menu opens when sweep lifts");
+}
+
+/// Dragging a selection handle past the bottom edge autoscrolls downward and
+/// extends the selection; dragging a handle past the top edge autoscrolls
+/// upward and pulls the selection back.
+#[test]
+fn dragging_a_selection_handle_autoscrolls_down_and_back_up() {
+    use nsh_testing::{TouchAction, TouchPointer};
+
+    let (mut app, _) = scroll_phone(numbered_lines(35), Os::Ios);
+    let first = "line00 alpha beta gamma";
+    let second = "line01 alpha beta gamma";
+    let top_initial = line_top(&app, first);
+
+    let at = char_point(&app, second, 8);
+    app.long_press_at(&format!("text:{second}"), at).unwrap();
+    let initial_sel = selection(&app);
+    assert!(initial_sel.1 > initial_sel.0);
+
+    // Drag the end handle past the bottom edge to autoscroll downward.
+    let end_knob = knobs(&app)[1].0;
+    let (handle, down) = handle_target(&app, end_knob);
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("view:{}", handle.id),
+                position: Some(down),
+            },
+            TouchAction::Move {
+                position: Point::new(down.x, down.y + px(40.0)),
+            },
+            TouchAction::Move {
+                position: Point::new(down.x, down.y + px(220.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+
+    let top_after_down = line_top(&app, first);
+    let sel_after_down = selection(&app);
+    assert!(
+        top_after_down < top_initial - 200.0,
+        "end handle drag past bottom should autoscroll down: {top_initial} -> {top_after_down}"
+    );
+    assert!(
+        sel_after_down.1 > 600,
+        "downward autoscroll should extend selection past initial viewport: {initial_sel:?} -> {sel_after_down:?}"
+    );
+    assert!(app.menu().is_some(), "edit menu reopens after handle lift");
+
+    // Drag the end handle back up past the top edge to autoscroll upward.
+    let end_knob = knobs(&app).last().expect("end handle visible").0;
+    let (handle, down) = handle_target(&app, end_knob);
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("view:{}", handle.id),
+                position: Some(down),
+            },
+            TouchAction::Move {
+                position: Point::new(down.x, down.y - px(40.0)),
+            },
+            TouchAction::Move {
+                position: Point::new(down.x, down.y - px(260.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+
+    let top_after_up = line_top(&app, first);
+    let sel_after_up = selection(&app);
+    assert!(
+        top_after_up > top_after_down + 200.0,
+        "handle drag past top should autoscroll upward: {top_after_down} -> {top_after_up}"
+    );
+    assert!(
+        sel_after_up.1 < 250,
+        "upward autoscroll should pull selection end back near the top: {sel_after_down:?} -> {sel_after_up:?}"
+    );
+}
+
+/// Dragging Android's insertion handle past the bottom edge autoscrolls the
+/// viewport while moving the collapsed caret into lower lines and keeping the
+/// insertion handle active after lift.
+#[test]
+fn dragging_the_android_insertion_handle_autoscrolls_past_the_bottom_edge() {
+    use nsh_testing::{TouchAction, TouchPointer};
+
+    let (mut app, _) = scroll_phone(numbered_lines(35), Os::Android);
+    let first = "line00 alpha beta gamma";
+    let second = "line01 alpha beta gamma";
+    let top_before = line_top(&app, first);
+
+    let at = char_point(&app, second, 4);
+    app.press_at(&format!("text:{second}"), at).unwrap();
+    let initial_caret = selection(&app);
+    assert_eq!(initial_caret.0, initial_caret.1);
+    let (knob, handle) = caret_handle(&app).expect("tap shows Android insertion handle");
+    let down = Point::new(
+        knob.origin.x - handle.bounds.origin.x + knob.size.width / 2.0,
+        knob.origin.y - handle.bounds.origin.y + knob.size.height / 2.0,
+    );
+
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("view:{}", handle.id),
+                position: Some(down),
+            },
+            TouchAction::Move {
+                position: Point::new(down.x, down.y + px(40.0)),
+            },
+            TouchAction::Move {
+                position: Point::new(down.x, down.y + px(220.0)),
+            },
+        ],
+    )])
+    .unwrap();
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+
+    let top_after = line_top(&app, first);
+    let final_caret = selection(&app);
+    assert!(
+        top_after < top_before - 200.0,
+        "Android insertion handle drag past bottom should autoscroll: {top_before} -> {top_after}"
+    );
+    assert_eq!(
+        final_caret.0, final_caret.1,
+        "caret stays collapsed: {final_caret:?}"
+    );
+    assert!(
+        final_caret.0 > 600,
+        "autoscroll should move caret deep into offscreen lines: {initial_caret:?} -> {final_caret:?}"
+    );
+    assert!(
+        caret_handle(&app).is_some(),
+        "insertion handle stays active after drag lifts"
+    );
+}
