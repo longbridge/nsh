@@ -2909,7 +2909,7 @@ final class ScrollBox extends FrameLayout implements Node {
                 pulling = false;
                 // The disc stops short of a long pull: let go, it heads back from where it is, not after a pause.
                 if (refreshIndicator) setPull(Math.min(pull, discTravel()));
-                if (pull >= refreshThreshold * d) {
+                if (e.getActionMasked() == MotionEvent.ACTION_UP && pull >= refreshThreshold * d) {
                     setRefreshing(true);
                     mounter.event(id, Native.REFRESH);
                 } else {
