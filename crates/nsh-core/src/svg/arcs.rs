@@ -2378,8 +2378,12 @@ mod tests {
                 assert_eq!(look_padded!(data, has_middle_numbers), is_middle, "{data}");
             }
         }
-        // The fewest bytes for the largest radius that it is true for.
-        assert_eq!(arc_vertices(708_000.0) as usize, " 224 1 1 00112 0".len());
+        // Half an ellipse of the largest radius that it is true for, and one for what is rounded.
+        assert!(arc_vertices(708_000.0).div_ceil(2) + 1 < ARC);
+        // This one grows to 499,000, and has 14 bytes.
+        let data = format!("M999 999{}", "A999 1 1 000 0zM999 999".repeat(50));
+        assert!(any_arc(&data, |radius| arc_vertices(radius) > 14));
+        assert_eq!(more_vertices(&data), 0);
         for (data, is_small) in [
             ("M10 10a25.5 20 0 0 1 12.5 7.25", true),
             ("M10 10A25.5 20 0 0 1 12.5 7.25V9A4,4 0 1 1 9 9z", true),

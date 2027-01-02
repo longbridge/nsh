@@ -902,8 +902,9 @@ pub(super) fn has_brief_arcs<const WIDE: bool>(data: Data<'_>) -> bool {
 /// [`has_small_numbers`] is.
 ///
 /// Half of how far the ends of an arc are apart is less than 708 then, and so is a radius less
-/// than 708,000, which makes 16 vertices. One over [`FEW_CURVES`] takes two numbers of
-/// three digits, one of the radii and one of the end, which makes 16 bytes at least.
+/// than 708,000, of which an ellipse has 16 vertices. One over [`FEW_CURVES`] is not written so:
+/// it grew until it reached the end. Such an arc is half an ellipse, which has fewer vertices
+/// than the shortest arc has bytes.
 #[inline(always)]
 pub(super) fn has_middle_numbers<const WIDE: bool>(data: Data<'_>) -> bool {
     let mut middle = Middle::default();
