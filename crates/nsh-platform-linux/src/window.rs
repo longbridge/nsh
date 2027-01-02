@@ -1327,8 +1327,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
 }
 
 /// Destroys `window` when `main` is destroyed. The handler on `main` goes
-/// with `window`: the main window outlives the windows the app opens and
-/// closes, and would keep one for each (#9862).
+/// with the last reference to `window`: the main window outlives the windows
+/// the app opens and closes, and would keep one for each (#9862).
 fn destroy_with(main: &gtk::Window, window: &gtk::Window) {
     let weak = window.downgrade();
     let handler = main.connect_destroy(move |_| {
@@ -4333,18 +4333,23 @@ mod tests {
                 destroy_with(&main, &window);
                 assert_eq!(destroy_handlers(&main), before + 1);
                 window.destroy();
+                // GTK emits `destroy` as the last reference goes.
+                drop(window);
                 assert_eq!(destroy_handlers(&main), before);
             }
-            // The windows still open go with the main one.
-            let open = [gtk::Window::new(), gtk::Window::new()];
+            // The windows still open go with the main one. Only GTK holds
+            // them here.
             let destroyed = Rc::new(Cell::new(0));
-            for window in &open {
-                destroy_with(&main, window);
+            for _ in 0..2 {
+                let window = gtk::Window::new();
+                destroy_with(&main, &window);
                 let destroyed = destroyed.clone();
                 window.connect_destroy(move |_| destroyed.set(destroyed.get() + 1));
             }
             main.destroy();
-            assert_eq!(destroyed.get(), open.len());
+            assert_eq!(destroyed.get(), 0);
+            drop(main);
+            assert_eq!(destroyed.get(), 2);
         });
     }
 
