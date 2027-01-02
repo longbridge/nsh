@@ -481,6 +481,17 @@ export function ref<T>(target: any, node: T, name?: string): boolean {
   return false;
 }
 
+/** `ref={object[key]}` whose field refused the node with `error`: thrown on,
+ * unless the field's type (that of what `field` reads) has only functions.
+ * That is a component's `ref={props.ref}` which no one passed: nothing to do.
+ * (Asked after the assignment: the answer takes longer than that does.) */
+export function refField<T>(error: any, field: () => T): void {
+  const held = { field: 0 };
+  // (Known when this is compiled for `T`.)
+  const calls = { [K in keyof held as NonNullable<T> extends never ? never : NonNullable<T> extends Function ? K : never]: true };
+  if (!("field" in calls)) throw error;
+}
+
 /** What JSX has of static parts: an element with its constant props, and the
  * views and texts in it. */
 class Template {

@@ -140,6 +140,7 @@ pub const HELPERS: &[&str] = &[
     "merge",
     "metaUrl",
     "ref",
+    "refField",
     "template",
     "clone",
     "part",

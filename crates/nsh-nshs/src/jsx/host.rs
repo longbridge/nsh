@@ -376,10 +376,17 @@ impl Compiler<'_> {
         }
     }
 
+    /// `ref={object[key]}`: each evaluated once. `refField` is asked only
+    /// about a node the field refused; the function that reads the field gives
+    /// it the field's type, and is not called.
     fn ref_field(&mut self, object: &str, key: &str, node: &str) -> String {
-        let ref_ = self.use_helper("ref");
+        let (ref_, field) = (self.use_helper("ref"), self.use_helper("refField"));
+        let [o, k, e] = ["o", "k", "e"].map(|name| format!("{HOLE}{name}"));
         format!(
-            "(({HOLE}o: any, {HOLE}k: any) => {ref_}({HOLE}o[{HOLE}k], {node}) || ({HOLE}o[{HOLE}k] = {node}))({object}, {key});"
+            "{{ const {o} = {object}; const {k} = {key}; \
+             if (!{ref_}(({o} as any)[{k}], {node})) \
+             try {{ ({o} as any)[{k}] = {node}; }} \
+             catch ({e}) {{ {field}({e}, () => {o}![{k}]); }} }}"
         )
     }
 
