@@ -1622,7 +1622,7 @@ impl Job {
             if let Some(clip) = clip {
                 CGContext::clip_to_rect(c, clip);
             }
-            super::draw_backgrounds(cx, text, laid, content, true);
+            super::draw_backgrounds(cx, text, &laid.lines, content, true);
             CGContext::restore_g_state(c);
         }
     }
@@ -2563,7 +2563,7 @@ mod tests {
         let c = Some(cx);
         let all = CGSize::new(CGFloat::INFINITY, CGFloat::INFINITY);
         if text.has_backgrounds() {
-            super::super::draw_backgrounds(cx, text, laid, content, false);
+            super::super::draw_backgrounds(cx, text, &laid.lines, content, false);
         }
         let shadow = text.shadow.unwrap();
         CGContext::set_shadow_with_color(
