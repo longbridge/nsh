@@ -727,6 +727,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.apply_patch(patch);
             }
+            self.refill_due(None);
             // The binding's patches found the text as they gave it before
             // and sent nothing; the core compares it with what was typed.
             for (id, text) in rewritten {
@@ -936,6 +937,7 @@ impl<M: TextEngine> Core<M> {
     /// the views shown hold something of theirs ([`Self::item_held`]); else
     /// they take the item's look at once ([`Self::show_new_items`]).
     fn reconcile_region(&mut self, region: u32, elements: Vec<RegionElement>, run: Run) {
+        self.refill_due(Some(region));
         let Some(state) = self.components.regions.remove(&region) else {
             return;
         };
@@ -977,6 +979,10 @@ impl<M: TextEngine> Core<M> {
             Run::Item(_) => (None, InItem::Same),
         };
         let in_item = std::mem::replace(&mut self.components.in_item, in_item);
+        // The regions made in part of a fill are part of it too.
+        if let Some(name) = state.fill {
+            self.components.filling = Some((parent, name));
+        }
         let (mut out, placeholder) = if stay == children.len() && stay == elements.len() {
             (children, None)
         } else {
@@ -1017,6 +1023,9 @@ impl<M: TextEngine> Core<M> {
             matched
         };
         self.components.in_item = in_item;
+        if state.fill.is_some() {
+            self.components.filling = None;
+        }
         #[cfg(test)]
         {
             self.components.cleanup_work.regions += 1;
@@ -1046,7 +1055,16 @@ impl<M: TextEngine> Core<M> {
             let at_place = place(self.anchor_after(&out[at + 1..], host, &inst, state.anchor));
             self.place_children(&mut out, at, &mut inst, at_place);
         }
-        self.place_filled(&mut out, host, &mut inst, state.anchor, place);
+        // (A slot passed on is placed by the view it is passed to.)
+        let passed_on = state.fill.is_some();
+        let filled = |after| {
+            if passed_on {
+                Placement::None
+            } else {
+                place(after)
+            }
+        };
+        self.place_filled(&mut out, host, &mut inst, state.anchor, filled);
         // In place: from the last, each before the next, from the anchor.
         let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
         for e in &out {
@@ -1085,7 +1103,7 @@ impl<M: TextEngine> Core<M> {
                 self.note_passed(parent, name, host, &mut inst);
                 self.components.instances.insert(host, inst);
             }
-            self.refill(parent, name);
+            self.components.refill = Some((parent, name));
             return;
         }
         // (Resolved with the host's instance back: a region after this one
@@ -1218,6 +1236,7 @@ impl<M: TextEngine> Core<M> {
     /// and special nodes (modals, overlays, ranked nodes) fall back to general
     /// insertion before the placeholder followed by releasing it.
     fn replace_row_placeholders(&mut self, region: u32, replacements: Vec<PlaceholderReplacement>) {
+        self.refill_due(Some(region));
         let Some(mut state) = self.components.regions.remove(&region) else {
             return;
         };
@@ -1230,6 +1249,8 @@ impl<M: TextEngine> Core<M> {
         let fill = state.fill;
         let old_place = inst.children_at;
         let mut refilled = false;
+        // (As in `reconcile_region`.)
+        self.components.filling = fill.map(|name| (parent, name));
 
         for rep in replacements {
             // Skip rows whose owner was already disposed (e.g. a subsequent
@@ -1308,7 +1329,12 @@ impl<M: TextEngine> Core<M> {
                 let at_place = place(self.anchor_after(&out[at + 1..], host, &inst, tail_anchor));
                 self.place_children(&mut out, at, &mut inst, at_place);
             }
-            self.place_filled(&mut out, host, &mut inst, tail_anchor, place);
+            // (A slot passed on is placed by the view it is passed to.)
+            let filled = |after| match fill {
+                Some(_) => Placement::None,
+                None => place(after),
+            };
+            self.place_filled(&mut out, host, &mut inst, tail_anchor, filled);
             let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
             for e in &out {
                 match e.part {
@@ -1367,6 +1393,7 @@ impl<M: TextEngine> Core<M> {
                 self.release_expanded(old_exp);
             }
         }
+        self.components.filling = None;
 
         if inst.children_at != old_place {
             self.children_placed(host, &mut inst, old_place);
@@ -1378,7 +1405,7 @@ impl<M: TextEngine> Core<M> {
                 self.note_passed(parent, name, host, &mut inst);
                 self.components.instances.insert(host, inst);
             }
-            self.refill(parent, name);
+            self.components.refill = Some((parent, name));
         }
     }
 
@@ -1445,6 +1472,27 @@ impl<M: TextEngine> Core<M> {
         self.components.mark(nested);
         self.join_fill(nested, name, None);
         self.place_fill(nested, name);
+    }
+
+    /// Places the fill whose regions ran ([`Components::refill`]), unless the
+    /// region `next` is part of it too: a fill of many regions is placed once
+    /// for all of them, not once for each.
+    #[inline]
+    fn refill_due(&mut self, next: Option<u32>) {
+        if self.components.refill.is_some() {
+            self.refill_before(next);
+        }
+    }
+
+    #[cold]
+    fn refill_before(&mut self, next: Option<u32>) {
+        let next = next.and_then(|region| self.components.regions.get(&region));
+        let next = next.and_then(|state| state.fill.map(|name| (state.parent, name)));
+        if next != self.components.refill
+            && let Some((nested, name)) = self.components.refill.take()
+        {
+            self.refill(nested, name);
+        }
     }
 
     /// Puts the JS children that left a host placing them one by one

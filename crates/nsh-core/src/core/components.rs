@@ -1689,6 +1689,10 @@ pub(super) struct Components {
     /// While a view's slot content is matched: the nested component's host
     /// and the slot (its regions are the slot's).
     pub(super) filling: Option<(NodeId, &'static str)>,
+    /// A fill (a nested component's host and its slot) of which regions ran
+    /// and that is still to be placed: once for all of those that run in a
+    /// row ([`Core::refill_due`]).
+    pub(super) refill: Option<(NodeId, &'static str)>,
     /// While the elements of the branch a `when` or a `catch_error`
     /// flipped to are matched with the other's, down through the nodes
     /// they take over: a view with a shared element key, old or new, takes
@@ -2011,6 +2015,7 @@ impl Default for Components {
             styles: FxHashMap::default(),
             merges: FxHashMap::default(),
             filling: None,
+            refill: None,
             flipping: false,
             in_item: InItem::No,
             new_items: Vec::new(),
@@ -7169,9 +7174,16 @@ impl<M: TextEngine> Core<M> {
                 if fill.placement_version != e.filled_placement {
                     return;
                 }
-                let at = std::mem::replace(&mut fill.at, Placement::None);
+                let mut at = std::mem::replace(&mut fill.at, Placement::None);
                 if at == Placement::None {
-                    return;
+                    // Passed on: it is where the deeper slot is.
+                    let Some((deeper, slot)) = fill.forwarded else {
+                        return;
+                    };
+                    at = self.fill_place(deeper, slot);
+                    if at == Placement::None {
+                        return;
+                    }
                 }
                 let nodes = self.fill_nodes(self.fill_of(inst, name).expect("a fill"));
                 for node in nodes {
@@ -7391,8 +7403,12 @@ impl<M: TextEngine> Core<M> {
                 {
                     self.flush_detached_node(key);
                 }
+                // (Each is looked for right before the node after it.)
+                let mut near = None;
                 for &child in nodes.iter().rev() {
-                    if !self.precedes(parent, child, before) {
+                    if let Some(at) = self.preceding(parent, child, before, near) {
+                        near = at.checked_sub(1);
+                    } else {
                         let _ = self.apply_op(Op::Insert {
                             parent,
                             child,
