@@ -790,8 +790,10 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.root = Some(Box::default());
         let layout = node.layout.expect("a view has a layout");
-        let style = self.layout.style(layout).clone();
-        self.nodes[key as usize].rare_mut().base_layout = Some(Box::new(style));
+        if node.rare().base_layout.is_none() {
+            let style = self.layout.style(layout).clone();
+            self.nodes[key as usize].rare_mut().base_layout = Some(Box::new(style));
+        }
         self.overlay_made(key, layout);
         self.sync_reclaim_self(key);
         self.sync_layout_style(key);
@@ -832,13 +834,14 @@ impl<M: TextEngine> Core<M> {
         self.hit_epoch += 1;
         let node = &mut self.nodes[key as usize];
         node.root = None;
-        if let Some(base) = node.rare().base_layout.as_deref() {
-            self.layout.set_style(layout, base.clone());
-        }
-        if !node.kind.derives_layout()
-            && let Some(rare) = node.rare.as_deref_mut()
+        if node.kind.derives_layout() {
+            self.sync_layout_style(key);
+        } else if let Some(base) = node
+            .rare
+            .as_deref_mut()
+            .and_then(|rare| rare.base_layout.take())
         {
-            rare.base_layout = None;
+            self.layout.set_style(layout, *base);
         }
         self.sync_reclaim_self(key);
         self.needs_layout = true;
