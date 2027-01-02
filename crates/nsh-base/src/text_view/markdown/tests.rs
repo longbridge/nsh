@@ -2221,3 +2221,31 @@ fn a_text_the_parser_fails_on_is_shown_as_its_source() {
     let source = "- | a |\n  | --- |\n- <";
     assert_eq!(blocks(source), [p(vec![t("- | a |   | --- | - <")])]);
 }
+
+#[test]
+fn only_closing_tags_with_more_below_are_split() {
+    for (text, splits) in [
+        ("Hello <b>there</b> you", false),
+        ("<details>\n\na\n\n</details>\n\n<details>", false),
+        ("<div>\n</div>", false),
+        ("</details>\n", false),
+        ("</details>\r\n\r\nb", false),
+        ("> </details>\n>\n> b", false),
+        ("</details>\n<details>", true),
+        ("</details>\r\n<details>", true),
+        ("a\n\n  </details></div>", true),
+        ("> </details>\n> <details>", true),
+        ("1. </details>\n   <details>", true),
+        ("</details", false),
+    ] {
+        assert_eq!(super::closes_above_other_html(text), splits, "{text:?}");
+    }
+}
+
+#[test]
+fn closing_tags_with_nothing_open_hide_no_section_below() {
+    let text = "</div>\n<details>\n<summary>A</summary>\n\ntext A\n\n</details>\n";
+    let below = text.split_once('\n').unwrap().1;
+    assert_eq!(blocks(text), blocks(below));
+    assert_eq!(blocks(&"</div>\n".repeat(50)), []);
+}

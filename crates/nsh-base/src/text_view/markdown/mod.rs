@@ -242,10 +242,32 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     if !inserted.is_empty() {
         offsets::restore(&mut root, &source, &inserted, strip);
     }
-    if parser.options.html && text.contains("</") {
+    if parser.options.html && closes_above_other_html(text) {
         split_closing_tags(parser, text, &mut root);
     }
     Tree { source: text, root }
+}
+
+/// Whether a line of `text` starts with a closing tag that has more right
+/// after it, on the line or the next one: what [`split_closing_tags`]
+/// splits. Most texts have none, and their tree is not walked for it.
+fn closes_above_other_html(text: &str) -> bool {
+    // The markers of a quote or an item may come before the tag.
+    let marker =
+        |c: char| c.is_ascii_digit() || matches!(c, ' ' | '\t' | '>' | '-' | '*' | '+' | '.' | ')');
+    text.match_indices("</").any(|(at, _)| {
+        let before = text[..at].trim_end_matches(marker);
+        if !before.is_empty() && !before.ends_with('\n') {
+            return false;
+        }
+        let mut lines = text[at..].split('\n');
+        let line = lines.next().unwrap_or_default();
+        // A quote's blank line has its marker.
+        let blank = |line: &str| line.trim_matches([' ', '\t', '\r', '>']).is_empty();
+        line.split_once('>').is_some_and(|(_, rest)| {
+            !rest.trim().is_empty() || lines.next().is_some_and(|below| !blank(below))
+        })
+    })
 }
 
 /// Splits each block of HTML under `root` that starts with closing tags into
@@ -263,9 +285,18 @@ fn split_closing_tags(parser: &Parser, source: &str, root: &mut Node) {
             continue;
         };
         if children.iter().any(|child| matches!(child, Node::Html(_))) {
+            // Closing tags with no opening one before or beside them close
+            // nothing.
+            let mut opened = false;
             for child in std::mem::take(children) {
                 let parts = match &child {
-                    Node::Html(html) => closing_tags_apart(parser, source, html),
+                    Node::Html(html) => {
+                        let mut pairs = html.value.as_bytes().windows(2);
+                        opened = opened || pairs.any(|p| p[0] == b'<' && p[1] != b'/');
+                        opened
+                            .then(|| closing_tags_apart(parser, source, html))
+                            .flatten()
+                    }
                     _ => None,
                 };
                 match parts {
@@ -1470,8 +1501,12 @@ fn unclosed_element(html: &str) -> Option<&str> {
     if inner[..tag_end].ends_with('/') {
         return None;
     }
-    let closing = format!("</{}", name.to_ascii_lowercase());
-    (!inner.to_ascii_lowercase().contains(&closing)).then_some(name)
+    let closed = inner.match_indices("</").any(|(at, _)| {
+        let tag = &inner.as_bytes()[at + 2..];
+        tag.get(..len)
+            .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
+    });
+    (!closed).then_some(name)
 }
 
 /// Whether `html` is the closing tag of `name` (`</details>`).
