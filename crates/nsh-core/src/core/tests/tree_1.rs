@@ -3780,6 +3780,133 @@ fn a_text_that_was_a_span_mounts_its_area_again() {
     assert_eq!(overflow(&batch, 2), area);
 }
 
+/// A view comes from another text to the place it had there, in a text of the
+/// same size: no frame changes, yet its new text has to reach out to it.
+#[test]
+fn a_view_from_another_text_grows_the_area_of_its_new_one() {
+    let mut c = core();
+    let mut ops = text_with_a_box([-20.0, 0.0, 10.0, 10.0]);
+    ops.extend(text_block(7, "ab"));
+    ops.push(style_op(
+        7,
+        &[
+            ("width", StyleValue::Number(100.0)),
+            ("height", StyleValue::Number(16.0)),
+        ],
+    ));
+    apply(&mut c, ops);
+    let area = Some(Some(rect(-4.0, 0.0, 104.0, 16.0)));
+    let batch = c.commit().unwrap();
+    assert_eq!([2, 7].map(|id| overflow(&batch, id)), [area, None]);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 7,
+            child: 4,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4), None);
+    assert_eq!([2, 7].map(|id| overflow(&batch, id)), [Some(None), area]);
+}
+
+/// Texts under each other, each with a view on its baseline. Their frames are
+/// rounded to whole pixels and the views are not, so some reach out of their
+/// text by part of one: that is no area to look for touches in.
+#[test]
+fn a_view_that_rounding_puts_out_of_its_text_mounts_no_area() {
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+    let card = |width: f32| style_op(2, &[("width", StyleValue::Number(width))]);
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        card(300.0),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    let texts = [10, 20, 30, 40, 50];
+    for id in texts {
+        ops.extend(text_block(id, "some words "));
+        ops.push(style_op(id, &[("fontSize", StyleValue::Number(14.0))]));
+        ops.extend(styled_view(
+            id + 2,
+            id,
+            &[
+                ("width", StyleValue::Number(12.0)),
+                ("height", StyleValue::Number(12.0)),
+            ],
+        ));
+        ops.extend([
+            Op::CreateText {
+                id: id + 3,
+                text: " more".into(),
+            },
+            Op::Insert {
+                parent: id,
+                child: id + 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let past = texts.map(|id| {
+        let [text, view] = [id, id + 2].map(|id| frame_of(&batch, id).unwrap());
+        view.bottom() - text.size.height
+    });
+    assert!(past.iter().any(|&past| past > Points(0.5)), "{past:?}");
+    let areas = |batch: &MountBatch| {
+        let areas = batch.items.iter();
+        areas
+            .filter(|i| matches!(i, MountItem::Overflow { .. }))
+            .count()
+    };
+    assert_eq!(areas(&batch), 0);
+    apply(&mut c, vec![card(290.0)]);
+    assert_eq!(areas(&c.commit().unwrap()), 0);
+}
+
+/// The card around a text gets another width as what stands outside the text
+/// goes: its area goes with the text's, without one for what stood there.
+#[test]
+fn the_area_around_a_text_waits_for_the_area_of_the_text() {
+    let mut c = core();
+    apply(&mut c, text_with_a_box([-20.0, 0.0, 10.0, 10.0]));
+    assert!(matches!(overflow(&c.commit().unwrap(), 9), Some(Some(_))));
+    apply(
+        &mut c,
+        vec![
+            style_op(9, &[("width", StyleValue::Number(200.0))]),
+            Op::SetText {
+                id: 3,
+                text: "abc".into(),
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(frame_of(&batch, 9).is_some());
+    let areas: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Overflow { id: 9, extent } => Some(*extent),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(areas, [None]);
+}
+
 /// A row (2) as tall as its 24pt button (4), whose hit slop of 10 reaches
 /// out of the row, in a card (5) with padding 20: the row's area takes in
 /// the slop, so a touch above the row, in the slop, reaches the button;

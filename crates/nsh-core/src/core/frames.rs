@@ -1,7 +1,7 @@
 //! Frame geometry and emitting frames.
 
 use super::{
-    measure::{has_place, reaches_out},
+    measure::{INLINE_EPSILON, OVERFLOW_EPSILON, has_place, reaches_out},
     *,
 };
 
@@ -314,6 +314,7 @@ impl<M: TextEngine> Core<M> {
         let mut escapes = escaping;
         if kind.is_container() && kind != Kind::List {
             let children = std::mem::take(&mut self.nodes[key as usize].children);
+            let waiting = self.pending_overflow.len();
             for &child in &children {
                 if !self.nodes[child as usize].is_layout_root() {
                     self.emit_frames_in(child, false, inner);
@@ -321,7 +322,14 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             self.nodes[key as usize].children = children;
-            self.update_overflow(key);
+            // The area of a text in it is known once its views are placed, at
+            // the end of the commit: with the former one it would be mounted
+            // twice.
+            if self.pending_overflow.len() == waiting {
+                self.update_overflow(key);
+            } else {
+                self.queue_overflow(key);
+            }
         }
         let node = &mut self.nodes[key as usize];
         node.escapes = escapes;
@@ -342,7 +350,7 @@ impl<M: TextEngine> Core<M> {
             if let Ok(a) = self.key(id) {
                 self.emit_attachment_frames(a, hidden);
                 let view = &self.nodes[a as usize];
-                out |= has_place(view) && reaches_out(size, view);
+                out = out || has_place(view) && reaches_out(size, view, INLINE_EPSILON);
             }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
@@ -426,7 +434,7 @@ impl<M: TextEngine> Core<M> {
                     self.emit_frames_in(child, false, inner);
                     let child = &self.nodes[child as usize];
                     escapes |= child.escapes;
-                    out |= reaches_out(size, child);
+                    out = out || reaches_out(size, child, OVERFLOW_EPSILON);
                 }
             }
             self.nodes[key as usize].children = children;
@@ -514,13 +522,15 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Sets the frame of `key`. Most frames a layout or a list gives are the
-    /// ones there already.
+    /// Sets the frame of `key`; whether it is another. Most frames a layout or
+    /// a list gives are the ones there already.
     #[inline]
-    pub(super) fn set_frame(&mut self, key: Key, frame: Bounds<Points>) {
-        if self.nodes[key as usize].frame != frame {
+    pub(super) fn set_frame(&mut self, key: Key, frame: Bounds<Points>) -> bool {
+        let changed = self.nodes[key as usize].frame != frame;
+        if changed {
             self.change_frame(key, frame);
         }
+        changed
     }
 
     #[inline(never)]

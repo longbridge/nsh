@@ -1,7 +1,7 @@
 //! Layout, origins and headers.
 
 use super::{
-    measure::{has_place, reaches_out},
+    measure::{INLINE_EPSILON, has_place, reaches_out},
     *,
 };
 
@@ -1690,9 +1690,12 @@ impl<M: TextEngine> Core<M> {
                 ),
                 None => (CUT_OFF_X.0, 0.0),
             };
-            self.set_frame(a, rect(x, y, size.width, size.height));
-            let view = &self.nodes[a as usize];
-            out |= has_place(view) && reaches_out(room, view);
+            // One that stays was looked at as the text's frame went out
+            // (`emit_attached_frames`).
+            if self.set_frame(a, rect(x, y, size.width, size.height)) {
+                let view = &self.nodes[a as usize];
+                out = out || has_place(view) && reaches_out(room, view, INLINE_EPSILON);
+            }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
         if out {

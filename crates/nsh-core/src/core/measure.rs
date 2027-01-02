@@ -56,12 +56,14 @@ fn aligned(
 }
 
 /// The area `children` cover around `node`, the view they show in, with
-/// their hit slop and their own areas; `None` when they stay inside. Every
-/// view whose frames are emitted comes through here.
+/// their hit slop and their own areas; `None` when they stay inside, or
+/// reach out by `slack` at most. Every view whose frames are emitted comes
+/// through here.
 #[inline(always)]
 fn extent_around<'a>(
     node: &Node,
     children: impl Iterator<Item = &'a Node>,
+    slack: f32,
 ) -> Option<Bounds<Points>> {
     let (w, h) = (node.frame.size.width.0, node.frame.size.height.0);
     let (mut x0, mut y0, mut x1, mut y1) = (0.0f32, 0.0f32, w, h);
@@ -87,21 +89,37 @@ fn extent_around<'a>(
             y1 = y1.max(f.origin.y.0 + e.origin.y.0 + e.size.height.0);
         }
     }
-    let out = x0 < -OVERFLOW_EPSILON
-        || y0 < -OVERFLOW_EPSILON
-        || x1 > w + OVERFLOW_EPSILON
-        || y1 > h + OVERFLOW_EPSILON;
+    let out = x0 < -slack || y0 < -slack || x1 > w + slack || y1 > h + slack;
     out.then_some(rect(x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Whether `child`, its hit slop or its own area reaches out of a view of
-/// `size` around it.
+/// `size` around it by more than `slack`. Asked for every view in a text whose
+/// frame goes out, most of which have neither slop nor area.
 #[inline]
-pub(super) fn reaches_out(size: Size<Points>, child: &Node) -> bool {
-    let bounds = Bounds::new(Point::default(), size);
-    !(child.frame.extend(child.hit_slop())).is_contained_within(&bounds)
-        || child.rare().overflow.is_some_and(|area| {
-            !Bounds::new(child.frame.origin + area.origin, area.size).is_contained_within(&bounds)
+pub(super) fn reaches_out(size: Size<Points>, child: &Node, slack: f32) -> bool {
+    let (w, h) = (size.width.0 + slack, size.height.0 + slack);
+    let out = |x0: f32, y0: f32, x1: f32, y1: f32| x0 < -slack || y0 < -slack || x1 > w || y1 > h;
+    let (x, y) = (child.frame.origin.x.0, child.frame.origin.y.0);
+    let (right, bottom) = (x + child.frame.size.width.0, y + child.frame.size.height.0);
+    let covers = match &child.props {
+        Some(props) => {
+            let slop = props.hit_slop;
+            out(
+                x - slop.left.0,
+                y - slop.top.0,
+                right + slop.right.0,
+                bottom + slop.bottom.0,
+            )
+        }
+        None => out(x, y, right, bottom),
+    };
+    covers
+        || child.rare.as_ref().is_some_and(|rare| {
+            rare.overflow.is_some_and(|area| {
+                let (x, y) = (x + area.origin.x.0, y + area.origin.y.0);
+                out(x, y, x + area.size.width.0, y + area.size.height.0)
+            })
         })
 }
 
@@ -170,7 +188,13 @@ impl ListScrollPosition {
 
 /// Descendants reaching less than this far out of a view do not count
 /// (rounding).
-const OVERFLOW_EPSILON: f32 = 0.5;
+pub(super) const OVERFLOW_EPSILON: f32 = 0.5;
+
+/// [`OVERFLOW_EPSILON`] of the inline views of a text: its frame is rounded
+/// to whole pixels, while they stand where its lines put them. One on the
+/// baseline can so reach out of it by up to a pixel, which is a point on a
+/// display of scale 1.
+pub(super) const INLINE_EPSILON: f32 = 1.0;
 
 /// Minimum child count before [`Core::find_hit_child`] builds a cached
 /// monotonic [`HitColumn`] index; smaller parents are scanned linearly.
@@ -2209,7 +2233,8 @@ impl<M: TextEngine> Core<M> {
             return self.update_text_overflow(key);
         } else {
             let children = node.children.iter();
-            extent_around(node, children.map(|&child| &self.nodes[child as usize]))
+            let children = children.map(|&child| &self.nodes[child as usize]);
+            extent_around(node, children, OVERFLOW_EPSILON)
         };
         self.set_overflow(key, extent)
     }
@@ -2222,7 +2247,8 @@ impl<M: TextEngine> Core<M> {
         let text = &self.nodes[key as usize];
         let views = text.rare().attached.iter();
         let views = views.filter_map(|&id| self.nodes.get(self.key(id).ok()? as usize));
-        let extent = extent_around(text, views.filter(|view| has_place(view)));
+        let views = views.filter(|view| has_place(view));
+        let extent = extent_around(text, views, INLINE_EPSILON);
         self.set_overflow(key, extent)
     }
 
@@ -2253,10 +2279,11 @@ impl<M: TextEngine> Core<M> {
         let child = &self.nodes[key as usize];
         // An inline view shows in its text block: a span around it has no
         // view.
-        let parent = if child.inline {
-            self.attachment_block(key).unwrap_or(NO_KEY)
+        let (parent, slack) = if child.inline {
+            let block = self.attachment_block(key).unwrap_or(NO_KEY);
+            (block, INLINE_EPSILON)
         } else {
-            child.parent
+            (child.parent, OVERFLOW_EPSILON)
         };
         if !child.created || parent == NO_KEY || parent == self.root || child.is_layout_root() {
             return;
@@ -2266,7 +2293,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         // An existing area may need to shrink even if the child fits now.
-        if node.rare().overflow.is_none() && !reaches_out(node.frame.size, child) {
+        if node.rare().overflow.is_none() && !reaches_out(node.frame.size, child, slack) {
             return;
         }
         self.queue_overflow(parent);
