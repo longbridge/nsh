@@ -3312,25 +3312,51 @@ impl Headless {
     /// with the finger at `at` in the view `selector` names (its top left
     /// corner), as [`Headless::press_at`] places a press.
     pub fn long_press_at(&mut self, selector: &str, at: Point<Points>) -> Result<(), String> {
+        self.long_press_with(selector, Some(at))
+    }
+
+    /// The step `longPress(<selector>)`: holds a finger on what `selector`
+    /// names (or the nearest view around it that hears long presses or
+    /// presses) for its `delayLongPress` (500 ms), as a long press does:
+    /// `onPressDown`, `onLongPress`, then `onPressUp`; no `onPress` follows.
+    pub fn long_press(&mut self, selector: &str) -> Result<(), String> {
+        self.long_press_with(selector, None)
+    }
+
+    fn long_press_with(
+        &mut self,
+        selector: &str,
+        offset: Option<Point<Points>>,
+    ) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
-        self.step(format!("longPressAt({selector}, {}, {})", at.x.0, at.y.0));
+        self.step(match offset {
+            Some(at) => format!("longPressAt({selector}, {}, {})", at.x.0, at.y.0),
+            None => format!("longPress({selector})"),
+        });
         self.input_with(InputModality::Pointer);
         let id = self.picked_press(&parsed, PressKind::Long)?;
         let delay = self.screen.long_press_delay(id).map_or(
             Ok(Duration::from_millis(500)),
             crate::duration::long_press_delay,
         )?;
-        let named = match self.screen.resolve(&parsed)[..] {
-            [named] => named,
-            _ => id,
+        // The finger lands where the named view is drawn. An ancestor
+        // taking the long press hears that point in its own coordinates.
+        let named = if offset.is_some() {
+            match self.screen.resolve(&parsed)[..] {
+                [named] => named,
+                _ => id,
+            }
+        } else {
+            self.screen.match_inside(&parsed, id).unwrap_or(id)
         };
-        let page = self
-            .screen
-            .bounds_in_root(named)
-            .map(|bounds| bounds.origin + at);
-        let at = match (page, self.screen.bounds_in_root(id)) {
-            (Some(page), Some(target)) => page - target.origin,
-            _ => at,
+        let page = match offset {
+            Some(at) => self.screen.point_in_root(named, at),
+            None => self.screen.drawn_center(named),
+        };
+        let inside = if named == id {
+            offset
+        } else {
+            page.and_then(|p| self.screen.local_point(id, p))
         };
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
@@ -3341,7 +3367,7 @@ impl Headless {
         if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
-        let payload = self.press_payload(id, Some(at));
+        let payload = self.press_payload(id, inside);
         if focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
@@ -3350,43 +3376,6 @@ impl Headless {
         self.send(id, EventKind::LongPress, payload.clone());
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
-        }
-        self.send(id, EventKind::PressUp, payload);
-        self.done()
-    }
-
-    /// The step `longPress(<selector>)`: holds a finger on what `selector`
-    /// names (or the nearest view around it that hears long presses or
-    /// presses) for its `delayLongPress` (500 ms), as a long press does:
-    /// `onPressDown`, `onLongPress`, then `onPressUp`; no `onPress` follows.
-    pub fn long_press(&mut self, selector: &str) -> Result<(), String> {
-        let parsed = Selector::parse(selector)?;
-        self.step(format!("longPress({selector})"));
-        self.input_with(InputModality::Pointer);
-        let id = self.picked_press(&parsed, PressKind::Long)?;
-        let delay = self.screen.long_press_delay(id).map_or(
-            Ok(Duration::from_millis(500)),
-            crate::duration::long_press_delay,
-        )?;
-        self.activate_window_of(id);
-        let path = self.screen.touch_path(id);
-        let down = self.clock.now();
-        // As in `press`: a desktop moves the focus first.
-        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
-            && self.environment.os != Os::Web;
-        if !focus_first && !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
-        }
-        let inside = self.screen.press_point(&parsed, id);
-        let payload = self.press_payload(id, inside);
-        if focus_first && !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
-        }
-        self.send(id, EventKind::PressDown, payload.clone());
-        self.elapse(delay);
-        self.send(id, EventKind::LongPress, payload.clone());
-        if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, None, down);
         }
         self.send(id, EventKind::PressUp, payload);
         self.done()
@@ -6763,6 +6752,54 @@ mod tests {
         app.press_at("id:pad", point(px(5.0), px(5.0))).unwrap();
         assert!(app.shows("Held 0 ms"), "{:?}", app.screen().texts());
         assert!(app.shows("Long presses 2 presses 2"));
+    }
+
+    /// A pad in a translated view. Its child can be pressed by name too.
+    #[component]
+    fn LongPressPoint() -> impl IntoElement {
+        let heard = signal(Vec::<String>::new());
+        let log = move |kind: &str, page: Point<Points>, local: Point<Points>| {
+            heard.update(|h| {
+                h.push(format!(
+                    "{kind} {},{} at {},{}",
+                    page.x.0, page.y.0, local.x.0, local.y.0
+                ))
+            })
+        };
+        let pad = view()
+            .test_id("pad")
+            .size(px(40.0))
+            .on_touch(move |e: &nsh_core::TouchEvent| {
+                let p = &e.points[0];
+                log(&format!("{:?}", e.phase), p.page, p.location);
+            })
+            .on_long_press(move |e: &PressEvent| log("long", e.page_position, e.position))
+            .child(view().test_id("child").size(px(20.0)).translate_x(px(8.0)));
+        view()
+            .child(view().translate_x(px(80.0)).child(pad))
+            .child(text(move || heard.get().join(" ")))
+    }
+
+    #[test]
+    fn a_long_press_and_its_touches_land_where_the_view_is_drawn() {
+        for (selector, at, expected) in [
+            ("id:pad", None, "100,20 at 20,20"),
+            ("id:child", None, "98,10 at 18,10"),
+            ("id:child", Some(point(px(3.0), px(4.0))), "91,4 at 11,4"),
+        ] {
+            let mut config = EngineConfig::new(crate::windowed_root::<LongPressPoint>());
+            config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            match at {
+                Some(at) => app.long_press_at(selector, at).unwrap(),
+                None => app.long_press(selector).unwrap(),
+            }
+            assert_eq!(
+                app.screen().texts(),
+                [format!("Start {expected} long {expected} End {expected}")]
+            );
+        }
     }
 
     /// A pad that lists, in order, the touches and presses it hears.
