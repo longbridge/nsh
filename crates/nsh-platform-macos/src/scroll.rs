@@ -1384,7 +1384,9 @@ const COMMIT_MS: u64 = 140;
 /// bounds' size. Unedited inputs ride the transform like any other view
 /// until the scroll settles (see [`commit_due`]): a field AppKit sees as
 /// clipped away still has its text drawn (its `visibleRect` counts it as
-/// shown, nsh#7123), so revealing one draws nothing new.
+/// shown, nsh#7123), so revealing one draws nothing new. A multiline input
+/// has no such answer: while one comes in, the bounds move live
+/// ([`crate::text_input::uncovers_area`]).
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     // Every offset, inset, zoom and mirroring change comes through here:
     // scrolling can only reveal deferred views inside this view's subtree.
@@ -1398,7 +1400,10 @@ fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
             state.scroll.as_ref().is_some_and(|s| s.behavior.zooms()),
         )
     };
-    let live = zooms || (inputs && crate::text_input::needs_live_bounds(surface, view));
+    let live = zooms
+        || (inputs
+            && (crate::text_input::needs_live_bounds(surface, view)
+                || crate::text_input::uncovers_area(surface, view)));
     if live {
         view.commit_bounds();
     } else {

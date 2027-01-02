@@ -7720,6 +7720,69 @@ pub(crate) fn needs_live_bounds(surface: &Surface, view: &NshView) -> bool {
     surface.inputs_lifted.get() || edited_in(view).is_some_and(|text| !is_idle_sink(&text))
 }
 
+/// Whether `view`, scrolled to where it is now, shows a part of a multiline
+/// input that its bounds, as last committed, do not. AppKit gives up what a
+/// text view's lines have drawn once they have no visible part, and draws
+/// only the part that is visible, which follows the bounds: on the layer
+/// transform alone such an input comes in blank, or cut off, until the scroll
+/// rests. A single-line field answers for that itself (its `visibleRect`),
+/// but a text view's lines are in private subviews that AppKit asks one by
+/// one. So the scroll view moves its bounds while an input comes in, and
+/// rides the transform again once all of it does.
+pub(crate) fn uncovers_area(surface: &Surface, view: &NshView) -> bool {
+    let Some(container) = view.container_view() else {
+        return false;
+    };
+    let committed = container.bounds();
+    let (x, y) = crate::scroll::bounds_origin(view);
+    let shown = NSRect::new(NSPoint::new(x.into(), y.into()), committed.size);
+    surface.inputs.borrow().iter().any(|area| {
+        let Some(input) = area.state().input.clone() else {
+            return false;
+        };
+        // A keyboard sink and a hidden input show nothing.
+        matches!(&*input.editor.borrow(), Editor::Area { .. })
+            && !input.config.borrow().caret_hidden
+            && !input.pad.isHiddenOrHasHiddenAncestor()
+            && crate::view::is_descendant(area.ns(), &container)
+            && uncovers(
+                area.ns()
+                    .convertRect_toView(area.ns().bounds(), Some(&container)),
+                committed,
+                shown,
+            )
+    })
+}
+
+/// Whether viewport `shown` shows a part of `area` that `committed` does not.
+fn uncovers(area: NSRect, committed: NSRect, shown: NSRect) -> bool {
+    // Less than a pixel: offsets are snapped to the backing ones.
+    const SLACK: CGFloat = 0.5;
+    let axis = |at: CGFloat, len: CGFloat, was: CGFloat, now: CGFloat, view: CGFloat| {
+        let (start, end) = (at.max(now), (at + len).min(now + view));
+        (
+            end - start > 0.0,
+            start < was - SLACK || end > was + view + SLACK,
+        )
+    };
+    let (w, h) = (shown.size.width, shown.size.height);
+    let (in_x, new_x) = axis(
+        area.origin.x,
+        area.size.width,
+        committed.origin.x,
+        shown.origin.x,
+        w,
+    );
+    let (in_y, new_y) = axis(
+        area.origin.y,
+        area.size.height,
+        committed.origin.y,
+        shown.origin.y,
+        h,
+    );
+    in_x && in_y && (new_x || new_y)
+}
+
 /// Whether an input under `root` has its window's keyboard focus.
 pub(crate) fn editing_in(root: &NshView) -> bool {
     edited_in(root).is_some()
@@ -8046,6 +8109,27 @@ fn input_text(string: &NSString, range: NSRange) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_multiline_input_is_uncovered_while_it_comes_in() {
+        let rect = |y: f64, h: f64| NSRect::new(NSPoint::new(0.0, y), CGSize::new(200.0, h));
+        let (title, at) = (rect(50.0, 40.0), |y| rect(y, 300.0));
+        // Above the viewport, still above it, its last lines, more of them.
+        assert!(!uncovers(title, at(600.0), at(100.0)));
+        assert!(uncovers(title, at(600.0), at(80.0)));
+        assert!(uncovers(title, at(80.0), at(60.0)));
+        // All of it shows: the rest of the scroll moves nothing of AppKit's.
+        assert!(uncovers(title, at(60.0), at(40.0)));
+        assert!(!uncovers(title, at(40.0), at(-20.0)));
+        // Going out, and coming in from below.
+        assert!(!uncovers(title, at(40.0), at(70.0)));
+        assert!(uncovers(title, at(-300.0), at(-230.0)));
+        // One taller than the viewport shows new lines all the way.
+        assert!(uncovers(rect(0.0, 900.0), at(200.0), at(210.0)));
+        // Beside the viewport.
+        let beside = NSRect::new(NSPoint::new(250.0, 50.0), CGSize::new(99.0, 40.0));
+        assert!(!uncovers(beside, at(600.0), at(0.0)));
+    }
 
     #[test]
     fn clipped_paragraph_starts_at_the_first_line_touching_the_clip() {
