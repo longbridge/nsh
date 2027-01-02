@@ -244,6 +244,30 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Gives the Quit items of a menu the app shows their key on this
+    /// platform ([`MenuRole::quit_shortcut`]), unless they have their own or
+    /// another item of the menu has that key.
+    ///
+    /// [`MenuRole::quit_shortcut`]: crate::desktop::MenuRole::quit_shortcut
+    pub(super) fn give_quit_shortcut(&self, desktop: &mut crate::desktop::DesktopCommand) {
+        use crate::desktop::{DesktopCommand, MenuItem, MenuRole};
+        let menu = match desktop {
+            DesktopCommand::SetMenu(Some(items)) | DesktopCommand::PopupMenu { items, .. } => items,
+            DesktopCommand::SetTray(Some(tray)) => &mut tray.menu,
+            _ => return,
+        };
+        let environment = &self.components.environment;
+        let terminal = environment.idiom == crate::platform::Idiom::Terminal;
+        let Some(quit) = MenuRole::quit_shortcut(environment.os, terminal) else {
+            return;
+        };
+        if MenuItem::lacks_quit(menu, &quit) {
+            let mut items = menu.to_vec();
+            MenuItem::give_quit(&mut items, quit);
+            *menu = items.into();
+        }
+    }
+
     /// Whether node `key` is a web view and `url` a `javascript:` address,
     /// which is then reported as refused.
     fn is_script_page(&mut self, key: Key, url: &str) -> bool {
@@ -2364,6 +2388,8 @@ impl<M: TextEngine> Core<M> {
                 if props.focusable != value {
                     props.focusable = value;
                     flags |= dirty::VIEW_PROPS;
+                    self.tab_beside.goes_stale();
+                    self.note_tab_stop(key);
                 }
             }
             Prop::KeyCapture(value) => {
@@ -2954,12 +2980,19 @@ impl<M: TextEngine> Core<M> {
                         c.spell_check = on;
                         false
                     }
+                    Prop::CorrectOnPress(on) => {
+                        c.correct_on_press = on;
+                        false
+                    }
                     Prop::MaxLength(len) => {
                         c.max_length = len;
                         false
                     }
                     Prop::Readonly(on) => {
-                        c.editable = !on;
+                        if c.editable == on {
+                            c.editable = !on;
+                            self.tab_beside.goes_stale();
+                        }
                         false
                     }
                     Prop::SubmitBehavior(behavior) => {

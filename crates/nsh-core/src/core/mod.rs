@@ -48,6 +48,7 @@ mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
+mod tab_beside;
 #[cfg(not(target_arch = "wasm32"))]
 mod temp_media;
 mod terminal_layout;
@@ -436,14 +437,16 @@ enum Kind {
     Input,
     Stack,
     Screen,
+    // The four that start a page of their own (`measure.rs`) are in a row, to
+    // be told apart by one comparison.
     Modal,
     HeaderItem,
     InputAccessory,
+    Overlay,
     Canvas,
     WebView,
     Video,
     Native,
-    Overlay,
     Shader,
     /// A GPU view ([`crate::gpu`]): a view whose box its renderer draws
     /// under its children, with a native component's own props.
@@ -1175,6 +1178,7 @@ struct Node {
     /// Upper bound on `index + 1` of any created rank-0 child in
     /// [`Self::children`]: every index `>= created_end` has no created rank-0
     /// child, so tail appends and culling avoid scanning uncreated siblings.
+    /// Views made for Tab only are not counted ([`Core::far_after`]).
     created_end: u32,
     /// Number of overlay nodes (`Node::is_overlay`) in this node's subtree,
     /// including itself: lets inserts, unlinks, and `display: none` toggles
@@ -2492,6 +2496,8 @@ pub struct Core<M: TextEngine> {
     /// last gone through ([`Core::hold_none`]). A hint, checked when it is
     /// read: neither has to be there any more.
     cull_witness: rustc_hash::FxHashMap<Key, Key>,
+    /// The stops of Tab beside the focus, made wherever they are.
+    tab_beside: tab_beside::TabBeside,
     /// [`Core::sync_culled`] is making views: those it makes it notes in
     /// its columns itself.
     cull_walking: bool,

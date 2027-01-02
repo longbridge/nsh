@@ -801,7 +801,7 @@ fn a_removed_item_whose_ref_the_app_keeps_leaves_its_group_and_menu() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 11);
+    assert_eq!(results.len(), 12);
 }
 
 #[test]
@@ -1034,7 +1034,7 @@ fn headless_desktops_play_the_platform_s_windows() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 13);
+    assert_eq!(results.len(), 15);
 }
 
 #[test]
@@ -1436,6 +1436,30 @@ fn span_styles_follow_id_updates_and_reject_empty_spans() {
 #[test]
 fn view_styles_read_background_and_opacity() {
     let file = todo().parent().unwrap().join("queries/ViewStyles.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
+fn view_styles_read_what_animated_values_end_at() {
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/AnimatedStyles.test.tsx");
+    let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 3);
+    for result in &results {
+        assert!(result.failure.is_none(), "{result:?}");
+    }
+}
+
+#[test]
+fn view_styles_follow_a_scroll_view() {
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/AnimatedScroll.test.tsx");
     let results = run_file(&test_run(None), &file, &mut |_| {}).unwrap();
     assert_eq!(results.len(), 1);
     assert!(results[0].failure.is_none(), "{:?}", results[0]);

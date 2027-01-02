@@ -74,9 +74,10 @@
 use std::{
     collections::{HashSet, VecDeque},
     rc::Rc,
+    time::Duration,
 };
 
-use chrono::{Datelike, Days, Months, NaiveDate};
+use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike};
 use nsh_core::{
     element::{
         Arg, Callback, JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, Style, TextPartStyle,
@@ -768,6 +769,19 @@ pub(crate) fn weeks(month: NaiveDate, first_day: u32) -> Vec<[NaiveDate; 7]> {
 
 /// Today where the app runs: the engine's clock in the local time zone.
 pub(crate) fn today() -> NaiveDate {
+    local_now().date()
+}
+
+/// How long to wait before reading [`today`] again: to the day's end, but an
+/// hour at most. The clocks may change before it, and a sleep holds the
+/// timers, which not every platform reports (a web page's).
+fn today_holds() -> Duration {
+    let left = 86_400 - local_now().num_seconds_from_midnight();
+    Duration::from_secs(left.min(3_600).into())
+}
+
+/// The engine's clock in the local time zone.
+fn local_now() -> NaiveDateTime {
     let ms = nsh_core::time::unix_ms();
     let utc = chrono::DateTime::from_timestamp_millis(ms as i64).unwrap_or_default();
     #[cfg(not(target_arch = "wasm32"))]
@@ -775,7 +789,7 @@ pub(crate) fn today() -> NaiveDate {
         use chrono::TimeZone;
         chrono::Local
             .from_utc_datetime(&utc.naive_utc())
-            .date_naive()
+            .naive_local()
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -788,7 +802,7 @@ pub(crate) fn today() -> NaiveDate {
         // SAFETY: a pure host function.
         let east = unsafe { local_offset(ms) };
         let east = if east.is_finite() { east as i64 } else { 0 };
-        (utc + chrono::TimeDelta::try_seconds(east).unwrap_or_default()).date_naive()
+        (utc + chrono::TimeDelta::try_seconds(east).unwrap_or_default()).naive_utc()
     }
 }
 
@@ -838,7 +852,11 @@ pub(crate) struct Grid {
     page: Signal<NaiveDate>,
     /// The first year of the shown page of years.
     year_page: Signal<i32>,
-    today: NaiveDate,
+    /// Follows the clock ([`Grid::follow_today`]).
+    today: Signal<NaiveDate>,
+    /// The year the calendar was made in, which the default years are
+    /// around: a new one would turn the pages of years the user is at.
+    made_in: i32,
     /// The day the keyboard is on while the days have the focus.
     cursor: Signal<Option<NaiveDate>>,
     /// The day a half range's preview reaches to ([`Marks::of`]): the
@@ -922,7 +940,8 @@ impl Grid {
             view: signal(Mode::Day),
             page: signal(shown_month),
             year_page: signal(0),
-            today,
+            today: signal(today),
+            made_in: today.year(),
             cursor: signal(None),
             reach: signal(None),
             focus_to: stored(None),
@@ -968,8 +987,26 @@ impl Grid {
                 }
             });
         });
+        grid.follow_today();
         grid.light_stop();
         grid
+    }
+
+    /// Moves today on with the day while the calendar stays on screen: at
+    /// midnight, and as the app comes back from the background or the system
+    /// from a sleep, which holds the timers.
+    fn follow_today(self) {
+        let day = self.today;
+        effect(move || {
+            lifecycle();
+            wake_count();
+            spawn(async move {
+                loop {
+                    day.set(today());
+                    timer(today_holds()).await;
+                }
+            });
+        });
     }
 
     /// Keeps [`Grid::stop_lit`] on the stop: a move of it notifies the two
@@ -1047,8 +1084,8 @@ impl Grid {
             .get()
             .filter(|r| r.start < r.end)
             .unwrap_or(YearRange {
-                start: self.today.year() - 50,
-                end: self.today.year() + 50,
+                start: self.made_in - 50,
+                end: self.made_in + 50,
             })
     }
 
@@ -1288,7 +1325,7 @@ impl Grid {
             .shown()
             .start()
             .filter(shown)
-            .or(Some(self.today).filter(shown))
+            .or_else(|| Some(self.today.get()).filter(shown))
             .unwrap_or(page);
         // A disabled day takes no focus: the stop is the next day that
         // does, else the one before.
@@ -2606,7 +2643,7 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
             date: Some(label.get()),
             year: page.year(),
             month: page.month(),
-            today: date == grid.today,
+            today: date == grid.today.get(),
             outside: !own.get(),
         }
     });
@@ -2952,7 +2989,8 @@ mod tests {
             view: signal(Mode::Day),
             page: signal(page),
             year_page: signal(0),
-            today,
+            today: signal(today),
+            made_in: today.year(),
             cursor: signal(None),
             reach: signal(None),
             focus_to: stored(None),

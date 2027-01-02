@@ -362,7 +362,7 @@ impl Branch {
         items.extend(rebased_items);
         let branch = Branch::new(items, event_count);
         if branch.empty_item_count() > MAX_EMPTY_ITEMS {
-            branch.compress(self.len() - rebased_len)
+            branch.compress(branch.len() - rebased_len)
         } else {
             branch
         }
@@ -379,6 +379,7 @@ impl Branch {
         let mut map_from = remap.maps.len();
         let mut items: Vec<Arc<Item>> = Vec::new();
         let mut events = 0;
+        let preserved = self.len().saturating_sub(upto);
         for i in (0..self.len()).rev() {
             let item = self.item(i);
             if i >= upto {
@@ -407,7 +408,12 @@ impl Branch {
                         selection,
                         mirror_offset: None,
                     };
-                    match items.last().and_then(|last| last.merge(&new_item)) {
+                    let merged = if items.len() > preserved {
+                        items.last().and_then(|last| new_item.merge(last))
+                    } else {
+                        None
+                    };
+                    match merged {
                         Some(merged) => *items.last_mut().unwrap() = Arc::new(merged),
                         None => items.push(Arc::new(new_item)),
                     }
@@ -1018,5 +1024,140 @@ mod tests {
         assert_eq!(undo_depth(&removed), 2);
         let undone = run(&removed, undo);
         assert!(undone.doc() == states[0].doc());
+    }
+
+    #[test]
+    fn compress_merges_steps_in_order_and_respects_event_boundaries_and_upto() {
+        let mut state = new_state();
+        let mut seed = state.tr();
+        seed.insert_text("abxyz", Some(1), None);
+        seed.set_add_to_history(false);
+        state = apply(&state, seed);
+
+        let delete_first = |s: &EditorState, time: u64| {
+            let mut tr = s.tr();
+            tr.delete(1, 2).unwrap();
+            tr.time = time;
+            apply(s, tr)
+        };
+        let remote_append = |s: &EditorState, ch: &str| {
+            let end = s.doc().content().size() - 1;
+            let mut tr = s.tr();
+            tr.insert_text(ch, Some(end), None);
+            tr.set_add_to_history(false);
+            apply(s, tr)
+        };
+
+        // Event 1: three adjacent forward-deletes ("a", "b", "x") separated by
+        // non-history remote edits so they remain unmerged until `compress`.
+        state = delete_first(&state, 1000);
+        state = remote_append(&state, "!");
+        state = delete_first(&state, 1010);
+        state = remote_append(&state, "?");
+        state = delete_first(&state, 1020);
+        state = remote_append(&state, ".");
+
+        // Event 2 ("y") and Event 3 ("z", preserved past `upto`).
+        state = delete_first(&state, 5000);
+        state = delete_first(&state, 9000);
+        assert_eq!(state.doc().text_content(), "!?.");
+
+        let done = history_state(&state).unwrap().done.clone();
+        assert_eq!(done.event_count, 3);
+        assert_eq!(done.empty_item_count(), 3);
+
+        let compressed = done.compress(done.len() - 1);
+        assert_eq!(compressed.empty_item_count(), 0);
+        assert_eq!(compressed.event_count, 3);
+        assert_eq!(
+            compressed.iter().filter(|i| i.selection.is_some()).count(),
+            3
+        );
+        assert_eq!(compressed.len(), 3, "event 1's three steps merged into one");
+
+        // Popping all three events from the compressed branch must restore the
+        // deleted characters in their exact original order ("abxyz").
+        let popped = compressed.pop_event(&state, false).unwrap();
+        let state = apply(&state, popped.tr);
+        assert_eq!(state.doc().text_content(), "z!?.");
+
+        let popped = popped.remaining.pop_event(&state, false).unwrap();
+        let state = apply(&state, popped.tr);
+        assert_eq!(state.doc().text_content(), "yz!?.");
+
+        let popped = popped.remaining.pop_event(&state, false).unwrap();
+        let state = apply(&state, popped.tr);
+        assert_eq!(state.doc().text_content(), "abxyz!?.");
+    }
+
+    #[test]
+    fn rebased_compresses_using_new_branch_length_and_preserves_undo_order() {
+        let mut state = new_state();
+        let mut seed = state.tr();
+        seed.insert_text("abxy!", Some(1), None);
+        seed.set_add_to_history(false);
+        state = apply(&state, seed);
+
+        let delete_first = |s: &EditorState, time: u64| {
+            let mut tr = s.tr();
+            tr.delete(1, 2).unwrap();
+            tr.time = time;
+            apply(s, tr)
+        };
+        let remote_replace_tail = |s: &EditorState, ch: &str| {
+            let end = s.doc().content().size() - 1;
+            let mut tr = s.tr();
+            tr.insert_text(ch, Some(end - 1), Some(end));
+            tr.set_add_to_history(false);
+            apply(s, tr)
+        };
+
+        // Event 1: three forward-deletes ("a", "b", "x") interleaved with
+        // remote edits so `compress` will merge them when triggered.
+        state = delete_first(&state, 1000);
+        state = remote_replace_tail(&state, "!");
+        state = delete_first(&state, 1010);
+        state = remote_replace_tail(&state, "?");
+        state = delete_first(&state, 1020);
+        for _ in 0..=MAX_EMPTY_ITEMS {
+            state = remote_replace_tail(&state, ".");
+        }
+
+        // Event 2: local insert "Q" that will be rebased over a remote edit.
+        let mut local_tr = state.tr();
+        local_tr.insert_text("Q", Some(1), None);
+        local_tr.time = 5000;
+        let local_step = local_tr.steps[0].clone();
+        let local_inv = local_step.invert(&local_tr.docs[0]);
+        state = apply(&state, local_tr);
+        assert_eq!(state.doc().text_content(), "Qy.");
+
+        // Rebase: invert local "Q", apply remote "R" at end, re-apply "Q".
+        let mut rebase_tr = state.tr();
+        rebase_tr.step(local_inv).unwrap();
+        let end = rebase_tr.doc().content().size() - 1;
+        rebase_tr.insert_text("R", Some(end), None);
+        let mapped_local = local_step
+            .map(&rebase_tr.mapping.slice_from_ref(1))
+            .unwrap();
+        rebase_tr.step(mapped_local).unwrap();
+        rebase_tr.mapping.mirror.push((0, 2));
+        rebase_tr.set_add_to_history(false);
+        rebase_tr.set_meta("rebased", Value::from(1));
+        state = apply(&state, rebase_tr);
+        assert_eq!(state.doc().text_content(), "Qy.R");
+
+        let done = &history_state(&state).unwrap().done;
+        assert_eq!(
+            done.empty_item_count(),
+            0,
+            "all map-only items before the rebased tail must be compressed"
+        );
+        assert_eq!(undo_depth(&state), 2);
+
+        state = run(&state, undo);
+        assert_eq!(state.doc().text_content(), "y.R");
+        state = run(&state, undo);
+        assert_eq!(state.doc().text_content(), "abxy.R");
     }
 }

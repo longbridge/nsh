@@ -241,13 +241,17 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   else the entry's when it holds an `App.tsx`, else the nearest one up with an `nsh.json`, else the nearest one up with
   an `App.tsx`, else the entry's; the CLI derives `.nsh/`, `read_config` and the Rust crates from it too), for every
   entry of the app: `tests/SubApp.tsx` and `.nsh/test/<path>.run.js` name
-  `assets/dot.png` as `App.tsx` does. An import from outside it fails the build (`NshPlugin::ship`), as a package holds
-  only the app's directory; so does a file that is inside by name but links out (checked on its real path), a
+  `assets/dot.png` as `App.tsx` does. A file the TSX of an nshm outside the app's directory imports (installed, or a
+  `"path"` beside the app) is `asset:/@<package>/<path in the nshm>`, as a Rust nshm's `assets!()` are; it must be in
+  that nshm once real, and a name the app or the nshm's crate has a file of its own at fails the build. An import from
+  anywhere else fails the build (`NshPlugin::ship`), as a package holds
+  only those directories; so does a file that is inside by name but links out (checked on its real path), a
   pixel-density variant found beside an image too, while a link to elsewhere in the app keeps the name it has
   (`logo@2x.png`). The entry made for a test file may be written outside the app (`TestRun::work_dir` is any
   directory): `nsh_testing::compiler` builds it with `BundleOptions::asset_root_from`, the test file, so what the
   test file imports is named from the test file's app (`nsh test` writes it in the app's `.nsh/test`, which roots it
-  alike). What reads assets joins their names to that root: the CLI's `build::Built::asset_root`
+  alike). What reads assets joins their names to that root, an nshm's to its directory in `nsh.lock`
+  (`nsh_bundler::internal::asset_sources`, `DirectoryAssets`; `nsh-nshs` makes the same names in `assets.rs`): the CLI's `build::Built::asset_root`
   (its `assets`' sources), the dev server's media files (`DevServer::set_assets_root`, set by every build of `nsh run`;
   `test_host::serve` starts there), headless runs' `DirectoryAssets` (`nsh_testing::Built::Js`'s `asset_root`, the
   runner protocol's `Reply::Js` `asset_root`), and `examples/embed-gpui`'s build script.
@@ -451,7 +455,7 @@ text after its text). Nothing is trimmed and no label read; an input's text is `
 `text:<text>` where the text reads it), the first character's, including a nested text's background, its resolved line height and letter spacing (points) and the `fontFamily` it was given. `app.spanStyle`
 returns that style; on a real host the agent's model answers it (`TestStep::SpanStyle`, a `protocol::SpanStyle`). `Screen::view_style` reads a view's last `ViewStyle` mount item: `backgroundColor` (absent when transparent), its own `opacity`, `effectiveOpacity` (multiplied through its ancestors), `cornerRadii`, and `borderWidths` with `borderColors` (each absent when the view has none). The protocol response to `app.viewStyle` also reads the resolved `boxShadow` layers from the same mount item, or returns null when nothing matches (`TestStep::ViewStyle`).
 `app.layoutTree()` builds a tree from `Screen::layout_nodes` (which lists each view after its parent) in `module.rs`: type, testID, frame, `hidden`, and `clipped` against the running intersection of ancestors that clip or scroll; headless and on real hosts (`TestStep::LayoutTree`, with views inside scroll views adjusted by `Native::layout_bounds` as `Agent::layout` does).
-`Screen::native_component` reads the name (`MountItem::Component`) and last props (`MountItem::ComponentProps`) of the registered native component a view hosts, which `app.nativeProps` returns; `app.nativeEvent` sends it an `EventKind::NativeEvent` (headless only, `Driver::native_event`). Each native view also records `Command::Native` calls (`MountItem::Command`) while attached to a window, cleared when the view or an ancestor leaves the tree (`MountItem::Remove`, `MountItem::Delete`) or is recreated (`MountItem::Create`), which `app.nativeCommands` reads without clearing (headless only, `Driver::native_commands`). `Screen::layout` and `Screen::accessibility` read `layout_nodes()` (bounds, hidden, clipped by an ancestor that clips) and the role, label and state the screen keeps for each view; `app.layout` and `app.accessibility` return them (`TestStep::Layout`, `TestStep::Accessibility`). It is the value the app set, so an animation reads as its end value, and backgrounds a platform paints itself are not in it. A span's test id is listed on its block's text (`AttributedText::test_ids`). Setting the id
+`Screen::native_component` reads the name (`MountItem::Component`) and last props (`MountItem::ComponentProps`) of the registered native component a view hosts, which `app.nativeProps` returns; `app.nativeEvent` sends it an `EventKind::NativeEvent` (headless only, `Driver::native_event`). Each native view also records `Command::Native` calls (`MountItem::Command`) while attached to a window, cleared when the view or an ancestor leaves the tree (`MountItem::Remove`, `MountItem::Delete`) or is recreated (`MountItem::Create`), which `app.nativeCommands` reads without clearing (headless only, `Driver::native_commands`). `Screen::layout` and `Screen::accessibility` read `layout_nodes()` (bounds, hidden, clipped by an ancestor that clips) and the role, label and state the screen keeps for each view; `app.layout` and `app.accessibility` return them (`TestStep::Layout`, `TestStep::Accessibility`). It is the value the app set, so an animation reads as its end value (one of an animated value too: `bound.rs` runs a copy of the part of the animation graph that moves the view and those around it (`Animator::part`) to its end, headless the one the app runs on, on a real host the one `followed.rs` keeps from the batches, which do not say what a drag or a scroll view sets natively), and backgrounds a platform paints itself are not in it. A span's test id is listed on its block's text (`AttributedText::test_ids`). Setting the id
 later updates the block's metadata and remounts its existing final layout, including fitted font sizes, without
 preparing or laying out the text again or reporting `onTextLayout`. Empty spans have no first character:
 queries report an error, including bare selectors whose test id matches an empty span. Steps acting on a view are strict, as Playwright's: the matches
@@ -575,7 +579,8 @@ views that report it:
   every key. Any other key goes on: on a desktop, the application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`)
   chooses its item with that shortcut
   (`MenuItem::find_shortcut`, keeping `MenuAction::fires_while_editing` while an input has the focus) and the root
-  hears `Menu`, as the platforms' menus do after the keymap; else, on the desktops (macOS, Windows, Linux), the web and in a
+  hears `Menu`, as the platforms' menus do after the keymap; else, on Windows and Linux, Alt+F4 closes the focused
+  window (`Windows::press_close`); else, on the desktops (macOS, Windows, Linux), the web and in a
   terminal, Tab / Shift+Tab move the keyboard focus between the stops
   (`Screen::tab_stops`: editable inputs and the views `ViewProps::focus_stop` takes, pressables not
   `focusable={false}` and `focusable={true}` views that take no presses, in tree order, around; only the newest

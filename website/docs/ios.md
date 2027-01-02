@@ -62,9 +62,15 @@ impl ForeignNotificationHandler for Chats {
         }
     }
 
-    // The user pressed it, possibly starting the app.
+    // The user pressed it or one of its buttons, possibly starting the app.
     fn pressed(&self, notification: &ForeignNotification) {
-        open_chat(&notification.user_info["chat"]);
+        let chat = &notification.user_info["chat"];
+        match notification.action.as_deref() {
+            None => open_chat(chat),
+            Some("reply") => send(chat, notification.text.as_deref().unwrap_or_default()),
+            Some("read") => mark_read(chat),
+            Some(_) => {}
+        }
     }
 }
 
@@ -74,9 +80,12 @@ set_foreign_handler(Chats);
 `ForeignNotification` carries the request's `id`, the `thread_id` it is grouped in and its `userInfo` as JSON
 (`user_info`). The handler's methods run on the main thread, and `set_foreign_handler` panics elsewhere. There is one
 handler, so the app's crate owns it and passes notifications on to the modules it uses; a later call replaces it.
-Without a handler, these notifications show as the app's own do and their presses are dropped. Only a press of the
-notification itself is reported, not the actions of its category. An app that embeds NSH and has a notification center
-delegate of its own keeps every notification there. macOS works the same way.
+Without a handler, these notifications show as the app's own do and their presses wait for one. `action` is the
+identifier of the pressed action of its category (`UNNotificationAction`), `None` for the notification itself, and
+`text` what the user typed into an action that takes text. A dismissal is not reported. The system may start the app in
+the background for an action. On iOS NSH keeps it running there for up to 20 seconds, so a request `pressed` starts can
+finish. An app that embeds NSH and has a notification center delegate of its own keeps every notification there. macOS
+works the same way.
 
 An app that turns on `nsh-extra`'s [`push`](./nshm.md#push) feature has this handler set by that module once the
 standalone app launches, which passes the notifications to `Push.on` and to Rust code through
