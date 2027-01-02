@@ -36,6 +36,12 @@
 //! closes the menus that watch presses. So is another window or app that
 //! takes the keyboard without a press (Command-Tab, [`key_resigned`]).
 //!
+//! A panel opens just above its window. Only an overlay that takes the
+//! pointer, in the window the user works in ([`in_use`]), brings that window
+//! to the front of the app's: a menu opened by a right press in a window
+//! behind shows whole, while a tooltip or a hover card, which shows because
+//! the pointer rests there, leaves the windows in their order.
+//!
 //! Ordering a panel out holds the main thread for about a frame, so a
 //! click-through overlay (a tooltip) leaves its panel in place, empty, for
 //! a moment ([`Spare`]), and the next one of the same window shows in it: a
@@ -69,7 +75,9 @@ use objc2_app_kit::{
     NSWindowStyleMask,
 };
 use objc2_core_graphics::{kCGDockWindowLevel, kCGMainMenuWindowLevel};
-use objc2_foundation::{NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    NSEdgeInsets, NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+};
 
 use crate::{surface::Surface, view::NshView};
 
@@ -98,6 +106,9 @@ thread_local! {
     static LOOKED: Cell<usize> = const { Cell::new(0) };
     /// See [`refocusing`].
     static REFOCUSING: Cell<bool> = const { Cell::new(false) };
+    /// The window of the last press in a root view and the one that had the
+    /// keyboard then, by their numbers ([`in_use`]).
+    static PRESSED: Cell<(NSInteger, NSInteger)> = const { Cell::new((0, 0)) };
 }
 
 /// A surface's overlays shown beyond their windows.
@@ -422,12 +433,15 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     }
     // A spare panel is ordered in already.
     if !shown {
-        // A child window stays above its parent and moves with it.
+        // A child window stays above its parent and moves with it, and shows
+        // with it.
         // SAFETY: both windows are AppKit's, alive while this runs.
         unsafe {
             owner.addChildWindow_ordered(&popup.panel, NSWindowOrderingMode::Above);
         }
-        if owner.isVisible() {
+        // Ordering it front takes its window along, so that a menu opened by
+        // a right press in a window behind shows whole.
+        if owner.isVisible() && !click_through(view) && in_use(owner) {
             popup.panel.orderFront(None);
         }
     }
@@ -449,6 +463,23 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     }
     REFOCUSING.set(false);
     crate::sight::moved();
+}
+
+/// Notes a press in a root view of `window`, or in one of its overlays.
+pub(crate) fn note_press(window: &NSWindow) {
+    PRESSED.set((window.windowNumber(), key_number(window)));
+}
+
+/// Whether the user works in `window`: it has the keyboard, or was pressed
+/// last and the keyboard has stayed where it was. A right press and one with
+/// Command neither give a window the keyboard nor order it front.
+fn in_use(window: &NSWindow) -> bool {
+    crate::window::is_key(window) || PRESSED.get() == (window.windowNumber(), key_number(window))
+}
+
+/// The number of the app's window that has the keyboard, 0 for none.
+fn key_number(window: &NSWindow) -> NSInteger {
+    crate::window::app_key_window(MainThreadMarker::from(window)).map_or(0, |w| w.windowNumber())
 }
 
 /// Whether AppKit is transferring an overlay's first responder into its

@@ -3179,6 +3179,9 @@ impl ViewObj {
     fn pointer(&self, event: &NSEvent) {
         if is_mouse_down(event) {
             ARRIVED.set(event.timestamp());
+            if let Some(window) = self.window() {
+                crate::popup::note_press(&window);
+            }
         }
         #[cfg(feature = "dev")]
         {
