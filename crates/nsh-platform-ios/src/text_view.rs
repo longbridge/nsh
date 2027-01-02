@@ -1,4 +1,7 @@
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 use nsh_core::{
     AttributedText, Bounds, Points, TextLayout, TextLink,
@@ -10,9 +13,9 @@ use nsh_platform_apple::core_text::{
     underline_key,
 };
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, ProtocolObject, Sel},
+    runtime::{AnyClass, AnyObject, ProtocolObject, Sel},
     sel,
 };
 use objc2_core_foundation::{
@@ -25,7 +28,9 @@ use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSInteger, NSObject,
     NSObjectProtocol, NSRange, NSSet, NSString,
 };
-use objc2_quartz_core::{CALayer, CALayerDelegate};
+use objc2_quartz_core::{
+    CALayer, CALayerDelegate, CAShapeLayer, CATransform3D, kCAFillRuleEvenOdd,
+};
 use objc2_ui_kit::{
     NSWritingDirection, UIAccessibilityTraitStaticText, UIAccessibilityTraits, UIColor, UIEvent,
     UIGraphicsGetCurrentContext, UIKeyInput, UIResponder, UITextInput, UITextInputDelegate,
@@ -38,6 +43,329 @@ use crate::{
     text::{CoreTextLayout, LaidLine},
     text_selection::{self, Selection},
 };
+
+thread_local! {
+    /// True while taking a shader picture scaled below the display density:
+    /// [`TextLayer`] paints CoreText vectors straight into the picture's
+    /// context instead of resampling its full-scale backing bitmap.
+    static SCALED_TEXT_PICTURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `draw` with [`TextLayer`] painting directly into scaled-down shader
+/// picture contexts when `scaled` is true.
+pub(crate) fn with_scaled_text_picture<R>(scaled: bool, draw: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCALED_TEXT_PICTURE.with(|f| f.set(self.0));
+        }
+    }
+    let prev = SCALED_TEXT_PICTURE.with(|f| f.replace(scaled));
+    let _reset = Reset(prev);
+    draw()
+}
+
+/// Whether `layer` is a [`TextLayer`] that paints CoreText vectors directly
+/// into a scaled-down shader picture instead of rasterizing and resampling a
+/// full-density backing bitmap.
+///
+/// Rare layer effects that rely on Core Animation's own offscreen compositing
+/// (`drop-shadow`, blend filters, `CAGradientLayer` / nested / empty masks,
+/// flipped geometry, or 3D sublayer transforms) fall back to `CALayer`.
+pub(crate) fn paints_scaled_text_directly(layer: &CALayer) -> bool {
+    if !layer.isKindOfClass(TextLayer::class())
+        || layer.isGeometryFlipped()
+        || layer.shadowOpacity() > 0.0
+        || layer.compositingFilter().is_some()
+        || !is_identity_3d(&layer.sublayerTransform())
+    {
+        return false;
+    }
+    if let Some(mask) = layer.mask()
+        && !simple_shape_mask(&mask)
+    {
+        return false;
+    }
+    // SAFETY: a getter; sublayers are inspected without mutating the tree.
+    unsafe { layer.sublayers() }.is_none_or(|subs| {
+        subs.iter()
+            .all(|s| s.isHidden() || is_affine_3d(&s.transform()))
+    })
+}
+
+fn is_identity_3d(t: &CATransform3D) -> bool {
+    t.m11 == 1.0
+        && t.m12 == 0.0
+        && t.m13 == 0.0
+        && t.m14 == 0.0
+        && t.m21 == 0.0
+        && t.m22 == 1.0
+        && t.m23 == 0.0
+        && t.m24 == 0.0
+        && t.m31 == 0.0
+        && t.m32 == 0.0
+        && t.m33 == 1.0
+        && t.m34 == 0.0
+        && t.m41 == 0.0
+        && t.m42 == 0.0
+        && t.m43 == 0.0
+        && t.m44 == 1.0
+}
+
+fn is_affine_3d(t: &CATransform3D) -> bool {
+    t.m13 == 0.0
+        && t.m14 == 0.0
+        && t.m23 == 0.0
+        && t.m24 == 0.0
+        && t.m31 == 0.0
+        && t.m32 == 0.0
+        && t.m34 == 0.0
+        && t.m43 == 0.0
+        && t.m44 == 1.0
+}
+
+/// Whether `mask` is an unrotated, opaque, fill-only `CAShapeLayer` with a
+/// path and no sublayers or nested mask of its own.
+fn simple_shape_mask(mask: &CALayer) -> bool {
+    if mask.class() != CAShapeLayer::class() || mask.isHidden() || mask.opacity() < 1.0 {
+        return false;
+    }
+    let t = mask.affineTransform();
+    if t.a != 1.0 || t.b != 0.0 || t.c != 0.0 || t.d != 1.0 || t.tx != 0.0 || t.ty != 0.0 {
+        return false;
+    }
+    let Some(shape) = mask.downcast_ref::<CAShapeLayer>() else {
+        return false;
+    };
+    let opaque_fill = shape
+        .fillColor()
+        .is_some_and(|c| CGColor::alpha(Some(&c)) >= 1.0);
+    let has_stroke = shape.lineWidth() > 0.0
+        && shape
+            .strokeColor()
+            .is_some_and(|c| CGColor::alpha(Some(&c)) > 0.0);
+    shape.path().is_some()
+        && shape.mask().is_none()
+        && opaque_fill
+        && !has_stroke
+        // SAFETY: a getter.
+        && unsafe { shape.sublayers() }.is_none_or(|s| s.is_empty())
+}
+
+define_class!(
+    /// Backing layer of [`TextView`] and its overflow layer: on screen and in
+    /// 1:1 pictures it uses Core Animation's cached backing store; in
+    /// pictures scaled down past `MAX_SIDE` it draws CoreText glyphs directly
+    /// at the picture's scale instead of resampling the 3x/2x bitmap.
+    // SAFETY: CALayer can be subclassed; there are no ivars or `Drop`.
+    #[unsafe(super(CALayer, NSObject))]
+    #[name = "NshTextLayer"]
+    pub(crate) struct TextLayer;
+
+    impl TextLayer {
+        #[unsafe(method(renderInContext:))]
+        fn render_in_context(&self, cx: &CGContext) {
+            let scaled = SCALED_TEXT_PICTURE.with(Cell::get);
+            if !scaled || !paints_scaled_text_directly(self) {
+                if scaled {
+                    with_scaled_text_picture(false, || self.displayIfNeeded());
+                }
+                // SAFETY: CALayer's `renderInContext:`.
+                let _: () = unsafe { msg_send![super(self), renderInContext: cx] };
+                return;
+            }
+            if self.isHidden() || self.opacity() <= 0.0 {
+                return;
+            }
+            let view = self.owner_view();
+            let plain = self.opacity() >= 1.0
+                && self.cornerRadius() <= 0.0
+                && self.mask().is_none()
+                && self.backgroundColor().is_none()
+                && self.borderWidth() <= 0.0
+                // SAFETY: a getter.
+                && unsafe { self.sublayers() }.is_none_or(|s| s.is_empty());
+            if plain {
+                if let Some(view) = view {
+                    let bounds = self.bounds();
+                    if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+                        // A layer's own backing store stops at its bounds.
+                        let c = Some(cx);
+                        CGContext::save_g_state(c);
+                        CGContext::clip_to_rect(c, bounds);
+                        view.paint(cx, true);
+                        CGContext::restore_g_state(c);
+                    }
+                }
+                return;
+            }
+            self.render_decorated(view.as_deref(), cx);
+        }
+    }
+);
+
+impl TextLayer {
+    fn new() -> Retained<Self> {
+        // SAFETY: `+new` of a CALayer subclass.
+        unsafe { msg_send![Self::class(), new] }
+    }
+
+    /// The [`TextView`] whose text `self` itself paints (`None` when `self` is
+    /// a `TextView`'s root layer while its overflow sublayer paints the text).
+    fn owner_view(&self) -> Option<Retained<TextView>> {
+        let delegate = self.delegate()?;
+        let obj: &AnyObject = delegate.as_ref();
+        if let Some(view) = obj.downcast_ref::<TextView>() {
+            return view
+                .ivars()
+                .overflow
+                .borrow()
+                .is_none()
+                .then(|| view.retain());
+        }
+        if let Some(drawer) = obj.downcast_ref::<OverflowDrawer>() {
+            return drawer.ivars().load();
+        }
+        None
+    }
+
+    /// Paints a decorated text layer (background, corner radius, mask, opacity,
+    /// CoreText glyphs, sublayers and border) in Core Animation's order without
+    /// reading or mutating `CALayer.contents` (`CABackingStore`).
+    fn render_decorated(&self, view: Option<&TextView>, cx: &CGContext) {
+        let c = Some(cx);
+        let bounds = self.bounds();
+        let w = bounds.size.width.max(0.0);
+        let h = bounds.size.height.max(0.0);
+        let half = Points((w.min(h) * 0.5) as f32);
+        let mut radii = crate::decor::layer_radii(self);
+        radii.top_left = radii.top_left.clamp(Points::ZERO, half);
+        radii.top_right = radii.top_right.clamp(Points::ZERO, half);
+        radii.bottom_right = radii.bottom_right.clamp(Points::ZERO, half);
+        radii.bottom_left = radii.bottom_left.clamp(Points::ZERO, half);
+        let rounded = !radii.is_zero();
+        let clips_sublayers = self.masksToBounds();
+        // SAFETY: a getter; sublayers are retained while rendered.
+        let sublayers = unsafe { self.sublayers() };
+        let has_visible_sublayers = sublayers
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|l| !l.isHidden()));
+
+        CGContext::save_g_state(c);
+        if let Some(mask) = self.mask()
+            && let Some(shape) = mask.downcast_ref::<CAShapeLayer>()
+            && let Some(path) = shape.path()
+        {
+            let pos = mask.position();
+            let anchor = mask.anchorPoint();
+            let mb = mask.bounds();
+            let dx = pos.x - anchor.x * mb.size.width - mb.origin.x;
+            let dy = pos.y - anchor.y * mb.size.height - mb.origin.y;
+            // SAFETY: an immutable Core Animation constant.
+            let even_odd = *shape.fillRule() == *unsafe { kCAFillRuleEvenOdd };
+            CGContext::save_g_state(c);
+            if dx != 0.0 || dy != 0.0 {
+                CGContext::translate_ctm(c, dx, dy);
+            }
+            CGContext::add_path(c, Some(&path));
+            CGContext::restore_g_state(c);
+            if even_odd {
+                CGContext::eo_clip(c);
+            } else {
+                CGContext::clip(c);
+            }
+        }
+        if clips_sublayers || !has_visible_sublayers {
+            CGContext::clip_to_rect(c, bounds);
+        }
+        let alpha = self.opacity() as CGFloat;
+        if alpha < 1.0 {
+            CGContext::set_alpha(c, alpha);
+            // SAFETY: no auxiliary dictionary.
+            unsafe { CGContext::begin_transparency_layer(c, None) };
+        }
+        if w > 0.0
+            && h > 0.0
+            && let Some(bg) = self.backgroundColor()
+            && CGColor::alpha(Some(&bg)) > 0.0
+        {
+            CGContext::save_g_state(c);
+            CGContext::set_fill_color_with_color(c, Some(&bg));
+            if rounded {
+                let path = crate::decor::rounded(bounds, radii);
+                CGContext::add_path(c, Some(&path));
+                CGContext::fill_path(c);
+            } else {
+                CGContext::fill_rect(c, bounds);
+            }
+            CGContext::restore_g_state(c);
+        }
+        CGContext::save_g_state(c);
+        if clips_sublayers {
+            if rounded {
+                let path = crate::decor::rounded(bounds, radii);
+                CGContext::add_path(c, Some(&path));
+                CGContext::clip(c);
+            } else {
+                CGContext::clip_to_rect(c, bounds);
+            }
+        }
+        if w > 0.0
+            && h > 0.0
+            && let Some(view) = view
+        {
+            if clips_sublayers || !has_visible_sublayers {
+                view.paint(cx, true);
+            } else {
+                // A layer's own backing store stops at its bounds even when
+                // sublayers reach past them.
+                CGContext::save_g_state(c);
+                CGContext::clip_to_rect(c, bounds);
+                view.paint(cx, true);
+                CGContext::restore_g_state(c);
+            }
+        }
+        if has_visible_sublayers && let Some(sublayers) = sublayers {
+            let mut ordered: Vec<Retained<CALayer>> =
+                sublayers.iter().filter(|l| !l.isHidden()).collect();
+            ordered.sort_by(|a, b| a.zPosition().total_cmp(&b.zPosition()));
+            for sub in ordered {
+                let pos = sub.position();
+                let anchor = sub.anchorPoint();
+                let sb = sub.bounds();
+                CGContext::save_g_state(c);
+                CGContext::translate_ctm(c, pos.x, pos.y);
+                CGContext::concat_ctm(c, sub.affineTransform());
+                CGContext::translate_ctm(
+                    c,
+                    -anchor.x * sb.size.width - sb.origin.x,
+                    -anchor.y * sb.size.height - sb.origin.y,
+                );
+                sub.renderInContext(cx);
+                CGContext::restore_g_state(c);
+            }
+        }
+        CGContext::restore_g_state(c);
+        let bw = self.borderWidth() as CGFloat;
+        if w > 0.0
+            && h > 0.0
+            && bw > 0.0
+            && let Some(bc) = self.borderColor()
+            && CGColor::alpha(Some(&bc)) > 0.0
+        {
+            let ring = nsh_platform_apple::outline::ring(bounds, radii, [bw; 4]);
+            CGContext::save_g_state(c);
+            CGContext::set_fill_color_with_color(c, Some(&bc));
+            CGContext::add_path(c, Some(&ring));
+            CGContext::fill_path(c);
+            CGContext::restore_g_state(c);
+        }
+        if alpha < 1.0 {
+            CGContext::end_transparency_layer(c);
+        }
+        CGContext::restore_g_state(c);
+    }
+}
 
 /// A run's decoration lines, which [`draw_decorations`] draws once it has
 /// the line's all.
@@ -272,7 +600,7 @@ define_class!(
         #[unsafe(method(drawLayer:inContext:))]
         fn draw_layer(&self, _layer: &CALayer, cx: &CGContext) {
             if let Some(view) = self.ivars().load() {
-                view.paint(cx);
+                view.paint(cx, false);
             }
         }
 
@@ -307,6 +635,11 @@ define_class!(
     pub(crate) struct TextView;
 
     impl TextView {
+        #[unsafe(method(layerClass))]
+        fn layer_class() -> &'static AnyClass {
+            TextLayer::class()
+        }
+
         #[unsafe(method(isAccessibilityElement))]
         fn is_accessibility_element(&self) -> bool {
             // SAFETY: calling the superclass implementation.
@@ -446,7 +779,7 @@ define_class!(
                 return;
             }
             if let Some(cx) = UIGraphicsGetCurrentContext() {
-                self.paint(&cx);
+                self.paint(&cx, false);
             }
         }
 
@@ -860,9 +1193,11 @@ impl TextView {
         );
         let mut overflow = self.ivars().overflow.borrow_mut();
         let (layer, _) = overflow.get_or_insert_with(|| {
-            let mtm = MainThreadMarker::from(self);
+            // SAFETY: `self` is `MainThreadOnly` (or a detached test view
+            // owned solely by the current thread).
+            let mtm = unsafe { MainThreadMarker::new_unchecked() };
             let drawer = OverflowDrawer::new(self, mtm);
-            let layer = CALayer::new();
+            let layer = Retained::into_super(TextLayer::new());
             layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
             layer.setContentsScale(self.contentScaleFactor());
             layer.setFrame(frame);
@@ -1034,7 +1369,9 @@ impl TextView {
 impl TextView {
     /// Paints its text in `cx` (y down, in its own points): span
     /// backgrounds, a selectable view's highlight and the lines.
-    fn paint(&self, cx: &CGContext) {
+    /// `raw_bitmap` is true when `cx` is a raw `CGBitmapContext` (pixels, y up)
+    /// rather than UIKit's layer context (points, y up).
+    fn paint(&self, cx: &CGContext, raw_bitmap: bool) {
         let layout = self.ivars().layout.borrow();
         let Some((layout, content)) = layout.as_ref() else {
             return;
@@ -1074,6 +1411,7 @@ impl TextView {
         }
         // CoreText draws in a y-up space with the origin at the bottom of
         // the box.
+        let shadow_ctm = raw_bitmap.then(|| CGContext::ctm(c));
         CGContext::set_text_matrix(
             c,
             CGAffineTransform {
@@ -1094,11 +1432,25 @@ impl TextView {
         if let Some(shadow) = self.ivars().text.borrow().as_ref().and_then(|t| t.shadow) {
             let (r, g, b, a) = shadow.color.to_f64();
             let color = UIColor::colorWithRed_green_blue_alpha(r, g, b, a);
-            // The context is flipped: a positive offset must still go down.
+            let (dx, dy) = (shadow.offset_x.0 as CGFloat, shadow.offset_y.0 as CGFloat);
+            let (offset, blur) = match shadow_ctm {
+                // A raw `CGBitmapContext`'s base space is pixels, y up: map the
+                // shadow from the view's y-down point space into it.
+                Some(m) => {
+                    let scale = (m.a * m.d - m.b * m.c).abs().sqrt();
+                    (
+                        CGSize::new(m.a * dx + m.c * dy, m.b * dx + m.d * dy),
+                        shadow.radius.0 as CGFloat * scale,
+                    )
+                }
+                // UIKit's layer context has its base space in points, y up: a
+                // positive offset must still go down.
+                None => (CGSize::new(dx, -dy), shadow.radius.0 as CGFloat),
+            };
             CGContext::set_shadow_with_color(
                 c,
-                CGSize::new(shadow.offset_x.0 as CGFloat, -shadow.offset_y.0 as CGFloat),
-                shadow.radius.0 as CGFloat,
+                offset,
+                blur,
                 // SAFETY: a plain getter.
                 Some(&*unsafe { color.CGColor() }),
             );
@@ -1214,8 +1566,11 @@ mod tests {
         // thread alone, in no window.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let view = TextView::new(mtm);
+        assert!(paints_scaled_text_directly(&view.layer()));
         let drawer = OverflowDrawer::new(&view, mtm);
-        let layer = CALayer::new();
+        let layer = TextLayer::new();
+        layer.setDelegate(Some(ProtocolObject::from_ref(&*drawer)));
+        assert!(layer.owner_view().is_some());
         for key in ["bounds", "contents", "position"] {
             let name = NSString::from_str(key);
             // SAFETY: the method's real signature. Asked directly: off the
@@ -1225,5 +1580,108 @@ mod tests {
             let action = action.expect("not the default animation");
             assert_eq!(action.class().name(), c"NSNull", "{key}");
         }
+    }
+
+    /// A fallback `TextLayer` (`shadowOpacity > 0`) displayed lazily inside
+    /// `with_scaled_text_picture(true, ...)` draws its `CABackingStore` in
+    /// UIKit's point base space instead of multiplying `textShadow` by
+    /// `contentsScale` again.
+    #[test]
+    fn fallback_text_layer_displayed_during_scaled_picture_keeps_point_shadow() {
+        use nsh_core::{
+            AttributedText, Color, Point, ResolvedTextStyle, Size, TextEngine, TextShadow, TextSpan,
+        };
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData,
+            CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        };
+
+        // SAFETY: the view and layer are made, used and dropped on this
+        // thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let ct = crate::text::CoreTextEngine::default();
+        let s = "██";
+        let attr = AttributedText {
+            spans: vec![TextSpan {
+                start: 0,
+                end: s.encode_utf16().count() as u32,
+                style: ResolvedTextStyle {
+                    font_size: Points(30.0),
+                    line_height: Points(36.0),
+                    color: Color(0x0000_ffff),
+                    ..Default::default()
+                },
+            }],
+            text: s.into(),
+            shadow: Some(TextShadow {
+                color: Color(0x00ff_00ff),
+                offset_x: Points(50.0),
+                offset_y: Points(0.0),
+                radius: Points(0.0),
+            }),
+            ..Default::default()
+        };
+        let prep = ct.prepare(&attr);
+        let box_size = Size::new(Points(240.0), Points(60.0));
+        let layout = ct.layout(&prep, box_size);
+        let view = TextView::new(mtm);
+        view.setContentScaleFactor(3.0);
+        view.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(240.0, 60.0)));
+        view.set_layout(
+            Arc::new(attr),
+            layout,
+            Bounds::new(Point::new(Points(0.0), Points(0.0)), box_size),
+        );
+
+        let drawer = OverflowDrawer::new(&view, mtm);
+        let layer = TextLayer::new();
+        layer.setAnchorPoint(CGPoint::ZERO);
+        layer.setContentsScale(3.0);
+        layer.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(240.0, 60.0)));
+        layer.setShadowOpacity(0.5);
+        layer.setShadowRadius(0.0);
+        layer.setShadowOffset(CGSize::ZERO);
+        layer.setDelegate(Some(ProtocolObject::from_ref(&*drawer)));
+        layer.setNeedsDisplay();
+        assert!(!paints_scaled_text_directly(&layer));
+        assert!(layer.needsDisplay());
+
+        let (pw, ph) = (240usize, 60usize);
+        // SAFETY: a CoreGraphics color-space constant.
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).unwrap();
+        // SAFETY: CoreGraphics allocates and owns the pixel buffer.
+        let cx = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                pw,
+                ph,
+                8,
+                pw * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+            )
+        }
+        .unwrap();
+        CGContext::translate_ctm(Some(&cx), 0.0, ph as CGFloat);
+        CGContext::scale_ctm(Some(&cx), 1.0, -1.0);
+        with_scaled_text_picture(true, || {
+            nsh_platform_apple::layer_picture::render(&layer, &cx);
+        });
+        assert!(!layer.needsDisplay(), "fallback layer displayed lazily");
+        assert!(!SCALED_TEXT_PICTURE.with(Cell::get));
+
+        let stride = CGBitmapContextGetBytesPerRow(Some(&cx));
+        let data = CGBitmapContextGetData(Some(&cx)).cast::<u8>();
+        // SAFETY: `cx` stays alive for `pixels` and owns `stride * ph` bytes.
+        let pixels = unsafe { std::slice::from_raw_parts(data, stride * ph) };
+        let row = &pixels[18 * stride..18 * stride + pw * 4];
+        assert!(
+            (65..110).any(|x| row[x * 4 + 1] > 150 && row[x * 4 + 2] < 80),
+            "green textShadow lands at +50 pt"
+        );
+        assert!(
+            (145..220).all(|x| row[x * 4 + 1] == 0),
+            "fallback TextLayer does not multiply textShadow by contentsScale (3x -> +150 pt)"
+        );
     }
 }
