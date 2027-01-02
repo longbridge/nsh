@@ -2,7 +2,7 @@
 //! a thread reads them a part at a time into one end of a bound stream pair,
 //! whose other end the task sends.
 
-use std::ptr::NonNull;
+use std::{ptr::NonNull, sync::mpsc::Receiver};
 
 use nsh_core::pieces::{PART, Pieces};
 use objc2::rc::{Retained, autoreleasepool};
@@ -21,11 +21,14 @@ struct Output {
 unsafe impl Send for Output {}
 
 /// The stream `task` sends `pieces` from. Its request says how long they are
-/// (`Content-Length`): it would go out chunked otherwise. A read that fails
-/// calls `failed` with why and cancels the task. `None`: no stream.
+/// (`Content-Length`): it would go out chunked otherwise. `reads` hears once
+/// that the task has sent some of them, and loses its sender when the task is
+/// gone. A read that fails calls `failed` with why and cancels the task.
+/// `None`: no stream.
 pub fn body_stream(
     task: Retained<NSURLSessionTask>,
     pieces: Pieces,
+    reads: Receiver<()>,
     failed: impl FnOnce(String) + Send + 'static,
 ) -> Option<Retained<NSInputStream>> {
     let (mut input, mut output) = (None, None);
@@ -42,7 +45,7 @@ pub fn body_stream(
             let output = output;
             autoreleasepool(|_| {
                 output.stream.open();
-                if let Err(e) = write(&output.stream, &pieces) {
+                if let Err(e) = write(&output.stream, &pieces, reads) {
                     failed(e.to_string());
                     output.task.cancel();
                 }
@@ -54,9 +57,10 @@ pub fn body_stream(
 }
 
 /// Writes all of `pieces`, or what there is until the task is gone.
-fn write(output: &NSOutputStream, pieces: &Pieces) -> std::io::Result<()> {
+fn write(output: &NSOutputStream, pieces: &Pieces, reads: Receiver<()>) -> std::io::Result<()> {
     let mut part = vec![0; PART.min(pieces.len() as usize)];
     let mut at = 0;
+    let mut reads = Some(reads);
     loop {
         let read = pieces.read_at(at, &mut part)?;
         if read == 0 {
@@ -65,6 +69,17 @@ fn write(output: &NSOutputStream, pieces: &Pieces) -> std::io::Result<()> {
         at += read as u64;
         let mut rest = &part[..read];
         while !rest.is_empty() {
+            // A task that fails or is canceled before it is connected neither
+            // opens the other end nor closes it: a write would wait for room
+            // forever.
+            if let Some(word) = &reads
+                && !output.hasSpaceAvailable()
+            {
+                if word.recv().is_err() {
+                    return Ok(());
+                }
+                reads = None;
+            }
             // SAFETY: a valid buffer of `rest.len()` bytes. An unscheduled
             // stream blocks until the task has read enough of the pair.
             let n = unsafe { output.write_maxLength(NonNull::from(rest).cast::<u8>(), rest.len()) };
