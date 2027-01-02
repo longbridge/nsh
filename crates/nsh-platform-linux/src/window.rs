@@ -615,6 +615,9 @@ pub(crate) struct AppWindow {
     controls: Option<(ControlsBar, ControlsBar)>,
     /// Follows `gtk-decoration-layout` while the title bar is hidden.
     decoration_watch: Option<DecorationLayoutWatch>,
+    /// The main window's destroy handler that closes this window: dropped
+    /// with the window, disconnecting it from the main window.
+    _main_watch: Option<MainDestroyWatch>,
     tracker: Tracker,
     /// It was active since it last showed (losing the focus closes it with
     /// `closeOnBlur` only then).
@@ -1045,7 +1048,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     view.set_vexpand(true);
     overlay.set_child(Some(view));
     window.set_child(Some(&overlay));
-    connect(surface, id, &window, view);
+    let main_watch = connect(surface, id, &window, view);
     crate::input::install_on(surface, view, Some(view));
     surface.windows.borrow_mut().insert(
         id,
@@ -1061,6 +1064,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             header: Header::System,
             controls: None,
             decoration_watch: None,
+            _main_watch: main_watch,
             tracker,
             active_once: false,
             no_input: false,
@@ -1132,7 +1136,12 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
 }
 
 /// Follows window `id`'s size, state, focus and close presses.
-fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshView) {
+fn connect(
+    surface: &Rc<Surface>,
+    id: NodeId,
+    window: &gtk::Window,
+    view: &NshView,
+) -> Option<MainDestroyWatch> {
     // Its own focus chain: Tab stops, focus events, a stop's keys.
     crate::key_focus::watch(surface, window);
     // The app's shortcuts, with the focus in its content first.
@@ -1321,13 +1330,36 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     close_shortcut(window);
     fullscreen_action(window);
     // The main window takes its windows with it.
-    if let Some(main) = main_window(surface) {
+    main_window(surface).map(|main| MainDestroyWatch::connect(&main, window))
+}
+
+/// The main window's destroy handler that destroys an app window: dropped
+/// with the window so a closed window leaves no handler on the main window.
+struct MainDestroyWatch {
+    main: glib::WeakRef<gtk::Window>,
+    handler: Option<glib::SignalHandlerId>,
+}
+
+impl MainDestroyWatch {
+    fn connect(main: &gtk::Window, window: &gtk::Window) -> Self {
         let weak = window.downgrade();
-        main.connect_destroy(move |_| {
+        let handler = main.connect_destroy(move |_| {
             if let Some(window) = weak.upgrade() {
                 window.destroy();
             }
         });
+        Self {
+            main: main.downgrade(),
+            handler: Some(handler),
+        }
+    }
+}
+
+impl Drop for MainDestroyWatch {
+    fn drop(&mut self) {
+        if let (Some(handler), Some(main)) = (self.handler.take(), self.main.upgrade()) {
+            main.disconnect(handler);
+        }
     }
 }
 
@@ -4502,6 +4534,54 @@ mod tests {
             assert!(tracker.settle.is_none());
             drop(windows);
             assert!(removed(&surface, &view));
+        });
+    }
+
+    /// A closed app window leaves no destroy handler on the main window:
+    /// reopening the window, again and again, adds none that stays.
+    #[test]
+    fn a_closed_window_leaves_no_destroy_handler_on_the_main_window() {
+        crate::gtk_test::run(|| {
+            use glib::{gobject_ffi as g, translate::IntoGlib};
+            use std::ffi::c_void;
+
+            let surface = crate::gtk_test::surface();
+            let main = crate::gtk_test::show(&surface);
+            // SAFETY: plain GObject signal calls on a live window; matching
+            // by signal id reads neither of the two null match arguments.
+            let handlers = |main: &gtk::Window| unsafe {
+                let object = main.as_ptr().cast::<g::GObject>();
+                let destroy = g::g_signal_lookup(c"destroy".as_ptr(), main.type_().into_glib());
+                let closure = std::ptr::null_mut::<g::GClosure>();
+                let ptr = std::ptr::null_mut::<c_void>();
+                let count = g::g_signal_handlers_block_matched(
+                    object,
+                    g::G_SIGNAL_MATCH_ID,
+                    destroy,
+                    0,
+                    closure,
+                    ptr,
+                    ptr,
+                );
+                g::g_signal_handlers_unblock_matched(
+                    object,
+                    g::G_SIGNAL_MATCH_ID,
+                    destroy,
+                    0,
+                    closure,
+                    ptr,
+                    ptr,
+                );
+                count as usize
+            };
+            let before = handlers(&main);
+            for _ in 0..5 {
+                let view = NshView::new(40, nsh_core::ViewKind::View);
+                open(&surface, &view, &OpenWindow::default());
+                assert!(removed(&surface, &view));
+            }
+            assert_eq!(handlers(&main), before);
+            main.destroy();
         });
     }
 
