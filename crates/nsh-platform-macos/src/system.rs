@@ -1140,9 +1140,16 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
                 })
             })
         }
-        Command::MediaSession(command) => {
-            surface.control(|c| crate::media_session::command(&surface.media_session, c, command))
-        }
+        Command::MediaSession(command) => surface.control(|c| {
+            crate::media_session::command(&surface.media_session, c, command, |source, done| {
+                crate::image::load_notification_icon(
+                    surface,
+                    source,
+                    crate::media_session::ARTWORK_PIXELS,
+                    done,
+                );
+            })
+        }),
         Command::FileRequest { id, request } => {
             crate::file_requests::request(surface, *id, request)
         }

@@ -1,4 +1,5 @@
-import { AudioPlayer, cleanup, MediaSession, type MediaMetadata, type MediaSessionPlaybackState, signal, Text, View } from "nsh";
+import { AudioPlayer, cleanup, MediaSession, type MediaArtwork, type MediaMetadata, type MediaSessionPlaybackState, signal, Text, View } from "nsh";
+import icon from "../icon.png";
 import readySound from "../sounds/ready.wav";
 import { LucideIcon } from "../icons";
 import { alpha, Badge, Button, Caption, Card, colors, DemoPage, focusRing, hovered, radius, Row } from "../ui";
@@ -7,11 +8,20 @@ interface Track {
   title: string;
   artist?: string;
   album?: string;
+  artwork?: MediaArtwork[];
 }
 
+const SAMPLE_ARTWORK: MediaArtwork[] = [
+  {
+    src: icon.url,
+    sizes: `${Math.round(icon.size.width)}x${Math.round(icon.size.height)}`,
+    type: "image/png",
+  },
+];
+
 const TRACKS: Track[] = [
-  { title: "Morning Field Recording", artist: "Ada Lovelace", album: "Notes on the Engine" },
-  { title: "Harbor Foghorn Study", artist: "Grace Hopper", album: "Compiler Tapes" },
+  { title: "Morning Field Recording", artist: "Ada Lovelace", album: "Notes on the Engine", artwork: SAMPLE_ARTWORK },
+  { title: "Harbor Foghorn Study", artist: "Grace Hopper", album: "Compiler Tapes", artwork: SAMPLE_ARTWORK },
   { title: "Late Night Rain" },
 ];
 
@@ -40,6 +50,7 @@ export function MediaSessionDemo() {
       title: t.title,
       ...(t.artist ? { artist: t.artist } : {}),
       ...(t.album ? { album: t.album } : {}),
+      ...(t.artwork ? { artwork: t.artwork } : {}),
     };
   };
 

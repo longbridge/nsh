@@ -32,16 +32,47 @@ public final class MediaSessionModelTest {
                 Arrays.equals(m.notificationActions(), new String[] {"play", "stop"}));
 
         // Metadata with optional artist/album turns on the notification card.
-        Object[] objs = new Object[] {"Blue Train", "John Coltrane", "Blue Train (Remastered)"};
-        check("setting metadata changes state", m.apply(ints(1, 0, 1, 2), objs));
+        Object[] objs = new Object[] {
+            "Blue Train",
+            "John Coltrane",
+            "Blue Train (Remastered)",
+            "https://example.com/96.png",
+            "96x96",
+            "image/png",
+            "https://example.com/512.png",
+            "512x512",
+            "https://example.com/cover.svg",
+            "any",
+        };
+        check("setting metadata changes state", m.apply(ints(1, 0, 1, 2, 0), objs));
         check("metadata shows notification", m.active() && m.showsNotification());
         check("subtitle joins artist and album",
                 "John Coltrane \u00b7 Blue Train (Remastered)".equals(m.subtitle()));
+        check("no artwork selected when empty", m.selectedArtworkSrc == null);
 
-        // Omitting album or artist formats cleanly.
-        check("artist-only metadata updates", m.apply(ints(1, 0, 1, -1), objs));
+        // Artwork list updates state, deduplicates repeats, and selects the closest covering size.
+        check("setting artwork changes state",
+                m.apply(ints(1, 0, 1, 2, 2, 3, 4, 5, 6, 7, -1), objs));
+        check("repeating identical metadata with artwork is a no-op",
+                !m.apply(ints(1, 0, 1, 2, 2, 3, 4, 5, 6, 7, -1), objs));
+        check("selects 512x512 artwork over 96x96",
+                "https://example.com/512.png".equals(m.selectedArtworkSrc));
+
+        // Falls back to "any" before upscaling a smaller image, and ignores blank src entries.
+        check("falls back to any",
+                m.apply(ints(1, 0, 1, 2, 2, 3, 4, 5, 8, 9, -1), objs));
+        check("selects any artwork",
+                "https://example.com/cover.svg".equals(m.selectedArtworkSrc));
+        check("blank src ignored",
+                MediaSessionModel.selectArtwork(
+                        new MediaSessionModel.Artwork[] {new MediaSessionModel.Artwork("   ", "512x512", null)},
+                        512) == null);
+
+        // Omitting album or artist formats cleanly and clears artwork when omitted.
+        check("artist-only metadata updates", m.apply(ints(1, 0, 1, -1, 0), objs));
         check("artist-only subtitle", "John Coltrane".equals(m.subtitle()));
-        check("title-only metadata updates", m.apply(ints(1, 0, -1, -1), objs));
+        check("artwork cleared when list is empty", m.selectedArtworkSrc == null);
+        check("title-only metadata updates", m.apply(ints(1, 0, -1, -1, 0), objs));
         check("title-only subtitle is empty", "".equals(m.subtitle()));
 
         // Switching to playing flips the primary compact button to pause.

@@ -288,7 +288,9 @@ pub use crate::element::{host_call, host_call_with, host_post, on_host_event};
 /// `nsh/desktop`'s `FileDialog`).
 pub use crate::file_dialog::{FileDialog, FileFilter};
 /// System media controls ([`crate::media_session`]; TS: `nsh`'s `MediaSession`).
-pub use crate::media_session::{MediaMetadata, MediaSessionAction, MediaSessionPlaybackState};
+pub use crate::media_session::{
+    MediaArtwork, MediaMetadata, MediaSessionAction, MediaSessionPlaybackState,
+};
 /// The app's page in the system's settings ([`crate::mobile`]).
 pub use crate::mobile::{app_settings_available, open_app_settings, set_supported_orientations};
 /// The runtime that runs the app ([`crate::runtime::runtime_info`]).

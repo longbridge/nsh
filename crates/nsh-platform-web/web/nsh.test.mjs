@@ -15793,6 +15793,7 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
         this.title = init.title;
         this.artist = init.artist ?? "";
         this.album = init.album ?? "";
+        this.artwork = init.artwork ?? [];
       }
     }
     Object.defineProperty(globalThis, "navigator", {
@@ -15810,17 +15811,33 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
     const events = [];
     player.event = (id, name, payload) => events.push([id, name, payload]);
 
-    // Metadata (full, title-only, and clear).
-    player.op_cmd(["cmd", 1, "mediaSessionMetadata", "Blue Train", "John Coltrane", "Blue Train"]);
+    // Metadata (full with artwork, title-only, and clear).
+    player.op_cmd([
+      "cmd",
+      1,
+      "mediaSessionMetadata",
+      "Blue Train",
+      "John Coltrane",
+      "Blue Train",
+      [
+        { src: "asset:/cover.png", sizes: "512x512", type: "image/png" },
+        { src: "art/small.jpg" },
+      ],
+    ]);
     assert.ok(session.metadata instanceof FakeMediaMetadata);
     assert.equal(session.metadata.title, "Blue Train");
     assert.equal(session.metadata.artist, "John Coltrane");
     assert.equal(session.metadata.album, "Blue Train");
+    assert.deepEqual(session.metadata.artwork, [
+      { src: "https://example.test/app/cover.png", sizes: "512x512", type: "image/png" },
+      { src: "https://example.test/app/art/small.jpg" },
+    ]);
 
     player.op_cmd(["cmd", 1, "mediaSessionMetadata", "Naima", null, null]);
     assert.equal(session.metadata.title, "Naima");
     assert.equal(session.metadata.artist, "");
     assert.equal(session.metadata.album, "");
+    assert.deepEqual(session.metadata.artwork, []);
 
     player.op_cmd(["cmd", 1, "mediaSessionPlaybackState", "playing"]);
     assert.equal(session.playbackState, "playing");

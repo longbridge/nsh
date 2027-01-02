@@ -1,15 +1,16 @@
 // A case of the API's test suite (docs/dev/compatibility.md):
 // `MediaSession` on the headless runtime: `metadata` starts `null` and round-
-// trips `{ title, artist?, album? }` and `null`, `playbackState` starts
-// `"none"` and round-trips `"playing"`, `"paused"` and `"none"`, and
+// trips `{ title, artist?, album?, artwork? }` and `null`, `playbackState`
+// starts `"none"` and round-trips `"playing"`, `"paused"` and `"none"`, and
 // `setActionHandler` registers and clears all five transport actions.
-// Invalid states, actions, handlers and metadata throw a `TypeError`.
+// Invalid states, actions, handlers, metadata and artwork entries throw a `TypeError`.
 import { MediaSession, Text, View, signal } from "nsh";
 
 function describeMeta() {
   const m = MediaSession.metadata;
   if (!m) return "null";
-  return [m.title, m.artist ?? "-", m.album ?? "-"].join("/");
+  const art = m.artwork?.length ? m.artwork.map((a) => a.src).join(",") : "-";
+  return [m.title, m.artist ?? "-", m.album ?? "-", art].join("/");
 }
 
 function App() {
@@ -24,11 +25,16 @@ function App() {
       <View
         testID="session"
         onPress={() => {
-          MediaSession.metadata = { title: "Blue Train", artist: "John Coltrane", album: "Blue Train" };
+          MediaSession.metadata = {
+            title: "Blue Train",
+            artist: "John Coltrane",
+            album: "Blue Train",
+            artwork: [{ src: "https://example.com/cover.png", sizes: "512x512", type: "image/png" }],
+          };
           MediaSession.playbackState = "playing";
           const first = `${describeMeta()} ${MediaSession.playbackState}`;
 
-          MediaSession.metadata = { title: "Naima" };
+          MediaSession.metadata = { title: "Naima", artwork: [] };
           MediaSession.playbackState = "paused";
           const second = `${describeMeta()} ${MediaSession.playbackState}`;
 
@@ -68,6 +74,18 @@ function App() {
           });
           bad(() => {
             (MediaSession as unknown as { metadata: unknown }).metadata = { artist: "No title" };
+          });
+          bad(() => {
+            (MediaSession as unknown as { metadata: unknown }).metadata = {
+              title: "Bad art",
+              artwork: [{ src: "" }],
+            };
+          });
+          bad(() => {
+            (MediaSession as unknown as { metadata: unknown }).metadata = {
+              title: "Missing src",
+              artwork: [{}],
+            };
           });
           refused.set(errors.join(" "));
         }}

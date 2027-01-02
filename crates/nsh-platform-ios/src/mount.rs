@@ -3294,7 +3294,16 @@ impl Mounter {
                 });
             }
             (Command::MediaSession(command), _) if id == nsh_core::ROOT_ID => {
-                crate::media_session::command(&self.media_session, &self.control, &command);
+                let scale = self.display_scale();
+                let (images, icons) = (&mut self.images, &mut self.notification_icons);
+                crate::media_session::command(
+                    &self.media_session,
+                    &self.control,
+                    &command,
+                    |source, done| {
+                        icons.load(images, source, scale, done);
+                    },
+                );
             }
             (
                 Command::PickFiles {

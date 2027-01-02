@@ -1,6 +1,7 @@
 package com.longbridge.nsh;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -12,12 +13,43 @@ final class MediaSessionModel {
     static final int STATE_NONE = 0;
     static final int STATE_PLAYING = 1;
     static final int STATE_PAUSED = 2;
+    static final int ARTWORK_MAX_SIDE = 512;
+
+    static final class Artwork {
+        final String src;
+        final String sizes;
+        final String type;
+
+        Artwork(String src, String sizes, String type) {
+            this.src = src;
+            this.sizes = sizes;
+            this.type = type;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) return true;
+            if (!(other instanceof Artwork)) return false;
+            Artwork o = (Artwork) other;
+            return Objects.equals(src, o.src)
+                    && Objects.equals(sizes, o.sizes)
+                    && Objects.equals(type, o.type);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(src, sizes, type);
+        }
+    }
 
     private static final String[] NO_ACTIONS = new String[0];
+    private static final Artwork[] NO_ARTWORK = new Artwork[0];
 
     String title;
     String artist;
     String album;
+    Artwork[] artwork = NO_ARTWORK;
+    String selectedArtworkSrc;
     int playbackState = STATE_NONE;
     boolean canPlay;
     boolean canPause;
@@ -32,24 +64,37 @@ final class MediaSessionModel {
     boolean apply(ByteBuffer b, Object[] objects) {
         switch (b.getInt()) {
             case 0: {
-                if (title == null && artist == null && album == null) return false;
+                if (title == null && artist == null && album == null && artwork.length == 0) return false;
                 title = null;
                 artist = null;
                 album = null;
+                artwork = NO_ARTWORK;
+                selectedArtworkSrc = null;
                 return true;
             }
             case 1: {
                 String nextTitle = (String) objects[b.getInt()];
                 String nextArtist = optString(b, objects);
                 String nextAlbum = optString(b, objects);
+                int count = Math.max(0, b.getInt());
+                Artwork[] nextArtwork = count == 0 ? NO_ARTWORK : new Artwork[count];
+                for (int i = 0; i < count; i++) {
+                    String src = (String) objects[b.getInt()];
+                    String sizes = optString(b, objects);
+                    String type = optString(b, objects);
+                    nextArtwork[i] = new Artwork(src, sizes, type);
+                }
                 if (Objects.equals(title, nextTitle)
                         && Objects.equals(artist, nextArtist)
-                        && Objects.equals(album, nextAlbum)) {
+                        && Objects.equals(album, nextAlbum)
+                        && Arrays.equals(artwork, nextArtwork)) {
                     return false;
                 }
                 title = nextTitle;
                 artist = nextArtist;
                 album = nextAlbum;
+                artwork = nextArtwork;
+                selectedArtworkSrc = selectArtwork(nextArtwork, ARTWORK_MAX_SIDE);
                 return true;
             }
             case 2: {
@@ -88,12 +133,69 @@ final class MediaSessionModel {
         title = null;
         artist = null;
         album = null;
+        artwork = NO_ARTWORK;
+        selectedArtworkSrc = null;
         playbackState = STATE_NONE;
         canPlay = false;
         canPause = false;
         canStop = false;
         canSkipNext = false;
         canSkipPrevious = false;
+    }
+
+    /**
+     * Picks the best non-empty artwork URI for a {@code targetPx} square slot, matching
+     * {@code nsh_core::media_session::select_artwork}.
+     */
+    static String selectArtwork(Artwork[] entries, int targetPx) {
+        Artwork bestCovering = null;
+        int bestCoveringSide = Integer.MAX_VALUE;
+        Artwork bestAny = null;
+        Artwork bestSmaller = null;
+        int bestSmallerSide = 0;
+        Artwork firstUnsized = null;
+
+        for (Artwork entry : entries) {
+            if (entry.src == null || entry.src.trim().isEmpty()) continue;
+            boolean sawSize = false;
+            if (entry.sizes != null) {
+                for (String token : entry.sizes.trim().split("\\s+")) {
+                    if (token.isEmpty()) continue;
+                    if ("any".equalsIgnoreCase(token)) {
+                        sawSize = true;
+                        if (bestAny == null) bestAny = entry;
+                        continue;
+                    }
+                    int x = token.indexOf('x');
+                    if (x < 0) x = token.indexOf('X');
+                    if (x > 0 && x + 1 < token.length()) {
+                        try {
+                            int w = Integer.parseInt(token.substring(0, x));
+                            int h = Integer.parseInt(token.substring(x + 1));
+                            if (w > 0 && h > 0) {
+                                sawSize = true;
+                                int side = Math.max(w, h);
+                                if (side >= targetPx) {
+                                    if (side < bestCoveringSide) {
+                                        bestCoveringSide = side;
+                                        bestCovering = entry;
+                                    }
+                                } else if (side > bestSmallerSide) {
+                                    bestSmallerSide = side;
+                                    bestSmaller = entry;
+                                }
+                            }
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+            }
+            if (!sawSize && firstUnsized == null) firstUnsized = entry;
+        }
+        if (bestCovering != null) return bestCovering.src;
+        if (bestAny != null) return bestAny.src;
+        if (bestSmaller != null) return bestSmaller.src;
+        return firstUnsized != null ? firstUnsized.src : null;
     }
 
     /** Whether the app currently claims an OS {@code MediaSession}. */

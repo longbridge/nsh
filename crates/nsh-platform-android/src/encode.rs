@@ -1093,6 +1093,13 @@ pub(crate) fn encode(
                                 e.string(meta.title);
                                 e.opt_string(meta.artist.as_deref());
                                 e.opt_string(meta.album.as_deref());
+                                let artwork = meta.artwork.unwrap_or_default();
+                                e.int(artwork.len() as i32);
+                                for entry in artwork {
+                                    e.string(entry.src);
+                                    e.opt_string(entry.sizes.as_deref());
+                                    e.opt_string(entry.mime_type.as_deref());
+                                }
                             }
                             M::SetPlaybackState(state) => {
                                 e.int(2);

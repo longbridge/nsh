@@ -14,7 +14,7 @@ use nsh_core::{
     EventKind, ROOT_ID,
     media_session::{
         MediaMetadata, MediaSessionAction, MediaSessionActions, MediaSessionCommand,
-        MediaSessionPlaybackState,
+        MediaSessionPlaybackState, select_artwork_where,
     },
 };
 use nsh_engine::EngineControl;
@@ -359,8 +359,21 @@ const fn playback_status(playback: MediaSessionPlaybackState) -> &'static str {
     }
 }
 
+const ARTWORK_TARGET_PX: u32 = 512;
+
+fn supports_art_url(src: &str) -> bool {
+    src.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || src
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || src
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+}
+
 fn metadata_variant(metadata: Option<&MediaMetadata>) -> glib::Variant {
-    let mut map: HashMap<&'static str, glib::Variant> = HashMap::with_capacity(4);
+    let mut map: HashMap<&'static str, glib::Variant> = HashMap::with_capacity(5);
     let track_path = if metadata.is_some() {
         CURRENT_TRACK
     } else {
@@ -376,6 +389,13 @@ fn metadata_variant(metadata: Option<&MediaMetadata>) -> glib::Variant {
         }
         if let Some(album) = &meta.album {
             map.insert("xesam:album", album.as_str().to_variant());
+        }
+        if let Some(art) = meta.artwork.as_deref().and_then(|entries| {
+            select_artwork_where(entries, ARTWORK_TARGET_PX, |entry| {
+                supports_art_url(&entry.src)
+            })
+        }) {
+            map.insert("mpris:artUrl", art.src.as_str().to_variant());
         }
     }
     map.to_variant()
@@ -449,6 +469,23 @@ mod tests {
             Some(vec!["North".to_owned()])
         );
         assert_eq!(map["xesam:album"].get::<String>().as_deref(), Some("Polar"));
+        assert!(!map.contains_key("mpris:artUrl"));
+
+        let with_art = MediaMetadata::new("Solstice").artwork([
+            nsh_core::media_session::MediaArtwork::new("data:image/png;base64,AA==")
+                .sizes("512x512"),
+            nsh_core::media_session::MediaArtwork::new("https://example.com/96.png").sizes("96x96"),
+            nsh_core::media_session::MediaArtwork::new("https://example.com/512.png")
+                .sizes("512x512"),
+        ]);
+        let art_map = metadata_variant(Some(&with_art))
+            .get::<HashMap<String, glib::Variant>>()
+            .expect("artwork metadata dict");
+        assert_eq!(art_map["mpris:artUrl"].type_().as_str(), "s");
+        assert_eq!(
+            art_map["mpris:artUrl"].get::<String>().as_deref(),
+            Some("https://example.com/512.png")
+        );
     }
 
     #[test]

@@ -33,9 +33,10 @@ pub(crate) struct MediaSession;
 
 #[module]
 impl MediaSession {
-    /// What the app plays (`{ title, artist?, album? }`), or `null` when
-    /// cleared. Setting it throws `ERR_ACCESS_DENIED` when the `mediaSession`
-    /// capability is not granted.
+    /// What the app plays (`{ title, artist?, album?, artwork? }`), or `null`
+    /// when cleared. Setting it throws `ERR_ACCESS_DENIED` when the
+    /// `mediaSession` capability is not granted, and `TypeError` for invalid
+    /// metadata or empty artwork `src` values.
     #[getter]
     pub(crate) fn metadata(sys: System) -> Option<MediaMetadata> {
         sys.media_session.metadata()
@@ -48,6 +49,14 @@ impl MediaSession {
         cx: CallCx<'_>,
     ) -> Result<(), JsError> {
         granted(&sys)?;
+        if let Some(meta) = &metadata
+            && let Some(artwork) = &meta.artwork
+            && artwork.iter().any(|entry| entry.src.trim().is_empty())
+        {
+            return Err(JsError::Type(
+                "MediaSession.metadata: artwork `src` must not be empty".into(),
+            ));
+        }
         sys.media_session.set_metadata(metadata.clone());
         cx.start(async move {
             crate::element::set_media_metadata_from_js(metadata);

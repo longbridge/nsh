@@ -1574,6 +1574,14 @@ declare const text: "export default ignored";
             "playbackState must be a read-write property (not readonly): {index}"
         );
         assert!(
+            index.contains("export interface MediaArtwork {\n"),
+            "{index}"
+        );
+        assert!(
+            index.contains("  artwork?: (MediaArtwork)[] | null;\n"),
+            "{index}"
+        );
+        assert!(
             index.contains(r#"export type MediaSessionAction = "play" | "pause" | "stop" | "nexttrack" | "previoustrack";"#),
             "{index}"
         );

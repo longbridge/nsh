@@ -222,6 +222,7 @@ windows = { version = "0.62", features = [
   "UI_ViewManagement",
   "Media",
   "Networking_Connectivity",
+  "Storage_Streams",
   "System",
   "System_UserProfile",
   "UI_Composition",

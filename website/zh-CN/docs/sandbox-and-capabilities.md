@@ -292,7 +292,7 @@ blob（`blob:null/…`），都不允许。各原生平台的检查方式相同�
 
 ### `mediaSession`
 
-`"mediaSession": true` 允许应用通过 [`MediaSession`](../modules/nsh.md#mediasession) 向系统媒体控件发布曲目元数据与播放状态，并处理媒体控制动作（`play`、`pause`、`stop`、`nexttrack`、`previoustrack`）。即使应用声明了 `"mediaSession": true`，嵌入视图也不会占用宿主应用的媒体会话。
+`"mediaSession": true` 允许应用通过 [`MediaSession`](../modules/nsh.md#mediasession) 向系统媒体控件发布曲目元数据（含封面）与播放状态，并处理媒体控制动作（`play`、`pause`、`stop`、`nexttrack`、`previoustrack`）。即使应用声明了 `"mediaSession": true`，嵌入视图也不会占用宿主应用的媒体会话。
 
 ### `application`
 

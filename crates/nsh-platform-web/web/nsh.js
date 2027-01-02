@@ -14549,7 +14549,7 @@ class Player {
         for (const notification of this.notifications?.values() ?? []) notification.close();
         this.notifications?.clear();
         break;
-      case "mediaSessionMetadata": this.setMediaSessionMetadata(args[0], args[1], args[2]); break;
+      case "mediaSessionMetadata": this.setMediaSessionMetadata(args[0], args[1], args[2], args[3]); break;
       case "mediaSessionPlaybackState": this.setMediaSessionPlaybackState(args[0]); break;
       case "mediaSessionActions": this.setMediaSessionActions(args[0], args[1], args[2], args[3], args[4]); break;
       case "audioLoad": this.audioLoad(args[0], () => this.audioBytesFromBase64(args[1]), args[3]); break;
@@ -15219,7 +15219,7 @@ class Player {
 
   // `MediaSession` (`navigator.mediaSession`): metadata, playbackState and
   // transport action handlers.
-  setMediaSessionMetadata(title, artist, album) {
+  setMediaSessionMetadata(title, artist, album, artwork) {
     if (!this.mediaSession || !navigator?.mediaSession) return;
     this.mediaSessionDirty = true;
     try {
@@ -15230,6 +15230,14 @@ class Player {
       const init = { title };
       if (artist != null) init.artist = artist;
       if (album != null) init.album = album;
+      if (Array.isArray(artwork) && artwork.length > 0) {
+        init.artwork = artwork.map((entry) => {
+          const item = { src: this.asset(entry.src) };
+          if (entry.sizes != null) item.sizes = entry.sizes;
+          if (entry.type != null) item.type = entry.type;
+          return item;
+        });
+      }
       navigator.mediaSession.metadata = typeof MediaMetadata === "function"
         ? new MediaMetadata(init)
         : init;

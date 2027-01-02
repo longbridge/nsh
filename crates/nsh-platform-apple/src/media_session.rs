@@ -3,18 +3,18 @@
 //! the MediaPlayer framework, dynamically loaded and shared by macOS and iOS.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::{CStr, c_void},
     rc::Rc,
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 use block2::RcBlock;
 use nsh_core::{
-    EventKind, ROOT_ID,
+    EventKind, ImageSource, ROOT_ID,
     media_session::{
         MediaMetadata, MediaSessionAction, MediaSessionActions, MediaSessionCommand,
         MediaSessionPlaybackState,
@@ -26,7 +26,13 @@ use objc2::{
     rc::Retained,
     runtime::{AnyClass, AnyObject, Bool},
 };
+use objc2_core_foundation::{CFRetained, CGSize};
+use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
+
+/// Longest side in pixels requested when loading media session artwork.
+#[doc(hidden)]
+pub const ARTWORK_PIXELS: u32 = crate::notifications::ICON_PIXELS;
 
 /// `MPRemoteCommandHandlerStatusSuccess`.
 const STATUS_SUCCESS: isize = 0;
@@ -69,6 +75,9 @@ impl Default for Session {
         Self(Rc::new(RefCell::new(State {
             id,
             metadata: None,
+            artwork_src: None,
+            artwork_gen: 0,
+            artwork: None,
             playback: MediaSessionPlaybackState::None,
             actions: MediaSessionActions::default(),
             #[cfg(target_os = "ios")]
@@ -90,9 +99,16 @@ struct CommandTarget {
     target: Retained<AnyObject>,
 }
 
+struct CachedArtwork {
+    item: Retained<AnyObject>,
+}
+
 struct State {
     id: u64,
     metadata: Option<MediaMetadata>,
+    artwork_src: Option<String>,
+    artwork_gen: u64,
+    artwork: Option<CachedArtwork>,
     playback: MediaSessionPlaybackState,
     actions: MediaSessionActions,
     #[cfg(target_os = "ios")]
@@ -108,6 +124,9 @@ impl Session {
         let id = {
             let mut state = self.0.borrow_mut();
             state.metadata = None;
+            state.artwork_gen = state.artwork_gen.wrapping_add(1);
+            state.artwork_src = None;
+            state.artwork = None;
             state.playback = MediaSessionPlaybackState::None;
             state.actions = MediaSessionActions::default();
             #[cfg(target_os = "ios")]
@@ -136,16 +155,37 @@ fn release_center_if_owner(id: u64) {
     }
 }
 
-/// Applies `command` for the engine `control` reports to. On the main thread.
-pub fn command(session: &Session, control: &EngineControl, command: &MediaSessionCommand) {
+/// Applies `command` for the engine `control` reports to. `load_artwork` loads
+/// the selected artwork image, at most [`ARTWORK_PIXELS`] long, off the main
+/// thread (and may invoke its callback before returning when cached). On the
+/// main thread.
+pub fn command(
+    session: &Session,
+    control: &EngineControl,
+    command: &MediaSessionCommand,
+    load_artwork: impl FnOnce(&ImageSource, crate::notifications::IconLoaded),
+) {
     if framework_handle() == 0 {
         return;
     }
+    let mut artwork_load = None;
     {
         let mut state = session.0.borrow_mut();
         match command {
             MediaSessionCommand::SetMetadata(metadata) => {
+                let next_src = metadata
+                    .as_ref()
+                    .and_then(|meta| meta.selected_artwork(ARTWORK_PIXELS))
+                    .map(|entry| entry.src.clone());
                 state.metadata = metadata.clone();
+                if next_src != state.artwork_src {
+                    state.artwork_gen = state.artwork_gen.wrapping_add(1);
+                    state.artwork_src = next_src.clone();
+                    state.artwork = None;
+                    if let Some(src) = next_src {
+                        artwork_load = Some((state.artwork_gen, src));
+                    }
+                }
             }
             MediaSessionCommand::SetPlaybackState(playback) => {
                 state.playback = *playback;
@@ -156,15 +196,59 @@ pub fn command(session: &Session, control: &EngineControl, command: &MediaSessio
             _ => return,
         }
     }
-    sync(session, control);
+    let synced = Rc::new(Cell::new(false));
+    if let Some((generation, src)) = artwork_load {
+        let source = ImageSource {
+            uri: Arc::from(src.as_str()),
+            ..Default::default()
+        }
+        .inline();
+        let weak = Rc::downgrade(&session.0);
+        let control = control.clone();
+        let synced_done = synced.clone();
+        load_artwork(
+            &source,
+            Box::new(move |result| {
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                let current = {
+                    let mut state = shared.borrow_mut();
+                    if state.artwork_gen != generation || state.artwork_src.as_deref() != Some(&src)
+                    {
+                        false
+                    } else {
+                        match result {
+                            Ok(image) => {
+                                state.artwork =
+                                    build_artwork(&image).map(|item| CachedArtwork { item });
+                            }
+                            Err(error) => {
+                                log::debug!("mediaSession: cannot load artwork {src}: {error}");
+                                state.artwork = None;
+                            }
+                        }
+                        true
+                    }
+                };
+                if current {
+                    synced_done.set(true);
+                    sync_shared(&shared, &control);
+                }
+            }),
+        );
+    }
+    if !synced.get() {
+        sync_shared(&session.0, control);
+    }
 }
 
-fn sync(session: &Session, control: &EngineControl) {
-    let (id, active, metadata, playback, actions) = {
+fn sync_shared(shared: &Rc<RefCell<State>>, control: &EngineControl) {
+    let (id, active, metadata, artwork, playback, actions) = {
         #[cfg(target_os = "ios")]
-        let mut state = session.0.borrow_mut();
+        let mut state = shared.borrow_mut();
         #[cfg(not(target_os = "ios"))]
-        let state = session.0.borrow();
+        let state = shared.borrow();
         let active = state.metadata.is_some()
             || state.playback != MediaSessionPlaybackState::None
             || state.actions.any();
@@ -181,6 +265,7 @@ fn sync(session: &Session, control: &EngineControl) {
             state.id,
             active,
             state.metadata.clone(),
+            state.artwork.as_ref().map(|entry| entry.item.clone()),
             state.playback,
             state.actions,
         )
@@ -197,14 +282,18 @@ fn sync(session: &Session, control: &EngineControl) {
             c.owner = id;
         }
         if c.targets.is_empty() {
-            install_targets(id, &session.0, control, &mut c.targets);
+            install_targets(id, shared, control, &mut c.targets);
         }
     });
     update_command_enabled(actions);
-    apply_now_playing(metadata.as_ref(), playback);
+    apply_now_playing(metadata.as_ref(), artwork.as_deref(), playback);
 }
 
-fn apply_now_playing(metadata: Option<&MediaMetadata>, playback: MediaSessionPlaybackState) {
+fn apply_now_playing(
+    metadata: Option<&MediaMetadata>,
+    artwork: Option<&AnyObject>,
+    playback: MediaSessionPlaybackState,
+) {
     let Some(cls) = AnyClass::get(c"MPNowPlayingInfoCenter") else {
         return;
     };
@@ -215,7 +304,7 @@ fn apply_now_playing(metadata: Option<&MediaMetadata>, playback: MediaSessionPla
             return;
         };
         if metadata.is_some() || playback != MediaSessionPlaybackState::None {
-            let dict = build_now_playing_dictionary(metadata, playback);
+            let dict = build_now_playing_dictionary(metadata, artwork, playback);
             let _: () = msg_send![&*center, setNowPlayingInfo: Some(&*dict)];
         } else {
             let none: Option<&NSDictionary<NSString, AnyObject>> = None;
@@ -255,12 +344,53 @@ fn clear_now_playing() {
     }
 }
 
+fn build_artwork(image: &CGImage) -> Option<Retained<AnyObject>> {
+    let cls = AnyClass::get(c"MPMediaItemArtwork")?;
+    let width = CGImage::width(Some(image)) as f64;
+    let height = CGImage::height(Some(image)) as f64;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let cg: CFRetained<CGImage> = image.into();
+    let bounds = CGSize::new(width, height);
+    // `MPMediaItemArtwork`'s request handler may run off the main thread; build
+    // the platform image wrapper on demand from the immutable `CGImage`.
+    let handler = RcBlock::new(move |_requested: CGSize| -> *mut AnyObject {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::AnyThread;
+            let image = objc2_app_kit::NSImage::initWithCGImage_size(
+                objc2_app_kit::NSImage::alloc(),
+                &cg,
+                objc2_foundation::NSSize::new(width, height),
+            );
+            Retained::autorelease_return(image).cast::<AnyObject>()
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let image = objc2_ui_kit::UIImage::imageWithCGImage_scale_orientation(
+                &cg,
+                1.0,
+                objc2_ui_kit::UIImageOrientation::Up,
+            );
+            Retained::autorelease_return(image).cast::<AnyObject>()
+        }
+    });
+    // SAFETY: `initWithBoundsSize:requestHandler:` is available on macOS 10.12.2+
+    // and iOS 10.0+; `handler` conforms to `NSImage*/UIImage* (^)(CGSize)`.
+    unsafe {
+        let alloc: objc2::rc::Allocated<AnyObject> = msg_send![cls, alloc];
+        msg_send![alloc, initWithBoundsSize: bounds, requestHandler: &*handler]
+    }
+}
+
 fn build_now_playing_dictionary(
     metadata: Option<&MediaMetadata>,
+    artwork: Option<&AnyObject>,
     playback: MediaSessionPlaybackState,
 ) -> Retained<NSDictionary<NSString, AnyObject>> {
-    let mut keys: Vec<Retained<NSString>> = Vec::with_capacity(4);
-    let mut values: Vec<Retained<AnyObject>> = Vec::with_capacity(4);
+    let mut keys: Vec<Retained<NSString>> = Vec::with_capacity(5);
+    let mut values: Vec<Retained<AnyObject>> = Vec::with_capacity(5);
     if let Some(meta) = metadata {
         keys.push(symbol_key(c"MPMediaItemPropertyTitle", "title"));
         values.push(into_any(NSString::from_str(&meta.title)));
@@ -271,6 +401,14 @@ fn build_now_playing_dictionary(
         if let Some(album) = &meta.album {
             keys.push(symbol_key(c"MPMediaItemPropertyAlbumTitle", "albumTitle"));
             values.push(into_any(NSString::from_str(album)));
+        }
+        if let Some(artwork) = artwork {
+            keys.push(symbol_key(c"MPMediaItemPropertyArtwork", "artwork"));
+            // SAFETY: `artwork` is a live Objective-C object retained by the caller.
+            let retained: Retained<AnyObject> =
+                unsafe { Retained::retain(artwork as *const _ as *mut _) }
+                    .expect("non-null artwork");
+            values.push(retained);
         }
     }
     let rate = if playback == MediaSessionPlaybackState::Playing {
@@ -624,12 +762,14 @@ mod tests {
     fn now_playing_dictionary_populates_media_player_keys_and_rate() {
         assert_ne!(framework_handle(), 0, "MediaPlayer.framework loads");
         let meta = MediaMetadata::new("Dawn").artist("Helios");
-        let dict = build_now_playing_dictionary(Some(&meta), MediaSessionPlaybackState::Playing);
+        let dict =
+            build_now_playing_dictionary(Some(&meta), None, MediaSessionPlaybackState::Playing);
         assert_eq!(dict.count(), 3);
 
         let title_key = symbol_key(c"MPMediaItemPropertyTitle", "title");
         let artist_key = symbol_key(c"MPMediaItemPropertyArtist", "artist");
         let album_key = symbol_key(c"MPMediaItemPropertyAlbumTitle", "albumTitle");
+        let artwork_key = symbol_key(c"MPMediaItemPropertyArtwork", "artwork");
         let rate_key = symbol_key(
             c"MPNowPlayingInfoPropertyPlaybackRate",
             "MPNowPlayingInfoPropertyPlaybackRate",
@@ -650,6 +790,40 @@ mod tests {
         assert_eq!(title.as_deref(), Some("Dawn"));
         assert_eq!(artist.as_deref(), Some("Helios"));
         assert!(dict.objectForKey(&album_key).is_none());
+        assert!(dict.objectForKey(&artwork_key).is_none());
         assert_eq!(rate, Some(1.0));
+
+        // Build a real 2x2 CGImage and confirm `MPMediaItemPropertyArtwork` is populated.
+        let rgba = [255u8; 2 * 2 * 4];
+        let color_space = objc2_core_graphics::CGColorSpace::new_device_rgb().unwrap();
+        let data = objc2_core_foundation::CFData::from_bytes(&rgba);
+        let provider = objc2_core_graphics::CGDataProvider::with_cf_data(Some(&data)).unwrap();
+        // SAFETY: `rgba` is 2x2 RGBA8 (4 bytes/pixel, 8 bytes/row, premultiplied last).
+        let cg = unsafe {
+            CGImage::new(
+                2,
+                2,
+                8,
+                32,
+                8,
+                Some(&color_space),
+                objc2_core_graphics::CGBitmapInfo(
+                    objc2_core_graphics::CGImageAlphaInfo::PremultipliedLast.0,
+                ),
+                Some(&provider),
+                std::ptr::null(),
+                false,
+                objc2_core_graphics::CGColorRenderingIntent::RenderingIntentDefault,
+            )
+        }
+        .expect("2x2 CGImage");
+        let artwork = build_artwork(&cg).expect("MPMediaItemArtwork");
+        let with_art = build_now_playing_dictionary(
+            Some(&meta),
+            Some(&artwork),
+            MediaSessionPlaybackState::Playing,
+        );
+        assert_eq!(with_art.count(), 4);
+        assert!(with_art.objectForKey(&artwork_key).is_some());
     }
 }

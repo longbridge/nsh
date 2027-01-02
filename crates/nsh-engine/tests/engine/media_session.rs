@@ -12,8 +12,8 @@ use nsh_core::{
     element::Root,
     geometry::px,
     media_session::{
-        MediaMetadata, MediaSessionAction, MediaSessionActions, MediaSessionCommand as M,
-        MediaSessionPlaybackState,
+        MediaArtwork, MediaMetadata, MediaSessionAction, MediaSessionActions,
+        MediaSessionCommand as M, MediaSessionPlaybackState,
     },
     prelude::*,
 };
@@ -43,12 +43,27 @@ function App() {
   bad(() => { (MediaSession as any).setActionHandler("seekto", () => {}); });
   bad(() => { (MediaSession as any).setActionHandler("play", undefined); });
   bad(() => { (MediaSession as any).metadata = { artist: "NoTitle" }; });
-  bad(() => { (MediaSession as any).metadata = { title: "T", artwork: [] }; });
+  bad(() => { (MediaSession as any).metadata = { title: "T", artwork: [{ src: "" }] }; });
+  bad(() => { (MediaSession as any).metadata = { title: "T", artwork: [{ src: "   " }] }; });
+  bad(() => { (MediaSession as any).metadata = { title: "T", artwork: [{}] }; });
+  bad(() => { (MediaSession as any).metadata = { title: "T", artwork: "bad" }; });
 
-  MediaSession.metadata = { title: "Blue Train", artist: "John Coltrane", album: "Blue Train" };
+  MediaSession.metadata = {
+    title: "Blue Train",
+    artist: "John Coltrane",
+    album: "Blue Train",
+    artwork: [{ src: "https://example.com/cover.png", sizes: "512x512", type: "image/png" }],
+  };
+  MediaSession.metadata = {
+    title: "Blue Train",
+    artist: "John Coltrane",
+    album: "Blue Train",
+    artwork: [{ src: "https://example.com/cover.png", sizes: "512x512", type: "image/png" }],
+  };
   MediaSession.playbackState = "playing";
   const m = MediaSession.metadata!;
-  say(`meta:${m.title}/${m.artist}/${m.album}/${MediaSession.playbackState}`);
+  const art = m.artwork?.[0];
+  say(`meta:${m.title}/${m.artist}/${m.album}/${art?.src}/${art?.sizes}/${art?.type}/${MediaSession.playbackState}`);
 
   // Duplicate writes do not emit duplicate commands; replacing a handler keeps
   // the action active while swapping the callback.
@@ -77,7 +92,7 @@ function App() {
           MediaSession.setActionHandler("stop", null);
           MediaSession.metadata = { title: "Naima" };
           const next = MediaSession.metadata!;
-          say(`after:${next.title}/${next.artist === undefined}/${next.album === undefined}`);
+          say(`after:${next.title}/${next.artist === undefined}/${next.album === undefined}/${next.artwork === undefined}`);
         }}
       />
     </View>
@@ -200,22 +215,33 @@ fn the_platform_receives_state_and_drives_handlers() {
         "ready + initial MediaSession commands",
     );
 
+    let expected_meta = MediaMetadata::new("Blue Train")
+        .artist("John Coltrane")
+        .album("Blue Train")
+        .artwork([MediaArtwork::new("https://example.com/cover.png")
+            .sizes("512x512")
+            .mime_type("image/png")]);
+
     assert!(text.contains("init:true/none"), "{text}");
     assert!(
-        text.contains("TypeError TypeError TypeError TypeError TypeError"),
+        text.contains(
+            "TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError"
+        ),
         "{text}"
     );
     assert!(
-        text.contains("meta:Blue Train/John Coltrane/Blue Train/playing"),
+        text.contains(
+            "meta:Blue Train/John Coltrane/Blue Train/https://example.com/cover.png/512x512/image/png/playing"
+        ),
         "{text}"
     );
-    assert!(
-        commands.contains(&M::SetMetadata(Some(
-            MediaMetadata::new("Blue Train")
-                .artist("John Coltrane")
-                .album("Blue Train")
-        ))),
-        "{commands:?}"
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| **c == M::SetMetadata(Some(expected_meta.clone())))
+            .count(),
+        1,
+        "duplicate metadata write with artwork must be deduplicated: {commands:?}"
     );
     assert_eq!(
         commands
@@ -295,11 +321,11 @@ fn the_platform_receives_state_and_drives_handlers() {
         &mut commands,
         &mut button,
         |t, cmds| {
-            t.contains("after:Naima/true/true")
+            t.contains("after:Naima/true/true/true")
                 && cmds.contains(&M::SetActions(MediaSessionActions::new(true, true, false)))
                 && cmds.contains(&M::SetMetadata(Some(MediaMetadata::new("Naima"))))
         },
-        "after:Naima/true/true + cleared stop action",
+        "after:Naima/true/true/true + cleared stop action",
     );
 }
 
@@ -403,12 +429,14 @@ fn enabling_environment_later_flushes_held_media_session_state() {
             }
         }
     }
+    let expected_meta = MediaMetadata::new("Blue Train")
+        .artist("John Coltrane")
+        .album("Blue Train")
+        .artwork([MediaArtwork::new("https://example.com/cover.png")
+            .sizes("512x512")
+            .mime_type("image/png")]);
     assert!(
-        commands.contains(&M::SetMetadata(Some(
-            MediaMetadata::new("Blue Train")
-                .artist("John Coltrane")
-                .album("Blue Train")
-        ))),
+        commands.contains(&M::SetMetadata(Some(expected_meta.clone()))),
         "{commands:?}"
     );
     assert!(
@@ -468,11 +496,7 @@ fn enabling_environment_later_flushes_held_media_session_state() {
         }
     }
     assert!(
-        commands.contains(&M::SetMetadata(Some(
-            MediaMetadata::new("Blue Train")
-                .artist("John Coltrane")
-                .album("Blue Train")
-        ))),
+        commands.contains(&M::SetMetadata(Some(expected_meta))),
         "{commands:?}"
     );
     assert!(
@@ -516,7 +540,11 @@ fn the_capability_refuses() {
 #[component]
 fn RustMediaApp() -> impl IntoElement {
     let log = signal(String::from("rust-init"));
-    set_media_metadata(Some(MediaMetadata::new("Rust Track").artist("Ferris")));
+    set_media_metadata(Some(
+        MediaMetadata::new("Rust Track")
+            .artist("Ferris")
+            .artwork([MediaArtwork::new("asset:/cover.png").sizes("512x512")]),
+    ));
     set_media_playback_state(MediaSessionPlaybackState::Paused);
     let initial_title = media_metadata().map(|m| m.title).unwrap_or_default();
     let initial_state = media_playback_state().as_str();
@@ -561,7 +589,9 @@ fn rust_root_drives_and_receives_media_session() {
     );
     assert!(
         commands.contains(&M::SetMetadata(Some(
-            MediaMetadata::new("Rust Track").artist("Ferris")
+            MediaMetadata::new("Rust Track")
+                .artist("Ferris")
+                .artwork([MediaArtwork::new("asset:/cover.png").sizes("512x512")])
         ))),
         "{commands:?}"
     );

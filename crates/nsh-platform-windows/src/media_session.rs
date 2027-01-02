@@ -8,15 +8,16 @@ use nsh_core::{
     EventKind, ROOT_ID,
     media_session::{
         MediaMetadata, MediaSessionAction, MediaSessionActions, MediaSessionCommand,
-        MediaSessionPlaybackState,
+        MediaSessionPlaybackState, select_artwork_where,
     },
 };
 use windows::{
-    Foundation::TypedEventHandler,
+    Foundation::{TypedEventHandler, Uri},
     Media::{
         MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
         SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
     },
+    Storage::Streams::RandomAccessStreamReference,
     Win32::{
         Foundation::HWND,
         System::WinRT::ISystemMediaTransportControlsInterop,
@@ -27,13 +28,22 @@ use windows::{
 
 use crate::surface::Surface;
 
+const ARTWORK_TARGET_PX: u32 = 512;
+
 /// One surface's System Media Transport Controls connection.
 #[derive(Default)]
 pub(crate) struct Session(RefCell<State>);
 
+struct CachedThumbnail {
+    src: String,
+    stream: Option<RandomAccessStreamReference>,
+}
+
 #[derive(Default)]
 struct State {
     metadata: Option<MediaMetadata>,
+    metadata_dirty: bool,
+    thumbnail: Option<CachedThumbnail>,
     playback: MediaSessionPlaybackState,
     actions: MediaSessionActions,
     controls: Option<Attached>,
@@ -71,6 +81,8 @@ impl Session {
     pub(crate) fn clear(&self) {
         let mut state = self.0.borrow_mut();
         state.metadata = None;
+        state.metadata_dirty = false;
+        state.thumbnail = None;
         state.playback = MediaSessionPlaybackState::None;
         state.actions = MediaSessionActions::default();
         state.controls = None;
@@ -82,7 +94,9 @@ pub(crate) fn command(surface: &Surface, command: &MediaSessionCommand) {
     let mut state = surface.media_session.0.borrow_mut();
     match command {
         MediaSessionCommand::SetMetadata(metadata) => {
+            update_thumbnail(&mut state, metadata.as_ref());
             state.metadata = metadata.clone();
+            state.metadata_dirty = true;
         }
         MediaSessionCommand::SetPlaybackState(playback) => {
             state.playback = *playback;
@@ -94,6 +108,49 @@ pub(crate) fn command(surface: &Surface, command: &MediaSessionCommand) {
     }
     if let Err(error) = sync(surface, &mut state) {
         log::warn!("mediaSession: {error}");
+    }
+}
+
+/// Schemes accepted by `RandomAccessStreamReference::CreateFromUri`.
+fn supports_thumbnail_uri(src: &str) -> bool {
+    src.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || src
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || src
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ms-appx://"))
+        || src
+            .get(..13)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ms-appdata://"))
+}
+
+fn update_thumbnail(state: &mut State, metadata: Option<&MediaMetadata>) {
+    let selected = metadata
+        .and_then(|meta| meta.artwork.as_deref())
+        .and_then(|entries| {
+            select_artwork_where(entries, ARTWORK_TARGET_PX, |entry| {
+                supports_thumbnail_uri(&entry.src)
+            })
+        })
+        .map(|entry| entry.src.as_str());
+    match selected {
+        None => state.thumbnail = None,
+        Some(src) if state.thumbnail.as_ref().is_some_and(|t| t.src == src) => {}
+        Some(src) => {
+            let stream = Uri::CreateUri(&HSTRING::from(src))
+                .and_then(|uri| RandomAccessStreamReference::CreateFromUri(&uri))
+                .map_err(|error| {
+                    log::debug!("mediaSession: invalid artwork URI {src}: {error}");
+                    error
+                })
+                .ok();
+            state.thumbnail = Some(CachedThumbnail {
+                src: src.to_owned(),
+                stream,
+            });
+        }
     }
 }
 
@@ -185,6 +242,7 @@ fn sync(surface: &Surface, state: &mut State) -> Result<()> {
     };
     if state.controls.as_ref().is_none_or(|c| c.hwnd != hwnd) {
         state.controls = Some(attach(surface, hwnd)?);
+        state.metadata_dirty = true;
     }
     let smtc = &state.controls.as_ref().expect("attached").smtc;
     smtc.SetIsEnabled(true)?;
@@ -195,20 +253,28 @@ fn sync(surface: &Surface, state: &mut State) -> Result<()> {
     smtc.SetIsPreviousEnabled(state.actions.previous_track)?;
     smtc.SetPlaybackStatus(map_status(state.playback, state.metadata.is_some()))?;
 
-    let updater = smtc.DisplayUpdater()?;
-    match &state.metadata {
-        Some(metadata) => {
-            updater.SetType(MediaPlaybackType::Music)?;
-            let music = updater.MusicProperties()?;
-            music.SetTitle(&HSTRING::from(&metadata.title))?;
-            music.SetArtist(&HSTRING::from(metadata.artist.as_deref().unwrap_or("")))?;
-            music.SetAlbumTitle(&HSTRING::from(metadata.album.as_deref().unwrap_or("")))?;
-            updater.Update()?;
+    if state.metadata_dirty {
+        let updater = smtc.DisplayUpdater()?;
+        match &state.metadata {
+            Some(metadata) => {
+                // Clearing first ensures a track without artwork drops the previous thumbnail.
+                updater.ClearAll()?;
+                updater.SetType(MediaPlaybackType::Music)?;
+                let music = updater.MusicProperties()?;
+                music.SetTitle(&HSTRING::from(&metadata.title))?;
+                music.SetArtist(&HSTRING::from(metadata.artist.as_deref().unwrap_or("")))?;
+                music.SetAlbumTitle(&HSTRING::from(metadata.album.as_deref().unwrap_or("")))?;
+                if let Some(stream) = state.thumbnail.as_ref().and_then(|t| t.stream.as_ref()) {
+                    updater.SetThumbnail(stream)?;
+                }
+                updater.Update()?;
+            }
+            None => {
+                updater.ClearAll()?;
+                updater.Update()?;
+            }
         }
-        None => {
-            updater.ClearAll()?;
-            updater.Update()?;
-        }
+        state.metadata_dirty = false;
     }
     Ok(())
 }
@@ -263,6 +329,13 @@ mod tests {
             map_status(MediaSessionPlaybackState::None, false),
             MediaPlaybackStatus::Closed
         );
+        assert!(supports_thumbnail_uri("https://example.com/cover.png"));
+        assert!(supports_thumbnail_uri("HTTP://example.com/cover.png"));
+        assert!(supports_thumbnail_uri("ms-appx:///Assets/cover.png"));
+        assert!(supports_thumbnail_uri("ms-appdata:///local/cover.png"));
+        assert!(!supports_thumbnail_uri("file:///tmp/cover.png"));
+        assert!(!supports_thumbnail_uri("data:image/png;base64,AA=="));
+        assert!(!supports_thumbnail_uri("asset:/cover.png"));
     }
 
     #[test]

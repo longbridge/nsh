@@ -13,6 +13,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
@@ -23,6 +24,7 @@ import android.os.Looper;
 import android.util.Log;
 
 import java.nio.ByteBuffer;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -57,6 +59,10 @@ final class MediaSessions {
     private Icon playIcon;
     private Icon pauseIcon;
     private Icon stopIcon;
+
+    private int artworkGeneration;
+    private String artworkSrc;
+    private Bitmap artworkBitmap;
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override
@@ -99,11 +105,17 @@ final class MediaSessions {
         MediaSession current = ensureSession();
         if (current == null) return;
 
+        syncArtwork();
+
         if (model.title != null) {
             MediaMetadata.Builder meta = new MediaMetadata.Builder()
                     .putString(MediaMetadata.METADATA_KEY_TITLE, model.title);
             if (model.artist != null) meta.putString(MediaMetadata.METADATA_KEY_ARTIST, model.artist);
             if (model.album != null) meta.putString(MediaMetadata.METADATA_KEY_ALBUM, model.album);
+            if (artworkBitmap != null) {
+                meta.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artworkBitmap);
+                meta.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, artworkBitmap);
+            }
             current.setMetadata(meta.build());
         } else {
             current.setMetadata(null);
@@ -207,6 +219,7 @@ final class MediaSessions {
                     .setOngoing(model.playbackState == MediaSessionModel.STATE_PLAYING)
                     .setShowWhen(false);
             if (!subtitle.isEmpty()) builder.setContentText(subtitle);
+            if (artworkBitmap != null) builder.setLargeIcon(artworkBitmap);
             PendingIntent launch = launchIntent();
             if (launch != null) builder.setContentIntent(launch);
 
@@ -266,7 +279,53 @@ final class MediaSessions {
         receiverRegistered = true;
     }
 
+    private void syncArtwork() {
+        String desired = model.selectedArtworkSrc;
+        if (Objects.equals(desired, artworkSrc)) return;
+        artworkGeneration++;
+        artworkSrc = desired;
+        artworkBitmap = null;
+        if (desired == null) return;
+        final int gen = artworkGeneration;
+        final String src = desired;
+        Images.Image cached = mounter.images.request(
+                src, MediaSessionModel.ARTWORK_MAX_SIDE, 0, 0, 0, false, (image, error) -> {
+                    if (released || gen != artworkGeneration || !Objects.equals(src, artworkSrc)) return;
+                    if (image == null) {
+                        Log.w(TAG, "mediaSession: cannot load artwork " + src + ": " + error);
+                        return;
+                    }
+                    artworkBitmap = toArtworkBitmap(image, MediaSessionModel.ARTWORK_MAX_SIDE);
+                    if (artworkBitmap != null) sync();
+                });
+        if (cached != null) {
+            artworkBitmap = toArtworkBitmap(cached, MediaSessionModel.ARTWORK_MAX_SIDE);
+        }
+    }
+
+    /** Caps artwork at {@code side} px on its longer side to stay clear of binder TransactionTooLargeException. */
+    private static Bitmap toArtworkBitmap(Images.Image image, int side) {
+        boolean still = image.content instanceof Bitmap;
+        Bitmap bitmap = still ? (Bitmap) image.content : null;
+        Drawable drawable = still ? null : (Drawable) image.content;
+        int width = still ? bitmap.getWidth() : drawable.getIntrinsicWidth();
+        int height = still ? bitmap.getHeight() : drawable.getIntrinsicHeight();
+        if (width <= 0 || height <= 0) return null;
+        float scale = Math.min(1f, side / (float) Math.max(width, height));
+        if (still && scale == 1f) return bitmap;
+        int w = Math.max(1, Math.round(width * scale));
+        int h = Math.max(1, Math.round(height * scale));
+        if (still) return Bitmap.createScaledBitmap(bitmap, w, h, true);
+        Bitmap frame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        drawable.setBounds(0, 0, w, h);
+        drawable.draw(new Canvas(frame));
+        return frame;
+    }
+
     private void teardown() {
+        artworkGeneration++;
+        artworkSrc = null;
+        artworkBitmap = null;
         cancelNotification();
         if (receiverRegistered) {
             receiverRegistered = false;

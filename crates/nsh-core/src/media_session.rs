@@ -21,6 +21,47 @@ use crate::{
 /// the [`MediaSessionAction::as_str`] name of the control pressed.
 pub const ACTION: &str = "action";
 
+/// One artwork image in [`MediaMetadata::artwork`] (`nsh`'s
+/// `MediaMetadata.artwork`, W3C's `MediaImage`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct MediaArtwork {
+    /// Its URL or URI (`https://…`, `file://…`, `asset:/…`, `data:…`, or a
+    /// relative URL on the web).
+    pub src: String,
+    /// Its dimensions, space-separated (for example `"512x512"` or
+    /// `"96x96 128x128"`).
+    #[prop(skip_none)]
+    pub sizes: Option<String>,
+    /// Its MIME type (for example `"image/png"`).
+    #[prop(skip_none, rename = "type")]
+    pub mime_type: Option<String>,
+}
+
+impl MediaArtwork {
+    /// Artwork referencing `src` with no declared sizes or MIME type.
+    pub fn new(src: impl Into<String>) -> Self {
+        Self {
+            src: src.into(),
+            sizes: None,
+            mime_type: None,
+        }
+    }
+
+    /// Sets the declared image sizes (for example `"512x512"`).
+    pub fn sizes(mut self, sizes: impl Into<String>) -> Self {
+        self.sizes = Some(sizes.into());
+        self
+    }
+
+    /// Sets the declared MIME type (for example `"image/png"`).
+    pub fn mime_type(mut self, mime_type: impl Into<String>) -> Self {
+        self.mime_type = Some(mime_type.into());
+        self
+    }
+}
+
 /// What the app plays (`nsh`'s `MediaSession.metadata`,
 /// [`set_media_metadata`](crate::prelude::set_media_metadata)).
 #[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
@@ -35,15 +76,19 @@ pub struct MediaMetadata {
     /// Its album.
     #[prop(skip_none)]
     pub album: Option<String>,
+    /// Its artwork candidates, matching W3C's `MediaMetadata.artwork`.
+    #[prop(skip_none)]
+    pub artwork: Option<Vec<MediaArtwork>>,
 }
 
 impl MediaMetadata {
-    /// Track metadata with `title` and no artist or album.
+    /// Track metadata with `title` and no artist, album, or artwork.
     pub fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
             artist: None,
             album: None,
+            artwork: None,
         }
     }
 
@@ -58,6 +103,79 @@ impl MediaMetadata {
         self.album = Some(album.into());
         self
     }
+
+    /// Sets the track's artwork candidates.
+    pub fn artwork(mut self, artwork: impl IntoIterator<Item = MediaArtwork>) -> Self {
+        self.artwork = Some(artwork.into_iter().collect());
+        self
+    }
+
+    /// Picks the best artwork candidate for a `target_px` square slot.
+    pub fn selected_artwork(&self, target_px: u32) -> Option<&MediaArtwork> {
+        select_artwork(self.artwork.as_deref().unwrap_or(&[]), target_px)
+    }
+}
+
+/// Picks the best non-empty artwork candidate for a `target_px` square slot.
+///
+/// Prefers the smallest concrete size `>= target_px`, then `"any"`, then the
+/// largest concrete size `< target_px`, and finally the first unsized entry.
+pub fn select_artwork(entries: &[MediaArtwork], target_px: u32) -> Option<&MediaArtwork> {
+    select_artwork_where(entries, target_px, |_| true)
+}
+
+/// Like [`select_artwork`], considering only entries accepted by `allow`.
+pub fn select_artwork_where(
+    entries: &[MediaArtwork],
+    target_px: u32,
+    mut allow: impl FnMut(&MediaArtwork) -> bool,
+) -> Option<&MediaArtwork> {
+    let mut best_covering: Option<(u32, &MediaArtwork)> = None;
+    let mut best_any: Option<&MediaArtwork> = None;
+    let mut best_smaller: Option<(u32, &MediaArtwork)> = None;
+    let mut first_unsized: Option<&MediaArtwork> = None;
+
+    for entry in entries {
+        if entry.src.trim().is_empty() || !allow(entry) {
+            continue;
+        }
+        let mut saw_size = false;
+        if let Some(sizes) = entry.sizes.as_deref() {
+            for token in sizes.split_whitespace() {
+                if token.eq_ignore_ascii_case("any") {
+                    saw_size = true;
+                    if best_any.is_none() {
+                        best_any = Some(entry);
+                    }
+                    continue;
+                }
+                if let Some((w, h)) = token.split_once(['x', 'X'])
+                    && let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>())
+                    && w > 0
+                    && h > 0
+                {
+                    saw_size = true;
+                    let side = w.max(h);
+                    if side >= target_px {
+                        if best_covering.is_none_or(|(cur, _)| side < cur) {
+                            best_covering = Some((side, entry));
+                        }
+                    } else if best_smaller.is_none_or(|(cur, _)| side > cur) {
+                        best_smaller = Some((side, entry));
+                    }
+                }
+            }
+        }
+        if !saw_size && first_unsized.is_none() {
+            first_unsized = Some(entry);
+        }
+    }
+
+    best_covering
+        .map(|(_, entry)| entry)
+        .or(best_any)
+        .or_else(|| best_smaller.map(|(_, entry)| entry))
+        .or(first_unsized)
 }
 
 /// How the app's playback stands (`nsh`'s `MediaSession.playbackState`,
@@ -309,13 +427,70 @@ mod tests {
         assert_eq!(empty.title, "");
         assert_eq!(empty.artist, None);
         assert_eq!(empty.album, None);
+        assert_eq!(empty.artwork, None);
 
+        let art = MediaArtwork::new("https://example.com/cover.png")
+            .sizes("512x512")
+            .mime_type("image/png");
         let track = MediaMetadata::new("Midnight Drive")
             .artist("Aurora")
-            .album("Skylines");
+            .album("Skylines")
+            .artwork([art.clone()]);
         assert_eq!(track.title, "Midnight Drive");
         assert_eq!(track.artist.as_deref(), Some("Aurora"));
         assert_eq!(track.album.as_deref(), Some("Skylines"));
+        assert_eq!(track.artwork.as_deref(), Some(std::slice::from_ref(&art)));
+    }
+
+    #[test]
+    fn artwork_selection_prefers_closest_covering_size_and_respects_filter() {
+        assert_eq!(select_artwork(&[], 512), None);
+        assert_eq!(select_artwork(&[MediaArtwork::new("   ")], 512), None);
+
+        let unsized_art = MediaArtwork::new("https://example.com/default.png");
+        assert_eq!(
+            select_artwork(&[unsized_art.clone()], 512),
+            Some(&unsized_art)
+        );
+
+        let small = MediaArtwork::new("https://example.com/96.png").sizes("96x96");
+        let multi = MediaArtwork::new("https://example.com/multi.png").sizes("256x256 512x512");
+        let huge = MediaArtwork::new("https://example.com/1024.png").sizes("1024x1024");
+        let any = MediaArtwork::new("https://example.com/cover.svg").sizes("any");
+        let candidates = [
+            unsized_art,
+            small.clone(),
+            huge.clone(),
+            multi.clone(),
+            any.clone(),
+        ];
+        assert_eq!(select_artwork(&candidates, 512), Some(&multi));
+        assert_eq!(select_artwork(&candidates, 128), Some(&multi));
+        assert_eq!(select_artwork(&candidates, 800), Some(&huge));
+        assert_eq!(
+            select_artwork(&[small.clone(), any.clone()], 512),
+            Some(&any)
+        );
+        assert_eq!(
+            select_artwork(
+                &[
+                    small.clone(),
+                    MediaArtwork::new("https://example.com/300.png").sizes("300x300")
+                ],
+                512
+            )
+            .map(|a| a.src.as_str()),
+            Some("https://example.com/300.png")
+        );
+
+        let data_big = MediaArtwork::new("data:image/png;base64,AA==").sizes("512x512");
+        let https_small = MediaArtwork::new("https://example.com/128.png").sizes("128x128");
+        assert_eq!(
+            select_artwork_where(&[data_big, https_small.clone()], 512, |a| {
+                a.src.starts_with("https://")
+            }),
+            Some(&https_small)
+        );
     }
 
     #[test]

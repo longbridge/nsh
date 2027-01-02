@@ -2540,14 +2540,33 @@ pub(crate) fn encode_media_session(
                 .num(id)
                 .str("mediaSessionMetadata")
                 .str(&meta.title);
-            match &meta.artist {
-                Some(artist) => out.str(artist),
-                None => out.raw("null"),
-            };
-            match &meta.album {
-                Some(album) => out.str(album),
-                None => out.raw("null"),
-            };
+            out.opt_str(meta.artist.as_deref());
+            out.opt_str(meta.album.as_deref());
+            match &meta.artwork {
+                Some(artwork) => {
+                    out.s.push_str(",[");
+                    for (i, entry) in artwork.iter().enumerate() {
+                        if i > 0 {
+                            out.s.push(',');
+                        }
+                        out.s.push_str("{\"src\":");
+                        push_str(&mut out.s, &entry.src);
+                        if let Some(sizes) = &entry.sizes {
+                            out.s.push_str(",\"sizes\":");
+                            push_str(&mut out.s, sizes);
+                        }
+                        if let Some(mime_type) = &entry.mime_type {
+                            out.s.push_str(",\"type\":");
+                            push_str(&mut out.s, mime_type);
+                        }
+                        out.s.push('}');
+                    }
+                    out.s.push(']');
+                }
+                None => {
+                    out.raw("null");
+                }
+            }
             out.end();
         }
         M::SetPlaybackState(state) => {

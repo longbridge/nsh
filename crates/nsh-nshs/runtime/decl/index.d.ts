@@ -199,6 +199,16 @@ export interface HostCallOptions {
 /** A JS engine that runs apps. More may come: handle a name you do not know. */
 export type JsEngine = "quickjs" | "nshs" | "browser";
 
+/** One artwork image in `MediaMetadata.artwork` (`nsh`'s `MediaMetadata.artwork`, W3C's `MediaImage`). */
+export interface MediaArtwork {
+  /** Its URL or URI (`https://…`, `file://…`, `asset:/…`, `data:…`, or a relative URL on the web). */
+  src: string;
+  /** Its dimensions, space-separated (for example `"512x512"` or `"96x96 128x128"`). */
+  sizes?: string | null;
+  /** Its MIME type (for example `"image/png"`). */
+  type?: string | null;
+}
+
 /** What the app plays (`nsh`'s `MediaSession.metadata`, `set_media_metadata`(crate::prelude::set_media_metadata)). */
 export interface MediaMetadata {
   /** Its title. */
@@ -207,6 +217,8 @@ export interface MediaMetadata {
   artist?: string | null;
   /** Its album. */
   album?: string | null;
+  /** Its artwork candidates, matching W3C's `MediaMetadata.artwork`. */
+  artwork?: (MediaArtwork)[] | null;
 }
 
 /** A transport control the user pressed in the system's media controls (`nsh`'s `MediaSession.setActionHandler`, `set_media_action_handler`(crate::prelude::set_media_action_handler)). */
@@ -450,7 +462,7 @@ export declare const Keyboard: KeyboardModule;
 
 /** System media controls: Now Playing / Control Center, the notification shade, SMTC, MPRIS, `navigator.mediaSession` and headset transport keys. */
 export interface MediaSessionModule {
-  /** What the app plays (`{ title, artist?, album? }`), or `null` when cleared. Setting it throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted. */
+  /** What the app plays (`{ title, artist?, album?, artwork? }`), or `null` when cleared. Setting it throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted, and `TypeError` for invalid metadata or empty artwork `src` values. */
   metadata: MediaMetadata | null;
   /** How playback stands: `"playing"`, `"paused"` or `"none"`. Setting it throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted. */
   playbackState: MediaSessionPlaybackState;

@@ -2413,6 +2413,7 @@ MediaSession.metadata = {
   title: "Episode 12: Layout Engines",
   artist: "Native Shell",
   album: "Field Notes",
+  artwork: [{ src: "https://cdn.example.com/episode-12.png", sizes: "512x512", type: "image/png" }],
 };
 MediaSession.playbackState = "playing";
 
@@ -2432,7 +2433,7 @@ MediaSession.setActionHandler("stop", () => {
 });
 ```
 
-Rust 代码使用 `nsh_core::prelude` 的 `media_metadata`、`set_media_metadata`、`media_playback_state`、`set_media_playback_state`、`set_media_action_handler` 和 `clear_media_action_handler`（类型为 `MediaMetadata`、`MediaSessionPlaybackState` 和 `MediaSessionAction`）。
+Rust 代码使用 `nsh_core::prelude` 的 `media_metadata`、`set_media_metadata`、`media_playback_state`、`set_media_playback_state`、`set_media_action_handler` 和 `clear_media_action_handler`（类型为 `MediaMetadata`、`MediaArtwork`、`MediaSessionPlaybackState` 和 `MediaSessionAction`）。
 
 在 `nsh.json` 中声明了 `"capabilities"` 的应用需要授予 `"mediaSession": true`（见[沙箱与能力](../docs/sandbox-and-capabilities.md#mediasession)）。嵌入视图（`AppView`、`NshAppView`、`NshView`、嵌入模式的 `createPlayer`）不会占用宿主应用的媒体会话，仅独立应用与顶层网页会向系统发布。在 Web 上，未导入 `MediaSession` 的应用发布时会将对应绑定与编码器从主 Wasm 模块中拆分出去。
 
@@ -2447,7 +2448,12 @@ Rust 代码使用 `nsh_core::prelude` 的 `media_metadata`、`set_media_metadata
 
 ### MediaSession.metadata
 
-`MediaSession.metadata` 保存 `{ title: string; artist?: string; album?: string }` 或 `null`。赋值为 `null` 会清空已发布的曲目元数据。
+`MediaSession.metadata` 保存 `{ title: string; artist?: string; album?: string; artwork?: MediaArtwork[] }` 或 `null`，其中每个 `MediaArtwork` 为 `{ src: string; sizes?: string; type?: string }`（与 W3C `MediaImage` 一致）。空的 `src` 会抛出 `TypeError`。各平台会按尺寸选择最合适的候选图并按 URI 缓存（Android 将位图限制在 512 px 以内并丢弃快速切歌后的过期加载结果），省略 `artwork` 或赋值为 `null` 时会清除封面。赋值为 `null` 会清空已发布的曲目元数据。
+
+- **Apple 与 Android：** 通过平台图片管线加载 `https://`、`http://`、`file://`、`asset:/` 和 `data:` URI。
+- **Web：** 将封面列表传给 `MediaMetadata`，并通过播放器的资源基址解析 `asset:/` 与相对 URL。
+- **Windows：** 将 `http://`、`https://`、`ms-appx://` 与 `ms-appdata://` URI 传给 SMTC 的 `DisplayUpdater` 缩略图。
+- **Linux：** 将 `http://`、`https://` 与 `file://` URI 作为 MPRIS 的 `mpris:artUrl` 发布。
 
 ### MediaSession.playbackState
 

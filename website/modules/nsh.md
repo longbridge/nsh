@@ -2541,6 +2541,7 @@ MediaSession.metadata = {
   title: "Episode 12: Layout Engines",
   artist: "Native Shell",
   album: "Field Notes",
+  artwork: [{ src: "https://cdn.example.com/episode-12.png", sizes: "512x512", type: "image/png" }],
 };
 MediaSession.playbackState = "playing";
 
@@ -2562,7 +2563,7 @@ MediaSession.setActionHandler("stop", () => {
 
 Rust code calls `media_metadata`, `set_media_metadata`, `media_playback_state`, `set_media_playback_state`,
 `set_media_action_handler` and `clear_media_action_handler` of `nsh_core::prelude` (types `MediaMetadata`,
-`MediaSessionPlaybackState` and `MediaSessionAction`).
+`MediaArtwork`, `MediaSessionPlaybackState` and `MediaSessionAction`).
 
 An app that declares `"capabilities"` in `nsh.json` grants `"mediaSession": true`
 ([Sandbox and capabilities](../docs/sandbox-and-capabilities.md#mediasession)). Embedded views (`AppView`, `NshAppView`,
@@ -2581,8 +2582,16 @@ app does not import it.
 
 ### MediaSession.metadata
 
-`MediaSession.metadata` holds `{ title: string; artist?: string; album?: string }` or `null`. Assigning `null` clears
-the published track metadata.
+`MediaSession.metadata` holds `{ title: string; artist?: string; album?: string; artwork?: MediaArtwork[] }` or `null`,
+where each `MediaArtwork` entry is `{ src: string; sizes?: string; type?: string }` matching W3C's `MediaImage`.
+Empty `src` values throw a `TypeError`. Platforms pick the best candidate for the slot size, cache decoded artwork by
+URI (capping Android bitmaps at 512 px and skipping stale loads after rapid track changes), and clear artwork when
+omitted or when `metadata` is set to `null`. Assigning `null` clears the published track metadata.
+
+- **Apple & Android:** load `https://`, `http://`, `file://`, `asset:/`, and `data:` URIs through the platform image pipeline.
+- **Web:** passes artwork entries to `MediaMetadata`, resolving `asset:/` and relative URLs through the player's asset base.
+- **Windows:** passes `http://`, `https://`, `ms-appx://`, and `ms-appdata://` URIs to SMTC's `DisplayUpdater` thumbnail.
+- **Linux:** exposes `http://`, `https://`, and `file://` URIs as MPRIS `mpris:artUrl`.
 
 ### MediaSession.playbackState
 
