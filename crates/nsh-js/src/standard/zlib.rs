@@ -9,7 +9,7 @@
 //! evaluated as an inner module apps cannot import ([`super::wrapped`]) and
 //! its functions are exported again, the decompressors behind the clamp.
 use rquickjs::{
-    Class, Ctx, Exception, Function, JsLifetime, Object, Result, Value,
+    Atom, Class, Ctx, Exception, Function, JsLifetime, Object, Result, Value,
     class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer},
     function::{Constructor, Params},
     module::{Declarations, Exports, ModuleDef},
@@ -155,12 +155,18 @@ fn bounded_options<'js>(cx: &Ctx<'js>, options: Option<Value<'js>>) -> Result<Ob
     let bounded = Object::new_proto(cx.clone(), None)?;
     let mut limit = ceiling(cx);
     if let Some(options) = options.and_then(Value::into_object) {
-        for key in options.keys::<String>() {
+        // Keys stay atoms: a `String` of one need not be its whole name, nor
+        // UTF-8.
+        let skipped = [
+            Atom::from_str(cx.clone(), "__proto__")?,
+            Atom::from_str(cx.clone(), "maxOutputLength")?,
+        ];
+        for key in options.keys::<Atom>() {
             let key = key?;
-            if key == "__proto__" || key == "maxOutputLength" {
+            if skipped.contains(&key) {
                 continue;
             }
-            let value: Value = options.get(&key)?;
+            let value: Value = options.get(key.clone())?;
             bounded.prop(
                 key,
                 Property::from(value).enumerable().writable().configurable(),
