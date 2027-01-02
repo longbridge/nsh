@@ -4,6 +4,43 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+`TextView` lists with the roles `list` and `listitem` (`nsh-base` `text_view/view.rs`, `nsh-core`
+`core/list_places.rs`, 2027-01-02, against `35f0446f0`). A role is a prop: 480 bytes in a view and 480 in the batch that
+mounts it, for each item and list. Four things pay for them: plain text at the start of a paragraph is the text's own
+and not a span in it, all markers of a kind share one style, a marker is in the indent of its row and not outside the
+content, so no view around it has an overflow area, and those areas are in a map of the core and not in `Rare` (368
+bytes for one rectangle). Text measured by `ApproxTextEngine`, run as macOS, Linux x86-64, release without LTO, 16
+codegen units. Instructions are callgrind's, for 200 to 1,000 items:
+
+| Case | Instructions, millions | Change | Peak allocated, MB | Change | Native views |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Open, one list of 1,000 items | 183.9 → 171.5 | −6.7% | 9.2 → 8.9 | −3.2% | 1,265 → 1,265 |
+| Open, 50 lists of 20 | 350.7 → 347.8 | −0.8% | 24.6 → 24.5 | −0.1% | 4,205 → 4,205 |
+| Open, 1,000 items with a link each | 191.8 → 190.5 | −0.7% | 54.7 → 54.1 | −1.1% | 4,007 → 4,007 |
+| Open, 1,000 items six levels deep | 108.3 → 106.8 | −1.4% | 22.3 → 21.9 | −1.7% | 4,840 → 4,840 |
+| The same, numbered | 108.7 → 108.7 | 0.0% | 22.3 → 22.3 | +0.1% | 4,840 → 4,840 |
+| Open, 1,000 tasks | 101.9 → 99.8 | −2.1% | 23.3 → 22.6 | −3.2% | 4,539 → 4,539 |
+| Open, 1,000 items of two paragraphs | 125.3 → 120.8 | −3.6% | 24.4 → 23.2 | −4.9% | 5,007 → 5,007 |
+| Open, 1,000 paragraphs, no list | 191.7 → 188.5 | −1.7% | 11.1 → 10.8 | −2.9% | 2,005 → 2,005 |
+| 60 widths, one list | 244.8 → 242.5 | −0.9% | 8.8 → 8.1 | −8.7% | 1,148 → 1,148 |
+| 60 widths, 50 lists of 20 | 628.9 → 625.0 | −0.6% | 21.8 → 19.9 | −8.7% | 4,206 → 4,206 |
+| 60 widths, six levels deep | 749.3 → 749.5 | 0.0% | 19.5 → 16.9 | −13.4% | 4,841 → 4,841 |
+| The same, numbered | 747.2 → 754.6 | +1.0% | 19.5 → 18.7 | −4.4% | 4,841 → 4,841 |
+| Written 24 bytes at a time, one list of 400 | 374.2 → 363.0 | −3.0% | 10.2 → 9.1 | −10.8% | 1,607 → 1,607 |
+| The same, 20 lists of 20 | 270.3 → 265.8 | −1.7% | 12.4 → 11.6 | −6.4% | 1,685 → 1,685 |
+| The same, six levels deep | 446.3 → 432.2 | −3.2% | 7.8 → 7.1 | −9.3% | 1,940 → 1,940 |
+| The same, one list, with a caret | 447.8 → 438.8 | −2.0% | 11.2 → 9.8 | −12.1% | 1,609 → 1,609 |
+| The same, 400 paragraphs, no list | 248.2 → 246.4 | −0.7% | 4.6 → 4.4 | −4.4% | 805 → 805 |
+
+Numbers six levels deep are at or above the build before only with this engine: its "1." is 3 points wider than the
+indent, which that of a system font is not. Run as Android, where the paragraph an item starts with has the role and
+each list is one native view more, and as iOS the changes are alike.
+
+The core counts the items (`list_places.rs`). One added at the end goes on from the one before it, also where the items
+are in views of their own, as on Android. In an app's list of 1,000 rows, one commit took, without and with the roles,
+0.55 → 0.55 ms for a row at the end (10 → 11 mount items), 1.86 → 2.08 ms for one at the front (1,899 → 2,949), which gives all others
+another place, and 1.61 → 1.85 ms for the first one taken out (1,714 → 2,665).
+
 Watch lookups and accessibility relations (`nsh-core`, 2027-01-02, Linux x86-64). Watch removal checks both
 ends of the id-ordered list before searching the middle. Order watches reuse sibling paths, try adjacent
 positions and scan from the start on a miss. Repeated scans of a wide parent can trigger a child index.

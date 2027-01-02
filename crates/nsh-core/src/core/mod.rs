@@ -1404,6 +1404,11 @@ impl Node {
         self.positional.has(Positional::SPACED)
     }
 
+    /// It has an area in `Core::overflows`.
+    fn overflows(&self) -> bool {
+        self.pointer_bits & pointer_bit::OVERFLOWS != 0
+    }
+
     /// Detached from an `@container` subtree (`Core::detach`).
     fn left_container(&self) -> bool {
         self.positional.has(Positional::LEFT_CONTAINER)
