@@ -106,7 +106,14 @@ pub(crate) fn selected(
     if text.is_empty() || format == TextSelectionFormat::Plain {
         return text.to_owned();
     }
-    let (plain, atoms, start) = atom_spans(doc, reported.start.as_ref());
+    let (plain, atoms, ascii) = atom_spans(doc, reported.start.as_ref());
+    let content = matches!(
+        reported.start,
+        Some(Start::Content(_) | Start::WithEmbedded(..))
+    );
+    // Custom renderers can select text absent from the document. Translate
+    // the UTF-16 offset only when there is a candidate to locate.
+    let start = std::cell::LazyCell::new(|| ascii.or_else(|| hint(doc, reported.start.as_ref())));
     let masked = if atoms.is_empty() {
         std::borrow::Cow::Borrowed(plain.as_str())
     } else {
@@ -126,96 +133,82 @@ pub(crate) fn selected(
         .iter()
         .filter(|(kind, _)| matches!(kind, Atom::InlineMath | Atom::BlockMath))
         .count();
-    // An image contributes no characters to a copy. Matching its alt
-    // before the visible text would also shift every later occurrence.
-    let plain_hay = std::cell::LazyCell::new(|| {
-        if matches!(start, Some(Hint::Byte(_)))
-            && atoms.iter().any(|(kind, _)| *kind == Atom::Image)
-        {
-            hay_for(&plain, &atoms, Some(0), Some(0), false)
-        } else {
-            shown(&plain)
-        }
-    });
-    // An exact content position often settles the match without building
-    // the character index for the entire document on every drag event.
+    let omit_images = content && atoms.iter().any(|(kind, _)| *kind == Atom::Image);
+    // Try the reported position before scanning for other occurrences.
+    // Without an ASCII offset, rule out a miss before walking the prefix.
     let exact = |text: &str| {
-        let Some(Hint::Byte(at)) = start else {
+        let trimmed = text.trim();
+        if !content
+            || !atoms.is_empty()
+            || trimmed.is_empty()
+            || trimmed.contains([ATOM, '\u{FFFC}'])
+            || (ascii.is_none() && !plain.contains(trimmed))
+        {
+            return None;
+        }
+        let Some(Hint::Byte(at)) = *start else {
             return None;
         };
-        let trimmed = text.trim();
-        (atoms.is_empty()
-            && !trimmed.is_empty()
-            && !trimmed.contains([ATOM, '\u{FFFC}'])
-            && plain[at..].starts_with(trimmed))
-        .then_some((at, at + trimmed.len()))
+        plain[at..]
+            .starts_with(trimmed)
+            .then_some((at, at + trimmed.len()))
     };
     let find = |text: &str| {
         let has_dollar = text.contains('$');
-        locate(&plain, &plain_hay, text, start)
+        let search = |hay: &[Hay]| locate(&plain, hay.iter().copied(), text, || *start);
+        // A copy omits image alt text but can include a formula as plain
+        // TeX. Keep each synthetic index only for its own search.
+        let first = if omit_images {
+            search(&hay_for(&plain, &atoms, Some(0), Some(0), false))
+        } else {
+            locate(&plain, shown(&plain), text, || *start)
+        };
+        first
             .or_else(|| {
-                (has_math && has_dollar).then(|| {
-                    locate(
-                        &plain,
-                        &hay_for(&plain, &atoms, Some(1), Some(2), false),
-                        text,
-                        start,
-                    )
-                })?
+                (has_math && has_dollar)
+                    .then(|| search(&hay_for(&plain, &atoms, Some(1), Some(2), false)))?
             })
             .or_else(|| {
-                (!atoms.is_empty()).then(|| locate(&plain, &shown(&masked), text, start))?
+                (!atoms.is_empty()).then(|| locate(&plain, shown(&masked), text, || *start))?
             })
             .or_else(|| {
                 (math_count >= 2 && has_dollar)
-                    .then(|| locate(&plain, &hay_for_typeset(&plain, &atoms, text)?, text, start))
+                    .then(|| search(&hay_for_typeset(&plain, &atoms, text)?))
                     .flatten()
             })
             .or_else(|| {
-                (has_both_math && has_dollar).then(|| {
-                    locate(
-                        &plain,
-                        &hay_for(&plain, &atoms, Some(1), None, false),
-                        text,
-                        start,
-                    )
-                })?
+                (has_both_math && has_dollar)
+                    .then(|| search(&hay_for(&plain, &atoms, Some(1), None, false)))?
             })
             .or_else(|| {
-                (has_both_math && has_dollar).then(|| {
-                    locate(
-                        &plain,
-                        &hay_for(&plain, &atoms, Some(1), Some(0), false),
-                        text,
-                        start,
-                    )
-                })?
+                (has_both_math && has_dollar)
+                    .then(|| search(&hay_for(&plain, &atoms, Some(1), Some(0), false)))?
             })
             .or_else(|| {
-                (has_both_math && has_dollar).then(|| {
-                    locate(
-                        &plain,
-                        &hay_for(&plain, &atoms, Some(0), Some(2), false),
-                        text,
-                        start,
-                    )
-                })?
+                (has_both_math && has_dollar)
+                    .then(|| search(&hay_for(&plain, &atoms, Some(0), Some(2), false)))?
             })
             .map(|(from, to)| widen(&masked, text, from, to))
     };
     // A paragraph may start with a literal marker (`2. place`, #3284).
     // Keep that match unless the item without its marker is right at
     // the reported position and the literal text is somewhere else.
-    let found = match (exact(text).or_else(|| exact(&unmarked)), start) {
-        (Some(range), _) => Some(range),
-        (None, start) => match (find(text), start) {
-            (None, _) if unmarked != text => find(&unmarked),
-            (literal @ Some((from, _)), Some(Hint::Byte(at))) if from != at && unmarked != text => {
+    let marked = unmarked != text;
+    let found = exact(text)
+        .or_else(|| if marked { exact(&unmarked) } else { None })
+        .or_else(|| match find(text) {
+            None if marked => find(&unmarked),
+            literal @ Some((from, _)) if marked && content => {
+                let Some(Hint::Byte(at)) = *start else {
+                    return literal;
+                };
+                if from == at {
+                    return literal;
+                }
                 find(&unmarked).filter(|&(pos, _)| pos == at).or(literal)
             }
-            (literal, _) => literal,
-        },
-    };
+            literal => literal,
+        });
     let Some((from, to)) = found else {
         // Not found (text the document does not have, such as custom
         // rendered content or a marker made selectable by the app): the
@@ -289,90 +282,163 @@ enum Atom {
     Image,
 }
 
-/// The plain-text walk already knows what comes from the document and
-/// what is a separator or an image's alt. Count down the content offset
-/// only through actual text. This takes no per-item storage or second
-/// traversal of the prefix in the matcher.
-struct Cursor<'a> {
-    embedded: Option<&'a EmbeddedMarkers>,
-    plain: String,
-    remaining: Option<u32>,
-    found: Option<Hint>,
+type AtomSpans = Vec<(Atom, std::ops::Range<usize>)>;
+
+/// Both the document text and the copy position follow the same walk.
+/// Layout separators and omitted images occupy bytes only in the former.
+trait Output {
+    fn len(&self) -> usize;
+    fn push_str(&mut self, text: &str);
+    fn skip(&mut self, text: &str);
+    fn atom(&mut self, kind: Atom, text: &str);
+    fn marker(&mut self, _width: u8) {}
+    fn done(&self) -> bool {
+        false
+    }
 }
 
-impl<'a> Cursor<'a> {
-    fn new(start: Option<&'a Start>) -> Self {
-        let (remaining, found, embedded) = match start {
-            Some(Start::Content(at)) => (Some(*at), None, None),
-            Some(Start::WithEmbedded(at, widths)) => (Some(*at), None, Some(widths.as_ref())),
-            Some(Start::Copy(at)) => (None, Some(Hint::Utf16(*at)), None),
-            None => (None, None, None),
-        };
-        Self {
-            plain: String::new(),
-            remaining,
-            found,
-            embedded,
-        }
+#[derive(Default)]
+struct Plain {
+    text: String,
+    atoms: AtomSpans,
+    ascii: Option<usize>,
+}
+
+impl Output for Plain {
+    fn len(&self) -> usize {
+        self.text.len()
     }
 
     fn push_str(&mut self, text: &str) {
-        let start = self.plain.len();
-        self.plain.push_str(text);
-        let Some(remaining) = &mut self.remaining else {
-            return;
-        };
+        self.text.push_str(text);
+    }
+
+    fn skip(&mut self, text: &str) {
+        // If the prefix is ASCII, only layout separators shift the byte
+        // position. A boundary belongs to the next piece of text.
+        if let Some(at) = &mut self.ascii
+            && self.text.len() <= *at
+        {
+            *at = at.saturating_add(text.len());
+        }
+        self.text.push_str(text);
+    }
+
+    fn atom(&mut self, kind: Atom, text: &str) {
+        let start = self.len();
+        self.text.push_str(text);
+        self.atoms.push((kind, start..self.len()));
+    }
+}
+
+/// Record each atom's exact byte range, including empty atoms.
+fn atom_spans(doc: &Document, start: Option<&Start>) -> (String, AtomSpans, Option<Hint>) {
+    let mut out = Plain {
+        ascii: match start {
+            Some(Start::Content(at)) => Some(*at as usize),
+            _ => None,
+        },
+        ..Default::default()
+    };
+    walk(doc, &mut out, None);
+    debug_assert_eq!(out.text, doc.plain_text());
+    let ascii = out.ascii.filter(|&at| {
+        out.atoms.is_empty() && out.text.as_bytes().get(..at).is_some_and(<[u8]>::is_ascii)
+    });
+    (out.text, out.atoms, ascii.map(Hint::Byte))
+}
+
+struct Cursor {
+    byte: usize,
+    remaining: usize,
+    found: bool,
+}
+
+impl Output for Cursor {
+    fn len(&self) -> usize {
+        self.byte
+    }
+
+    fn push_str(&mut self, text: &str) {
         // At a boundary the next text owns the position, past any
         // intervening layout separators and omitted images.
+        if self.found {
+            return;
+        }
         if text.is_ascii() {
-            if (*remaining as usize) < text.len() {
-                self.found = Some(Hint::Byte(start + *remaining as usize));
-                self.remaining = None;
-            } else {
-                *remaining -= text.len() as u32;
-            }
+            self.byte += self.remaining.min(text.len());
+            self.found = self.remaining < text.len();
+            self.remaining = self.remaining.saturating_sub(text.len());
         } else {
-            for (at, ch) in text.char_indices() {
-                let width = ch.len_utf16() as u32;
-                if *remaining < width {
-                    self.found = Some(Hint::Byte(start + at));
-                    self.remaining = None;
+            for ch in text.chars() {
+                if self.remaining < ch.len_utf16() {
+                    self.found = true;
                     break;
                 }
-                *remaining -= width;
+                self.remaining -= ch.len_utf16();
+                self.byte += ch.len_utf8();
             }
         }
     }
 
-    fn hint(&self) -> Option<Hint> {
+    fn skip(&mut self, text: &str) {
+        if !self.found {
+            self.byte += text.len();
+        }
+    }
+
+    fn atom(&mut self, kind: Atom, text: &str) {
+        if kind == Atom::Image {
+            self.skip(text);
+        } else {
+            self.push_str(text);
+        }
+    }
+
+    fn marker(&mut self, width: u8) {
+        self.remaining = self.remaining.saturating_sub(usize::from(width));
+    }
+
+    fn done(&self) -> bool {
         self.found
-            .or_else(|| self.remaining.map(|_| Hint::Byte(self.plain.len())))
     }
 }
 
-type AtomSpans = Vec<(Atom, std::ops::Range<usize>)>;
+fn hint(doc: &Document, start: Option<&Start>) -> Option<Hint> {
+    let (at, embedded) = match start? {
+        Start::Copy(at) => return Some(Hint::Utf16(*at)),
+        Start::Content(at) => (at, None),
+        Start::WithEmbedded(at, widths) => (at, Some(widths.as_ref())),
+    };
+    let mut cursor = Cursor {
+        byte: 0,
+        remaining: *at as usize,
+        found: false,
+    };
+    walk(doc, &mut cursor, embedded);
+    Some(Hint::Byte(cursor.byte))
+}
 
-/// Writes [`Document::plain_text`] and records each atom's exact byte
-/// range (including empty atoms) in the same walk.
-fn atom_spans(doc: &Document, start: Option<&Start>) -> (String, AtomSpans, Option<Hint>) {
-    fn walk_custom(node: &CustomNode, out: &mut Cursor<'_>, spans: &mut AtomSpans) {
+fn walk(doc: &Document, out: &mut impl Output, markers: Option<&EmbeddedMarkers>) {
+    fn walk_custom(node: &CustomNode, out: &mut impl Output) {
         if !node.content.is_empty() {
-            walk_inlines(&node.content, out, spans);
+            walk_inlines(&node.content, out);
         } else if !node.children.is_empty() {
-            walk_blocks(&node.children, "\n\n", out, spans);
+            walk_blocks(&node.children, "\n\n", out);
         } else {
             out.push_str(&node.text);
         }
     }
-    fn walk_inlines(list: &[Inline], out: &mut Cursor<'_>, spans: &mut AtomSpans) {
+    fn walk_inlines(list: &[Inline], out: &mut impl Output) {
         for inline in list {
+            if out.done() {
+                return;
+            }
             match inline {
                 Inline::Text { text } | Inline::Keyboard { text } => out.push_str(text),
                 Inline::Code { code } => out.push_str(code),
                 Inline::Math { tex } => {
-                    let start = out.plain.len();
-                    out.push_str(tex);
-                    spans.push((Atom::InlineMath, start..out.plain.len()));
+                    out.atom(Atom::InlineMath, tex);
                 }
                 Inline::Strong { content }
                 | Inline::Emphasis { content }
@@ -384,7 +450,7 @@ fn atom_spans(doc: &Document, start: Option<&Start>) -> (String, AtomSpans, Opti
                 | Inline::Superscript { content }
                 | Inline::Subscript { content }
                 | Inline::Small { content }
-                | Inline::Link { content, .. } => walk_inlines(content, out, spans),
+                | Inline::Link { content, .. } => walk_inlines(content, out),
                 Inline::Image(image)
                     if !super::view::loadable(&image.src) && !image.alt.trim().is_empty() =>
                 {
@@ -392,9 +458,7 @@ fn atom_spans(doc: &Document, start: Option<&Start>) -> (String, AtomSpans, Opti
                     out.push_str(&image.alt);
                 }
                 Inline::Image(image) => {
-                    let start = out.plain.len();
-                    out.plain.push_str(&image.alt);
-                    spans.push((Atom::Image, start..out.plain.len()));
+                    out.atom(Atom::Image, &image.alt);
                 }
                 Inline::Break => out.push_str("\n"),
                 Inline::FootnoteReference { index, .. } => {
@@ -402,53 +466,58 @@ fn atom_spans(doc: &Document, start: Option<&Start>) -> (String, AtomSpans, Opti
                     out.push_str(&index.to_string());
                     out.push_str("]");
                 }
-                Inline::Custom(node) => walk_custom(node, out, spans),
+                Inline::Custom(node) => walk_custom(node, out),
             }
         }
     }
-    fn walk_blocks(list: &[Block], sep: &str, out: &mut Cursor<'_>, spans: &mut AtomSpans) {
+    fn walk_blocks(list: &[Block], sep: &str, out: &mut impl Output) {
         for (i, block) in list.iter().enumerate() {
-            if i > 0 {
-                out.plain.push_str(sep);
+            if out.done() {
+                return;
             }
-            walk_block(block, out, spans, &[]);
+            if i > 0 {
+                out.skip(sep);
+            }
+            walk_block(block, out, &[]);
         }
     }
-    fn walk_block(block: &Block, out: &mut Cursor<'_>, spans: &mut AtomSpans, embedded: &[u8]) {
+    fn walk_block(block: &Block, out: &mut impl Output, embedded: &[u8]) {
         match block {
             Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
-                walk_inlines(content, out, spans)
+                walk_inlines(content, out)
             }
-            Block::Blockquote { children, .. } => walk_blocks(children, "\n\n", out, spans),
+            Block::Blockquote { children, .. } => walk_blocks(children, "\n\n", out),
             Block::List { items, .. } => {
                 for (i, item) in items.iter().enumerate() {
+                    if out.done() {
+                        return;
+                    }
                     if i > 0 {
-                        out.plain.push('\n');
+                        out.skip("\n");
                     }
-                    if let Some(&width) = embedded.get(i)
-                        && let Some(left) = &mut out.remaining
-                    {
-                        *left = left.saturating_sub(u32::from(width));
+                    if let Some(&width) = embedded.get(i) {
+                        out.marker(width);
                     }
-                    walk_blocks(&item.children, "\n", out, spans);
+                    walk_blocks(&item.children, "\n", out);
                 }
             }
             Block::CodeBlock(code) => out.push_str(code.code.trim_end_matches('\n')),
             Block::Math { tex } => {
-                let start = out.plain.len();
-                out.push_str(tex);
-                spans.push((Atom::BlockMath, start..out.plain.len()));
+                out.atom(Atom::BlockMath, tex);
             }
             Block::Table(table) => {
                 for (i, row) in table.all_rows().enumerate() {
+                    if out.done() {
+                        return;
+                    }
                     if i > 0 {
-                        out.plain.push('\n');
+                        out.skip("\n");
                     }
                     for (j, cell) in row.iter().enumerate() {
                         if j > 0 {
-                            out.plain.push('\t');
+                            out.skip("\t");
                         }
-                        walk_inlines(&cell.content, out, spans);
+                        walk_inlines(&cell.content, out);
                     }
                 }
             }
@@ -456,32 +525,29 @@ fn atom_spans(doc: &Document, start: Option<&Start>) -> (String, AtomSpans, Opti
             Block::Details {
                 summary, children, ..
             } => {
-                walk_inlines(summary, out, spans);
+                walk_inlines(summary, out);
                 if !children.is_empty() {
-                    out.plain.push_str("\n\n");
-                    walk_blocks(children, "\n\n", out, spans);
+                    out.skip("\n\n");
+                    walk_blocks(children, "\n\n", out);
                 }
             }
-            Block::Custom(node) => walk_custom(node, out, spans),
+            Block::Custom(node) => walk_custom(node, out),
         }
     }
 
-    let mut out = Cursor::new(start);
-    let mut spans = Vec::new();
     let notes = doc.footnotes.iter().flat_map(|f| f.children.iter());
     for (index, block) in doc.blocks.iter().chain(notes).enumerate() {
-        if !out.plain.is_empty() {
-            out.plain.push_str("\n\n");
+        if out.done() {
+            break;
         }
-        let embedded = out
-            .embedded
+        if out.len() > 0 {
+            out.skip("\n\n");
+        }
+        let embedded = markers
             .and_then(|m| m.get(&index))
             .map_or(&[][..], Vec::as_slice);
-        walk_block(block, &mut out, &mut spans, embedded);
+        walk_block(block, out, embedded);
     }
-    debug_assert_eq!(out.plain, doc.plain_text());
-    let hint = out.hint();
-    (out.plain, spans, hint)
 }
 
 /// A character of `plain` as a copy may give it, with the byte range it
@@ -711,7 +777,7 @@ fn hay_for_typeset(
 
 /// The characters of `text` (the document's plain text) that a copy is
 /// compared by, with their byte ranges: all but whitespace and masked atoms.
-fn shown(text: &str) -> Vec<Hay> {
+fn shown(text: &str) -> impl Iterator<Item = Hay> + Clone {
     text.char_indices()
         .filter(|(_, c)| !c.is_whitespace() && *c != ATOM)
         .map(|(at, ch)| Hay {
@@ -720,7 +786,6 @@ fn shown(text: &str) -> Vec<Hay> {
             ch,
             delim: 0,
         })
-        .collect()
 }
 
 /// `from..to` widened over the atoms just before or after it when `text`
@@ -754,15 +819,20 @@ fn widen(masked: &str, text: &str, mut from: usize, mut to: usize) -> (usize, us
 
 /// The byte range of `text` in `plain`, compared without whitespace and
 /// masked atoms by `hay` (`plain`'s characters as a copy may give them,
-/// with their byte ranges: [`shown`], [`sourced`]): of the matches, the
+/// with their byte ranges: [`shown`], [`hay_for`]): of the matches, the
 /// one starting nearest to `start`.
 /// Atoms inside the range are in it.
-fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<Hint>) -> Option<(usize, usize)> {
+fn locate(
+    plain: &str,
+    hay: impl Iterator<Item = Hay> + Clone,
+    text: &str,
+    start: impl Fn() -> Option<Hint>,
+) -> Option<(usize, usize)> {
     let needle: Vec<char> = text
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}')
         .collect();
-    if needle.is_empty() || needle.len() > hay.len() {
+    if needle.is_empty() || hay.size_hint().1.is_some_and(|max| needle.len() > max) {
         return None;
     }
     // KMP keeps the matching prefix after a mismatch or a full match:
@@ -776,15 +846,13 @@ fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<Hint>) -> Option<(
         prefix[i] = n + usize::from(needle[n] == needle[i]);
     }
 
-    let want = match start {
-        None => 0,
-        Some(Hint::Byte(at)) => at,
-        Some(Hint::Utf16(at)) => at as usize,
-    };
+    // Keep a second iterator for the start of each match. Both advance
+    // monotonically, so even overlapping matches need no document index.
+    let mut starts = hay.clone().enumerate();
     let (mut byte, mut utf16) = (0, 0usize);
     let mut best: Option<(usize, usize, usize)> = None;
     let mut matched = 0;
-    for (i, h) in hay.iter().enumerate() {
+    for (i, h) in hay.enumerate() {
         while matched > 0 && needle[matched] != h.ch {
             matched = prefix[matched - 1];
         }
@@ -794,17 +862,24 @@ fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<Hint>) -> Option<(
         }
         matched = prefix[matched - 1];
         let first = i + 1 - needle.len();
-        let from = hay[first].start;
+        let (_, head) = starts.find(|&(j, _)| j == first)?;
+        let from = head.start;
         let to = h.end;
         // Reject half-split block `$$` delimiters so inline `$tex$` never
         // matches inside a `$$…$$` block.
-        if hay[first].delim == 2 || h.delim == 1 {
+        if head.delim == 2 || h.delim == 1 {
             continue;
         }
         // A synthetic delimiter alone covers no document text.
         if from == to {
             continue;
         }
+        let start = start();
+        let want = match start {
+            None => 0,
+            Some(Hint::Byte(at)) => at,
+            Some(Hint::Utf16(at)) => at as usize,
+        };
         if want == 0 {
             return Some((from, to));
         }
@@ -2351,12 +2426,12 @@ mod tests {
             (Some(u32::MAX), (10, 13)),
         ] {
             assert_eq!(
-                locate(plain, &hay, "a a", start.map(Hint::Utf16)),
+                locate(plain, hay.clone(), "a a", || start.map(Hint::Utf16)),
                 Some(expected)
             );
         }
         let plain = "abababac";
-        assert_eq!(locate(plain, &shown(plain), "ababac", None), Some((2, 8)));
+        assert_eq!(locate(plain, shown(plain), "ababac", || None), Some((2, 8)));
     }
 
     #[test]
@@ -2366,7 +2441,7 @@ mod tests {
         let hay = shown(&plain);
         let text = "item ".repeat(8);
         let start = std::time::Instant::now();
-        let found = locate(&plain, &hay, &text, Some(Hint::Utf16(90_000)));
+        let found = locate(&plain, hay, &text, || Some(Hint::Utf16(90_000)));
         eprintln!("locate repeated: {:?}", start.elapsed());
         assert_eq!(found, Some((90_000, 90_039)));
     }
@@ -2384,12 +2459,34 @@ mod tests {
         assert_eq!(out, "<p>same</p>");
         let plain = d.plain_text();
         assert_eq!(
-            locate(&plain, &shown(&plain), "same", Some(Hint::Utf16(5))),
+            locate(&plain, shown(&plain), "same", || Some(Hint::Utf16(5))),
             Some((6, 10))
         );
         assert_eq!(
-            locate(&plain, &shown(&plain), "same", Some(Hint::Utf16(0))),
+            locate(&plain, shown(&plain), "same", || Some(Hint::Utf16(0))),
             Some((0, 4))
+        );
+    }
+
+    #[test]
+    fn absent_text_does_not_need_a_position_in_the_copy() {
+        let plain = "同一行\n同一行";
+        assert_eq!(
+            locate(plain, shown(plain), "同一段", || panic!("no match")),
+            None
+        );
+        let reported = Reported {
+            text: "<custom>".into(),
+            start: Some(Start::Content(4)),
+        };
+        assert_eq!(
+            selected(
+                &doc("- 同一行\n- 同一行"),
+                &Source::None,
+                &reported,
+                TextSelectionFormat::Html
+            ),
+            "<p>&lt;custom&gt;</p>"
         );
     }
 
@@ -2429,15 +2526,24 @@ mod tests {
 
     #[test]
     fn partial_selection_counts_utf16_units_in_list_text() {
-        let d = doc("- 😀x\n- 😀**x**\n- 😀x");
-        let reported = Reported {
-            text: "x".into(),
-            start: Some(Start::Content(5)), // two emoji and the first x
-        };
-        assert_eq!(
-            selected(&d, &Source::None, &reported, TextSelectionFormat::Markdown),
-            "- **x**"
-        );
+        for (md, at) in [
+            ("- 😀x\n- 😀**x**\n- 😀x", 5), // two emoji and the first x
+            ("- x\n- 😀**x**\n- x", 3),     // the guessed byte falls inside the emoji
+        ] {
+            let reported = Reported {
+                text: "x".into(),
+                start: Some(Start::Content(at)),
+            };
+            assert_eq!(
+                selected(
+                    &doc(md),
+                    &Source::None,
+                    &reported,
+                    TextSelectionFormat::Markdown
+                ),
+                "- **x**"
+            );
+        }
     }
 
     #[test]
@@ -2834,7 +2940,9 @@ mod tests {
         let locate_doc = |d: &Document, needle: &str, start: Option<u32>| {
             let (plain, atoms, _) = atom_spans(d, None);
             let hay = hay_for(&plain, &atoms, Some(1), Some(2), false);
-            locate(&plain, &hay, needle, start.map(Hint::Utf16))
+            locate(&plain, hay.iter().copied(), needle, || {
+                start.map(Hint::Utf16)
+            })
         };
 
         // Inline formulas ending with 2-, 3-, and 4-byte UTF-8 characters
@@ -3168,12 +3276,9 @@ mod tests {
         );
         let (_, atoms, _) = atom_spans(&d, None);
         let hay = hay_for(&plain_before, &atoms, Some(1), Some(2), false);
-        let found_second = locate(
-            &plain_before,
-            &hay,
-            "$$\nx^2\n$$",
-            Some(Hint::Utf16(near_second)),
-        )
+        let found_second = locate(&plain_before, hay.iter().copied(), "$$\nx^2\n$$", || {
+            Some(Hint::Utf16(near_second))
+        })
         .unwrap();
         assert!(second_start > 0);
         assert_eq!(
@@ -3238,7 +3343,7 @@ mod tests {
         // Even with reported.start pointing at the start (closer to `$$x$$`),
         // `$x$` must not match the display block.
         assert_eq!(
-            locate(&plain, &hay, "$x$", Some(Hint::Utf16(0))),
+            locate(&plain, hay.iter().copied(), "$x$", || Some(Hint::Utf16(0))),
             Some((inline_pos, inline_pos + 1))
         );
         assert_eq!(
