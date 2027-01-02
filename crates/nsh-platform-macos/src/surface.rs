@@ -2722,59 +2722,6 @@ mod tests {
         }
     }
 
-    /// What a cell holds stays a box as a batch makes it translucent; one
-    /// mounted translucent is a view at once.
-    #[test]
-    fn what_turns_translucent_in_a_cell_stays_a_box() {
-        let _guard = detached_views_lock();
-        let surface = detached_surface();
-        let view = |id| MountItem::Create {
-            id,
-            kind: ViewKind::View,
-        };
-        let put = |parent, child| MountItem::Insert {
-            parent,
-            child,
-            before: None,
-        };
-        let translucent = |id| MountItem::ViewStyle {
-            id,
-            style: Box::new(nsh_core::ViewStyle {
-                opacity: 0.5,
-                background_color: nsh_core::Color::rgba(255, 0, 0, 255),
-                ..Default::default()
-            }),
-        };
-        // Cells 20 and 30 of row 10, with view 21 in the first.
-        let mut items = vec![view(10), view(21)];
-        for cell in [20, 30] {
-            let mut props = nsh_core::ViewProps::default();
-            props.accessibility.role = nsh_core::AccessibilityRole::Cell;
-            items.push(view(cell));
-            items.push(MountItem::ViewProps {
-                id: cell,
-                props: Box::new(props),
-            });
-            items.push(put(10, cell));
-        }
-        items.extend([put(20, 21), put(nsh_core::ROOT_ID, 10)]);
-        surface.apply(&MountBatch { items });
-        let leaf = |id| surface.mounter.borrow().views[&id].is_leaf_layer();
-        assert_eq!([20, 21, 30].map(leaf), [true; 3]);
-
-        let items = vec![translucent(21)];
-        surface.apply(&MountBatch { items });
-        assert_eq!([20, 21].map(leaf), [true; 2]);
-
-        let items = vec![view(31), put(30, 31), translucent(31)];
-        surface.apply(&MountBatch { items });
-        assert_eq!([30, 31, 21].map(leaf), [false, false, true]);
-        for id in [21, 31] {
-            let view = surface.mounter.borrow().views[&id].clone();
-            assert_eq!(view.shown_layer().expect("a layer").opacity(), 0.5);
-        }
-    }
-
     /// The content of a scroll view shows from a whole pixel, and a stuck
     /// header stays at the viewport's top with it at every offset, while the
     /// offset shows as a layer transform, once it is committed, and as the

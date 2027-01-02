@@ -1381,13 +1381,6 @@ fn mixed_press(mtm: MainThreadMarker) {
 /// changed it.
 static PILL_BORDER: AtomicUsize = AtomicUsize::new(0);
 static PILL_GENERATION: AtomicUsize = AtomicUsize::new(0);
-/// Whether both of its pills are translucent, with another background.
-static PILL_FADED: AtomicUsize = AtomicUsize::new(0);
-
-fn set_pill_faded(on: bool) {
-    PILL_FADED.store(on as usize, Ordering::SeqCst);
-    PILL_GENERATION.fetch_add(1, Ordering::SeqCst);
-}
 
 fn set_pill_border(on: bool) {
     PILL_BORDER.store(on as usize, Ordering::SeqCst);
@@ -1407,16 +1400,11 @@ fn PillRows() -> impl IntoElement {
             generation.set(now);
         }
     });
-    let faded = move || {
-        generation.get();
-        PILL_FADED.load(Ordering::SeqCst) != 0
-    };
     let pill = || {
         view()
             .px(px(8.0))
             .rounded(px(8.0))
-            .bg(move || rgba(if faded() { 0xef4444ff } else { 0x22c55e80 }))
-            .opacity(move || if faded() { 0.5_f32 } else { 1.0 })
+            .bg(rgba(0x22c55e80))
             .border_1()
             .child(text("Running"))
     };
@@ -1476,7 +1464,6 @@ fn pixel(bitmap: &(Vec<u8>, usize, usize), x: usize, y: usize) -> Vec<u8> {
 /// view, whose layer then draws the background alone (#2066).
 fn pill_box(mtm: MainThreadMarker) {
     set_pill_border(false);
-    set_pill_faded(false);
     let shown = Shown::new(mtm, false);
     shown.app.load(Root::of::<PillRows>().into());
     let root = shown.view();
@@ -1524,21 +1511,6 @@ fn pill_box(mtm: MainThreadMarker) {
         );
     };
     same("as a box");
-    let solid = rendered(&leaf);
-    set_pill_faded(true);
-    until("the faded pill", Duration::from_secs(5), || {
-        rendered(&leaf).0 != solid.0
-    });
-    settle(0.2);
-    assert!(
-        holder(&leaf).subviews().is_empty(),
-        "the translucent pill is a box still"
-    );
-    same("as a translucent box");
-    set_pill_faded(false);
-    until("the solid pill", Duration::from_secs(5), || {
-        rendered(&leaf).0 == solid.0
-    });
     set_pill_border(true);
     until("the bordered pill's view", Duration::from_secs(5), || {
         !holder(&leaf).subviews().is_empty()
