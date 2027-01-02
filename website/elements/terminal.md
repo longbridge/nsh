@@ -90,7 +90,7 @@ default).
 
 | Event | Payload | When |
 |---|---|---|
-| `onData` | `{ data }` | Text for the program: what the user typed or pasted (bracketed when the program asks), the keys with no text as the program expects them, the mouse while the program tracks it, and answers to the program's queries. |
+| `onData` | `{ data }` | Text for the program: what the user typed or pasted (bracketed when the program asks), a backspace for each letter a phone's keyboard deletes or changes, the keys with no text as the program expects them, the mouse while the program tracks it, and answers to the program's queries. |
 | `onResize` | `{ cols, rows }` | The size in cells changed, first once laid out. |
 | `onTitleChange` | `{ title }` | The program set the title. |
 | `onBell` | | The program rang the bell. |

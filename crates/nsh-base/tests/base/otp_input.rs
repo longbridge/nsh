@@ -969,3 +969,55 @@ fn toggling_disabled_hides_caret_stops_blink_and_restores_editing() {
     see(&mut app, "Completes [1234]");
     assert_eq!(field(&mut app, "id:otp"), "1234");
 }
+
+#[component]
+fn ControlledRefusing() -> impl IntoElement {
+    let value = signal(SharedString::from("12"));
+    let log = Log::new();
+    view()
+        .child(
+            view().test_id("otp").child(
+                sized(otp_input())
+                    .length(4u32)
+                    .value(move || Some(value.get()))
+                    .accessibility_label("Code")
+                    .on_change(move |v: &SharedString| {
+                        log.change(v);
+                        // Refuse edits ending in '9', accept all others.
+                        if !v.ends_with('9') {
+                            value.set(v.clone());
+                        }
+                    })
+                    .on_complete(move |e: &OtpInputCompleteEvent| log.complete(e)),
+            ),
+        )
+        .child(log.view())
+}
+
+#[test]
+fn refusing_a_controlled_edit_restores_the_field_and_subsequent_typing() {
+    let mut app = start::<ControlledRefusing>();
+    assert_eq!(field(&mut app, "id:otp"), "12");
+
+    // Typing '9' is refused by the app: the field must revert to "12"
+    // rather than staying drifted at "129".
+    app.type_text("id:otp", "9").unwrap();
+    app.idle(Duration::from_millis(20)).unwrap();
+    see(&mut app, "Changes [129]");
+    see(&mut app, "Completes []");
+    assert_eq!(field(&mut app, "id:otp"), "12");
+
+    // The next digit must build on "12" -> "123", not the refused "129" -> "1293".
+    app.type_text("id:otp", "3").unwrap();
+    app.idle(Duration::from_millis(20)).unwrap();
+    see(&mut app, "Changes [129,123]");
+    see(&mut app, "Completes []");
+    assert_eq!(field(&mut app, "id:otp"), "123");
+
+    // One more accepted digit completes the code cleanly.
+    app.type_text("id:otp", "4").unwrap();
+    app.idle(Duration::from_millis(20)).unwrap();
+    see(&mut app, "Changes [129,123,1234]");
+    see(&mut app, "Completes [1234]");
+    assert_eq!(field(&mut app, "id:otp"), "1234");
+}

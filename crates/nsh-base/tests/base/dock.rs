@@ -1660,6 +1660,229 @@ fn the_center_s_last_tab_drags_nothing() {
     assert_eq!(layout(&app), before, "the center's last tab stays");
 }
 
+#[component]
+fn DockEdges() -> impl IntoElement {
+    let layout = DockAreaLayout::new(DockLayout::tabs().panel("main"))
+        .with_dock(
+            DockPlacement::Left,
+            DockRegion::new(DockLayout::tabs().panel("files")),
+        )
+        .with_dock(
+            DockPlacement::Right,
+            DockRegion::new(DockLayout::tabs().panel("tools")),
+        )
+        .with_dock(
+            DockPlacement::Bottom,
+            DockRegion::new(DockLayout::tabs().panel("shell")),
+        );
+    let rtl = signal(false);
+    on_key("f2", move |_| rtl.update(|active| *active = !*active));
+    let sizes = signal(String::from("Initial"));
+    let changes = signal(0);
+    view()
+        .flex_1()
+        .child(
+            view()
+                .test_id("dock-frame")
+                .flex_1()
+                .direction(move || {
+                    if rtl.get() {
+                        LayoutDirection::Rtl
+                    } else {
+                        LayoutDirection::Ltr
+                    }
+                })
+                .child(
+                    dock_area()
+                        .default_layout(layout)
+                        .size_full()
+                        .handle_accessibility_label("Resize dock")
+                        .on_layout_change(move |layout: &DockAreaLayout| {
+                            changes.update(|count| *count += 1);
+                            let size = |region: &Option<DockRegion>| {
+                                region.as_ref().unwrap().size.unwrap().0
+                            };
+                            sizes.set(format!(
+                                "Sizes {} {} {} ({})",
+                                size(&layout.left),
+                                size(&layout.right),
+                                size(&layout.bottom),
+                                changes.get_untracked()
+                            ));
+                        }),
+                ),
+        )
+        .child(text(move || sizes.get()))
+}
+
+fn edges(os: Os) -> Headless {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<DockEdges>());
+    config.environment.os = os;
+    config.environment.idiom = Idiom::Desktop;
+    config.viewport = Size::new(px(900.0), px(700.0));
+    Headless::start(config).unwrap()
+}
+
+#[test]
+fn tab_and_arrows_move_dock_edges_on_desktops_that_focus_dividers() {
+    for os in [Os::Windows, Os::Linux, Os::Web, Os::MacOs] {
+        let mut app = edges(os);
+        app.wait_for("Initial").unwrap();
+        let tab = |app: &mut Headless, times| {
+            for _ in 0..times {
+                app.press_key("tab").unwrap();
+            }
+        };
+        tab(&mut app, 2);
+        app.press_key("right").unwrap();
+        if os == Os::MacOs {
+            assert!(app.shows("Initial"));
+            continue;
+        }
+        app.wait_for("Sizes 210 200 200 (1)").unwrap();
+        app.press_key("down").unwrap();
+        assert!(app.shows("Sizes 210 200 200 (1)"));
+        tab(&mut app, 3);
+        app.press_key("up").unwrap();
+        app.wait_for("Sizes 210 200 210 (2)").unwrap();
+        tab(&mut app, 2);
+        app.press_key("left").unwrap();
+        app.wait_for("Sizes 210 210 210 (3)").unwrap();
+        for _ in 0..12 {
+            app.press_key("right").unwrap();
+        }
+        app.wait_for("Sizes 210 100 210 (14)").unwrap();
+        app.press_key("shift+tab").unwrap();
+        app.press_key("left").unwrap();
+        assert!(app.shows("Sizes 210 100 210 (14)"));
+    }
+}
+
+#[test]
+fn dock_arrows_follow_a_local_direction_change_while_focused() {
+    let mut app = edges(Os::Windows);
+    app.wait_for("Initial").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("Sizes 210 200 200 (1)").unwrap();
+    app.press_key("f2").unwrap();
+    app.press_key("right").unwrap();
+    assert!(
+        app.shows("Sizes 200 200 200 (2)"),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn resizing_the_window_keeps_the_dock_edge_properties() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use nsh_core::{AccessibilityRole, MountItem};
+
+    let mut app = edges(Os::Windows);
+    app.first_render().unwrap();
+    assert_eq!(app.screen().count("role:splitter").unwrap(), 3);
+    let updates = Arc::new(AtomicUsize::new(0));
+    let observed = updates.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewProps { props, .. } = item
+                && props.accessibility.role == AccessibilityRole::Splitter
+            {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    let size = |app: &Headless| {
+        app.screen()
+            .layout("id:dock-frame")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+    };
+    let before = size(&app);
+    for step in 1..=200 {
+        app.set_viewport(Size::new(px(900.0 - step as f32), px(700.0 - step as f32)))
+            .unwrap();
+    }
+    let after = size(&app);
+    assert_eq!(before.width - after.width, px(200.0));
+    assert_eq!(before.height - after.height, px(200.0));
+    assert_eq!(updates.load(Ordering::Relaxed), 0);
+
+    // The available width still limits steps: 700 - 200 opposite - 100 center.
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    for _ in 0..21 {
+        app.press_key("right").unwrap();
+    }
+    app.wait_for("Sizes 400 200 200 (20)").unwrap();
+    assert!(updates.load(Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn screen_reader_steps_resize_each_dock_in_its_range() {
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::{AccessibilityRole, EventKind, EventPayload, MountItem, PayloadValue};
+    let mut app = edges(Os::MacOs);
+    let handles = Arc::new(Mutex::new(Vec::new()));
+    let observed = handles.clone();
+    app.observe(move |_, batch| {
+        let mut handles = observed.lock().unwrap();
+        for item in &batch.items {
+            if let MountItem::ViewProps { id, props } = item
+                && props.accessibility.role == AccessibilityRole::Splitter
+            {
+                let access = &props.accessibility;
+                assert_eq!(
+                    access
+                        .actions
+                        .iter()
+                        .map(|a| a.name.to_string())
+                        .collect::<Vec<_>>(),
+                    ["increment", "decrement"]
+                );
+                let value = access.value.as_ref().unwrap();
+                handles.retain(|(key, _, _, _)| key != id);
+                handles.push((*id, value.min, value.now, value.max));
+            }
+        }
+    });
+    app.first_render().unwrap();
+    let initial = handles.lock().unwrap().clone();
+    assert_eq!(initial.len(), 3);
+    for &(id, min, now, max) in &initial {
+        assert_eq!((min, now, max), (Some(100.0), Some(200.0), None));
+        let payload =
+            EventPayload::Map(vec![("actionName", PayloadValue::Str("increment".into()))]);
+        app.engine()
+            .control()
+            .dispatch_event(id, EventKind::AccessibilityAction, payload);
+    }
+    app.wait_for("Sizes 210 210 210 (3)").unwrap();
+    let changed = handles.lock().unwrap().clone();
+    assert!(
+        changed
+            .iter()
+            .all(|(_, _, now, max)| *now == Some(210.0) && max.is_none())
+    );
+    for (id, _, _, _) in changed {
+        let payload =
+            EventPayload::Map(vec![("actionName", PayloadValue::Str("decrement".into()))]);
+        app.engine()
+            .control()
+            .dispatch_event(id, EventKind::AccessibilityAction, payload);
+    }
+    app.wait_for("Sizes 200 200 200 (6)").unwrap();
+}
+
 #[test]
 fn dragging_a_dock_s_handle_resizes_it_and_past_its_minimum_closes_it() {
     let mut app = start(with_files(), 1000.0);
