@@ -2969,3 +2969,232 @@ fn a_computed_whose_first_run_threw_is_followed() {
     }
     panic!("the text does not follow it: {shown:?}");
 }
+
+const HOST_SPREAD_APP: &str = r#"import { mount, signal, Text, View, type ViewProps } from "nsh";
+import { Input, type InputProps } from "nsh/base";
+
+function Box(props: ViewProps) {
+  return <View testID="inner" {...props} />;
+}
+
+function App() {
+  const early = signal("e1");
+  const refId = signal("r1");
+  const dyn = signal<ViewProps>({ testID: "dyn-1" });
+  const first = signal<ViewProps>({ testID: "first-1" });
+  const second = signal<ViewProps>({ testID: "second-1" });
+  const undefMount = signal<ViewProps>({ testID: undefined });
+  const undefUpdate = signal<ViewProps>({ testID: "undef-x" });
+  const boxOver = signal<ViewProps>({ testID: "box-outer" });
+  const inputVal = signal("keep");
+  const inputOver = signal<InputProps>({ value: "from-spread" });
+  const tipLabel = signal("tip-1");
+  const tipOver = signal<ViewProps>({ tooltip: <Text>spread-tip</Text> });
+  const open = signal(false);
+  const log = signal("");
+
+  const tip = () => <Text>{tipLabel()}</Text>;
+
+  let restReads = 0;
+  const rest: ViewProps = {
+    testID: "from-rest",
+    get accessibilityLabel() {
+      restReads++;
+      return "lbl";
+    },
+  };
+
+  let gestureCalls = 0;
+  let closureSeen = "none";
+  const gesture = (): ViewProps => {
+    gestureCalls++;
+    let start = "unset";
+    return {
+      onFocus: () => {
+        start = "begun";
+      },
+      onPress: () => {
+        closureSeen = start;
+      },
+    };
+  };
+
+  let ownRefSet = false;
+  let propRefSet = false;
+  const refProps: ViewProps = {
+    ref: (n) => {
+      if (n) propRefSet = true;
+    },
+  };
+  let ownRef: unknown;
+
+  let tipBuilds = 0;
+  function Tip() {
+    tipBuilds++;
+    return <Text>tip</Text>;
+  }
+
+  const look = (isOpen: boolean): ViewProps => ({
+    accessibilityLabel: isOpen ? "open" : "closed",
+  });
+
+  const run = () => {
+    const readsBefore = restReads;
+    early.set("e2");
+    const extraReads = restReads - readsBefore;
+    dyn.set({});
+    undefUpdate.set({ testID: undefined });
+    boxOver.set({});
+    inputOver.set({});
+    tipLabel.set("tip-2");
+    first.set({ testID: "first-2" });
+    second.set({});
+    open.set(true);
+    open.set(false);
+    open.set(true);
+    ownRefSet = Boolean(ownRef);
+    log.set(
+      `extraReads:${extraReads} gestureCalls:${gestureCalls} refs:${ownRefSet && propRefSet} tipBuilds:${tipBuilds} closure:${closureSeen}`,
+    );
+  };
+
+  const rewriteInput = () => {
+    inputVal.set("keep");
+    tipOver.set({});
+  };
+
+  return (
+    <View>
+      <View testID={early()} {...rest} />
+      <View testID="base" {...dyn()} />
+      <View testID="base-undef-mount" {...undefMount()} />
+      <View testID="base-undef-update" {...undefUpdate()} />
+      <Box {...boxOver()} />
+      <Input testID="controlled-input" value={inputVal()} {...inputOver()} />
+      <View testID="fn-tip-host" tooltip={tip} {...tipOver()} />
+      <View {...first()} {...second()} />
+      <View testID="gesture-host" {...gesture()} />
+      <View ref={ownRef} testID={refId()} {...refProps} />
+      <View tooltip={<Tip />} {...look(open())} />
+      <View testID="trigger" onPress={run} />
+      <View testID="rewrite" onPress={rewriteInput} />
+      <Text>{log()}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// Compiled TSX host spreads keep later spreads winning across updates,
+/// restore earlier values when a later spread drops a key (including via
+/// `undefined` or a wrapper component), keep function tooltips layered,
+/// preserve controlled `<Input>` rewrites, call function spreads once per
+/// run (preserving handler closure state), keep `ref` independent, and avoid
+/// rebuilding earlier element props like `tooltip`.
+#[test]
+fn host_spread_ordering_closures_refs_and_tooltips() {
+    let (engine, rx) = start_app(HOST_SPREAD_APP);
+    let batch = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let find_id = |target: &str| {
+        batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(target) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{target} mounted"))
+    };
+    let gesture_id = find_id("gesture-host");
+    let trigger_id = find_id("trigger");
+    let rewrite_id = find_id("rewrite");
+    let input_id = find_id("controlled-input");
+    let _ = find_id("base-undef-mount");
+
+    let control = engine.control();
+    control.dispatch_event(gesture_id, EventKind::Focus, EventPayload::None);
+    control.dispatch_event(gesture_id, EventKind::Press, EventPayload::None);
+    control.dispatch_event(trigger_id, EventKind::Press, EventPayload::None);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut all_test_ids = Vec::new();
+    let mut all_texts = Vec::new();
+    let mut final_log = String::new();
+    while let Ok(batch) = rx.recv_deadline(deadline) {
+        for item in &batch.items {
+            if let MountItem::ViewProps { props, .. } = item
+                && let Some(t) = props.test_id.as_deref()
+            {
+                all_test_ids.push(t.to_owned());
+            }
+        }
+        for t in texts(&batch) {
+            if t.starts_with("extraReads:") {
+                final_log = t.clone();
+            }
+            all_texts.push(t);
+        }
+        if !final_log.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        final_log,
+        "extraReads:0 gestureCalls:1 refs:true tipBuilds:1 closure:begun"
+    );
+    assert!(
+        all_test_ids.iter().any(|t| t == "base"),
+        "static fallback restored when dynamic spread dropped testID: {all_test_ids:?}"
+    );
+    assert!(
+        all_test_ids.iter().any(|t| t == "base-undef-update"),
+        "static fallback restored when spread updated testID to undefined: {all_test_ids:?}"
+    );
+    assert!(
+        all_test_ids.iter().any(|t| t == "inner"),
+        "wrapper component fallback restored when outer spread dropped testID: {all_test_ids:?}"
+    );
+    assert!(
+        all_test_ids.iter().any(|t| t == "first-2"),
+        "earlier spread's latest value restored when later spread dropped testID: {all_test_ids:?}"
+    );
+    assert!(
+        !all_test_ids.iter().any(|t| t == "e2"),
+        "earlier dynamic testID must not overwrite later spread: {all_test_ids:?}"
+    );
+
+    // User types into the `<Input>` after `inputOver` dropped `value`, then
+    // the app writes `inputVal` to its unchanged value (`"keep"`). The input
+    // must receive `"keep"` back.
+    control.dispatch_event(
+        input_id,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "keep!".into(),
+            count: 1,
+        },
+    );
+    control.dispatch_event(rewrite_id, EventKind::Press, EventPayload::None);
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    let mut restored_input = false;
+    while let Ok(batch) = rx.recv_deadline(deadline2) {
+        for item in &batch.items {
+            if let MountItem::InputValue { id, text, .. } = item
+                && *id == input_id
+                && text == "keep"
+            {
+                restored_input = true;
+            }
+        }
+        if restored_input {
+            break;
+        }
+    }
+    assert!(
+        restored_input,
+        "writing unchanged value signal after spread dropped value must put text back"
+    );
+}

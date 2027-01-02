@@ -220,10 +220,106 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (values.nodeIds.has(child)) call(302, [parent, child, null]);
     else insert(parent, child);
   };
-  const bindProp = (node, name, read) => reactive.renderEffect(() => {
-    const value = read();
-    if (!unset(node, name, value)) prop(node, name, value, true);
-  });
+  const propLayers = new WeakMap();
+  const dynamicLower = new WeakSet();
+  const TOP_ONLY_SLOT = 0x7fff;
+  const setLayeredProp = (node, name, value, layer, bound = false) => {
+    if (name === "ref" || name === "children") return false;
+    if (FOLLOWED.has(name) && typeof value === "function") {
+      if (layer < 0 && !dynamicLower.has(node) && !propLayers.get(node)?.has(name)) return false;
+      bindProp(node, name, value, layer);
+      return true;
+    }
+    const topOnly = layer < 0;
+    if (value === undefined) {
+      if (!topOnly) {
+        let map = propLayers.get(node);
+        if (!map) {
+          map = new Map();
+          propLayers.set(node, map);
+        }
+        if (!map.has(name)) map.set(name, []);
+      }
+      return unsetLayeredProp(node, name, layer);
+    }
+    let map = propLayers.get(node);
+    if (topOnly) {
+      if (!dynamicLower.has(node) && (!map || !map.has(name))) return false;
+      if (!map) {
+        map = new Map();
+        propLayers.set(node, map);
+      }
+    } else if (!map) {
+      map = new Map();
+      propLayers.set(node, map);
+    }
+    const slot = topOnly ? TOP_ONLY_SLOT : layer;
+    let stack = map.get(name);
+    if (!stack) {
+      stack = [];
+      map.set(name, stack);
+    }
+    const hadTop = stack.length > 0;
+    const oldWinner = hadTop ? stack[stack.length - 1].value : undefined;
+    const owner = bound && name === "value" && inputs.has(node) ? reactive.getOwner() : null;
+    let idx = stack.findIndex(e => e.layer === slot);
+    if (idx >= 0) {
+      stack[idx].value = value;
+      stack[idx].owner = owner;
+    } else {
+      let at = stack.length;
+      while (at > 0 && stack[at - 1].layer > slot) at--;
+      stack.splice(at, 0, { layer: slot, value, owner });
+    }
+    if (stack[stack.length - 1].layer === slot) {
+      if (!hadTop || oldWinner !== value || owner !== null || (FOLLOWED.has(name) && typeof value === "function")) {
+        prop(node, name, value, bound);
+      }
+    }
+    return true;
+  };
+  const unsetLayeredProp = (node, name, layer) => {
+    if (name === "ref" || name === "children") return false;
+    const map = propLayers.get(node);
+    if (!map) return false;
+    const stack = map.get(name);
+    if (!stack) return layer >= 0 || dynamicLower.has(node);
+    const slot = layer < 0 ? TOP_ONLY_SLOT : layer;
+    const idx = stack.findIndex(e => e.layer === slot);
+    if (idx < 0) return true;
+    const wasTop = idx === stack.length - 1;
+    const removed = stack[idx].value;
+    stack.splice(idx, 1);
+    if (wasTop) {
+      const nextEntry = stack.length > 0 ? stack[stack.length - 1] : null;
+      const next = nextEntry ? nextEntry.value : undefined;
+      if (nextEntry?.owner) {
+        reactive.runWithOwner(nextEntry.owner, () => prop(node, name, next, true));
+      } else if (removed !== next || (FOLLOWED.has(name) && typeof next === "function")) {
+        prop(node, name, next);
+      }
+    }
+    return true;
+  };
+  const rtProp = (node, name, value, layer) => {
+    if (typeof layer === "number" && setLayeredProp(node, name, value, layer)) return;
+    prop(node, name, value);
+  };
+  const bindProp = (node, name, read, layer) => {
+    if (typeof layer === "number") {
+      reactive.renderEffect(() => {
+        const value = read();
+        if (!setLayeredProp(node, name, value, layer, true) && !unset(node, name, value)) {
+          prop(node, name, value, true);
+        }
+      });
+      return;
+    }
+    reactive.renderEffect(() => {
+      const value = read();
+      if (!unset(node, name, value)) prop(node, name, value, true);
+    });
+  };
   // A static subtree the compiler packed, `[tag, props, ...children]` (a
   // child a nested array or raw text), made node by node as `element`,
   // `prop`, `text` and `append` make it: QuickJS' renderer sends each
@@ -320,17 +416,45 @@ export function createDom(invoke, values, reactive, live, wake) {
   // later: `{...props()}`). The new effect is the view's owner's, not the
   // calling one's: that one runs again for the other props, which must leave
   // the element as it is.
-  const bindElement = (bound, node, name, props, read = () => props[name]) => {
+  const bindElement = (bound, node, name, props, read = () => props[name], layer) => {
     if (bound.has(name) || !(name in props)) return;
     bound.add(name);
+    if (typeof layer === "number") {
+      reactive.runWithOwner(owners.get(node), () => {
+        let had = false;
+        let last;
+        reactive.renderEffect(() => {
+          const obj = read();
+          if (obj !== undefined && name in obj) {
+            const val = obj[name];
+            if (!setLayeredProp(node, name, val, layer, true)) {
+              if (!had || last !== val || (FOLLOWED.has(name) && typeof val === "function")) prop(node, name, val, true);
+            }
+            had = true;
+            last = val;
+          } else {
+            if (!unsetLayeredProp(node, name, layer)) {
+              if (had && last !== undefined) prop(node, name, undefined, true);
+            }
+            had = false;
+            last = undefined;
+          }
+        });
+      });
+      return;
+    }
     reactive.runWithOwner(owners.get(node), () => bindProp(node, name, read));
   };
   // A function's props are read in the effect, which follows what it reads.
   // `skip` has as keys the attributes written after the spread (the compiler
   // passes them), which win over it: they are left out, or a run after theirs
   // would set the spread's values over them.
-  const spread = (node, source, skip = {}) => {
+  const spread = (node, source, skip = {}, layer) => {
+    const layered = typeof layer === "number";
+    const fallbacks = typeof layer === "object" && layer !== null ? layer : null;
+    if (layered && layer >= 0) dynamicLower.add(node);
     let keys = [];
+    const prev = fallbacks ? new Map() : null;
     const bound = new Set();
     // An element is left to an effect of its own. Not one a function gives as
     // a plain value: that is of this call of it, as the handlers beside it
@@ -338,17 +462,47 @@ export function createDom(invoke, values, reactive, live, wake) {
     const apart = (props, key) => FOLLOWED.has(key) && (typeof source !== "function" || bound.has(key) || Object.getOwnPropertyDescriptor(props, key)?.get !== undefined);
     reactive.renderEffect(() => {
       const props = given(source) ?? {};
-      const next = Object.keys(props).filter(key => !Object.hasOwn(skip, key));
+      const next = Object.keys(props).filter(key => !Object.hasOwn(skip ?? {}, key));
       // The effect of an element that is gone reads that it is.
-      for (const key of keys) if (!next.includes(key) && !bound.has(key) && !unset(node, key, undefined)) prop(node, key, undefined);
+      for (const key of keys) {
+        if (!next.includes(key) && !bound.has(key)) {
+          if (layered && unsetLayeredProp(node, key, layer)) continue;
+          if (fallbacks && Object.hasOwn(fallbacks, key)) {
+            const old = prev.get(key);
+            prev.delete(key);
+            if (old !== undefined && old !== fallbacks[key] && !unset(node, key, fallbacks[key])) {
+              prop(node, key, fallbacks[key]);
+            }
+          } else {
+            prev?.delete(key);
+            if (!unset(node, key, undefined)) prop(node, key, undefined);
+          }
+        }
+      }
       for (const key of next) {
         // `children` builds the content, which the element's own children render.
         if (key === "children") continue;
         // An input's text is followed by itself: set with the other props, it
         // would go over what the user types whenever one of them changed.
-        if (key === "value" && inputs.has(node)) bindProp(node, key, () => props[key]);
-        else if (apart(props, key)) bindElement(bound, node, key, props, () => given(source)?.[key]);
-        else {
+        if (key === "value" && inputs.has(node)) bindProp(node, key, () => props[key], layered ? layer : undefined);
+        else if (apart(props, key)) {
+          if (layered) bindElement(bound, node, key, props, () => given(source), layer);
+          else bindElement(bound, node, key, props, () => given(source)?.[key]);
+        } else if (layered) {
+          const value = props[key];
+          if (!setLayeredProp(node, key, value, layer) && !unset(node, key, value)) prop(node, key, value);
+        } else if (fallbacks && Object.hasOwn(fallbacks, key)) {
+          const val = props[key];
+          const old = prev.get(key);
+          prev.set(key, val);
+          if (val === undefined) {
+            if (old !== undefined && old !== fallbacks[key] && !unset(node, key, fallbacks[key])) {
+              prop(node, key, fallbacks[key]);
+            }
+          } else {
+            prop(node, key, val);
+          }
+        } else {
           const value = props[key];
           if (!unset(node, key, value)) prop(node, key, value);
         }
@@ -376,7 +530,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     takesElement: name => FOLLOWED.has(name),
     bindElement,
     rt: { element, text: value => call(301, [String(value)]),
-      prop, bindProp, insert, append, component, cond, each, merge, spread,
+      prop: rtProp, bindProp, insert, append, component, cond, each, merge, spread,
       metaUrl: path => new URL(path, base ?? document.baseURI).href,
       ref, template, clone,
     },

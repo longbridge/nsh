@@ -292,6 +292,169 @@ test("an element a spread's function gives is built once, and goes and comes wit
   assert.deepEqual(sets, [["tooltip", "own"], ["tooltip", undefined]]);
 });
 
+test("layered host props keep later spreads winning and restore earlier values when dropped", () => {
+  const sets = [];
+  const { rt, node, runs } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+
+  // Dynamic attr at layer 0 before top-only spread (-1).
+  let early = "e1";
+  let dyn = { testID: "from-spread", cursor: "pointer" };
+  rt.bindProp(node, "testID", () => early, 0);
+  rt.spread(node, () => dyn, undefined, -1);
+  assert.deepEqual(sets.splice(0), [["testID", "e1"], ["testID", "from-spread"], ["cursor", "pointer"]]);
+
+  // Updating layer 0 while spread owns testID must not overwrite it.
+  early = "e2";
+  runs[0]();
+  assert.deepEqual(sets, []);
+
+  // Dropping testID from the spread restores layer 0's latest value ("e2").
+  dyn = { cursor: "pointer" };
+  runs[1]();
+  assert.deepEqual(sets.splice(0), [["testID", "e2"], ["cursor", "pointer"]]);
+
+  // Multiple spreads: layer 0 updates (including newly gained keys) must not
+  // overwrite top-only (-1); dropping in top-only restores layer 0.
+  const { rt: rt2, node: node2, runs: runs2 } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+  let s1 = { testID: "a1" };
+  let s2 = { testID: "b1", cursor: "pointer" };
+  rt2.spread(node2, () => s1, undefined, 0);
+  rt2.spread(node2, () => s2, undefined, -1);
+  assert.deepEqual(sets.splice(0), [["testID", "a1"], ["testID", "b1"], ["cursor", "pointer"]]);
+  s1 = { testID: "a2", cursor: "default" };
+  runs2[0]();
+  assert.deepEqual(sets, []);
+  s2 = {};
+  runs2[1]();
+  assert.deepEqual(sets.splice(0), [["testID", "a2"], ["cursor", "default"]]);
+});
+
+test("static fallback object on spread restores earlier static props without layers", () => {
+  const sets = [];
+  const { rt, node, runs } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+
+  // 1. Mount with `{ testID: undefined }` keeps static "base".
+  let a1 = { testID: undefined, cursor: "pointer" };
+  rt.prop(node, "testID", "base");
+  rt.spread(node, () => a1, undefined, { testID: "base" });
+  assert.deepEqual(sets.splice(0), [["testID", "base"], ["cursor", "pointer"]]);
+
+  // 2. Override then set `undefined` restores "base"; dropping afterwards does not re-emit.
+  a1 = { testID: "over", cursor: "pointer" };
+  runs[0]();
+  assert.deepEqual(sets.splice(0), [["testID", "over"], ["cursor", "pointer"]]);
+  a1 = { testID: undefined, cursor: "pointer" };
+  runs[0]();
+  assert.deepEqual(sets.splice(0), [["testID", "base"], ["cursor", "pointer"]]);
+  a1 = { cursor: "pointer" };
+  runs[0]();
+  assert.deepEqual(sets.splice(0), [["cursor", "pointer"]]);
+
+  // 3. Override then drop key directly restores "base" (also through `merge` proxy).
+  const { rt: rt2, node: node2, runs: runs2 } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+  let over = { testID: "outer" };
+  const merged = rt2.merge(() => over);
+  rt2.prop(node2, "testID", "inner");
+  rt2.spread(node2, merged, undefined, { testID: "inner" });
+  assert.deepEqual(sets.splice(0), [["testID", "inner"], ["testID", "outer"]]);
+  over = {};
+  runs2[0]();
+  assert.deepEqual(sets.splice(0), [["testID", "inner"]]);
+});
+
+test("layered host props treat later undefined as not given, keep function tooltips layered, and restore input value owner", () => {
+  const sets = [];
+  const { rt, node, runs } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+
+  // 1. Mount with `{ testID: undefined }` keeps earlier static "base".
+  let a1 = { testID: undefined };
+  rt.prop(node, "testID", "base", 0);
+  rt.spread(node, () => a1, undefined, -1);
+  assert.deepEqual(sets.splice(0), [["testID", "base"]]);
+
+  // 2. Update from `{ testID: "x" }` to `{ testID: undefined }` restores "base".
+  const { rt: rt2, node: node2, runs: runs2 } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+  let a2 = { testID: "x" };
+  rt2.prop(node2, "testID", "base", 0);
+  rt2.spread(node2, () => a2, undefined, -1);
+  assert.deepEqual(sets.splice(0), [["testID", "base"], ["testID", "x"]]);
+  a2 = { testID: undefined };
+  runs2[0]();
+  assert.deepEqual(sets.splice(0), [["testID", "base"]]);
+
+  // 3. `<Box {...over()} />` with `Box = (props) => <View testID="inner" {...props} />`:
+  //    dropping `testID` from `over()` restores "inner".
+  const { rt: rt3, node: node3, runs: runs3 } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+  let over3 = { testID: "outer" };
+  const boxProps = rt3.merge(() => over3);
+  rt3.prop(node3, "testID", "inner", 0);
+  rt3.spread(node3, boxProps, undefined, -1);
+  assert.deepEqual(sets.splice(0), [["testID", "inner"], ["testID", "outer"]]);
+  over3 = {};
+  runs3[0]();
+  assert.deepEqual(sets.splice(0), [["testID", "inner"]]);
+
+  // 4. `<View tooltip={tip} {...over()} />` with `tip` a function:
+  //    updating `tip` while `over()` owns `tooltip` must not overwrite it;
+  //    dropping `over().tooltip` restores `tip`'s latest value.
+  const { rt: rt4, node: node4, runs: runs4 } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+  let tipValue = "tip-1";
+  let over4 = { tooltip: "spread-tip" };
+  rt4.prop(node4, "tooltip", () => tipValue, 0);
+  rt4.spread(node4, () => over4, undefined, -1);
+  assert.deepEqual(sets.splice(0), [["tooltip", "tip-1"], ["tooltip", "spread-tip"]]);
+  tipValue = "tip-2";
+  runs4[0]();
+  assert.deepEqual(sets, []);
+  over4 = {};
+  runs4[1]();
+  assert.deepEqual(sets.splice(0), [["tooltip", "tip-2"]]);
+
+  // 5. `<Input value={a()} {...over()} />`: restoring layer 0 runs `prop`
+  //    with `bound = true` under layer 0's original reactive owner so Rust's
+  //    `keep_text` re-attaches `a()`'s `TextBinding`.
+  let currentOwner = null;
+  let nextOwnerId = 10;
+  const inputCalls = [];
+  const inputRuns = [];
+  const values = { nodeIds: new WeakMap(), nodes: new Map() };
+  const inputReactive = {
+    getOwner: () => currentOwner,
+    untracked: run => run(),
+    sharedReads: run => run(),
+    runWithOwner: (owner, run) => {
+      const prev = currentOwner;
+      currentOwner = owner;
+      try { return run(); } finally { currentOwner = prev; }
+    },
+    renderEffect: run => {
+      const owner = [nextOwnerId++, 1];
+      const wrapped = () => inputReactive.runWithOwner(owner, run);
+      inputRuns.push(wrapped);
+      wrapped();
+    },
+  };
+  const inputDom = createDom((op, args) => {
+    if (op === 300) return values.makeNode(2);
+    if (op === 303) inputCalls.push({ name: args[1], value: args[2], bound: args[3], owner: currentOwner });
+  }, values, inputReactive, () => true, () => {});
+  const input = inputDom.rt.element("input");
+  let a5 = "keep";
+  let over5 = { value: "from-spread" };
+  inputDom.rt.bindProp(input, "value", () => a5, 0);
+  inputDom.rt.spread(input, () => over5, undefined, -1);
+  const ownerA = inputCalls[0].owner;
+  assert.equal(inputCalls[0].value, "keep");
+  assert.equal(inputCalls[0].bound, true);
+  assert.equal(inputCalls[1].value, "from-spread");
+  assert.equal(inputCalls[1].bound, true);
+  assert.notDeepEqual(inputCalls[1].owner, ownerA);
+  inputCalls.length = 0;
+  over5 = {};
+  inputRuns[1]();
+  assert.deepEqual(inputCalls, [{ name: "value", value: "keep", bound: true, owner: ownerA }]);
+});
+
 test("disposing an owner wakes the engine to release its nodes", () => {
   const log = [];
   const cleanups = [];

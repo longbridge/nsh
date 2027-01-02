@@ -200,9 +200,12 @@ pub(crate) fn transform<'a>(
         primitives: imported_primitives(program),
         templates: Vec::new(),
         template_ids: HashMap::new(),
+        fallbacks: Vec::new(),
+        fallback_ids: HashMap::new(),
     };
     compiler.visit_program(program);
     let templates = std::mem::take(&mut compiler.templates);
+    let fallbacks = std::mem::take(&mut compiler.fallbacks);
     if let Some(err) = compiler.errors.into_iter().next() {
         return Err(err.render_with_source_code(source.to_owned()));
     }
@@ -223,6 +226,9 @@ pub(crate) fn transform<'a>(
     // Literals only: declared before the module's own code runs.
     for (i, desc) in templates.iter().enumerate() {
         text.push_str(&format!("\nconst {HOLE}t{i} = _$template({desc});"));
+    }
+    for (i, obj) in fallbacks.iter().enumerate() {
+        text.push_str(&format!("\nconst {HOLE}f{i} = {obj};"));
     }
     let text = allocator.alloc_str(&text);
     let parsed = Parser::new(allocator, text, SourceType::mjs()).parse();
@@ -705,6 +711,11 @@ struct Compiler<'a, 's> {
     templates: Vec<String>,
     /// Their indexes, by description: identical subtrees share one.
     template_ids: HashMap<String, usize>,
+    /// Hoisted constant fallback objects for host elements with only constant
+    /// attributes before a single spread, declared at the top (`{HOLE}f<index>`).
+    fallbacks: Vec<String>,
+    /// Their indexes, by object literal text: identical fallback sets share one.
+    fallback_ids: HashMap<String, usize>,
 }
 
 /// Whether `e` is `import.meta.url`.
@@ -994,6 +1005,17 @@ impl<'a> Compiler<'a, '_> {
         Some(format!("{clone}({HOLE}t{index})"))
     }
 
+    /// A module-level constant object for static fallback props before a single
+    /// spread, shared across all elements with identical fallbacks.
+    fn fallback_const(&mut self, obj: String) -> String {
+        let next = self.fallbacks.len();
+        let index = *self.fallback_ids.entry(obj.clone()).or_insert(next);
+        if index == next {
+            self.fallbacks.push(obj);
+        }
+        format!("{HOLE}f{index}")
+    }
+
     /// `el`'s description when it is a static subtree, `[tag, props,
     /// ...children]`, and its weight (its nodes and props); `None`
     /// otherwise. Reports nothing: what is not static compiles as usual,
@@ -1128,7 +1150,89 @@ impl<'a> Compiler<'a, '_> {
                 JSXAttributeItem::SpreadAttribute(_) => None,
             })
             .collect();
+        let last_spread = opening
+            .attributes
+            .iter()
+            .rposition(|attr| matches!(attr, JSXAttributeItem::SpreadAttribute(_)));
+        let (has_earlier_spread, needs_layers, use_static_fallbacks) = match last_spread {
+            Some(last) => {
+                let mut earlier_spread = false;
+                let mut needs = false;
+                let mut all_static = core != "input";
+                for attr in &opening.attributes[..last] {
+                    match attr {
+                        JSXAttributeItem::SpreadAttribute(_) => {
+                            earlier_spread = true;
+                            needs = true;
+                            all_static = false;
+                        }
+                        JSXAttributeItem::Attribute(a) => {
+                            let JSXAttributeName::Identifier(id) = &a.name else {
+                                continue;
+                            };
+                            let name = id.name.as_str();
+                            if name == "ref" || name == "children" {
+                                continue;
+                            }
+                            if matches!(
+                                &a.value,
+                                Some(JSXAttributeValue::ExpressionContainer(c))
+                                    if matches!(c.expression, JSXExpression::EmptyExpression(_))
+                            ) {
+                                continue;
+                            }
+                            let shadowed_after_last =
+                                names[last + 1..].iter().any(|n| n.as_deref() == Some(name));
+                            if !shadowed_after_last {
+                                needs = true;
+                                if matches!(name, "tooltip" | "dragPreview" | "__proto__") {
+                                    all_static = false;
+                                } else if let Some(JSXAttributeValue::ExpressionContainer(c)) =
+                                    &a.value
+                                    && let Some(e) = c.expression.as_expression()
+                                {
+                                    let dynamic = if is_event(name) {
+                                        !is_function(e)
+                                            && !matches!(
+                                                e.without_parentheses(),
+                                                Expression::Identifier(_)
+                                            )
+                                    } else {
+                                        is_dynamic(e)
+                                    };
+                                    if dynamic {
+                                        all_static = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (
+                    earlier_spread,
+                    needs,
+                    needs && !earlier_spread && all_static,
+                )
+            }
+            None => (false, false, false),
+        };
+        let _ = has_earlier_spread;
+        let mut current_layer: i32 = 0;
+        let mut seen_in_layer: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut prev_was_spread = false;
+        let mut static_fallbacks: Vec<(String, String, bool)> = Vec::new();
+        let push_fallback = |list: &mut Vec<(String, String, bool)>,
+                             name: String,
+                             value: String,
+                             is_const: bool| {
+            if let Some(pos) = list.iter().position(|(n, _, _)| *n == name) {
+                list[pos] = (name, value, is_const);
+            } else {
+                list.push((name, value, is_const));
+            }
+        };
         for (i, attr) in opening.attributes.into_iter().enumerate() {
+            let before_or_at_last = needs_layers && last_spread.is_some_and(|last| i <= last);
             match attr {
                 JSXAttributeItem::Attribute(a) => {
                     let a = a.unbox();
@@ -1138,23 +1242,88 @@ impl<'a> Compiler<'a, '_> {
                     if name == "children" && has_children {
                         continue;
                     }
+                    let unshadowed_before_last = before_or_at_last
+                        && name != "ref"
+                        && name != "children"
+                        && !matches!(
+                            &a.value,
+                            Some(JSXAttributeValue::ExpressionContainer(c))
+                                if matches!(c.expression, JSXExpression::EmptyExpression(_))
+                        )
+                        && !names[last_spread.unwrap() + 1..]
+                            .iter()
+                            .any(|n| n.as_deref() == Some(name.as_str()));
+                    if use_static_fallbacks && unshadowed_before_last {
+                        match a.value {
+                            None => {
+                                body.push_str(&self.prop(&v, &name, "true"));
+                                push_fallback(&mut static_fallbacks, name, "true".to_owned(), true);
+                            }
+                            Some(JSXAttributeValue::StringLiteral(s)) => {
+                                let lit = attr_string(&s);
+                                body.push_str(&self.prop(&v, &name, &lit));
+                                push_fallback(&mut static_fallbacks, name, lit, true);
+                            }
+                            Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                                if let Some(e) = self.expression(c.unbox().expression) {
+                                    if let Some(lit) = constant(&e) {
+                                        let hole = g.hole(e);
+                                        body.push_str(&self.prop(&v, &name, &hole));
+                                        push_fallback(&mut static_fallbacks, name, lit, true);
+                                    } else {
+                                        let tmp = self.var();
+                                        let hole = g.hole(e);
+                                        body.push_str(&format!("const {tmp} = {hole};"));
+                                        body.push_str(&self.prop(&v, &name, &tmp));
+                                        push_fallback(&mut static_fallbacks, name, tmp, false);
+                                    }
+                                }
+                            }
+                            Some(JSXAttributeValue::Element(child)) => {
+                                let value = self.element(child.unbox(), g);
+                                let tmp = self.var();
+                                body.push_str(&format!("const {tmp} = {value};"));
+                                body.push_str(&self.prop(&v, &name, &tmp));
+                                push_fallback(&mut static_fallbacks, name, tmp, false);
+                            }
+                            Some(JSXAttributeValue::Fragment(f)) => {
+                                let value = self.fragment(f.unbox(), g);
+                                let tmp = self.var();
+                                body.push_str(&format!("const {tmp} = {value};"));
+                                body.push_str(&self.prop(&v, &name, &tmp));
+                                push_fallback(&mut static_fallbacks, name, tmp, false);
+                            }
+                        }
+                        continue;
+                    }
+                    let layer = if !use_static_fallbacks && unshadowed_before_last {
+                        if prev_was_spread || seen_in_layer.contains(&name) {
+                            current_layer += 1;
+                            seen_in_layer.clear();
+                            prev_was_spread = false;
+                        }
+                        seen_in_layer.insert(name.clone());
+                        Some(current_layer)
+                    } else {
+                        None
+                    };
                     match a.value {
-                        None => body.push_str(&self.prop(&v, &name, "true")),
+                        None => body.push_str(&self.prop_at(&v, &name, "true", layer)),
                         Some(JSXAttributeValue::StringLiteral(s)) => {
-                            body.push_str(&self.prop(&v, &name, &attr_string(&s)));
+                            body.push_str(&self.prop_at(&v, &name, &attr_string(&s), layer));
                         }
                         Some(JSXAttributeValue::ExpressionContainer(c)) => {
                             if let Some(e) = self.expression(c.unbox().expression) {
-                                self.host_attr(&v, &name, e, g, body);
+                                self.host_attr_at(&v, &name, e, g, body, layer);
                             }
                         }
                         Some(JSXAttributeValue::Element(child)) => {
                             let value = self.element(child.unbox(), g);
-                            body.push_str(&self.prop(&v, &name, &value));
+                            body.push_str(&self.prop_at(&v, &name, &value, layer));
                         }
                         Some(JSXAttributeValue::Fragment(f)) => {
                             let value = self.fragment(f.unbox(), g);
-                            body.push_str(&self.prop(&v, &name, &value));
+                            body.push_str(&self.prop_at(&v, &name, &value, layer));
                         }
                     }
                 }
@@ -1173,15 +1342,54 @@ impl<'a> Compiler<'a, '_> {
                         .collect();
                     later.sort_unstable();
                     later.dedup();
-                    if later.is_empty() {
-                        body.push_str(&format!("{spread}({v}, {source});"));
-                    } else {
-                        let skip = later
+                    let extra = if use_static_fallbacks && Some(i) == last_spread {
+                        let entries = static_fallbacks
                             .iter()
-                            .map(|n| format!("{}: 1", quote(n)))
+                            .map(|(n, val, _)| format!("{}: {val}", key(n)))
                             .collect::<Vec<_>>()
                             .join(", ");
-                        body.push_str(&format!("{spread}({v}, {source}, {{ {skip} }});"));
+                        let obj = format!("{{ {entries} }}");
+                        if static_fallbacks.iter().all(|(_, _, c)| *c) {
+                            Some(self.fallback_const(obj))
+                        } else {
+                            Some(obj)
+                        }
+                    } else if before_or_at_last {
+                        if prev_was_spread || !seen_in_layer.is_empty() {
+                            current_layer += 1;
+                            seen_in_layer.clear();
+                        }
+                        prev_was_spread = true;
+                        let l = if Some(i) == last_spread {
+                            -1
+                        } else {
+                            current_layer
+                        };
+                        Some(l.to_string())
+                    } else {
+                        None
+                    };
+                    match (later.is_empty(), extra) {
+                        (true, None) => body.push_str(&format!("{spread}({v}, {source});")),
+                        (true, Some(e)) => {
+                            body.push_str(&format!("{spread}({v}, {source}, undefined, {e});"));
+                        }
+                        (false, None) => {
+                            let skip = later
+                                .iter()
+                                .map(|n| format!("{}: 1", quote(n)))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            body.push_str(&format!("{spread}({v}, {source}, {{ {skip} }});"));
+                        }
+                        (false, Some(e)) => {
+                            let skip = later
+                                .iter()
+                                .map(|n| format!("{}: 1", quote(n)))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            body.push_str(&format!("{spread}({v}, {source}, {{ {skip} }}, {e});"));
+                        }
                     }
                 }
             }
@@ -1244,8 +1452,15 @@ impl<'a> Compiler<'a, '_> {
     }
 
     fn prop(&mut self, v: &str, name: &str, value: &str) -> String {
+        self.prop_at(v, name, value, None)
+    }
+
+    fn prop_at(&mut self, v: &str, name: &str, value: &str, layer: Option<i32>) -> String {
         let prop = self.use_helper("prop");
-        format!("{prop}({v}, {}, {value});", quote(name))
+        match layer {
+            None => format!("{prop}({v}, {}, {value});", quote(name)),
+            Some(l) => format!("{prop}({v}, {}, {value}, {l});", quote(name)),
+        }
     }
 
     /// The statement giving `node` (a generated name) to `ref={e}`: a
@@ -1294,13 +1509,14 @@ impl<'a> Compiler<'a, '_> {
         )
     }
 
-    fn host_attr(
+    fn host_attr_at(
         &mut self,
         v: &str,
         name: &str,
         e: Expression<'a>,
         g: &mut Gen<'a>,
         body: &mut String,
+        layer: Option<i32>,
     ) {
         if name == "ref" {
             match self.ref_target(e, v, g) {
@@ -1320,9 +1536,14 @@ impl<'a> Compiler<'a, '_> {
         let hole = g.hole(e);
         if dynamic {
             let bind = self.use_helper("bindProp");
-            body.push_str(&format!("{bind}({v}, {}, () => {hole});", quote(name)));
+            match layer {
+                None => body.push_str(&format!("{bind}({v}, {}, () => {hole});", quote(name))),
+                Some(l) => {
+                    body.push_str(&format!("{bind}({v}, {}, () => {hole}, {l});", quote(name)));
+                }
+            }
         } else {
-            body.push_str(&self.prop(v, name, &hole));
+            body.push_str(&self.prop_at(v, name, &hole, layer));
         }
     }
 
@@ -2231,6 +2452,56 @@ mod tests {
         );
         let expected = r#"_$spread(__nsh_hv0, props, { "class": 1, "testID": 1 });"#;
         assert!(code.contains(expected), "{expected}\n{code}");
+    }
+
+    /// Static attributes before a single spread pass a lightweight fallback
+    /// object (hoisted when constant) with no layer table; dynamic attributes,
+    /// `tooltip`/`dragPreview`, `<Input>`, and multiple spreads use monotonic
+    /// layer indices while keeping independent effects (no `merge` proxy) and
+    /// keeping `ref` outside layering.
+    #[test]
+    fn host_spreads_layer_preceding_attrs_and_multiple_spreads() {
+        let code = flat(
+            &compile(
+                r#"import { Text, View } from "nsh";
+            import { Input } from "nsh/base";
+            declare const press: () => void, look: () => object, cls: () => string,
+                a: () => object, b: object, props: { class?: string }, tail: () => string;
+            let own: unknown;
+            export const zero = <View class="p-2" testID="a" {...props} />;
+            export const one = <View onPress={press} {...look()} />;
+            export const two = <View ref={own} class={cls()} {...props} />;
+            export const three = <View {...a()} {...b} testID={tail()} />;
+            export const four = <View tooltip={<Text>tip</Text>} {...look()} />;
+            export const five = <Input value="init" {...props} />;"#,
+            )
+            .unwrap(),
+        );
+        assert!(
+            !code.contains("_$merge"),
+            "host spreads stay off merge proxy:\n{code}"
+        );
+        for expected in [
+            r#"const __nsh_hf0 = { class: "p-2", testID: "a" };"#,
+            r#"_$prop(__nsh_hv0, "class", "p-2");"#,
+            r#"_$prop(__nsh_hv0, "testID", "a");"#,
+            r#"_$spread(__nsh_hv0, props, undefined, __nsh_hf0);"#,
+            r#"const __nsh_hv2 = press;"#,
+            r#"_$prop(__nsh_hv1, "onPress", __nsh_hv2);"#,
+            r#"_$spread(__nsh_hv1, () => look(), undefined, { onPress: __nsh_hv2 });"#,
+            r#"_$ref(own, __nsh_hv3) || (own = __nsh_hv3);"#,
+            r#"_$bindProp(__nsh_hv3, "class", () => cls(), 0);"#,
+            r#"_$spread(__nsh_hv3, props, undefined, -1);"#,
+            r#"_$spread(__nsh_hv4, () => a(), { "testID": 1 }, 0);"#,
+            r#"_$spread(__nsh_hv4, b, { "testID": 1 }, -1);"#,
+            r#"_$bindProp(__nsh_hv4, "testID", () => tail());"#,
+            r#"_$bindProp(__nsh_hv5, "tooltip", () => _$clone(__nsh_ht0), 0);"#,
+            r#"_$spread(__nsh_hv5, () => look(), undefined, -1);"#,
+            r#"_$prop(__nsh_hv6, "value", "init", 0);"#,
+            r#"_$spread(__nsh_hv6, props, undefined, -1);"#,
+        ] {
+            assert!(code.contains(expected), "{expected}\n{code}");
+        }
     }
 
     #[test]
