@@ -124,7 +124,8 @@ fn chunk_end(code: &str, start: usize) -> Option<usize> {
         // Not after a blank line: whether a break at a text's end leaves
         // room for a line differs between the text engines. Nor before one:
         // the web gives an empty line's break to the line above it in its
-        // text, and a copy would lose that of a text's first.
+        // text, and a copy would lose that of a text's first. Code with a
+        // blank line after each of its lines is thus in one text.
         let lines = &code[from..next];
         if line + 1 >= CHUNK_LINES
             && code[next..].starts_with(|c| !matches!(c, '\n' | '\r'))
@@ -252,10 +253,11 @@ impl CodeChunk {
     }
 
     /// Whether `code` still has its lines where they are, with more after
-    /// them.
+    /// them that a chunk can start with ([`chunk_end`]).
     fn settled_in(&self, code: &str) -> bool {
-        if self.last || code.len() <= self.range.end + 1 || code.as_bytes()[self.range.end] != b'\n'
-        {
+        let after = code.as_bytes().get(self.range.end..);
+        let goes_on = matches!(after, Some([b'\n', next, ..]) if !matches!(next, b'\n' | b'\r'));
+        if self.last || !goes_on {
             return false;
         }
         let mut at = self.range.start;
@@ -1673,6 +1675,13 @@ mod part_tests {
         let edited = format!("x{}", &code[1..]);
         let now = kept.update(&edited, &tokens(&edited), true).to_vec();
         assert!(now.iter().zip(&before).all(|(a, b)| a.parts != b.parts));
+        // A blank line put where a chunk ended goes to that chunk.
+        let end = now[0].range.end;
+        let spaced = format!("{}\n{}", &edited[..end], &edited[end..]);
+        let apart = kept.update(&spaced, &tokens(&spaced), true).to_vec();
+        assert_eq!(shown(&apart), spaced);
+        assert!(super::chunks(&spaced).eq(apart.iter().map(CodeChunk::text)));
+        let now = kept.update(&edited, &tokens(&edited), true).to_vec();
         // The same code again keeps them all, and less of it the first ones.
         assert_eq!(kept.update(&edited, &tokens(&edited), true), now);
         let less = &edited[..now[2].range.start + 5];
