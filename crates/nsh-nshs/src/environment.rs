@@ -170,6 +170,14 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
         }
         .to_owned()
     });
+    // The system's accent color in the shade of the appearance `dark` or not
+    // (`""`: none).
+    let s = shared.clone();
+    let module = module.func("accentIn", move |dark: bool| -> String {
+        (s.borrow().env.accent_color).map_or_else(String::new, |color| {
+            if dark { color.dark } else { color.light }.to_hex()
+        })
+    });
     // The design token `name` in the appearance `dark` or not, as JSON
     // (`null`: none).
     let s = shared.clone();

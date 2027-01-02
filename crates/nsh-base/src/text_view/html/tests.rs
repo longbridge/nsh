@@ -1235,6 +1235,100 @@ fn an_aligned_paragraph_serializes_its_alignment() {
     assert!(json[1].get("align").is_none());
 }
 
+/// The cells a `rowspan` covers in the rows below are empty ones, so the
+/// others stay in their columns, as in a browser.
+#[test]
+fn cells_stay_in_their_columns_beside_a_rowspan() {
+    let table = |source: &str| match &doc(source)[..] {
+        [Block::Table(table)] => table.clone(),
+        other => panic!("not one table: {other:?}"),
+    };
+    let wide = |text: &str, span| TableCell {
+        colspan: Some(span),
+        ..cell(text)
+    };
+
+    let read = table(concat!(
+        "<table><tr><th>Region</th><th>Quarter</th><th>Sales</th></tr>",
+        "<tr><td rowspan=2>North</td><td>Q1</td><td>10</td></tr>",
+        "<tr><td>Q2</td><td>20</td></tr>",
+        "<tr><td>South</td><td>Q1</td><td>30</td></tr></table>",
+    ));
+    assert_eq!(read.head, [cell("Region"), cell("Quarter"), cell("Sales")]);
+    assert_eq!(
+        read.rows,
+        [
+            [cell("North"), cell("Q1"), cell("10")],
+            [cell(""), cell("Q2"), cell("20")],
+            [cell("South"), cell("Q1"), cell("30")],
+        ]
+    );
+
+    // A header of two rows.
+    let read = table(concat!(
+        "<table><thead><tr><th rowspan=2>Name</th><th colspan=2>2026</th></tr>",
+        "<tr><th>H1</th><th>H2</th></tr></thead>",
+        "<tbody><tr><td>a</td><td>1</td><td>2</td></tr></tbody></table>",
+    ));
+    assert_eq!(read.head, [cell("Name"), wide("2026", 2)]);
+    assert_eq!(
+        read.rows,
+        [
+            [cell(""), cell("H1"), cell("H2")],
+            [cell("a"), cell("1"), cell("2")],
+        ]
+    );
+
+    // Two at once, one of them in the middle and two columns wide.
+    let read = table(concat!(
+        "<table><tr><td rowspan=3>a</td><td>b</td><td rowspan=2 colspan=2>c</td><td>d</td></tr>",
+        "<tr><td>e</td><td>f</td></tr><tr><td>g</td><td>h</td><td>i</td><td>j</td></tr></table>",
+    ));
+    assert_eq!(
+        read.rows,
+        [
+            vec![cell("a"), cell("b"), wide("c", 2), cell("d")],
+            vec![cell(""), cell("e"), wide("", 2), cell("f")],
+            vec![cell(""), cell("g"), cell("h"), cell("i"), cell("j")],
+        ]
+    );
+
+    // It ends with its part of the table; 0 is the rest of that part.
+    for span in ["0", "9"] {
+        let read = table(&format!(
+            "<table><tbody><tr><td rowspan={span}>a</td><td>b</td></tr><tr><td>c</td></tr></tbody>\
+             <tbody><tr><td>d</td><td>e</td></tr></tbody></table>"
+        ));
+        assert_eq!(
+            read.rows,
+            [
+                [cell("a"), cell("b")],
+                [cell(""), cell("c")],
+                [cell("d"), cell("e")],
+            ],
+            "rowspan={span}"
+        );
+    }
+
+    // However many cells span, and however wide, they take 64 columns of the
+    // rows below at most.
+    for (cell, count) in [
+        ("<td rowspan=65534>a</td>", 3_000),
+        ("<td rowspan=0 colspan=3>a</td>", 1_000),
+    ] {
+        let read = table(&format!(
+            "<table><tr>{}</tr>{}</table>",
+            cell.repeat(count),
+            "<tr><td>b</td></tr>".repeat(100)
+        ));
+        for row in &read.rows[1..] {
+            let before = row.iter().position(|cell| !cell.content.is_empty());
+            let taken: usize = row[..before.unwrap()].iter().map(TableCell::span).sum();
+            assert_eq!(taken, 64 - 64 % read.rows[0][0].span(), "{cell}");
+        }
+    }
+}
+
 /// One wide row does not fill every other with as many empty cells: a row
 /// that misses many stays short, and all that is written is kept.
 #[test]

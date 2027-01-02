@@ -279,6 +279,13 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   exist, so the next row is always there for them, however far the render window lags behind (keys repeating faster
   than the reveal scrolls, a runtime list binding its overscan paced, the list scrolled away from the focus); the row
   the focus reaches scrolls into view, which renders the rows around it.
+- **Stops of Tab beside the focus** (`core/tab_beside.rs`): what a scroll view culls far from its viewport has no view
+  for the platforms' Tab either, so while something has the focus the core makes the next and the previous stop of the
+  app's tree wherever they are, with the views around them only, and keeps them made: the nearest stop of any kind (a
+  pressable, a link) and the nearest field, as not every platform stops at the former. Where an `<Each>`'s rows on the
+  way are not rendered, the nearest few are, to know whether they hold a stop. The tree is walked only when the focus
+  moved or a stop came or changed. A view made this way far down a long column is not counted by its parent until
+  culling reaches it (`Core::far_after`), so a scroll does not go through the rows before it.
 - **Revealing a view** (`reveal`, `ElementRef::reveal`): a command on the view that the
   core turns into `ScrollTo` commands of the `Scroll`s around it at the commit, in place among the commands
   (`Core::reveal_scrolls`, `core/measure.rs`), innermost first, each from where the ones inside it end up and the

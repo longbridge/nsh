@@ -508,6 +508,74 @@ fn the_query_is_the_apps_when_it_sets_one() {
     assert_eq!(app.screen().count("role:option").unwrap(), 2);
 }
 
+#[component]
+fn DeferredSearch() -> impl IntoElement {
+    let query = signal(SharedString::default());
+    let open = signal(false);
+    on_key("f12", move |_| open.set(true));
+    on_key("f9", move |_| open.set(false));
+    combobox()
+        .items(tags())
+        .multiple(true)
+        .default_value(vec!["ruby".into()])
+        .open(move || Some(open.get()))
+        .query(move || Some(query.get()))
+        .on_query_change(move |q: &SharedString| {
+            if q.chars().all(char::is_alphabetic) {
+                query.set(q.to_lowercase().into());
+            }
+        })
+        .w(px(200.0))
+}
+
+#[test]
+fn a_controlled_query_highlights_the_first_match_when_the_app_opens_later() {
+    for (typed, erase, expected) in [
+        ("R", false, "Rust"),
+        ("R", true, "Rust"),
+        ("1", false, "Ruby"),
+    ] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<DeferredSearch>())
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.type_text("role:combobox", typed).unwrap();
+        app.settle();
+        if erase {
+            app.press_key("backspace").unwrap();
+            app.settle();
+        }
+        assert_eq!(app.screen().count("role:listbox"), Ok(0));
+        for title in [expected, "Ruby"] {
+            app.press_key("f12").unwrap();
+            if erase {
+                app.wait_for("role:option[Go]").unwrap();
+            }
+            let option = format!("role:option[{title}]");
+            app.wait_for(&option).unwrap();
+            let id = app.screen().id(&option).unwrap();
+            app.wait_until(&option, Duration::from_secs(5), |s| {
+                s.active_descendant("role:combobox") == Ok(Some(id))
+            })
+            .unwrap();
+            for selected in [title == "Rust", title == "Ruby"] {
+                app.press_key("enter").unwrap();
+                app.wait_until(&option, Duration::from_secs(5), |s| {
+                    s.selected(&option) == Ok(selected)
+                })
+                .unwrap();
+            }
+            app.press_key("f9").unwrap();
+            app.wait_for_gone("role:listbox", Duration::from_secs(5))
+                .unwrap();
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct AnsweredLaterProps {
     multiple: bool,
