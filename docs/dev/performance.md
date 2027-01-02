@@ -170,21 +170,37 @@ scenes (`proc_pid_rusage` `RUSAGE_INFO_V4`, medians of 3 runs per animation scen
 `gap_p95 = 8.34 ms`, `over_pct = 0`).
 
 RichEditor lines that go into a list or out of one (`nsh-base` `rich_editor/view/moved.rs`, `nsh-core`
-`core/row_moves.rs`, 2027-01-02, Apple M1 Pro, against `04b94662e`): they keep their views, which were made again.
-Headless, release without LTO in 16 codegen units; instructions of the process, medians of five alternating runs.
+`core/row_moves.rs`, 2027-01-02, Linux x86-64, against `33f036fb`): they keep their views, which were made again.
+Headless, release without LTO in 16 codegen units; instructions of the engine's thread (callgrind).
 
 | | Before | After |
 |---|---:|---:|
-| Tab and Shift+Tab in a list of 30 | 14.4 M | 7.4 M |
-| 30 lines into a list | 37.1 M | 18.0 M |
-| 30 lines out of it | 29.8 M | 10.9 M |
-| 290 lines into a list | 640 M | 387 M |
-| 290 lines out of it | 487 M | 206 M |
+| Tab and Shift+Tab in a list of 30 | 8.3 M | 4.6 M |
+| 30 lines into a list | 32.5 M | 16.7 M |
+| 30 lines into a list and out again | 50.9 M | 19.6 M |
+| 290 lines into a list | 618 M | 364 M |
+| 290 lines into a list and out again | 978 M | 453 M |
 
-Peak memory with 290 lines: 58 → 47 MB. Where no line moves: opening 290 lines +0.1 % and 290 list items +0.2 %
-(each list signs up on the shelf), a typed character and Enter +0.2–0.3 %, the whole document replaced +0.4–0.7 %. An
-app's own `each` of 400 rows updates with +0.5–0.6 %, which is how the compiler splits the crate: in one codegen unit
-it is −0.03–0.2 %, as far as two runs of the same build are apart.
+Peak memory with 290 lines put into a list: 58 → 42 MB.
+
+Where no line moves, with `nsh-core` and `nsh-base` in one codegen unit each: how the compiler splits them moves these
+by up to 0.2 %, more than what there is to see. Means of two runs; for a key, of ten presses.
+
+| | Before | After | |
+|---|---:|---:|---:|
+| Opening 290 lines | 99.16 M | 99.03 M | −0.1 % |
+| Opening 290 list items | 157.99 M | 157.90 M | −0.1 % |
+| Enter in a paragraph, of 290 | 14.10 M | 14.10 M | 0.0 % |
+| Enter in a list item, of 30 | 4.45 M | 4.28 M | −4.0 % |
+| A character in a paragraph, of 290 | 0.889 M | 0.889 M | 0.0 % |
+| A character in a list item, of 30 | 1.73 M | 1.71 M | −1.1 % |
+| 290 lines replaced with others | 30.75 M | 30.47 M | −0.9 % |
+| 290 list items replaced with others | 42.30 M | 42.36 M | +0.1 % |
+
+The lists do not sign up anywhere to have their rows moved, and a change's blocks are matched once, for the search and
+the walk both. What is left over is that a block laid out reads the box it is in, which a move changes. Two runs of a
+build are up to 0.05 % apart. An app's own `each` of 400 rows updates with −0.03–0.2 % in one codegen unit (Apple M1
+Pro, against `04b94662e`), as far as two runs of the same build are apart.
 
 RichEditor word steps (`nsh-base` `rich_editor/view/controller.rs`, 2026-12-30, Apple M5, against
 `9d81f1660`). Looking up the next word edge halfway through a 13,000 UTF-16 unit paragraph of mixed text,

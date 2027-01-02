@@ -37,7 +37,7 @@ use super::{
     },
     geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
-    moved::{find_moved, has_same_shape, match_blocks},
+    moved::{Found, Matched, Places, find_moved, have_containers, match_blocks},
     node_view::{NodeView, NodeViewEvent},
     render::{
         WINDOWED_BLOCKS, block_index, estimate_block_rect, render_kind, unmounted_block_index,
@@ -150,9 +150,13 @@ pub(crate) struct Tree {
     doc_size: usize,
     /// What the blocks' views go from one container to another by.
     pub(crate) shelf: Option<Rc<BlockShelf>>,
+    /// The blocks that have a view, with a signal made in each.
+    watched: Rc<RefCell<ActiveBlocks>>,
     /// The blocks a walk finds in another container than they were in, by
     /// their new position: their views are lifted ([`lift_moved`]).
     moved: FxHashMap<usize, u64>,
+    /// The containers' blocks matched with those before, for the walk.
+    found: Found,
 }
 
 /// The views of blocks, which their containers hand to one another.
@@ -1079,7 +1083,11 @@ impl Rv {
             node_sel_pos: signal(None),
             details: Rc::default(),
         };
-        rv.tree.borrow_mut().shelf = Some(Rc::default());
+        {
+            let mut tree = rv.tree.borrow_mut();
+            tree.shelf = Some(Rc::default());
+            tree.watched = rv.active_blocks.clone();
+        }
         rv.sync_tree(&state);
         rv.sync_decorations(&state);
         rv.sync_active_blocks();
@@ -6363,10 +6371,9 @@ fn sync_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: &Nod
 
 /// [`sync_blocks`] over the whole document.
 fn sync_all_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: &Node) {
-    if let Some(old) = tree.children.remove(&DOC) {
-        lift_moved(tree, &old, &child_blocks(doc, 0));
-        tree.children.insert(DOC, old);
-    }
+    let old = tree.children.remove(&DOC).unwrap_or_default();
+    let new = child_blocks(doc, 0);
+    let places = lift_moved(tree, &old, &new);
     let prev_blocks = tree.positions.len();
     let prev_texts = geo.texts.len();
     tree.positions.clear();
@@ -6381,18 +6388,19 @@ fn sync_all_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: 
     let mut alive = FxHashSet::with_capacity_and_hasher(prev_blocks, Default::default());
     let mut texts = FxHashMap::with_capacity_and_hasher(prev_texts, Default::default());
     let mut atoms = FxHashMap::default();
-    walk(
+    let items = walk_items(
         tree,
         views,
         DOC,
-        DOC,
-        doc,
-        0,
+        &old,
+        &new,
+        &places,
         &mut alive,
         &mut texts,
         &mut geo.text_order,
         &mut atoms,
     );
+    tree.children.insert(DOC, items);
     tree.path.clear();
     tree.children
         .retain(|id, _| *id == DOC || alive.contains(id));
@@ -6501,7 +6509,7 @@ fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, d
     let first_mid = by_pos.partition_point(|&(pos, _)| pos < mid_start);
 
     let mut items = tree.children.remove(&DOC).unwrap_or_default();
-    lift_moved(tree, &items[head..old_end], &new);
+    let places = lift_moved(tree, &items[head..old_end], &new);
     let mut alive = FxHashSet::default();
     let mut texts = FxHashMap::default();
     let mut text_order = Vec::new();
@@ -6514,6 +6522,7 @@ fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, d
         DOC,
         &items[head..old_end],
         &new,
+        &places,
         &mut alive,
         &mut texts,
         &mut text_order,
@@ -6569,28 +6578,38 @@ fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, d
     true
 }
 
+/// Where `old` has each of `new` ([`match_blocks`]), both top-level blocks.
 /// Lifts the views of the blocks among `old`, and in them, that `new` has in
 /// other containers, and notes them for the walk, which gives them their ids
-/// again. `old` and `new` are top-level blocks.
-fn lift_moved(tree: &mut Tree, old: &[BlockItem], new: &[(Node, usize)]) {
+/// again.
+fn lift_moved(tree: &mut Tree, old: &[BlockItem], new: &[(Node, usize)]) -> Places {
+    let places = match_blocks(old, new);
+    tree.moved.clear();
+    tree.found.clear();
     let Some(shelf) = tree.shelf.clone() else {
-        return;
+        return places;
     };
-    if has_same_shape(tree, old, new.iter().map(|(node, _)| node)) {
-        return;
+    if !have_containers(old, new) {
+        return places;
     }
-    let moved = find_moved(tree, DOC, old, new);
-    let mut lists: FxHashMap<u64, FxHashSet<u64>> = FxHashMap::default();
-    for block in &moved {
-        lists.entry(block.list).or_default().insert(block.id);
+    let mut found = std::mem::take(&mut tree.found);
+    found.match_inner(tree, old, new, &places);
+    let moved = find_moved(tree, &found, old, new, &places);
+    tree.found = found;
+    if moved.is_empty() {
+        return places;
     }
-    for (list, ids) in &mut lists {
-        shelf.lift(*list, ids);
-    }
-    tree.moved = (moved.iter())
-        .filter(|block| lists[&block.list].contains(&block.id))
-        .map(|block| (block.pos, block.id))
-        .collect();
+    let taken = {
+        let watched = tree.watched.borrow();
+        let signal = |id: &u64| Some((*id, watched.signals.get(id)?.read_only()));
+        shelf.lift(moved.iter().filter_map(|block| signal(&block.id)))
+    };
+    tree.moved.extend(
+        (moved.iter())
+            .filter(|block| taken.contains(&block.id))
+            .map(|block| (block.pos, block.id)),
+    );
+    places
 }
 
 /// How many shifts [`sync_changed_blocks`] leaves pending before applying
@@ -6739,9 +6758,13 @@ fn walk(
     atoms: &mut FxHashMap<u64, usize>,
 ) {
     let old = tree.children.remove(&id).unwrap_or_default();
-    let children = child_blocks(node, start);
+    let Matched { blocks, places } = tree.found.take(id).unwrap_or_else(|| {
+        let blocks = child_blocks(node, start);
+        let places = match_blocks(&old, &blocks);
+        Matched { blocks, places }
+    });
     let items = walk_items(
-        tree, views, parent, &old, &children, alive, texts, text_order, atoms,
+        tree, views, parent, &old, &blocks, &places, alive, texts, text_order, atoms,
     );
     tree.children.insert(id, items);
 }
@@ -6777,7 +6800,7 @@ pub(super) fn child_blocks(node: &Node, start: usize) -> Vec<(Node, usize)> {
 }
 
 /// The blocks `children` are, in box `parent`, reusing the ids of `old`
-/// (the blocks they were).
+/// (the blocks they were), which has them at `places`.
 #[allow(clippy::too_many_arguments, reason = "the walk's accumulators")]
 fn walk_items(
     tree: &mut Tree,
@@ -6785,18 +6808,17 @@ fn walk_items(
     parent: u64,
     old: &[BlockItem],
     children: &[(Node, usize)],
+    places: &Places,
     alive: &mut FxHashSet<u64>,
     texts: &mut FxHashMap<u64, usize>,
     text_order: &mut Vec<(usize, u64)>,
     atoms: &mut FxHashMap<u64, usize>,
 ) -> Vec<BlockItem> {
-    // The same node first, then the node at its index with its type.
-    let matched = match_blocks(old, children);
     let mut items = Vec::with_capacity(children.len());
     for (index, (child, pos)) in children.iter().enumerate() {
         let pos = *pos;
         tree.walked += 1;
-        let child_id = match matched.get(index).copied().flatten() {
+        let child_id = match places.get(index) {
             Some(i) => old[i].id,
             // One of another container, whose view comes along.
             None if !tree.moved.is_empty()
@@ -8038,7 +8060,7 @@ mod tests {
     type ChildrenState = Vec<(u64, Vec<(u64, u64, usize)>)>;
 
     /// The tree and geometry [`sync_blocks`] gives, comparable.
-    fn synced_state(tree: &Tree, geo: &Geometry) -> impl PartialEq + std::fmt::Debug {
+    fn synced_state(tree: &Tree, geo: &Geometry) -> impl PartialEq + std::fmt::Debug + use<> {
         let mut positions: Vec<_> = tree
             .positions
             .keys()
@@ -8385,6 +8407,75 @@ mod tests {
             "{label}: walked {walked}, the whole document is {full_walk}"
         );
         walked
+    }
+
+    #[test]
+    fn a_change_that_moves_no_block_is_matched_once() {
+        use crate::rich_editor::{
+            tables::test_util::{doc, p, schema},
+            view::moved::MATCHED,
+        };
+        let quote = |blocks: Vec<Node>| {
+            schema()
+                .node("blockquote", None, Fragment::from(blocks), vec![])
+                .unwrap()
+        };
+        let (a, b, c, end) = (p("a"), p("b"), p("c"), p("end"));
+        let inner = quote(vec![a.clone(), b.clone()]);
+        let nested = doc(vec![quote(vec![inner.clone(), c.clone()]), end.clone()]);
+        let flat = doc(vec![a.clone(), b.clone(), end.clone()]);
+        let edits = [
+            (
+                "Enter in a container",
+                &nested,
+                doc(vec![
+                    quote(vec![quote(vec![p(""), p("a"), b.clone()]), c.clone()]),
+                    end.clone(),
+                ]),
+            ),
+            (
+                "typing in a container",
+                &nested,
+                doc(vec![
+                    quote(vec![quote(vec![p("ax"), b.clone()]), c.clone()]),
+                    end.clone(),
+                ]),
+            ),
+            (
+                "a block deleted in a container",
+                &nested,
+                doc(vec![
+                    quote(vec![quote(vec![b.clone()]), c.clone()]),
+                    end.clone(),
+                ]),
+            ),
+            (
+                "Enter in a paragraph",
+                &flat,
+                doc(vec![a.clone(), p(""), p("b"), end.clone()]),
+            ),
+            (
+                "every block replaced",
+                &nested,
+                doc(vec![
+                    quote(vec![quote(vec![p("a"), p("b")]), p("c")]),
+                    p("end"),
+                ]),
+            ),
+        ];
+        for (label, before, after) in edits {
+            let views = NodeViews::default();
+            let sync = |shelf| {
+                let (mut tree, mut geo) = (Tree::default(), Geometry::default());
+                tree.shelf = shelf;
+                sync_blocks(&mut tree, &mut geo, &views, before);
+                MATCHED.set(0);
+                sync_blocks(&mut tree, &mut geo, &views, &after);
+                (synced_state(&tree, &geo), MATCHED.get())
+            };
+            // Looking for blocks that moved finds none and costs no match more.
+            assert_eq!(sync(Some(Rc::default())), sync(None), "{label}");
+        }
     }
 
     #[test]

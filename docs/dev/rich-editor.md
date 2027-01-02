@@ -216,8 +216,13 @@ A block that goes into another container (a line made a list, an item a level in
 (`moved.rs`): the same node, or the lines left when as many went as came, in order. Before the new blocks are read its
 view is lifted out of the container's `each` and the other container's takes it (`RowShelf`, internal to `nsh-core` and
 `nsh-base`; `core/row_moves.rs`). It is made again when only one of the two containers marks its children
-(`extra.listMarker`), and in a table, whose cells are placed in its grid. A change that leaves every container with the
-same types in the same places, as typing does, is not searched.
+(`extra.listMarker`), and in a table, whose cells are placed in its grid.
+
+An edit that moves nothing pays next to nothing for this (`performance.md`). The blocks of each changed container are
+matched with those before once, and the walk goes by that match (`Found`). Blocks are looked for only when some went and
+others came, so not after typing or Enter, and not at all when there is no container before or after the change.
+Containers do not sign up on the shelf: a block's list is found from its view's owner once it moves (`Owner::maker`),
+and the view then belongs to the list that took it (`Owner::adopt`), where the next move finds it.
 
 Rendering (`render.rs`): a scroll view of the content box, holding the selection's boxes, the blocks, the
 placeholder and the caret. The scroll view is `flex: 1 1 auto` in the root, so the root sizes as CSS's `height:

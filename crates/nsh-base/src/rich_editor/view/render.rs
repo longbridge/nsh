@@ -519,13 +519,12 @@ fn bubble_menu(rv: Rv) -> impl IntoElement {
     )
 }
 
-/// A view for each block of `list`, of container `parent`. One that goes into
-/// another container takes its view along ([`super::moved`]).
-fn block_rows(rv: Rv, parent: u64, list: impl IntoReactive<Vec<BlockItem>>) -> AnyElement {
+/// A view for each block of `list`. One that goes into another container takes
+/// its view along ([`super::moved`]).
+fn block_rows(rv: Rv, list: impl IntoReactive<Vec<BlockItem>>) -> AnyElement {
     let shelf = rv.tree.borrow().shelf.clone().expect("the editor's shelf");
     __each_on(
         &shelf,
-        parent,
         list,
         |b: &BlockItem| b.id,
         move |item, _| block(rv.clone(), item),
@@ -545,7 +544,7 @@ fn blocks(rv: Rv, parent: u64) -> AnyElement {
             .cloned()
             .unwrap_or_default()
     });
-    block_rows(rv, parent, list)
+    block_rows(rv, list)
 }
 
 /// A `details` block: its marker and its summary line (edited in place),
@@ -971,7 +970,7 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
             })
         })
     };
-    vec![spacer(true), block_rows(rv, DOC, list), spacer(false)]
+    vec![spacer(true), block_rows(rv, list), spacer(false)]
 }
 
 /// What the block's view is.
