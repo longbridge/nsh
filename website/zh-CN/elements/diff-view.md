@@ -81,7 +81,9 @@ const PATCH = `diff --git a/src/total.rs b/src/total.rs
 
 视图会列出 `git apply` 会改动的每个文件。如果 `git format-patch` 邮件的提交说明里有一段完整的 diff，Git 也会应用它，所以其中的文件会一起列出。
 
-包含多个文件的补丁把每个文件显示在一个标题行之下：默认显示它的路径（重命名时为 `旧 → 新`）、新增和删除的行数，以及 `▾`；点击标题会把文件折叠到只剩标题（`▸`），或重新展开。`renderFileHeader` 按应用的方式绘制标题（只有一个文件的补丁也会显示标题），并告诉它这个文件（`DiffFile`）：`index`、`path`、`oldPath`（重命名或复制的来源）、`status`（`"modified"`、`"added"`、`"deleted"`、`"renamed"`、`"copied"`）、`binary`（补丁中没有它的行）、`added`、`deleted`、`hunks`、`firstHunk` 和 `collapsed`。应用的标题调用 ref 的 `toggleFile(path)`；`collapseFile` 和 `expandFile` 设置折叠状态，每次变化都由 `onFileToggle({ file })` 报告。新的 `patch` 仍包含某个已折叠的文件时，它保持折叠。
+包含多个文件的补丁把每个文件显示在一个标题行之下：默认显示它的路径（重命名时为 `旧 → 新`）、新增和删除的行数，以及 `▾`；点击标题会把文件折叠到只剩标题（`▸`），或重新展开。按 Tab 可将焦点移到默认标题。按 Enter 或空格键折叠或展开文件后，焦点保留在标题上。读屏软件会读出按钮角色和展开状态。
+
+`renderFileHeader` 按应用的方式绘制标题（只有一个文件的补丁也会显示标题），并告诉它这个文件（`DiffFile`）：`index`、`path`、`oldPath`（重命名或复制的来源）、`status`（`"modified"`、`"added"`、`"deleted"`、`"renamed"`、`"copied"`）、`binary`（补丁中没有它的行）、`added`、`deleted`、`hunks`、`firstHunk` 和 `collapsed`。应用的标题调用 ref 的 `toggleFile(path)`；`collapseFile` 和 `expandFile` 设置折叠状态，每次变化都由 `onFileToggle({ file })` 报告。新的 `patch` 仍包含某个已折叠的文件时，它保持折叠。
 
 如果 Git 补丁里某个文件有改动却没有 hunk，`DiffView` 会显示一行摘要。例如，`Mode 100644 → 100755` 表示文件获得了执行权限。重命名或复制文件时，如果补丁给出了相似度，摘要会显示百分比，例如 `Renamed (100%)`。摘要显示在默认标题下方，随文件一起折叠。没有标题时，摘要中会带上路径。复制代码时不包含摘要。
 

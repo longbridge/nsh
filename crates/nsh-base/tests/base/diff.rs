@@ -1057,6 +1057,94 @@ diff --git a/b.rs b/b.rs
     see(&mut app, "new a");
 }
 
+fn two_file_diff() -> Headless {
+    let patch = "\
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-before
++after
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1 +1 @@
+-old second
++new second
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        layout: DiffLayout::Unified,
+        ..texts("", "")
+    });
+    see(&mut app, "new second");
+    app
+}
+
+#[test]
+fn file_headers_report_the_expanded_state_of_each_file() {
+    let mut app = two_file_diff();
+    let check = |app: &Headless, first: bool| {
+        let diff = app
+            .screen()
+            .accessibility(Some("id:diff"))
+            .unwrap()
+            .unwrap();
+        let buttons: Vec<_> = diff
+            .children
+            .iter()
+            .filter(|node| node.role == Some(AccessibilityRole::Button))
+            .collect();
+        assert_eq!(buttons.len(), 2, "{diff:?}");
+        for (button, path, expanded) in [(buttons[0], "a.rs", first), (buttons[1], "b.rs", true)] {
+            assert!(button.name.contains(path));
+            assert!(button.name.contains("+1") && button.name.contains("−1"));
+            assert_eq!(button.expanded, Some(expanded));
+        }
+    };
+    check(&app, true);
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, "Toggled 0 true");
+    check(&app, false);
+    app.press("id:toggle-a").unwrap();
+    see(&mut app, "Toggled 0 false");
+    check(&app, true);
+}
+
+#[test]
+fn file_headers_keep_focus_when_the_file_collapses() {
+    let mut app = two_file_diff();
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, "Toggled 0 true");
+    assert!(!app.shows("after"));
+    app.press_key("space").unwrap();
+    see(&mut app, "Toggled 0 false");
+    see(&mut app, "after");
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, "Toggled 1 true");
+}
+
+#[test]
+fn file_headers_skip_collapsed_lines_in_navigation_and_copy() {
+    let mut app = two_file_diff();
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, "Toggled 0 true");
+    app.press("id:next").unwrap();
+    see(&mut app, "Hunk Some(1)");
+    mouse(&mut app, "text:new second");
+    app.press_key("mod+a").unwrap();
+    assert_eq!(copy(&mut app), "old second\nnew second");
+    app.press("id:toggle-a").unwrap();
+    see(&mut app, "Toggled 0 false");
+    mouse(&mut app, "text:after");
+    app.press_key("mod+a").unwrap();
+    assert_eq!(copy(&mut app), "before\nafter\nold second\nnew second");
+}
+
 #[test]
 fn a_mode_only_patch_shows_the_path_and_both_modes() {
     let patch = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n";
