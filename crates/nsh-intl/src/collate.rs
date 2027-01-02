@@ -217,6 +217,9 @@ fn fold(c: char) -> Option<(&'static str, u32)> {
     })
 }
 
+/// How many tones Vietnamese has, by [`accent`].
+const TONES: u32 = 5;
+
 /// What tells an accent apart from others: its code point, but for the
 /// tones of Vietnamese, which come before other accents in an order of their
 /// own.
@@ -229,6 +232,12 @@ fn accent(mark: char, language: &str) -> u32 {
         ("vi", '\u{323}') => 5,
         _ => mark as u32,
     }
+}
+
+/// Whether NFC leaves `c` as it is whatever stands beside it, if that is such
+/// a character too: the Latin letters of most languages, in two ranges.
+fn is_composed(c: char) -> bool {
+    matches!(c, '\0'..='\u{2FF}' | '\u{1EA0}'..='\u{1EF9}')
 }
 
 /// Some letters that NFD and [`fold`] leave as they are, in ranges quick to
@@ -323,7 +332,7 @@ fn tailored_primary(t: &Tailored) -> u32 {
 #[inline(never)]
 fn own_language(
     key: &mut Key,
-    one: &str,
+    one: char,
     upper: bool,
     language: &str,
     tailoring: &'static [Tailored],
@@ -332,10 +341,7 @@ fn own_language(
     // In a language with letters of its own, the letter the marks are on,
     // and the combining class of the last.
     let (mut base, mut class) = (None, 0);
-    for d in DecomposingNormalizerBorrowed::new_nfd()
-        .normalize(one)
-        .chars()
-    {
+    for d in DecomposingNormalizerBorrowed::new_nfd().normalize_iter(std::iter::once(one)) {
         if is_mark(d) {
             // One of several marks can make it the language's letter
             // (Vietnamese `ệ` is `ê` with a tone). Not one stacked on
@@ -344,15 +350,15 @@ fn own_language(
                 &mut class,
                 CanonicalCombiningClassMapBorrowed::new().get_u8(d),
             );
-            match base
-                .filter(|_| below < class)
-                .and_then(|base| marked(tailoring, base, d))
-            {
+            let accent = accent(d, language);
+            // No tone makes another letter.
+            let own = base.filter(|_| accent > TONES && below < class);
+            match own.and_then(|base| marked(tailoring, base, d)) {
                 Some((t, variant)) => {
                     key.becomes(tailored_primary(t));
                     key.accent(variant);
                 }
-                None => key.accent(accent(d, language)),
+                None => key.accent(accent),
             }
         } else if let Some((base, mark)) = fold(d) {
             for b in base.chars() {
@@ -391,9 +397,12 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
     let mut key = Key::default();
     // Composed first, so that a letter typed as base and mark (`a\u{308}`)
     // is the language's letter as its precomposed form is.
-    let text = ComposingNormalizerBorrowed::new_nfc().normalize(text);
+    let text = if text.chars().all(is_composed) {
+        text.into()
+    } else {
+        ComposingNormalizerBorrowed::new_nfc().normalize(text)
+    };
     let mut chars = text.chars().peekable();
-    let mut buf = [0u8; 4];
     while let Some(c) = chars.next() {
         let lower = lower_of(c);
         let upper = lower != c;
@@ -443,12 +452,11 @@ fn key(text: &str, language: &str, options: &Options) -> Key {
             key.push(letter(lower), upper);
             continue;
         }
-        let one = lower.encode_utf8(&mut buf);
         if !tailoring.is_empty() {
-            own_language(&mut key, one, upper, language, tailoring, options);
+            own_language(&mut key, lower, upper, language, tailoring, options);
             continue;
         }
-        for d in nfd.normalize(one).chars() {
+        for d in nfd.normalize_iter(std::iter::once(lower)) {
             if is_mark(d) {
                 key.accent(d as u32);
             } else if let Some((base, mark)) = fold(d) {
@@ -600,6 +608,21 @@ mod tests {
         assert_eq!(compare("ộ", "o", "vi", &base), Ordering::Greater);
         // Another language's letters keep their own accents.
         assert_eq!(compare("ấ", "áb", "is", &o), Ordering::Less);
+    }
+
+    /// What [`key`] does not compose is composed.
+    #[test]
+    fn composed_letters_stay_as_they_are() {
+        let nfc = ComposingNormalizerBorrowed::new_nfc();
+        let text = |by: usize| -> String {
+            let all = ('\0'..='\u{1EFF}').filter(|&c| is_composed(c));
+            let mut all: Vec<char> = all.collect();
+            all.rotate_left(by);
+            all.into_iter().flat_map(|c| [c, 'a', c]).collect()
+        };
+        for by in [0, 1] {
+            assert_eq!(nfc.normalize(&text(by)), text(by));
+        }
     }
 
     /// What [`key`] takes as it is has nothing to take apart.
